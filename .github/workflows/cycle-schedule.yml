@@ -142,10 +142,12 @@ jobs:
           python="$RUNNER_TEMP/cycle-schedule-venv/bin/python"
           mkdir "$RUNNER_TEMP/cycle-schedule-record"
           # The evaluator only reads (GET) and writes the record. It runs isolated: no PYTHONPATH, no user site, no
-          # script folder on the path; its components are loaded by file from the checkout.
+          # script folder on the path; its components are loaded by file from the checkout. It ends by its own clock
+          # deadline (600 s) well before the timeout of this step, so a slow API still leaves a record (HOLD, exit 3).
           "$python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_schedule.py" evaluate \
             --mode "$DISPATCH_MODE" --sha "$DISPATCH_SHA" --units "$DISPATCH_UNITS" \
             --expected-interval-minutes "$DISPATCH_INTERVAL" \
+            --deadline-seconds 600 \
             --cli "$RUNNER_TEMP/cycle-schedule-venv/bin/distroless-factory" \
             --workflows "$GITHUB_WORKSPACE/.github/workflows" --root "$GITHUB_WORKSPACE" \
             --out-dir "$RUNNER_TEMP/cycle-schedule-record"

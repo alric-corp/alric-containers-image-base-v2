@@ -624,13 +624,37 @@ definição da base de uma unidade no plano: os fatos materiais (`cycle_facts.ma
 `develop` (do checkout) e no commit que o último ciclo `COMPLETE` da unidade construiu (`continuity.build_sha` do registro
 `cycle-dev-record-*`; o conteúdo desse commit sai por GET, com o id git de cada arquivo conferido) e as compara: igual,
 `NO_CHANGE`; diferente, `ELIGIBLE` com `SOURCE_CHANGED`, `COMPONENTS_CHANGED`, `REEVALUATION_CHANGED` ou `POLICY_CHANGED`.
-Sem ciclo `COMPLETE` nos registros que se guardam (90 dias), ou qualquer leitura que não se prova, é `HOLD`.
+Sem linha de base, ou qualquer leitura que não se prova, é `HOLD`.
+
+**A linha de base e a sua idade (corte 3c-1b).** Os registros `cycle-dev-record-*` ficam 90 dias, e uma unidade que não muda
+perde a sua linha de base. O avaliador distingue dois casos, ambos `HOLD` **estrutural** (sem efeito, nunca `ELIGIBLE`, nunca
+`NO_CHANGE`): `NO_BASELINE` (nenhum ciclo da unidade jamais listado) e `BASELINE_EXPIRED` (o ciclo mais novo da unidade está
+listado e o artifact do registro está `expired`: houve uma linha de base e nada legível restou; o registro traz
+`baseline_age_days` e `retention_days`). Um artifact que não está listado, que se repete ou cujo `expired` não é booleano
+continua `CYCLE_RECORD_NOT_READ` (indeterminado, run vermelho). Uma linha de base ainda legível mais velha que
+`--max-baseline-age-days` (padrão 80, de 1 a 89) é **sinalizada** (`baseline_age_days` e `baseline_aging` na unidade,
+`baselines_aging` no veredito, um `::warning::` no log) e a unidade é decidida como sempre; a sinalização não decide nada.
+**O que uma unidade sem linha de base pode fazer (por exemplo, virar `ELIGIBLE` para criar a primeira) é decisão do Owner**,
+não do script.
 
 **Uma decisão por unidade, três valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
 `unidade + versão + janela`: a versão é o hash da base na cabeça, a janela é a fatia de `--window-hours` (24) horas UTC);
-`HOLD` (com código e dados). Veredito geral: `HOLD` se qualquer unidade ou verificação der `HOLD`; senão `ELIGIBLE` se alguma
-for; senão `NO_CHANGE`. Saída 0 para `NO_CHANGE` e `ELIGIBLE`, 3 para `HOLD`, 2 para uso errado.
+`HOLD` (com código e dados). Saída 0 para o veredito `ELIGIBLE`, `STRUCTURAL_ONLY` e `NO_CHANGE`, 3 para `HOLD`, 2 para uso errado.
+
+**O veredito do run, quatro valores (corte 3c-1b).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
+dia em que algo real acontece; por isso o registro e a saída do processo separam três coisas. `ELIGIBLE`: há unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `STRUCTURAL_ONLY`: nenhuma
+unidade `ELIGIBLE` e todo `HOLD` é um **bloqueio estrutural conhecido**, de uma lista fechada, declarada no script e testada
+(`STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`, `ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
+algum; o run fica **verde** e o registro diz que isso **não** é `NO_CHANGE` (as unidades listadas não foram decididas).
+`NO_CHANGE`: toda unidade provada sem mudança; nunca presumido. `HOLD`: qualquer **falha indeterminada** (`indeterminate`):
+leitura não provada, resposta ambígua ou truncada, API fora, histórico ambíguo, `develop` movida, CI que não está verde,
+orçamento estourado, e o `HOLD` de unidade cujo código não está na lista (ciclo em andamento ou `HOLD` aberto, por exemplo).
+Ele vence todos os outros, o `ELIGIBLE` inclusive (que continua nomeado em `eligible`); saída 3, run vermelho, e o
+`::error::` nomeia só o que o deixou vermelho. Um código estrutural dentro de uma verificação da avaliação (não de uma
+unidade) não é estrutural. O `does_not_prove` do veredito diz que `STRUCTURAL_ONLY` não é `NO_CHANGE` e que um run verde não
+é "nada a fazer".
 
 **Verificações da unidade, nesta ordem, cada uma com código próprio.** `UNIT_NOT_IN_CATALOG`; elegibilidade pela política
 (`POLICY_DISABLED`, `UNIT_NOT_IN_POLICY`, `POLICY_NOT_READ`); o gate de rota da #216 (`route_select.classify`, chamado como
@@ -651,6 +675,18 @@ requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entra
 (`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
 é `HOLD` `EVALUATION_ERROR`, nunca uma decisão. Os valores dos limites são parâmetros declarados (o Owner os fixa).
 
+**Prazo de relógio (corte 3c-1b).** O passo do workflow tem `timeout-minutes: 15`, e um passo morto por ele não deixa
+registro. O script tem o **seu** prazo (`--deadline-seconds`, padrão 600, no máximo 600; o workflow passa 600): passado o prazo
+nenhuma leitura, download ou chamada da CLI do catálogo é feita (todas falham na hora, e nenhuma camada que transforma uma
+leitura recusada em `HOLD` de unidade consegue escondê-lo), a avaliação termina logo e o registro é gravado com o `HOLD`
+`EVALUATION_DEADLINE` (`gates.deadline` traz o prazo e o tempo gasto; a unidade que não foi decidida vira `HOLD`, e um
+`NO_CHANGE` ou `ELIGIBLE` decidido por uma avaliação que não terminou não é confiado) e saída 3. Uma leitura que já estava em
+andamento não é interrompida e tem o seu próprio limite (60 s por chamada do leitor e do download, 120 s a CLI do catálogo): o
+prazo mais a leitura mais longa em voo (`OVERSHOOT_SECONDS`) e um minuto para gravar ficam dentro do passo (o teste confere). Uma
+decisão cujas leituras todas terminaram vale, mesmo que a última tenha passado do prazo: o prazo só recusa leituras. Na rede
+de segurança do topo, um erro que nada tratou é impresso com o traceback (não é engolido), o registro é gravado com `HOLD`
+`UNEXPECTED_ERROR` e só o **tipo** do erro, e a saída é 3.
+
 **Atraso.** O registro traz, em `schedule`, quando a última avaliação concluída terminou, `since_last_seconds`,
 `late_by_seconds` e `late` contra o intervalo esperado, e `failed_since_last_success`. A primeira avaliação não tem anterior
 (`FIRST_EVALUATION`). O 3c-2 observa esses campos.
@@ -667,7 +703,21 @@ real; a prova no GitHub Actions é o passo seguinte.
 **Para o 3c-2 e o 3c-3.** 3c-2: ligar o gatilho `schedule` mantendo `evaluate` (o registro é o que o agendamento produz e
 observa; o cron só chama a avaliação). 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
 `cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
-despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache), e o ajuste do
-`DESTINATION_UNKNOWN` logo depois do `promote` no runner (uma espera curta antes do `HOLD`), em corte à parte.
+despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
+`DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
+
+**O `DESTINATION_UNKNOWN` depois do `promote` (corte 3c-1b, runner).** Fato lido no código e nos dados reais da prova
+(ciclo 45293993948): o código do `HOLD` é `UNKNOWN`, **não** `BUSY`; o adaptador só dá `UNKNOWN` quando uma das cinco
+listagens de runs ativos não foi lida até o fim (resposta que não é 200, listagem malformada, `total_count` diferente das linhas)
+ou um run ativo não diz o seu workflow, e nenhum run vivo estava no grupo do destino (o único run ativo era o próprio ciclo, fora
+do grupo). O motivo exato dessa ocorrência não foi guardado (o adaptador descarta o motivo; `evidence: null`) e **não é
+recuperável**; a causa é uma **hipótese** (leitura transitória logo depois da transição de status do run que acabava de concluir,
+2 s antes). Como mitigação dessa hipótese e para provar ou refutá-la na próxima ocorrência, o runner, quando o adaptador
+devolve `DESTINATION_UNKNOWN` ou `DESTINATION_BUSY` (nada foi enviado), espera 10 s e chama o adaptador de novo, no máximo 3 vezes e
+dentro do prazo do ciclo; cada chamada lê o grupo outra vez e **só despacha se ele estiver livre**: um run vivo nunca recebe um
+despacho por cima. Ainda não livre depois das esperas, o `HOLD` é o mesmo, sem despacho, agora com `evidence.destination`
+(esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow); livre depois de uma espera,
+o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
+`HOLD` continua.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.

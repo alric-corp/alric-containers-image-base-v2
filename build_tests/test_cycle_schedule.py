@@ -34,7 +34,9 @@ from pathlib import Path
 import re
 import tempfile
 import time
+import types
 import unittest
+import unittest.mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,8 +60,20 @@ CONTEXT = {'event': 'workflow_dispatch', 'repository': R, 'ref': 'refs/heads/dev
 ENVIRON = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': R, 'GITHUB_REF': 'refs/heads/develop',
            'GITHUB_WORKFLOW_REF': CONTEXT['workflow_ref'], 'GITHUB_SHA': HEAD, 'GITHUB_RUN_ID': RUN,
            'GITHUB_RUN_ATTEMPT': '1'}
+# The decision record of the first real run of the evaluator (cycle-schedule.yml, run 45306985734, develop dc0f751d): the
+# decision of each unit and the HOLDs of its verdict, as the artifact of that run has them. The verdict was HOLD (exit 3).
+REAL_DECISION = {
+    'units': (('dotnet10', 'HOLD', 'ROUTE_GATE_REFUSED'), ('go1-25', 'HOLD', 'NO_BASELINE'), ('go1-26', 'HOLD', 'NO_BASELINE'),
+              ('java21', 'HOLD', 'NO_BASELINE'), ('java25', 'HOLD', 'NO_BASELINE'), ('nodejs22', 'HOLD', 'ROUTE_GATE_REFUSED'),
+              ('nodejs24', 'HOLD', 'NO_BASELINE'), ('python3-13', 'NO_CHANGE', 'NO_CHANGE'), ('python3-14', 'HOLD', 'NO_BASELINE')),
+    'holds': ({'code': 'ROUTE_GATE_REFUSED', 'unit': 'dotnet10'}, {'code': 'NO_BASELINE', 'unit': 'go1-25'},
+              {'code': 'NO_BASELINE', 'unit': 'go1-26'}, {'code': 'NO_BASELINE', 'unit': 'java21'},
+              {'code': 'NO_BASELINE', 'unit': 'java25'}, {'code': 'ROUTE_GATE_REFUSED', 'unit': 'nodejs22'},
+              {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
+    'counts': {'ELIGIBLE': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
-          'max_requests': 1000, 'max_active_units': 8}
+          'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600,
+          'max_baseline_age_days': 80}
 FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
 POLICY = 'policies/promotion/DEV.json'
 REEVALUATION = 'pipeline/reevaluation.json'
@@ -292,8 +306,10 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(unit['baseline']['build_sha'], HEAD)
         self.assertEqual(unit['baseline']['basis'], unit['basis'])
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
-        self.assertEqual(record['verdict'], {'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0},
-                                             'holds': []})
+        self.assertEqual(record['verdict'], {
+            'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0}, 'holds': [], 'eligible': [],
+            'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
         sim = Sim().only(45296244455, 45296153695, 45295882505)
@@ -647,7 +663,9 @@ class UnitHoldTests(unittest.TestCase):
                 change(sim)
                 sim.artifact_rows(45295882505)
                 unit = decide(sim)
-                self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+                # a listed record that expired is the one case that is not unread: it is BASELINE_EXPIRED (3c-1b)
+                expected = 'BASELINE_EXPIRED' if label == 'expired' else 'CYCLE_RECORD_NOT_READ'
+                self.assertEqual((unit['decision'], unit['code']), ('HOLD', expected))
                 self.assertEqual(unit['data']['run'], 45295882505)
 
     def test_a_record_that_is_not_a_cycle_record_of_that_run_is_invalid(self):
@@ -1082,13 +1100,16 @@ class CommandLineTests(unittest.TestCase):
         bad = (('--expected-interval-minutes', '4'), ('--expected-interval-minutes', '10081'), ('--window-hours', '0'),
                ('--window-hours', '169'), ('--max-units', '0'), ('--max-units', '17'), ('--max-cycle-runs-per-day', '0'),
                ('--max-cycle-runs-per-day', '49'), ('--max-requests', '19'), ('--max-requests', '1001'),
-               ('--max-active-units', '0'), ('--max-active-units', '9'))
+               ('--max-active-units', '0'), ('--max-active-units', '9'), ('--deadline-seconds', '59'),
+               ('--deadline-seconds', '601'), ('--max-baseline-age-days', '0'), ('--max-baseline-age-days', '90'))
         for option, value in bad:
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 code, _, _, sim = self.run_main(self.arguments(folder, option, value))
                 self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []))
         for option, value in (('--expected-interval-minutes', '5'), ('--window-hours', '168'), ('--max-units', '16'),
-                              ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8')):
+                              ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8'),
+                              ('--deadline-seconds', '60'), ('--deadline-seconds', '600'), ('--max-baseline-age-days', '1'),
+                              ('--max-baseline-age-days', '89')):
             with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
                 self.assertIn(self.run_main(self.arguments(folder, option, value))[0], (0, 3))
 
@@ -1152,12 +1173,457 @@ class CommandLineTests(unittest.TestCase):
             path = Path(folder) / 'origins.json'
             path.write_text(json.dumps(MIRROR), encoding='utf-8')
             code, _, _, _ = self.run_main(self.arguments(folder, '--origins', str(path), units='nodejs22'))
-            self.assertEqual(code, 3)
+            self.assertEqual(code, 0)   # NO_BASELINE is a known structural block: the verdict is STRUCTURAL_ONLY
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
             self.assertEqual(unit_of(record, 'nodejs22')['code'], 'NO_BASELINE')
+            self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
             path.write_text('{"schema_version": 2, "units": {}}', encoding='utf-8')
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(path)))[0], 2)
             self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(Path(folder) / 'absent.json')))[0], 2)
+
+
+class VerdictTests(unittest.TestCase):
+    """The verdict of the evaluation (#239 cut 3c-1b, item 1): ELIGIBLE, STRUCTURAL_ONLY, NO_CHANGE or HOLD."""
+
+    @staticmethod
+    def unit(name, decision, code=None):
+        return {'unit': name, 'decision': decision, 'code': code or decision}
+
+    def run_main(self, folder, sim, units, sha=HEAD):
+        out, err = io.StringIO(), io.StringIO()
+        arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=sha, units=units)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=sha), reader=sim, fetcher=sim, ask=ask,
+                                 clock=lambda: NOW)
+        return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+
+    def test_the_real_decision_of_run_45306985734_is_structural_only_and_a_green_run(self):
+        record = evaluate(Sim(), UNITS)
+        self.assertEqual(tuple((item['unit'], item['decision'], item['code']) for item in record['units']),
+                         REAL_DECISION['units'])
+        self.assertEqual(record['verdict']['counts'], REAL_DECISION['counts'])
+        self.assertEqual(tuple(record['verdict']['holds']), REAL_DECISION['holds'])     # the real record's list, unchanged
+        self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+        self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(record['verdict']['eligible'], [])
+        self.assertEqual(record['verdict']['structural'], list(REAL_DECISION['holds']))
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, written = self.run_main(folder, Sim(), '')
+            self.assertEqual((code, err, written['verdict']['decision']), (0, '', 'STRUCTURAL_ONLY'))
+            self.assertIn('::notice::structural blocks, no effect: ', out)
+            self.assertIn('go1-25 NO_BASELINE', out)
+            self.assertIn('dotnet10 ROUTE_GATE_REFUSED', out)
+
+    def test_structural_only_is_not_no_change_and_the_record_says_so(self):
+        verdict = evaluate(Sim(), UNITS)['verdict']
+        joined = ' '.join(verdict['does_not_prove'])
+        self.assertIn('STRUCTURAL_ONLY is not NO_CHANGE', joined)
+        self.assertIn('a green run is not "nothing to do"', joined)
+        self.assertEqual(verdict['structural_codes'], list(schedule.STRUCTURAL_CODES))
+        one = schedule.Evaluation._verdict([self.unit('a', 'HOLD', 'NO_BASELINE')], [])
+        self.assertEqual(one['decision'], 'STRUCTURAL_ONLY')       # not one unit was decided: never NO_CHANGE
+        self.assertNotEqual(one['decision'], 'NO_CHANGE')
+
+    def test_the_structural_codes_are_a_closed_declared_list(self):
+        self.assertEqual(schedule.STRUCTURAL_CODES, ('NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'))
+        self.assertEqual(schedule.VERDICTS, ('ELIGIBLE', 'NO_CHANGE', 'STRUCTURAL_ONLY', 'HOLD'))
+
+    def test_every_other_code_of_the_evaluator_is_an_undetermined_failure_and_a_red_run(self):
+        source = SCRIPT.read_text(encoding='utf-8')
+        emitted = set(re.findall(r"(?:Stop|unread)\('([A-Z_]+)'", source)) | set(re.findall(r"'code': '([A-Z_]+)'", source)) \
+            | {'EVALUATION_ERROR', 'BUDGET_REQUESTS', 'BUDGET_CYCLE_RUNS', 'NO_UNITS'}
+        self.assertGreater(len(emitted), 25)
+        for code in sorted(emitted - set(schedule.STRUCTURAL_CODES)):
+            with self.subTest(code=code):
+                verdict = schedule.Evaluation._verdict([self.unit('a', 'HOLD', code), self.unit('b', 'NO_CHANGE')], [])
+                self.assertEqual(verdict['decision'], 'HOLD')
+                self.assertEqual(verdict['indeterminate'], [{'unit': 'a', 'code': code}])
+        for code in ('DEVELOP_MOVED', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_REQUESTS', 'CYCLE_HISTORY_AMBIGUOUS', 'FACTS_NOT_READ',
+                     'CYCLE_RECORD_NOT_READ', 'CYCLE_IN_FLIGHT', 'UNIT_OPEN_HOLD', 'EVALUATION_ERROR', 'ACTIVE_RUN'):
+            self.assertIn(code, emitted)
+
+    def test_a_structural_code_in_a_check_of_the_evaluation_is_not_structural(self):
+        verdict = schedule.Evaluation._verdict([self.unit('a', 'NO_CHANGE')], [{'unit': None, 'code': 'NO_BASELINE'}])
+        self.assertEqual((verdict['decision'], verdict['structural']), ('HOLD', []))
+
+    def test_an_undetermined_failure_beside_structural_blocks_keeps_the_run_red(self):
+        for sim in (self.no_ci(), self.moved_head()):
+            with self.subTest(), tempfile.TemporaryDirectory() as folder:
+                code, _, err, written = self.run_main(folder, sim, '')
+                self.assertEqual((code, written['verdict']['decision']), (3, 'HOLD'))
+                self.assertTrue(written['verdict']['indeterminate'])
+                self.assertIn('::error::evaluation HOLD: ', err)
+                self.assertNotIn('NO_BASELINE', err)         # the red run names what makes it red, not the known blocks
+                self.assertTrue({item['code'] for item in written['verdict']['structural']} <= {'NO_BASELINE', 'ROUTE_GATE_REFUSED'})
+
+    @staticmethod
+    def no_ci():
+        sim = Sim()
+        sim.ci = []
+        return sim
+
+    @staticmethod
+    def moved_head():
+        sim = Sim()
+        sim.head = NEW
+        return sim
+
+    def test_an_eligible_unit_beside_structural_blocks_is_eligible_and_green(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, written = self.run_main(folder, sim, 'python3-13 go1-26 nodejs24', sha=NEW)
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(written['verdict']['decision'], 'ELIGIBLE')
+            self.assertEqual(written['verdict']['eligible'], ['python3-13'])
+            self.assertEqual({item['unit'] for item in written['verdict']['structural']}, {'go1-26', 'nodejs24'})
+            self.assertEqual(written['verdict']['indeterminate'], [])
+
+    def test_an_eligible_unit_is_not_hidden_by_an_undetermined_failure_of_another_unit(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, ('python3-13', 'no-such-unit'), sha=NEW)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')          # red ...
+        self.assertEqual(record['verdict']['eligible'], ['python3-13'])  # ... and the eligible unit is still named
+        self.assertEqual(record['verdict']['indeterminate'], [{'unit': 'no-such-unit', 'code': 'UNIT_NOT_IN_CATALOG'}])
+
+    def test_a_cycle_in_flight_and_an_open_hold_stay_red(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'python3-13', HEAD, status='in_progress', conclusion=None)
+        verdict = evaluate(sim)['verdict']
+        self.assertEqual((verdict['decision'], verdict['indeterminate']), ('HOLD', [{'unit': 'python3-13', 'code': 'CYCLE_IN_FLIGHT'}]))
+        self.assertEqual(evaluate(Sim().only(45293993948))['verdict']['decision'], 'HOLD')
+
+    def test_the_summary_of_a_structural_only_run_says_it_is_green_on_purpose(self):
+        record = evaluate(Sim(), UNITS)
+        with tempfile.TemporaryDirectory() as folder:
+            summary = Path(folder) / 'summary.md'
+            schedule._summary(record, {'GITHUB_STEP_SUMMARY': str(summary)})
+            text = summary.read_text(encoding='utf-8')
+        self.assertIn('Cycle schedule evaluation: STRUCTURAL_ONLY', text)
+        self.assertIn('Green on purpose', text)
+        self.assertIn('not NO_CHANGE', text)
+
+    def test_the_verdict_has_a_value_of_the_declared_four(self):
+        for units, holds, expected in (
+                ([self.unit('a', 'ELIGIBLE')], [], 'ELIGIBLE'),
+                ([self.unit('a', 'NO_CHANGE')], [], 'NO_CHANGE'),
+                ([self.unit('a', 'HOLD', 'NO_BASELINE')], [], 'STRUCTURAL_ONLY'),
+                ([self.unit('a', 'HOLD', 'ROUTE_GATE_REFUSED'), self.unit('b', 'NO_CHANGE')], [], 'STRUCTURAL_ONLY'),
+                ([self.unit('a', 'ELIGIBLE'), self.unit('b', 'HOLD', 'NO_BASELINE')], [], 'ELIGIBLE'),
+                ([self.unit('a', 'ELIGIBLE')], [{'unit': None, 'code': 'DEVELOP_CI_NOT_GREEN'}], 'HOLD'),
+                ([], [], 'HOLD')):
+            with self.subTest(expected=expected, units=[item['code'] for item in units], holds=holds):
+                verdict = schedule.Evaluation._verdict(units, holds)
+                self.assertEqual(verdict['decision'], expected)
+                self.assertIn(verdict['decision'], schedule.VERDICTS)
+
+
+class Clock:
+    """A clock the tests move: it never waits."""
+
+    def __init__(self, start=NOW):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+
+class SlowSim:
+    """The simulation with a cost in seconds on a simulated clock: every read, download and CLI call takes ``cost`` seconds;
+    the ``jump_at``-th read takes ``jump`` seconds (a service that stalls)."""
+
+    def __init__(self, sim, clock, cost=1, jump_at=None, jump=0):
+        self.sim, self.clock, self.cost, self.jump_at, self.jump, self.reads = sim, clock, cost, jump_at, jump, 0
+
+    def _spend(self):
+        self.reads += 1
+        self.clock.now += self.jump if self.jump_at is not None and self.reads == self.jump_at else self.cost
+
+    def get(self, path, query):
+        self._spend()
+        return self.sim.get(path, query)
+
+    def artifact_zip(self, repository, identifier):
+        self._spend()
+        return self.sim.artifact_zip(repository, identifier)
+
+    @property
+    def calls(self):
+        return self.sim.calls
+
+
+class DeadlineTests(unittest.TestCase):
+    """The clock deadline of the evaluation (#239 cut 3c-1b, item 2), with a simulated clock."""
+
+    def run_main(self, folder, sim, clock, units='', extra=()):
+        out, err = io.StringIO(), io.StringIO()
+        arguments = NoWriteTests.arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units=units)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=clock)
+        return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+
+    def test_a_slow_api_ends_before_the_deadline_plus_one_read_and_leaves_the_record_with_exit_3(self):
+        clock = Clock()
+        sim = SlowSim(Sim(), clock, cost=100)       # every read takes 100 s: the 600 s of the deadline pass in six reads
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, record = self.run_main(folder, sim, clock, extra=('--deadline-seconds', '600'))
+        self.assertEqual(code, 3)
+        self.assertIn('EVALUATION_DEADLINE', err)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertIn({'unit': None, 'code': 'EVALUATION_DEADLINE'}, record['verdict']['indeterminate'])
+        gate = record['gates']['deadline']
+        self.assertEqual((gate['state'], gate['code'], gate['seconds']), ('HOLD', 'EVALUATION_DEADLINE', 600))
+        self.assertGreaterEqual(gate['elapsed_seconds'], 600)
+        self.assertLessEqual(clock.now - NOW, 600 + 100)      # the deadline plus the one read that was in flight
+        self.assertEqual(sim.reads, 6)                        # no read after the deadline
+        self.assertEqual({item['decision'] for item in record['units']}, {'HOLD'})
+        self.assertEqual(record['parameters']['deadline_seconds'], 600)
+
+    def test_what_was_decided_before_the_deadline_is_not_trusted_a_NO_CHANGE_is_never_kept(self):
+        fast, clock = Sim(), Clock()
+        evaluate(fast, ('python3-13',))
+        enough = len(fast.calls)                               # the reads the whole evaluation of python3-13 takes
+        slow = SlowSim(Sim(), clock, cost=1, jump_at=enough - 1, jump=10_000)   # a read stalls: the last one is refused
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, slow, clock, units='python3-13')
+        self.assertEqual(code, 3)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertNotEqual(unit_of(record)['decision'], 'NO_CHANGE')
+        self.assertEqual(slow.reads, enough - 1)
+
+    def test_a_deadline_only_refuses_reads_a_decision_whose_reads_all_completed_stands(self):
+        fast, clock = Sim(), Clock()
+        evaluate(fast, ('python3-13',))
+        enough = len(fast.calls)
+        slow = SlowSim(Sim(), clock, cost=1, jump_at=enough, jump=10_000)   # the last read is slow, and it was made
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, slow, clock, units='python3-13')
+        self.assertEqual((code, unit_of(record)['decision'], 'deadline' in record['gates']), (0, 'NO_CHANGE', False))
+
+    def test_no_read_is_made_past_the_deadline_by_the_reader_the_download_and_the_catalog_cli(self):
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        sim = Sim()
+        reader = schedule.CountingReader(sim, 100, deadline)
+        reader.get(f'/repos/{R}/branches/develop', {})
+        self.assertFalse(deadline.hit)
+        clock.now += 60
+        with self.assertRaises(schedule.DeadlineExceeded):
+            reader.get(f'/repos/{R}/branches/develop', {})
+        self.assertEqual(len(sim.calls), 1)
+        self.assertTrue(deadline.hit)
+        with self.assertRaises(schedule.DeadlineExceeded):
+            schedule.DeadlineFetcher(sim, deadline).artifact_zip(R, 1)
+        asked = []
+        with self.assertRaises(schedule.catalog_unit.Refused):
+            schedule.deadline_ask(lambda arguments: asked.append(arguments), deadline)(['list'])
+        self.assertEqual((len(sim.calls), asked), (1, []))
+
+    def test_an_evaluation_that_starts_past_its_deadline_makes_no_call_at_all(self):
+        moments = iter([NOW])
+        late = lambda: next(moments, NOW + 10_000)       # the first reading of the clock starts the deadline, the rest is late
+        sim, asked = Sim(), []
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+                                 environ=ENVIRON, reader=sim, fetcher=sim, ask=lambda arguments: asked.append(arguments), clock=late)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+        self.assertEqual((code, sim.calls, asked), (3, [], []))      # no read, no download and no CLI call
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertIn({'unit': None, 'code': 'EVALUATION_DEADLINE'}, record['verdict']['indeterminate'])
+
+    def test_a_layer_that_turns_a_refused_read_into_a_hold_cannot_hide_the_deadline(self):
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        reader = schedule.CountingReader(Sim(), 100, deadline)
+        clock.now += 61
+        self.assertEqual(schedule.adapter._get(reader, f'/repos/{R}/branches/develop'), ('UNREADABLE', 'DeadlineExceeded'))
+        self.assertTrue(deadline.hit)
+
+    def test_an_evaluation_inside_the_deadline_has_no_deadline_gate(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, record = self.run_main(folder, SlowSim(Sim(), clock, cost=1), clock, units='python3-13')
+        self.assertEqual(code, 0)
+        self.assertNotIn('deadline', record['gates'])
+        self.assertEqual(record['verdict']['decision'], 'NO_CHANGE')
+
+    def test_the_deadline_holds_a_unit_that_was_not_decided_and_keeps_the_hold_of_one_that_was(self):
+        record = schedule.new_record(CONTEXT, HEAD, NOW, PARAMS)
+        record['units'] = [{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'reasons': [], 'dedup_key': None, 'data': {}},
+                           {'unit': 'b', 'decision': 'ELIGIBLE', 'code': 'ELIGIBLE', 'reasons': ['SOURCE_CHANGED'],
+                            'dedup_key': 'k', 'data': {}},
+                           {'unit': 'c', 'decision': 'HOLD', 'code': 'NO_BASELINE', 'reasons': [], 'dedup_key': None,
+                            'data': {'reason': 'x'}}]
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 60)
+        clock.now += 90
+        deadline.reached()
+        holds = []
+        schedule.Evaluation._expired(types.SimpleNamespace(deadline=deadline), record, holds)
+        self.assertEqual([(unit['unit'], unit['decision'], unit['code']) for unit in record['units']],
+                         [('a', 'HOLD', 'EVALUATION_DEADLINE'), ('b', 'HOLD', 'EVALUATION_DEADLINE'), ('c', 'HOLD', 'NO_BASELINE')])
+        self.assertEqual(record['units'][2]['data'], {'reason': 'x'})
+        self.assertEqual((record['units'][1]['reasons'], record['units'][1]['dedup_key']), ([], None))
+        self.assertEqual(holds, [{'unit': None, 'code': 'EVALUATION_DEADLINE'}])
+
+    def test_the_deadline_and_the_longest_read_in_flight_end_inside_the_step_of_the_workflow(self):
+        text = (ROOT / '.github/workflows/cycle-schedule.yml').read_text(encoding='utf-8')
+        minutes = int(re.search(r'name: Evaluate the schedule\n\s+timeout-minutes: ([0-9]+)', text)[1])
+        passed = int(re.search(r'--deadline-seconds ([0-9]+)', text)[1])
+        low, high = schedule.BOUNDS['deadline_seconds']
+        self.assertTrue(low <= passed <= high)
+        self.assertLessEqual(passed, schedule.DEFAULT_DEADLINE_SECONDS)
+        self.assertEqual(schedule.OVERSHOOT_SECONDS, max(schedule.catalog_unit.CLI_TIMEOUT, schedule.adapter.CLIENT_TIMEOUT * 2))
+        self.assertLess(high + schedule.OVERSHOOT_SECONDS + 60, minutes * 60)     # a minute to write the record, at least
+        self.assertLess(passed + schedule.OVERSHOOT_SECONDS + 60, minutes * 60)
+
+    def test_an_error_nothing_caught_is_the_record_UNEXPECTED_ERROR_printed_and_exit_3(self):
+        def boom(self_):
+            raise ZeroDivisionError('a defect in the evaluation')
+        for name, replacement in (('run', boom), ('_verdict', staticmethod(lambda *args: 1 / 0))):
+            with self.subTest(patched=name), tempfile.TemporaryDirectory() as folder, \
+                    unittest.mock.patch.object(schedule.Evaluation, name, replacement):
+                code, out, err, record = self.run_main(folder, Sim(), Clock())
+                self.assertEqual(code, 3)
+                self.assertIn('Traceback', err)                          # the error is not swallowed: it is in the log ...
+                self.assertIn('::error::unexpected error in the evaluation: ZeroDivisionError', err)
+                self.assertEqual(record['gates']['stop'], {'state': 'HOLD', 'code': 'UNEXPECTED_ERROR', 'error': 'ZeroDivisionError'})
+                self.assertEqual(record['verdict']['decision'], 'HOLD')   # ... and the record says so
+                self.assertEqual(record['verdict']['indeterminate'], [{'unit': None, 'code': 'UNEXPECTED_ERROR'}])
+                self.assertEqual(record['units'], [])
+                self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+                self.assertNotIn('a defect in the evaluation', adapter.canonical(record))   # only the type, never the text
+
+    def test_an_error_that_builds_the_evaluation_is_a_record_too(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                unittest.mock.patch.object(schedule.Evaluation, '__init__', side_effect=RuntimeError('no init')):
+            code, _, err, record = self.run_main(folder, Sim(), Clock())
+        self.assertEqual((code, record['gates']['stop']['error']), (3, 'RuntimeError'))
+        self.assertIn('Traceback', err)
+
+
+class BaselineTests(unittest.TestCase):
+    """BASELINE_EXPIRED is not NO_BASELINE, and the age of the baseline is in the record (#239 cut 3c-1b, item 3)."""
+
+    DAY = 86400
+
+    @staticmethod
+    def expired_sim(age_days, unit_run=45295882505, **flags):
+        """The real COMPLETE resume 45295882505 of python3-13 as the listing shows it ``age_days`` after its creation, its
+        record artifact expired (the real artifacts of this repository expire 90 days after creation)."""
+        sim = Sim().only(unit_run)
+        sim.cycle[0]['created_at'] = stamp(NOW - age_days * BaselineTests.DAY)
+        name = f'cycle-dev-record-r{unit_run}-a1'
+        sim.artifacts[unit_run] = [{'id': 14876691056, 'name': name, 'expired': True, 'created_at': sim.cycle[0]['created_at'],
+                                    'expires_at': stamp(NOW - (age_days - 90) * BaselineTests.DAY), **flags}]
+        return sim
+
+    def test_an_expired_record_of_the_newest_cycle_is_BASELINE_EXPIRED_with_its_age_and_not_NO_BASELINE(self):
+        decided = decide(self.expired_sim(91))
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'BASELINE_EXPIRED'))
+        self.assertEqual(decided['data'], {
+            'run': 45295882505, 'baseline_age_days': 91, 'retention_days': 90, 'run_conclusion': 'success',
+            'reason': 'the record of the newest cycle of the unit expired; no readable baseline is left'})
+        self.assertEqual(decided['baseline_age_days'], 91)
+        self.assertIsNone(decided['dedup_key'])
+        self.assertEqual(decided['reasons'], [])
+
+    def test_a_unit_that_never_had_a_cycle_listed_is_NO_BASELINE_and_has_no_age(self):
+        decided = decide(Sim(), 'go1-26')
+        self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))
+        self.assertNotIn('baseline_age_days', decided)
+        self.assertIn('no cycle of the unit was ever listed', decided['data']['reason'])
+        self.assertNotEqual(decided['code'], decide(self.expired_sim(91))['code'])
+
+    def test_both_are_structural_never_eligible_never_no_change_and_the_run_is_green(self):
+        for unit, sim in (('python3-13', self.expired_sim(100)), ('go1-26', Sim())):
+            with self.subTest(unit=unit):
+                record = evaluate(sim, (unit,))
+                self.assertEqual(unit_of(record, unit)['decision'], 'HOLD')
+                self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+                self.assertEqual(record['verdict']['eligible'], [])
+                self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(evaluate(self.expired_sim(100))['verdict']['structural'],
+                         [{'unit': 'python3-13', 'code': 'BASELINE_EXPIRED'}])
+
+    def test_an_expired_record_is_never_read_and_never_decides_a_change(self):
+        sim = self.expired_sim(95)
+        evaluate(sim)
+        self.assertFalse([call for call in sim.calls if call[1].endswith('/zip')])     # the expired artifact is not downloaded
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.artifacts[45295882505] = [{'id': 1, 'name': 'cycle-dev-record-r45295882505-a1', 'expired': True}]
+        self.assertEqual(unit_of(evaluate(sim, sha=NEW))['code'], 'BASELINE_EXPIRED')   # a changed recipe is not ELIGIBLE either
+
+    def test_only_a_listed_and_expired_artifact_is_an_expired_baseline_anything_else_is_undetermined(self):
+        name = 'cycle-dev-record-r45295882505-a1'
+        live = {'id': 1, 'name': name, 'expired': False}
+        dead = {'id': 2, 'name': name, 'expired': True}
+        for label, rows in (('no artifact at all', []), ('two with the name, one expired', [live, dead]),
+                            ('two expired', [dead, dict(dead, id=3)]), ('another name only', [dict(dead, name='other')]),
+                            ('expired is not a boolean', [dict(dead, expired='yes')])):
+            with self.subTest(label=label):
+                sim = Sim().only(45295882505)
+                sim.artifacts[45295882505] = rows
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'), label)
+                verdict = evaluate(sim)['verdict']
+                self.assertEqual((verdict['decision'], verdict['structural']), ('HOLD', []))
+
+    def test_an_older_expired_record_behind_a_live_complete_one_is_not_the_baseline(self):
+        sim = Sim().only(45218662124, 45295882505)         # the real COMPLETE of cut 2 (older) and of cut 3b (newest)
+        sim.artifacts[45218662124] = [{'id': 7, 'name': 'cycle-dev-record-r45218662124-a1', 'expired': True}]
+        decided = decide(sim)
+        self.assertEqual((decided['decision'], decided['baseline']['run_id']), ('NO_CHANGE', 45295882505))
+
+    def test_the_age_of_a_baseline_that_can_still_be_read_is_in_the_record_and_flagged_past_the_declared_maximum(self):
+        for age, aging in ((1, False), (79, False), (80, False), (81, True), (89, True)):
+            with self.subTest(age=age):
+                sim = Sim().only(45295882505)
+                sim.cycle[0]['created_at'] = stamp(NOW - age * self.DAY - 3600)
+                decided = decide(sim)
+                self.assertEqual((decided['decision'], decided['baseline_age_days'], decided['baseline_aging']),
+                                 ('NO_CHANGE', age, aging))
+        self.assertEqual(schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, 80)
+        self.assertLess(schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, schedule.RETENTION_DAYS)
+        self.assertEqual(schedule.BOUNDS['max_baseline_age_days'], (1, 89))
+
+    def test_the_declared_maximum_is_a_parameter(self):
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - 12 * self.DAY)
+        self.assertFalse(decide(sim)['baseline_aging'])
+        ev = evaluation(sim, params={'max_baseline_age_days': 10})
+        ev.catalog = list(CATALOG)
+        self.assertTrue(ev.decide('python3-13')['baseline_aging'])
+
+    def test_an_aging_baseline_is_named_in_the_verdict_and_in_a_warning_and_changes_nothing_else(self):
+        sim = Sim().only(45295882505)
+        sim.cycle[0]['created_at'] = stamp(NOW - 85 * self.DAY)
+        record = evaluate(sim)
+        self.assertEqual(record['verdict']['baselines_aging'], [{'unit': 'python3-13', 'baseline_age_days': 85}])
+        self.assertEqual((record['verdict']['decision'], unit_of(record)['decision']), ('NO_CHANGE', 'NO_CHANGE'))
+        self.assertEqual(evaluate(Sim())['verdict']['baselines_aging'], [])
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+                                 environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+        self.assertEqual((code, err.getvalue()), (0, ''))
+        self.assertIn('::warning::baseline older than 80 days (the record expires at 90): python3-13 85d', out.getvalue())
+
+    def test_the_maximum_has_bounds_and_is_in_the_parameters_of_the_record(self):
+        for value in ('0', '90', '-1'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(schedule.main(NoWriteTests.arguments(self, folder, '--max-baseline-age-days', value, mode='evaluate',
+                                                                      sha=HEAD, units=''),
+                                               environ=ENVIRON, reader=Sim(), fetcher=Sim(), ask=ask, clock=lambda: NOW), 2)
+                self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(evaluate(Sim())['parameters']['max_baseline_age_days'], 80)
+
+    def test_the_real_artifact_rows_expire_ninety_days_after_creation(self):
+        created = calendar.timegm(time.strptime('2026-11-24T00:03:33', '%Y-%m-%dT%H:%M:%S'))
+        expires = calendar.timegm(time.strptime('2027-02-22T00:03:33', '%Y-%m-%dT%H:%M:%S'))   # artifact 14876691056 of run 45293993948
+        self.assertEqual((expires - created) // self.DAY, schedule.RETENTION_DAYS)
 
 
 class RecordTests(unittest.TestCase):
@@ -1193,8 +1659,10 @@ class RecordTests(unittest.TestCase):
         sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
         mixed = evaluate(sim, ('python3-13', 'go1-26'), sha=NEW)
         self.assertEqual({item['unit']: item['decision'] for item in mixed['units']}, {'python3-13': 'ELIGIBLE', 'go1-26': 'HOLD'})
-        self.assertEqual(mixed['verdict']['decision'], 'HOLD')
+        self.assertEqual(mixed['verdict']['decision'], 'ELIGIBLE')   # go1-26 is a known structural block (3c-1b)
         self.assertEqual(mixed['verdict']['counts'], {'NO_CHANGE': 0, 'ELIGIBLE': 1, 'HOLD': 1})
+        unknown = evaluate(sim, ('python3-13', 'no-such-unit'), sha=NEW)   # a HOLD that is not structural is the worst
+        self.assertEqual(unknown['verdict']['decision'], 'HOLD')
         self.assertEqual(evaluate(sim, ('python3-13',), sha=NEW)['verdict']['decision'], 'ELIGIBLE')
         self.assertEqual(evaluate(Sim(), ('python3-13',))['verdict']['decision'], 'NO_CHANGE')
 
