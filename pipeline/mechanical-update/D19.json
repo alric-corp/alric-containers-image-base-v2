@@ -27,6 +27,19 @@
     "build_tests/",
     "docs/"
   ],
+  "contract": {
+    "name": "factory-recipe-generator-d19-v2",
+    "generator_versions": [
+      "1.1.0"
+    ],
+    "family": "nodejs",
+    "units": {
+      "nodejs22": "22",
+      "nodejs24": "24"
+    },
+    "recipe": "pipeline/melange/image-base-nodejs-{major}.yaml",
+    "release_dir": "pipeline/release/nodejs{major}/v{version}/"
+  },
   "paths": {
     "pipeline/melange/image-base-nodejs-{major}.yaml": {
       "units": {

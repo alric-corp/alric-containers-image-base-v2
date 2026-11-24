@@ -38,7 +38,7 @@ KINDS = {
 }
 ARCH_OF_URI = (('-linux-x64.tar.xz', 'x86_64'), ('-linux-arm64.tar.xz', 'aarch64'))
 POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'required_checks_app', 'authors',
-               'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'paths'}
+               'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'contract', 'paths'}
 CHANGE_CLASS = 'version_update'
 # CR, VT, FF, FS, GS, RS, NEL, LS and PS also end a line for str.splitlines and for some YAML readers.
 FOREIGN_TERMINATORS = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
@@ -96,6 +96,16 @@ def load_policy(raw):
           and policy['paths'])
     if not ok:
         raise Hold('POLICY_INVALID', 'política fora do contrato')
+    spec = policy['contract']
+    if (not isinstance(spec, dict) or set(spec) != {'name', 'generator_versions', 'family', 'units', 'recipe', 'release_dir'}
+            or spec['name'] != 'factory-recipe-generator-d19-v2' or not isinstance(spec['generator_versions'], list)
+            or not spec['generator_versions'] or not all(isinstance(v, str) and VERSION.fullmatch(v) for v in spec['generator_versions'])
+            or not isinstance(spec['family'], str) or not isinstance(spec['units'], dict) or not spec['units']
+            or not all(isinstance(u, str) and isinstance(m, str) and m.isdigit() for u, m in spec['units'].items())
+            or spec['recipe'].count('{major}') != 1 or spec['release_dir'].count('{major}') != 1
+            or spec['release_dir'].count('{version}') != 1 or not spec['release_dir'].endswith('/')
+            or any(spec[k].startswith(p) for k in ('recipe', 'release_dir') for p in policy['forbidden_prefixes'] if p != 'pipeline/release/')):
+        raise Hold('POLICY_INVALID', 'contrato do gerador fora do contrato da política')
     expanded = {}
     for template, rule in policy['paths'].items():
         if (not isinstance(rule, dict) or set(rule) != {'units', 'parser', 'hosts', 'kinds'}

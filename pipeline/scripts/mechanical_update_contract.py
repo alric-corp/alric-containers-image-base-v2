@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Consome o contrato ``factory-recipe-generator-d19-v2`` do gerador (#255) para o PR mecânico (#218, corte 2).
+
+O gerador (``pipeline/recipe_generator``, da OP 3) produz, a partir de um commit de confiança e da árvore
+candidata, os arquivos exatos de uma atualização. Este módulo não o executa nem o reimplementa: lê o JSON que
+ele imprime, confere o formato fechado e devolve o que o verificador precisa, sem importar nada do gerador.
+
+O que este módulo garante: o contrato é do esquema 2, de uma versão do gerador que a política aceita, diz
+``ELIGIBLE`` com todos os gates do gerador em ``PASS``, foi produzido para o commit de confiança que o chamador
+observou na API (a base protegida), e cada ``artifacts[].sha256`` é o SHA-256 do próprio ``content``. Devolve o
+conjunto exato de caminhos e SHA-256 que o PR deve ter: os artefatos, mais o manifesto e a assinatura, que o
+``release_lock`` fixa por SHA-256. A comparação usa só ``artifacts[].sha256`` e ``release_lock``, nunca o
+``provenance_sha256`` (ele inclui as versões do GnuPG do ambiente).
+
+O que não garante: que o gerador rodou a partir do código confiável (é do workflow), que a assinatura é válida (é
+do gerador) e que os gates a jusante passaram: ``downstream_gates_required`` segue pendente (TRUST, SCAN,
+``D41_VERDICT``, ``BINARY_HASHES``, ``BUILD_FETCH``) e ``ELIGIBLE`` não os cumpre.
+"""
+import hashlib
+import re
+
+from mechanical_update_eligibility import Hold, strict_json
+
+CONTRACT = 'factory-recipe-generator-d19-v2'
+SHA256 = re.compile(r'[0-9a-f]{64}')
+SHA1 = re.compile(r'[0-9a-f]{40}')
+TOP_KEYS = {'schema_version', 'contract', 'generator_version', 'family', 'unit', 'upstream_version',
+            'd21_window_independent', 'trust_commit', 'candidate_tree_checked', 'eligibility', 'template_identity',
+            'artifacts', 'release_lock', 'provenance_report', 'pins_verification'}
+ELIGIBILITY_KEYS = {'status', 'eligible', 'reason_code', 'gates', 'gates_verified', 'downstream_gates_required'}
+ARTIFACT_KEYS = {'path', 'kind', 'sha256', 'bytes', 'content'}
+LOCK_KEYS = {'apko_yaml_sha256', 'architectures', 'coverage_assessment_sha256', 'epoch', 'family',
+             'generator_version', 'manifest_sha256', 'melange_yaml_sha256', 'package_name', 'pins_sha256',
+             'schema_version', 'signature_sha256', 'signer_fingerprint', 'template_identity', 'trust_commit', 'unit',
+             'upstream_version', 'lock_sha256', 'pins_text'}
+ARCH_KEYS = {'melange_arch', 'platform', 'tarball_name', 'download_url', 'tarball_sha256', 'binary_sha256'}
+DOWNSTREAM = {'BINARY_HASHES', 'BUILD_FETCH', 'D41_VERDICT', 'SCAN', 'TRUST'}
+VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+KINDS_ALLOWED = {'melange_recipe', 'release_pins'}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse(raw):
+    contract = strict_json(raw, 'contrato')
+    if not isinstance(contract, dict) or set(contract) != TOP_KEYS:
+        raise Hold('CONTRACT_INVALID', 'o contrato não tem os campos exatos do esquema 2')
+    return contract
+
+
+def check(contract, *, spec, trust_commit):
+    """Validate the contract for one unit against the policy ``spec`` and the trust commit observed on the API."""
+    if (contract['contract'] != CONTRACT or contract['schema_version'] != 2
+            or contract['generator_version'] not in spec['generator_versions']):
+        raise Hold('CONTRACT_VERSION_NOT_ACCEPTED', f'{contract["contract"]} {contract["schema_version"]} {contract["generator_version"]}')
+    if not isinstance(trust_commit, str) or not SHA1.fullmatch(trust_commit) or contract['trust_commit'] != trust_commit:
+        raise Hold('TRUST_COMMIT_MISMATCH', 'o contrato não foi produzido para a base protegida observada')
+    if contract['candidate_tree_checked'] is not True or contract['d21_window_independent'] is not True:
+        raise Hold('CONTRACT_NOT_CHECKED', 'árvore candidata não conferida ou janela D21 não independente')
+    unit = contract['unit']
+    if unit not in spec['units'] or contract['family'] != spec['family']:
+        raise Hold('UNIT_NOT_ACCEPTED', str(unit))
+    version = contract['upstream_version']
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise Hold('CONTRACT_INVALID', 'versão fora do formato')
+    el = contract['eligibility']
+    if not isinstance(el, dict) or set(el) != ELIGIBILITY_KEYS:
+        raise Hold('CONTRACT_INVALID', 'eligibility fora do esquema')
+    if el['status'] != 'ELIGIBLE' or el['eligible'] is not True or el['reason_code'] != 'ELIGIBLE':
+        raise Hold('GENERATOR_NOT_ELIGIBLE', f'{el.get("status")} {el.get("reason_code")}')
+    gates, verified = el['gates'], el['gates_verified']
+    if (not isinstance(gates, dict) or not isinstance(verified, dict) or set(gates) != set(verified)
+            or not all(g in ('PASS', 'REQUIRED_DOWNSTREAM') for g in gates.values())
+            or any((gates[g] == 'PASS') is not (verified[g] is True) for g in gates)):
+        raise Hold('GATES_INCOHERENT', 'os gates do gerador não fecham com gates_verified')
+    pending = el['downstream_gates_required']
+    if (not isinstance(pending, list) or set(pending) != DOWNSTREAM or len(pending) != len(DOWNSTREAM)
+            or {g for g, v in gates.items() if v == 'REQUIRED_DOWNSTREAM'} != DOWNSTREAM):
+        raise Hold('DOWNSTREAM_GATES_CHANGED', 'os gates a jusante exigidos não são os esperados')
+    lock = contract['release_lock']
+    if not isinstance(lock, dict) or set(lock) != LOCK_KEYS:
+        raise Hold('CONTRACT_INVALID', 'release_lock fora do esquema')
+    for key in ('lock_sha256', 'manifest_sha256', 'signature_sha256', 'pins_sha256', 'melange_yaml_sha256'):
+        if not isinstance(lock[key], str) or not SHA256.fullmatch(lock[key]):
+            raise Hold('CONTRACT_INVALID', f'release_lock.{key}')
+    if (lock['trust_commit'] != trust_commit or lock['unit'] != unit or lock['upstream_version'] != version
+            or lock['family'] != contract['family'] or lock['generator_version'] != contract['generator_version']
+            or lock['template_identity'] != contract['template_identity']):
+        raise Hold('LOCK_MISMATCH', 'o release_lock descreve outra unidade, versão, base ou gerador')
+    archs = lock['architectures']
+    if not isinstance(archs, dict) or set(archs) != {'amd64', 'arm64'}:
+        raise Hold('CONTRACT_INVALID', 'release_lock.architectures')
+    for arch in archs.values():
+        if (not isinstance(arch, dict) or set(arch) != ARCH_KEYS
+                or not all(isinstance(arch[k], str) and SHA256.fullmatch(arch[k]) for k in ('tarball_sha256', 'binary_sha256'))):
+            raise Hold('CONTRACT_INVALID', 'release_lock.architectures')
+    if {a['melange_arch'] for a in archs.values()} != {'x86_64', 'aarch64'}:
+        raise Hold('CONTRACT_INVALID', 'arquiteturas do lock repetidas ou ausentes')
+    artifacts = contract['artifacts']
+    if not isinstance(artifacts, list) or not artifacts:
+        raise Hold('CONTRACT_INVALID', 'artifacts vazio')
+    files = {}
+    for art in artifacts:
+        if not isinstance(art, dict) or set(art) != ARTIFACT_KEYS:
+            raise Hold('CONTRACT_INVALID', 'artefato fora do esquema')
+        if art['kind'] not in KINDS_ALLOWED:
+            raise Hold('ARTIFACT_KIND_NOT_ALLOWED', str(art['kind']))
+        content = art['content']
+        if (not isinstance(content, str) or not isinstance(art['path'], str) or art['path'] in files
+                or sha256(content.encode('utf-8')) != art['sha256'] or art['bytes'] != len(content.encode('utf-8'))):
+            raise Hold('ARTIFACT_HASH_MISMATCH', str(art['path']))
+        files[art['path']] = (art['kind'], art['sha256'])
+    recipe_paths = [p for p, (kind, _) in files.items() if kind == 'melange_recipe']
+    pins_paths = [p for p, (kind, _) in files.items() if kind == 'release_pins']
+    major = spec['units'][unit]
+    release_dir = spec['release_dir'].replace('{major}', major).replace('{version}', version)
+    if recipe_paths != [spec['recipe'].replace('{major}', major)] or pins_paths != [release_dir + 'PINS']:
+        raise Hold('ARTIFACT_PATH_NOT_ALLOWED', 'os caminhos não são os padrões exatos da política')
+    if files[recipe_paths[0]][1] != lock['melange_yaml_sha256'] or files[pins_paths[0]][1] != lock['pins_sha256']:
+        raise Hold('LOCK_MISMATCH', 'o release_lock não fixa os mesmos bytes dos artefatos')
+    expected = {path: sha for path, (_, sha) in files.items()}
+    expected[release_dir + 'SHASUMS256.txt'] = lock['manifest_sha256']
+    expected[release_dir + 'SHASUMS256.txt.sig'] = lock['signature_sha256']
+    return {'unit': unit, 'version': version, 'files': expected, 'lock_sha256': lock['lock_sha256'],
+            'recipe': recipe_paths[0], 'release_dir': release_dir, 'architectures': archs}
+
+
+def evidence_from(contract, checked):
+    """The origin evidence the verifier compares the PR with, taken from the lock and nothing else."""
+    archs = {a['melange_arch']: a for a in checked['architectures'].values()}
+    return {'tarball_sha256': {k: archs[k]['tarball_sha256'] for k in ('x86_64', 'aarch64')},
+            'binary_sha256': {k: archs[k]['binary_sha256'] for k in ('x86_64', 'aarch64')}}
