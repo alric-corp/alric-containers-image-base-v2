@@ -9,7 +9,7 @@
 | Autoria | Claude Code, designado implementador desta rodada pelo owner em 2026-11-01. Às 21:11Z o Issue #56 não tinha IMPLEMENTATION_REQUEST; a base e a branch foram escolhidas pelo implementador e aguardam confirmação do Conductor |
 | Revisão | Codex, REVIEW_RESULT no SHA exato; aceite e decisões são do owner |
 | Escopo de arquivos | só este documento, novo. Nenhum contrato, política, Terraform ou código muda |
-| Emenda 2026-11-24 | **§14 novo** e notas "superado por §14" nas fichas RT-14 a RT-17, no §6, no EM-07, nos RD-02, RD-06, RD-07 e RD-08 e nas premissas PR-03 e PR-04. O documento segue como a proposta de 2026-11-01; as decisões do Owner RD-02(b), RD-06(b), RD-07(a) e RD-08(a) estão no §14 (#41, comentário 7122082119). O prazo de 90 dias é **PROPOSTA, NÃO APROVADA**; fail-closed até a confirmação do Owner |
+| Emenda 2026-11-24 | **§14 novo** e notas "superado por §14" nas fichas RT-14 a RT-17, no §6, no EM-07, nos RD-02, RD-06, RD-07 e RD-08 e nas premissas PR-03 e PR-04. O documento segue como a proposta de 2026-11-01; as decisões do Owner RD-02(b), RD-06(b), RD-07(a) e RD-08(a) estão no §14 (#41, comentário 7122082119). O prazo de 90 dias foi **aprovado pelo Owner em 2026-11-24 (D59)**; a expiração segue fail-closed até os mecanismos estarem provados |
 
 ## 0. Como ler
 
@@ -358,7 +358,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
   - os do RT-01 na extensão HOM da CL-10;
   - com Object Lock, read-back `GetObjectLockConfiguration` igual ao decidido;
   - teste hospedado da interação com `If-None-Match` e com a regra RQ-02 antes do aceite.
-- **Emenda 2026-11-24 (superado por §14).** A regra "sem expiração" e o "Object Lock decidido antes da criação" desta ficha estão superados para HOM: RD-02(b) decide lifecycle e expiração automática (prazo de 90 dias em PROPOSTA, NÃO APROVADA; fail-closed até a confirmação do Owner), com veto `FAILED`, `op_id` e registros das três releases preservados (CL-10 §14); RD-07(a) desabilita o Object Lock para sempre, e o teste hospedado do Object Lock desta ficha fica sem objeto.
+- **Emenda 2026-11-24 (superado por §14).** A regra "sem expiração" e o "Object Lock decidido antes da criação" desta ficha estão superados para HOM: RD-02(b) decide lifecycle e expiração automática (prazo de 90 dias aprovado pelo Owner em 2026-11-24, D59; fail-closed até os mecanismos estarem provados), com veto `FAILED`, `op_id` e registros das três releases preservados (CL-10 §14); RD-07(a) desabilita o Object Lock para sempre, e o teste hospedado do Object Lock desta ficha fica sem objeto.
 
 #### RT-15 — HOM, C2, estado V2 e estado do Terraform HOM
 
@@ -554,7 +554,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Recomendação:** (a). O recovery HOM é o único rollback ({RM:120}).
 - **Bloqueia:** extensão HOM da CL-10 (KI-26).
 - **Origem:** DEC-13; M3-13.
-- **Decisão registrada em 2026-11-24 (superado por §14):** opção (b), com prazo de 90 dias como **PROPOSTA TÉCNICA, NÃO APROVADA**, sujeita à confirmação final do Owner; fail-closed até lá. A recomendação (a) acima foi revogada pelo Owner. Opções e recomendação anteriores ficam como escritas.
+- **Decisão registrada em 2026-11-24 (superado por §14):** opção (b), com prazo de 90 dias **aprovado pelo Owner em 2026-11-24 (D59)**; a expiração segue fail-closed até os mecanismos estarem provados. A recomendação (a) acima foi revogada pelo Owner. Opções e recomendação anteriores ficam como escritas.
 
 #### RD-03 — Versões não correntes do estado V2, por ambiente
 
@@ -760,12 +760,12 @@ Esta seção **acrescenta**. O documento continua sendo a proposta de 2026-11-01
 
 | Decisão | Estado | O que decidiu | Supera |
 | --- | --- | --- | --- |
-| RD-02(b) | existência decidida; **prazo de 90 dias: PROPOSTA TÉCNICA, NÃO APROVADA, sujeita à confirmação final do Owner** | revoga a recomendação de manter indefinidamente; HOM terá lifecycle e expiração automática dos recibos, evidências, aprovações e planos de cópia; preserva os registros das três releases mantidas; exclui o estado corrente, a promotion-lock e o Terraform State; considera versões não correntes e delete markers; preserva o veto `FAILED`, a identidade operacional e a não reutilização de `op_id` por contrato adequado à retenção limitada | recomendação (a) do RD-02; RT-14 |
+| RD-02(b) | decidida e confirmada na D59; **prazo de 90 dias aprovado pelo Owner em 2026-11-24** | revoga a recomendação de manter indefinidamente; HOM terá lifecycle e expiração automática dos recibos, evidências, aprovações e planos de cópia; preserva os registros das três releases mantidas; exclui o estado corrente, a promotion-lock e o Terraform State; considera versões não correntes e delete markers; preserva o veto `FAILED`, a identidade operacional e a não reutilização de `op_id` por contrato adequado à retenção limitada | recomendação (a) do RD-02; RT-14 |
 | RD-06(b) | decidida | três últimas imagens promovidas por repositório `image-base-*` (uma `stable`, duas anteriores), expiração automática das excedentes, closure inteira preservada; proíbe `countNumber=3` ingênuo; publicação por digest e autoridade da `stable` preservadas | recomendação (a) do RD-06; RT-16, RT-17; item 7 do §6.1 como proibição sem condição |
 | RD-07(a) | decidida | Object Lock definitivamente desabilitado em HOM: sem GOVERNANCE, sem COMPLIANCE, sem trabalho futuro | opções (b) e (c) do RD-07; PR-03 e PR-04; a frase "rever para HOM" |
 | RD-08(a) | decidida (mantida) | S3 SSE-S3 e ECR `AES256`; nenhuma chave, alias, grant ou dependência IAM de KMS | opção (b) do RD-08 |
 
-**Enquanto a confirmação do prazo de 90 dias não estiver registrada, o comportamento é fail-closed: nenhuma expiração é habilitada.** Nenhum texto desta proposta ou das emendas trata os 90 dias como aprovados.
+**Os 90 dias estão aprovados (D59, #36, comentário 7131656216, item 4). O comportamento continua fail-closed: nenhuma expiração é habilitada até os mecanismos R-1 a R-3 e C-1 a C-7 existirem e estarem provados.** A D59 confirma a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a) e manda "preservar evidências das releases retidas, identidade operacional, vetos e estado corrente"; por isso `v2/HOM/releases/` fica fora da lifecycle.
 
 ### 14.2 Onde cada ponto do Codex ficou
 
@@ -788,4 +788,4 @@ O contrato fixa o requisito e a aceitação. **Mecanismo a definir pela implemen
 
 ### 14.4 O que a emenda não faz
 
-Não aplica, não cria recurso, não muda permissão, não habilita lifecycle, não apaga imagem nem registro, não ativa workflow HOM, e não confirma o prazo de 90 dias.
+Não aplica, não cria recurso, não muda permissão, não habilita lifecycle, não apaga imagem nem registro, não ativa workflow HOM, e não substitui a prova dos mecanismos: a expiração dos 90 dias aprovados segue fail-closed.

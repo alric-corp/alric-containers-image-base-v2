@@ -17,7 +17,7 @@ KI-25 (#40). As citações resolvem por objeto Git nesse SHA.
 
 **Emenda de 2026-11-24 (HOM).** O §9 novo acrescenta a janela de recovery de HOM (três
 releases por repositório, RD-06(b)) e os requisitos de retenção que o recovery exige
-(RD-02(b), prazo de 90 dias em PROPOSTA, NÃO APROVADA). Onde o texto abaixo diz que a
+(RD-02(b), prazo de 90 dias aprovado pelo Owner em 2026-11-24, D59, com a expiração fail-closed até os mecanismos estarem provados). Onde o texto abaixo diz que a
 janela de recovery ainda será fixada pela KI-28, ou supõe que o recibo existe para
 sempre, está **superado por §9**; o texto anterior fica como escrito.
 
@@ -383,7 +383,7 @@ Codex e decidido pelo owner.
 | — | Revisor humano em HOM (D8/DEC-16), pré-condição de HOM/recovery | pendente | KI-25 §4.1/§4.2; roadmap R3 |
 | — | Identidade, role, janela e executor do recovery | pendência nominal (fora desta entrega; KI-31 = `RECOVER` indisponível) | Issue #43; pedido |
 | RD-06(b) | Janela de recovery de HOM: três releases por repositório | **decidida** pelo Owner em 2026-11-24 `[OWNER]` | #41, 7122082119; §9.1 |
-| RD-02(b) | Prazo de 90 dias dos registros S3 de HOM | **PROPOSTA, NÃO APROVADA**; fail-closed até a confirmação do Owner `[P]` | #41, 7122082119; §9.1 |
+| RD-02(b) | Prazo de 90 dias dos registros S3 de HOM | **aprovado pelo Owner em 2026-11-24 (D59)** `[OWNER]`; expiração fail-closed até os mecanismos do §9 estarem provados | #41, 7122082119; #36, 7131656216; §9.1 |
 
 Converter qualquer linha acima em aceite **não** é objeto desta análise (Issue #43
 §7, critério 3; §10, "Aceite de uma futura entrega não foi concedido"). A DEC-17
@@ -497,7 +497,7 @@ Esta seção **acrescenta**. Nenhum texto anterior foi apagado. As marcas são a
 
 A janela é de **três releases por repositório**: a que tem a tag `stable` e as duas promovidas com sucesso imediatamente anteriores (RD-06(b)). Isso **supera** as frases deste documento e da KI-41 (RT-16) que deixavam a janela para a KI-28 fixar. A garantia do Owner é "recovery dentro da janela de retenção aprovada": fora da janela, o recovery é **recusado com causa nomeada**, nunca reconstruído em silêncio (LC-38 já bloqueia bytes expirados).
 
-O prazo de **90 dias** dos registros S3 é **PROPOSTA TÉCNICA, NÃO APROVADA**, sujeita à confirmação final do Owner `[P]`. Até a confirmação, nenhuma expiração é habilitada (fail-closed), e a janela de três releases vale como requisito sem depender dele.
+O prazo de **90 dias** dos registros S3 foi **aprovado pelo Owner em 2026-11-24 (D59)** `[OWNER]`, que também confirmou a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a). A expiração continua **fail-closed**: nenhuma expiração é habilitada até os mecanismos que preservam `op_id`, veto `FAILED`, registros das releases retidas e closure OCI (§9.2 a §9.4) existirem e estarem provados. A janela de três releases vale como requisito sem depender do prazo.
 
 ### 9.2 `op_id` e veto `FAILED` têm de ser duráveis `[OWNER]` (requisito) / mecanismo em aberto
 
