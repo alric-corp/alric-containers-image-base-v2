@@ -483,19 +483,21 @@ class UnitHoldTests(unittest.TestCase):
         self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
         self.assertEqual(unit_of(record)['decision'], 'HOLD')
 
-    def test_a_catalog_that_fails_after_the_first_answer_stops_the_evaluation_too(self):
-        calls = []
+    def test_a_catalog_that_fails_at_the_first_or_after_the_first_answer_stops_the_evaluation(self):
+        for label, fails in (('first answer', lambda number: number == 1), ('after the first', lambda number: number > 1)):
+            with self.subTest(label=label):
+                calls = []
 
-        def once(arguments):
-            calls.append(arguments[0])
-            if len(calls) > 1:
-                raise schedule.catalog_unit.Refused('the CLI could not be run')
-            return ask(arguments)
-        sim = Sim()
-        record = evaluate(sim, ('python3-13',), ask_=once)
-        self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
-        self.assertEqual(unit_of(record)['decision'], 'HOLD')
-        self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
+                def once(arguments, fails=fails, calls=calls):
+                    calls.append(arguments[0])
+                    if fails(len(calls)):
+                        raise schedule.catalog_unit.Refused('the CLI could not be run')
+                    return ask(arguments)
+                sim = Sim()
+                record = evaluate(sim, ('python3-13',), ask_=once)
+                self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
+                self.assertEqual(unit_of(record)['decision'], 'HOLD')
+                self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
 
     def test_a_catalog_whose_list_and_validate_disagree_stops_the_evaluation(self):
         def disagree(arguments):
