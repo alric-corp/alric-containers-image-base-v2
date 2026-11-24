@@ -62,3 +62,11 @@ Fontes reais do defeito do #215 (comentário 7032861798), lidas em 2026-11-20 pe
 | `subpacotes-java-amostra.json` | `sbom`: os pacotes com purl apk de cada SBOM, só os campos que o detector lê (`SPDXID`, `name`, `versionInfo`, `externalRefs`); `trivy`: o cabeçalho e as `Vulnerabilities` de cada resultado; `secdb`: só as origens dos APKs, com as correções intactas |
 | `APKINDEX-subpacotes-x86_64.tar.gz`, `APKINDEX-subpacotes-aarch64.tar.gz` | Os registros reais do índice (texto e ordem originais) dos APKs de todas as fixtures de SBOM do monitor (as versões instaladas e a mais nova de cada nome), no layout do índice do Wolfi, assinados por `openssl dgst -sha256 -sign` com uma chave descartável de 2048 bits (`.SIGN.RSA256.chave-teste-sub.rsa.pub`) |
 | `chave-teste-sub.rsa.pub` | A metade pública da chave descartável |
+
+### Registros CVE do #215 (severidade oficial, D21-R1)
+
+| Arquivo | O que é |
+| --- | --- |
+| `cve5-amostra.json` | Os 92 registros CVE (CVE JSON 5) dos ids que as outras fixtures citam (os relatórios do Trivy de `feed-vigente-amostra.json` e de `subpacotes-java-amostra.json`, e as entradas do secdb de `dotnet-10`, `go-1.25`, `openjdk-21` e `openjdk-25`), lidos por GET na CVE Services API do cve.org em 2026-11-24. Cada registro está cortado ao que `severidade.ler` lê (`dataType`, `cveMetadata` e, na CNA e em cada container ADP, `providerMetadata` e `metrics`); `fonte` guarda a URL, o instante do GET e o SHA-256 do corpo **inteiro** como servido. Os corpos brutos ficam no pacote de entrega (`scripts/montar_fixture_cve5.py`) |
+
+Os instantes de captura desses registros (24/11) são posteriores aos instantes fixos dos testes antigos (19/11 e 20/11): onde um teste passa pelo carregador, que exige captura dentro de 24 horas, o manifesto do teste coloca o instante dentro da janela do teste; o conteúdo é o lido.

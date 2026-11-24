@@ -7,6 +7,7 @@ With them, the runtime members showed no finding while the secdb of the origin h
 above the installed version. The synthetic cases pin each edge and each refusal; nothing reaches the network.
 """
 import copy
+import datetime
 import hashlib
 import json
 import unittest
@@ -14,7 +15,7 @@ import unittest
 from tools.wolfi_monitor import apkindex, sbom_dono, subpacotes
 from tools.wolfi_monitor import detecta_diaria as dd
 from tools.wolfi_monitor.tests import read_fixture
-from tools.wolfi_monitor.tests.test_detecta_diaria import FEED, JAVA_MONITOR
+from tools.wolfi_monitor.tests.test_detecta_diaria import FEED, JAVA_MONITOR, OFICIAIS, TodasAltas
 
 REAL = json.loads(read_fixture('subpacotes-java-amostra.json'))
 CHAVE = read_fixture('chave-teste-sub.rsa.pub').decode('ascii')
@@ -327,7 +328,7 @@ class UnitTest(unittest.TestCase):
                                                                                        if not a.get('via')),
                                               p.sistema, dict(p.subpacotes, derivados=0)) for p in plataformas)
         return dd.avaliar_unidade(unidade, 'r1-a1', plataformas, real_classifier(), REAL['secdb'],
-                                  linha_do_java(unidade), MONITOR, None, AGORA)
+                                  linha_do_java(unidade), MONITOR, None, AGORA, OFICIAIS)
 
     def test_without_the_subpackages_the_runtime_looked_clean(self):
         # the defect, reproduced: nothing found; for java21 (vendor line read) the action is NENHUMA
@@ -353,6 +354,27 @@ class UnitTest(unittest.TestCase):
                     '21.0.13.0.3-r0' if unidade == 'java21' else '25.0.5.0.3-r0']})
                 self.assertEqual(resultado['subpacotes']['estado'], subpacotes.AVALIADO)
                 self.assertEqual([p['arquitetura'] for p in resultado['subpacotes']['plataformas']], list(ARQUITETURAS))
+
+    def test_the_wolfi_build_instant_of_an_installable_fix_comes_from_the_apkindex(self):
+        fonte = {'url': 'https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz', 'sha256': 'a' * 64,
+                 'obtido_em': '2026-11-20T06:21:21Z', 'assinatura': 'verificada com a chave fixada'}
+        wolfi = {arq: {'indice': INDICE[arq], 'comparador': COMPARADOR, 'fonte': fonte} for arq in ARQUITETURAS}
+        plataformas = com_tag_real(tuple(plataforma('java21', 'java21', arq) for arq in ARQUITETURAS))
+        resultado = dd.avaliar_unidade('java21', 'r1-a1', plataformas, real_classifier(), REAL['secdb'],
+                                       linha_do_java('java21'), MONITOR, None, AGORA, OFICIAIS, wolfi)
+        for arq in ARQUITETURAS:
+            registro = next(r for r in apkindex.parse_records(TEXTOS[arq])
+                            if (r['P'], r['V']) == ('openjdk-21-jre', '21.0.13.1-r0'))
+            esperado = datetime.datetime.fromtimestamp(int(registro['t']), datetime.timezone.utc)
+            for a in resultado['achados']:
+                if a['arquitetura'] == arq:
+                    self.assertEqual(a['correcao_wolfi'], {
+                        'pacote': 'openjdk-21-jre', 'versao': '21.0.13.1-r0', 'fonte': fonte,
+                        'construido_em': esperado.isoformat().replace('+00:00', 'Z')})
+        # without the indexes the datum is absent, not invented
+        sem = dd.avaliar_unidade('java21', 'r1-a1', plataformas, real_classifier(), REAL['secdb'],
+                                 linha_do_java('java21'), MONITOR, None, AGORA, OFICIAIS)
+        self.assertEqual({repr(a['correcao_wolfi']) for a in sem['achados']}, {'None'})
 
     def test_a_platform_whose_subpackages_were_not_evaluated_is_undetermined_never_clean(self):
         plataformas = tuple(dd.Plataforma(p.membro, p.arquitetura, p.sbom, (), p.sistema)
@@ -402,9 +424,42 @@ class UnitTest(unittest.TestCase):
                                        dd.linha_do_fornecedor('java', '21', vendor_de_hoje()['java'], AGORA),
                                        {'generated_at': '2026-11-19T10:39:10Z', 'mapping': {'rows': [
                                            {'name': 'openjdk-21-jre', 'version': 'x', 'architecture': 'x86_64',
-                                            'origin': 'openjdk-21', 'recipe_state': 'subpackage'}]}}, None, AGORA)
-        self.assertEqual([(a['ambigua'], a['acao']) for a in resultado['achados']], [(True, dd.INDETERMINADO)])
+                                            'origin': 'openjdk-21', 'recipe_state': 'subpackage'}]}}, None, AGORA,
+                                       TodasAltas())
+        # the class says installable and the severity is HIGH: only the ambiguity keeps it from RELEASE_NOVA
+        self.assertEqual([(a['ambigua'], a['classe_cl14'], a['severidade_politica'], a['acao'])
+                          for a in resultado['achados']], [(True, 'ANUNCIADA_INSTALAVEL', 'HIGH', dd.INDETERMINADO)])
         self.assertEqual(resultado['acao'], dd.INDETERMINADO)
+
+
+class WolfiBuildInstantTest(unittest.TestCase):
+    """``correcao_wolfi``: the build timestamp (``t``) of the first package at or above the fixed version."""
+
+    @staticmethod
+    def registros(*versoes, t=None):
+        return subpacotes.indice_do_texto('\n\n'.join(
+            f'P:lib\nV:{v}\nA:x86_64\no:src' + ('' if t is None else f'\nt:{t[i]}') for i, v in enumerate(versoes)) + '\n',
+            'x86_64')
+
+    def test_the_lowest_version_that_fixes_it_and_its_instant(self):
+        indice = self.registros('1.0-r0', '2.0-r0', '2.1-r0', '3.0-r0', t=['100', '200', '300', '400'])
+        self.assertEqual(subpacotes.correcao_wolfi(indice, 'lib', '2.0-r0', *COMPARADOR),
+                         {'pacote': 'lib', 'versao': '2.0-r0', 'construido_em': '1970-01-01T00:03:20Z'})
+        self.assertEqual(subpacotes.correcao_wolfi(indice, 'lib', '2.0-r1', *COMPARADOR)['versao'], '2.1-r0')
+
+    def test_no_such_version_or_package_or_an_unreadable_fix(self):
+        indice = self.registros('1.0-r0', t=['100'])
+        self.assertIsNone(subpacotes.correcao_wolfi(indice, 'lib', '2.0-r0', *COMPARADOR))
+        self.assertIsNone(subpacotes.correcao_wolfi(indice, 'other', '1.0-r0', *COMPARADOR))
+        self.assertIsNone(subpacotes.correcao_wolfi(indice, 'lib', 'not a version!', *COMPARADOR))
+        self.assertIsNone(subpacotes.correcao_wolfi(indice, 'lib', None, *COMPARADOR))
+
+    def test_a_record_without_a_readable_timestamp_gives_the_version_and_no_instant(self):
+        for t in (None, 'x', '-5', '9' * 30):
+            with self.subTest(t):
+                indice = self.registros('2.0-r0', t=None if t is None else [t])
+                self.assertEqual(subpacotes.correcao_wolfi(indice, 'lib', '1.0-r0', *COMPARADOR),
+                                 {'pacote': 'lib', 'versao': '2.0-r0', 'construido_em': None})
 
 
 class LoaderTest(unittest.TestCase):

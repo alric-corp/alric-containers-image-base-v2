@@ -108,5 +108,53 @@ class InformedInstantTest(unittest.TestCase):
             self.assertNotIn(leitura, fonte)
 
 
+
+class RuleAndWindowTest(unittest.TestCase):
+    """D21-R1: the rule comes from the severity (the caller gives it) and the window says what is proven."""
+
+    AGORA = '2026-11-19T16:00:00Z'
+
+    def test_the_default_rules_are_those_of_d21(self):
+        dia = ds.inicio_do_fornecedor('2026-11-10', 'x')
+        self.assertEqual(ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, dia, at(self.AGORA))['regra'], '72h')
+        self.assertEqual(ds.contagem(ds.RECEITA_REMOVIDA, ds.inicio_da_remocao('2026-11-12T17:49:30Z'),
+                                     at(self.AGORA))['regra'], 'imediata')
+
+    def test_the_given_rule_is_kept_and_does_not_change_the_hours(self):
+        dia = ds.inicio_do_fornecedor('2026-11-10', 'x')
+        imediata = ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, dia, at(self.AGORA), 'imediata')
+        lenta = ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, dia, at(self.AGORA), '72h')
+        self.assertEqual((imediata['regra'], imediata['janela']), ('imediata', ds.NAO_SE_APLICA))
+        self.assertEqual((lenta['regra'], lenta['janela']), ('72h', ds.INICIADA))
+        for chave in ('horas_min', 'horas_max', 'prazo_72h', 'inicio_mais_cedo', 'inicio_mais_tarde'):
+            self.assertEqual(imediata[chave], lenta[chave])
+        with self.assertRaises(ValueError):
+            ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, dia, at(self.AGORA), 'urgente')
+
+    def test_window_states_by_what_the_start_proves(self):
+        exato = ds.inicio_do_fornecedor('2026-11-18T07:30:00Z', 'x')
+        so_limite = ds.inicio_da_remocao(primeira_observacao='2026-11-19T10:39:10Z')
+        self.assertEqual(ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, exato, at(self.AGORA))['janela'], ds.INICIADA)
+        self.assertEqual(ds.contagem(ds.RECEITA_REMOVIDA, so_limite, at(self.AGORA), '72h')['janela'],
+                         ds.LIMITE_SUPERIOR)
+        self.assertEqual(ds.contagem(ds.RECEITA_REMOVIDA, so_limite, at(self.AGORA))['janela'], ds.NAO_SE_APLICA)
+
+    def test_without_a_start_nothing_is_invented(self):
+        g = ds.sem_inicio(ds.CORRECAO_SO_NO_FORNECEDOR, 'release sem data', at(self.AGORA), '72h')
+        self.assertEqual(g, {'tipo': ds.CORRECAO_SO_NO_FORNECEDOR, 'regra': '72h', 'inicio_mais_cedo': None,
+                             'inicio_mais_tarde': None, 'base': 'release sem data', 'agora': self.AGORA,
+                             'horas_min': None, 'horas_max': None, 'prazo_72h': ds.INDETERMINADO,
+                             'janela': ds.NAO_INICIADA})
+        imediata = ds.sem_inicio(ds.CORRECAO_SO_NO_FORNECEDOR, 'x', at(self.AGORA), 'imediata')
+        self.assertEqual((imediata['janela'], imediata['prazo_72h']), (ds.NAO_SE_APLICA, ds.INDETERMINADO))
+        self.assertEqual(ds.sem_inicio(ds.RECEITA_REMOVIDA, 'x', at(self.AGORA))['regra'], 'imediata')
+        with self.assertRaises(ValueError):
+            ds.sem_inicio('OUTRO', 'x', at(self.AGORA))
+        with self.assertRaises(ValueError):
+            ds.sem_inicio(ds.RECEITA_REMOVIDA, 'x', datetime.datetime(2026, 11, 19, 16))
+        with self.assertRaises(ValueError):
+            ds.sem_inicio(ds.RECEITA_REMOVIDA, 'x', at(self.AGORA), 'urgente')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,16 +1,19 @@
-"""The data the source selector (#216) uses to count the 72 hours of D21 (#215).
+"""The data the source selector (#216) uses to count the window of D21 and D21-R1 (#215).
 
-D21 (Owner, 2026-11-19), for DEV: the unit moves to its alternative route when a CRITICAL or HIGH
-CVE has a fix at the vendor and none in Wolfi for more than 72 hours, or when Wolfi removes the
-recipe. This module does not decide the move; it gives, per trigger, when the condition began and
-how long it has held at an instant the caller informs. The instant never comes from a clock read at
-import or inside this module.
+D21 (Owner, 2026-11-19), for DEV: the unit moves to its alternative route when a CVE has a fix at the vendor and
+none in Wolfi, or when Wolfi removes the recipe. D21-R1 (2026-11-24) amends the CVE case by severity: a CRITICAL
+or HIGH CVE with a verifiable official fix starts the remediation at once (``imediata``); a MEDIUM or LOW one keeps the
+window of up to 72 hours (``72h``). This module does not decide the move; it gives, per trigger, when the condition
+began and how long it has held at an instant the caller informs. The instant never comes from a clock read at import
+or inside this module.
 
 Two triggers, never mixed:
 
 - ``CORRECAO_SO_NO_FORNECEDOR``: the condition begins when the vendor published the fixed release
   (Wolfi cannot carry a fix before the vendor ships it). A vendor date without a time is the whole
-  UTC day: the start lies in ``[date 00:00Z, date+1 00:00Z)``.
+  UTC day: the start lies in ``[date 00:00Z, date+1 00:00Z)``. When the source gives no date for that release
+  there is **no proof of the start** and the window is ``NAO_INICIADA``: nothing is invented in its place
+  (``sem_inicio``);
 - ``RECEITA_REMOVIDA``: the condition begins at the commit that removed the recipe from
   ``wolfi-dev/os`` when it is known; otherwise the monitor's ``first_seen`` only bounds it from
   above (the removal happened at or before the first observation).
@@ -18,9 +21,11 @@ Two triggers, never mixed:
 Each count is an interval of hours, ``[horas_min, horas_max]`` (``horas_max`` None when the start has
 no lower bound), and ``prazo_72h`` is ``VENCIDO`` when even the shortest reading reaches 72 hours,
 ``NAO_VENCIDO`` when even the longest stays below, and ``INDETERMINADO`` otherwise. ``regra`` says
-which D21 rule the trigger feeds: ``72h`` for the CVE, ``imediata`` for the recipe removal (the D21
-text puts the 72 hours on the CVE case only; the hours are given for both, so a reading that also
-waits 72 hours on a removal can use them). Pure: no I/O.
+which rule the trigger feeds: ``72h`` or ``imediata`` (the caller gives it; by default ``72h`` for the CVE and
+``imediata`` for the recipe removal, the readings of D21). The hours are given for both rules, so a reading that
+also waits on an immediate rule can use them. ``janela`` says what is known about the window: ``NAO_SE_APLICA``
+(immediate rule), ``INICIADA`` (the start has a lower bound), ``LIMITE_SUPERIOR`` (only an upper bound) or
+``NAO_INICIADA`` (no proof of the start). Pure: no I/O.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -79,12 +84,45 @@ def inicio_da_remocao(commit_em=None, primeira_observacao=None):
     raise ValueError('remoção de receita sem commit nem primeira observação')
 
 
-def contagem(tipo, inicio, agora):
+REGRAS = ('72h', 'imediata')
+NAO_SE_APLICA, INICIADA, LIMITE_SUPERIOR, NAO_INICIADA = 'NAO_SE_APLICA', 'INICIADA', 'LIMITE_SUPERIOR', 'NAO_INICIADA'
+
+
+def _regra(tipo, regra):
+    if regra is None:
+        return '72h' if tipo == CORRECAO_SO_NO_FORNECEDOR else 'imediata'
+    if regra not in REGRAS:
+        raise ValueError(f'regra desconhecida: {regra!r}')
+    return regra
+
+
+def _janela(regra, inicio):
+    if regra == 'imediata':
+        return NAO_SE_APLICA
+    if inicio is None:
+        return NAO_INICIADA
+    return INICIADA if inicio.mais_cedo is not None else LIMITE_SUPERIOR
+
+
+def sem_inicio(tipo, base, agora, regra=None):
+    """The trigger whose start has no proof: no instant, no hours, ``prazo_72h`` undetermined, window not started."""
+    if tipo not in (CORRECAO_SO_NO_FORNECEDOR, RECEITA_REMOVIDA):
+        raise ValueError(f'gatilho desconhecido: {tipo}')
+    if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
+        raise ValueError('agora deve ser um instante UTC informado')
+    regra = _regra(tipo, regra)
+    return {'tipo': tipo, 'regra': regra, 'inicio_mais_cedo': None, 'inicio_mais_tarde': None, 'base': base,
+            'agora': _iso(agora), 'horas_min': None, 'horas_max': None, 'prazo_72h': INDETERMINADO,
+            'janela': _janela(regra, None)}
+
+
+def contagem(tipo, inicio, agora, regra=None):
     """The hours the condition has held at ``agora`` (informed, aware UTC) and the 72-hour state."""
     if tipo not in (CORRECAO_SO_NO_FORNECEDOR, RECEITA_REMOVIDA):
         raise ValueError(f'gatilho desconhecido: {tipo}')
     if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
         raise ValueError('agora deve ser um instante UTC informado')
+    regra = _regra(tipo, regra)
     if inicio.mais_cedo is not None and inicio.mais_cedo > agora:
         raise ValueError('início depois do instante informado')
     ultimo = min(inicio.mais_tarde, agora) if inicio.mais_tarde is not None else None
@@ -97,12 +135,12 @@ def contagem(tipo, inicio, agora):
         estado = NAO_VENCIDO
     else:
         estado = INDETERMINADO
-    return {'tipo': tipo, 'regra': '72h' if tipo == CORRECAO_SO_NO_FORNECEDOR else 'imediata',
+    return {'tipo': tipo, 'regra': regra,
             'inicio_mais_cedo': _iso(inicio.mais_cedo), 'inicio_mais_tarde': _iso(inicio.mais_tarde),
             'base': inicio.base, 'agora': _iso(agora),
             'horas_min': None if horas_min is None else round(horas_min, 3),
             'horas_max': None if horas_max is None else round(horas_max, 3),
-            'prazo_72h': estado}
+            'prazo_72h': estado, 'janela': _janela(regra, inicio)}
 
 
 def _iso(valor):

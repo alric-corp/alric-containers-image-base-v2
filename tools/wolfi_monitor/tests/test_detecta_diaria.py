@@ -19,10 +19,14 @@ import unittest
 
 from tools.wolfi_monitor import detecta_diaria as dd
 from tools.wolfi_monitor import sbom_dono
+from tools.wolfi_monitor import severidade as sv
 from tools.wolfi_monitor.tests import read_fixture
 
 SBOMS = json.loads(read_fixture('sbom-dono-amostra.json'))
 FEED = json.loads(read_fixture('feed-vigente-amostra.json'))
+CVE5 = json.loads(read_fixture('cve5-amostra.json'))
+# the official severity of every real finding the fixtures mention (CVE Records read on 2026-11-24, see PROVENIENCIA.md)
+OFICIAIS = {i: sv.ler(i, e['documento'], e['fonte']) for i, e in CVE5.items()}
 AGORA = dd.dado_seletor.instante('2026-11-19T16:00:00Z')
 CATALOGO = {u: (u, f'{u}-dev') for u in ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24',
                                          'python3-13', 'python3-14')}
@@ -42,7 +46,10 @@ REAIS = {('dotnet-10', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('aspnet-10-runtime', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('dotnet-10-runtime', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
          ('dotnet-10-sdk', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
-         ('dotnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None)}
+         ('dotnet-10-targeting-pack', '10.0.115-r0'): ('ANUNCIADA_NAO_INSTALAVEL', None),
+         # a LOW advisory of the same SDK whose fix is older than the installed build: the real adapter of #111, run
+         # over the signed index of the fixtures, says installable
+         ('dotnet-10-sdk', '10.0.106-r0'): ('ANUNCIADA_INSTALAVEL', None)}
 PLATAFORMAS = ('x86_64', 'aarch64')
 # the subpackages evaluated and nothing derived: these tests build the platform by hand, the mechanism of the
 # subpackages has its own file (test_subpacotes_origem.py); a platform without it is undetermined
@@ -100,8 +107,26 @@ class Tabela(dd.Classificador):
         saida = []
         for i in itens:
             chave = (i['pacote'], i['corrigida'] if i['classe_trivy'] == 'os-pkgs' else '*')
+            if i['classe_trivy'] != 'os-pkgs' and chave not in self.tabela and not self.padrao:
+                saida.append(('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE'))     # what #111 gives every language package
+                continue
             saida.append(self.tabela.get(chave, self.padrao) if self.padrao else self.tabela[chave])
         return tuple(saida)
+
+
+def oficial(valor, nivel='CNA'):
+    """An official severity as ``severidade.ler`` answers it, for the synthetic cases."""
+    return {'estado': sv.LIDA, 'valor': valor, 'nivel': nivel, 'provedor': 'teste', 'metrica': 'cvssV3_1',
+            'pontuacao': {'CRITICAL': 9.8, 'HIGH': 7.5, 'MEDIUM': 5.0, 'LOW': 2.0}[valor], 'vetor': None,
+            'motivo': None, 'fonte': {'url': 'https://cveawg.mitre.org/api/cve/x', 'sha256': '0' * 64,
+                                      'obtido_em': '2026-11-19T15:00:00Z'}, 'outras': []}
+
+
+class TodasAltas(dict):
+    """The synthetic cases invent their ids: any id not given is HIGH by an official source (as the feed says)."""
+
+    def get(self, chave, padrao=None):
+        return super().get(chave) or oficial('HIGH')
 
 
 def plataforma(chave, membro, sbom=None, trivy=None, arquitetura='x86_64'):
@@ -133,7 +158,7 @@ def reais(historico=None, classificador=None):
     unidades = {'dotnet10': ('r43075819645-a1', completa('dotnet10')),
                 'go1-25': ('r43077803316-a1', completa('go1-25'))}
     return dd.detectar(CATALOGO, unidades, classificador or Tabela(REAIS), FEED['secdb'], FEED['fornecedores'],
-                       FEED['monitor'], historico, AGORA)
+                       FEED['monitor'], historico, AGORA, OFICIAIS)
 
 
 def unidade(resultado, nome):
@@ -171,11 +196,12 @@ JAVA_MONITOR = {'generated_at': '2026-11-19T10:39:10Z', 'mapping': {'rows': [
      'recipe_state': 'subpackage'}]}}
 
 
-def java(*vulns, classificador=None, monitor=JAVA_MONITOR, forn=None):
+def java(*vulns, classificador=None, monitor=JAVA_MONITOR, forn=None, severidades=None):
     p = plataforma(None, 'java21', sbom=JAVA_SBOM, trivy=trivy(*vulns) if vulns else trivy())
     linha_lida = dd.linha_do_fornecedor('java', '21', (forn or FEED['fornecedores'])['java'], AGORA)
     return dd.avaliar_unidade('java21', 'r1-a1', (p,), classificador or Tabela({}, ('SEM_CORRECAO', None)),
-                              FEED['secdb'], linha_lida, monitor, None, AGORA)
+                              FEED['secdb'], linha_lida, monitor, None, AGORA,
+                              TodasAltas() if severidades is None else severidades)
 
 
 class FamilyTest(unittest.TestCase):
@@ -340,12 +366,16 @@ class RealCasesTest(unittest.TestCase):
 
     def test_dotnet10_fix_only_at_the_vendor_and_recipe_removed(self):
         u = unidade(reais({'dotnet-10': '2026-11-12T17:49:30Z'}), 'dotnet10')
-        self.assertEqual(len(u['achados']), 6)               # dotnet-10 in the four platforms, the nuget in the dev
-        for achado in u['achados']:
+        # 16 findings with an announced fix: the 6 of CVE-2026-114149 (dotnet-10 in the four platforms, the nuget in the
+        # dev), the 6 of CVE-2026-118747 (the feed says MEDIUM, its CNA says HIGH) and the 4 of the GHSA advisory
+        self.assertEqual(len(u['achados']), 16)
+        principais = [a for a in u['achados'] if a['id'] == 'CVE-2026-114149']
+        self.assertEqual(len(principais), 6)
+        for achado in principais:
             self.assertEqual((achado['id'], achado['wolfi'], achado['fornecedor']['estado'],
                               achado['fornecedor']['publicada'], achado['acao']),
                              ('CVE-2026-114149', dd.NAO_INSTALAVEL, dd.CORRIGIDO, '2026-11-10', dd.ROTA_ALTERNATIVA))
-        nuget = [a for a in u['achados'] if a['classe_trivy'] == 'lang-pkgs']
+        nuget = [a for a in principais if a['classe_trivy'] == 'lang-pkgs']
         self.assertEqual({(a['membro'], a['arquitetura']) for a in nuget}, {('dotnet10-dev', 'x86_64'),
                                                                            ('dotnet10-dev', 'aarch64')})
         for a in nuget:                                       # D23 item 6 on the real nuget finding of the dev image
@@ -355,14 +385,17 @@ class RealCasesTest(unittest.TestCase):
                              [('aspnet-10-targeting-pack', '10.0.115-r0', sbom_dono.SECDB)])
         gatilhos = [(g['tipo'], g['prazo_72h']) for g in u['gatilhos_seletor']]
         self.assertEqual(sorted(gatilhos),
-                         [('CORRECAO_SO_NO_FORNECEDOR', 'VENCIDO')] * 6 + [('RECEITA_REMOVIDA', 'VENCIDO')])
+                         [('CORRECAO_SO_NO_FORNECEDOR', 'VENCIDO')] * 12 + [('RECEITA_REMOVIDA', 'VENCIDO')])
         remocao = next(g for g in u['gatilhos_seletor'] if g['tipo'] == 'RECEITA_REMOVIDA')
         self.assertEqual(remocao['horas_min'], 166.175)
         self.assertEqual(u['receitas']['removidas'], [{'origem': 'dotnet-10', 'estados_receita': ['not_found'],
                                                        'remocao_estimada': ['2027-05-12']}])
-        self.assertEqual((u['acao'], u['acoes'], u['frescor']['resultado'], u['contagem_por_severidade']),
-                         (dd.ROTA_ALTERNATIVA, {dd.ROTA_ALTERNATIVA: 7}, 'NEWER_SECURITY_RELEASE',
-                          {'HIGH': 6, 'LOW': 4, 'MEDIUM': 6}))
+        # the feed's severities (informative) and the official ones, which the policy reads: CVE-2026-118747 is HIGH
+        # for its CNA, Microsoft, though the feed says MEDIUM; the GHSA id has no CVE Record
+        self.assertEqual((u['acao'], u['acoes'], u['frescor']['resultado'], u['contagem_por_severidade'],
+                          u['contagem_por_severidade_oficial']),
+                         (dd.ROTA_ALTERNATIVA, {dd.ROTA_ALTERNATIVA: 13, dd.NENHUMA: 4}, 'NEWER_SECURITY_RELEASE',
+                          {'HIGH': 6, 'LOW': 4, 'MEDIUM': 6}, {'HIGH': 12, 'INDETERMINADA': 4}))
 
     def test_without_the_removal_commit_the_monitor_only_bounds_the_start(self):
         gatilho = next(g for g in unidade(reais(), 'dotnet10')['gatilhos_seletor'] if g['tipo'] == 'RECEITA_REMOVIDA')
@@ -374,7 +407,10 @@ class RealCasesTest(unittest.TestCase):
         u = unidade(reais(classificador=classificador), 'go1-25')
         self.assertEqual((u['acao'], u['fornecedor']['suportada'], u['fornecedor']['fim_suporte']),
                          (dd.SAIDA, False, '2026-08-19'))
-        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 15, dd.REGISTRAR: 10})
+        # with the official severities: the 14 in-line findings and the removed recipe stay ROTA_ALTERNATIVA; of the 30
+        # others (fix only in another line) the ones official CRITICAL/HIGH are REGISTRAR and the MEDIUM/LOW ones need
+        # nothing (the 8 here: the feed said HIGH for CVE-2026-111943 and 97054, whose CNA data says MEDIUM)
+        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 15, dd.REGISTRAR: 22, dd.NENHUMA: 8})
         self.assertEqual({(a['membro'], a['arquitetura']) for a in u['achados']},
                          {('go1-25-dev', 'x86_64'), ('go1-25-dev', 'aarch64')})   # the runtime image has no Go
         for a in u['achados']:
@@ -385,9 +421,10 @@ class RealCasesTest(unittest.TestCase):
                 self.assertEqual((a['wolfi'], a['fornecedor']['versao'], a['acao']),
                                  (dd.NAO_INSTALAVEL, '1.25.13', dd.ROTA_ALTERNATIVA))
             else:
-                self.assertIn(a['id'], NAO_AFETADOS)
-                self.assertEqual((a['wolfi'], a['fornecedor']['estado'], a['acao']),
-                                 (dd.NAO_AFETADO, dd.SO_EM_OUTRA_LINHA, dd.REGISTRAR))
+                self.assertEqual((a['wolfi'], a['fornecedor']['estado']), (dd.NAO_AFETADO, dd.SO_EM_OUTRA_LINHA))
+                self.assertEqual(a['acao'], dd.REGISTRAR if a['categoria_severidade'] == dd.GRAVE else dd.NENHUMA)
+                if a['id'] in NAO_AFETADOS:
+                    self.assertIn(a['id'], NAO_AFETADOS)
         self.assertEqual(sum(1 for g in u['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'), 14)
         derivadas = [c for c in classificador.chamadas if c[2] and c[2][0][0] == 'go-1.25']
         self.assertEqual(len(derivadas), 14)                    # one derived finding per in-line CVE and platform
@@ -465,7 +502,7 @@ class SyntheticActionTest(unittest.TestCase):
         relatorio = trivy(v, classe='lang-pkgs', tipo='jar')
         p = plataforma(None, 'java21', sbom=JAVA_SBOM, trivy=relatorio)
         u = dd.avaliar_unidade('java21', 'r', (p,), Tabela({}, ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE')), {},
-                               linha('java', '21'), JAVA_MONITOR, None, AGORA)
+                               linha('java', '21'), JAVA_MONITOR, None, AGORA, TodasAltas())
         self.assertEqual((u['acao'], u['achados_sem_dono'], u['achados'][0]['dono']),
                          (dd.INDETERMINADO, 1, sbom_dono.SEM_DONO))
 
@@ -518,7 +555,7 @@ class SyntheticActionTest(unittest.TestCase):
                 p = plataforma(None, 'nodejs22', sbom=rota_a, trivy=trivy(v))
                 u = dd.avaliar_unidade('nodejs22', 'r', (p,), Tabela({}, ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE')),
                                        {}, linha('node', '22'), {'generated_at': 'x', 'mapping': {'rows': []}}, None,
-                                       AGORA)
+                                       AGORA, TodasAltas())
                 self.assertEqual((u['acao'], u['achados'][0]['rota_atual'], u['achados'][0]['fornecedor']['estado']),
                                  (acao, 'alternativa', estado))
                 self.assertEqual(u['gatilhos_seletor'], [])      # already on the vendor: no 72-hour count
@@ -534,7 +571,8 @@ class SyntheticActionTest(unittest.TestCase):
                       'pkg:apk/wolfi/image-base-ca-certificates@1.0.0-r0')
         p = plataforma(None, 'dotnet10', sbom=rota, trivy=trivy(runtime, ancora))
         u = dd.avaliar_unidade('dotnet10', 'r', (p,), Tabela({}, ('ANUNCIADA_SEM_PROVA', 'FORA_DA_FONTE')), {},
-                               linha('dotnet', '10.0'), {'generated_at': 'x', 'mapping': {'rows': []}}, None, AGORA)
+                               linha('dotnet', '10.0'), {'generated_at': 'x', 'mapping': {'rows': []}}, None, AGORA,
+                               TodasAltas())
         por_id = {a['id']: a for a in u['achados']}
         self.assertEqual((por_id['CVE-1']['rota_atual'], por_id['CVE-1']['fornecedor']['estado'],
                           por_id['CVE-1']['acao']), ('alternativa', dd.CORRIGIDO, dd.ROTA_ALTERNATIVA))
@@ -546,6 +584,144 @@ class SyntheticActionTest(unittest.TestCase):
     def test_unknown_family(self):
         self.assertEqual(dd.avaliar_unidade('ruby3-3', 'r', (), Tabela({}), {}, {}, None, None, AGORA)['acao'],
                          dd.INDETERMINADO)
+
+
+def rota(severidades, forn=None, corrigida='21.0.13.1-r0', classe='ANUNCIADA_NAO_INSTALAVEL'):
+    """One runtime finding of java21 whose fix the vendor shipped and Wolfi cannot install (or can, by ``classe``)."""
+    v = vuln('CVE-1', 'openjdk-21-jre', '21.0.12-r0', corrigida, 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0')
+    return java(v, classificador=Tabela({}, (classe, None)), severidades=severidades, forn=forn)
+
+
+class OfficialSeverityTest(unittest.TestCase):
+    """D21-R1: the policy class of a finding comes from the official severity, never from the feed's."""
+
+    def test_critical_or_high_is_immediate_and_needs_no_window(self):
+        for valor in ('CRITICAL', 'HIGH'):
+            with self.subTest(valor):
+                u = rota({'CVE-1': oficial(valor)})
+                a = u['achados'][0]
+                self.assertEqual((a['acao'], a['categoria_severidade'], a['severidade_politica']),
+                                 (dd.ROTA_ALTERNATIVA, dd.GRAVE, valor))
+                g = u['gatilhos_seletor'][0]
+                self.assertEqual((g['regra'], g['janela'], g['severidade_oficial'], g['instante_estado']),
+                                 ('imediata', 'NAO_SE_APLICA', valor, 'PROVADO'))
+
+    def test_medium_or_low_keeps_the_window_counted_from_the_proven_instant(self):
+        for valor in ('MEDIUM', 'LOW'):
+            with self.subTest(valor):
+                u = rota({'CVE-1': oficial(valor)})
+                a = u['achados'][0]
+                self.assertEqual((a['acao'], a['categoria_severidade']), (dd.ROTA_ALTERNATIVA, dd.LEVE))
+                g = u['gatilhos_seletor'][0]
+                publicada = a['fornecedor']['publicada']
+                self.assertEqual((g['regra'], g['janela'], g['inicio_mais_cedo'], g['inicio_mais_tarde'],
+                                  g['severidade_oficial']), ('72h', 'INICIADA', publicada, publicada, valor))
+                self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO'))     # an exact instant is never undetermined
+
+    def test_the_instant_names_its_source_and_hash(self):
+        g = rota({'CVE-1': oficial('LOW')})['gatilhos_seletor'][0]
+        doc = FEED['fornecedores']['java']['latest']
+        self.assertEqual(g['fonte_do_instante'], {'documento': 'latest', 'url': doc['url'],
+                                                   'sha256': doc['sha256'], 'obtido_em': doc['obtido_em']})
+        f = rota({'CVE-1': oficial('LOW')})['achados'][0]['fornecedor']['instante']
+        self.assertEqual((f['estado'], f['fonte']['documento']), ('PROVADO', 'latest'))
+        self.assertEqual(f['publicada'], FEED['fornecedores']['java']['latest']['documento'][0]['binary']['updated_at'])
+        self.assertIn('data de publicação da release 21.0.13.1', f['base'])
+
+    def test_without_proof_of_when_the_fix_was_available_the_window_is_not_started(self):
+        forn = copy.deepcopy(FEED['fornecedores'])
+        forn['java']['latest']['documento'][0]['binary']['updated_at'] = None
+        for valor, regra, janela in (('MEDIUM', '72h', 'NAO_INICIADA'), ('HIGH', 'imediata', 'NAO_SE_APLICA')):
+            with self.subTest(valor):
+                u = rota({'CVE-1': oficial(valor)}, forn=forn)
+                a = u['achados'][0]
+                self.assertEqual((a['acao'], a['fornecedor']['estado'], a['fornecedor']['publicada'],
+                                  a['fornecedor']['instante']['estado']),
+                                 (dd.ROTA_ALTERNATIVA, dd.CORRIGIDO, None, 'SEM_PROVA'))
+                g = u['gatilhos_seletor'][0]
+                self.assertEqual((g['regra'], g['janela'], g['inicio_mais_cedo'], g['inicio_mais_tarde'],
+                                  g['horas_min'], g['horas_max'], g['prazo_72h'], g['instante_estado']),
+                                 (regra, janela, None, None, None, None, 'INDETERMINADO', 'SEM_PROVA'))
+                self.assertIn('sem data na fonte', g['base'])
+
+    def test_an_unknown_severity_is_never_a_swap_and_never_below_high(self):
+        for severidades in ({}, {'CVE-1': dict(oficial('HIGH'), estado=sv.SEM_METRICA, valor=None)},
+                            {'CVE-1': sv.nao_capturada('CVE-1')}):
+            with self.subTest(str(severidades)[:40]):
+                u = rota(severidades)
+                a = u['achados'][0]
+                self.assertEqual((a['severidade_politica'], a['categoria_severidade'], a['acao']),
+                                 (sv.INDETERMINADA, sv.INDETERMINADA, dd.INDETERMINADO))
+                self.assertEqual(u['gatilhos_seletor'], [])
+                self.assertEqual(u['acao'], dd.INDETERMINADO)
+
+    def test_the_feed_severity_alone_never_sets_the_class(self):
+        # the feed says HIGH (``vuln`` default); the official severity says MEDIUM: the class is LEVE
+        u = rota({'CVE-1': oficial('MEDIUM')})
+        self.assertEqual((u['achados'][0]['severidade'], u['achados'][0]['severidade_politica']), ('HIGH', 'MEDIUM'))
+        # and the feed says LOW while the official severity says CRITICAL: the class is GRAVE
+        v = vuln('CVE-1', 'openjdk-21-jre', '21.0.12-r0', '21.0.13.1-r0', 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0',
+                 severidade='LOW')
+        u = java(v, classificador=Tabela({}, ('ANUNCIADA_NAO_INSTALAVEL', None)),
+                 severidades={'CVE-1': oficial('CRITICAL')})
+        self.assertEqual((u['achados'][0]['severidade'], u['achados'][0]['severidade_politica'],
+                          u['achados'][0]['acao']), ('LOW', 'CRITICAL', dd.ROTA_ALTERNATIVA))
+
+    def test_a_medium_or_low_finding_is_acted_on_only_when_it_could_end_in_a_swap(self):
+        for classe, esperado in (('ANUNCIADA_INSTALAVEL', dd.NENHUMA), ('SEM_CORRECAO', dd.NENHUMA),
+                                 ('ANUNCIADA_SEM_PROVA', dd.INDETERMINADO), ('ANUNCIADA_NAO_INSTALAVEL', dd.ROTA_ALTERNATIVA)):
+            with self.subTest(classe):
+                u = rota({'CVE-1': oficial('LOW')}, classe=classe)
+                self.assertEqual(u['achados'][0]['acao'], esperado)
+        # a CRITICAL/HIGH one keeps the actions it had
+        self.assertEqual(rota({'CVE-1': oficial('HIGH')}, classe='ANUNCIADA_INSTALAVEL')['achados'][0]['acao'],
+                         dd.RELEASE_NOVA)
+
+    def test_an_unknown_severity_keeps_the_harmless_actions_only_when_the_feed_says_critical_or_high(self):
+        grave = vuln('CVE-1', 'openjdk-21-jre', '21.0.12-r0', '21.0.13.1-r1', 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0')
+        leve = vuln('CVE-2', 'openjdk-21-jre', '21.0.12-r0', '21.0.13.1-r1', 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0',
+                    severidade='MEDIUM')
+        u = java(grave, leve, classificador=Tabela({}, ('ANUNCIADA_INSTALAVEL', None)), severidades={})
+        self.assertEqual({a['id']: a['acao'] for a in u['achados']}, {'CVE-1': dd.RELEASE_NOVA, 'CVE-2': dd.NENHUMA})
+
+    def test_every_trigger_stays_inside_the_vocabulary_the_summary_validates(self):
+        # pipeline/scripts/resumo_diario.py (#220) accepts these and refuses anything else
+        for u in (rota({'CVE-1': oficial('HIGH')}), rota({'CVE-1': oficial('LOW')})):
+            for g in u['gatilhos_seletor']:
+                self.assertIn(g['regra'], ('72h', 'imediata'))
+                self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO'))
+        for g in unidade(reais({'dotnet-10': '2026-11-12T17:49:30Z'}), 'dotnet10')['gatilhos_seletor']:
+            self.assertIn(g['regra'], ('72h', 'imediata'))
+            self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO'))
+
+    def test_the_go_stdlib_cases_with_the_real_records(self):
+        u = unidade(reais(), 'go1-25')
+        por_id = {}
+        for a in u['achados']:
+            por_id.setdefault(a['id'], a)
+        # CVE-2026-33818: HIGH (CISA-ADP, the Go CNA gives no metric); CVE-2026-56858: the feed says HIGH, ADP says MEDIUM
+        self.assertEqual((por_id['CVE-2026-33818']['severidade_politica'],
+                          por_id['CVE-2026-33818']['severidade_oficial']['nivel']), ('HIGH', 'ADP'))
+        self.assertEqual((por_id['CVE-2026-56858']['severidade'], por_id['CVE-2026-56858']['severidade_politica'],
+                          por_id['CVE-2026-56858']['categoria_severidade']), ('HIGH', 'MEDIUM', dd.LEVE))
+        self.assertEqual((por_id['CVE-2026-56857']['severidade'], por_id['CVE-2026-56857']['severidade_politica']),
+                         ('LOW', 'CRITICAL'))
+        gatilho = {g['achado']: g for g in u['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'}
+        self.assertEqual((gatilho['CVE-2026-33818']['regra'], gatilho['CVE-2026-33818']['janela']),
+                         ('imediata', 'NAO_SE_APLICA'))
+        self.assertEqual((gatilho['CVE-2026-56858']['regra'], gatilho['CVE-2026-56858']['janela'],
+                          gatilho['CVE-2026-56858']['prazo_72h'], gatilho['CVE-2026-56858']['inicio_mais_cedo'],
+                          gatilho['CVE-2026-56858']['inicio_mais_tarde']),
+                         ('72h', 'INICIADA', 'VENCIDO', '2026-08-13T00:00:00Z', '2026-08-14T00:00:00Z'))
+        self.assertEqual(gatilho['CVE-2026-56858']['fonte_do_instante']['documento'], 'historico')
+
+    def test_a_ghsa_advisory_has_no_cve_record_and_is_undetermined(self):
+        u = unidade(reais({'dotnet-10': '2026-11-12T17:49:30Z'}), 'dotnet10')
+        ghsa = [a for a in u['achados'] if a['id'].startswith('GHSA-')]
+        self.assertEqual(len(ghsa), 4)
+        for a in ghsa:
+            self.assertEqual((a['severidade_oficial']['estado'], a['severidade_politica'], a['acao']),
+                             (sv.NAO_CVE, sv.INDETERMINADA, dd.NENHUMA))     # installable: nothing to swap
 
 
 class NoWriteTest(unittest.TestCase):
@@ -587,9 +763,15 @@ class NoWriteTest(unittest.TestCase):
                 dados = doc['documento'].encode() if texto else js(doc['documento'])
                 forn[nome][chave] = {**self._grava(f'{nome}-{chave}', dados), 'obtido_em': doc['obtido_em'],
                                      'url': doc['url'], **({'formato': 'texto'} if texto else {})}
-        m = {'esquema': 1, 'trivy_versao': '0.76.2', 'unidades': membros,
-             'secdb': self._grava('secdb.json', js({'packages': [{'pkg': {'name': k, 'secfixes': v}}
-                                                                 for k, v in FEED['secdb'].items()]})),
+        # the CVE Records were read on 2026-11-24; their instants are put inside this fixture's window (19/11)
+        registros = {}
+        for identificador, entrada in CVE5.items():
+            registros[identificador] = {**self._grava(f'cve-{identificador}.json', js(entrada['documento'])),
+                                        'url': entrada['fonte']['url'], 'obtido_em': '2026-11-19T15:30:00Z'}
+        m = {'esquema': 1, 'trivy_versao': '0.76.2', 'unidades': membros, 'registros_cve': registros,
+             'secdb': {**self._grava('secdb.json', js({'packages': [{'pkg': {'name': k, 'secfixes': v}}
+                                                                    for k, v in FEED['secdb'].items()]})),
+                       'url': 'https://packages.wolfi.dev/os/security.json', 'obtido_em': '2026-11-19T15:00:00Z'},
              'chave': self._grava('chave.pub', read_fixture('chave-teste-sub.rsa.pub')), 'indice': indice,
              'fornecedores': forn, 'monitor': self._grava('monitor.json', js(FEED['monitor'])),
              'historico_receitas': {'dotnet-10': '2026-11-12T17:49:30Z'}}
@@ -605,7 +787,8 @@ class NoWriteTest(unittest.TestCase):
         with escritas() as feitas:
             entradas = dd.carregar(self.manifesto, AGORA, CATALOGO)
             resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
-                                    entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA)
+                                    entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA,
+                                    entradas['severidades'], entradas['wolfi'], entradas['fontes'])
             dd.resumo(resultado)
         self.assertEqual(feitas, [])
         self.assertEqual(resultado['resumo']['dotnet10'], dd.ROTA_ALTERNATIVA)
@@ -615,7 +798,7 @@ class NoWriteTest(unittest.TestCase):
         with escritas() as feitas, contextlib.redirect_stdout(io.StringIO()):
             codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z', '--saida', saida],
                              classificador=Tabela(REAIS), catalogo=CATALOGO)
-        # the subpackages of dotnet-10 that the secdb of the origin adds have no severity yet: undetermined inside
+        # the GHSA ids of the secdb of dotnet-10 reach its subpackages and have no CVE Record: undetermined inside
         self.assertEqual(codigo, 11)
         self.assertTrue(feitas)
         self.assertEqual({os.path.dirname(os.path.realpath(c)) for _, c in feitas if _ != 'os.mkdir'},
@@ -684,14 +867,18 @@ class NoWriteTest(unittest.TestCase):
                 self.assertIn(mensagem, erro.getvalue())
 
     def test_undetermined_unit_gives_exit_11(self):
+        # go1-25 alone has nothing undetermined (dotnet10 has: its GHSA advisories have no CVE Record)
+        with open(self.manifesto, encoding='utf-8') as handle:
+            m = json.load(handle)
+        m['unidades'] = [u for u in m['unidades'] if u['unidade'] == 'go1-25']
+        with open(self.manifesto, 'w', encoding='utf-8') as handle:
+            json.dump(m, handle)
         with contextlib.redirect_stdout(io.StringIO()):
             codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                               '--saida', os.path.join(self.tmp.name, 's')],
                              classificador=Tabela(REAIS), catalogo={**CATALOGO, 'ruby3-3': ('ruby3-3', 'ruby3-3-dev')})
-        self.assertEqual(codigo, 11)          # the same undetermined subpackage findings; an absent unit is not a cause
-        with open(self.manifesto, encoding='utf-8') as handle:
-            m = json.load(handle)
-        m['fornecedores']['dotnet'].pop('indice')
+        self.assertEqual(codigo, 0)                               # an absent unit is SEM_RELEASE_STABLE, not 11
+        m['fornecedores']['go'].pop('historico')
         with open(self.manifesto, 'w', encoding='utf-8') as handle:
             json.dump(m, handle)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -708,6 +895,97 @@ class NoWriteTest(unittest.TestCase):
         with open(os.path.join(self.tmp.name, 'c', 'deteccao.json'), encoding='utf-8') as handle:
             unidades = [u['unidade'] for u in json.load(handle)['unidades']]
         self.assertEqual(unidades, [u.unit_id for u in canonical_units()])
+
+
+class CapturedInputsTest(unittest.TestCase):
+    """What the loader asks of the captured sources of D21-R1: official severities, fresh and hashed."""
+
+    def setUp(self):
+        self.base = NoWriteTest('test_detection_and_loading_write_nothing')
+        self.base.setUp()
+        self.addCleanup(self.base.tmp.cleanup)
+        with open(self.base.manifesto, encoding='utf-8') as handle:
+            self.m = json.load(handle)
+
+    def carregar(self):
+        caminho = os.path.join(self.base.tmp.name, 'alterado.json')
+        with open(caminho, 'w', encoding='utf-8') as handle:
+            json.dump(self.m, handle)
+        return dd.carregar(caminho, AGORA, CATALOGO)
+
+    def test_the_records_become_official_severities_with_their_source(self):
+        entradas = self.carregar()
+        self.assertEqual(set(entradas['severidades']), set(CVE5))
+        r = entradas['severidades']['CVE-2026-114149']
+        self.assertEqual((r['estado'], r['valor'], r['nivel']), (sv.LIDA, 'HIGH', sv.CNA))
+        entrada = self.m['registros_cve']['CVE-2026-114149']
+        self.assertEqual(r['fonte'], {'url': entrada['url'], 'sha256': entrada['sha256'],
+                                      'obtido_em': '2026-11-19T15:30:00Z'})
+        self.assertEqual(entradas['fontes']['registros_cve'], {'declarados': len(CVE5), 'falhas_de_captura': 0})
+
+    def test_the_output_records_what_was_read(self):
+        entradas = self.carregar()
+        resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
+                                entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA,
+                                entradas['severidades'], entradas['wolfi'], entradas['fontes'])
+        self.assertEqual((resultado['esquema'], resultado['formato_dados']), (1, 2))
+        fontes = resultado['fontes']
+        self.assertEqual(fontes['secdb']['url'], 'https://packages.wolfi.dev/os/security.json')
+        self.assertEqual(fontes['secdb']['sha256'], self.m['secdb']['sha256'])
+        for arq in dd.ARQUITETURAS:
+            self.assertEqual((fontes['apkindex'][arq]['sha256'], fontes['apkindex'][arq]['assinatura']),
+                             (self.m['indice'][arq]['sha256'], 'verificada com a chave fixada'))
+        self.assertEqual(fontes['fornecedores']['go']['dl']['sha256'], self.m['fornecedores']['go']['dl']['sha256'])
+        self.assertEqual(fontes['monitor']['sha256'], self.m['monitor']['sha256'])
+
+    def test_a_failed_capture_is_a_missing_record_not_a_severity(self):
+        self.m['registros_cve']['CVE-2026-114149'] = {'falha': 'http_404', 'url': 'https://cveawg.mitre.org/api/cve/x',
+                                                      'obtido_em': '2026-11-19T15:30:00Z'}
+        entradas = self.carregar()
+        r = entradas['severidades']['CVE-2026-114149']
+        self.assertEqual((r['estado'], r['valor']), (sv.SEM_REGISTRO, None))
+        self.assertIn('http_404', r['motivo'])
+        self.assertEqual(entradas['fontes']['registros_cve']['falhas_de_captura'], 1)
+
+    def test_without_the_records_every_severity_is_undetermined(self):
+        del self.m['registros_cve']
+        entradas = self.carregar()
+        self.assertEqual(entradas['severidades'], {})
+        resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
+                                entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA,
+                                entradas['severidades'], entradas['wolfi'], entradas['fontes'])
+        go = unidade(resultado, 'go1-25')
+        self.assertEqual({a['severidade_politica'] for a in go['achados']}, {sv.INDETERMINADA})
+        self.assertEqual([g for g in go['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'], [])
+        self.assertNotIn(dd.ROTA_ALTERNATIVA, {a['acao'] for a in go['achados']})      # never a swap without severity
+
+    def test_refusals_of_the_captured_sources(self):
+        casos = {
+            'registro com SHA-256 que diverge': (lambda m: m['registros_cve']['CVE-2026-114149'].update(
+                sha256='0' * 64), 'registro CVE-2026-114149: SHA-256 diverge do manifesto'),
+            'registro velho': (lambda m: m['registros_cve']['CVE-2026-114149'].update(
+                obtido_em='2026-11-18T10:00:00Z'), 'registro CVE-2026-114149: captura de 2026-11-18T10:00:00Z fora da'),
+            'registro do futuro': (lambda m: m['registros_cve']['CVE-2026-114149'].update(
+                obtido_em='2026-11-19T17:00:00Z'), 'registro CVE-2026-114149: captura de 2026-11-19T17:00:00Z fora da'),
+            'registro sem instante': (lambda m: m['registros_cve']['CVE-2026-114149'].pop('obtido_em'),
+                                      'registro CVE-2026-114149: obtido_em ausente ou ilegível'),
+            'registro que não é JSON': (lambda m: m['registros_cve'].__setitem__(
+                'CVE-2026-114149', {**self.base._grava('lixo.json', b'{'), 'obtido_em': '2026-11-19T15:30:00Z'}),
+                                        'registro CVE-2026-114149'),
+            'secdb sem instante': (lambda m: m['secdb'].pop('obtido_em'), 'secdb: obtido_em ausente ou ilegível'),
+            'secdb velho': (lambda m: m['secdb'].update(obtido_em='2026-11-17T10:00:00Z'),
+                            'secdb: captura de 2026-11-17T10:00:00Z fora da'),
+            'registro que não é objeto': (lambda m: m['registros_cve'].__setitem__('CVE-2026-114149', 'x'),
+                                          'obtido_em ausente ou ilegível'),
+        }
+        for nome, (altera, trecho) in casos.items():
+            with self.subTest(nome):
+                with open(self.base.manifesto, encoding='utf-8') as handle:
+                    self.m = json.load(handle)
+                altera(self.m)
+                with self.assertRaises(dd.EntradaInvalida) as erro:
+                    self.carregar()
+                self.assertIn(trecho, str(erro.exception))
 
 
 class Cl14AdapterTest(unittest.TestCase):

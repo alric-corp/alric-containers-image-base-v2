@@ -27,6 +27,7 @@ unreadable version) is a problem, and the platform is ``INDETERMINADO``: a clean
 APK this module could not map. Pure: no I/O, no clock.
 """
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import functools
 
 from . import apkindex
@@ -165,3 +166,27 @@ def _chave(comparar):
 def indice_do_texto(texto, arquitetura):
     """The ``apkindex.Index`` of the text of an APKINDEX (already verified by the loader)."""
     return apkindex.Index(apkindex.parse_records(texto), arquitetura)
+
+
+def correcao_wolfi(indice, pacote, corrigida, comparar, valida):
+    """The first version of ``pacote`` at or above ``corrigida`` that the index offers, with its build instant.
+
+    The ``t`` field of the APKINDEX record is the build timestamp of the package, which Wolfi publishes next to it:
+    the earliest instant an installable fix existed for that package, read from an official source. None when the
+    index offers no such version; ``construido_em`` is None when the record has no readable ``t``.
+    """
+    if not isinstance(corrigida, str) or not valida(corrigida):
+        return None
+    candidatas = [r for versao, r in (indice.versions.get(pacote) or {}).items()
+                  if valida(versao) and comparar(versao, corrigida) >= 0]
+    if not candidatas:
+        return None
+    menor = min(candidatas, key=functools.cmp_to_key(lambda a, b: comparar(a['V'], b['V'])))
+    carimbo = menor.get('t')
+    construido = None
+    if isinstance(carimbo, str) and carimbo.isdigit():
+        try:
+            construido = datetime.fromtimestamp(int(carimbo), timezone.utc).isoformat().replace('+00:00', 'Z')
+        except (OverflowError, OSError, ValueError):
+            construido = None
+    return {'pacote': pacote, 'versao': menor['V'], 'construido_em': construido}

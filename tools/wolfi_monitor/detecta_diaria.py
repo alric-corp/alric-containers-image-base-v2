@@ -7,8 +7,9 @@ D23 item 6), checks the vendor's official release data and the Wolfi monitor (#3
 D21 action:
 
 - ``RELEASE_NOVA``: a CRITICAL/HIGH finding whose fix is installable from Wolfi (D7 chain);
-- ``ROTA_ALTERNATIVA``: a CRITICAL/HIGH fix exists at the vendor and not in Wolfi, or Wolfi removed
-  the recipe of the unit's runtime (the 72-hour count is ``dado_seletor``'s, for #216);
+- ``ROTA_ALTERNATIVA``: a fix exists at the vendor and not in Wolfi (CRITICAL/HIGH: at once; MEDIUM/LOW: with the
+  window of up to 72 hours, D21-R1), or Wolfi removed the recipe of the unit's runtime (the count is
+  ``dado_seletor``'s, for #216, which applies the policy: this tool recommends and never decides a swap);
 - ``REGISTRAR``: no fix announced: the feed has no fixed version, or the vendor's line has no release
   that carries it (keep stable, record; D21 asks for a notice after 30 days);
 - ``SAIDA``: the vendor no longer supports the unit's line (exit by date);
@@ -23,6 +24,12 @@ APKs cannot all be mapped, or whose subpackages were not evaluated, is ``INDETER
 
 A unit of the input must bring exactly its catalog members on both architectures (``cobertura``): a
 member or architecture missing, repeated or of another unit is refused, never read as "no finding".
+
+D21-R1 (#214, 7121125225): the class of a finding is its **official severity** (``severidade``: the CVE Record
+of cve.org, with its source and hash), never the feed's: CRITICAL/HIGH is ``imediata``, MEDIUM/LOW is ``72h``, and an
+unknown severity is ``INDETERMINADA`` (never "below HIGH", never a swap). The window of ``72h`` starts only at an
+instant an official source proves for the fix (the vendor's publication date of the release that carries it);
+without that proof it is ``NAO_INICIADA`` and no instant is invented. The output format is in ``DETECTOR.md``.
 
 The unit's action is the first of ``PRECEDENCIA`` among its findings and triggers; every finding keeps
 its own action. The tool recommends only: no dispatch, no AWS, no write other than its two output
@@ -66,7 +73,7 @@ import os
 import re
 import sys
 
-from . import apkindex, dado_seletor, fetch, sbom_dono, subpacotes
+from . import apkindex, dado_seletor, fetch, sbom_dono, severidade, subpacotes
 
 RELEASE_NOVA, ROTA_ALTERNATIVA, REGISTRAR, SAIDA = 'RELEASE_NOVA', 'ROTA_ALTERNATIVA', 'REGISTRAR', 'SAIDA'
 NENHUMA, INDETERMINADO, SEM_RELEASE_STABLE = 'NENHUMA', 'INDETERMINADO', 'SEM_RELEASE_STABLE'
@@ -76,6 +83,10 @@ ARQUITETURAS = ('x86_64', 'aarch64')
 PLATAFORMA = {'x86_64': 'linux/amd64', 'aarch64': 'linux/arm64'}
 IDADE_MAXIMA = timedelta(hours=24)          # the age node_freshness accepts for a vendor capture
 CORRIGIDO, SEM_CORRECAO, SO_EM_OUTRA_LINHA = 'CORRIGIDO', 'SEM_CORRECAO', 'SO_EM_OUTRA_LINHA'
+# the document of each vendor source that dates the releases (the start of the window, D21-R1)
+FONTE_DA_DATA = {'node': 'index', 'go': 'historico', 'dotnet': 'releases', 'python': 'releases', 'java': 'latest'}
+FORMATO_DADOS = 2     # 1: e942f520; 2: official severity, window state and sources (additive, ``esquema`` stays 1)
+GRAVE, LEVE = 'GRAVE', 'LEVE'          # the policy class of a finding by its official severity; else INDETERMINADA
 # Wolfi side of one finding, from the class of the #111 classifier (CL-14 §9.2)
 INSTALAVEL, NAO_INSTALAVEL, SEM_PROVA, NAO_AFETADO = 'INSTALAVEL', 'NAO_INSTALAVEL', 'SEM_PROVA', 'NAO_AFETADO'
 _DO_CL14 = {'ANUNCIADA_INSTALAVEL': INSTALAVEL, 'ANUNCIADA_NAO_INSTALAVEL': NAO_INSTALAVEL,
@@ -260,10 +271,18 @@ def correcao_no_fornecedor(linha_lida, necessaria, vulnerabilidade):
         return {'estado': SEM_CORRECAO, 'motivo': f'nenhuma release da linha {linha_lida["linha"]} chega a '
                                                   f'{".".join(map(str, necessaria))}'}
     primeira = min(candidatas, key=lambda r: (r['data'] or '9999', _numeros(r['versao'])))
+    documento = FONTE_DA_DATA[linha_lida['familia']]
+    fonte = {'documento': documento, **{k: ((linha_lida.get('fontes') or {}).get(documento) or {}).get(k)
+                                         for k in ('url', 'sha256', 'obtido_em')}}
     if primeira['data'] is None:
-        return {'estado': INDETERMINADO, 'motivo': f'release {primeira["versao"]} sem data na fonte'}
+        # the fix exists in the vendor's line, but the source does not date its release: no proof of the start
+        instante = {'estado': 'SEM_PROVA', 'motivo': f'a fonte do fornecedor não data a release {primeira["versao"]}',
+                    'fonte': fonte}
+    else:
+        instante = {'estado': 'PROVADO', 'publicada': primeira['data'], 'fonte': fonte,
+                    'base': f'data de publicação da release {primeira["versao"]} na fonte oficial do fornecedor'}
     saida = {'estado': CORRIGIDO, 'versao': primeira['versao'], 'publicada': primeira['data'],
-             'seguranca': primeira['seguranca']}
+             'seguranca': primeira['seguranca'], 'instante': instante}
     if 'cves' in primeira:
         saida['cve_listada_pelo_fornecedor'] = vulnerabilidade in primeira['cves']
     return saida
@@ -458,10 +477,15 @@ def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
     return correcao_no_fornecedor(linha_lida, necessaria, achado['id'])
 
 
-def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora):
+def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora,
+                    severidades=None, wolfi=None):
     """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
 
     The coverage of the platforms (``cobertura``) is checked by ``detectar`` and by the loader before.
+    ``severidades`` maps a finding id to ``severidade.ler``'s answer (the official severity); an id it does not hold,
+    or None, is ``NAO_CAPTURADA`` and the policy severity of the finding is ``INDETERMINADA``. ``wolfi`` maps an
+    architecture to ``{'indice': apkindex.Index, 'comparador': (compare, valid), 'fonte': {...}}`` to date the
+    Wolfi build of an installable fix; without it that datum is absent.
     """
     fam = familia(unidade)
     if fam is None:
@@ -481,21 +505,22 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
         for a in p.achados:
             if a['severidade']:
                 contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
-        # a derived finding (a subpackage's, from the secdb of its origin) has no severity in the feed
-        graves = tuple(a for a in p.achados if a['severidade'] in SEVERIDADES or a.get('via'))
-        if not graves:
+        # what can matter to the policy: a finding the feed rates CRITICAL/HIGH, one a subpackage got from the secdb
+        # of its origin, or any with an announced fix (the official severity, not the feed's, decides its class)
+        relevantes = tuple(a for a in p.achados
+                           if a['severidade'] in SEVERIDADES or a.get('via') or a['corrigida'])
+        if not relevantes:
             continue
-        diretas = classificador.classificar(p.membro, p.arquitetura, graves, sistema=p.sistema)
-        if len(diretas) != len(graves):
+        diretas = classificador.classificar(p.membro, p.arquitetura, relevantes, sistema=p.sistema)
+        if len(diretas) != len(relevantes):
             raise EntradaInvalida('o classificador não devolveu uma classe por achado')
-        for achado, (classe, lacuna) in zip(graves, diretas):
-            item = _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime)
+        for achado, (classe, lacuna) in zip(relevantes, diretas):
+            item = _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime,
+                                   severidades, (wolfi or {}).get(p.arquitetura))
             if item['acao'] == ROTA_ALTERNATIVA and item['fornecedor'].get('estado') == CORRIGIDO \
                     and item['rota_atual'] == 'wolfi':
-                f = item['fornecedor']
-                inicio = dado_seletor.inicio_do_fornecedor(f['publicada'], f'release {f["versao"]} do fornecedor')
                 gatilhos.append({'achado': achado['id'], 'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
-                                 **dado_seletor.contagem(dado_seletor.CORRECAO_SO_NO_FORNECEDOR, inicio, agora)})
+                                 **_gatilho_da_correcao(item, agora)})
             itens.append(item)
     receitas = _receitas(runtime, monitor, historico, agora, gatilhos)
     versoes = sorted({_numeros(v) for vs in runtime.values() for v in vs})
@@ -509,6 +534,7 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
                                                   **(p.subpacotes or {'estado': 'NAO_AVALIADO'})}
                                                  for p in plataformas]},
                      achados_sem_dono=sum(1 for i in itens if i['dono'] == sbom_dono.SEM_DONO), receitas=receitas,
+                     contagem_por_severidade_oficial=_contagem_oficial(itens),
                      gatilhos_seletor=gatilhos, runtime={o: sorted(v) for o, v in sorted(runtime.items())},
                      frescor=frescor(linha_lida, unica))
     acoes = [i['acao'] for i in itens] + [ROTA_ALTERNATIVA] * len(receitas['removidas'])
@@ -525,13 +551,78 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
     return resultado
 
 
-def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime):
+def _contagem_oficial(itens):
+    contagem = {}
+    for i in itens:
+        contagem[i['severidade_politica']] = contagem.get(i['severidade_politica'], 0) + 1
+    return dict(sorted(contagem.items()))
+
+
+def _gatilho_da_correcao(item, agora):
+    """The ``CORRECAO_SO_NO_FORNECEDOR`` trigger of one finding, with its rule by the official severity (D21-R1).
+
+    CRITICAL/HIGH: ``imediata`` (the remediation starts at once, no window). MEDIUM/LOW: ``72h``, counted from the
+    instant the official fix became available, which is only the vendor's publication date of the release that carries
+    it; with no such proof the window is ``NAO_INICIADA`` and nothing is invented. An undetermined severity never gets
+    here (its action is INDETERMINADO), so no rule is chosen for it.
+    """
+    f = item['fornecedor']
+    regra = 'imediata' if item['categoria_severidade'] == GRAVE else '72h'
+    tipo = dado_seletor.CORRECAO_SO_NO_FORNECEDOR
+    if f['publicada'] is None:
+        dados = dado_seletor.sem_inicio(tipo, f'release {f["versao"]} do fornecedor sem data na fonte', agora, regra)
+    else:
+        inicio = dado_seletor.inicio_do_fornecedor(f['publicada'], f'release {f["versao"]} do fornecedor')
+        dados = dado_seletor.contagem(tipo, inicio, agora, regra)
+    return {**dados, 'severidade_oficial': item['severidade_politica'], 'fonte_do_instante': f['instante']['fonte'],
+            'instante_estado': f['instante']['estado']}
+
+
+def _categoria(politica):
+    return GRAVE if politica in severidade.GRAVES else LEVE if politica in severidade.NIVEIS else severidade.INDETERMINADA
+
+
+def _acao_por_severidade(base, categoria, feed_grave):
+    """The action of one finding once its class by official severity is known (D21-R1).
+
+    A swap of source (ROTA_ALTERNATIVA) is only ever recommended from an official severity: CRITICAL/HIGH as the
+    action says, MEDIUM/LOW with its window. A MEDIUM/LOW finding is acted on only when it could end in a swap; a new
+    release or a record for it is not asked for. An undetermined severity can still recommend the harmless actions
+    (a new release, a record) when the feed rates it CRITICAL/HIGH, and never a swap.
+    """
+    if categoria == GRAVE:
+        return base
+    if categoria == LEVE:
+        return base if base in (ROTA_ALTERNATIVA, INDETERMINADO) else NENHUMA
+    if base in (ROTA_ALTERNATIVA, INDETERMINADO):
+        return INDETERMINADO
+    return base if base in (RELEASE_NOVA, REGISTRAR) and feed_grave else NENHUMA
+
+
+def _correcao_wolfi(wolfi_arq, alvos):
+    """The build instant of the Wolfi package that fixes the finding, from the APKINDEX (``t``), or None."""
+    if not wolfi_arq:
+        return None
+    compare, valid = wolfi_arq['comparador']
+    for pacote, corrigida in alvos:
+        achada = subpacotes.correcao_wolfi(wolfi_arq['indice'], pacote, corrigida, compare, valid)
+        if achada:
+            return {**achada, 'fonte': wolfi_arq['fonte']}
+    return {'estado': 'NAO_ENCONTRADA', 'fonte': wolfi_arq['fonte']}
+
+
+def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime, severidades=None,
+                    wolfi_arq=None):
     dono = p.sbom.dono(achado['classe_trivy'], achado['purl'])
+    oficial = severidade.nao_capturada(achado['id']) if severidades is None else \
+        severidades.get(achado['id']) or severidade.nao_capturada(achado['id'])
+    politica = severidade.politica(oficial)
     item = {'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
             **{k: achado[k] for k in ('id', 'severidade', 'pacote', 'instalada', 'corrigida', 'classe_trivy')},
+            'severidade_oficial': oficial, 'severidade_politica': politica, 'categoria_severidade': _categoria(politica),
             'classe_cl14': classe, 'lacuna_cl14': lacuna, 'dono': dono.classe, 'origens_dono': list(dono.origens),
             'motivo_dono': dono.motivo}
-    sem_versao, necessaria = None, None
+    sem_versao, necessaria, alvos_wolfi = None, None, []
     if achado['classe_trivy'] != sbom_dono.OS_PKGS and dono.classe == sbom_dono.PELO_SBOM:
         derivadas = sbom_dono.correcoes_do_dono(dono, achado['id'], achado['instalada'], achado['corrigida'], secdb)
         item['correcoes_do_dono'] = [vars(c) for c in derivadas]
@@ -544,6 +635,7 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
             vistas = [_DO_CL14.get(c, SEM_PROVA) for c, _ in classes]
             wolfi = next((w for w in (INSTALAVEL, NAO_INSTALAVEL) if w in vistas), SEM_PROVA)
             necessaria = min(_numeros(c.corrigida) for c in aplicaveis)
+            alvos_wolfi = [(c.pacote, c.corrigida) for c in aplicaveis]
         else:
             sem_versao = derivadas[0] if derivadas else None
             motivo = sem_versao.motivo if sem_versao else ''
@@ -552,18 +644,22 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
     else:
         wolfi = _DO_CL14.get(classe, SEM_PROVA)
         necessaria = _numeros(achado['corrigida']) if achado['corrigida'] else None
+        if achado['classe_trivy'] == sbom_dono.OS_PKGS and achado['corrigida'] and ',' not in achado['corrigida']:
+            alvos_wolfi = [(achado['pacote'], achado['corrigida'])]
     origem = dono.origens[0] if len(dono.origens) == 1 else None
     do_runtime = origem in origens_runtime
     rota_alt = do_runtime and _da_fabrica(origem)
     fornecedor = _no_fornecedor(linha_lida, achado, wolfi, necessaria, sem_versao) if do_runtime else \
         {'estado': 'NAO_SE_APLICA', 'motivo': 'pacote fora do runtime da unidade: só o Wolfi o corrige'}
-    acao = _acao(wolfi, do_runtime, rota_alt, fornecedor)
+    acao = _acao_por_severidade(_acao(wolfi, do_runtime, rota_alt, fornecedor), item['categoria_severidade'],
+                                achado['severidade'] in SEVERIDADES)
     item.update(wolfi=wolfi, fornecedor=fornecedor, rota_atual='alternativa' if rota_alt else 'wolfi')
+    if wolfi == INSTALAVEL:
+        item['correcao_wolfi'] = _correcao_wolfi(wolfi_arq, alvos_wolfi)
     if achado.get('via'):                    # found through the origin's secdb, not by the feed
         item.update(via=achado['via'], origem_oficial=achado['origem'], ambigua=achado['ambigua'],
                     versoes_do_secdb=achado['versoes_do_secdb'])
-        if achado['ambigua'] or (achado['severidade'] is None and acao != RELEASE_NOVA):
-            # fixed in more than one line, or a severity this slice does not know: never a swap, never "clean"
+        if achado['ambigua']:                # fixed in more than one line: never acted on, never "clean"
             acao = INDETERMINADO
     item['acao'] = acao
     return item
@@ -597,8 +693,8 @@ def _receitas(runtime, monitor, historico, agora, gatilhos):
         commit = (historico or {}).get(origem)
         registro = {'origem': origem, 'estados_receita': estados, 'remocao_estimada': estimativas}
         if commit is None and not primeiras:
-            gatilhos.append({'origem': origem, 'tipo': dado_seletor.RECEITA_REMOVIDA, 'regra': 'imediata',
-                             'prazo_72h': dado_seletor.INDETERMINADO, 'base': 'sem commit de remoção nem first_seen'})
+            gatilhos.append({'origem': origem, **dado_seletor.sem_inicio(
+                dado_seletor.RECEITA_REMOVIDA, 'sem commit de remoção nem first_seen', agora)})
         else:
             inicio = dado_seletor.inicio_da_remocao(commit, primeiras[0] if primeiras else None)
             gatilhos.append({'origem': origem, **dado_seletor.contagem(dado_seletor.RECEITA_REMOVIDA, inicio, agora)})
@@ -628,9 +724,13 @@ def _membros_do_catalogo(catalogo):
     return {unidade: tuple(membros) for unidade, membros in catalogo.items()}
 
 
-def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, historico, agora):
+def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, historico, agora, severidades=None,
+             wolfi=None, fontes=None):
     """Every catalog unit, one at a time; a unit outside the catalog, or one whose platforms do not cover
-    exactly its members on both architectures, is refused (``catalogo`` maps each unit to its members)."""
+    exactly its members on both architectures, is refused (``catalogo`` maps each unit to its members).
+
+    ``severidades`` and ``wolfi`` are the official severities and the Wolfi indexes of ``avaliar_unidade``;
+    ``fontes`` is the record of what was read (the manifest's sources), copied to the output untouched."""
     if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
         raise EntradaInvalida('agora deve ser um instante UTC informado')
     catalogo = _membros_do_catalogo(catalogo)
@@ -651,10 +751,11 @@ def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, hi
         fam = familia(unidade)
         linha = linha_do_fornecedor(fam[0], fam[1], (fornecedores or {}).get(fam[0]), agora) if fam else {}
         saida.append(avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha, monitor, historico,
-                                     agora))
-    return {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria', 'agora': _iso(agora),
+                                     agora, severidades, wolfi))
+    return {'esquema': 1, 'formato_dados': FORMATO_DADOS, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria',
+            'agora': _iso(agora),
             'nota': 'só recomenda: sem dispatch, sem AWS e sem escrita fora dos arquivos de saída',
-            'unidades': saida, 'resumo': {u['unidade']: u['acao'] for u in saida}}
+            'fontes': fontes, 'unidades': saida, 'resumo': {u['unidade']: u['acao'] for u in saida}}
 
 
 def _iso(valor):
@@ -696,6 +797,17 @@ def _ler(base, entrada, rotulo):
     return dados
 
 
+def _fonte(entrada, rotulo, agora):
+    """``{url, sha256, obtido_em}`` of a manifest entry, whose capture instant must be inside the daily window."""
+    try:
+        obtido = _instante(entrada.get('obtido_em'))
+    except (ValueError, AttributeError):
+        raise EntradaInvalida(f'{rotulo}: obtido_em ausente ou ilegível no manifesto') from None
+    if not timedelta(0) <= agora - obtido <= IDADE_MAXIMA:
+        raise EntradaInvalida(f'{rotulo}: captura de {entrada["obtido_em"]} fora da janela de {IDADE_MAXIMA}')
+    return {'url': entrada.get('url'), 'sha256': entrada.get('sha256'), 'obtido_em': entrada['obtido_em']}
+
+
 def _json(dados, rotulo):
     try:
         return json.loads(dados)
@@ -721,8 +833,13 @@ def _carregar(caminho_manifesto, agora, catalogo):
     trivy = m.get('trivy_versao')
     secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
     secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
+    fontes = {'secdb': _fonte(m['secdb'], 'secdb', agora)}
     chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
-    indices = {}
+    fontes['chave'] = {'sha256': m['chave']['sha256'], 'url': m['chave'].get('url')}
+    indices, objetos, wolfi = {}, {}, {}
+    comparador = comparador_apk()
+    fonte_indice = m.get('fonte_indice', 'https://packages.wolfi.dev/os')
+    fontes['apkindex'] = {}
     for arq in ARQUITETURAS:
         entrada = (m.get('indice') or {}).get(arq)
         bruto = _ler(base, entrada, f'APKINDEX {arq}')
@@ -730,7 +847,22 @@ def _carregar(caminho_manifesto, agora, catalogo):
         if not apkindex.verify(bruto, lido, chave)['verified']:
             raise EntradaInvalida(f'APKINDEX {arq}: assinatura não confere com a chave fixada')
         indices[arq] = (lido['apkindex'], entrada['sha256'], _instante(entrada['obtido_em']))
-    comparador = comparador_apk()
+        objetos[arq] = subpacotes.indice_do_texto(lido['apkindex'], arq)
+        fontes['apkindex'][arq] = {'url': entrada.get('url') or f'{fonte_indice}/{arq}/APKINDEX.tar.gz',
+                                   'sha256': entrada['sha256'], 'obtido_em': entrada['obtido_em'],
+                                   'assinatura': 'verificada com a chave fixada'}
+        wolfi[arq] = {'indice': objetos[arq], 'comparador': comparador, 'fonte': fontes['apkindex'][arq]}
+    severidades, falhas = {}, 0
+    for identificador, entrada in (m.get('registros_cve') or {}).items():
+        fonte = _fonte(entrada, f'registro {identificador}', agora)
+        if entrada.get('falha'):
+            falhas += 1
+            severidades[identificador] = severidade.sem_registro(
+                identificador, f'a captura do registro falhou: {entrada["falha"]}', fonte)
+            continue
+        severidades[identificador] = severidade.ler(
+            identificador, _json(_ler(base, entrada, f'registro {identificador}'), f'registro {identificador}'), fonte)
+    fontes['registros_cve'] = {'declarados': len(severidades), 'falhas_de_captura': falhas}
     unidades = {}
     for u in m.get('unidades') or []:
         unidade = u['unidade']
@@ -763,7 +895,7 @@ def _carregar(caminho_manifesto, agora, catalogo):
                 plataformas.append(com_subpacotes(
                     {k: membro.get(k) for k in ('membro', 'digest', 'tag')}, arq, sbom,
                     tuple(achados(relatorio, trivy)), sistema(relatorio),
-                    subpacotes.indice_do_texto(indices[arq][0], arq), secdb, comparador))
+                    objetos[arq], secdb, comparador))
         unidades[unidade] = (u.get('release'), tuple(plataformas))
     fornecedores = {}
     for nome, docs in (m.get('fornecedores') or {}).items():
@@ -773,12 +905,16 @@ def _carregar(caminho_manifesto, agora, catalogo):
             documento = dados.decode('utf-8') if entrada.get('formato') == 'texto' else _json(dados, chave_doc)
             fornecedores[nome][chave_doc] = {'documento': documento, **{k: entrada.get(k) for k in
                                                                         ('url', 'sha256', 'obtido_em')}}
+    fontes['fornecedores'] = {nome: {c: {k: d[k] for k in ('url', 'sha256', 'obtido_em')} for c, d in docs.items()}
+                              for nome, docs in fornecedores.items()}
     monitor = _json(_ler(base, m['monitor'], 'monitor'), 'monitor') if m.get('monitor') else None
     if monitor is not None and not timedelta(0) <= agora - _instante(monitor['generated_at']) <= IDADE_MAXIMA:
         raise EntradaInvalida('relatório do monitor fora da janela de 24 horas')
+    if monitor is not None:
+        fontes['monitor'] = {'sha256': m['monitor']['sha256'], 'gerado_em': monitor['generated_at']}
     return {'unidades': unidades, 'secdb': secdb, 'indices': indices, 'fornecedores': fornecedores,
-            'monitor': monitor, 'historico': m.get('historico_receitas') or {},
-            'fonte_indice': m.get('fonte_indice', 'https://packages.wolfi.dev/os')}
+            'monitor': monitor, 'historico': m.get('historico_receitas') or {}, 'fonte_indice': fonte_indice,
+            'severidades': severidades, 'wolfi': wolfi, 'fontes': fontes}
 
 
 def main(argv=None, classificador=None, catalogo=None):
@@ -799,7 +935,8 @@ def main(argv=None, classificador=None, catalogo=None):
         if classificador is None:
             classificador = ClassificadorCl14(entradas['indices'], agora, entradas['fonte_indice'])
         resultado = detectar(catalogo, entradas['unidades'], classificador, entradas['secdb'],
-                             entradas['fornecedores'], entradas['monitor'], entradas['historico'], agora)
+                             entradas['fornecedores'], entradas['monitor'], entradas['historico'], agora,
+                             entradas['severidades'], entradas['wolfi'], entradas['fontes'])
     except (EntradaInvalida, ClassificadorIndisponivel, sbom_dono.SbomInvalido, apkindex.IndexFormatError,
             ValueError, OSError) as exc:
         print(f'erro de entrada: {exc}', file=sys.stderr)
