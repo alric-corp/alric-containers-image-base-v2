@@ -1,0 +1,649 @@
+"""Tests for pipeline/scripts/resumo_diario_publicacao.py (#220, D49): the reading of the state, the detection,
+the chain and the origins, the body that is built, and the post with its read-back.
+
+GitHub is replaced by an object that answers what the REST API answers in form (shapes of the documented
+responses); nothing here reaches the network, and the first real run is the coordination's. The state of the
+count passes through the published body each time, as it does in the workflow. Run, without network:
+
+    <python> -m unittest discover -s build_tests -t build_tests -p 'test_resumo_diario_publicacao.py' -v
+"""
+from datetime import datetime, timezone
+import io
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'pipeline' / 'scripts' / 'resumo_diario_publicacao.py'
+spec = importlib.util.spec_from_file_location('resumo_diario_publicacao', SCRIPT)
+pub = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pub)
+rd = pub.rd
+
+NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+NOW_TEXT = '2026-11-24T12:00:00Z'
+SEEN = '2026-11-24T10:00:00Z'
+YESTERDAY_SEEN, YESTERDAY_NOW = '2026-11-23T10:00:00Z', '2026-11-23T11:00:00Z'
+BOT = {'login': 'github-actions[bot]', 'type': 'Bot'}
+
+
+def unit(name, action='NENHUMA', findings=()):
+    return {'unidade': name, 'release': 'r1-a1', 'acao': action, 'achados': list(findings), 'gatilhos_seletor': [],
+            'acoes': {}}
+
+
+def finding(cve, action='REGISTRAR'):
+    return {'id': cve, 'acao': action, 'severidade': 'HIGH'}
+
+
+def detection(*units, seen=SEEN):
+    return {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria', 'agora': seen, 'unidades': list(units)}
+
+
+def zipped(document, name='deteccao.json'):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(name, document if isinstance(document, (bytes, str)) else json.dumps(document))
+        archive.writestr('deteccao.md', '# x\n')
+    return stream.getvalue()
+
+
+def comment(number, body, *, user=BOT, updated=None):
+    return {'id': number, 'user': user, 'body': body, 'created_at': '2026-11-23T11:00:00Z',
+            'updated_at': updated or '2026-11-23T11:00:00Z'}
+
+
+def published_yesterday(*units, number=1000):
+    """The comment the workflow posted yesterday: the body of a summary carried to today by its marker."""
+    summary = rd.summarize(detection(*units, seen=YESTERDAY_SEEN), now=YESTERDAY_NOW)
+    return comment(number, rd.compose(summary)), summary
+
+
+def run_of(number, *, conclusion='success', branch='develop', event='workflow_dispatch',
+           created='2026-11-24T09:00:00Z', title=None, updated=None):
+    return {'id': number, 'conclusion': conclusion, 'head_branch': branch, 'event': event, 'created_at': created,
+            'updated_at': updated or created, 'display_title': title}
+
+
+class FakeGitHub:
+    """Answers by path, in the form of the REST API; records every call."""
+
+    def __init__(self, comments=(), producer_runs=None, chain_runs=(), artifacts=None, archive=None,
+                 post_echo=None, fail=None):
+        self.comments = list(comments)
+        self.producer_runs = producer_runs
+        self.chain_runs = list(chain_runs)
+        self.artifacts = artifacts
+        self.archive = archive
+        self.post_echo = post_echo
+        self.fail = fail or {}
+        self.calls = []
+        self.posted = []
+
+    def json(self, method, path, query=None, body=None, absent=None):
+        self.calls.append((method, path))
+        if path in self.fail:
+            raise pub.ReadFailed('GITHUB', self.fail[path])
+        if method == 'POST' and path == f'/issues/{pub.ISSUE}/comments':
+            number = max([item['id'] for item in self.comments] + [2000]) + 1
+            self.posted.append(body['body'])
+            self.comments.append(comment(number, body['body']))
+            return {'id': number}
+        if path.startswith('/issues/comments/'):
+            number = int(path.rsplit('/', 1)[1])
+            found = next(item for item in self.comments if item['id'] == number)
+            return {'id': number, 'body': self.post_echo if self.post_echo is not None else found['body']}
+        if path == f'/actions/workflows/{pub.DETECTION_WORKFLOW}/runs':
+            return absent if self.producer_runs is None else {'workflow_runs': self.producer_runs}
+        if path == f'/actions/workflows/{pub.CHAIN_WORKFLOW}/runs':
+            return {'workflow_runs': self.chain_runs}
+        if path.endswith('/artifacts'):
+            return {'artifacts': self.artifacts if self.artifacts is not None else []}
+        raise AssertionError(f'unexpected {method} {path}')
+
+    def pages(self, path, query, key=None):
+        self.calls.append(('GET', path))
+        if path in self.fail:
+            raise pub.ReadFailed('GITHUB', self.fail[path])
+        assert path == f'/issues/{pub.ISSUE}/comments'
+        return list(self.comments)
+
+    def download(self, path):
+        self.calls.append(('GET', path))
+        return self.archive
+
+
+def producer(number=500, **options):
+    return [run_of(number, **options)], [{'id': 9000, 'name': f'{pub.DETECTION_ARTIFACT}{number}-a1', 'expired': False}]
+
+
+def world(*, previous_units=(unit('go1-25'),), today_units=None, **options):
+    """A GitHub with yesterday's published summary, today's detection and an empty chain."""
+    comments = list(options.pop('comments', ()))
+    if previous_units is not None and previous_units != 'none':
+        comments.append(published_yesterday(*previous_units)[0])
+    runs, artifacts = producer()
+    return FakeGitHub(comments, runs, options.pop('chain_runs', ()), artifacts,
+                      zipped(detection(*(today_units if today_units is not None else (unit('go1-25'),)))),
+                      **options)
+
+
+class TransportTests(unittest.TestCase):
+    def github(self, answers):
+        class Transport:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, url, body=None, authorized=True):
+                self.calls.append((method, url, body, authorized))
+                return answers.pop(0)
+        transport = Transport()
+        return pub.GitHub(transport, 'owner/name'), transport
+
+    def test_the_repository_must_be_owner_and_name(self):
+        for bad in ('', 'name', 'a/b/c', 'a b/c', None, 'a/../b'):
+            with self.subTest(bad=bad), self.assertRaises(pub.Refused):
+                pub.GitHub(object(), bad)
+
+    def test_paging_reads_until_a_short_page_and_refuses_to_run_without_end(self):
+        full = [{'id': n} for n in range(100)]
+        github, transport = self.github([(200, {}, json.dumps(full).encode()), (200, {}, json.dumps(full).encode()),
+                                         (200, {}, b'[{"id": 1}]')])
+        self.assertEqual(len(github.pages('/issues/214/comments', {})), 201)
+        self.assertEqual([call[1].rsplit('=', 1)[1] for call in transport.calls], ['1', '2', '3'])
+        endless = [(200, {}, json.dumps(full).encode())] * pub.PAGE_LIMIT
+        github, _ = self.github(list(endless))
+        with self.assertRaises(pub.ReadFailed) as raised:
+            github.pages('/issues/214/comments', {})
+        self.assertEqual(raised.exception.code, 'LISTA_LONGA')
+
+    def test_a_page_that_is_not_a_list_is_a_failed_reading(self):
+        github, _ = self.github([(200, {}, b'{"message": "x"}')])
+        with self.assertRaises(pub.ReadFailed):
+            github.pages('/issues/214/comments', {})
+
+    def test_status_codes_and_unreadable_answers(self):
+        github, _ = self.github([(404, {}, b'{}')])
+        self.assertEqual(github.json('GET', '/actions/workflows/x/runs', absent={'a': 1}), {'a': 1})
+        for status, data in ((404, b'{}'), (500, b'{}'), (403, b'{}'), (200, b'not json'), (200, b'\xff')):
+            with self.subTest(status=status), self.assertRaises(pub.ReadFailed):
+                self.github([(status, {}, data)])[0].json('GET', '/issues/214/comments')
+
+    def test_the_download_follows_the_redirect_without_the_token_and_only_to_a_known_host(self):
+        good = 'https://pipelines.blob.core.windows.net/x?sig=1'
+        github, transport = self.github([(302, {'Location': good}, b''), (200, {}, b'ZIP')])
+        self.assertEqual(github.download('/actions/artifacts/1/zip'), b'ZIP')
+        self.assertEqual([call[3] for call in transport.calls], [True, False])      # the token does not follow
+        for location in ('http://pipelines.blob.core.windows.net/x', 'https://evil.example/x',
+                         'https://blob.core.windows.net.evil.example/x', ''):
+            with self.subTest(location=location):
+                github, transport = self.github([(302, {'location': location}, b'')])
+                with self.assertRaises(pub.ReadFailed):
+                    github.download('/actions/artifacts/1/zip')
+                self.assertEqual(len(transport.calls), 1)
+        for status in (404, 500):
+            with self.subTest(status=status), self.assertRaises(pub.ReadFailed):
+                self.github([(status, {}, b'')])[0].download('/actions/artifacts/1/zip')
+
+    def test_the_real_transport_sends_the_token_only_when_asked_and_never_follows_a_redirect(self):
+        transport = pub.Transport('TOKEN-VALUE')
+        seen = []
+
+        class Answer:
+            status = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _):
+                return b'{}'
+
+        class Opener:
+            def open(self, request, timeout):
+                seen.append((request.full_url, dict(request.header_items()), request.get_method(), request.data, timeout))
+                return Answer()
+        transport.opener = Opener()
+        transport.request('GET', 'https://api.github.com/repos/a/b/x')
+        transport.request('POST', 'https://api.github.com/repos/a/b/x', {'body': 'é'})
+        transport.request('GET', 'https://pipelines.blob.core.windows.net/x', authorized=False)
+        self.assertEqual(seen[0][1]['Authorization'], 'Bearer TOKEN-VALUE')
+        self.assertEqual(seen[1][3], json.dumps({'body': 'é'}).encode('utf-8'))
+        self.assertNotIn('Authorization', seen[2][1])
+        self.assertEqual({item[4] for item in seen}, {pub.TIMEOUT})
+        self.assertIsNone(pub._NoRedirect().redirect_request(None, None, 302, 'x', {}, 'https://elsewhere'))
+
+        class Failing:
+            def open(self, request, timeout):
+                raise urllib.error.URLError('down')
+        transport.opener = Failing()
+        with self.assertRaises(pub.ReadFailed):
+            transport.request('GET', 'https://api.github.com/repos/a/b/x')
+
+
+class StateTests(unittest.TestCase):
+    def body(self, *units, now=YESTERDAY_NOW, seen=YESTERDAY_SEEN):
+        return rd.compose(rd.summarize(detection(*units, seen=seen), now=now))
+
+    def test_the_newest_valid_marker_of_the_bot_is_the_state(self):
+        old = comment(10, self.body(unit('a'), now='2026-11-22T11:00:00Z', seen='2026-11-22T10:00:00Z'))
+        new = comment(20, self.body(unit('b')))
+        state, newest, invalid = pub.read_state([old, comment(15, 'a person wrote this'), new])
+        self.assertEqual((state['agora'], newest, invalid), (YESTERDAY_NOW, 20, []))
+
+    def test_what_is_not_the_bots_valid_marker_is_not_state(self):
+        good = self.body(unit('a'))
+        forged = good.replace(YESTERDAY_SEEN, '2026-10-01T10:00:00Z', 1)
+        cases = {
+            'a person with the marker': ([comment(5, good, user={'login': 'someone', 'type': 'User'})], (None, None, [])),
+            'the bot name on a user': ([comment(5, good, user={'login': 'github-actions[bot]', 'type': 'User'})],
+                                       (None, None, [])),
+            'no user': ([dict(comment(5, good), user=None)], (None, None, [])),
+            'marker not on the first line': ([comment(5, 'x\n' + good)], (None, None, [])),
+            'no body': ([dict(comment(5, good), body=None)], (None, None, [])),
+            'an id that is not a number': ([dict(comment(5, good), id='5')], (None, None, [])),
+            'edited after it was posted': ([comment(5, good, updated='2026-11-23T12:00:00Z')], (None, 5, [5])),
+            'forged state': ([comment(5, forged)], (None, 5, [5])),
+        }
+        for name, (comments, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(pub.read_state(comments), expected)
+
+    def test_a_newer_invalid_marker_falls_back_to_the_older_valid_one_and_is_reported(self):
+        good = comment(10, self.body(unit('a')))
+        broken = comment(20, self.body(unit('a')).replace(YESTERDAY_SEEN, '2026-10-01T10:00:00Z', 1))
+        state, newest, invalid = pub.read_state([good, broken])
+        self.assertEqual((state['agora'], newest, invalid), (YESTERDAY_NOW, 20, [20]))
+
+
+class DetectionTests(unittest.TestCase):
+    def test_which_run_of_the_producer_is_read(self):
+        runs = [run_of(1, created='2026-11-20T00:00:00Z'), run_of(2, created='2026-11-22T00:00:00Z'),
+                run_of(3, created='2026-11-23T00:00:00Z', conclusion='failure'),
+                run_of(4, created='2026-11-23T00:00:00Z', branch='v2-1/feature'),
+                run_of(5, created='2026-11-23T00:00:00Z', event='pull_request'),
+                run_of(6, created='2026-11-23T00:00:00Z', event='push'),
+                run_of(7, created='2026-11-23T00:00:00Z', conclusion=None), 'x', {'id': 'q'}]
+        self.assertEqual(pub.pick_detection_run(runs)['id'], 2)
+        self.assertEqual(pub.pick_detection_run(runs + [run_of(8, event='schedule', created='2026-11-23T05:00:00Z')])['id'], 8)
+        self.assertEqual(pub.pick_detection_run(runs, 1)['id'], 1)
+        for override in (3, 4, 5, 6, 7, 99):          # a run that is not accepted cannot be named either
+            with self.subTest(override=override), self.assertRaises(pub.ReadFailed) as raised:
+                pub.pick_detection_run(runs, override)
+            self.assertEqual(raised.exception.code, 'EXECUCAO_NAO_ACEITA')
+        with self.assertRaises(pub.ReadFailed) as raised:
+            pub.pick_detection_run([runs[2], runs[3]])
+        self.assertEqual(raised.exception.code, 'SEM_EXECUCAO_DO_PRODUTOR')
+
+    def test_which_artifact_of_the_run_is_read(self):
+        good = {'id': 1, 'name': 'self-healing-detection-r500-a1', 'expired': False}
+        self.assertEqual(pub.pick_artifact([good], 500)['id'], 1)
+        for name, artifacts, code in (
+                ('none', [], 'SEM_ARTIFACT'),
+                ('expired', [dict(good, expired=True)], 'SEM_ARTIFACT'),
+                ('another run', [dict(good, name='self-healing-detection-r501-a1')], 'SEM_ARTIFACT'),
+                ('a longer run id', [dict(good, name='self-healing-detection-r5000-a1')], 'SEM_ARTIFACT'),
+                ('another name', [dict(good, name='other-r500-a1')], 'SEM_ARTIFACT'),
+                ('no attempt', [dict(good, name='self-healing-detection-r500-a')], 'SEM_ARTIFACT'),
+                ('expired unknown', [{k: v for k, v in good.items() if k != 'expired'}], 'SEM_ARTIFACT'),
+                ('two attempts', [good, dict(good, id=2, name='self-healing-detection-r500-a2')], 'ARTIFACT_AMBIGUO')):
+            with self.subTest(case=name), self.assertRaises(pub.ReadFailed) as raised:
+                pub.pick_artifact(artifacts, 500)
+            self.assertEqual(raised.exception.code, code)
+
+    def test_the_zip_is_read_as_bounded_strict_json(self):
+        self.assertEqual(pub.read_zip(zipped({'a': 1})), {'a': 1})
+        cases = {'not a zip': b'PK nothing', 'no member': zipped({}, name='other.json'),
+                 'duplicate key': zipped('{"a": 1, "a": 2}'), 'NaN': zipped('{"a": NaN}'),
+                 'not utf-8': zipped(b'\xff\xfe'), 'not JSON': zipped('{x'),
+                 'too big': zipped(b'[' + b'0,' * pub.DETECTION_LIMIT + b'0]')}
+        for name, data in cases.items():
+            with self.subTest(case=name), self.assertRaises(pub.ReadFailed):
+                pub.read_zip(data)
+
+    def test_the_detection_read_end_to_end_and_the_absent_producer(self):
+        github = world()
+        found, number = pub.read_detection(github)
+        self.assertEqual((found['agora'], number), (SEEN, 500))
+        self.assertIn(('GET', '/actions/artifacts/9000/zip'), github.calls)
+        absent = FakeGitHub(producer_runs=None)
+        with self.assertRaises(pub.ReadFailed) as raised:
+            pub.read_detection(absent)
+        self.assertEqual(raised.exception.code, 'PRODUTOR_AUSENTE')
+
+
+class ChainTests(unittest.TestCase):
+    TITLE = 'cycle DEV go1-25 python3-13 at ' + '0' * 40
+
+    def failing(self, number, **options):
+        options.setdefault('conclusion', 'failure')
+        options.setdefault('title', self.TITLE)
+        options.setdefault('created', '2026-11-24T05:00:00Z')
+        return run_of(number, **options)
+
+    def test_a_failed_run_of_the_window_is_one_failure_per_unit_of_its_title(self):
+        runs = [self.failing(1), self.failing(2, conclusion='timed_out', title='cycle DEV nodejs24 at ' + 'a' * 40 + ' resume 123-a2'),
+                self.failing(3, conclusion='success'), self.failing(4, conclusion='cancelled'),
+                self.failing(5, created='2026-11-23T11:59:59Z')]
+        failures, reads = pub.chain_failures(runs, NOW)
+        self.assertEqual(reads, [])
+        self.assertEqual([(item['unidade'], item['tipo'], item['detalhe']) for item in failures],
+                         [('go1-25', 'CADEIA_PARADA', 'run r1 terminou em failure'),
+                          ('python3-13', 'CADEIA_PARADA', 'run r1 terminou em failure'),
+                          ('nodejs24', 'CADEIA_PARADA', 'run r2 terminou em timed_out')])
+        rd.summarize(detection(unit('go1-25'), unit('python3-13'), unit('nodejs24')), now=NOW_TEXT, failures=failures)
+
+    def test_a_title_it_cannot_read_is_a_failed_reading_never_a_failure_of_a_guessed_unit(self):
+        for title in (None, 'cycle DEV', 'cycle DEV UPPER at ' + '0' * 40, 'cycle DEV a;b at ' + '0' * 40,
+                      'cycle DEV go1-25 at short', 'something else'):
+            with self.subTest(title=title):
+                failures, reads = pub.chain_failures([self.failing(1, title=title)], NOW)
+                self.assertEqual((failures, reads), ([], [{'fonte': 'CADEIA', 'codigo': 'TITULO_ILEGIVEL'}]))
+
+    def test_a_run_without_a_usable_instant_is_a_failed_reading(self):
+        failures, reads = pub.chain_failures([dict(self.failing(1), updated_at=None)], NOW)
+        self.assertEqual((failures, reads), ([], [{'fonte': 'CADEIA', 'codigo': 'EXECUCAO_SEM_INSTANTE'}]))
+
+    def test_a_full_page_that_may_not_reach_the_start_of_the_window_is_incomplete(self):
+        inside = [self.failing(n, conclusion='success') for n in range(100)]
+        self.assertEqual(pub.chain_failures(inside, NOW)[1], [{'fonte': 'CADEIA', 'codigo': 'LISTAGEM_INCOMPLETA'}])
+        reached = inside[:99] + [self.failing(100, conclusion='success', created='2026-11-20T00:00:00Z')]
+        self.assertEqual(pub.chain_failures(reached, NOW)[1], [])
+        self.assertEqual(pub.chain_failures(inside[:99], NOW)[1], [])         # a short page is the whole listing
+
+    def test_a_listing_that_is_not_a_list_fails(self):
+        class Github:
+            def json(self, *_arguments, **_options):
+                return {'workflow_runs': None}
+        with self.assertRaises(pub.ReadFailed):
+            pub.read_chain(Github(), NOW)
+
+
+class OriginTests(unittest.TestCase):
+    def test_each_unit_goes_to_the_selector_with_its_two_members(self):
+        calls = []
+
+        def classify(members, declaration):
+            calls.append((members, declaration))
+            if members[0] == 'refused':
+                raise pub.route.Refused('x' * 500)
+            return [{'origin': 'rota-alternativa' if members[0] == 'route' else 'wolfi'}]
+        with mock.patch.object(pub.route, 'classify', classify):
+            found, refused = pub.origins_of(['plain', 'route', 'refused'], {'d': 1})
+        self.assertEqual(found, {'plain': 'WOLFI', 'route': 'ROTA_ALTERNATIVA'})
+        self.assertEqual(list(refused), ['refused'])
+        self.assertEqual(len(refused['refused']), 200)
+        self.assertEqual(calls[0], (['plain', 'plain-dev'], {'d': 1}))
+
+    def test_with_the_real_selector_a_declared_route_and_an_unknown_unit(self):
+        declaration = {'go1-25': (pub.route.ROTA, frozenset({'image-base-nodejs-22'}))}
+        found, refused = pub.origins_of(['go1-25', 'no-such-unit'], declaration)
+        self.assertEqual(found, {})                      # the declared route does not match the recipes, the unit is unknown
+        self.assertEqual(sorted(refused), ['go1-25', 'no-such-unit'])
+        found, _ = pub.origins_of(['go1-25'], {})
+        self.assertEqual(found, {'go1-25': 'WOLFI'})
+
+
+class BuildTests(unittest.TestCase):
+    def build(self, github, **options):
+        directory = tempfile.mkdtemp(prefix='resumo-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(directory, ignore_errors=True))
+        out = os.path.join(directory, 'out')
+        return pub.build(github, NOW, out_dir=out, **options), Path(out)
+
+    def test_a_normal_day_carries_the_count_through_the_published_marker(self):
+        github = world(previous_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])],
+                       today_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
+        plan, out = self.build(github)
+        self.assertEqual((plan['publicar'], plan['comentario_anterior'], plan['primeira_execucao'], plan['avisar']),
+                         (True, 1000, False, False))
+        body = (out / 'body.md').read_text()
+        state = rd.read_marker(body)
+        self.assertEqual([(item['desde'], item['confirmado_em']) for item in state['contagens']],
+                         [(YESTERDAY_SEEN, SEEN)])
+        self.assertEqual(plan['body_sha256'], pub._digest(body))
+        self.assertEqual(json.loads((out / 'plan.json').read_text()), plan)
+        self.assertFalse([call for call in github.calls if call[0] == 'POST'])         # build writes nothing
+
+    def test_the_origin_of_each_unit_comes_from_the_selector_into_the_summary(self):
+        github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25'), unit('python3-13')])
+        asked = []
+
+        def classify(members, declaration):
+            asked.append(members)
+            if members[0] == 'python3-13':
+                raise pub.route.Refused('declared wolfi but the recipes use a Factory package')
+            return [{'origin': 'rota-alternativa'}]
+        with mock.patch.object(pub.route, 'classify', classify):
+            plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertIn('| go1-25 | ROTA_ALTERNATIVA |', body)
+        self.assertIn('| python3-13 | NAO_INFORMADA |', body)
+        self.assertEqual(asked, [['go1-25', 'go1-25-dev'], ['python3-13', 'python3-13-dev']])
+        self.assertIn('python3-13', json.loads((out / 'record.json').read_text())['origens_recusadas'])
+        self.assertFalse(plan['avisar'])                # a refused route is a known block, not a notice
+
+    def test_the_detection_already_published_is_not_published_twice(self):
+        github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25')])
+        github.comments[0] = comment(1000, rd.compose(rd.summarize(detection(unit('go1-25'), seen=SEEN), now='2026-11-24T10:30:00Z')))
+        plan, out = self.build(github)
+        self.assertEqual((plan['publicar'], plan['motivo']), (False, 'DETECCAO_JA_PUBLICADA'))
+        self.assertFalse((out / 'body.md').exists())
+        self.assertIsNone(pub.publish(github, out))
+        self.assertFalse([call for call in github.calls if call[0] == 'POST'])
+
+    def test_no_producer_publishes_the_day_as_unavailable_and_holds_every_count(self):
+        github = FakeGitHub([published_yesterday(unit('go1-25', 'REGISTRAR', [finding('CVE-1')]))[0]], None)
+        plan, out = self.build(github)
+        self.assertEqual((plan['publicar'], plan['avisar']), (True, True))
+        body = (out / 'body.md').read_text()
+        self.assertIn('leitura falhou: DETECCAO, PRODUTOR_AUSENTE', body)
+        state = rd.read_marker(body)
+        self.assertEqual([(item['estado'], item['desde'], item['confirmado_em']) for item in state['contagens']],
+                         [('INDETERMINADA', YESTERDAY_SEEN, YESTERDAY_SEEN)])
+        self.assertEqual(state['deteccao_agora'], YESTERDAY_SEEN)
+
+    def test_every_reading_that_fails_is_a_notice_and_none_of_them_is_a_clean_day(self):
+        for name, fail, expected in (('artifact list', {'/actions/runs/500/artifacts': 'HTTP_500'}, 'GITHUB'),
+                                     ('chain', {f'/actions/workflows/{pub.CHAIN_WORKFLOW}/runs': 'HTTP_502'}, 'CADEIA')):
+            with self.subTest(case=name):
+                github = world(previous_units=[unit('go1-25')], fail=fail)
+                plan, out = self.build(github)
+                body = (out / 'body.md').read_text()
+                self.assertTrue(plan['avisar'])
+                self.assertIn('leitura falhou:', body)
+
+    def test_a_detection_that_the_rule_refuses_is_a_notice_and_the_state_is_still_carried(self):
+        old = detection(unit('go1-25', 'REGISTRAR', [finding('CVE-1')]), seen='2026-11-22T10:00:00Z')
+        github = world(previous_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
+        github.archive = zipped(old)
+        plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertIn('leitura falhou: DETECCAO, DETECCAO_RECUSADA', body)
+        self.assertEqual(rd.read_marker(body)['contagens'][0]['estado'], 'INDETERMINADA')
+        self.assertIn('deteccao_recusada', json.loads((out / 'record.json').read_text()))
+
+    def test_a_detection_that_is_not_an_object_is_refused_like_any_other(self):
+        github = world(previous_units=[unit('go1-25')])
+        for document in ('[]', '{"unidades": 7}', 'null'):
+            with self.subTest(document=document):
+                github.archive = zipped(document)
+                plan, out = self.build(github)
+                self.assertIn('DETECCAO_RECUSADA', (out / 'body.md').read_text())
+
+    def test_the_chain_failures_of_the_day_are_notices(self):
+        failing = run_of(77, conclusion='failure', title='cycle DEV go1-25 at ' + '0' * 40, created='2026-11-24T05:00:00Z')
+        github = world(previous_units=[unit('go1-25')], chain_runs=[failing])
+        plan, out = self.build(github)
+        self.assertTrue(plan['avisar'])
+        self.assertIn('go1-25: CADEIA_PARADA em `ciclo DEV`. `run r77 terminou em failure`', (out / 'body.md').read_text())
+
+    def test_without_a_valid_state_nothing_is_built_unless_it_is_the_first_run(self):
+        for comments in ([], [comment(5, 'a person wrote this')]):
+            github = world(previous_units='none', comments=comments)
+            with self.assertRaises(pub.Refused) as raised:
+                self.build(github)
+            self.assertEqual(raised.exception.code, pub.EXIT_NO_STATE)
+        github = world(previous_units='none')
+        plan, out = self.build(github, first_run=True)
+        self.assertEqual((plan['publicar'], plan['primeira_execucao'], plan['comentario_anterior']), (True, True, None))
+        self.assertEqual(rd.read_marker((out / 'body.md').read_text())['contagens'], [])
+
+    def test_the_first_run_is_refused_when_any_marker_exists_even_a_broken_one(self):
+        good = published_yesterday(unit('go1-25'))[0]
+        broken = dict(good, body=good['body'].replace(YESTERDAY_SEEN, '2026-10-01T10:00:00Z', 1))
+        for comments in ([good], [broken]):
+            github = world(previous_units='none', comments=comments)
+            with self.assertRaises(pub.Refused) as raised:
+                self.build(github, first_run=True)
+            self.assertEqual(raised.exception.code, pub.EXIT_REFUSED)
+
+    def test_a_broken_newest_marker_uses_the_older_state_and_says_so(self):
+        good = published_yesterday(unit('go1-25', 'REGISTRAR', [finding('CVE-1')]))[0]
+        broken = dict(good, id=1500, body=good['body'].replace(YESTERDAY_SEEN, '2026-10-01T10:00:00Z', 1))
+        github = world(previous_units='none', comments=[good, broken], today_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
+        plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertIn('leitura falhou: ESTADO, MARCADOR_INVALIDO', body)
+        self.assertEqual(rd.read_marker(body)['contagens'][0]['desde'], YESTERDAY_SEEN)
+        self.assertEqual(plan['comentario_anterior'], 1500)
+
+    def test_a_failed_reading_of_the_comments_stops_everything(self):
+        github = world(fail={f'/issues/{pub.ISSUE}/comments': 'HTTP_500'})
+        with self.assertRaises(pub.ReadFailed):
+            self.build(github)
+
+    def test_a_state_that_cannot_be_carried_is_refused_never_replaced(self):
+        future = published_yesterday(unit('go1-25'))[0]
+        later = rd.compose(rd.summarize(detection(unit('go1-25'), seen='2026-11-24T11:00:00Z'), now='2026-11-24T13:00:00Z'))
+        github = world(previous_units='none', comments=[dict(future, body=later)])
+        github.archive = zipped(detection(unit('go1-25')))
+        with self.assertRaises(pub.Refused):
+            self.build(github)
+
+
+class PublishTests(unittest.TestCase):
+    def built(self, github, **options):
+        directory = tempfile.mkdtemp(prefix='resumo-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(directory, ignore_errors=True))
+        out = os.path.join(directory, 'out')
+        return pub.build(github, NOW, out_dir=out, **options), Path(out)
+
+    def test_the_body_is_posted_and_read_back_by_its_id_byte_for_byte(self):
+        github = world(previous_units=[unit('go1-25')])
+        _, out = self.built(github)
+        number = pub.publish(github, out)
+        self.assertEqual(github.posted, [(out / 'body.md').read_text()])
+        self.assertEqual(github.calls[-1], ('GET', f'/issues/comments/{number}'))
+        # the published comment is now the newest state: a second publish of the same build is refused
+        with self.assertRaises(pub.Refused) as raised:
+            pub.publish(github, out)
+        self.assertEqual(raised.exception.code, pub.EXIT_NEWER)
+        self.assertEqual(len(github.posted), 1)
+
+    def test_a_newer_marker_since_the_build_stops_the_post(self):
+        github = world(previous_units=[unit('go1-25')])
+        _, out = self.built(github)
+        github.comments.append(comment(1200, rd.compose(rd.summarize(detection(unit('go1-25'), seen=SEEN), now='2026-11-24T11:00:00Z'))))
+        with self.assertRaises(pub.Refused) as raised:
+            pub.publish(github, out)
+        self.assertEqual(raised.exception.code, pub.EXIT_NEWER)
+        self.assertEqual(github.posted, [])
+
+    def test_a_comment_without_a_marker_since_the_build_does_not_stop_the_post(self):
+        github = world(previous_units=[unit('go1-25')])
+        _, out = self.built(github)
+        github.comments.append(comment(1200, 'a person wrote this', user={'login': 'someone', 'type': 'User'}))
+        self.assertIsInstance(pub.publish(github, out), int)
+
+    def test_a_read_back_that_differs_is_refused(self):
+        github = world(previous_units=[unit('go1-25')], post_echo='something else')
+        _, out = self.built(github)
+        with self.assertRaises(pub.Refused) as raised:
+            pub.publish(github, out)
+        self.assertEqual(raised.exception.code, pub.EXIT_READBACK)
+
+    def test_a_body_that_is_not_the_one_built_is_refused_before_any_call(self):
+        github = world(previous_units=[unit('go1-25')])
+        _, out = self.built(github)
+        (out / 'body.md').write_text((out / 'body.md').read_text() + 'x')
+        calls = len(github.calls)
+        with self.assertRaises(pub.Refused):
+            pub.publish(github, out)
+        self.assertEqual(len(github.calls), calls)
+
+    def test_the_first_publish_expects_no_marker_at_all(self):
+        github = world(previous_units='none')
+        _, out = self.built(github, first_run=True)
+        self.assertIsInstance(pub.publish(github, out), int)
+        github = world(previous_units='none')
+        _, out = self.built(github, first_run=True)
+        github.comments.append(published_yesterday(unit('go1-25'), number=1300)[0])
+        with self.assertRaises(pub.Refused):
+            pub.publish(github, out)
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, arguments, github, environment=None):
+        output = tempfile.mkdtemp(prefix='resumo-')
+        self.addCleanup(lambda: __import__('shutil').rmtree(output, ignore_errors=True))
+        out_file = os.path.join(output, 'github-output')
+        env = {'GITHUB_OUTPUT': out_file, **(environment or {})}
+        with mock.patch.dict(os.environ, env, clear=False):
+            code = pub.main(arguments(output) if callable(arguments) else arguments, github=github, clock=lambda: NOW)
+        return code, (Path(out_file).read_text() if os.path.exists(out_file) else ''), output
+
+    def test_build_then_publish_and_the_step_outputs(self):
+        github = world(previous_units=[unit('go1-25')])
+        code, outputs, directory = self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p')], github)
+        self.assertEqual(code, 0)
+        self.assertIn('publicar=true', outputs)
+        self.assertIn('comentario_anterior=1000', outputs)
+        code, _, _ = self.run_main(['publish', '--plan', os.path.join(directory, 'p')], github)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(github.posted), 1)
+
+    def test_the_exit_codes(self):
+        github = world(previous_units='none')
+        self.assertEqual(self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p')], github)[0], pub.EXIT_NO_STATE)
+        github = world(fail={f'/issues/{pub.ISSUE}/comments': 'HTTP_500'})
+        self.assertEqual(self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p')], github)[0], pub.EXIT_READ)
+        for value in ('abc', '0', '-1', '1e3', ' 5'):
+            with self.subTest(run=value):
+                self.assertEqual(self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p'),
+                                                             '--detection-run', value], world())[0], pub.EXIT_REFUSED)
+        self.assertEqual(self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p'),
+                                                     '--origins', os.path.join(base, 'absent.json')], world())[0], pub.EXIT_READ)
+
+    def test_a_named_detection_run_and_the_first_run_flag_reach_the_build(self):
+        github = world(previous_units='none')
+        code, outputs, _ = self.run_main(lambda base: ['build', '--out', os.path.join(base, 'p'), '--first-run', 'true',
+                                                       '--detection-run', '500'], github)
+        self.assertEqual(code, 0)
+        self.assertIn('publicar=true', outputs)
+
+    def test_no_token_is_refused(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(pub.main(['publish', '--plan', '/nowhere']), pub.EXIT_REFUSED)
+
+
+class SourceTests(unittest.TestCase):
+    def test_the_module_names_no_aws_and_no_account_and_reads_only_the_token_and_the_repository(self):
+        text = SCRIPT.read_text()
+        for word in ('boto', 'sts.', 'AWS_', 'assume', 'role-to-assume', 'amazonaws', 'secrets.'):
+            self.assertNotIn(word, text, word)
+        self.assertEqual(sorted(set(__import__('re').findall(r"environ(?:\.get)?\(?\[?'([A-Z_]+)'", text))),
+                         ['GITHUB_OUTPUT', 'GITHUB_REPOSITORY', 'GITHUB_TOKEN'])
+
+
+if __name__ == '__main__':
+    unittest.main()

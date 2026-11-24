@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Reading and publishing of the daily summary of the D21 self-healing (#220, D49): the part with effects.
+
+``resumo_diario.py`` is pure and owns the rule; this module reads what the rule needs from GitHub,
+calls it, and posts the result as one comment on the parent item #214 (D49, P3 a). It has no AWS, no
+role and no secret: its only credential is the ``GITHUB_TOKEN`` of the run, and every request goes to the
+repository of ``GITHUB_REPOSITORY`` over HTTPS with the standard library.
+
+``build`` (token with ``actions: read``, ``contents: read``, ``issues: read``) reads, writes nothing to GitHub:
+
+- the state: the comments of #214, newest first; the first comment of the Actions bot whose first line is a
+  marker that verifies (``resumo_diario.read_marker``) is the previous state. A comment of the bot that
+  carries a marker and does not verify (edited, cut, forged digest) is skipped and reported as a failed
+  reading of the state. No valid state is refused, unless ``--first-run`` says this is the first one and no
+  marker exists at all: a lost state is never read as "no counts";
+- the detection of #215: the newest successful run on ``develop`` (event ``workflow_dispatch`` or
+  ``schedule``) of the producer workflow ``DETECTION_WORKFLOW``, its artifact ``deteccao.json``. The
+  producer is not in this repository yet (the detection needs the captures of SBOM and scan reports, which
+  are an AWS read); until it exists the reading fails and the day is published as ``DETECCAO_INDISPONIVEL``
+  with every count held. ``--detection-run`` names one run of the producer instead of the newest;
+- the failures of the chain: the runs of ``cycle-dev.yml`` that ended ``failure`` or ``timed_out`` in the last
+  24 hours, one failure per unit of the run title. A listing that may not reach the start of the window is
+  a failed reading, not an empty one. Not covered: a gate run by hand outside a cycle, and the stage inside
+  the cycle record (only "the chain stopped" is read);
+- the origin of each unit: ``route_select.classify`` of the unit's two members against the declaration of
+  ``--origins`` (none today: every unit is ``wolfi`` unless its recipes say otherwise); a unit it refuses
+  shows ``NAO_INFORMADA`` and is listed in the record, not as a notice (the refusal is a known structural
+  block, ``pipeline/cycle-schedule-structural.json``).
+
+It writes ``body.md``, ``plan.json`` and ``record.json`` to the output directory. ``publish`` (token with
+``issues: write`` and nothing else) re-reads the comments, refuses if a newer comment of the bot with a
+marker appeared since ``build`` read them (two runs cannot both extend the same state), posts the body,
+reads the comment back by its id and compares the bytes.
+
+Never in a comment: an account, an ARN, a role, a bucket, a login or a path (``resumo_diario.FORBIDDEN``).
+Exit codes: 0 done (including "nothing new to publish"), 2 refused input or guard, 3 a reading that must
+not be guessed failed (the state), 4 no state, 5 a newer state exists, 6 the read-back differs.
+"""
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timedelta, timezone
+
+HERE = Path(os.path.abspath(__file__)).parent
+
+
+def _sibling(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rd = _sibling('resumo_diario')
+route = _sibling('route_select')
+
+ISSUE = 214                                   # the parent item (D49): where the summary is published
+DETECTION_WORKFLOW = 'self-healing-detection-dev.yml'
+DETECTION_ARTIFACT = 'self-healing-detection-r'
+DETECTION_MEMBER = 'deteccao.json'
+DETECTION_LIMIT = 4 * 1024 * 1024
+CHAIN_WORKFLOW = 'cycle-dev.yml'
+CHAIN_FAILURES = ('failure', 'timed_out')
+CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}(?: resume [A-Za-z0-9-]{1,40})?')
+BOT_LOGIN, BOT_TYPE = 'github-actions[bot]', 'Bot'
+WINDOW = timedelta(hours=24)
+PAGE = 100
+PAGE_LIMIT = 50
+REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
+ACCEPTED_EVENTS = ('workflow_dispatch', 'schedule')
+API = 'https://api.github.com'
+DOWNLOAD_HOSTS = ('.blob.core.windows.net', '.githubusercontent.com')
+TIMEOUT = 30
+EXIT_REFUSED, EXIT_READ, EXIT_NO_STATE, EXIT_NEWER, EXIT_READBACK = 2, 3, 4, 5, 6
+
+
+class Refused(Exception):
+    """A step that must not go on; ``code`` is the exit code of the command line."""
+
+    def __init__(self, message, code=EXIT_REFUSED):
+        super().__init__(message)
+        self.code = code
+
+
+class ReadFailed(Exception):
+    """A reading that did not answer what it needs; ``source`` and ``code`` go to the summary as a notice."""
+
+    def __init__(self, source, code, detail=''):
+        super().__init__(f'{source} {code} {detail}'.strip())
+        self.source, self.code, self.detail = source, code, detail
+
+
+# --- transport ---------------------------------------------------------------------------------------
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_arguments, **_options):
+        return None
+
+
+class Transport:
+    """HTTPS with the standard library; a redirect is never followed by itself (the token must not follow it)."""
+
+    def __init__(self, token, timeout=TIMEOUT):
+        self.token, self.timeout = token, timeout
+        self.opener = urllib.request.build_opener(_NoRedirect)
+
+    def request(self, method, url, body=None, authorized=True):
+        headers = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+                   'User-Agent': 'factory-resumo-diario'}
+        if authorized:
+            headers['Authorization'] = f'Bearer {self.token}'
+        data = None if body is None else json.dumps(body).encode('utf-8')
+        if data is not None:
+            headers['Content-Type'] = 'application/json'
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=self.timeout) as answer:
+                return answer.status, dict(answer.headers), answer.read(DETECTION_LIMIT * 2 + 1)
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, dict(error.headers), error.read(DETECTION_LIMIT)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise ReadFailed('GITHUB', 'SEM_RESPOSTA', type(error).__name__) from None
+
+
+class GitHub:
+    """The few reads and the one write this module makes, by path under the repository."""
+
+    def __init__(self, transport, repository):
+        if not REPOSITORY.fullmatch(repository or ''):
+            raise Refused('GITHUB_REPOSITORY is not owner/name')
+        self.transport, self.base = transport, f'{API}/repos/{repository}'
+
+    def json(self, method, path, query=None, body=None, absent=None):
+        """The decoded answer; ``absent`` is returned for a 404 when the caller can say what absence means."""
+        url = self.base + path + ('?' + urllib.parse.urlencode(query) if query else '')
+        status, _, data = self.transport.request(method, url, body)
+        if status == 404 and absent is not None:
+            return absent
+        if status not in (200, 201):
+            raise ReadFailed('GITHUB', f'HTTP_{status}', path.split('/')[1] if '/' in path else '')
+        try:
+            return json.loads(data.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            raise ReadFailed('GITHUB', 'RESPOSTA_ILEGIVEL', path.split('/')[1]) from None
+
+    def pages(self, path, query, key=None):
+        items = []
+        for number in range(1, PAGE_LIMIT + 1):
+            document = self.json('GET', path, dict(query, per_page=PAGE, page=number))
+            page = document if key is None else document.get(key) if isinstance(document, dict) else None
+            if not isinstance(page, list):
+                raise ReadFailed('GITHUB', 'LISTA_ILEGIVEL', path.split('/')[1])
+            items += page
+            if len(page) < PAGE:
+                return items
+        raise ReadFailed('GITHUB', 'LISTA_LONGA', path.split('/')[1])
+
+    def download(self, path):
+        """A zip behind a redirect: the redirect is read, checked, and followed without the token."""
+        status, headers, data = self.transport.request('GET', self.base + path)
+        if status in (301, 302, 303, 307):
+            location = {key.lower(): value for key, value in headers.items()}.get('location', '')
+            parsed = urllib.parse.urlparse(location)
+            if parsed.scheme != 'https' or not (parsed.hostname or '').endswith(DOWNLOAD_HOSTS):
+                raise ReadFailed('DETECCAO', 'DESTINO_DO_ARTIFACT')
+            status, _, data = self.transport.request('GET', location, authorized=False)
+        if status != 200 or len(data) > DETECTION_LIMIT * 2:
+            raise ReadFailed('DETECCAO', f'DOWNLOAD_HTTP_{status}')
+        return data
+
+
+# --- the state ----------------------------------------------------------------------------------------
+def read_state(comments):
+    """``(previous state or None, id of the newest marked comment of the bot or None, invalid ids)``.
+
+    Candidates are the comments of the Actions bot whose first line starts a marker; newest first by id.
+    One that is edited after it was posted, or whose marker does not verify, is invalid; the first valid one
+    is the state. The id returned is the newest candidate whether valid or not: it is what ``publish``
+    compares, so a newer comment of any kind with a marker stops a second run from extending an old state.
+    """
+    candidates = [item for item in comments if isinstance(item, dict) and isinstance(item.get('id'), int)
+                  and isinstance(item.get('user'), dict) and item['user'].get('login') == BOT_LOGIN
+                  and item['user'].get('type') == BOT_TYPE and isinstance(item.get('body'), str)
+                  and item['body'].startswith('<!-- ' + rd.MARKER_NAME)]
+    candidates.sort(key=lambda item: item['id'], reverse=True)
+    invalid = []
+    for item in candidates:
+        try:
+            if item.get('updated_at') != item.get('created_at'):
+                raise rd.InvalidInput('comment: edited after it was posted')
+            return rd.read_marker(item['body']), (candidates[0]['id'] if candidates else None), invalid
+        except rd.InvalidInput:
+            invalid.append(item['id'])
+    return None, (candidates[0]['id'] if candidates else None), invalid
+
+
+# --- the detection ------------------------------------------------------------------------------------
+def _strict_json(data):
+    def unique(pairs):
+        found = {}
+        for key, value in pairs:
+            if key in found:
+                raise ValueError('a key twice')
+            found[key] = value
+        return found
+
+    def constant(value):
+        raise ValueError(value)
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique, parse_constant=constant)
+
+
+def pick_detection_run(runs, override=None):
+    """The producer run to read: the one named, or the newest successful run on develop of an accepted event."""
+    usable = [item for item in runs if isinstance(item, dict) and isinstance(item.get('id'), int)
+              and item.get('conclusion') == 'success' and item.get('head_branch') == 'develop'
+              and item.get('event') in ACCEPTED_EVENTS and isinstance(item.get('created_at'), str)]
+    if override is not None:
+        named = [item for item in usable if item['id'] == override]
+        if len(named) != 1:
+            raise ReadFailed('DETECCAO', 'EXECUCAO_NAO_ACEITA')
+        return named[0]
+    if not usable:
+        raise ReadFailed('DETECCAO', 'SEM_EXECUCAO_DO_PRODUTOR')
+    return max(usable, key=lambda item: item['created_at'])
+
+
+def pick_artifact(artifacts, run_id):
+    """The one unexpired artifact of the run named ``self-healing-detection-r<run>-a<attempt>``."""
+    prefix = f'{DETECTION_ARTIFACT}{run_id}-a'
+    found = [item for item in artifacts if isinstance(item, dict) and isinstance(item.get('id'), int)
+             and isinstance(item.get('name'), str) and re.fullmatch(re.escape(prefix) + r'[1-9][0-9]{0,2}', item['name'])
+             and item.get('expired') is False]
+    if not found:
+        raise ReadFailed('DETECCAO', 'SEM_ARTIFACT')
+    if len(found) > 1:
+        raise ReadFailed('DETECCAO', 'ARTIFACT_AMBIGUO')
+    return found[0]
+
+
+def read_zip(data):
+    """``deteccao.json`` of the artifact zip, bounded and strict; nothing is extracted to disk."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            info = {item.filename: item for item in archive.infolist()}
+            if DETECTION_MEMBER not in info:      # the size in the header is not trusted: the read below is bounded
+                raise ReadFailed('DETECCAO', 'MEMBRO_AUSENTE')
+            with archive.open(DETECTION_MEMBER) as member:
+                raw = member.read(DETECTION_LIMIT + 1)
+    except zipfile.BadZipFile:
+        raise ReadFailed('DETECCAO', 'ZIP_ILEGIVEL') from None
+    if len(raw) > DETECTION_LIMIT:
+        raise ReadFailed('DETECCAO', 'MEMBRO_GRANDE')
+    try:
+        return _strict_json(raw)
+    except (UnicodeDecodeError, ValueError):
+        raise ReadFailed('DETECCAO', 'JSON_ILEGIVEL') from None
+
+
+def read_detection(github, override=None):
+    """``(detection document, run id)`` or ReadFailed (DETECCAO)."""
+    listed = github.json('GET', f'/actions/workflows/{DETECTION_WORKFLOW}/runs',
+                         {'branch': 'develop', 'status': 'completed', 'per_page': PAGE}, absent={'workflow_runs': None})
+    runs = listed.get('workflow_runs') if isinstance(listed, dict) else None
+    if runs is None:
+        raise ReadFailed('DETECCAO', 'PRODUTOR_AUSENTE')
+    if not isinstance(runs, list):
+        raise ReadFailed('DETECCAO', 'LISTA_ILEGIVEL')
+    run = pick_detection_run(runs, override)
+    artifacts = github.json('GET', f'/actions/runs/{run["id"]}/artifacts', {'per_page': PAGE})
+    artifact = pick_artifact(artifacts.get('artifacts') if isinstance(artifacts, dict) else [], run['id'])
+    return read_zip(github.download(f'/actions/artifacts/{artifact["id"]}/zip')), run['id']
+
+
+# --- the chain failures -------------------------------------------------------------------------------
+def chain_failures(runs, now):
+    """``(failures, read_failures)`` from the runs of the chain workflow listed newest first.
+
+    A failure is a run that ended ``failure`` or ``timed_out`` and was last updated inside the window; its
+    title names the units. A full page whose oldest run is still inside the window may hide older failures of
+    the same window, so the listing is incomplete and that is a notice, never "no failure".
+    """
+    start = now - WINDOW
+    failures, reads = [], []
+    inside = []
+    for item in runs:
+        try:
+            updated = rd._instant(item.get('updated_at'), 'run.updated_at')
+        except (rd.InvalidInput, AttributeError):
+            reads.append({'fonte': 'CADEIA', 'codigo': 'EXECUCAO_SEM_INSTANTE'})
+            continue
+        if updated >= start:
+            inside.append((item, updated))
+    if len(runs) >= PAGE and len(inside) == len(runs):
+        reads.append({'fonte': 'CADEIA', 'codigo': 'LISTAGEM_INCOMPLETA'})
+    for item, _ in inside:
+        if item.get('conclusion') not in CHAIN_FAILURES or not isinstance(item.get('id'), int):
+            continue
+        titled = CHAIN_TITLE.fullmatch(item.get('display_title') or '')
+        units = titled.group(1).split(' ') if titled else []
+        if not units or any(rd.UNIT.fullmatch(unit) is None for unit in units):
+            reads.append({'fonte': 'CADEIA', 'codigo': 'TITULO_ILEGIVEL'})
+            continue
+        failures += [{'unidade': unit, 'tipo': 'CADEIA_PARADA', 'etapa': 'ciclo DEV',
+                      'detalhe': f'run r{item["id"]} terminou em {item["conclusion"]}'} for unit in units]
+    return failures, reads
+
+
+def read_chain(github, now):
+    runs = github.json('GET', f'/actions/workflows/{CHAIN_WORKFLOW}/runs', {'status': 'completed', 'per_page': PAGE})
+    listed = runs.get('workflow_runs') if isinstance(runs, dict) else None
+    if not isinstance(listed, list):
+        raise ReadFailed('CADEIA', 'LISTA_ILEGIVEL')
+    return chain_failures(listed, now)
+
+
+# --- the origins --------------------------------------------------------------------------------------
+def origins_of(unit_names, declaration):
+    """``({unit: 'WOLFI' | 'ROTA_ALTERNATIVA'}, {unit: refusal})`` by ``route_select.classify`` unit by unit."""
+    found, refused = {}, {}
+    for name in unit_names:
+        try:
+            plan = route.classify([name, name + route.DEV_SUFFIX], declaration)
+        except (route.Refused, OSError) as error:
+            refused[name] = str(error)[:200]
+            continue
+        found[name] = 'ROTA_ALTERNATIVA' if plan[0]['origin'] == route.ROTA else 'WOLFI'
+    return found, refused
+
+
+# --- the run ------------------------------------------------------------------------------------------
+def _digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _notice(error, default):
+    """A failed reading as the summary's notice: a transport failure is the failure of the source asked."""
+    return {'fonte': error.source if error.source in rd.READ_SOURCES else default, 'codigo': error.code}
+
+
+def build(github, now, *, first_run=False, detection_run=None, declaration=None, out_dir):
+    """Read, summarize, and write ``body.md``, ``plan.json`` and ``record.json``; returns the plan."""
+    comments = github.pages(f'/issues/{ISSUE}/comments', {})
+    previous, newest, invalid = read_state(comments)
+    if previous is None and not first_run:
+        raise Refused('no valid state in the comments and this is not the first run', EXIT_NO_STATE)
+    if first_run and newest is not None:
+        raise Refused('the first run is only for a thread with no marker at all', EXIT_REFUSED)
+    reads = [{'fonte': 'ESTADO', 'codigo': 'MARCADOR_INVALIDO'}] if invalid else []
+    detection, detection_id, record = None, None, {'estado_invalido': invalid}
+    read = False                                   # a document that reads as JSON null is still a document
+    try:
+        detection, detection_id = read_detection(github, detection_run)
+        read = True
+    except ReadFailed as error:
+        reads.append(_notice(error, 'DETECCAO'))
+    failures, chain_reads = [], []
+    try:
+        failures, chain_reads = read_chain(github, now)
+    except ReadFailed as error:
+        chain_reads = [_notice(error, 'CADEIA')]
+    reads += chain_reads
+    now_text = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+    plan = {'publicar': True, 'comentario_anterior': newest, 'primeira_execucao': previous is None}
+    summary = None
+    if read:
+        listed = detection.get('unidades') if isinstance(detection, dict) else None
+        names = sorted({unit['unidade'] for unit in listed if isinstance(unit, dict)
+                        and isinstance(unit.get('unidade'), str) and rd.UNIT.fullmatch(unit['unidade'])}
+                       if isinstance(listed, list) else ())
+        origins, refused = origins_of(names, declaration or {})
+        record['origens_recusadas'] = refused
+        if previous is not None and isinstance(detection, dict) and detection.get('agora') == previous.get('deteccao_agora'):
+            plan.update(publicar=False, motivo='DETECCAO_JA_PUBLICADA')
+        else:
+            try:
+                summary = rd.summarize(detection, now=now_text, previous=previous, failures=failures,
+                                       origins=origins, read_failures=reads)
+            except rd.InvalidInput as error:
+                record['deteccao_recusada'] = str(error)[:200]
+                reads.append({'fonte': 'DETECCAO', 'codigo': 'DETECCAO_RECUSADA'})
+    if plan['publicar'] and summary is None:
+        try:
+            summary = rd.unavailable(now=now_text, previous=previous, read_failures=reads, failures=failures)
+        except rd.InvalidInput as error:
+            raise Refused(f'the state cannot be carried: {error}') from None
+    record.update(detection_run=detection_id)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=False)
+    if plan['publicar']:
+        try:
+            body = rd.compose(summary)
+        except rd.InvalidInput as error:
+            raise Refused(f'the body is not publishable: {error}') from None
+        plan.update(body_sha256=_digest(body), bytes=len(body.encode('utf-8')), dia=summary['dia'],
+                    avisar=summary['avisar'], avisos=len(summary['avisos']))
+        (out / 'body.md').write_text(body, encoding='utf-8')
+        record['resumo'] = summary
+    (out / 'plan.json').write_text(json.dumps(plan, sort_keys=True, indent=1) + '\n', encoding='utf-8')
+    (out / 'record.json').write_text(json.dumps(record, sort_keys=True, indent=1) + '\n', encoding='utf-8')
+    return plan
+
+
+def publish(github, plan_dir):
+    """Post ``body.md`` of a ``build``, if no newer state appeared, and read it back; returns the comment id."""
+    root = Path(plan_dir)
+    plan = json.loads((root / 'plan.json').read_text(encoding='utf-8'))
+    if plan.get('publicar') is not True:
+        return None
+    body = (root / 'body.md').read_text(encoding='utf-8')
+    if _digest(body) != plan.get('body_sha256'):
+        raise Refused('the body is not the one that was built')
+    _, newest, _ = read_state(github.pages(f'/issues/{ISSUE}/comments', {}))
+    if newest != plan.get('comentario_anterior'):
+        raise Refused('a newer state was published since the build read the comments', EXIT_NEWER)
+    created = github.json('POST', f'/issues/{ISSUE}/comments', body={'body': body})
+    comment = created.get('id') if isinstance(created, dict) else None
+    if not isinstance(comment, int):
+        raise Refused('the post did not answer a comment id', EXIT_READBACK)
+    back = github.json('GET', f'/issues/comments/{comment}')
+    if not isinstance(back, dict) or back.get('body') != body:
+        raise Refused(f'the comment {comment} read back differs from the body posted', EXIT_READBACK)
+    return comment
+
+
+def _github():
+    token = os.environ.get('GITHUB_TOKEN')
+    if not token:
+        raise Refused('no GITHUB_TOKEN in the environment')
+    return GitHub(Transport(token), os.environ.get('GITHUB_REPOSITORY', ''))
+
+
+def _output(**values):
+    path = os.environ.get('GITHUB_OUTPUT')
+    if path:
+        with open(path, 'a', encoding='utf-8') as handle:
+            for key, value in values.items():
+                handle.write(f'{key}={str(value).lower() if isinstance(value, bool) else value}\n')
+
+
+def main(argv=None, github=None, clock=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = parser.add_subparsers(dest='command', required=True)
+    one = sub.add_parser('build')
+    one.add_argument('--out', required=True)
+    one.add_argument('--first-run', choices=('true', 'false'), default='false')
+    one.add_argument('--detection-run', default='')
+    one.add_argument('--origins', default='')
+    two = sub.add_parser('publish')
+    two.add_argument('--plan', required=True)
+    arguments = parser.parse_args(argv)
+    try:
+        github = github or _github()
+        if arguments.command == 'build':
+            override = None
+            if arguments.detection_run:
+                if not re.fullmatch(r'[1-9][0-9]{0,18}', arguments.detection_run):
+                    raise Refused('--detection-run is not a run id')
+                override = int(arguments.detection_run)
+            declaration = route.load_declaration(Path(arguments.origins)) if arguments.origins else {}
+            now = (clock or (lambda: datetime.now(timezone.utc)))().replace(microsecond=0)
+            plan = build(github, now, first_run=arguments.first_run == 'true', detection_run=override,
+                         declaration=declaration, out_dir=arguments.out)
+            _output(publicar=plan['publicar'], comentario_anterior=plan['comentario_anterior'] or '',
+                    body_sha256=plan.get('body_sha256', ''))
+            print(json.dumps({key: value for key, value in plan.items()}, sort_keys=True))
+        else:
+            comment = publish(github, arguments.plan)
+            print(json.dumps({'comentario': comment}))
+        return 0
+    except Refused as error:
+        print(f'refused: {error}', file=sys.stderr)
+        return error.code
+    except (ReadFailed, route.Refused, OSError, ValueError) as error:
+        print(f'read failed: {type(error).__name__}: {error}', file=sys.stderr)
+        return EXIT_READ
+
+
+if __name__ == '__main__':
+    sys.exit(main())
