@@ -391,6 +391,18 @@ class DecisionTests(unittest.TestCase):
         other.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = old_recipe_with(lambda text: text + '# older\n')
         self.assertNotEqual(first['dedup_key'], decide(other, 'python3-14', sha=NEW)['dedup_key'])
 
+    def test_the_key_is_the_hash_of_the_unit_the_version_and_the_window_each_on_its_own(self):
+        basis = {'source': 'a' * 64, 'components': 'b' * 64, 'reevaluation': 'c' * 64, 'policy': 'd' * 64}
+        key = schedule.dedup_key('python3-13', basis, '2026-11-24T00:00:00Z')
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+        self.assertEqual(key, schedule.dedup_key('python3-13', dict(basis), '2026-11-24T00:00:00Z'))
+        self.assertNotEqual(key, schedule.dedup_key('python3-14', basis, '2026-11-24T00:00:00Z'))
+        self.assertNotEqual(key, schedule.dedup_key('python3-13', basis, '2026-11-25T00:00:00Z'))
+        for name in basis:
+            self.assertNotEqual(key, schedule.dedup_key('python3-13', dict(basis, **{name: 'e' * 64}), '2026-11-24T00:00:00Z'), name)
+        self.assertEqual(len({schedule.dedup_key('python3-13', basis, window) for window in
+                              ('2026-11-24T00:00:00Z', '2026-11-24T06:00:00Z', '2026-11-25T00:00:00Z')}), 3)
+
     def test_a_key_of_the_same_unit_version_and_window_is_found_in_the_cycles_of_the_window(self):
         # a resume at the new head (created in the window) whose build was at the older commit: the unit would be
         # ELIGIBLE by the build, but a cycle of the same version already started in this window
@@ -470,6 +482,20 @@ class UnitHoldTests(unittest.TestCase):
         self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
         self.assertEqual(unit_of(record)['decision'], 'HOLD')
 
+    def test_a_catalog_that_fails_after_the_first_answer_stops_the_evaluation_too(self):
+        calls = []
+
+        def once(arguments):
+            calls.append(arguments[0])
+            if len(calls) > 1:
+                raise schedule.catalog_unit.Refused('the CLI could not be run')
+            return ask(arguments)
+        sim = Sim()
+        record = evaluate(sim, ('python3-13',), ask_=once)
+        self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
+        self.assertEqual(unit_of(record)['decision'], 'HOLD')
+        self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
+
     def test_a_catalog_whose_list_and_validate_disagree_stops_the_evaluation(self):
         def disagree(arguments):
             code, document = ask(arguments)
@@ -503,6 +529,10 @@ class UnitHoldTests(unittest.TestCase):
             with self.subTest(label=label):
                 unit = decide(Sim(), local=(lambda path, data=data: data if path == POLICY else read(path), facts._lister(ROOT)))
                 self.assertEqual(unit['code'], 'POLICY_NOT_READ')
+                if data is None:
+                    self.assertEqual(unit['data']['reason'], 'the policy file is absent')
+                else:
+                    self.assertNotEqual(unit['data']['reason'], 'the policy file is absent')
 
     def test_the_route_gate_of_216_refuses_a_route_unit_without_its_declaration(self):
         unit = decide(Sim(), 'nodejs22')
@@ -628,6 +658,8 @@ class UnitHoldTests(unittest.TestCase):
                 bad('another run id', lambda r: r['cycle'].update(run_id='45295882999')),
                 bad('another attempt', lambda r: r['cycle'].update(attempt='2')),
                 bad('another unit', lambda r: r['cycle'].update(units=['go1-26'])),
+                ('a whole record of another unit than the title', (lambda sim: (sim.records.update({45295882505: derived(
+                    sim.records[45295882505], 45295882505, unit='go1-26')}), sim)[1])(Sim().only(45295882505))),
                 bad('not a record', lambda r: r.update(record='x')),
                 bad('a stage with a wrong workflow', lambda r: r['stages'][0].update(workflow='sign-dev.yml')),
                 bad('complete without the last stage', lambda r: r['stages'].pop()),
@@ -650,6 +682,12 @@ class UnitHoldTests(unittest.TestCase):
         sim.records[45296153695]['cycle']['config_sha256'] = 'c' * 64
         unit = decide(sim)
         self.assertEqual(unit['code'], 'UNIT_OPEN_HOLD')
+        # a hold that names the resume but comes with stages that ran is not a refusal either
+        sim.records[45296153695]['stages'] = copy.deepcopy(REAL['records']['45293993948']['stages'])
+        sim.records[45296153695]['hold']['stage'] = 'resume'
+        sim.records[45296153695]['continuity'] = copy.deepcopy(REAL['records']['45293993948']['continuity'])
+        sim.records[45296153695]['cycle'].update(source_sha=sim.records[45296153695]['continuity']['initial_sha'])
+        self.assertEqual(decide(sim)['code'], 'UNIT_OPEN_HOLD')
 
     def test_a_record_of_a_run_that_ended_running_is_an_open_hold(self):
         sim = Sim().only(45295882505)
@@ -659,23 +697,30 @@ class UnitHoldTests(unittest.TestCase):
         self.assertEqual((unit['code'], unit['data']['outcome']), ('UNIT_OPEN_HOLD', 'RUNNING'))
 
     def test_the_facts_that_cannot_be_read_are_a_hold_and_never_an_absence(self):
-        broken = {
-            'a file that is absent': None,
-            'a server error': ('raw', 500, {'message': 'boom'}),
-            'rate limited': ('raw', 403, {'message': 'rate limit'}),
-            'not a file': ('raw', 200, {'type': 'dir'}),
-            'content cut': ('raw', 200, dict(file_body(b'abcdef'), content=base64.b64encode(b'abc').decode())),
-            'size that does not match': ('raw', 200, dict(file_body(b'abcdef'), size=99)),
-            'blob that does not match': ('raw', 200, dict(file_body(b'abcdef'), sha='0' * 40)),
-            'large file without content': ('raw', 200, {'type': 'file', 'encoding': 'none', 'content': '', 'size': 2000000, 'sha': 'a' * 40}),
-            'not an object': ('raw', 200, ['x']),
-            'content that is not text': ('raw', 200, dict(file_body(b'abcdef'), content=7)),
+        whole = file_body(b'abcdef')
+        broken = {           # label -> (what the service answers, the reason the evaluator gives; None: the file is absent)
+            'a file that is absent': (None, None),
+            'a server error': (('raw', 500, {'message': 'boom'}), 'status 500, not a whole file'),
+            'rate limited': (('raw', 403, {'message': 'rate limit'}), 'status 403, not a whole file'),
+            'a whole file under a failed status': (('raw', 500, whole), 'status 500, not a whole file'),
+            'not a file': (('raw', 200, {'type': 'dir'}), 'status 200, not a whole file'),
+            'content cut': (('raw', 200, dict(whole, content=base64.b64encode(b'abc').decode())), 'content does not match its size or blob id'),
+            'size that does not match': (('raw', 200, dict(whole, size=99)), 'content does not match its size or blob id'),
+            'blob that does not match': (('raw', 200, dict(whole, sha='0' * 40)), 'content does not match its size or blob id'),
+            'large file without content': (('raw', 200, {'type': 'file', 'encoding': 'none', 'content': '', 'size': 0,
+                                                         'sha': blob(b'')}), 'status 200, not a whole file'),
+            'not an object': (('raw', 200, ['x']), 'status 200, not a whole file'),
+            'content that is not text': (('raw', 200, dict(whole, content=7)), 'status 200, not a whole file'),
         }
-        for label, value in broken.items():
+        for label, (value, reason) in broken.items():
             with self.subTest(label=label):
                 sim = baseline_sim(**{FRAMEWORK: value})
                 unit = decide(sim, sha=NEW)
                 self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'FACTS_NOT_READ'), unit)
+                if reason is None:      # absent: the facts refuse the material that is not there
+                    self.assertEqual(unit['data']['refusal'], 'MATERIAL_ABSENT')
+                else:                   # anything else is not a read: the answer says why
+                    self.assertEqual((unit['data']['reason'], unit['data']['path']), (reason, FRAMEWORK))
 
     def test_a_transport_defect_while_reading_a_commit_is_a_hold(self):
         sim = baseline_sim()
@@ -685,10 +730,12 @@ class UnitHoldTests(unittest.TestCase):
 
     def test_a_folder_that_cannot_be_listed_is_a_hold(self):
         sim = baseline_sim()
-        sim.answers = [('/contents/pipeline/melange/certificates/anchors', (200, {'message': 'not a list'}))]
-        self.assertEqual(decide(sim, sha=NEW)['code'], 'FACTS_NOT_READ')
-        sim.answers = [('/contents/pipeline/melange/certificates/anchors', (200, [{'type': 'file'}]))]
-        self.assertEqual(decide(sim, sha=NEW)['code'], 'FACTS_NOT_READ')
+        for answer in ((200, {}), (200, [{'type': 'file'}]), (500, [{'name': 'x'}]), (403, {'message': 'rate limit'})):
+            with self.subTest(answer=repr(answer)):
+                sim.answers = [('/contents/pipeline/melange/certificates/anchors', answer)]
+                unit = decide(sim, sha=NEW)
+                self.assertEqual((unit['code'], unit['data']['path']), ('FACTS_NOT_READ', 'pipeline/melange/certificates/anchors'))
+                self.assertIn('not a listing', unit['data']['reason'])
 
     def test_a_missing_reevaluation_policy_at_the_baseline_is_a_hold_and_not_a_change(self):
         sim = baseline_sim(**{REEVALUATION: None})
@@ -862,8 +909,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(unit_of(ok)['decision'], 'ELIGIBLE')
         self.assertLess(ok['budget']['requests']['made'], 120)
         self.assertNotIn('BUDGET_REQUESTS', codes(ok))
-        # a unit that was NO_CHANGE before the limit was reached is not turned into HOLD by it, and one that was not
-        # decided is: the limit is a HOLD of what it cut
+        # an evaluation the limit cut is not trusted for the units it did decide: the second unit is not read, and the
+        # first, which was ELIGIBLE, is a HOLD of the budget
+        sim.records[45299999998] = derived(REAL['records']['45295882505'], 45299999998, unit='python3-14', build_sha=OLD)
+        sim.add_run(45299999998, 'python3-14', OLD, record=sim.records[45299999998], conclusion='success')
+        sim.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = (ROOT / 'pipeline/frameworks/python3-14.yaml').read_bytes() + b'# older\n'
+        cut = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_requests': 24, 'max_active_units': 2})
+        self.assertEqual(unit_of(cut)['decision'], 'HOLD')
+        self.assertEqual((unit_of(cut)['code'], unit_of(cut)['data']), ('BUDGET_REQUESTS', {}))
+        self.assertEqual((unit_of(cut, 'python3-14')['code'], unit_of(cut, 'python3-14')['data']['reason']), ('FACTS_NOT_READ', 'BudgetExceeded'))
         quiet = evaluate(Sim(), ('python3-13',), params={'max_requests': 20})
         self.assertEqual(unit_of(quiet)['decision'], 'NO_CHANGE')
 
@@ -1140,6 +1194,12 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(mixed['verdict']['counts'], {'NO_CHANGE': 0, 'ELIGIBLE': 1, 'HOLD': 1})
         self.assertEqual(evaluate(sim, ('python3-13',), sha=NEW)['verdict']['decision'], 'ELIGIBLE')
         self.assertEqual(evaluate(Sim(), ('python3-13',))['verdict']['decision'], 'NO_CHANGE')
+
+    def test_a_verdict_with_no_unit_is_a_hold_and_never_no_change(self):
+        self.assertEqual(schedule.Evaluation._verdict([], [])['decision'], 'HOLD')
+        self.assertEqual(schedule.Evaluation._verdict([{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE'}], [])['decision'], 'NO_CHANGE')
+        self.assertEqual(schedule.Evaluation._verdict([{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE'}],
+                                                      [{'unit': None, 'code': 'X'}])['decision'], 'HOLD')
 
     def test_the_window_is_the_slot_of_the_declared_hours(self):
         self.assertEqual(schedule.window_of(NOW, 86400), ('2026-11-24T00:00:00Z', int(NOW // 86400) * 86400))

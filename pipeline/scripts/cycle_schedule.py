@@ -247,6 +247,11 @@ def window_of(now, seconds):
     return _stamp(start), start
 
 
+def dedup_key(unit, basis, window):
+    """The key of one cycle: one unit, one version (the hash of the basis it is built from) and one window."""
+    return facts.fingerprint({'unit': unit, 'version': facts.fingerprint(basis), 'window': window})
+
+
 # ---- the contents of a commit, by GET -------------------------------------------------------------
 
 class ContentsAt:
@@ -621,7 +626,7 @@ class Evaluation:
             return row
         version = facts.fingerprint(current)
         duplicates = self.started_in_window(unit, current)
-        key = facts.fingerprint({'unit': unit, 'version': version, 'window': self.window})
+        key = dedup_key(unit, current, self.window)
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
@@ -734,7 +739,7 @@ class Evaluation:
 def _units(text):
     """The units asked for: empty is the whole catalog; a name out of form, a repeat or too many is Refused."""
     names = text.split(' ') if text else []
-    if text != text.strip() or '  ' in text or any(UNIT.fullmatch(name) is None for name in names) \
+    if text != text.strip() or any(UNIT.fullmatch(name) is None for name in names) \
             or len(set(names)) != len(names):
         raise Refused('units must be unit ids separated by single spaces, each once')
     return names
