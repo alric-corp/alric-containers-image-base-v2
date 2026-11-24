@@ -1,0 +1,1214 @@
+"""Offline tests of pipeline/scripts/cycle_schedule.py (#179 cut 3c-1, #239), outside the CI discovery.
+
+What is proven here, and how:
+
+* the decision per unit (NO_CHANGE, ELIGIBLE, HOLD) over a simulated GitHub that answers GET only. The cycle
+  runs, the cycle records and the push CI of the head are REAL answers of the service (``REAL``: the seven cycle
+  runs of ``cycle-dev.yml`` of 2026-11-23/24, among them 45293993948 (HOLD) and its resume 45295882505
+  (COMPLETE), the refusals 45296153695 and 45296244455, and the records of their artifacts; the push CI run of the
+  head ``d307ee53``). The contents of the repository at a commit are the real files of this checkout, with the
+  changes a test makes at the baseline commit, so the facts are the real ``cycle_facts`` facts;
+* every HOLD has its own code and a test; a gate of the evaluation holds an ELIGIBLE unit and leaves NO_CHANGE;
+* the evaluator never writes: its reader and its fetcher have no write method, the module does not name a
+  transport that writes, and the only file it makes is the record;
+* the command line: exit codes, the refused mode, the record.
+
+What is not proven: the real HTTP reader against the real service (its GET paths were exercised by hand against
+the real service, read only), and what a later increment does with ELIGIBLE. No network, no AWS, no dispatch.
+
+Run from the repository root:
+    <python> -m unittest discover -s build_tests -t build_tests -p 'test_cycle_schedule.py' -v
+CYCLE_SCHEDULE_SOURCE replaces the evaluator under test (the mutants script uses it).
+"""
+import ast
+import base64
+import calendar
+import contextlib
+import copy
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = Path(os.environ.get('CYCLE_SCHEDULE_SOURCE', ROOT / 'pipeline/scripts/cycle_schedule.py'))
+spec = importlib.util.spec_from_file_location('cycle_schedule', SCRIPT)
+schedule = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(schedule)
+runner, adapter, facts, route = schedule.runner, schedule.adapter, schedule.facts, schedule.route
+
+R = schedule.REPOSITORY
+HEAD = 'd307ee53686dac7b52a50ea2ef980f77bc842f88'      # the real head of develop of the proofs
+NEW = 'e' * 40                                          # a head that has the same files as the checkout
+OLD = 'a' * 40                                          # a baseline commit the tests give contents to
+RUN = '900000001'
+NOW = calendar.timegm(time.strptime('2026-11-24T00:40:00', '%Y-%m-%dT%H:%M:%S'))
+UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
+CATALOG = tuple((unit, (unit, unit + '-dev')) for unit in UNITS)
+WORKFLOWS = ROOT / '.github/workflows'
+CONTEXT = {'event': 'workflow_dispatch', 'repository': R, 'ref': 'refs/heads/develop', 'sha': HEAD,
+           'workflow_ref': f'{R}/.github/workflows/cycle-schedule.yml@refs/heads/develop', 'run_id': RUN, 'attempt': '1'}
+ENVIRON = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': R, 'GITHUB_REF': 'refs/heads/develop',
+           'GITHUB_WORKFLOW_REF': CONTEXT['workflow_ref'], 'GITHUB_SHA': HEAD, 'GITHUB_RUN_ID': RUN,
+           'GITHUB_RUN_ATTEMPT': '1'}
+PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
+          'max_requests': 1000, 'max_active_units': 8}
+FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
+POLICY = 'policies/promotion/DEV.json'
+REEVALUATION = 'pipeline/reevaluation.json'
+MIRROR = {'schema_version': 1, 'units': {
+    'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']},
+    'dotnet10': {'origin': 'rota-alternativa', 'packages': ['factory-aspnet-10', 'factory-dotnet-10-sdk']}}}
+
+# Real answers of the service (compact: only the fields the evaluator reads), kept as they were read on 2026-11-24.
+REAL = json.loads(r'''{"ci":[{"conclusion":"success","created_at":"2026-11-23T23:38:34Z","display_title":"Merge pull request #264 from alric-corp/v2-394/claude-op1-179-corte3b\u2026","event":"push","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45290582452,"path":".github/workflows/ci.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T23:48:02Z"}],"cycle":[{"conclusion":"failure","created_at":"2026-11-24T00:19:39Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993947","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45296244455,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:20:06Z"},{"conclusion":"failure","created_at":"2026-11-24T00:18:58Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993948","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45296153695,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:19:17Z"},{"conclusion":"success","created_at":"2026-11-24T00:16:58Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993948","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45295882505,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:18:22Z"},{"conclusion":"failure","created_at":"2026-11-24T00:03:32Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45293993948,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:16:03Z"},{"conclusion":"failure","created_at":"2026-11-24T00:02:20Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45218662124","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45293834864,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:02:44Z"},{"conclusion":"success","created_at":"2026-11-23T16:37:49Z","display_title":"cycle DEV python3-13 at 5a5a75e67564acc274eb12622452f82e916aad3d","event":"workflow_dispatch","head_branch":"develop","head_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","id":45218662124,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T16:50:31Z"},{"conclusion":"failure","created_at":"2026-11-23T15:35:01Z","display_title":"cycle DEV python3-13 at f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","event":"workflow_dispatch","head_branch":"develop","head_sha":"f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","id":45206840659,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T15:35:28Z"}],"records":{"45206840659":{"cycle":{"attempt":"1","config_sha256":"1e647118d9e7779ce123390324ff37812f0c657b491280922430f35ab851e2b6","op_id":"op-cycle-r45206840659-a1","run_id":"45206840659","source_sha":"f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","units":["python3-13"],"window":"dev-v2-cycle-r45206840659"},"hold":{"code":"AMBIGUOUS","detail":"the run of the response is not the one that was asked for: display_title is not the expected one","stage":"build","units":["python3-13"]},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":null,"conclusion":null,"dispatch_outcome":"AMBIGUOUS","run_id":null,"stage":"build","step_sha256":"82287c04e31010c2b30662b949ac0b59dad0e0681c7e406c29e0c4d11af5a43d","units":["python3-13"],"url":null,"workflow":"build-scan-publish-dev.yml"}]},"45218662124":{"cycle":{"attempt":"1","config_sha256":"21b78b23183cbf9dc4a934fd7865080bd2c9ec8650d6b18293c0b3c82e98983f","op_id":"op-cycle-r45218662124-a1","run_id":"45218662124","source_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","units":["python3-13"],"window":"dev-v2-cycle-r45218662124"},"hold":null,"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used"],"outcome":"COMPLETE","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45218732526,"stage":"build","step_sha256":"4f439abbd0a1e6ad155b442ee765d2194ce7ef8b15a9435e909eb1f07672f438","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45218732526","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219187420,"stage":"sign","step_sha256":"653c49644baf8109f197c637de313257d61fb3ee1dc6b25449c03e96e9c0b6cd","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219187420","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219536906,"stage":"register","step_sha256":"51a1eb2d723c3286c89291fd5e61c60f12a1e16d21d15c560625c7740dc31813","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219536906","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219696716,"stage":"consumer_smoke","step_sha256":"ac990e0101d2548d3e87a85cc544a8df2e4f83e8aa352583879a3fdda830c5ff","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219696716","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219950520,"stage":"approve","step_sha256":"5533de6e5ba4aa45c8620bbba5c2effbcffd30cd22800ca70e49d149c6a752e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219950520","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220417813,"stage":"promote","step_sha256":"b50d8c01471f8471a6bf0bad1c42f0c13cd22b92f7ffdc08cc22e1431b53065f","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220417813","workflow":"promote-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220862278,"stage":"independent_read","step_sha256":"4a3c06edd6aba7815eb4c2c0f5b9e2c0f26b861ad84689b67356e8aa5eea950a","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220862278","workflow":"independent-read-dev.yml"}]},"45293834864":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"21b78b23183cbf9dc4a934fd7865080bd2c9ec8650d6b18293c0b3c82e98983f","op_id":"op-cycle-r45293834864-a1","run_id":"45293834864","runner_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","source_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","units":["python3-13"],"window":"dev-v2-cycle-r45218662124"},"hold":{"code":"DEVELOP_MOVED_CONSUMED","detail":"24 changed path(s) are consumed by the chain, for example .github/workflows/cycle-dev.yml","evidence":{"ahead_by":26,"base":"5a5a75e67564acc274eb12622452f82e916aad3d","behind_by":0,"consumed_count":24,"consumed_paths":[".github/workflows/cycle-dev.yml","build_tests/test_cycle_runner.py","build_tests/test_promote_hom.py","build_tests/test_route_select.py","pipeline/hom/approval_runs.py","pipeline/hom/approve-policy-hom.yml","pipeline/hom/hom_approval.py","pipeline/hom/hosted.py","pipeline/hom/identity.py","pipeline/hom/oci.py"],"files":27,"head":"d307ee53686dac7b52a50ea2ef980f77bc842f88","status":"ahead","total_commits":26},"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":1,"chain":[{"attempt":1,"conclusion":"success","hold":null,"hold_stage":null,"op_id":"op-cycle-r45218662124-a1","outcome":"COMPLETE","run_id":45218662124}],"conclusion":"success","hold":null,"input":"45218662124","op_id":"op-cycle-r45218662124-a1","outcome":"COMPLETE","record_sha256":"sha256:c221791f0fb39de3f6f61eed6b19e22e3a10d442b1ed7f139e8ccd2a5af7151a","run_id":45218662124,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]},"45293993948":{"continuity":{"advances":[],"build_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"b7fb5ab57eac46be8904370f6111b1bab78a8da7f8562dc9ab39531b90c667d9","op_id":"op-cycle-r45293993948-a1","run_id":"45293993948","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":"dev-v2-cycle-r45293993948"},"hold":{"code":"DESTINATION_UNKNOWN","detail":"the group of the destination is not free","evidence":null,"expected_title":"independent DEV release r45294038230-a1","observed_title":null,"stage":"independent_read","units":["python3-13"]},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294038230,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"build","step_sha256":"ecbf26289812adc80e1038dfad63948e428b330829a973b1fe186ece5f236dc6","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294038230","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294380224,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"sign","step_sha256":"e772fc4e8a9576345b930dedc4efd1f2bda832169ce60dadd1a15d77d03f4a90","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294380224","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294566744,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"register","step_sha256":"e51204a2d18076c07909ef73575ff037cc1cb6fad2b771f49668bf2bca599234","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294566744","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294685457,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"consumer_smoke","step_sha256":"1cac55b9dea801a3ece6c7e4b667f63094eabbc2cbd4a8d6b6791300180b95b4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294685457","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294869254,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"approve","step_sha256":"3b352bd727a5d33c4aaf42a61bedc1b9bab5773288e964f1ddca2727d28d45e4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294869254","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45295348186,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"promote","step_sha256":"f5b4682511aa535474b0fcfda8a758c8503d42e4f22935ea1fc542516cdfe3e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295348186","workflow":"promote-dev.yml"},{"attempt":null,"conclusion":null,"dispatch_outcome":"DESTINATION_UNKNOWN","run_id":null,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"independent_read","step_sha256":"6603e2686ea96dfc03ac7f389cdcc4759dab5c1e0d4e0974e17622a26c6d4807","units":["python3-13"],"url":null,"workflow":"independent-read-dev.yml"}]},"45295882505":{"continuity":{"advances":[],"build_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"b7fb5ab57eac46be8904370f6111b1bab78a8da7f8562dc9ab39531b90c667d9","op_id":"op-cycle-r45295882505-a1","run_id":"45295882505","runner_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":"dev-v2-cycle-r45293993948"},"hold":null,"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"COMPLETE","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":1,"chain":[{"attempt":1,"conclusion":"failure","hold":"DESTINATION_UNKNOWN","hold_stage":"independent_read","op_id":"op-cycle-r45293993948-a1","outcome":"HOLD","run_id":45293993948}],"conclusion":"failure","hold":"DESTINATION_UNKNOWN","input":"45293993948","op_id":"op-cycle-r45293993948-a1","outcome":"HOLD","record_sha256":"sha256:ffd597eada2bf6dd1e36187180eeddca28dcdf11c47daa59c5580c16015e8b43","run_id":45293993948,"summary":{"dispatched":1,"inherited":6}},"schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:03:51Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294038230,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"build","step_sha256":"ecbf26289812adc80e1038dfad63948e428b330829a973b1fe186ece5f236dc6","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294038230","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:06:17Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294380224,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"sign","step_sha256":"e772fc4e8a9576345b930dedc4efd1f2bda832169ce60dadd1a15d77d03f4a90","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294380224","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:07:37Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294566744,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"register","step_sha256":"e51204a2d18076c07909ef73575ff037cc1cb6fad2b771f49668bf2bca599234","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294566744","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:08:27Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294685457,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"consumer_smoke","step_sha256":"1cac55b9dea801a3ece6c7e4b667f63094eabbc2cbd4a8d6b6791300180b95b4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294685457","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:09:46Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294869254,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"approve","step_sha256":"3b352bd727a5d33c4aaf42a61bedc1b9bab5773288e964f1ddca2727d28d45e4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294869254","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:13:10Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45295348186,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"promote","step_sha256":"f5b4682511aa535474b0fcfda8a758c8503d42e4f22935ea1fc542516cdfe3e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295348186","workflow":"promote-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"DISPATCHED","run_id":45295962646,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"independent_read","step_sha256":"6603e2686ea96dfc03ac7f389cdcc4759dab5c1e0d4e0974e17622a26c6d4807","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295962646","workflow":"independent-read-dev.yml"}]},"45296153695":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":null,"op_id":"op-cycle-r45296153695-a1","run_id":"45296153695","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":null},"hold":{"code":"RESUME_EXISTS","detail":"run 45295882505 already resumes run 45293993948: resume the latest cycle run, not the first","evidence":{"resume_run":45295882505,"resumes":45293993948},"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":null,"chain":[],"input":"45293993948","run_id":45293993948,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]},"45296244455":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":null,"op_id":"op-cycle-r45296244455-a1","run_id":"45296244455","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":null},"hold":{"code":"RESUME_PRIOR_NOT_READ","detail":"the run to resume was not read","evidence":null,"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":null,"chain":[],"input":"45293993947","run_id":45293993947,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]}}}''')
+
+
+def ask(arguments):
+    """The catalog CLI as catalog_unit.ask_cli would answer it, for the nine units."""
+    if arguments[0] == 'list':
+        return 0, {'schema_version': 1, 'units': [
+            {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)}
+            for unit, members in CATALOG]}
+    names = set(arguments[1:])
+    chosen = [(unit, members) for unit, members in CATALOG if set(members) <= names]
+    flat = [member for _, members in chosen for member in members]
+    valid = sorted(flat) == sorted(names)
+    return (0 if valid else 1), {'schema_version': 1, 'valid': valid, 'artifacts': flat, 'units': [
+        {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)} for unit, members in chosen]}
+
+
+def stamp(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+def zip_of(document):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as archive:
+        archive.writestr('cycle-record.json', adapter.canonical(document))
+    return out.getvalue()
+
+
+def blob(data):
+    return hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def file_body(data):
+    return {'type': 'file', 'encoding': 'base64', 'size': len(data), 'sha': blob(data),
+            'content': '\n'.join(textwrap_lines(base64.b64encode(data).decode()))}
+
+
+def textwrap_lines(text, width=60):
+    return [text[at:at + width] for at in range(0, len(text), width)] or ['']
+
+
+def run_row(base, **changes):
+    row = copy.deepcopy(base)
+    row.update(changes)
+    return row
+
+
+def derived(record, run_id, unit=None, build_sha=None, window=None, outcome=None, source_sha=None):
+    """A cycle record of another run, unit or commit, made from a real one (the shape stays the real one)."""
+    document = copy.deepcopy(record)
+    cycle = document['cycle']
+    cycle['run_id'], cycle['op_id'] = str(run_id), f'op-cycle-r{run_id}-a1'
+    if unit is not None:
+        cycle['units'] = [unit]
+        for entry in document['stages']:
+            entry['units'] = [unit]
+    if window is not None:
+        cycle['window'] = window
+    if source_sha is not None:
+        cycle['source_sha'] = source_sha
+        if 'continuity' in document:
+            document['continuity']['initial_sha'] = source_sha
+    if build_sha is not None:
+        document['continuity']['build_sha'] = build_sha
+    if outcome is not None:
+        document['outcome'] = outcome
+    return document
+
+
+class Sim:
+    """A simulated GitHub. It answers GET only; every request is kept. Contents are the files of this checkout."""
+
+    def __init__(self, head=HEAD):
+        self.head, self.calls = head, []
+        self.cycle = copy.deepcopy(REAL['cycle'])
+        self.records = {int(run): copy.deepcopy(document) for run, document in REAL['records'].items()}
+        self.ci = copy.deepcopy(REAL['ci'])
+        self.active = {}                 # status -> rows
+        self.schedule = []               # rows of cycle-schedule.yml
+        self.contents = {}               # (ref, path) -> bytes | None | ('raw', status, body)
+        self.artifacts = {}              # run -> list of artifact dicts (replaces the default)
+        self.answers = []                # (substring of the path, answer) the simulation gives first
+        self.zips = {}                   # artifact id -> bytes
+        self.refuse_fetch = None
+
+    # -- the reader
+    def get(self, path, query):
+        self.calls.append(('GET', path, dict(query)))
+        for fragment, answer in self.answers:
+            if fragment in path:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        prefix = f'/repos/{R}'
+        assert path.startswith(prefix), path
+        rest = path[len(prefix):]
+        if rest == '/branches/develop':
+            return 200, {'commit': {'sha': self.head}}
+        if rest == '/actions/workflows/ci.yml/runs':
+            return self.listing([row for row in self.ci if row['head_sha'] == query.get('head_sha')], query, 'workflow_runs')
+        if rest == '/actions/workflows/cycle-dev.yml/runs':
+            return self.listing(self.cycle, query, 'workflow_runs')
+        if rest == '/actions/workflows/cycle-schedule.yml/runs':
+            return self.listing(self.schedule, query, 'workflow_runs')
+        if rest == '/actions/runs':
+            return self.listing(self.active.get(query.get('status'), []), query, 'workflow_runs')
+        found = re.fullmatch(r'/actions/runs/([0-9]+)/artifacts', rest)
+        if found:
+            return self.listing(self.artifact_rows(int(found[1])), query, 'artifacts')
+        if rest.startswith('/contents/'):
+            return self.content(rest[len('/contents/'):], query['ref'])
+        raise AssertionError(f'a request the simulation does not know: {path}')
+
+    @staticmethod
+    def listing(rows, query, key):
+        size, page = int(query.get('per_page', 30)), int(query.get('page', 1))
+        return 200, {'total_count': len(rows), key: rows[(page - 1) * size:page * size]}
+
+    def artifact_rows(self, run):
+        if run in self.artifacts:
+            return self.artifacts[run]
+        if run not in self.records:
+            return []
+        data = zip_of(self.records[run])
+        identifier = 14000000000 + run % 1000000
+        self.zips[identifier] = data
+        return [{'id': identifier, 'name': f'cycle-dev-record-r{run}-a1', 'expired': False,
+                 'digest': 'sha256:' + hashlib.sha256(data).hexdigest()}]
+
+    def content(self, path, ref):
+        if (ref, path) in self.contents:
+            value = self.contents[(ref, path)]
+            if isinstance(value, tuple):
+                return value[1], value[2]
+            return (404, {'message': 'Not Found'}) if value is None else (200, file_body(value))
+        real = ROOT / path
+        if real.is_file():
+            return 200, file_body(real.read_bytes())
+        if real.is_dir():
+            return 200, [{'name': item.name, 'type': 'dir' if item.is_dir() else 'file'} for item in sorted(real.iterdir())]
+        return 404, {'message': 'Not Found'}
+
+    # -- the fetcher
+    def artifact_zip(self, repository, identifier):
+        self.calls.append(('GET', f'/artifacts/{identifier}/zip', {}))
+        if self.refuse_fetch is not None:
+            raise self.refuse_fetch
+        return self.zips[identifier]
+
+    # -- helpers for the scenarios
+    def only(self, *runs):
+        self.cycle = [row for row in self.cycle if row['id'] in runs]
+        return self
+
+    def add_run(self, run_id, unit, sha, record=None, status='completed', conclusion='failure', created=None, resume=None):
+        title = f'cycle DEV {unit} at {sha}' + (f' resume {resume}' if resume else '')
+        row = run_row(self.cycle[0], id=run_id, status=status, conclusion=conclusion, display_title=title, head_sha=sha,
+                      created_at=stamp(created if created is not None else NOW - 600))
+        self.cycle.append(row)
+        self.cycle.sort(key=lambda item: item['id'])
+        if record is not None:
+            self.records[run_id] = record
+        return row
+
+    def method_names(self):
+        return {call[0] for call in self.calls}
+
+
+def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins=None, now=NOW, local=None, workflows=WORKFLOWS,
+               limit=100000, ask_=ask, input_error=None):
+    merged = dict(PARAMS, **(params or {}))
+    context = dict(CONTEXT, sha=sha)
+    return schedule.Evaluation(sha=sha, context=context, params=merged, units=list(units),
+                               reader=schedule.CountingReader(sim, merged.get('max_requests', limit)), fetcher=sim,
+                               ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins, local=local,
+                               input_error=input_error)
+
+
+def decide(sim, unit='python3-13', **kwargs):
+    ev = evaluation(sim, (unit,), **kwargs)
+    ev.catalog = list(CATALOG)
+    return ev.decide(unit)
+
+
+def evaluate(sim, units=('python3-13',), **kwargs):
+    return evaluation(sim, units, **kwargs).run()
+
+
+def unit_of(record, unit='python3-13'):
+    return next(item for item in record['units'] if item['unit'] == unit)
+
+
+def codes(record):
+    return sorted({item['code'] for item in record['verdict']['holds']})
+
+
+def old_recipe_with(change):
+    return change(( ROOT / FRAMEWORK).read_text(encoding='utf-8')).encode('utf-8')
+
+
+def baseline_sim(build_sha=OLD, head=NEW, **overrides):
+    """A simulation whose only cycle of python3-13 is the real COMPLETE 45295882505 re-made to build at ``build_sha``;
+    the contents at ``build_sha`` are the files of this checkout, with ``overrides`` ((path) -> bytes | None)."""
+    sim = Sim(head=head).only(45295882505)
+    sim.records[45295882505] = derived(REAL['records']['45295882505'], 45295882505, build_sha=build_sha)
+    for path, value in overrides.items():
+        sim.contents[(build_sha, path)] = value
+    sim.cycle[0].update(head_sha=build_sha, display_title=f'cycle DEV python3-13 at {build_sha} resume 45293993948')
+    sim.ci = [run_row(sim.ci[0], head_sha=head)]
+    return sim
+
+
+class RealRunsTests(unittest.TestCase):
+    """The real runs and records of 2026-11-23/24 give the decisions the cycle history gives."""
+
+    def test_the_real_head_the_real_ci_and_the_real_cycle_make_python3_13_NO_CHANGE(self):
+        record = evaluate(Sim(), ('python3-13',), sha=HEAD)
+        unit = unit_of(record)
+        self.assertEqual((unit['decision'], unit['code']), ('NO_CHANGE', 'NO_CHANGE'))
+        self.assertEqual(unit['baseline']['run_id'], 45295882505)
+        self.assertEqual(unit['baseline']['window'], 'dev-v2-cycle-r45293993948')
+        self.assertEqual(unit['baseline']['build_sha'], HEAD)
+        self.assertEqual(unit['baseline']['basis'], unit['basis'])
+        self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
+        self.assertEqual(record['verdict'], {'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'HOLD': 0},
+                                             'holds': []})
+
+    def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
+        sim = Sim().only(45296244455, 45296153695, 45295882505)
+        state = evaluation(sim).cycle_state('python3-13')
+        self.assertEqual((state[0], state[2]['id']), ('COMPLETE', 45295882505))
+        # ... and the refusals alone leave nothing: they ran nothing and opened nothing
+        self.assertEqual(evaluation(Sim().only(45296244455, 45296153695)).cycle_state('python3-13'), ('NONE',))
+
+    def test_the_hold_of_the_first_cycle_is_open_until_the_resume_completes_it(self):
+        only_hold = decide(Sim().only(45293993948))
+        self.assertEqual((only_hold['decision'], only_hold['code']), ('HOLD', 'UNIT_OPEN_HOLD'))
+        self.assertEqual(only_hold['data'], {
+            'run': 45293993948, 'window': 'dev-v2-cycle-r45293993948', 'stage': 'independent_read',
+            'hold_code': 'DESTINATION_UNKNOWN', 'outcome': 'HOLD', 'attempts_used': 1, 'max_attempts': 3})
+        resumed = decide(Sim().only(45293993948, 45295882505))
+        self.assertEqual(resumed['decision'], 'NO_CHANGE')
+
+    def test_a_hold_at_the_build_of_the_first_real_proof_is_open_and_names_the_stage(self):
+        unit = decide(Sim().only(45206840659))
+        self.assertEqual((unit['code'], unit['data']['stage'], unit['data']['hold_code']), ('UNIT_OPEN_HOLD', 'build', 'AMBIGUOUS'))
+
+    def test_the_complete_cycle_of_cut_2_has_no_continuity_and_its_sha_is_the_start_sha(self):
+        sim = Sim(head=NEW).only(45218662124)
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, sha=NEW)
+        unit = unit_of(record)
+        self.assertEqual(unit['baseline']['build_sha'], '5a5a75e67564acc274eb12622452f82e916aad3d')
+        self.assertEqual(unit['decision'], 'NO_CHANGE')     # the real files did not change, read by GET at that commit
+        self.assertIn(('GET', f'/repos/{R}/contents/{FRAMEWORK}', {'ref': '5a5a75e67564acc274eb12622452f82e916aad3d'}), sim.calls)
+
+    def test_a_unit_with_no_cycle_in_the_records_is_NO_BASELINE_never_NO_CHANGE(self):
+        for unit in ('go1-26', 'java21', 'nodejs24'):
+            with self.subTest(unit=unit):
+                decided = decide(Sim(), unit)
+                self.assertEqual((decided['decision'], decided['code']), ('HOLD', 'NO_BASELINE'))
+
+    def test_the_real_listing_is_read_whole_and_the_rows_are_cycle_runs(self):
+        rows = evaluation(Sim()).cycle_rows()
+        self.assertEqual([row['id'] for row in rows], sorted((row['id'] for row in REAL['cycle']), reverse=True))
+        self.assertEqual({row['resume'] for row in rows}, {None, '45218662124', '45293993948', '45293993947'})
+
+
+class DecisionTests(unittest.TestCase):
+    """NO_CHANGE, ELIGIBLE and the reason of each change of the basis."""
+
+    def test_no_change_carries_what_it_proves_and_what_it_does_not(self):
+        unit = decide(baseline_sim())
+        self.assertEqual(unit['decision'], 'NO_CHANGE')
+        self.assertEqual(unit['proves'], list(schedule.PROVES))
+        self.assertEqual(unit['dedup_key'], None)
+        self.assertTrue(any('upstream' in text for text in unit['does_not_prove']))
+        self.assertTrue(any('stable' in text for text in unit['does_not_prove']))
+
+    def test_a_changed_recipe_is_ELIGIBLE_with_the_source_reason_and_the_key(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        unit = decide(sim, sha=NEW)
+        self.assertEqual((unit['decision'], unit['code'], unit['reasons']), ('ELIGIBLE', 'ELIGIBLE', ['SOURCE_CHANGED']))
+        self.assertRegex(unit['dedup_key'], r'^[0-9a-f]{64}$')
+        self.assertEqual(unit['window'], '2026-11-24T00:00:00Z')
+        self.assertEqual(unit['version'], facts.fingerprint(unit['basis']))
+
+    def test_a_changed_package_list_changes_source_and_components(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text.replace('python-3.13', 'python-3.12'))})
+        self.assertEqual(decide(sim, sha=NEW)['reasons'], ['SOURCE_CHANGED', 'COMPONENTS_CHANGED'])
+
+    def test_a_new_reevaluation_request_changes_only_the_reevaluation(self):
+        entry = {'id': 'req-1', 'unit': 'python3-13', 'requested_on': '2026-11-20', 'requested_by': 'owner',
+                 'reason': 'reassess', 'reference': 'ref-1'}
+        policy = {'policy': 'reevaluation', 'schema_version': 1, 'entries': [entry]}
+        sim = baseline_sim(**{REEVALUATION: json.dumps(policy).encode()})
+        self.assertEqual(decide(sim, sha=NEW)['reasons'], ['REEVALUATION_CHANGED'])
+
+    def test_a_changed_promotion_policy_changes_only_the_policy(self):
+        real = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        real['soak_hours'] = 5
+        sim = baseline_sim(**{POLICY: json.dumps(real).encode()})
+        self.assertEqual(decide(sim, sha=NEW)['reasons'], ['POLICY_CHANGED'])
+
+    def test_a_change_of_a_file_no_fact_hashes_is_not_a_change(self):
+        # the evaluator proves only what the facts say: an unrelated file at the baseline commit changes nothing
+        sim = baseline_sim(**{'README.md': b'another text\n'})
+        self.assertEqual(decide(sim, sha=NEW)['decision'], 'NO_CHANGE')
+
+    def test_the_key_is_stable_and_depends_on_unit_version_and_window(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        first, again = decide(sim, sha=NEW), decide(sim, sha=NEW)
+        self.assertEqual(first['dedup_key'], again['dedup_key'])
+        later = decide(sim, sha=NEW, now=NOW + 86400)
+        self.assertNotEqual(first['dedup_key'], later['dedup_key'])
+        self.assertEqual(later['window'], '2026-11-25T00:00:00Z')
+        same_window = decide(sim, sha=NEW, now=NOW + 3600)
+        self.assertEqual(first['dedup_key'], same_window['dedup_key'])
+        other = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        other.records[45295882505] = derived(other.records[45295882505], 45295882505, unit='python3-14', build_sha=OLD)
+        other.cycle[0]['display_title'] = f'cycle DEV python3-14 at {HEAD}'
+        other.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = old_recipe_with(lambda text: text + '# older\n')
+        self.assertNotEqual(first['dedup_key'], decide(other, 'python3-14', sha=NEW)['dedup_key'])
+
+    def test_the_key_is_the_hash_of_the_unit_the_version_and_the_window_each_on_its_own(self):
+        basis = {'source': 'a' * 64, 'components': 'b' * 64, 'reevaluation': 'c' * 64, 'policy': 'd' * 64}
+        key = schedule.dedup_key('python3-13', basis, '2026-11-24T00:00:00Z')
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+        self.assertEqual(key, schedule.dedup_key('python3-13', dict(basis), '2026-11-24T00:00:00Z'))
+        self.assertNotEqual(key, schedule.dedup_key('python3-14', basis, '2026-11-24T00:00:00Z'))
+        self.assertNotEqual(key, schedule.dedup_key('python3-13', basis, '2026-11-25T00:00:00Z'))
+        for name in basis:
+            self.assertNotEqual(key, schedule.dedup_key('python3-13', dict(basis, **{name: 'e' * 64}), '2026-11-24T00:00:00Z'), name)
+        self.assertEqual(len({schedule.dedup_key('python3-13', basis, window) for window in
+                              ('2026-11-24T00:00:00Z', '2026-11-24T06:00:00Z', '2026-11-25T00:00:00Z')}), 3)
+
+    def test_a_key_of_the_same_unit_version_and_window_is_found_in_the_cycles_of_the_window(self):
+        # a resume at the new head (created in the window) whose build was at the older commit: the unit would be
+        # ELIGIBLE by the build, but a cycle of the same version already started in this window
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.records[45295882505] = derived(sim.records[45295882505], 45295882505, build_sha=OLD, source_sha=NEW)
+        sim.cycle[0].update(head_sha=NEW, display_title=f'cycle DEV python3-13 at {NEW}', created_at=stamp(NOW - 600))
+        unit = decide(sim, sha=NEW)
+        self.assertEqual(unit['code'], 'KEY_ALREADY_STARTED')
+        self.assertEqual(unit['data']['runs'], [45295882505])
+        self.assertEqual(unit['data']['window'], '2026-11-24T00:00:00Z')
+        self.assertRegex(unit['data']['dedup_key'], r'^[0-9a-f]{64}$')
+
+    def test_a_cycle_of_another_window_does_not_count_for_the_key(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.records[45295882505] = derived(sim.records[45295882505], 45295882505, build_sha=OLD, source_sha=NEW)
+        sim.cycle[0].update(head_sha=NEW, display_title=f'cycle DEV python3-13 at {NEW}', created_at=stamp(NOW - 3 * 86400))
+        self.assertEqual(decide(sim, sha=NEW)['decision'], 'ELIGIBLE')
+
+    def test_a_cycle_of_the_same_window_at_another_version_does_not_count_for_the_key(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        # the run at OLD (another basis) created in this window: not the same version
+        sim.cycle[0].update(head_sha=OLD, display_title=f'cycle DEV python3-13 at {OLD}', created_at=stamp(NOW - 600))
+        self.assertEqual(decide(sim, sha=NEW)['decision'], 'ELIGIBLE')
+
+    def test_a_refused_resume_of_the_window_does_not_count_for_the_key(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        refusal = derived(REAL['records']['45296153695'], 45296153695)
+        sim.add_run(45296153695, 'python3-13', NEW, record=refusal, created=NOW - 300, resume=45295882505)
+        self.assertEqual(decide(sim, sha=NEW)['decision'], 'ELIGIBLE')
+
+
+class UnitHoldTests(unittest.TestCase):
+    """The per-unit checks, each with its own code."""
+
+    def test_a_unit_outside_the_catalog_is_a_hold(self):
+        record = evaluate(Sim(), ('python3-13', 'ruby3-3'))
+        self.assertEqual((unit_of(record, 'ruby3-3')['decision'], unit_of(record, 'ruby3-3')['code']),
+                         ('HOLD', 'UNIT_NOT_IN_CATALOG'))
+        self.assertEqual(unit_of(record)['decision'], 'NO_CHANGE')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
+    def test_a_member_is_not_a_unit(self):
+        record = evaluate(Sim(), ('python3-13-dev',))
+        self.assertEqual(unit_of(record, 'python3-13-dev')['code'], 'UNIT_NOT_IN_CATALOG')
+
+    def test_inputs_out_of_form_are_a_hold_of_the_evaluation_with_the_reason(self):
+        for text in ('Python3', 'a  b', ' a', 'a ', 'a;b', 'a b a', 'a' + '0' * 63, '-a'):
+            with self.subTest(text=text):
+                with self.assertRaises(schedule.Refused):
+                    schedule._units(text)
+        sim = Sim()
+        record = evaluate(sim, (), input_error='units must be unit ids separated by single spaces, each once')
+        self.assertEqual(codes(record), ['INPUT_INVALID'])
+        self.assertEqual(record['units'], [])
+        self.assertEqual(record['gates']['stop']['code'], 'INPUT_INVALID')
+        self.assertEqual(sim.calls, [])    # nothing is read for an input that is not well formed
+        self.assertEqual(schedule._units(''), [])
+        self.assertEqual(schedule._units('go1-26 python3-13'), ['go1-26', 'python3-13'])
+
+    def test_more_units_than_the_budget_stop_the_evaluation_before_any_read(self):
+        sim = Sim()
+        record = evaluate(sim, UNITS, params={'max_units': 3})
+        self.assertEqual(codes(record), ['BUDGET_UNITS'])
+        self.assertEqual({item['code'] for item in record['units']}, {'BUDGET_UNITS'})
+        self.assertEqual(record['gates']['stop']['limit'], 3)
+        self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
+
+    def test_the_whole_catalog_is_evaluated_when_no_unit_is_asked_for(self):
+        record = evaluate(Sim(), ())
+        self.assertEqual([item['unit'] for item in record['units']], list(UNITS))
+        self.assertEqual(unit_of(record)['decision'], 'NO_CHANGE')
+
+    def test_the_catalog_that_cannot_be_read_stops_the_evaluation(self):
+        def broken(arguments):
+            raise schedule.catalog_unit.Refused('the CLI could not be run')
+        record = evaluate(Sim(), ('python3-13',), ask_=broken)
+        self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
+        self.assertEqual(unit_of(record)['decision'], 'HOLD')
+
+    def test_a_catalog_that_fails_at_the_first_or_after_the_first_answer_stops_the_evaluation(self):
+        for label, fails in (('first answer', lambda number: number == 1), ('after the first', lambda number: number > 1)):
+            with self.subTest(label=label):
+                calls = []
+
+                def once(arguments, fails=fails, calls=calls):
+                    calls.append(arguments[0])
+                    if fails(len(calls)):
+                        raise schedule.catalog_unit.Refused('the CLI could not be run')
+                    return ask(arguments)
+                sim = Sim()
+                record = evaluate(sim, ('python3-13',), ask_=once)
+                self.assertEqual(codes(record), ['CATALOG_NOT_READ'])
+                self.assertEqual(unit_of(record)['decision'], 'HOLD')
+                self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
+
+    def test_a_catalog_whose_list_and_validate_disagree_stops_the_evaluation(self):
+        def disagree(arguments):
+            code, document = ask(arguments)
+            if arguments[0] == 'validate':
+                document['units'] = [dict(item, members=item['members'][:1]) for item in document['units']]
+                document['artifacts'] = document['artifacts'][:1]
+            return code, document
+        self.assertEqual(codes(evaluate(Sim(), ('python3-13',), ask_=disagree)), ['CATALOG_NOT_READ'])
+
+    def test_a_unit_the_promotion_policy_does_not_list_is_not_eligible(self):
+        policy = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        policy['units'] = [entry for entry in policy['units'] if entry['unit'] != 'python3-13']
+        data = json.dumps(policy).encode()
+        read = facts._reader(ROOT)
+        local = (lambda path: data if path == POLICY else read(path), facts._lister(ROOT))
+        unit = decide(Sim(), local=local)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'UNIT_NOT_IN_POLICY'))
+
+    def test_a_disabled_promotion_policy_is_a_hold(self):
+        policy = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        policy['enabled'] = False
+        data = json.dumps(policy).encode()
+        read = facts._reader(ROOT)
+        unit = decide(Sim(), local=(lambda path: data if path == POLICY else read(path), facts._lister(ROOT)))
+        self.assertEqual(unit['code'], 'POLICY_DISABLED')
+
+    def test_a_policy_that_cannot_be_read_is_a_hold_with_the_reason(self):
+        read = facts._reader(ROOT)
+        for label, data in (('absent', None), ('not json', b'{'), ('repeated key', b'{"a":1,"a":2}'),
+                            ('not the contract', b'{"policy":"promotion"}')):
+            with self.subTest(label=label):
+                unit = decide(Sim(), local=(lambda path, data=data: data if path == POLICY else read(path), facts._lister(ROOT)))
+                self.assertEqual(unit['code'], 'POLICY_NOT_READ')
+                if data is None:
+                    self.assertEqual(unit['data']['reason'], 'the policy file is absent')
+                else:
+                    self.assertNotEqual(unit['data']['reason'], 'the policy file is absent')
+
+    def test_the_route_gate_of_216_refuses_a_route_unit_without_its_declaration(self):
+        unit = decide(Sim(), 'nodejs22')
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'ROUTE_GATE_REFUSED'))
+        self.assertIn('nodejs22', unit['data']['reason'])
+        self.assertEqual(decide(Sim(), 'dotnet10')['code'], 'ROUTE_GATE_REFUSED')
+
+    def test_the_route_gate_takes_the_declaration_and_records_the_route(self):
+        origins = route.load_declaration(self._declaration(MIRROR))
+        unit = decide(Sim(), 'nodejs22', origins=origins)
+        self.assertEqual(unit['code'], 'NO_BASELINE')                 # past the gate: no cycle of the unit
+        self.assertEqual(unit['route'], {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22'], 'gates': ['node']})
+        wolfi = decide(Sim(), 'python3-13', origins=origins)
+        self.assertEqual(wolfi['route'], {'origin': 'wolfi', 'packages': [], 'gates': []})
+
+    def test_a_declaration_that_contradicts_the_recipes_is_refused_by_the_gate(self):
+        wrong = {'schema_version': 1, 'units': {'python3-13': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}}
+        unit = decide(Sim(), 'python3-13', origins=route.load_declaration(self._declaration(wrong)))
+        self.assertEqual(unit['code'], 'ROUTE_GATE_REFUSED')
+
+    def _declaration(self, document):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
+        path = Path(folder) / 'origins.json'
+        path.write_text(json.dumps(document), encoding='utf-8')
+        return path
+
+    def test_a_cycle_in_flight_of_the_unit_is_a_hold(self):
+        for status in ('in_progress', 'queued', 'waiting', 'pending', 'requested'):
+            with self.subTest(status=status):
+                sim = Sim()
+                sim.add_run(45299999999, 'python3-13', HEAD, status=status, conclusion=None)
+                unit = decide(sim)
+                self.assertEqual((unit['code'], unit['data']), ('CYCLE_IN_FLIGHT', {'run': 45299999999}))
+
+    def test_a_cycle_in_flight_of_another_unit_does_not_hold_this_one(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'go1-26', HEAD, status='in_progress', conclusion=None)
+        self.assertEqual(decide(sim)['decision'], 'NO_CHANGE')
+        self.assertEqual(decide(sim, 'go1-26')['code'], 'CYCLE_IN_FLIGHT')
+
+    def test_a_batch_cycle_in_flight_holds_each_unit_of_the_batch(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'go1-26 python3-13', HEAD, status='in_progress', conclusion=None)
+        self.assertEqual(decide(sim)['code'], 'CYCLE_IN_FLIGHT')
+        self.assertEqual(decide(sim, 'go1-26')['code'], 'CYCLE_IN_FLIGHT')
+
+    def test_a_newer_hold_after_the_complete_cycle_is_open_and_names_the_attempts(self):
+        sim = Sim()
+        newer = derived(REAL['records']['45293993948'], 45299999999)
+        sim.add_run(45299999999, 'python3-13', HEAD, record=newer)
+        unit = decide(sim)
+        self.assertEqual(unit['code'], 'UNIT_OPEN_HOLD')
+        self.assertEqual(unit['data']['run'], 45299999999)
+
+    def test_a_resumed_hold_counts_its_chain_of_attempts(self):
+        sim = Sim().only()
+        record = derived(REAL['records']['45295882505'], 45299999999, outcome='HOLD')
+        record['hold'] = {'code': 'RETRY_NOT_AUTHORIZED', 'detail': 'x', 'stage': 'sign', 'units': ['python3-13'],
+                          'expected_title': None, 'observed_title': None, 'evidence': None}
+        sim.cycle = copy.deepcopy(REAL['cycle'])
+        sim.only(45293993948)
+        sim.add_run(45299999999, 'python3-13', HEAD, record=record, resume=45293993948)
+        sim.records[45299999999]['resumed_from']['chain'] = [{'run_id': 45293993948, 'attempt': 1}, {'run_id': 45299999990, 'attempt': 1}]
+        unit = decide(sim)
+        self.assertEqual((unit['code'], unit['data']['hold_code'], unit['data']['attempts_used']), ('UNIT_OPEN_HOLD', 'RETRY_NOT_AUTHORIZED', 3))
+
+    def test_a_listing_that_cannot_be_read_is_a_hold(self):
+        for answer in ((500, None), (404, None), (200, {'total_count': 1, 'workflow_runs': 'x'}),
+                       (200, {'total_count': 'x'}), OSError('lost')):
+            with self.subTest(answer=repr(answer)):
+                sim = Sim()
+                sim.answers = [('/workflows/cycle-dev.yml/runs', answer)]
+                self.assertEqual(decide(sim)['code'], 'CYCLE_HISTORY_NOT_READ')
+
+    def test_a_listing_cut_before_its_end_is_not_read(self):
+        sim = Sim()
+        sim.answers = [('/workflows/cycle-dev.yml/runs', (200, {'total_count': 50, 'workflow_runs': []}))]
+        self.assertEqual(decide(sim)['code'], 'CYCLE_HISTORY_NOT_READ')
+
+    def test_a_run_that_does_not_read_as_a_cycle_run_is_ambiguous(self):
+        for change in ({'display_title': 'something else'}, {'display_title': 'cycle DEV A at ' + 'b' * 40},
+                       {'path': '.github/workflows/promote-dev.yml'}, {'head_sha': 'short'}, {'created_at': 'yesterday'},
+                       {'repository': {'full_name': 'other/repo'}}, {'run_attempt': 'one'}):
+            with self.subTest(change=change):
+                sim = Sim()
+                sim.cycle[0].update(change)
+                self.assertEqual(decide(sim)['code'], 'CYCLE_HISTORY_AMBIGUOUS')
+
+    def test_a_status_that_is_neither_active_nor_completed_is_ambiguous(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'python3-13', HEAD, status='weird', conclusion=None)
+        self.assertEqual(decide(sim)['code'], 'CYCLE_HISTORY_AMBIGUOUS')
+
+    def test_a_record_that_cannot_be_read_is_a_hold(self):
+        cases = {
+            'no artifact': lambda sim: sim.artifacts.update({45295882505: []}),
+            'two artifacts': lambda sim: sim.artifacts.update({45295882505: sim.artifact_rows(45295882505) * 2}),
+            'expired': lambda sim: sim.artifacts.update({45295882505: [dict(sim.artifact_rows(45295882505)[0], expired=True)]}),
+            'another name': lambda sim: sim.artifacts.update({45295882505: [dict(sim.artifact_rows(45295882505)[0], name='x')]}),
+            'no digest': lambda sim: sim.artifacts.update({45295882505: [{k: v for k, v in sim.artifact_rows(45295882505)[0].items() if k != 'digest'}]}),
+            'another digest': lambda sim: sim.artifacts.update({45295882505: [dict(sim.artifact_rows(45295882505)[0], digest='sha256:' + '0' * 64)]}),
+            'transport': lambda sim: setattr(sim, 'refuse_fetch', runner.Hold('ARTIFACT_TRANSPORT', 'lost')),
+            'listing refused': lambda sim: sim.answers.append(('/runs/45295882505/artifacts', (500, None))),
+        }
+        for label, change in cases.items():
+            with self.subTest(label=label):
+                sim = Sim().only(45295882505)
+                change(sim)
+                sim.artifact_rows(45295882505)
+                unit = decide(sim)
+                self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+                self.assertEqual(unit['data']['run'], 45295882505)
+
+    def test_a_record_that_is_not_a_cycle_record_of_that_run_is_invalid(self):
+        def bad(label, change):
+            sim = Sim().only(45295882505)
+            record = copy.deepcopy(sim.records[45295882505])
+            change(record)
+            sim.records[45295882505] = record
+            return label, sim
+        for label, sim in (
+                bad('another run id', lambda r: r['cycle'].update(run_id='45295882999')),
+                bad('another attempt', lambda r: r['cycle'].update(attempt='2')),
+                bad('another unit', lambda r: r['cycle'].update(units=['go1-26'])),
+                ('a whole record of another unit than the title', (lambda sim: (sim.records.update({45295882505: derived(
+                    sim.records[45295882505], 45295882505, unit='go1-26')}), sim)[1])(Sim().only(45295882505))),
+                bad('not a record', lambda r: r.update(record='x')),
+                bad('a stage with a wrong workflow', lambda r: r['stages'][0].update(workflow='sign-dev.yml')),
+                bad('complete without the last stage', lambda r: r['stages'].pop()),
+                bad('complete with a failed stage', lambda r: r['stages'][2].update(conclusion='failure')),
+                bad('complete with another order', lambda r: r['stages'].reverse()),
+                bad('complete without a build sha', lambda r: r['continuity'].update(build_sha=None))):
+            with self.subTest(label=label):
+                unit = decide(sim)
+                self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'CYCLE_RECORD_INVALID'), unit)
+
+    def test_a_record_with_a_refusal_hold_at_another_stage_is_an_open_hold_not_a_refusal(self):
+        sim = Sim().only()
+        record = derived(REAL['records']['45296153695'], 45299999999)
+        record['hold']['stage'] = 'build'
+        sim.cycle = copy.deepcopy(REAL['cycle'])
+        sim.only(45296153695)
+        sim.records[45296153695] = derived(REAL['records']['45296153695'], 45296153695)
+        sim.records[45296153695]['hold']['stage'] = 'build'
+        sim.records[45296153695]['cycle']['window'] = 'dev-v2-cycle-r45296153695'
+        sim.records[45296153695]['cycle']['config_sha256'] = 'c' * 64
+        unit = decide(sim)
+        self.assertEqual(unit['code'], 'UNIT_OPEN_HOLD')
+        # a hold that names the resume but comes with stages that ran is not a refusal either
+        sim.records[45296153695]['stages'] = copy.deepcopy(REAL['records']['45293993948']['stages'])
+        sim.records[45296153695]['hold']['stage'] = 'resume'
+        sim.records[45296153695]['continuity'] = copy.deepcopy(REAL['records']['45293993948']['continuity'])
+        sim.records[45296153695]['cycle'].update(source_sha=sim.records[45296153695]['continuity']['initial_sha'])
+        self.assertEqual(decide(sim)['code'], 'UNIT_OPEN_HOLD')
+
+    def test_a_record_of_a_run_that_ended_running_is_an_open_hold(self):
+        sim = Sim().only(45295882505)
+        sim.records[45295882505]['outcome'] = 'RUNNING'
+        sim.records[45295882505]['hold'] = None
+        unit = decide(sim)
+        self.assertEqual((unit['code'], unit['data']['outcome']), ('UNIT_OPEN_HOLD', 'RUNNING'))
+
+    def test_the_facts_that_cannot_be_read_are_a_hold_and_never_an_absence(self):
+        whole = file_body(b'abcdef')
+        broken = {           # label -> (what the service answers, the reason the evaluator gives; None: the file is absent)
+            'a file that is absent': (None, None),
+            'a server error': (('raw', 500, {'message': 'boom'}), 'status 500, not a whole file'),
+            'rate limited': (('raw', 403, {'message': 'rate limit'}), 'status 403, not a whole file'),
+            'a whole file under a failed status': (('raw', 500, whole), 'status 500, not a whole file'),
+            'not a file': (('raw', 200, {'type': 'dir'}), 'status 200, not a whole file'),
+            'content cut': (('raw', 200, dict(whole, content=base64.b64encode(b'abc').decode())), 'content does not match its size or blob id'),
+            'size that does not match': (('raw', 200, dict(whole, size=99)), 'content does not match its size or blob id'),
+            'blob that does not match': (('raw', 200, dict(whole, sha='0' * 40)), 'content does not match its size or blob id'),
+            'large file without content': (('raw', 200, {'type': 'file', 'encoding': 'none', 'content': '', 'size': 0,
+                                                         'sha': blob(b'')}), 'status 200, not a whole file'),
+            'not an object': (('raw', 200, ['x']), 'status 200, not a whole file'),
+            'content that is not text': (('raw', 200, dict(whole, content=7)), 'status 200, not a whole file'),
+        }
+        for label, (value, reason) in broken.items():
+            with self.subTest(label=label):
+                sim = baseline_sim(**{FRAMEWORK: value})
+                unit = decide(sim, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'FACTS_NOT_READ'), unit)
+                if reason is None:      # absent: the facts refuse the material that is not there
+                    self.assertEqual(unit['data']['refusal'], 'MATERIAL_ABSENT')
+                else:                   # anything else is not a read: the answer says why
+                    self.assertEqual((unit['data']['reason'], unit['data']['path']), (reason, FRAMEWORK))
+
+    def test_a_transport_defect_while_reading_a_commit_is_a_hold(self):
+        sim = baseline_sim()
+        sim.answers = [(f'/contents/{FRAMEWORK}', OSError('lost'))]
+        unit = decide(sim, sha=NEW)
+        self.assertEqual((unit['code'], unit['data']['reason']), ('FACTS_NOT_READ', 'OSError'))
+
+    def test_a_folder_that_cannot_be_listed_is_a_hold(self):
+        sim = baseline_sim()
+        for answer in ((200, {}), (200, [{'type': 'file'}]), (500, [{'name': 'x'}]), (403, {'message': 'rate limit'})):
+            with self.subTest(answer=repr(answer)):
+                sim.answers = [('/contents/pipeline/melange/certificates/anchors', answer)]
+                unit = decide(sim, sha=NEW)
+                self.assertEqual((unit['code'], unit['data']['path']), ('FACTS_NOT_READ', 'pipeline/melange/certificates/anchors'))
+                self.assertIn('not a listing', unit['data']['reason'])
+
+    def test_a_missing_reevaluation_policy_at_the_baseline_is_a_hold_and_not_a_change(self):
+        sim = baseline_sim(**{REEVALUATION: None})
+        unit = decide(sim, sha=NEW)
+        self.assertEqual((unit['code'], unit['data']['refusal']), ('FACTS_NOT_READ', 'REEVALUATION_NOT_READ'))
+
+    def test_a_missing_policy_at_the_baseline_is_a_hold_and_not_a_change(self):
+        unit = decide(baseline_sim(**{POLICY: None}), sha=NEW)
+        self.assertEqual(unit['code'], 'POLICY_NOT_READ')
+        self.assertEqual(unit['data']['commit'], OLD)
+
+    def test_the_commits_are_read_once_and_the_reads_are_shared_between_units(self):
+        sim = baseline_sim()
+        ev = evaluation(sim, ('python3-13',), sha=NEW)
+        ev.catalog = list(CATALOG)
+        ev.decide('python3-13')
+        first = len([call for call in sim.calls if call[1].endswith(POLICY)])
+        ev.decide('python3-13')
+        self.assertEqual(len([call for call in sim.calls if call[1].endswith(POLICY)]), first)
+
+
+class GateTests(unittest.TestCase):
+    """The checks of the evaluation: they hold every ELIGIBLE unit, and leave NO_CHANGE as it is."""
+
+    def eligible(self, **kwargs):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        return sim
+
+    def test_the_eligible_unit_with_every_check_passed_is_the_verdict_ELIGIBLE(self):
+        record = evaluate(self.eligible(), sha=NEW)
+        self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE')
+        self.assertEqual(record['verdict']['decision'], 'ELIGIBLE')
+        self.assertEqual(record['verdict']['holds'], [])
+        self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 8})
+
+    def test_a_develop_that_moved_stops_the_evaluation_and_every_unit_is_a_hold(self):
+        sim = Sim(head='f' * 40)
+        record = evaluate(sim, ('python3-13', 'go1-26'))
+        self.assertEqual(codes(record), ['DEVELOP_MOVED'])
+        self.assertEqual({item['code'] for item in record['units']}, {'DEVELOP_MOVED'})
+        self.assertEqual(record['gates']['develop'], {'state': 'HOLD', 'code': 'DEVELOP_MOVED', 'head': 'f' * 40, 'expected': HEAD})
+        self.assertEqual([call for call in sim.calls if 'contents' in call[1] or 'artifacts' in call[1]], [])
+
+    def test_a_head_that_cannot_be_read_stops_the_evaluation(self):
+        for answer in ((500, None), (200, {}), (200, {'commit': {'sha': 'short'}}), (404, None), OSError('lost')):
+            with self.subTest(answer=repr(answer)):
+                sim = Sim()
+                sim.answers = [('/branches/develop', answer)]
+                record = evaluate(sim)
+                self.assertEqual(codes(record), ['DEVELOP_NOT_READ'])
+                self.assertEqual(unit_of(record)['decision'], 'HOLD')
+
+    def test_the_push_ci_of_the_head_must_be_green(self):
+        cases = {'DEVELOP_CI_ABSENT': lambda sim: setattr(sim, 'ci', []),
+                 'DEVELOP_CI_RUNNING': lambda sim: sim.ci[0].update(status='in_progress', conclusion=None),
+                 'DEVELOP_CI_NOT_GREEN': lambda sim: sim.ci[0].update(conclusion='failure')}
+        for code, change in cases.items():
+            with self.subTest(code=code):
+                sim = self.eligible()
+                sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                change(sim)
+                record = evaluate(sim, sha=NEW)
+                self.assertEqual(unit_of(record)['code'], code)
+                self.assertEqual(unit_of(record)['data'], {'blockers': [code]})
+                self.assertEqual(codes(record), sorted([code]) if code != 'DEVELOP_CI_ABSENT' else [code])
+
+    def test_the_ci_of_the_head_that_is_not_a_push_ci_of_the_head_is_not_read(self):
+        for change in ({'event': 'pull_request'}, {'head_branch': 'other'}, {'path': '.github/workflows/other.yml'},
+                       {'head_sha': 'a' * 40}, {'status': 7}):
+            with self.subTest(change=change):
+                sim = Sim()
+                sim.ci = [run_row(sim.ci[0], **change)]
+                sim.answers = [('/workflows/ci.yml/runs', (200, {'total_count': 1, 'workflow_runs': sim.ci}))]
+                self.assertEqual(evaluate(sim)['gates']['ci']['code'], 'DEVELOP_CI_NOT_READ')
+        sim = Sim()
+        sim.answers = [('/workflows/ci.yml/runs', (500, None))]
+        self.assertEqual(evaluate(sim)['gates']['ci']['code'], 'DEVELOP_CI_NOT_READ')
+
+    def test_a_red_rerun_after_a_green_run_is_not_green_and_a_live_rerun_holds(self):
+        sim = Sim()
+        sim.ci = [run_row(sim.ci[0], id=1, conclusion='success'), run_row(sim.ci[0], id=2, conclusion='failure')]
+        self.assertEqual(evaluate(sim)['gates']['ci']['code'], 'DEVELOP_CI_NOT_GREEN')
+        sim.ci = [run_row(sim.ci[0], id=1, conclusion='failure'), run_row(sim.ci[0], id=2, conclusion='success')]
+        self.assertEqual(evaluate(sim)['gates']['ci']['state'], 'OK')
+
+    def test_a_gate_that_fails_leaves_NO_CHANGE_as_it_is(self):
+        sim = Sim()
+        sim.ci = []
+        record = evaluate(sim)
+        self.assertEqual(unit_of(record)['decision'], 'NO_CHANGE')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual(codes(record), ['DEVELOP_CI_ABSENT'])
+
+    def test_an_active_run_of_a_writer_or_of_the_cycle_holds_the_eligible_unit(self):
+        for path, label in (('.github/workflows/promote-dev.yml', 'writer'), ('.github/workflows/cycle-dev.yml', 'cycle'),
+                            ('.github/workflows/build-scan-publish-dev.yml', 'build'),
+                            ('.github/workflows/sign-dev.yml', 'sign'), ('.github/workflows/release-register-dev.yml', 'register'),
+                            ('.github/workflows/approve-policy-dev.yml', 'approve')):
+            for status in ('in_progress', 'queued'):
+                with self.subTest(path=path, status=status):
+                    sim = self.eligible()
+                    sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                    sim.active = {status: [{'id': 777, 'path': path, 'status': status}]}
+                    record = evaluate(sim, sha=NEW)
+                    self.assertEqual(unit_of(record)['code'], 'ACTIVE_RUN')
+                    self.assertEqual(record['gates']['active_runs'], {'state': 'HOLD', 'code': 'ACTIVE_RUN', 'runs': [777]})
+
+    def test_an_active_run_of_a_workflow_outside_the_destination_does_not_hold(self):
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        sim.active = {'in_progress': [{'id': 778, 'path': '.github/workflows/ci.yml', 'status': 'in_progress'},
+                                      {'id': 779, 'path': '.github/workflows/cycle-schedule.yml', 'status': 'in_progress'},
+                                      {'id': 780, 'path': '.github/workflows/consumer-smoke-dev.yml', 'status': 'in_progress'}]}
+        record = evaluate(sim, sha=NEW)
+        self.assertEqual(record['gates']['active_runs']['state'], 'OK')
+        self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE')
+
+    def test_active_runs_that_cannot_be_read_hold_the_eligible_unit(self):
+        for answer in ((500, None), (200, {'total_count': 1, 'workflow_runs': [{'id': 1}]}), OSError('lost')):
+            with self.subTest(answer=repr(answer)):
+                sim = self.eligible()
+                sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                original = sim.get
+
+                def get(path, query, original=original, answer=answer):
+                    if path == f'/repos/{R}/actions/runs' and 'status' in query:
+                        if isinstance(answer, Exception):
+                            raise answer
+                        return answer
+                    return original(path, query)
+                sim.get = get
+                record = evaluate(sim, sha=NEW)
+                self.assertEqual(record['gates']['active_runs']['code'], 'ACTIVE_RUNS_NOT_READ')
+                self.assertEqual(unit_of(record)['code'], 'ACTIVE_RUNS_NOT_READ')
+
+    def test_workflows_that_cannot_be_read_hold_the_eligible_unit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in os.listdir(WORKFLOWS):
+                (Path(folder) / name).write_text((WORKFLOWS / name).read_text(encoding='utf-8'), encoding='utf-8')
+            (Path(folder) / 'sign-dev.yml').write_text('on: [\n', encoding='utf-8')
+            sim = self.eligible()
+            sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+            record = evaluate(sim, sha=NEW, workflows=folder)
+            self.assertEqual(record['gates']['active_runs']['code'], 'WORKFLOWS_NOT_READ')
+            self.assertEqual(unit_of(record)['code'], 'WORKFLOWS_NOT_READ')
+        with tempfile.TemporaryDirectory() as folder:
+            record = evaluate(self.eligible(), sha=NEW, workflows=folder)
+            self.assertEqual(record['gates']['active_runs']['code'], 'WORKFLOWS_NOT_READ')
+
+    def test_the_budget_of_cycle_runs_of_the_last_day_holds_the_eligible_unit(self):
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        for number in range(6):             # six more runs of the last day, of another unit: one listing, no download
+            sim.add_run(45299999900 + number, 'go1-26', OLD, created=NOW - 3600 * (number + 1))
+        record = evaluate(sim, sha=NEW, params={'max_cycle_runs_per_day': 7})
+        self.assertEqual(record['budget']['cycle_runs_per_day'], {'count': 7, 'limit': 7})
+        self.assertEqual(unit_of(record)['code'], 'BUDGET_CYCLE_RUNS')
+        ok = evaluate(sim, sha=NEW, params={'max_cycle_runs_per_day': 8})
+        self.assertEqual(unit_of(ok)['decision'], 'ELIGIBLE')
+        later = evaluate(sim, sha=NEW, now=NOW + 3 * 86400, params={'max_cycle_runs_per_day': 1})
+        self.assertEqual(later['budget']['cycle_runs_per_day'], {'count': 0, 'limit': 1})   # only the last 24 hours count
+
+    def test_the_budget_of_requests_holds_everything_that_was_not_a_hold(self):
+        sim = self.eligible()
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, sha=NEW, params={'max_requests': 15})
+        self.assertEqual(unit_of(record)['decision'], 'HOLD')
+        self.assertIn('BUDGET_REQUESTS', codes(record))
+        self.assertEqual(record['budget']['requests'], {'made': 15, 'limit': 15})
+        ok = evaluate(sim, sha=NEW)
+        self.assertEqual(unit_of(ok)['decision'], 'ELIGIBLE')
+        self.assertLess(ok['budget']['requests']['made'], 120)
+        self.assertNotIn('BUDGET_REQUESTS', codes(ok))
+        # an evaluation the limit cut is not trusted for the units it did decide: the second unit is not read, and the
+        # first, which was ELIGIBLE, is a HOLD of the budget
+        sim.records[45299999998] = derived(REAL['records']['45295882505'], 45299999998, unit='python3-14', build_sha=OLD)
+        sim.add_run(45299999998, 'python3-14', OLD, record=sim.records[45299999998], conclusion='success')
+        sim.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = (ROOT / 'pipeline/frameworks/python3-14.yaml').read_bytes() + b'# older\n'
+        cut = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_requests': 24, 'max_active_units': 2})
+        self.assertEqual(unit_of(cut)['decision'], 'HOLD')
+        self.assertEqual((unit_of(cut)['code'], unit_of(cut)['data']), ('BUDGET_REQUESTS', {}))
+        self.assertEqual((unit_of(cut, 'python3-14')['code'], unit_of(cut, 'python3-14')['data']['reason']), ('FACTS_NOT_READ', 'BudgetExceeded'))
+        quiet = evaluate(Sim(), ('python3-13',), params={'max_requests': 20})
+        self.assertEqual(unit_of(quiet)['decision'], 'NO_CHANGE')
+
+    def test_only_the_units_a_later_start_may_process_at_once_stay_eligible(self):
+        sim = self.eligible()
+        sim.records[45299999998] = derived(REAL['records']['45295882505'], 45299999998, unit='python3-14', build_sha=OLD)
+        sim.add_run(45299999998, 'python3-14', OLD, record=sim.records[45299999998], conclusion='success')
+        sim.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = (ROOT / 'pipeline/frameworks/python3-14.yaml').read_bytes() + b'# older\n'
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_active_units': 1})
+        self.assertEqual([unit_of(record, name)['decision'] for name in ('python3-13', 'python3-14')], ['ELIGIBLE', 'HOLD'])
+        self.assertEqual(unit_of(record, 'python3-14')['code'], 'BUDGET_ACTIVE_UNITS')
+        self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+        both = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_active_units': 2})
+        self.assertEqual([unit_of(both, name)['decision'] for name in ('python3-13', 'python3-14')], ['ELIGIBLE', 'ELIGIBLE'])
+
+    def test_several_gates_are_all_named_and_the_first_is_the_code(self):
+        sim = self.eligible()
+        sim.ci = []
+        sim.active = {'in_progress': [{'id': 5, 'path': '.github/workflows/promote-dev.yml', 'status': 'in_progress'}]}
+        record = evaluate(sim, sha=NEW)
+        self.assertEqual(unit_of(record)['code'], 'DEVELOP_CI_ABSENT')
+        self.assertEqual(unit_of(record)['data'], {'blockers': ['DEVELOP_CI_ABSENT', 'ACTIVE_RUN']})
+        self.assertEqual(codes(record), ['ACTIVE_RUN', 'DEVELOP_CI_ABSENT'])
+
+
+class ScheduleTests(unittest.TestCase):
+    """Lateness and absence of scheduled evaluations are recorded."""
+
+    def row(self, run_id, ended, conclusion='success', status='completed'):
+        return {'id': run_id, 'status': status, 'conclusion': conclusion, 'updated_at': stamp(ended)}
+
+    def test_the_first_evaluation_has_no_earlier_one(self):
+        record = evaluate(Sim())
+        self.assertEqual(record['schedule'], {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'FIRST_EVALUATION',
+                                              'expected_interval_seconds': 86400, 'late': None})
+
+    def test_the_run_itself_and_runs_that_are_not_concluded_are_not_the_last_evaluation(self):
+        sim = Sim()
+        sim.schedule = [self.row(int(RUN), NOW - 10, status='in_progress', conclusion=None),
+                        self.row(int(RUN) - 1, NOW - 10, status='in_progress', conclusion=None)]
+        self.assertEqual(evaluate(sim)['schedule']['reason'], 'FIRST_EVALUATION')
+        sim.schedule = [self.row(int(RUN), NOW - 10)]
+        self.assertEqual(evaluate(sim)['schedule']['reason'], 'FIRST_EVALUATION')
+
+    def test_an_evaluation_inside_the_interval_is_not_late(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, NOW - 3600)]
+        schedule_state = evaluate(sim)['schedule']
+        self.assertEqual((schedule_state['since_last_seconds'], schedule_state['late_by_seconds'], schedule_state['late']), (3600, 0, False))
+        self.assertEqual(schedule_state['last_evaluation'], {'run_id': 5, 'conclusion': 'success', 'ended_at': stamp(NOW - 3600)})
+        self.assertEqual(schedule_state['failed_since_last_success'], 0)
+
+    def test_an_evaluation_past_the_interval_is_late_by_the_difference(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, NOW - 86400 - 7200)]
+        state = evaluate(sim)['schedule']
+        self.assertEqual((state['since_last_seconds'], state['late_by_seconds'], state['late']), (93600, 7200, True))
+        self.assertEqual(evaluate(sim, params={'expected_interval_seconds': 200000})['schedule']['late'], False)
+
+    def test_the_last_evaluation_is_the_newest_and_the_failures_since_the_last_success_are_counted(self):
+        sim = Sim()
+        sim.schedule = [self.row(3, NOW - 9000), self.row(4, NOW - 8000, 'failure'), self.row(5, NOW - 7000, 'failure'),
+                        self.row(2, NOW - 90000)]
+        state = evaluate(sim)['schedule']
+        self.assertEqual((state['last_evaluation']['run_id'], state['failed_since_last_success']), (5, 2))
+
+    def test_a_history_that_cannot_be_read_holds_the_eligible_unit_and_not_the_no_change(self):
+        for answer in ((404, None), (500, None), (200, {'total_count': 1, 'workflow_runs': [{'id': 9, 'status': 'completed', 'conclusion': 'success', 'updated_at': 'x'}]}),
+                       (200, {'total_count': 1, 'workflow_runs': [{'id': 9, 'status': 'completed', 'conclusion': None, 'updated_at': stamp(NOW)}]})):
+            with self.subTest(answer=repr(answer)):
+                sim = Sim()
+                sim.answers = [('/workflows/cycle-schedule.yml/runs', answer)]
+                record = evaluate(sim)
+                self.assertEqual(record['schedule']['code'], 'SCHEDULE_HISTORY_NOT_READ')
+                self.assertEqual(unit_of(record)['decision'], 'NO_CHANGE')
+                self.assertEqual(codes(record), ['SCHEDULE_HISTORY_NOT_READ'])
+                eligible = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+                eligible.answers = sim.answers
+                eligible.ci = [run_row(eligible.ci[0], head_sha=NEW)]
+                self.assertEqual(unit_of(evaluate(eligible, sha=NEW))['code'], 'SCHEDULE_HISTORY_NOT_READ')
+
+
+class NoWriteTests(unittest.TestCase):
+    """The evaluator reads and records. It has no way to dispatch."""
+
+    def test_the_reader_of_the_evaluation_and_the_real_reader_have_no_method_but_get(self):
+        def public(cls):
+            return sorted(name for name in dir(cls) if not name.startswith('_') and callable(getattr(cls, name)))
+        self.assertEqual(public(schedule.CountingReader), ['get'])
+        self.assertEqual(public(adapter.HttpReader), ['get'])
+        self.assertEqual(public(runner.HttpFetcher), ['artifact_zip'])
+
+    def test_the_module_names_no_transport_that_writes_and_no_write_verb(self):
+        source = SCRIPT.read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        docs = {id(node.body[0]) for node in ast.walk(tree)
+                if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and node.body
+                and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
+        names, strings = set(), set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs \
+                    and not any(node is doc.value for doc in ast.walk(tree) if isinstance(doc, ast.Expr)):
+                strings.add(node.value)
+        for forbidden in ('HttpTransport', 'DryRunTransport', 'Transport', 'execute', 'prepare_document', 'dispatch',
+                          'urlopen', 'build_opener', 'Request', 'subprocess', 'system', 'popen', 'post', 'put', 'delete',
+                          'patch', 'cancel', 'rerun'):
+            self.assertNotIn(forbidden, names, forbidden)
+        for verb in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            self.assertNotIn(verb, strings)
+        self.assertNotIn('/dispatches', ' '.join(strings))
+        self.assertFalse([text for text in strings if 'actions: write' in text or 'id-token' in text])
+
+    def test_a_whole_evaluation_issues_get_requests_only_and_writes_nothing_else(self):
+        sim = Sim()
+        evaluate(sim, UNITS)
+        self.assertEqual(sim.method_names(), {'GET'})
+        self.assertGreaterEqual(len(sim.calls), 10)
+
+    def test_the_command_line_writes_one_file_and_it_is_the_record(self):
+        sim = Sim()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = schedule.main(self.arguments(folder), environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+            self.assertEqual((code, sorted(os.listdir(folder))), (0, ['cycle-schedule-decision.json']))
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+        self.assertEqual(record['mode'], 'evaluate')
+        self.assertEqual(sim.method_names(), {'GET'})
+
+    def arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units='python3-13'):
+        return ['evaluate', '--mode', mode, '--sha', sha, '--units', units, '--cli', 'unused',
+                '--workflows', str(WORKFLOWS), '--root', str(ROOT), '--out-dir', str(folder), *extra]
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, arguments, environ=ENVIRON, sim=None, now=NOW):
+        sim = sim or Sim()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(arguments, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
+        return code, out.getvalue(), err.getvalue(), sim
+
+    def arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units='python3-13'):
+        return NoWriteTests.arguments(self, folder, *extra, mode=mode, sha=sha, units=units)
+
+    def test_any_mode_but_evaluate_is_refused_with_no_read_and_no_record(self):
+        for mode in ('', 'run', 'dispatch', 'execute', 'EVALUATE', 'evaluate ', 'resume', 'mutable'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                code, _, err, sim = self.run_main(self.arguments(folder, mode=mode))
+                self.assertEqual(code, 2)
+                self.assertIn('the mutable path does not exist', err)
+                self.assertEqual((sim.calls, os.listdir(folder)), ([], []))
+
+    def test_the_parameters_have_bounds(self):
+        bad = (('--expected-interval-minutes', '4'), ('--expected-interval-minutes', '10081'), ('--window-hours', '0'),
+               ('--window-hours', '169'), ('--max-units', '0'), ('--max-units', '17'), ('--max-cycle-runs-per-day', '0'),
+               ('--max-cycle-runs-per-day', '49'), ('--max-requests', '19'), ('--max-requests', '1001'),
+               ('--max-active-units', '0'), ('--max-active-units', '9'))
+        for option, value in bad:
+            with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
+                code, _, _, sim = self.run_main(self.arguments(folder, option, value))
+                self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []))
+        for option, value in (('--expected-interval-minutes', '5'), ('--window-hours', '168'), ('--max-units', '16'),
+                              ('--max-cycle-runs-per-day', '48'), ('--max-requests', '1000'), ('--max-active-units', '8')):
+            with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as folder:
+                self.assertIn(self.run_main(self.arguments(folder, option, value))[0], (0, 3))
+
+    def test_the_context_must_be_the_manual_dispatch_of_the_evaluator_on_develop_at_the_sha(self):
+        for name, value in (('GITHUB_EVENT_NAME', 'schedule'), ('GITHUB_EVENT_NAME', 'push'), ('GITHUB_REF', 'refs/heads/main'),
+                            ('GITHUB_REPOSITORY', 'other/repo'), ('GITHUB_SHA', 'b' * 40), ('GITHUB_RUN_ID', '0'),
+                            ('GITHUB_RUN_ID', 'x'), ('GITHUB_RUN_ATTEMPT', '0'),
+                            ('GITHUB_WORKFLOW_REF', f'{R}/.github/workflows/cycle-dev.yml@refs/heads/develop'),
+                            ('GITHUB_WORKFLOW_REF', f'{R}/.github/workflows/cycle-schedule.yml@refs/heads/main')):
+            with self.subTest(name=name, value=value), tempfile.TemporaryDirectory() as folder:
+                code, _, _, sim = self.run_main(self.arguments(folder), environ=dict(ENVIRON, **{name: value}))
+                self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []))
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, sim = self.run_main(self.arguments(folder, sha='short'), environ=dict(ENVIRON, GITHUB_SHA='short'))
+            self.assertEqual((code, sim.calls), (2, []))
+
+    def test_exit_0_for_no_change_and_for_eligible_and_3_for_hold(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, _ = self.run_main(self.arguments(folder))
+            self.assertEqual((code, err), (0, ''))
+            self.assertIn('NO_CHANGE', out)
+        with tempfile.TemporaryDirectory() as folder:
+            sim = Sim()
+            sim.ci = []
+            code, _, err, _ = self.run_main(self.arguments(folder), sim=sim)
+            self.assertEqual(code, 3)
+            self.assertIn('DEVELOP_CI_ABSENT', err)
+            self.assertEqual(json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())['verdict']['decision'], 'HOLD')
+        with tempfile.TemporaryDirectory() as folder:
+            sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+            environ = dict(ENVIRON, GITHUB_SHA=NEW)
+            code, _, _, _ = self.run_main(self.arguments(folder, sha=NEW), environ=environ, sim=sim)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())['verdict']['decision'], 'ELIGIBLE')
+
+    def test_invalid_units_are_a_record_with_a_hold_and_exit_3(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, sim = self.run_main(self.arguments(folder, units='Python3  x'))
+            self.assertEqual((code, sim.calls), (3, []))
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+            self.assertEqual(record['verdict']['holds'], [{'unit': None, 'code': 'INPUT_INVALID'}])
+
+    def test_a_defect_is_a_hold_and_never_a_decision(self):
+        sim = Sim()
+
+        def broken(path, query):
+            raise KeyError('defect')
+        sim.get = broken
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _, _ = self.run_main(self.arguments(folder), sim=sim)
+            self.assertEqual(code, 3)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+            self.assertEqual(record['units'][0]['decision'], 'HOLD')
+        ev = evaluation(Sim())
+        ev.catalog = list(CATALOG)
+        ev.basis = lambda *args: (_ for _ in ()).throw(ZeroDivisionError())
+        self.assertEqual(ev.decide('python3-13')['code'], 'EVALUATION_ERROR')
+
+    def test_the_origin_declaration_is_read_and_a_bad_one_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'origins.json'
+            path.write_text(json.dumps(MIRROR), encoding='utf-8')
+            code, _, _, _ = self.run_main(self.arguments(folder, '--origins', str(path), units='nodejs22'))
+            self.assertEqual(code, 3)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
+            self.assertEqual(unit_of(record, 'nodejs22')['code'], 'NO_BASELINE')
+            path.write_text('{"schema_version": 2, "units": {}}', encoding='utf-8')
+            self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(path)))[0], 2)
+            self.assertEqual(self.run_main(self.arguments(folder, '--origins', str(Path(folder) / 'absent.json')))[0], 2)
+
+
+class RecordTests(unittest.TestCase):
+    def test_the_record_has_identifiers_only(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        record = evaluate(sim, UNITS, sha=NEW)
+        text = adapter.canonical(record)
+        for forbidden in ('arn:', 'role', 'bucket', 'account', 'TomasAlric', 'token', 'secret', '/Users', 'https://', 'http://',
+                          'FACTORY_V2_DEV'):
+            self.assertNotIn(forbidden, text.replace('"repository": "' + R + '"', ''), forbidden)
+        self.assertEqual(re.findall(r'\b[0-9]{12}\b', text), [])
+        self.assertEqual(record['record'], 'cycle-schedule-decision')
+        self.assertEqual(record['schema_version'], 1)
+        self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters', 'gates',
+                                       'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified'})
+        self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
+                                                'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
+
+    def test_the_same_reads_make_the_same_bytes(self):
+        first = adapter.canonical(evaluate(Sim(), UNITS))
+        second = adapter.canonical(evaluate(Sim(), UNITS))
+        self.assertEqual(first, second)
+
+    def test_the_record_says_what_it_does_not_cover(self):
+        record = evaluate(Sim())
+        joined = ' '.join(record['not_verified'])
+        for word in ('upstream', 'stable', 'catalog', 'push'):
+            self.assertIn(word, joined)
+
+    def test_the_verdict_is_the_worst_of_the_units(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+        mixed = evaluate(sim, ('python3-13', 'go1-26'), sha=NEW)
+        self.assertEqual({item['unit']: item['decision'] for item in mixed['units']}, {'python3-13': 'ELIGIBLE', 'go1-26': 'HOLD'})
+        self.assertEqual(mixed['verdict']['decision'], 'HOLD')
+        self.assertEqual(mixed['verdict']['counts'], {'NO_CHANGE': 0, 'ELIGIBLE': 1, 'HOLD': 1})
+        self.assertEqual(evaluate(sim, ('python3-13',), sha=NEW)['verdict']['decision'], 'ELIGIBLE')
+        self.assertEqual(evaluate(Sim(), ('python3-13',))['verdict']['decision'], 'NO_CHANGE')
+
+    def test_a_verdict_with_no_unit_is_a_hold_and_never_no_change(self):
+        self.assertEqual(schedule.Evaluation._verdict([], [])['decision'], 'HOLD')
+        self.assertEqual(schedule.Evaluation._verdict([{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE'}], [])['decision'], 'NO_CHANGE')
+        self.assertEqual(schedule.Evaluation._verdict([{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE'}],
+                                                      [{'unit': None, 'code': 'X'}])['decision'], 'HOLD')
+
+    def test_the_window_is_the_slot_of_the_declared_hours(self):
+        self.assertEqual(schedule.window_of(NOW, 86400), ('2026-11-24T00:00:00Z', int(NOW // 86400) * 86400))
+        self.assertEqual(schedule.window_of(NOW + 4 * 3600, 6 * 3600)[0], '2026-11-24T00:00:00Z')
+        self.assertEqual(schedule.window_of(NOW + 6 * 3600, 6 * 3600)[0], '2026-11-24T06:00:00Z')
+
+
+if __name__ == '__main__':
+    unittest.main()

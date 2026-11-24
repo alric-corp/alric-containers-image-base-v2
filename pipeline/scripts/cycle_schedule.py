@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""Schedule evaluator of the DEV cycle (#179 cut 3c-1, #239): decides, for each unit, whether a cycle is needed. It dispatches nothing.
+
+Usage (inside the run of ``.github/workflows/cycle-schedule.yml``; the files and the environment are the ones the
+workflow gives it)::
+
+    python pipeline/scripts/cycle_schedule.py evaluate --mode evaluate --sha <40 hex> [--units "<unit> ..."] \
+        --cli <distroless-factory> --workflows .github/workflows --root CHECKOUT --out-dir DIR \
+        [--expected-interval-minutes N] [--window-hours N] [--max-units N] [--max-cycle-runs-per-day N] \
+        [--max-active-units N] [--max-requests N] [--origins FILE]
+
+What it is. The trigger of a cycle is one authority and the cycle is another: ``cycle-dev.yml`` still owns the seven
+stages. This evaluator is the part that decides whether a cycle is worth starting, before anything starts it. In
+this cut it only decides: it reads (GET) and writes one record, ``cycle-schedule-decision.json``, as the artifact
+of its own run. What it would start (``ELIGIBLE``) is written down and nothing more. There is no mutable mode:
+``--mode`` has one value, ``evaluate``, and any other is refused. Its credential is the ``GITHUB_TOKEN`` of its run
+with ``actions: read`` and ``contents: read``; no AWS, no OIDC token, no role. It never imports a transport that
+writes: every request goes through ``adapter.HttpReader`` (GET only) and the artifact download of the cycle
+runner (GET only).
+
+One decision per unit, three values only:
+
+* ``NO_CHANGE``: the readable sources prove that nothing the unit is built from changed since its last COMPLETE
+  cycle. No build, no promotion. What the record says it proves, and what it does not, is in the record itself.
+* ``ELIGIBLE``: something changed, every preventive check passed. It carries the reason (which part of the basis
+  changed) and the deduplication key ``unit + version + window``: the version is the hash of the basis of the unit
+  at the head, the window is the slot of ``--window-hours`` hours (UTC) the evaluation falls in.
+* ``HOLD``: with a code and the data of the code. Anything not proven is a HOLD, never a presumed success.
+
+The source of "a cycle is needed" (what was read, and why this one). The resolver of the plan
+(``execution_plan.plan``) needs the facts ``release``, ``scan`` and ``block``, which only the observer reads, from S3
+and ECR: without AWS it answers ``INSUFFICIENT_INFORMATION`` and cannot be the source here. What is readable without AWS,
+and is already the definition of the basis of a unit in the plan: the material facts of the unit at a commit
+(``cycle_facts.material_facts``: ``source``, ``components``, ``reevaluation``) and the promotion policy
+(``policies/promotion/DEV.json``). The evaluator computes them at the head of ``develop`` (from the checkout) and at
+the commit the last COMPLETE cycle of the unit built (``continuity.build_sha`` of its record, read from the artifact
+``cycle-dev-record-*``, with the contents of that commit read by GET) and compares them. Equal: ``NO_CHANGE``.
+Different: ``ELIGIBLE``, with the names that changed (``SOURCE_CHANGED``, ``COMPONENTS_CHANGED``,
+``REEVALUATION_CHANGED``, ``POLICY_CHANGED``). No cycle in the records, or any value that cannot be read:
+``HOLD``, never ``NO_CHANGE``.
+
+Per-unit checks, in this order, each with its own HOLD code: the unit is in the catalog and its name is well formed
+(``UNIT_NOT_IN_CATALOG``, ``INPUT_INVALID``); it is eligible by the promotion policy (``POLICY_DISABLED``,
+``UNIT_NOT_IN_POLICY``, ``POLICY_NOT_READ``); the route gate of #216 accepts it (``route_select.classify``, called
+as it is: ``ROUTE_GATE_REFUSED``); no cycle of the unit is in flight (``CYCLE_IN_FLIGHT``) or open in HOLD
+(``UNIT_OPEN_HOLD``, which leaves RETRY, REMEDIATE and the resume to the cycle and to the policy of #243: the
+evaluator never re-runs a stopped cycle); the records are readable (``CYCLE_HISTORY_NOT_READ``,
+``CYCLE_HISTORY_AMBIGUOUS``, ``CYCLE_RECORD_NOT_READ``); the facts are readable (``FACTS_NOT_READ``) and there is
+a baseline (``NO_BASELINE``); and, for an ELIGIBLE unit, no cycle of the same key was already started in the window
+(``KEY_ALREADY_STARTED``).
+
+Checks of the evaluation, which hold every ELIGIBLE unit (a NO_CHANGE stays NO_CHANGE: it needs no start):
+the head of ``develop`` is the head the evaluation was dispatched at (``DEVELOP_MOVED``, ``DEVELOP_NOT_READ``;
+these two stop the evaluation, every unit is HOLD); the push CI of that head is green (``DEVELOP_CI_ABSENT``,
+``DEVELOP_CI_RUNNING``, ``DEVELOP_CI_NOT_GREEN``, ``DEVELOP_CI_NOT_READ``); no run is active in the workflows that
+write the destination or in the cycle workflow, the same notion of destination as the runner and the adapter
+(``ACTIVE_RUN``, ``ACTIVE_RUNS_NOT_READ``, ``WORKFLOWS_NOT_READ``); the budget: units per evaluation
+(``BUDGET_UNITS``, stops the evaluation), cycle runs in the last 24 hours (``BUDGET_CYCLE_RUNS``), requests
+(``BUDGET_REQUESTS``) and units a later start may process at once, ``max_active_units`` of #235
+(``BUDGET_ACTIVE_UNITS``); the history of the evaluations (``SCHEDULE_HISTORY_NOT_READ``).
+
+Lateness. The record says when the last concluded evaluation ended and how late this one is against the expected
+interval (a declared parameter): ``since_last_seconds``, ``late_by_seconds``, ``late``. The first evaluation has
+no earlier one (``FIRST_EVALUATION``). Cron is not what detects a change: the schedule of 3c-2 only calls this.
+
+What it does not cover, written in the record (``not_verified``): the upstream of Wolfi (a new package version
+changes no file here: the facts say so themselves), the state of the destination and of ``stable`` (S3 and ECR are
+read by the observer, never here), changes of the scripts, the CLI and the build workflow that no fact hashes,
+the catalog at the baseline commit (the members of a unit are the unit and its ``-dev`` by construction, so the
+catalog of the head is used), the support and lifecycle sources, and a push between the reads and the decision.
+
+Exit 0: the verdict is NO_CHANGE or ELIGIBLE (the record is written). Exit 3: the verdict is HOLD. Exit 2: wrong
+usage, a mode that is not ``evaluate``, or a context that is not the manual dispatch of ``cycle-schedule.yml`` on
+``develop``.
+"""
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import base64
+import binascii
+import hashlib
+from importlib import util
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+
+def _sibling(name):
+    """A component of the cycle, loaded from the folder of this file without touching sys.path."""
+    path = Path(__file__).resolve().with_name(f'{name}.py')
+    loaded = sys.modules.get(name)
+    if loaded is not None and getattr(loaded, '__file__', None) == str(path):
+        return loaded
+    spec = util.spec_from_file_location(name, path)
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _guarded(name):
+    """A component that puts its own folders on ``sys.path`` to import others; the path is restored."""
+    saved = list(sys.path)
+    try:
+        return _sibling(name)
+    finally:
+        sys.path[:] = saved
+
+
+runner = _sibling('cycle_runner')
+adapter = runner.adapter
+catalog_unit = runner.catalog_unit
+retry = runner.retry
+facts = _sibling('cycle_facts')
+route = _sibling('route_select')
+plan = _guarded('execution_plan')
+
+SCHEMA = 1
+RECORD = 'cycle-schedule-decision'
+MODE = 'evaluate'
+REPOSITORY = adapter.REPOSITORY
+WORKFLOW_FILE = 'cycle-schedule.yml'
+WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
+CI_PATH = '.github/workflows/ci.yml'
+POLICY_PATH = 'policies/promotion/DEV.json'
+UNIT = re.compile(adapter.NAME)
+SHA = re.compile(adapter.SHA)
+DAY_SECONDS = 86400
+# The parameters and their bounds (the Owner fixes the values; these are the declared defaults of this cut).
+DEFAULT_INTERVAL_MINUTES = 1440
+DEFAULT_WINDOW_HOURS = 24
+DEFAULT_MAX_UNITS = 9
+DEFAULT_MAX_CYCLE_RUNS = 12
+DEFAULT_MAX_REQUESTS = 400
+BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'max_units': (1, 16),
+          'max_cycle_runs_per_day': (1, 48), 'max_requests': (20, 1000)}
+BASIS = ('source', 'components', 'reevaluation', 'policy')
+DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'HOLD')
+PROVES = ('the files of the build of the unit (recipes, included files, melange recipe, certificates, signing key, '
+          'pinned build images) are the ones of its last COMPLETE cycle',
+          'the declared components of its members are the same', 'no new request of reassessment was recorded',
+          'the promotion policy is the same')
+DOES_NOT_PROVE = (
+    'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
+    'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
+    'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
+    'the support and lifecycle sources')
+NOT_VERIFIED = DOES_NOT_PROVE + (
+    'the catalog at the baseline commit: the members of a unit are the unit and its -dev by construction, so the '
+    'catalog of the head is used',
+    'a push between the reads and the decision: the cycle workflow refuses a sha that is not the head',
+    'that the real reader and the artifact download work against the real service beyond what the real runs read')
+
+
+class Refused(Exception):
+    """The evaluation is refused (usage, mode, context): exit 2, no record."""
+
+
+class Stop(Exception):
+    """A check ends the decision of one unit or of the whole evaluation as a HOLD."""
+
+    def __init__(self, code, **data):
+        super().__init__(code)
+        self.code, self.data = code, data
+
+
+class BudgetExceeded(Exception):
+    """The requests of the evaluation reached the declared limit."""
+
+
+# ---- the transports: GET only -------------------------------------------------------------------
+
+class CountingReader:
+    """The reader of the evaluation: one GET at a time, counted, refused past the limit. It has no other method."""
+
+    def __init__(self, reader, limit):
+        self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
+
+    def get(self, path, query):
+        if self.made >= self.limit:
+            self.exceeded = True
+            raise BudgetExceeded('the requests of the evaluation reached the limit')
+        self.made += 1
+        return self._reader.get(path, query)
+
+
+def _read(reader, path, query=None):
+    """('OK', body), ('NOT_FOUND', None) or ('UNREADABLE', reason): the adapter read, never a guess."""
+    return adapter._get(reader, path, query)
+
+
+def _stamp(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+# ---- the parameters and the context ---------------------------------------------------------------
+
+def _bounded(name, value):
+    low, high = BOUNDS[name]
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Refused(f'{name} must be an integer from {low} to {high}')
+    return value
+
+
+def parameters(arguments):
+    """The declared parameters, each inside its bound; Refused otherwise."""
+    if arguments.mode != MODE:
+        raise Refused(f'the mode is {MODE}: the mutable path does not exist in this cut')
+    if SHA.fullmatch(arguments.sha or '') is None:
+        raise Refused('the sha is not a full commit SHA')
+    try:
+        limits = retry.RetryLimits(max_active_units=arguments.max_active_units)
+    except ValueError as error:
+        raise Refused(str(error)) from error
+    interval = _bounded('expected_interval_minutes', arguments.expected_interval_minutes)
+    window = _bounded('window_hours', arguments.window_hours)
+    return {'expected_interval_seconds': interval * 60, 'window_seconds': window * 3600,
+            'max_units': _bounded('max_units', arguments.max_units),
+            'max_cycle_runs_per_day': _bounded('max_cycle_runs_per_day', arguments.max_cycle_runs_per_day),
+            'max_requests': _bounded('max_requests', arguments.max_requests),
+            'max_active_units': limits.max_active_units}
+
+
+def read_context(environ, sha):
+    """The context of the run, refused unless it is the manual dispatch of cycle-schedule.yml on develop at ``sha``."""
+    context = {'event': environ.get('GITHUB_EVENT_NAME'), 'repository': environ.get('GITHUB_REPOSITORY'),
+               'ref': environ.get('GITHUB_REF'), 'workflow_ref': environ.get('GITHUB_WORKFLOW_REF'),
+               'sha': environ.get('GITHUB_SHA'), 'run_id': environ.get('GITHUB_RUN_ID'),
+               'attempt': environ.get('GITHUB_RUN_ATTEMPT')}
+    if context['sha'] != sha:
+        raise Refused('the sha of the evaluation is not the commit this run executes')
+    if context['event'] != 'workflow_dispatch' or context['repository'] != REPOSITORY \
+            or context['ref'] != 'refs/heads/develop' \
+            or context['workflow_ref'] != f'{REPOSITORY}/.github/workflows/{WORKFLOW_FILE}@refs/heads/develop':
+        raise Refused('the evaluation runs only as the manual dispatch of cycle-schedule.yml on develop of this repository')
+    for name, value in (('run id', context['run_id']), ('run attempt', context['attempt'])):
+        if not isinstance(value, str) or re.fullmatch(r'[1-9][0-9]{0,18}', value) is None:
+            raise Refused(f'{name} is not a positive number')
+    return context
+
+
+def window_of(now, seconds):
+    """The slot (UTC, aligned to the epoch) the evaluation falls in: (id, start epoch)."""
+    start = int(now // seconds) * seconds
+    return _stamp(start), start
+
+
+def dedup_key(unit, basis, window):
+    """The key of one cycle: one unit, one version (the hash of the basis it is built from) and one window."""
+    return facts.fingerprint({'unit': unit, 'version': facts.fingerprint(basis), 'window': window})
+
+
+# ---- the contents of a commit, by GET -------------------------------------------------------------
+
+class ContentsAt:
+    """``read(path)`` and ``listing(folder)`` of one commit through the contents API (GET): what ``cycle_facts``
+    takes. An absent file is ``None`` (a 404); any other answer that is not a whole file is NOT a read, and
+    raises ``Stop`` (an unreadable file is never an absent one). The git blob hash of every file is checked."""
+
+    def __init__(self, reader, repository, sha):
+        self.reader, self.repository, self.sha = reader, repository, sha
+        self._files, self._folders = {}, {}
+
+    def _answer(self, path):
+        try:
+            status, body = self.reader.get(f'/repos/{self.repository}/contents/{path}', {'ref': self.sha})
+        except Exception as error:  # a defect of the transport is an unread file
+            raise Stop('FACTS_NOT_READ', commit=self.sha, path=path, reason=type(error).__name__) from error
+        return status, body
+
+    def read(self, path):
+        if path not in self._files:
+            status, body = self._answer(path)
+            if status == 404:
+                self._files[path] = None
+            else:
+                self._files[path] = self._file(path, status, body)
+        return self._files[path]
+
+    def _file(self, path, status, body):
+        def unread(reason):
+            raise Stop('FACTS_NOT_READ', commit=self.sha, path=path, reason=reason)
+        if status != 200 or not isinstance(body, dict) or body.get('type') != 'file' or body.get('encoding') != 'base64' \
+                or not isinstance(body.get('content'), str) or not isinstance(body.get('sha'), str) \
+                or not isinstance(body.get('size'), int) or isinstance(body.get('size'), bool):
+            unread(f'status {status}, not a whole file')
+        try:
+            data = base64.b64decode(body['content'], validate=False)
+        except (binascii.Error, ValueError):
+            unread('content is not base64')
+        blob = hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()  # git's own object id
+        if len(data) != body['size'] or blob != body['sha']:
+            unread('content does not match its size or blob id')
+        return data
+
+    def listing(self, folder):
+        if folder not in self._folders:
+            status, body = self._answer(folder)
+            if status == 404:
+                self._folders[folder] = None
+            elif status != 200 or not isinstance(body, list) or not all(
+                    isinstance(item, dict) and isinstance(item.get('name'), str) for item in body):
+                raise Stop('FACTS_NOT_READ', commit=self.sha, path=folder, reason=f'status {status}, not a listing')
+            else:
+                self._folders[folder] = sorted(item['name'] for item in body)
+        return self._folders[folder]
+
+
+# ---- the evaluation --------------------------------------------------------------------------------
+
+class Evaluation:
+    """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
+
+    def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
+                 input_error=None, local=None):
+        self.sha, self.context, self.params, self.requested = sha, context, params, units
+        self.input_error = input_error   # why the units asked for are not well formed, or None
+        self.reader, self.fetcher, self.ask = reader, fetcher, ask
+        self.workflows, self.root, self.now = Path(workflows), root, now
+        self.local = local or (facts._reader(root), facts._lister(root))   # (read, listing) of the checkout at the head
+        self.origins = origins or {}
+        self.window, self.window_start = window_of(now, params['window_seconds'])
+        self.repository = REPOSITORY
+        self._rows = None           # the cycle runs, newest first, or the Stop that stopped the reading
+        self._records = {}          # run id -> the classified record of a cycle run
+        self._contents = {}         # sha -> ContentsAt
+        self._basis = {}            # (sha, unit) -> the basis, or the Stop
+        self.catalog = []
+        self.gates = {}
+
+    # -- reads of the evaluation
+    def develop(self):
+        state, body = _read(self.reader, f'/repos/{self.repository}/branches/{adapter.ADMITTED_REF}')
+        commit = body.get('commit') if state == 'OK' else None
+        head = commit.get('sha') if isinstance(commit, dict) else None
+        if not isinstance(head, str) or SHA.fullmatch(head) is None:
+            return {'state': 'HOLD', 'code': 'DEVELOP_NOT_READ', 'head': None}
+        if head != self.sha:
+            return {'state': 'HOLD', 'code': 'DEVELOP_MOVED', 'head': head, 'expected': self.sha}
+        return {'state': 'OK', 'code': None, 'head': head}
+
+    def ci(self):
+        state, rows = adapter._listing(self.reader, f'/repos/{self.repository}/actions/workflows/ci.yml/runs',
+                                       {'head_sha': self.sha, 'branch': adapter.ADMITTED_REF, 'event': 'push'},
+                                       'workflow_runs')
+        if state != 'OK':
+            return {'state': 'HOLD', 'code': 'DEVELOP_CI_NOT_READ', 'reason': rows}
+        found = []
+        for row in rows:
+            if not isinstance(row.get('path'), str) or row['path'].split('@', 1)[0] != CI_PATH \
+                    or row.get('head_sha') != self.sha or row.get('event') != 'push' \
+                    or row.get('head_branch') != adapter.ADMITTED_REF \
+                    or not isinstance(row.get('status'), str) \
+                    or not (row.get('conclusion') is None or isinstance(row.get('conclusion'), str)):
+                return {'state': 'HOLD', 'code': 'DEVELOP_CI_NOT_READ', 'reason': 'a run does not read as a push CI of the head'}
+            found.append(row)
+        if not found:
+            return {'state': 'HOLD', 'code': 'DEVELOP_CI_ABSENT', 'runs': []}
+        runs = [row['id'] for row in found]
+        if any(row['status'] in adapter.ACTIVE_STATUSES for row in found):
+            return {'state': 'HOLD', 'code': 'DEVELOP_CI_RUNNING', 'runs': runs}
+        latest = found[-1]
+        if latest['status'] != 'completed' or latest.get('conclusion') != 'success':
+            return {'state': 'HOLD', 'code': 'DEVELOP_CI_NOT_GREEN', 'runs': runs, 'conclusion': latest.get('conclusion')}
+        return {'state': 'OK', 'code': None, 'run': latest['id']}
+
+    def active_runs(self):
+        try:
+            sharing = adapter.Workflows(self.workflows)
+            group = adapter.DESTINATION_GROUP.format(destination=adapter.ADMITTED_DESTINATION)
+            paths = sorted(set(sharing.sharing(group)) | set(sharing.sharing(runner.OWN_GROUP)))
+        except (adapter.ShapeError, FileNotFoundError, UnicodeDecodeError, OSError) as error:
+            return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': type(error).__name__}
+        if runner.CYCLE_WORKFLOW_PATH not in paths:
+            return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': 'the cycle workflow is not among the workflows read'}
+        state = adapter.destination_state(self.reader, self.repository, {'workflows': paths})
+        if state['state'] == 'UNKNOWN':
+            return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason']}
+        if state['state'] == 'BUSY':
+            return {'state': 'HOLD', 'code': 'ACTIVE_RUN', 'runs': [row['id'] for row in state['active']]}
+        return {'state': 'OK', 'code': None, 'workflows_watched': len(paths)}
+
+    def schedule(self):
+        """The last concluded evaluation and how late this one is (a record for 3c-2 to observe)."""
+        interval = self.params['expected_interval_seconds']
+        state, rows = adapter._listing(self.reader, f'/repos/{self.repository}/actions/workflows/{WORKFLOW_FILE}/runs',
+                                       {'branch': adapter.ADMITTED_REF}, 'workflow_runs')
+        if state != 'OK':
+            return {'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ', 'reason': rows,
+                    'expected_interval_seconds': interval}
+        done = []
+        for row in rows:
+            if row['id'] == int(self.context['run_id']) or row.get('status') != 'completed':
+                continue
+            ended = adapter._epoch(row.get('updated_at'))
+            if ended is None or not isinstance(row.get('conclusion'), str):
+                return {'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ',
+                        'reason': 'a concluded evaluation has no readable end', 'expected_interval_seconds': interval}
+            done.append((ended, row))
+        if not done:
+            return {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'FIRST_EVALUATION',
+                    'expected_interval_seconds': interval, 'late': None}
+        ended, last = max(done, key=lambda item: item[1]['id'])
+        since = max(0, int(self.now - ended))
+        late_by = max(0, since - interval)
+        failed = 0
+        for _, row in sorted(done, key=lambda item: item[1]['id'], reverse=True):
+            if row['conclusion'] == 'success':
+                break
+            failed += 1
+        return {'state': 'OK', 'code': None, 'expected_interval_seconds': interval, 'since_last_seconds': since,
+                'late_by_seconds': late_by, 'late': late_by > 0, 'failed_since_last_success': failed,
+                'last_evaluation': {'run_id': last['id'], 'conclusion': last['conclusion'], 'ended_at': _stamp(ended)}}
+
+    # -- the history of the cycle
+    def cycle_rows(self):
+        if self._rows is None:
+            try:
+                self._rows = self._read_rows()
+            except Stop as stop:
+                self._rows = stop
+        if isinstance(self._rows, Stop):
+            raise self._rows
+        return self._rows
+
+    def _read_rows(self):
+        state, rows = adapter._listing(
+            self.reader, f'/repos/{self.repository}/actions/workflows/{runner.WORKFLOW_FILE}/runs',
+            {'branch': adapter.ADMITTED_REF, 'event': 'workflow_dispatch'}, 'workflow_runs')
+        if state != 'OK':
+            raise Stop('CYCLE_HISTORY_NOT_READ', reason=rows)
+        out = []
+        for row in rows:
+            read, reason = adapter._run_facts(row, self.repository)
+            title = ' '.join(read['display_title'].split()) if read else ''
+            match = runner.CYCLE_TITLE.fullmatch(title)
+            if read is None or match is None or read['path'].split('@', 1)[0] != runner.CYCLE_WORKFLOW_PATH:
+                raise Stop('CYCLE_HISTORY_AMBIGUOUS', run=row['id'], reason=reason or 'the run does not read as a cycle run')
+            created = adapter._epoch(read['created_at'])
+            if created is None:
+                raise Stop('CYCLE_HISTORY_AMBIGUOUS', run=row['id'], reason='no creation time')
+            out.append(dict(read, units=match[1].split(), resume=match[3], created=created))
+        return sorted(out, key=lambda row: row['id'], reverse=True)
+
+    def record_of(self, row):
+        """The cycle record of a concluded run, classified: ('REFUSAL'|'COMPLETE'|'HOLD', facts); Stop when unread."""
+        if row['id'] in self._records:
+            outcome = self._records[row['id']]
+        else:
+            try:
+                outcome = self._classify(row)
+            except Stop as stop:
+                outcome = stop
+            self._records[row['id']] = outcome
+        if isinstance(outcome, Stop):
+            raise outcome
+        return outcome
+
+    def _classify(self, row):
+        run, attempt = row['id'], row['run_attempt']
+
+        def unread(code, reason):
+            return Stop(code, run=run, reason=reason)
+        state, found = adapter._listing(self.reader, f'/repos/{self.repository}/actions/runs/{run}/artifacts', {},
+                                        'artifacts')
+        if state != 'OK':
+            raise unread('CYCLE_RECORD_NOT_READ', found)
+        name = runner.RECORD_ARTIFACT.format(run=run, attempt=attempt)
+        listed = [item for item in found if item.get('name') == name]
+        if len(listed) != 1 or listed[0].get('expired'):
+            raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
+        try:
+            document = runner.read_record(self.fetcher.artifact_zip(self.repository, listed[0]['id']),
+                                          listed[0].get('digest'))
+        except runner.Hold as hold:
+            raise unread('CYCLE_RECORD_NOT_READ', hold.code) from hold
+        hold = document.get('hold')
+        if isinstance(hold, dict) and hold.get('stage') == 'resume' and document.get('stages') == []:
+            return ('REFUSAL', {'run_id': run, 'code': hold.get('code')})   # a refused resume: nothing ran, nothing opened
+        try:
+            read = runner.check_record(document)
+        except runner.Hold as hold_error:
+            raise unread('CYCLE_RECORD_INVALID', hold_error.code) from hold_error
+        cycle = read['cycle']
+        if cycle['run_id'] != str(run) or cycle['attempt'] != str(attempt) or sorted(cycle['units']) != sorted(row['units']):
+            raise unread('CYCLE_RECORD_INVALID', 'the record is not of the run, attempt and units of its listing')
+        read.update(run_id=run, window=cycle['window'])
+        if read['outcome'] == 'COMPLETE':
+            expected = [(stage, units) for stage, units in runner.planned(cycle['units'])]
+            seen = [(entry['stage'], entry['units']) for entry in read['entries']]
+            if seen != expected or any(entry.get('conclusion') != 'success' for entry in read['entries']):
+                raise unread('CYCLE_RECORD_INVALID', 'a COMPLETE record without the seven stages of its units in success')
+            # a record of cut 3a on has the build sha; one of cut 1 or 2 has no continuity, and its only commit is the start sha
+            sha = read['build_sha'] if document.get('continuity') is not None else cycle['source_sha']
+            if SHA.fullmatch(sha or '') is None:
+                raise unread('CYCLE_RECORD_INVALID', 'no build sha')
+            read['build_sha'] = sha
+            return ('COMPLETE', read)
+        return ('HOLD', read)
+
+    def cycle_state(self, unit):
+        """What the history says of the unit, newest run first: ('IN_FLIGHT', row), ('OPEN_HOLD', read, row),
+        ('COMPLETE', read, row) or ('NONE',). A refused resume is skipped: nothing ran."""
+        for row in self.cycle_rows():
+            if unit not in row['units']:
+                continue
+            if row['status'] in adapter.ACTIVE_STATUSES:
+                return ('IN_FLIGHT', row)
+            if row['status'] != 'completed':
+                raise Stop('CYCLE_HISTORY_AMBIGUOUS', run=row['id'], reason='a status that is neither active nor completed')
+            kind, read = self.record_of(row)
+            if kind == 'REFUSAL':
+                continue
+            return (('OPEN_HOLD' if kind == 'HOLD' else 'COMPLETE'), read, row)
+        return ('NONE',)
+
+    def started_in_window(self, unit, current):
+        """The cycle runs of the unit created in this window whose own commit has the basis ``current``: ``KEY``'s duplicates."""
+        same = []
+        for row in self.cycle_rows():
+            if unit not in row['units'] or row['created'] < self.window_start:
+                continue
+            if row['status'] == 'completed' and self.record_of(row)[0] == 'REFUSAL':
+                continue
+            if self.basis(row['head_sha'], unit) == current:
+                same.append(row['id'])
+        return same
+
+    # -- the basis of a unit at a commit
+    def _read_at(self, sha):
+        if sha == self.sha:
+            return self.local
+        if sha not in self._contents:
+            self._contents[sha] = ContentsAt(self.reader, self.repository, sha)
+        reads = self._contents[sha]
+        return reads.read, reads.listing
+
+    def basis(self, sha, unit):
+        """The basis of ``unit`` at ``sha``: the hashes of source, components, reevaluation and the policy; Stop otherwise."""
+        key = (sha, unit)
+        if key not in self._basis:
+            try:
+                self._basis[key] = self._compute(sha, unit)
+            except Stop as stop:
+                self._basis[key] = stop
+        if isinstance(self._basis[key], Stop):
+            raise self._basis[key]
+        return self._basis[key]
+
+    def _compute(self, sha, unit):
+        read, listing = self._read_at(sha)
+        entries = [{'unit': name, 'members': list(members)} for name, members in self.catalog]
+        try:
+            document = facts.material_facts(sha, entries, read, listing, select=(unit,))
+        except facts.Refused as refusal:
+            raise Stop('FACTS_NOT_READ', commit=sha, refusal=refusal.code, where=refusal.where) from refusal
+        entry = document['units'][0]
+        if entry['reevaluation']['state'] != 'READ':
+            raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where=entry['reevaluation']['reason'])
+        return {'source': entry['source']['sha256'], 'components': entry['components']['sha256'],
+                'reevaluation': entry['reevaluation']['sha256'], 'policy': self.policy(sha, read)[0]}
+
+    def policy(self, sha, read):
+        """(the hash of the promotion policy at ``sha``, the policy, the units it allows); Stop when not readable."""
+        data = read(POLICY_PATH)
+        if data is None:
+            raise Stop('POLICY_NOT_READ', commit=sha, reason='the policy file is absent')
+        try:
+            policy, allowed = plan.promotion_policy(route.strict_json(data), self.catalog)
+        except (route.Refused, plan.Refused) as error:
+            raise Stop('POLICY_NOT_READ', commit=sha, reason=str(error)[:200]) from error
+        return plan.fingerprint(policy), policy, allowed
+
+    # -- the decision of one unit
+    def decide(self, unit):
+        """The decision of one unit: a dict with ``decision`` (NO_CHANGE, ELIGIBLE or HOLD) and what backs it."""
+        row = {'unit': unit, 'decision': 'HOLD', 'code': None, 'reasons': [], 'dedup_key': None, 'data': {}}
+        try:
+            return self._decide(unit, row)
+        except Stop as stop:
+            row.update(decision='HOLD', code=stop.code, data=stop.data, reasons=[], dedup_key=None)
+            return row
+        except Exception as error:  # a defect is never a decision: the unit is HOLD with the type of the defect
+            row.update(decision='HOLD', code='EVALUATION_ERROR', data={'error': type(error).__name__}, reasons=[],
+                       dedup_key=None)
+            return row
+
+    def _decide(self, unit, row):
+        members = dict(self.catalog)[unit]
+        # eligibility: the promotion policy of the head
+        _, policy, allowed = self.policy(self.sha, self.local[0])
+        if not policy['enabled']:
+            raise Stop('POLICY_DISABLED')
+        if unit not in allowed:
+            raise Stop('UNIT_NOT_IN_POLICY')
+        # the route gate of #216, as it is
+        try:
+            routed = route.classify(list(members), self.origins)
+        except route.Refused as refusal:
+            raise Stop('ROUTE_GATE_REFUSED', reason=str(refusal)[:300]) from refusal
+        row['route'] = {'origin': routed[0]['origin'], 'packages': routed[0]['packages'], 'gates': routed[0]['gates']}
+        # the cycle of the unit: in flight, open in HOLD, or the last COMPLETE one
+        state = self.cycle_state(unit)
+        if state[0] == 'IN_FLIGHT':
+            raise Stop('CYCLE_IN_FLIGHT', run=state[1]['id'])
+        if state[0] == 'OPEN_HOLD':
+            read = state[1]
+            hold = read['hold'] or {}
+            raise Stop('UNIT_OPEN_HOLD', run=state[2]['id'], window=read['cycle']['window'], stage=hold.get('stage'),
+                       hold_code=hold.get('code'), outcome=read['outcome'], attempts_used=len(read['links']) + 1,
+                       max_attempts=retry.DEFAULT_LIMITS.max_attempts)
+        if state[0] == 'NONE':
+            raise Stop('NO_BASELINE', reason='no COMPLETE cycle of the unit in the records that are kept (90 days)')
+        read, baseline = state[1], state[2]
+        # the basis now and at the baseline
+        current = self.basis(self.sha, unit)
+        before = self.basis(read['build_sha'], unit)
+        row['basis'] = current
+        row['baseline'] = {'run_id': baseline['id'], 'window': read['cycle']['window'], 'build_sha': read['build_sha'],
+                           'basis': before}
+        changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
+        if not changed:
+            row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES), does_not_prove=list(DOES_NOT_PROVE))
+            return row
+        version = facts.fingerprint(current)
+        duplicates = self.started_in_window(unit, current)
+        key = dedup_key(unit, current, self.window)
+        if duplicates:
+            raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
+        row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
+                   version=version, window=self.window)
+        return row
+
+    # -- the whole evaluation
+    def run(self):
+        record = {
+            'record': RECORD, 'schema_version': SCHEMA, 'repository': self.repository, 'mode': MODE,
+            'evaluation': {'run_id': self.context['run_id'], 'attempt': self.context['attempt'], 'sha': self.sha,
+                           'evaluated_at': _stamp(self.now),
+                           'window': {'id': self.window, 'seconds': self.params['window_seconds']}},
+            'parameters': dict(self.params), 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+            'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
+        holds = []                                   # the checks of the evaluation that hold every ELIGIBLE unit
+        try:
+            self._evaluate(record, holds)
+        except (Stop, Exception) as error:           # the evaluation stops: every unit is HOLD with this code
+            stop = error if isinstance(error, Stop) else Stop('EVALUATION_ERROR', error=type(error).__name__)
+            holds.append({'unit': None, 'code': stop.code})
+            record['gates']['stop'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
+            record['units'] = [dict(unit=name, decision='HOLD', code=stop.code, reasons=[], dedup_key=None,
+                                    data=dict(stop.data)) for name in self._names()]
+        record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
+        record['verdict'] = self._verdict(record['units'], holds)
+        return record
+
+    def _names(self):
+        return list(self.requested if self.requested else [name for name, _ in self.catalog])
+
+    def _evaluate(self, record, holds):
+        if self.input_error:
+            raise Stop('INPUT_INVALID', reason=self.input_error)
+        try:
+            self.catalog = catalog_unit.catalog(self.ask)
+        except catalog_unit.Refused as refusal:
+            raise Stop('CATALOG_NOT_READ', reason=str(refusal)[:200]) from refusal
+        names = self._names()
+        record['budget']['units'] = {'requested': len(names), 'limit': self.params['max_units']}
+        if len(names) > self.params['max_units']:
+            raise Stop('BUDGET_UNITS', requested=len(names), limit=self.params['max_units'])
+        head = self.develop()
+        record['gates']['develop'] = head
+        if head['state'] != 'OK':
+            raise Stop(head['code'], **{key: value for key, value in head.items() if key not in ('state', 'code')})
+        known = dict(self.catalog)
+        for name in names:
+            if name in known:
+                try:
+                    if catalog_unit.members_of(self.ask, name) != known[name]:
+                        raise Stop('CATALOG_NOT_READ', reason='list and validate disagree')
+                except catalog_unit.Refused as refusal:
+                    raise Stop('CATALOG_NOT_READ', reason=str(refusal)[:200]) from refusal
+        for name, gate in (('ci', self.ci), ('active_runs', self.active_runs), ('schedule', self.schedule)):
+            record['gates'][name] = gate()
+            if record['gates'][name]['state'] != 'OK':
+                holds.append({'unit': None, 'code': record['gates'][name]['code']})
+        record['schedule'] = record['gates'].pop('schedule')
+        # the budget of cycle runs in the last day: one listing, no download
+        try:
+            rows = self.cycle_rows()
+            count = len([row for row in rows if row['created'] >= self.now - DAY_SECONDS])
+            record['budget']['cycle_runs_per_day'] = {'count': count, 'limit': self.params['max_cycle_runs_per_day']}
+            if count >= self.params['max_cycle_runs_per_day']:
+                holds.append({'unit': None, 'code': 'BUDGET_CYCLE_RUNS'})
+        except Stop:
+            record['budget']['cycle_runs_per_day'] = {'count': None, 'limit': self.params['max_cycle_runs_per_day']}
+        units = []
+        for name in names:
+            if name not in known:
+                units.append({'unit': name, 'decision': 'HOLD', 'code': 'UNIT_NOT_IN_CATALOG', 'reasons': [],
+                              'dedup_key': None, 'data': {}})
+            else:
+                units.append(self.decide(name))
+        blockers = [hold['code'] for hold in holds if hold['unit'] is None]
+        selected = 0
+        for unit in units:
+            if unit['decision'] != 'ELIGIBLE':
+                continue
+            if blockers:
+                unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif selected >= self.params['max_active_units']:
+                unit.update(decision='HOLD', code='BUDGET_ACTIVE_UNITS', reasons=[], dedup_key=None,
+                            data={'limit': self.params['max_active_units']})
+            else:
+                selected += 1
+        if getattr(self.reader, 'exceeded', False):
+            holds.append({'unit': None, 'code': 'BUDGET_REQUESTS'})
+            for unit in units:
+                if unit['decision'] != 'HOLD':
+                    unit.update(decision='HOLD', code='BUDGET_REQUESTS', reasons=[], dedup_key=None, data={})
+        record['budget']['active_units'] = {'selected': selected, 'limit': self.params['max_active_units']}
+        record['units'] = units
+
+    @staticmethod
+    def _verdict(units, holds):
+        counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
+        failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
+        failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
+        if not units or counts['HOLD'] or failed:
+            decision = 'HOLD'
+        else:
+            decision = 'ELIGIBLE' if counts['ELIGIBLE'] else 'NO_CHANGE'
+        return {'decision': decision, 'counts': counts, 'holds': failed}
+
+
+# ---- command line ------------------------------------------------------------------------------------
+
+def _units(text):
+    """The units asked for: empty is the whole catalog; a name out of form, a repeat or too many is Refused."""
+    names = text.split(' ') if text else []
+    if text != text.strip() or any(UNIT.fullmatch(name) is None for name in names) \
+            or len(set(names)) != len(names):
+        raise Refused('units must be unit ids separated by single spaces, each once')
+    return names
+
+
+def write_record(record, folder):
+    path = Path(folder) / 'cycle-schedule-decision.json'
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(adapter.canonical(record) + '\n', encoding='utf-8')
+    os.replace(temporary, path)
+
+
+def _summary(record, environ):
+    path = environ.get('GITHUB_STEP_SUMMARY')
+    if not path:
+        return
+    lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '']
+    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
+    lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
+    with open(path, 'a', encoding='utf-8') as stream:
+        stream.write('\n'.join(lines) + '\n')
+
+
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time):
+    environ = os.environ if environ is None else environ
+    parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
+    commands = parser.add_subparsers(dest='command', required=True)
+    evaluate = commands.add_parser('evaluate')
+    evaluate.add_argument('--mode', required=True)
+    evaluate.add_argument('--sha', required=True)
+    evaluate.add_argument('--units', default='')
+    evaluate.add_argument('--cli', required=True)
+    evaluate.add_argument('--workflows', required=True)
+    evaluate.add_argument('--root', required=True)
+    evaluate.add_argument('--out-dir', required=True)
+    evaluate.add_argument('--origins', default=None, help='the declaration of the origin of the runtime (route_select)')
+    evaluate.add_argument('--expected-interval-minutes', type=int, default=DEFAULT_INTERVAL_MINUTES)
+    evaluate.add_argument('--window-hours', type=int, default=DEFAULT_WINDOW_HOURS)
+    evaluate.add_argument('--max-units', type=int, default=DEFAULT_MAX_UNITS)
+    evaluate.add_argument('--max-cycle-runs-per-day', type=int, default=DEFAULT_MAX_CYCLE_RUNS)
+    evaluate.add_argument('--max-requests', type=int, default=DEFAULT_MAX_REQUESTS)
+    evaluate.add_argument('--max-active-units', type=int, default=retry.DEFAULT_LIMITS.max_active_units)
+    arguments = parser.parse_args(argv)
+    try:
+        params = parameters(arguments)
+        context = read_context(environ, arguments.sha)
+        names, input_error = [], None
+        try:
+            names = _units(arguments.units)
+        except Refused as error:   # the units are data of the evaluation: the record says it, as a HOLD
+            input_error = str(error)
+        origins = {}
+        if arguments.origins is not None:
+            try:
+                origins = route.load_declaration(Path(arguments.origins))
+            except route.Refused as refusal:
+                raise Refused(f'the origin declaration is refused: {refusal}') from refusal
+        out_dir = Path(arguments.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except Refused as error:
+        print(f'::error::the evaluation is refused: {error}', file=sys.stderr)
+        return 2
+    counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'])
+    evaluation = Evaluation(
+        sha=arguments.sha, context=context, params=params, units=names, reader=counted,
+        fetcher=fetcher if fetcher is not None else runner.HttpFetcher(),
+        ask=ask if ask is not None else catalog_unit.ask_cli(arguments.cli), workflows=arguments.workflows,
+        root=arguments.root, now=clock(), origins=origins, input_error=input_error)
+    record = evaluation.run()
+    write_record(record, out_dir)
+    _summary(record, environ)
+    print(f"cycle schedule evaluation: {record['verdict']['decision']} {record['verdict']['counts']}", flush=True)
+    if record['verdict']['decision'] == 'HOLD':
+        print('::error::evaluation HOLD: ' + ', '.join(sorted({hold['code'] for hold in record['verdict']['holds']})),
+              file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
