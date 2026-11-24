@@ -531,7 +531,7 @@ O recovery de uma release lê a closure **inteira**: índice multi-arquitetura, 
 
 ### 9.6 O que não muda
 
-`PlanRecovery` continua com escopo de release inteira e HOM nunca aceita escopo parcial (§3.5). P1, P2 e P3 continuam pendentes com o Owner (DEC-17). Identidade, role, janela e executor do recovery continuam pendência nominal (KI-31 mantém `RECOVER` indisponível). Nenhuma permissão muda e nenhuma operação AWS é autorizada.
+`PlanRecovery` continua com escopo de release inteira e HOM nunca aceita escopo parcial (§3.5). P1, P2 e P3 continuam pendentes com o Owner (DEC-17). Identidade, role, janela de execução e executor do recovery continuam pendência nominal (KI-31 mantém `RECOVER` indisponível). Nenhuma permissão muda e nenhuma operação AWS é autorizada.
 
 ### 9.7 Conflitos reconciliados
 

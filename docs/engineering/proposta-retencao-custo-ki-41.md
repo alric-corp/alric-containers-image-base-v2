@@ -139,7 +139,7 @@ Estes requisitos já valem. Uma proposta que contrarie algum deles precisa de em
 | RQ-17 | **Executor compartilhado (D4, opção A, ainda proposta).** O executor sobe artifacts com retenção própria: `validated-oci-<framework>`, 3 dias; `sbom-*` (com `apko.lock.json`), `build-scans-*`, `runtime-*` e `melange-*`, 30 dias. Mudar o executor exige autorização do owner | {D4:12}, {EX-VAL:1610}, {EX-VAL:1568}, {EX-VAL:1599}, {EX-RT:111}, {EX-VAL:744}, {AC:153} |
 | RQ-18 | **Mudanças de configuração.** Nenhuma alteração de retenção sem autorização específica do owner. Contratos `contrato-*.md` pertencem ao integrador | {AC:153}, {AC:38} |
 
-**Emenda 2026-11-24 (superado por §14, só para HOM).** RQ-01 (nenhuma expiração sob `v2/`) e RQ-12 ("Object Lock fica adiado; rever para HOM") não valem mais para HOM: a RD-02(b) decide lifecycle e expiração automática dos registros (fail-closed até a confirmação do prazo) e a RD-07(a) desabilita o Object Lock definitivamente. RQ-13 (criptografia) vale para HOM como `AES256` e SSE-S3, sem KMS (RD-08(a)). RQ-02 e RQ-06 continuam e geram os requisitos R-1 e R-2 da CL-10 §14.4.
+**Emenda 2026-11-24 (superado por §14, só para HOM).** RQ-01 (nenhuma expiração sob `v2/`) e RQ-12 ("Object Lock fica adiado; rever para HOM") não valem mais para HOM: a RD-02(b) decide lifecycle e expiração automática dos registros (fail-closed até os mecanismos estarem provados; a D59 já confirmou o prazo) e a RD-07(a) desabilita o Object Lock definitivamente. RQ-13 (criptografia) vale para HOM como `AES256` e SSE-S3, sem KMS (RD-08(a)). RQ-02 e RQ-06 continuam e geram os requisitos R-1 e R-2 da CL-10 §14.4.
 
 ## 4. Tabela de retenção por classe e ambiente
 
@@ -729,6 +729,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | ND-06 | cota e consumo de armazenamento de artifacts do plano da organização | owner, no faturamento do GitHub |
 | ND-07 | requisitos corporativos, legais ou de auditoria de prazo mínimo de retenção de evidências | owner, Auditoria, Jurídico e AppSec |
 | ND-08 | tamanho medido de recibos, evidências e versões de estado (`s_rec`, `s_est`) | o `Size` de `ListObjectVersions` no read-back do bucket de registros, depois das primeiras operações (KI-08 ou R2) |
+| ND-09 | regra e dono para o **crescimento sem teto** que a decisão de 2026-11-24 não cobriu: os órfãos de uma promoção que falhou ou ficou incompleta (CL-13 C-4 e C-8), os filhos da quarta release e dos seguintes enquanto não houver regra que os alcance sem alcançar release mantida (CL-13 §15.3) e o recibo `FAILED` de release nunca promovida (CL-10 §14.5). Nenhum deles expira: fail-closed declarado. **Dado conhecido e pendência; esta emenda não propõe regra** | Owner, em decisão própria, com a coordenação e a implementação (#41 e #42) |
 
 ## 13. Fontes e evidências
 
@@ -765,13 +766,13 @@ Esta seção **acrescenta**. O documento continua sendo a proposta de 2026-11-01
 | RD-07(a) | decidida | Object Lock definitivamente desabilitado em HOM: sem GOVERNANCE, sem COMPLIANCE, sem trabalho futuro | opções (b) e (c) do RD-07; PR-03 e PR-04; a frase "rever para HOM" |
 | RD-08(a) | decidida (mantida) | S3 SSE-S3 e ECR `AES256`; nenhuma chave, alias, grant ou dependência IAM de KMS | opção (b) do RD-08 |
 
-**Os 90 dias estão aprovados (D59, #36, comentário 7131656216, item 4). O comportamento continua fail-closed: nenhuma expiração é habilitada até os mecanismos R-1 a R-3 e C-1 a C-7 existirem e estarem provados.** A D59 confirma a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a) e manda "preservar evidências das releases retidas, identidade operacional, vetos e estado corrente"; por isso `v2/HOM/releases/` fica fora da lifecycle.
+**Os 90 dias estão aprovados (D59, #36, comentário 7131656216, item 4). O comportamento continua fail-closed: nenhuma expiração é habilitada até os mecanismos R-1 a R-3 e C-1 a C-8 existirem e estarem provados.** A D59 confirma a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a) e manda "preservar evidências das releases retidas, identidade operacional, vetos e estado corrente"; por isso `v2/HOM/releases/` fica fora da lifecycle.
 
 ### 14.2 Onde cada ponto do Codex ficou
 
 | Ponto | Requisito | Onde |
 | --- | --- | --- |
-| 1. `op_id` e veto `FAILED` sobrevivem à expiração dos recibos | identidade não reutilizável e veto duráveis fora da janela, ou contrato alterado antes de expirar; estado intermediário da expiração não torna a unidade ilegível (ponto adicional achado na leitura do código) | CL-10 §14.4; KI-28 §9.2 |
+| 1. `op_id` e veto `FAILED` sobrevivem à expiração dos recibos | identidade não reutilizável e veto duráveis fora da janela de retenção, ou contrato alterado antes de expirar; estado intermediário da expiração não torna a unidade ilegível (ponto adicional achado na leitura do código) | CL-10 §14.4; KI-28 §9.2 |
 | 2. Elegibilidade de recibos, evidências, aprovações e planos | sinal gravado e lido de volta, consumido pela promoção e pelo recovery, só depois de a release sair da janela de retenção das três; ausente ou inconsistente é fail-closed; `v2/HOM/state/` e o Terraform State fora | CL-10 §14.3 e §14.5; KI-28 §9.3 |
 | 3. Autoridade da lifecycle S3 | reconciliar a autoridade externa existente, sem criar role nem recurso e sem remover o controle de forma ampla | CL-10 §14.6 |
 | 4. ECR e recovery | identidade de promoção bem-sucedida e marca que acompanha a closure inteira; contagem e data não bastam; preview e contraprovas com closures de tamanhos diferentes | CL-13 §15; KI-28 §9.4 |
