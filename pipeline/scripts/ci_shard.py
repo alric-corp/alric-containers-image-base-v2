@@ -30,9 +30,9 @@ Subcommands:
             A shard that ran fewer, more or other ids than planned, a missing receipt, a repeated or
             unexpected receipt all fail.
 
-The partition is by test module: the modules of a suite are placed, heaviest first (by number of
-tests, then by name), on the lightest shard so far. It depends only on the tree, so every job of one
-run computes the same partition. ``SUITES`` is the single source of the shard counts: the workflow
+The partition is by test module: the modules of a suite are placed, heaviest first (by measured seconds,
+see ``WEIGHT_SECONDS``, then by name), on the lightest shard so far. It depends only on the tree and the
+table, so every job of one run computes the same partition. ``SUITES`` is the single source of the shard counts: the workflow
 matrices are checked against it by ``tests/contracts/test_ci_shards.py``.
 
 ``tests/architecture`` is a suite of its own, as the workflow ran it on its own before, and the
@@ -71,6 +71,54 @@ SUITES = {
     'hosted_model': {'universe': 'hosted_model', 'start': 'hosted/ecr_model_conformance/tests', 'include': (),
                      'exclude': (), 'shards': 1, 'verbosity': 1},
 }
+
+# Measured seconds of the modules that take two seconds or more (CI run of 2026-11-24, ubuntu-24.04, two
+# vCPU, one process). A module that is not listed costs DEFAULT_SECONDS_PER_TEST for each of its tests: the
+# 88 unlisted modules of ``unit`` and the 22 of ``build`` together took 12 s and 4 s. The table only decides
+# the balance between shards: a stale entry, or a slow module that is missing, makes the shards uneven and
+# never makes a test fail to run, because the plan and the aggregator compare ids, not seconds.
+# Re-tune from the line `seconds of <suite> <shard>: ...` that each shard prints.
+WEIGHT_SECONDS = {
+    'test_build_identity': 86.0,
+    'test_cycle_orchestrator': 68.1,
+    'tests.contracts.test_health_collect_sources': 63.0,
+    'tests.unit.drivers.test_ecr_driver': 48.0,
+    'tests.unit.adapters.test_health_capture': 40.7,
+    'tests.unit.hosted.test_s3_conformance_offline': 29.5,
+    'tests.contracts.test_workflows_any_catalog_unit': 27.4,
+    'tests.unit.catalog.test_units_exhaustive': 18.3,
+    'tests.contracts.test_build_scan_batch_workflow': 18.2,
+    'test_cycle_runner': 15.7,
+    'tests.unit.drivers.test_s3_bucket_configuration': 14.2,
+    'tests.contracts.test_sign_dev_selective_workflow': 13.7,
+    'tests.unit.adapters.test_health_delivery': 13.5,
+    'test_route_select': 12.6,
+    'tests.unit.drivers.test_s3_wire': 10.8,
+    'test_cycle_schedule': 10.1,
+    'tests.unit.drivers.test_ecr_driver_promotion': 8.0,
+    'tests.contracts.test_release_register_workflow': 7.3,
+    'tests.contracts.test_inspect_dev_workflow': 6.9,
+    'tests.unit.drivers.test_verifier_l20': 6.9,
+    'tests.contracts.test_window_attestation_partial': 6.8,
+    'tests.contracts.test_ci_shards': 6.5,
+    'tests.unit.adapters.test_health_contract': 6.1,
+    'tests.unit.drivers.test_sts': 5.9,
+    'test_execution_plan': 5.7,
+    'tests.unit.drivers.test_verifier_tools': 5.2,
+    'tests.unit.test_composition': 4.9,
+    'tests.unit.drivers.test_s3_configuration': 4.2,
+    'tests.unit.adapters.test_health_classification': 3.1,
+    'tests.contracts.test_approve_policy_dev_workflow': 3.0,
+    'tests.contracts.test_java_rota_temurin': 2.8,
+    'tests.contracts.test_promote_dev_workflow': 2.7,
+    'tests.contracts.test_health_collect_dev_workflow': 2.6,
+    'tests.contracts.test_health_collect_guard': 2.4,
+    'tests.unit.drivers.test_s3_mapping': 2.3,
+    'test_cycle_actions_adapter': 2.3,
+    'test_cycle_observer': 2.3,
+    'tests.contracts.test_cycle_observe_dev_workflow': 2.2,
+}
+DEFAULT_SECONDS_PER_TEST = 0.01
 
 # The jobs the aggregator waits for: the job ids of ci.yml, checked against its ``needs`` by the contract.
 REQUIRED_JOBS = ('light', 'unit', 'build')
@@ -154,10 +202,15 @@ def module_of(test):
 
 # ----------------------------------------------------------------------------- partition
 
+def weight_of(module, tests):
+    """The cost of one module in milliseconds: its measured seconds, or a default per test."""
+    return round(WEIGHT_SECONDS.get(module, tests * DEFAULT_SECONDS_PER_TEST) * 1000)
+
+
 def assign(weights, count):
     """Place each module on a shard: heaviest first, ties by name, onto the lightest shard so far.
 
-    ``weights`` maps a module name to its number of tests. The result maps each module to a shard in
+    ``weights`` maps a module name to its cost, a whole number. The result maps each module to a shard in
     ``1..count``. It depends on nothing but its arguments.
     """
     if type(count) is not int or count < 1:
@@ -173,14 +226,26 @@ def assign(weights, count):
 
 def split(tests, count):
     """The tests of each shard, ``{1: [...], ..., count: [...]}``, in the order of ``tests``."""
-    weights = {}
+    sizes = {}
     for test in tests:
-        weights[module_of(test)] = weights.get(module_of(test), 0) + 1
-    placed = assign(weights, count)
+        sizes[module_of(test)] = sizes.get(module_of(test), 0) + 1
+    placed = assign({module: weight_of(module, size) for module, size in sizes.items()}, count)
     shards = {index: [] for index in range(1, count + 1)}
     for test in tests:
         shards[placed[module_of(test)]].append(test)
     return shards
+
+
+def predicted_seconds(tests, count):
+    """The seconds that the weights predict for each shard of ``split(tests, count)``."""
+    sizes = {}
+    for test in tests:
+        sizes[module_of(test)] = sizes.get(module_of(test), 0) + 1
+    placed = assign({module: weight_of(module, size) for module, size in sizes.items()}, count)
+    loads = [0] * count
+    for module, size in sizes.items():
+        loads[placed[module] - 1] += weight_of(module, size)
+    return [load / 1000 for load in loads]
 
 
 def _ids(tests):
@@ -497,6 +562,8 @@ def main(argv=None):
             print('plan: ' + ', '.join(f'{name} {spec["count"]}' for name, spec in document['universes'].items()), flush=True)
             for key, planned in document['shards'].items():
                 print(f'  {key}: {planned["count"]} ids, sha256 {planned["sha256"][:12]}', flush=True)
+            for name in ('unit', 'build'):
+                print(f'predicted seconds of {name}: {predicted_seconds(suite_tests(os.path.abspath(args.root), name), SUITES[name]["shards"])}', flush=True)
         elif args.command == 'run':
             run_shard(os.path.abspath(args.root), args.suite, _parse_shard(args.shard, args.suite), args.result)
         elif args.command == 'emit':

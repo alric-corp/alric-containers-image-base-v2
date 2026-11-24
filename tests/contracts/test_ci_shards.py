@@ -360,6 +360,19 @@ class PartitionTests(unittest.TestCase):
         after = ci_shard.assign(dict(weights, extra=1), 3)
         self.assertTrue(all(after[m] == before[m] for m in weights))
 
+    def test_a_measured_slow_module_is_placed_alone_and_an_unmeasured_one_costs_ten_milliseconds_a_test(self):
+        self.assertEqual(ci_shard.assign({'a': 86000, 'b': 68000, 'c': 20, 'd': 10}, 2), {'a': 1, 'b': 2, 'c': 2, 'd': 2})
+        self.assertEqual(ci_shard.weight_of('a.module.that.is.not.listed', 7), 70)
+        self.assertEqual(ci_shard.weight_of('test_build_identity', 1), round(ci_shard.WEIGHT_SECONDS['test_build_identity'] * 1000))
+
+    def test_every_measured_module_is_a_file_of_the_tree(self):
+        for module in ci_shard.WEIGHT_SECONDS:
+            with self.subTest(module=module):
+                path = ROOT.joinpath(*module.split('.')).with_suffix('.py') if module.startswith('tests.') \
+                    else ROOT / 'build_tests' / f'{module}.py'
+                self.assertTrue(path.is_file(), path)
+        self.assertTrue(all(isinstance(seconds, (int, float)) and seconds >= 2 for seconds in ci_shard.WEIGHT_SECONDS.values()))
+
     def test_the_digest_depends_on_the_set_of_ids_and_not_on_their_order(self):
         self.assertEqual(ci_shard.digest(['b', 'a']), ci_shard.digest(['a', 'b']))
         self.assertNotEqual(ci_shard.digest(['a', 'b']), ci_shard.digest(['a']))
@@ -811,6 +824,20 @@ class RealTreeTests(unittest.TestCase):
                 counted = sum(value['count'] for value in plan['shards'].values()
                               if ci_shard.SUITES[value['suite']]['universe'] == universe)
                 self.assertEqual(counted, spec['count'])
+
+    def test_the_weights_predict_shards_within_five_percent_of_each_other(self):
+        code = ('import importlib.util, json, sys\n'
+                'spec = importlib.util.spec_from_file_location("ci_shard_real", sys.argv[1])\n'
+                'm = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(m)\n'
+                'print(json.dumps({name: m.predicted_seconds(m.suite_tests(sys.argv[2], name), m.SUITES[name]["shards"]) '
+                'for name in ("unit", "build")}))\n')
+        done = subprocess.run([sys.executable, '-I', '-c', code, str(SCRIPT), str(ROOT)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for suite, loads in json.loads(done.stdout).items():
+            with self.subTest(suite=suite):
+                self.assertEqual(len(loads), ci_shard.SUITES[suite]['shards'])
+                self.assertLessEqual(max(loads), min(loads) * 1.05, loads)
 
 
 if __name__ == '__main__':
