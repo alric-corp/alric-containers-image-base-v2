@@ -974,7 +974,8 @@ class ScheduleTests(unittest.TestCase):
     def test_the_first_evaluation_has_no_earlier_one(self):
         record = evaluate(Sim())
         self.assertEqual(record['schedule'], {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'FIRST_EVALUATION',
-                                              'expected_interval_seconds': 86400, 'late': None})
+                                              'expected_interval_seconds': 86400, 'late': None,
+                                              'missed_slots': None})
 
     def test_the_run_itself_and_runs_that_are_not_concluded_are_not_the_last_evaluation(self):
         sim = Sim()
@@ -1020,6 +1021,257 @@ class ScheduleTests(unittest.TestCase):
                 eligible.answers = sim.answers
                 eligible.ci = [run_row(eligible.ci[0], head_sha=NEW)]
                 self.assertEqual(unit_of(evaluate(eligible, sha=NEW))['code'], 'SCHEDULE_HISTORY_NOT_READ')
+
+
+class ScheduleTriggerTests(unittest.TestCase):
+    """The schedule trigger (3c-2): two daily slots in UTC, the guard by event, the record of the trigger, the slots that passed.
+
+    ``at`` is a UTC instant of 2026-11-24 (or of the day ``day`` days after it). Sao Paulo is UTC-3 all year (no daylight time
+    since 2019), so 08:17 there is 11:17 UTC and 20:17 is 23:17 UTC."""
+
+    CRONS = ('17 11 * * *', '17 23 * * *')
+    SAO_PAULO = -3
+
+    @staticmethod
+    def at(hour, minute=0, second=0, day=0):
+        return NOW - 40 * 60 + day * 86400 + hour * 3600 + minute * 60 + second
+
+    def scheduled(self, cron='17 11 * * *', **changes):
+        return dict(CONTEXT, event='schedule', cron=cron, **changes)
+
+    def run_schedule(self, sim, now, cron='17 11 * * *'):
+        ev = evaluation(sim, now=now, params={'expected_interval_seconds': 720 * 60})
+        ev.context = self.scheduled(cron)
+        return ev.run()
+
+    def row(self, run_id, ended, conclusion='success'):
+        return {'id': run_id, 'status': 'completed', 'conclusion': conclusion, 'updated_at': stamp(ended)}
+
+    # -- the declaration
+    def test_the_slots_are_08_17_and_20_17_in_sao_paulo_which_are_11_17_and_23_17_utc(self):
+        self.assertEqual(schedule.SCHEDULE_CRONS, self.CRONS)
+        local = [((int(cron.split()[1]) + self.SAO_PAULO) % 24, int(cron.split()[0])) for cron in schedule.SCHEDULE_CRONS]
+        self.assertEqual(local, [(8, 17), (20, 17)])
+        self.assertEqual(schedule.SCHEDULE_INTERVAL_MINUTES, 720)
+        self.assertEqual(24 * 60 // len(schedule.SCHEDULE_CRONS), schedule.SCHEDULE_INTERVAL_MINUTES)
+        self.assertEqual(schedule.LATE_START_SECONDS, 1800)
+
+    def test_the_limits_of_a_scheduled_evaluation_are_the_ones_the_owner_authorized(self):
+        # D58: up to 12 evaluations a day (two are declared), 9 units, 400 requests, a 24 hour window
+        self.assertLessEqual(len(schedule.SCHEDULE_CRONS), 12)
+        self.assertEqual((schedule.DEFAULT_MAX_UNITS, schedule.DEFAULT_MAX_REQUESTS, schedule.DEFAULT_WINDOW_HOURS,
+                          schedule.DEFAULT_MAX_CYCLE_RUNS), (9, 400, 24, 12))
+        self.assertEqual(schedule.SCHEDULE_AUTHORIZED,
+                         {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24})
+
+    # -- the slots
+    def test_the_previous_slot_is_the_latest_instant_of_the_cron_not_after_the_time(self):
+        for cron, hour in (('17 11 * * *', 11), ('17 23 * * *', 23)):
+            slot = self.at(hour, 17)
+            self.assertEqual(schedule.previous_slot(cron, slot), slot)
+            self.assertEqual(schedule.previous_slot(cron, slot + 1), slot)
+            self.assertEqual(schedule.previous_slot(cron, slot + 86399), slot)
+            self.assertEqual(schedule.previous_slot(cron, slot - 1), slot - 86400)
+        self.assertEqual(stamp(schedule.previous_slot('17 11 * * *', self.at(11, 19, 30))), '2026-11-24T11:17:00Z')
+        self.assertEqual(stamp(schedule.previous_slot('17 23 * * *', self.at(0, 5))), '2026-11-23T23:17:00Z')
+
+    def test_only_the_daily_form_of_cron_is_read(self):
+        for bad in ('', None, '*/5 * * * *', '17 * * * *', '17 11 * * 1', '17 24 * * *', '60 11 * * *', '17 11 1 * *', '17 11 * * * *', ' 17 11 * * *'):
+            with self.subTest(cron=bad), self.assertRaises(schedule.Refused):
+                schedule.previous_slot(bad, NOW)
+
+    def test_slots_between_counts_the_declared_slots_strictly_inside_and_the_end_only_if_asked(self):
+        eleven, twenty3 = self.at(11, 17), self.at(23, 17)
+        self.assertEqual(schedule.slots_between(eleven - 1, twenty3 + 1), 2)
+        self.assertEqual(schedule.slots_between(eleven, twenty3 + 1), 1)       # the start is not counted
+        self.assertEqual(schedule.slots_between(eleven - 1, twenty3), 1)       # the end is not counted
+        self.assertEqual(schedule.slots_between(eleven - 1, twenty3, True), 2)  # unless asked
+        self.assertEqual(schedule.slots_between(eleven, eleven + 3600), 0)
+        self.assertEqual(schedule.slots_between(eleven - 1, eleven + 7 * 86400), 14)
+        self.assertEqual(schedule.slots_between(twenty3, eleven), 0)           # an empty range
+
+    # -- the guard by event
+    def test_the_context_takes_the_dispatch_and_the_declared_schedule_on_develop_and_nothing_else(self):
+        accepted = []
+        for event in ('workflow_dispatch', 'schedule', 'push', 'pull_request', 'pull_request_target', 'workflow_run', 'repository_dispatch',
+                      'workflow_call', 'issue_comment', None):
+            for ref in ('refs/heads/develop', 'refs/heads/main', 'refs/tags/v1', 'refs/pull/1/merge', None):
+                for cron in (None, '', '17 11 * * *', '17 23 * * *', '17 12 * * *', '0 6 * * *', '* * * * *'):
+                    environ = dict(ENVIRON, GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
+                    environ.pop('GITHUB_EVENT_NAME') if event is None else None
+                    environ.pop('GITHUB_REF') if ref is None else None
+                    if cron is not None:
+                        environ['SCHEDULE_CRON'] = cron
+                    environ['GITHUB_WORKFLOW_REF'] = f"{R}/.github/workflows/cycle-schedule.yml@{ref}"
+                    expected = ref == 'refs/heads/develop' and (event == 'workflow_dispatch' or (event == 'schedule' and cron in self.CRONS))
+                    with self.subTest(event=event, ref=ref, cron=cron):
+                        try:
+                            context = schedule.read_context(environ, HEAD)
+                        except schedule.Refused:
+                            self.assertFalse(expected)
+                        else:
+                            self.assertTrue(expected)
+                            accepted.append((context['event'], context['cron']))
+        self.assertEqual(sorted(accepted, key=repr), sorted([('schedule', '17 11 * * *'), ('schedule', '17 23 * * *')]
+                                                           + [('workflow_dispatch', cron or None)
+                                                              for cron in (None, '', '17 11 * * *', '17 23 * * *', '17 12 * * *', '0 6 * * *', '* * * * *')], key=repr))
+
+    def test_a_schedule_with_the_sha_workflow_or_run_of_another_is_refused(self):
+        base = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *')
+        self.assertEqual(schedule.read_context(base, HEAD)['event'], 'schedule')
+        for change in (dict(GITHUB_SHA='b' * 40), dict(GITHUB_REPOSITORY='other/repo'), dict(GITHUB_RUN_ID='0'), dict(GITHUB_RUN_ATTEMPT='x'),
+                       dict(GITHUB_WORKFLOW_REF=f'{R}/.github/workflows/cycle-dev.yml@refs/heads/develop'),
+                       dict(GITHUB_WORKFLOW_REF=f'{R}/.github/workflows/cycle-schedule.yml@refs/heads/main')):
+            with self.subTest(change=change), self.assertRaises(schedule.Refused):
+                schedule.read_context(dict(base, **change), HEAD)
+
+    def test_the_schedule_takes_no_input_and_no_more_than_what_was_authorized(self):
+        environ = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *')
+        arguments = lambda folder, *extra, units='': ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', units, '--cli', 'unused',
+                                                      '--workflows', str(WORKFLOWS), '--root', str(ROOT), '--out-dir', str(folder),
+                                                      '--expected-interval-minutes', '720', *extra]
+        runs = CommandLineTests.run_main
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, sim = runs(self, arguments(folder), environ=environ, now=self.at(11, 19))
+            self.assertEqual((code, err.count('refused')), (0, 0), err)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+            self.assertEqual((record['trigger']['event'], record['mode']), ('schedule', 'evaluate'))
+            self.assertEqual(len(record['units']), len(UNITS))        # the whole catalog
+        refused = [dict(units='python3-13'), ('--expected-interval-minutes', '1440'), ('--expected-interval-minutes', '5'),
+                   ('--max-units', '10'), ('--max-units', '8'), ('--max-requests', '401'), ('--max-requests', '399'),
+                   ('--max-cycle-runs-per-day', '13'), ('--max-cycle-runs-per-day', '11'), ('--window-hours', '25'), ('--window-hours', '12'),
+                   ('--origins', '/nonexistent/origins.json')]
+        for item in refused:
+            with self.subTest(item=item), tempfile.TemporaryDirectory() as folder:
+                if isinstance(item, dict):
+                    argv = arguments(folder, **item)
+                else:
+                    argv = [argument for argument in arguments(folder) if argument not in ('--expected-interval-minutes', '720')] \
+                        if item[0] == '--expected-interval-minutes' else arguments(folder)
+                    argv += list(item)
+                code, _, err, sim = runs(self, argv, environ=environ, now=self.at(11, 19))
+                self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []), err)
+        for mode in ('', 'run', 'dispatch', 'EVALUATE', 'mutable'):   # the mode is still the one value, on the schedule too
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                argv = arguments(folder)
+                argv[argv.index('--mode') + 1] = mode
+                self.assertEqual(runs(self, argv, environ=environ, now=self.at(11, 19))[0], 2)
+
+    def test_a_dispatch_keeps_its_inputs_and_the_schedule_values_do_not_leak_into_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, _ = CommandLineTests.run_main(self, NoWriteTests.arguments(self, folder, '--max-units', '16', '--expected-interval-minutes', '1440'))
+            self.assertIn(code, (0, 3), err)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+            self.assertEqual(record['parameters']['max_units'], 16)
+            self.assertEqual(record['trigger']['event'], 'workflow_dispatch')
+
+    # -- the record of the trigger
+    def test_a_dispatch_has_a_trigger_with_no_slot(self):
+        record = evaluate(Sim())
+        self.assertEqual(record['trigger'], {
+            'event': 'workflow_dispatch', 'cron': None, 'started_at': '2026-11-24T00:40:00Z', 'started_at_source': 'evaluator clock',
+            'scheduled_slot': None, 'start_delay_seconds': None, 'late_start': None, 'late_start_limit_seconds': 1800,
+            'declared_crons': list(self.CRONS)})
+
+    def test_a_scheduled_run_records_its_cron_slot_delay_and_whether_it_started_late(self):
+        for cron, hour, now, delay, late in (('17 11 * * *', 11, self.at(11, 17), 0, False),
+                                             ('17 11 * * *', 11, self.at(11, 22, 20), 320, False),
+                                             ('17 11 * * *', 11, self.at(11, 47), 1800, False),     # on the limit
+                                             ('17 11 * * *', 11, self.at(11, 47, 1), 1801, True),   # one second over
+                                             ('17 23 * * *', 23, self.at(23, 18), 60, False),
+                                             ('17 23 * * *', 23, self.at(23, 17) + 3 * 3600, 10800, True),
+                                             ('17 23 * * *', 23, self.at(0, 40, day=1), 4980, True)):
+            with self.subTest(cron=cron, now=stamp(now)):
+                trigger = trigger_of_run(self, cron, now)
+                slot = schedule.previous_slot(cron, now)
+                self.assertEqual((trigger['event'], trigger['cron'], trigger['start_delay_seconds'], trigger['late_start']),
+                                 ('schedule', cron, delay, late))
+                self.assertEqual(trigger['scheduled_slot'], stamp(slot))
+                self.assertEqual(stamp(slot)[11:], f'{hour:02d}:17:00Z')
+                self.assertEqual(trigger['started_at'], stamp(now))
+
+    def test_a_run_started_before_its_slot_is_a_slot_of_the_day_before(self):
+        trigger = trigger_of_run(self, '17 11 * * *', self.at(11, 16))
+        self.assertEqual((trigger['scheduled_slot'], trigger['late_start']), ('2026-11-23T11:17:00Z', True))
+
+    # -- the slots that passed
+    def test_missed_slots_is_zero_when_the_last_evaluation_was_the_slot_before(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21))]
+        state = self.run_schedule(sim, self.at(23, 18), '17 23 * * *')['schedule']
+        self.assertEqual((state['missed_slots'], state['late'], state['late_by_seconds']), (0, False, 0))
+        sim.schedule = [self.row(5, self.at(23, 21))]
+        self.assertEqual(self.run_schedule(sim, self.at(11, 19, day=1), '17 11 * * *')['schedule']['missed_slots'], 0)
+
+    def test_a_hole_is_told_by_the_slots_that_have_no_evaluation_after_them(self):
+        for last, now, cron, missed in ((self.at(11, 21), self.at(11, 18, day=1), '17 11 * * *', 1),         # the 23:17 of the day never ran
+                                        (self.at(11, 21), self.at(23, 18, day=1), '17 23 * * *', 2),         # 23:17 and the next 11:17
+                                        (self.at(11, 21), self.at(11, 18, day=3), '17 11 * * *', 5),
+                                        (self.at(23, 21), self.at(23, 18, day=1), '17 23 * * *', 1),         # the 11:17 never ran
+                                        (self.at(11, 21, day=-10), self.at(11, 18), '17 11 * * *', 19)):
+            with self.subTest(last=stamp(last), now=stamp(now)):
+                sim = Sim()
+                sim.schedule = [self.row(5, last)]
+                record = self.run_schedule(sim, now, cron)
+                self.assertEqual(record['schedule']['missed_slots'], missed)
+                self.assertEqual(record['schedule']['state'], 'OK')
+
+    def test_the_slot_of_this_run_is_not_a_missed_slot_and_a_manual_dispatch_counts_every_slot_up_to_now(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21, day=-1))]
+        self.assertEqual(self.run_schedule(sim, self.at(11, 18), '17 11 * * *')['schedule']['missed_slots'], 1)   # the 23:17 of yesterday
+        self.assertEqual(evaluate(sim, now=self.at(11, 18))['schedule']['missed_slots'], 2)                      # 23:17 and today 11:17
+        sim.schedule = [self.row(5, self.at(11, 21))]
+        self.assertEqual(evaluate(sim, now=self.at(11, 18, day=1))['schedule']['missed_slots'], 2)   # 23:17 and the 11:17 just passed
+
+    def test_a_manual_evaluation_covers_the_slots_before_it(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21)), self.row(6, self.at(14, 0))]    # a manual run at 14:00 after the 11:17 run
+        self.assertEqual(self.run_schedule(sim, self.at(23, 18), '17 23 * * *')['schedule']['missed_slots'], 0)
+
+    def test_the_last_evaluation_counts_even_when_it_failed_and_the_first_one_has_no_count(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21), 'failure')]
+        state = self.run_schedule(sim, self.at(23, 18), '17 23 * * *')['schedule']
+        self.assertEqual((state['missed_slots'], state['failed_since_last_success']), (0, 1))
+        self.assertIsNone(self.run_schedule(Sim(), self.at(11, 18))['schedule']['missed_slots'])
+
+    def test_with_the_schedule_interval_a_normal_run_is_not_late_and_a_lost_slot_is(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21))]
+        normal = self.run_schedule(sim, self.at(23, 18), '17 23 * * *')['schedule']
+        self.assertEqual((normal['expected_interval_seconds'], normal['late']), (43200, False))
+        lost = self.run_schedule(sim, self.at(11, 18, day=1), '17 11 * * *')['schedule']
+        self.assertEqual((lost['late'], lost['late_by_seconds'] > 0), (True, True))
+
+    def test_a_gap_and_a_late_start_are_told_and_do_not_fail_the_run(self):
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21, day=-2))]
+        environ = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *')
+        argv = lambda folder: ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                               '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '720']
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, _ = CommandLineTests.run_main(self, argv(folder), environ=environ, sim=sim, now=self.at(12, 30))
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
+        self.assertEqual(record['trigger']['late_start'], True)
+        self.assertEqual(record['schedule']['missed_slots'], 3)
+        self.assertIn('::warning::the scheduled evaluation started 4380 s after its slot', out)
+        self.assertIn('::warning::3 scheduled slot(s) passed since the last concluded evaluation', out)
+        self.assertEqual(code, record['verdict']['decision'] == 'HOLD' and 3 or 0)
+        self.assertNotIn('LATE', ' '.join(hold['code'] for hold in record['verdict']['holds']))
+        self.assertNotIn('MISSED', ' '.join(hold['code'] for hold in record['verdict']['holds']))
+
+    def test_the_verdict_is_the_same_with_or_without_a_gap(self):
+        sim = Sim()
+        on_time = self.run_schedule(sim, self.at(11, 18))['verdict']
+        sim = Sim()
+        sim.schedule = [self.row(5, self.at(11, 21, day=-5))]
+        gap = self.run_schedule(sim, self.at(11, 18))['verdict']
+        self.assertEqual(on_time, gap)
+
+
+def trigger_of_run(test, cron, now):
+    return test.run_schedule(Sim(), now, cron)['trigger']
 
 
 class NoWriteTests(unittest.TestCase):
@@ -1639,7 +1891,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record['record'], 'cycle-schedule-decision')
         self.assertEqual(record['schema_version'], 1)
         self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters', 'gates',
-                                       'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified'})
+                                       'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger'})
         self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
                                                 'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
 
