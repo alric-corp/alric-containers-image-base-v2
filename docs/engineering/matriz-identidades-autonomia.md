@@ -4,18 +4,20 @@
 | --- | --- |
 | Item | #234 (auditoria e adequação da role existente, por D53 do Owner) |
 | Autora | Kiro Worker W3 |
-| Estado | PROPOSTA para revisão dupla independente; não é aceite, não altera IAM, trust, Terraform, GitHub App nem Environments |
+| Estado | PROPOSTA para revisão dupla independente; não é aceite, não altera IAM, trust, Terraform, GitHub App nem Environments. Atualizada em 2026-11-24 pelo Worker G (Claude Code) sob a D59 §2: verificador protegido na CI, vínculo dos workflows, bloco da role HOM (D57), reconciliação com a permissão efetiva e G-6 |
 | Forma legível por máquina | `pipeline/identity/matriz-identidades-autonomia.json` (até 2026-11-22 ficava em `policies/identity/`; ver a nota abaixo) |
 | Verificador | `pipeline/scripts/identity_policy_check.py` (offline) e `build_tests/test_identity_policy_check.py` |
 | Evidência | Derivada da CL-10 §4.6 a §4.10, do código e dos workflows da base `ffafa781`. Não houve leitura do IAM vivo nem de AWS: a inline gravada é conferida só pelo read-back do owner (CL-10 §4.10) |
 
 **Nota de 2026-11-22 (corretivo, #234).** A matriz saiu de `policies/identity/` para `pipeline/identity/`, sem mudar um byte. A pasta `policies/` é o conjunto fechado dos quatro arquivos do CL-08: o `promote-dev.yml` e o `inspect-dev.yml` tiram o SHA-256 de todo arquivo dela e exigem que o `provenance.policies` do relatório seja exatamente essa lista, e a CLI só lista os quatro. Com a matriz ali, toda promoção e toda inspeção real paravam no GO/NO_GO 1, sem escrever (relato no #124). O teste `tests/contracts/test_policies_directory_closed.py` passa a prender o conjunto. Com `--base-ref` num commit anterior à mudança, o verificador sai com 2: ele lê a matriz da base só no caminho atual.
 
+**Nota de 2026-11-24 (D59 §2, #234).** O que mudou, em seis pontos. (1) A CI passa a julgar o PR com o **verificador e as regras do commit base** (§8). (2) O vínculo entre workflows, funções e a role é fechado nos dois sentidos (V-11, §8) e conferido por um segundo leitor de YAML (`tests/contracts/test_identity_matrix_workflow_binding.py`). (3) A matriz ganha o **bloco da role HOM** da D57 (`role_hom`, §3.1), sem instalar nenhum workflow HOM. (4) A permissão efetiva e a prova sem credencial pessoal estão descritas no §11. (5) G-6 usa o nome certo da ação IAM, `s3:GetLifecycleConfiguration` (§4). (6) Os critérios do corpo original da #234 que a D53, a D57 e a D59 superaram estão no §12.
+
 Este documento não cita conta, ARN, nome de role ou de bucket. As classes de recurso usam nomes genéricos. Os `Sid` e os IDs de classe (P-1, X-1, TE-3 e outros) são os da CL-10, já públicos no repositório.
 
 ## 1. Decisão que governa
 
-A Factory tem **uma** role de IAM, assumida pelas pipelines por GitHub OIDC. D53 do Owner: não criar nem propor novas roles (leitura, escrita, promoção DEV ou HOM, ECR, recuperação). A #234 audita e adequa a role existente. Isso substitui o desenho de várias identidades da reserva original; a decisão está na #36 e na #234.
+A Factory tem **uma role operacional por conta**, externa à IaC, assumida pelas pipelines por GitHub OIDC. D53 do Owner: não criar nem propor novas roles (leitura, escrita, promoção DEV ou HOM, ECR, recuperação). **D57** (#36): a role DEV existente continua como está e HOM tem **uma** role própria, na conta HOM, administrada pelo Owner por sessão temporária do IAM Identity Center. **D59 §2** (#36): "D53 e D57 continuam vigentes. Uma role operacional externa à IaC por conta/ambiente. Não criar novas roles para separar leitura e escrita dentro de uma mesma conta." A #234 audita e adequa as roles existentes e reconcilia a matriz com as permissões efetivas, os controles compensatórios e o isolamento por ambiente. Isso substitui o desenho de várias identidades da reserva original (§12).
 
 ## 2. Inventário das permissões atuais (item 1)
 
@@ -55,17 +57,36 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
 | Aprovação DEV | DEV | `approve-policy-dev` (por política, #219; o `approve-dev`, aprovador humano, foi retirado na fatia 1b-2 da #219, em 2026-11-23) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
 | Promoção DEV | DEV | `promote-dev` | P-1, P-2, P-3, P-4a, P-4c | não |
-| Aprovação HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
-| Promoção HOM | HOM | nenhum | **PENDENTE (#41)**: sem classe | não |
+| Aprovação HOM | HOM | molde `approve-policy-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: role HOM não provisionada; o plano está em `planned_needs` (H-1, H-2, H-3, H-5 mais a leitura de DEV) | não |
+| Promoção HOM | HOM | molde `promote-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: idem; plano com H-1 a H-6 e a leitura de DEV (o job de cópia lê DEV com a role DEV e escreve em HOM com a role HOM) | não |
 | Leitura independente | DEV | `independent-read-dev` | P-1, P-2, P-4a (leitura) | sim |
-| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 e P-2, só leitura, **mais `s3:GetBucketLifecycleConfiguration`, necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
-| RETRY e REMEDIATE | DEV | nenhum próprio; só o `--resume` roda no `promote-dev`; `reconcile --mode repair` é CLI sem workflow e roda os gates de destino (`GetBucketPolicy`) | P-1 (inclui `GetBucketPolicy`), P-2, P-3, P-4a | não |
+| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 e P-2, só leitura, **mais `s3:GetLifecycleConfiguration` (API `GetBucketLifecycleConfiguration`), necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
+| RETRY e REMEDIATE | DEV | nenhum próprio; **carregada por `promote-dev`** (`carried_by`, V-11: as ações dela ficam dentro das de `promote_dev`); só o `--resume` roda no `promote-dev`; `reconcile --mode repair` é CLI sem workflow e roda os gates de destino (`GetBucketPolicy`) | P-1 (inclui `GetBucketPolicy`), P-2, P-3, P-4a | não |
 | Testes de conformidade (KI-08, KI-10, KI-11) | DEV | `ki08-…`, `ki10-…`, `ki11-…` | TS, TE | não |
 | `terraform plan` e `terraform apply` | DEV | nenhum | **fora da role** (ver §4, G-2) | plan sim, apply não |
 
-A linha de leitura do S3 de registros (`s3_records_preflight_read`) tem um dono, a #234. A #237 a consome por esse nome. Ela exige só ações de leitura; o verificador reprova qualquer ação de escrita nela (V-9). A ação `s3:GetBucketLifecycleConfiguration`, que a leitura de retenção da #237 chama, está no campo `not_granted` da linha (e não em `needs`, que só lista o que a inline concede): é necessária e não concedida, e o V-9 exige que uma lacuna a nomeie.
+A linha de leitura do S3 de registros (`s3_records_preflight_read`) tem um dono, a #234. A #237 a consome por esse nome. Ela exige só ações de leitura; o verificador reprova qualquer ação de escrita nela (V-9). A ação `s3:GetLifecycleConfiguration` (da API `GetBucketLifecycleConfiguration`), que a leitura de retenção da #237 chama, está no campo `not_granted` da linha (e não em `needs`, que só lista o que a inline concede): é necessária e não concedida, e o V-9 exige que uma lacuna a nomeie.
 
 Os `needs` de `consumer_smoke` e `retry_remediate` foram conferidos contra o código e os workflows da develop (`consumer_smoke_dev.py` lê o registro do release só por `GetObject`; o `promote-dev` tem as entradas `plan`, `promote`, `reconcile --mode inspect` e o booleano `resume`, e nenhum passo `--mode repair`).
+
+### 3.1 Bloco da role HOM (D57)
+
+O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `environment` HOM, `external_to_iac` verdadeiro, `status` **`NAO_PROVISIONADA`**, trust com os mesmos requisitos T-R1 a T-R5 e seis classes de recurso genéricas (sem conta, ARN, role ou bucket). As classes são **requisitos derivados** de `docs/engineering/promocao-hom-ki-27.md` (tabela "Permissões operacionais HOM") e da D57, não leitura do recurso vivo.
+
+| Classe | Recurso (genérico) | Ações | Escrita |
+| --- | --- | --- | --- |
+| H-1 | bucket de registros HOM, nível do bucket | `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration`, `s3:ListBucket`, `s3:ListBucketVersions` | não |
+| H-2 | o mesmo bucket, prefixos `v2/HOM/` de releases, approvals, evidence e receipts | `s3:GetObject`, `s3:GetObjectVersion` | não |
+| H-3 | os mesmos quatro prefixos | `s3:PutObject` (create-once) | sim |
+| H-4 | chaves individuais de estado e a trava do destino | `s3:GetObject`, `s3:PutObject` | sim |
+| H-5 | repositórios image-base aprovados em HOM | `ecr:BatchGetImage`, `ecr:DescribeImages`, `ecr:DescribeRepositories`, `ecr:GetLifecyclePolicy` | não |
+| H-6 | os mesmos repositórios (cópia) | `ecr:BatchCheckLayerAvailability`, `ecr:CompleteLayerUpload`, `ecr:GetDownloadUrlForLayer`, `ecr:InitiateLayerUpload`, `ecr:PutImage`, `ecr:UploadLayerPart` | sim |
+
+**Como o verificador aceita uma função sem workflow instalado (forma proposta).** As funções `approve_hom` e `promote_hom` mantêm `needs` e `workflows` vazios (a V-8 continua valendo enquanto a role é `NAO_PROVISIONADA`) e declaram o plano em duas seções reservadas: `planned_needs` (classes das duas roles; os jobs de HOM leem DEV com a role DEV, só leitura) e `planned_workflows` (arquivo, gatilhos, `id_token`, `assumes_role`, `installed: false` e o caminho do molde). A V-12 confere o plano como confere `needs` (V-2, V-3, V-4), recusa que um workflow planejado já esteja instalado em `.github/workflows/` enquanto a role não foi lida de volta (é a condição 4 da coordenação, 7091529978) e recusa plano em função de DEV. O teste de contrato lê os moldes de `pipeline/hom` e confere a forma declarada (só `workflow_dispatch`, token e role, sem `environment`).
+
+**Instalação (entrega da coordenação, depois do bootstrap).** Quando a role HOM existir e a leitura de volta da trust e da única inline estiver registrada: (1) mudar `role_hom.status` para `READ_BACK`; (2) mover `planned_needs` para `needs` e `planned_workflows` para `workflows` nas duas funções e acrescentar as duas linhas em `workflows`; (3) copiar os moldes para `.github/workflows/` no mesmo PR. Com `READ_BACK` a V-8 deixa de valer para HOM, V-3 a V-6 passam a valer para os dois workflows e a V-12 recusa qualquer plano que sobrar. Essa mudança de estado precisa de revisão dupla, porque o verificador da base (V-10) só protege as regras, e a coordenação decide a ordem de integração.
+
+**Isolamento por ambiente (V-12).** Uma classe pertence ao ambiente da role que a declara; uma função de DEV nunca exige classe de HOM; uma função de HOM só lê DEV (nenhuma escrita em classe de DEV). Cada role tem uma só inline e não administra IAM (D57); o IAM, e não o código, impede que um job com a role DEV toque HOM e o contrário (controle C-6). O que o verificador não vê: a trust real de HOM.
 
 ## 4. Atual × necessário e lacunas reais (item 3)
 
@@ -73,20 +94,23 @@ Para DEV, toda ação listada em `needs` está concedida por uma classe da inlin
 
 | ID | Ambiente | Lacuna | Natureza |
 | --- | --- | --- | --- |
-| G-1 | HOM | Nenhuma classe HOM. A RG-4 e o §1.3 da CL-10 proíbem ARN de HOM e tocar a conta HOM na inline DEV. As funções de aprovação e promoção HOM não têm base de permissão | falta real, depende de #41 e de decisão do Owner |
+| G-1 | HOM | A role HOM própria (D57) ainda não existe. As classes H-1 a H-6 são requisitos derivados de `promocao-hom-ki-27`, não observados. A RG-4 e o §1.3 da CL-10 continuam proibindo ARN de HOM na inline DEV | falta real; bootstrap do Owner sob a #41, com leitura de volta (§3.1) |
 | G-2 | DEV | `terraform plan` e `apply` não são executáveis pela role: não há acesso ao estado (PR-1) nem a IAM, e `CreateRepository` não existe na produção | não é defeito: é privilégio mínimo. Permanecem do owner |
 | G-3 | DEV | A CL-10 §4.7 atribui o X-1 só à assinatura. O smoke do consumidor também obtém o token | defeito de documentação; a role já concede |
 | G-4 | DEV | Qualquer job que assuma a role recebe P-3 e P-4 (escrita) mesmo sendo uma função de leitura | risco, não lacuna: ver §6 |
-| G-5 | DEV | A inline viva não foi lida | verificação pendente do owner |
-| G-6 | DEV | A leitura de retenção do preflight do S3 de registros (#237) chama `s3:GetBucketLifecycleConfiguration`, que a role não concede (a #237 declara isso para esta matriz). Efeito: `HOLD`, nunca `PASS` | falta real; proposta no §5; pendente de decisão do Owner; **não verificada contra a role viva** (G-5) |
-| G-7 | HOM | O mesmo preflight de retenção em HOM precisaria da mesma leitura no bucket de registros de HOM, que não tem classe na role | segue G-1: decisão do Owner depois de #41; nenhuma permissão de HOM é proposta aqui |
+| G-5 | DEV | A inline viva não foi lida | texto: read-back do Owner (CL-10 §4.10); efeito: observação de workflow hospedado só de leitura (§11) |
+| G-6 | DEV | A leitura de retenção do preflight do S3 de registros (#237) chama a API `GetBucketLifecycleConfiguration`, cuja ação IAM é **`s3:GetLifecycleConfiguration`** e que a role não concede (a #237 declara isso para esta matriz). Efeito: `HOLD`, nunca `PASS` | falta real segundo a documentação da inline; **autorizada a resolver pela D59 §2**: primeiro a prova por workflow hospedado só de leitura; se negada, a alteração mínima no bucket de registros, aplicada pelo Owner (§5) |
+| G-7 | HOM | O mesmo preflight de retenção em HOM precisa de `s3:GetLifecycleConfiguration` no bucket de registros de HOM | já está em H-1 (requisito da role a provisionar); segue G-1 |
+| G-8 | HOM | `promocao-hom-ki-27` lista `s3:GetBucketObjectLockConfiguration` e `s3:GetEncryptionConfiguration` entre as ações do bucket HOM; a D59 §4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a)) | H-1 omite as duas leituras; o Codex (#42) confirma antes do bootstrap se a conferência de ausência ainda as exige |
+
+**Sobre o nome da ação de G-6.** A tabela de operações da Service Authorization Reference do S3 mapeia a operação `GetBucketLifecycleConfiguration` para a ação `s3:GetLifecycleConfiguration`; `s3:GetBucketLifecycleConfiguration` não é ação IAM, e um statement com esse nome não concede nada. Até 2026-11-23 a matriz, os testes dela e o texto deste documento usavam o nome da API como se fosse a ação. A matriz foi corrigida; a tabela `READ_ACTIONS` de `pipeline/scripts/s3_records_preflight.py` e a tabela do guia da #237 ainda usam o nome da API como rótulo (arquivos da #237, fora da reserva desta tarefa), e a comparação delas com a matriz deve passar pelo mapa operação → ação.
 
 ## 5. Proposta mínima de ajuste na role existente (item 4)
 
 Apenas proposta. Nada foi alterado.
 
-1. **DEV (G-6): um ajuste mínimo, pendente de decisão do Owner.** Acrescentar a ação de leitura `s3:GetBucketLifecycleConfiguration` ao mesmo `Sid` e ao mesmo bucket da classe P-1 da inline existente. Não se propõe recurso novo, segunda inline, managed policy ou role (D53). A proposta está sujeita à decisão (a) ou (b) registrada pela #237 e **não foi verificada contra a role viva** (G-5, sem leitura AWS): se a inline real já tiver a ação, a lacuna some. Nenhuma outra ação é proposta para DEV.
-2. **HOM (G-1):** o ajuste só se define depois de #41. A decisão que o Owner precisa tomar é como a role existente passa a cobrir HOM, mantendo uma só role, uma só inline, e sem relaxar a RG-4 para DEV. Esta tarefa não define esse desenho.
+1. **DEV (G-6): um ajuste mínimo, condicionado à prova (D59 §2).** Primeiro comprovar, por workflow hospedado só de leitura, se a role nega `s3:GetLifecycleConfiguration` no bucket de registros (a prova A da #237 acrescenta essa leitura; a coordenação dispara). Se **negar**, a alteração é uma ação única de leitura, restrita ao bucket de registros de DEV, na role existente: uma declaração nova no mesmo documento da inline única (a CL-10 §4.7 exige uma só inline, então o Owner a acrescenta como statement dessa inline, sem policy gerenciada, sem role e sem recurso IAM novo, D53). O JSON exato e as instruções de aplicação seguem ao Owner **fora do GitHub** (o repositório não versiona documento de permissão da role, CL-10 §4.7). Se **permitir**, a lacuna G-6 se fecha só na matriz (a ação passa de `not_granted` para a classe P-1) e nada muda no IAM. Nenhuma outra ação é proposta para DEV.
+2. **HOM (G-1):** a D57 define o desenho: uma role própria na conta HOM, fora da IaC, com o bootstrap do Owner. O bloco `role_hom` (§3.1) registra os requisitos; a conferência dos recursos é da #41 e a cópia, da #42. Esta tarefa não instala workflow HOM nem concede nada.
 3. **Texto, não IAM:** emendas à CL-10, em §9 deste documento.
 
 ## 6. Trust OIDC e workflows não autorizados (item 5)
@@ -112,7 +136,8 @@ Controles compensatórios. C-2, C-3 e C-5 e a condição de trust de C-1 são pr
 | C-1 | Condição de trust que fixa `job_workflow_ref` com o ref da branch padrão (ou environment). Com isso um workflow de branch alterada deixa de assumir a role. Com **uma role só** a condição NÃO separa funções entre workflows autorizados: todos os workflows da base continuam com todas as classes (R-ISOL permanece entre eles) | proposto | Owner: Settings (template do `sub`) ou claim adicional; é a P-14 da CL-10. Environment muda o subject e exige trust nova |
 | C-2 | Proteção da branch padrão e das branches que assumem a role: sem push direto, CI obrigatória | proposto | Owner, nas Settings |
 | C-3 | CODEOWNERS sobre `.github/workflows/`, `pipeline/scripts/` e `policies/`. Não existe no repositório | ausente | arquivo novo, fora da allowlist desta reserva: precisa de reserva própria |
-| C-4 | Escopo por job: `id-token: write` só no job que assume a role; workflows privilegiados só por `workflow_dispatch`; nenhum workflow privilegiado em gatilho de PR | **parcial: consistência da árvore examinada; não é barreira; sem `--base-ref` na CI** (V-5 e V-6 valem para o texto do tree; a CI roda o verificador sem `--base-ref`, então um mesmo PR que altera matriz e workflow passa e V-10 não roda) | manter como detecção; não conta como fechamento do risco |
+| C-4 | Escopo por job: `id-token: write` só no job que assume a role; workflows privilegiados só por `workflow_dispatch`; nenhum workflow privilegiado em gatilho de PR | **parcial: consistência da árvore examinada; não é barreira.** Desde 2026-11-24 a CI julga o PR com o verificador e as regras do commit base (`--base-ref`, V-10), em um passo que roda antes de qualquer código do PR: um PR que enfraquece verificador e matriz no mesmo commit é recusado. O que continua fora: o texto da árvore examinada ainda é o do PR, e o verificador lê por linha | manter como detecção; não conta como fechamento do risco |
+| C-6 | Isolamento por ambiente por IAM (D57): uma role por conta; a role DEV não tem ARN de HOM (RG-4) e a role HOM não tem ARN de DEV; um job de HOM lê DEV só com a role DEV e escreve em HOM só com a role HOM | decidido (D57); a parte HOM depende do bootstrap e da leitura de volta da trust e da inline HOM | Owner: bootstrap da role HOM sob a #41; nada a aplicar em DEV |
 | C-5 | Ruleset de criação de ref: quem pode criar branch com permissão de assumir a role | proposto | Owner, nas Settings |
 
 Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a role; C-3 faz o workflow alterado passar por revisão obrigatória; C-1 muda a garantia de "por convenção" para "por IAM" para workflows de branch não padrão, mas não isola funções entre workflows autorizados. C-1 e C-3 atacam os vetores descritos em §6; nenhum controle aqui elimina o R-ISOL com uma role só.
@@ -128,11 +153,16 @@ Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a rol
 | V-5 | cada workflow mapeia para uma só função; os workflows em disco são os da matriz; `id-token`, assunção da role e gatilhos coincidem; nenhum declara environment | YAML com âncora ou `include`; o que um workflow reutilizável faz dentro de um workflow declarado com a role (`uses: ./.github/workflows/...` em workflow declarado sem a role é reprovado). `permissions` fora do bloco entendido (`write-all`, mapa em fluxo, na mesma linha ou na seguinte) conta como privilegiado; `id-token` com qualquer valor diferente de `read` e `none` (`write` com aspas, tag `!!str`, âncora, alias ou expressão), espaço antes dos dois pontos, maiúsculas ou o valor na linha seguinte conta como token; `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `configure-aws-credentials` e `assume-role-with-web-identity` (qualquer caixa) contam como assunção; são lidos os arquivos `.yml` e `.yaml` de `.github/workflows` em qualquer caixa (a leitura é por linha, não é um parser de YAML); os gatilhos aceitam recuo qualquer (o do primeiro filho) e lista sem recuo; `uses:` de workflow reutilizável é visto também em mapa em fluxo |
 | V-6 | nenhum gatilho não confiável tem `id-token` ou assume a role; privilegiado só por `workflow_dispatch`; nenhum `pull_request_target` | código de uma branch disparado por `workflow_dispatch` nem workflow novo em `push` de branch (§6) |
 | V-7 | a trust declarada atende T-R1 a T-R5 e o R-ISOL tem controles existentes | a trust real (G-5) |
-| V-8 | funções HOM sem classe e marcadas pendentes | desenho de HOM |
+| V-8 | enquanto a role HOM é `NAO_PROVISIONADA`, as funções HOM sem `needs` nem workflow e marcadas pendentes; nenhuma classe de HOM na role DEV | desenho de HOM |
 | V-9 | a linha de leitura do S3 existe, é só leitura e é consumida pela #237; cada ação de `not_granted` não é de escrita, não é concedida pela classe e é nomeada por uma lacuna, e cada `missing_actions` de lacuna consta na linha | que a ação realmente falte na role viva (G-5) |
-| V-10 | a mudança não enfraquece as regras da base | que a base seja a certa |
+| V-10 | a mudança não enfraquece as regras da base. Na CI o verificador que roda é o **do commit base**, aplicado à árvore do PR com `--base-ref`; se V-10 acha enfraquecimento, as regras da base é que valem; se não acha, valem as da mudança, que só pode ter acrescentado (um item proibido novo, o dono de uma escrita nova) | que a base seja a certa; a primeira mudança que altera o próprio verificador é julgada pelo verificador antigo, então precisa passar nas regras antigas |
+| V-11 | toda função que exige a role tem workflow que a assume ou um carregador declarado (`carried_by`) cujas ações cobrem as dela, ou um consumidor declarado; função sem `needs` não tem carregador; um workflow que usa ação local (`./`) sem declarar a role é reprovado, e um arquivo de `.github/actions` que assume a role também | o que uma ação local faz dentro de um workflow que declara a role |
+| V-12 | o bloco `role_hom` (uma role, externa à IaC, ambiente HOM, estado válido); classe de HOM só na role HOM; função de DEV sem classe de HOM; função de HOM só lê DEV; o plano HOM é conferido como `needs`; com a role `NAO_PROVISIONADA` nenhum workflow planejado está instalado; com `READ_BACK` nenhum plano sobra | a trust e a inline reais de HOM |
+| E-1 a E-4 | (com `--observations`) a matriz concede e a role negou (E-1); a lacuna declarada ausente aparece permitida (E-2); a role permite o que a matriz não concede (E-3); `ERROR` é inconclusivo e nunca é aprovação (E-4) | escritas (não se sondam) e qualquer ação que a sonda não chamou |
 
 As regras vêm do **ref da base** (`--base-ref`), nunca da mudança que as altera. Sem `--base-ref` o verificador usa as regras da própria matriz e só serve para desenvolvimento; um teste mostra por que a base é necessária.
+
+**Passo da CI (D59).** O `ci.yml` tem o passo "Judge the identity matrix with the verifier of the base commit", depois de "Show the interpreter" e antes de qualquer passo que execute código do PR. Ele lê o commit base (`github.event.pull_request.base.sha` no PR e `github.event.before` no push, falhando fechado se faltar, for zero ou não resolver), busca o objeto por SHA, extrai **só o verificador desse commit** para fora do workspace e o roda com `python -I -B --repo-root "$GITHUB_WORKSPACE" --base-ref <base>`. O teste `build_tests/test_identity_ci_trusted_step.py` **executa o script do próprio passo** (lido do `ci.yml`, sem cópia) num repositório descartável e mostra, num PR que enfraquece verificador e regras no mesmo commit, o verificador do PR aceitando e o do commit base recusando. O teste da própria árvore (`build_tests/test_identity_policy_check.py`) continua rodando, como verificação de desenvolvimento. Limite: o verificador do commit base conhece o esquema da base; uma mudança de esquema (como o bloco `role_hom` deste PR) tem de continuar legível por ele, e a primeira mudança que não for é feita em duas etapas.
 
 ## 9. Proposta de emenda à CL-10 (sem editar a CL-10)
 
@@ -148,3 +178,32 @@ As regras vêm do **ref da base** (`--base-ref`), nunca da mudança que as alter
 - O consumo da CL-10 sobre `promote-dev` e `PutImage` é inferido da família de adapters da CL-13; o `promote-dev` grava no S3 e o adaptador também grava a tag `stable` com `PutImage` (a matriz registra as duas). Os dois pontos precisam de confirmação dos revisores.
 - C-3 (CODEOWNERS) e qualquer mudança em Settings, trust e workflows ficam fora da allowlist e da autorização desta tarefa.
 - Limitações declaradas do verificador (P3 das revisões C e D, não corrigidas): (a) `detection` une `cycle-observe-dev`, `health-collect-dev` e `inspect-dev` e não declara `s3:GetBucketPolicy`, que o guard de `health-collect` permite; não há granularidade por workflow; (b) a isenção de V-4 para `conformance_tests` existe e agora tem teste, mas continua sendo uma lista fixa no código; (c) a viabilidade de C-1 (a IAM aceitar `job_workflow_ref` como condição de trust deste provedor) **não foi verificada**; (d) a lease do #36 exigirá um espaço de escrita ainda fora da matriz; (e) não foi verificado se o GitHub executa `.YML` em maiúsculas nem aceita tag YAML em `permissions`: o verificador falha fechado nos dois casos; (f) `uses:` de reutilizável dentro de mapa em fluxo multilinha e a assunção por `aws sts assume-role` sem `id-token` não são vistos (esta exige `id-token`, que é detectado); (g) `permissions` em mapa de fluxo conta como privilegiado mesmo com só `read` (falha fechada, sem ocorrência na base).
+
+## 11. Permissão efetiva: de onde vem e como a coordenação a obtém sem credencial pessoal
+
+A política da role é **externa à IaC** e **não é versionada** (CL-10 §4.7): o repositório não tem o JSON de bootstrap e, por isso, não há arquivo com que comparar a matriz. Existem três níveis de evidência, e a matriz só afirma o que o nível alcança.
+
+| Nível | Fonte | Prova | Limite |
+| --- | --- | --- | --- |
+| 1. Texto | read-back do Owner com a identidade dele (`GetRole`, `ListRolePolicies`, `GetRolePolicy`, `ListAttachedRolePolicies`; CL-10 §4.10): a role não lê a si mesma (sem IAM) | o texto da trust e da inline; o último foi o do #20, de 2026-11-09 (os `Sid` e as classes da CL-10 §4.7 vêm dele) | não é permissão efetiva: não lê SCP, RCP, política de recurso, session policy nem boundary além do campo da role |
+| 2. Efeito, leituras | workflow hospedado **só de leitura** que, com a role, chama cada ação de leitura da matriz e grava `ALLOWED`, `DENIED` ou `ERROR` por ação e classe (a D54 autoriza "consulta das permissões efetivas da própria identidade"; a prova A da #237 é o primeiro caso, para G-6). A coordenação baixa o artifact e roda `identity_policy_check.py --observations <arquivo>` | o que a role de fato permite ou nega, incluindo o que o texto não mostra | só ações de leitura; um `ERROR` é inconclusivo |
+| 3. Efeito, escritas | a execução real do workflow dono da escrita (build, promoção, aprovação), já provada nos runs de DEV da #219 e da #124; nenhuma sonda de escrita | a escrita concedida existe | não prova que a escrita seja **negada** a quem não é dono: isso é R-ISOL |
+
+Formato do arquivo de observações: `{"schema": "identity-effective-observations/v1", "role_environment": "DEV", "observations": [{"action": "s3:ListBucket", "class": "P-1", "result": "ALLOWED"}]}`. A comparação (`reconcile_effective`): E-1 se a matriz concede e a role negou; E-2 se uma lacuna declarada ausente aparece permitida (a matriz está velha); E-3 se a role permite o que a matriz não concede (concessão não declarada); E-4 se o resultado é `ERROR`. Uma ação da matriz que a sonda não chamou aparece só como contagem informativa. O arquivo não carrega conta, ARN nem nome de bucket, só ação e classe. Nenhuma sessão de agente usa credencial AWS: a role é assumida pelo workflow por OIDC, e o Owner continua sendo quem lê o texto e quem altera a role.
+
+**Reconciliação em 2026-11-24.** Nível 1: a matriz coincide com a CL-10 §4.7 e §4.8 (sem leitura nova). Nível 2: ainda não há arquivo de observações; o primeiro será o da prova A, que decide G-6. Nível 3: os workflows de escrita de DEV (`build-scan-publish`, `sign`, `release-register`, `approve-policy`, `promote`) já rodaram com a role. Nada na matriz foi promovido de "derivado" para "observado" por este trabalho.
+
+## 12. Critérios do corpo original da #234 que ficam superados
+
+O corpo original pedia identidades separadas, com uma role de leitura. A D53 (uma role), a D57 (uma role por conta) e a D59 §2 ("não criar novas roles para separar leitura e escrita dentro de uma mesma conta") o superaram. Por critério:
+
+| Critério ou escopo original | Situação | Decisão |
+| --- | --- | --- |
+| Matriz de identidades por função, com ações e classe de recurso, sem conta, ARN, role ou bucket literal | **vigente**; por conta (§3 e §3.1) | D57 |
+| "Role de leitura separada para DEV e HOM" | **superado** | D53, D57, D59 §2 |
+| Cada workflow mapeado a **uma** identidade e nenhum job de leitura usa a identidade com escrita | **superado** como escrito; vale "cada workflow a uma função e, por conta, uma role" (V-5, V-11); a leitura é imposta por código (V-2) e compensada pelo R-ISOL e pelos controles | D53, D57, D59 §2 |
+| Prova offline de que a política da identidade de leitura não contém escrita | **superado** (não há identidade de leitura); no lugar, V-2, o relatório `excess` e a observação do §11 | D59 §2 |
+| O PR que altera uma política não pode enfraquecer a própria validação, com teste | **vigente; entregue** no passo da CI (§8) | D51 §6, D59 §2 |
+| Trust por workflow e por ref, efeito dos Environments no subject | **vigente como documentação** (C-1, V-5 recusa `environment`); a mudança de trust é do Owner | D53 |
+| Revisão dupla e independente | **vigente** | AGENTS.md §9 |
+
