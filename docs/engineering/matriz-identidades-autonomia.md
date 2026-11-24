@@ -44,7 +44,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | --- | --- | --- | --- | --- |
 | Detecção | DEV | `cycle-observe-dev`, `health-collect-dev`, `inspect-dev` | P-1, P-2 (leitura), P-4a (leitura) | sim |
 | Planejamento | DEV | `cycle-facts` | nenhuma AWS | sim |
-| Avaliação do agendamento do ciclo | DEV | `cycle-schedule` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: read`, `contents: read`): lê runs, artifacts e conteúdo, não despacha e não escreve; só o modo de avaliação (#179, corte 3c-1) | sim |
+| Avaliação do agendamento do ciclo | DEV | `cycle-schedule` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: read`, `contents: read`): lê runs, artifacts e conteúdo, não despacha e não escreve; só o modo de avaliação, por despacho manual e pelo gatilho `schedule` de dois horários por dia (#179, cortes 3c-1 e 3c-2; D58) | sim |
 | Orquestração do ciclo | DEV | `cycle-dev` | nenhuma AWS; só o `GITHUB_TOKEN` do run (`actions: write`, `contents: read`) para despachar e ler os workflows da cadeia, que mantêm a role e os gates (#179, corte 1) | sim |
 | Criação de PR | DEV | nenhum (credencial do GitHub, fora desta matriz) | nenhuma AWS | sim |
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
