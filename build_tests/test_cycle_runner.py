@@ -1698,6 +1698,262 @@ REAL_UNIT = 'python3-13'
 EVIDENCE_PREFIX = 'publish-evidence-1'
 
 
+# The first real cycle (run 45293993948, python3-13, develop d307ee53): the promotion (45295348186) concluded at 00:15:53Z, the
+# runner logged its success at 00:15:58Z and held at the next stage at 00:16:00Z. No run was alive in the group of the
+# destination (the only active run of the repository was the cycle itself, outside the group). What the record kept is this.
+REAL_DESTINATION_UNKNOWN = {
+    'hold': {'code': 'DESTINATION_UNKNOWN', 'detail': 'the group of the destination is not free', 'evidence': None,
+             'expected_title': 'independent DEV release r45294038230-a1', 'observed_title': None,
+             'stage': 'independent_read', 'units': ['python3-13']},
+    'last_stage': {'attempt': None, 'conclusion': None, 'dispatch_outcome': 'DESTINATION_UNKNOWN', 'run_id': None,
+                   'stage': 'independent_read', 'url': None, 'workflow': 'independent-read-dev.yml'},
+    'proven_before': ('build', 'sign', 'register', 'consumer_smoke', 'approve', 'promote'),
+    'seconds_between_the_promotion_and_the_hold': 7}
+
+
+class MisreadListings:
+    """The listings of active runs answer ``answer`` (a function of the query) ``times`` times, and only from the moment the
+    cycle has proven the promotion (the runner has seen it conclude): the real case. ``arm(cycle)`` gives it the cycle."""
+
+    def __init__(self, github, answer, times):
+        self.github, self.answer, self.times, self.cycle = github, answer, times, None
+        self._real = github.get
+        github.get = self.get
+
+    def arm(self, cycle):
+        self.cycle = cycle
+
+    @property
+    def active(self):
+        return self.cycle is not None and ('promote', ('alpha',)) in self.cycle.proven
+
+    def get(self, path, query):
+        if path == f'/repos/{R}/actions/runs' and 'status' in query and self.active and self.times > 0:
+            self.times -= 1
+            result = self.answer(query)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return self._real(path, query)
+
+
+def inconsistent(query):
+    """What the listing of active runs may answer in the middle of a change: a total with no row (read: not to its end)."""
+    return 200, {'total_count': 1, 'workflow_runs': []}
+
+
+class DestinationSettlesTests(unittest.TestCase):
+    """The group of the destination that is not free right after a stage (#239 cut 3c-1b, item 4)."""
+
+    def cycle(self, github, arm=None, **over):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(github, ('alpha',), tmp, clock=clock, **over)
+            if arm is not None:
+                arm(cycle)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                record = cycle.run()
+            written = json.loads((Path(tmp) / 'record/cycle-record.json').read_text(encoding='utf-8'))
+        return github, cycle, record, written, clock, out.getvalue()
+
+    def test_the_real_record_is_what_the_hold_still_is_with_its_evidence_and_the_old_one_is_a_valid_record(self):
+        real = REAL_DESTINATION_UNKNOWN
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 10 ** 6)
+        _, cycle, record, written, clock, _ = self.cycle(github, arm=misses.arm)
+        hold = record['hold']
+        self.assertEqual({key: hold[key] for key in ('code', 'detail', 'stage', 'observed_title')},
+                         {key: real['hold'][key] for key in ('code', 'detail', 'stage', 'observed_title')})
+        self.assertEqual(hold['units'], ['alpha'])
+        self.assertTrue(hold['expected_title'].startswith('independent DEV release r'))
+        self.assertEqual([entry['stage'] for entry in record['stages'] if entry['conclusion'] == 'success'],
+                         list(real['proven_before']))
+        last = record['stages'][-1]
+        self.assertEqual({key: last[key] for key in real['last_stage']}, real['last_stage'])
+        self.assertEqual(real['seconds_between_the_promotion_and_the_hold'], 7)
+        self.assertEqual(written, record)
+        self.assertEqual(runner.check_record(written)['hold']['code'], 'DESTINATION_UNKNOWN')   # a resume reads it as before
+        old = copy.deepcopy(written)
+        old['hold'] = real['hold']
+        self.assertEqual(runner.check_record(old)['hold']['evidence'], None)                    # and the old record, without evidence
+
+    def test_a_listing_that_was_not_read_to_its_end_right_after_the_promotion_is_read_again_and_the_cycle_goes_on(self):
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 1)           # the first listing only
+        _, cycle, record, written, clock, out = self.cycle(github, arm=misses.arm)
+        self.assertEqual(misses.times, 0)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER))      # the independent read was dispatched, once
+        self.assertEqual(len(github.dispatches), 7)
+        waited = record['destination_waits']
+        self.assertEqual(len(waited), 1)
+        self.assertEqual((waited[0]['stage'], waited[0]['waits'], waited[0]['wait_seconds']), ('independent_read', 1, 10))
+        self.assertEqual(waited[0]['readings'], [{'outcome': 'DESTINATION_UNKNOWN', 'active_runs': [], 'listings': [
+            {'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1, 'rows': 0, 'without_path': 0}]}])
+        self.assertIn('reading it again in 10 s (1 of 3)', out)
+        self.assertEqual(written, record)
+
+    def test_a_listing_that_cannot_be_read_is_read_again_whatever_the_reason_and_the_reason_is_kept(self):
+        cases = (('a failed answer', lambda query: (502, {'message': 'Bad Gateway'}), {'status': 'in_progress', 'page': 1, 'http': 502,
+                                                                                          'total_count': None, 'rows': None,
+                                                                                          'without_path': None}),
+                 ('a timeout', lambda query: TimeoutError('slow'), {'status': 'in_progress', 'page': 1, 'error': 'TimeoutError'}),
+                 ('a run that does not say its workflow', lambda query: (200, {'total_count': 1, 'workflow_runs': [{'id': 7}]}),
+                  {'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1, 'rows': 1, 'without_path': 1}))
+        for label, answer, listing in cases:
+            with self.subTest(label=label):
+                github = FakeGitHub()
+                misses = MisreadListings(github, answer, 1)
+                _, _, record, _, _, _ = self.cycle(github, arm=misses.arm)
+                self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+                self.assertEqual(record['destination_waits'][0]['readings'][0]['listings'], [listing])
+                self.assertEqual(len(github.dispatches), 7)
+
+    def test_a_group_that_stays_unreadable_holds_after_three_waits_without_a_dispatch_and_says_what_each_listing_answered(self):
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 10 ** 6)
+        _, _, record, written, clock, _ = self.cycle(github, arm=misses.arm)
+        self.assertEqual((record['outcome'], record['hold']['code'], record['hold']['stage']),
+                         ('HOLD', 'DESTINATION_UNKNOWN', 'independent_read'))
+        self.assertEqual(len(github.dispatches), 6)                              # the independent read was never sent
+        destination = record['hold']['evidence']['destination']
+        self.assertEqual((destination['waits'], destination['wait_seconds'], len(destination['readings'])), (3, 10, 4))
+        for reading in destination['readings']:
+            self.assertEqual(reading['outcome'], 'DESTINATION_UNKNOWN')
+            self.assertEqual(reading['listings'], [{'status': 'in_progress', 'page': 1, 'http': 200, 'total_count': 1,
+                                                    'rows': 0, 'without_path': 0}])
+        self.assertEqual(record['stages'][-1]['dispatch_outcome'], 'DESTINATION_UNKNOWN')
+        self.assertNotIn('destination_waits', record)
+        self.assertEqual(written, record)
+
+    def test_the_waits_are_few_short_and_inside_the_budget_of_the_cycle(self):
+        self.assertEqual((runner.DESTINATION_WAITS, runner.DESTINATION_WAIT_SECONDS), (3, 10))
+        self.assertEqual(runner.DESTINATION_NOT_FREE, ('DESTINATION_UNKNOWN', 'DESTINATION_BUSY'))
+        self.assertLessEqual(runner.DESTINATION_WAITS * runner.DESTINATION_WAIT_SECONDS, 60)
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 10 ** 6)
+        clock = Clock()
+        slept = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(github, ('alpha',), tmp, clock=clock)
+            misses.arm(cycle)
+            real = cycle.sleep
+            cycle.sleep = lambda seconds: (slept.append(seconds), real(seconds))[1]
+            with contextlib.redirect_stdout(io.StringIO()):
+                cycle.run()
+        self.assertEqual([seconds for seconds in slept if seconds == runner.DESTINATION_WAIT_SECONDS][-3:], [10, 10, 10])
+
+    def test_no_wait_when_the_budget_of_the_cycle_cannot_hold_it(self):
+        github = FakeGitHub()
+        misses = MisreadListings(github, inconsistent, 10 ** 6)
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(github, ('alpha',), tmp, clock=clock)
+            misses.arm(cycle)
+            real = github.get
+
+            def get(path, query):
+                if path == f'/repos/{R}/actions/runs' and misses.active and not getattr(cycle, 'squeezed', False):
+                    cycle.squeezed = True
+                    cycle.deadline = clock.moment + runner.DESTINATION_WAIT_SECONDS - 1   # one wait does not fit
+                return real(path, query)
+            github.get = get
+            with contextlib.redirect_stdout(io.StringIO()):
+                record = cycle.run()
+        evidence = record['hold']['evidence']['destination']
+        self.assertEqual((record['hold']['code'], evidence['waits'], len(evidence['readings'])), ('DESTINATION_UNKNOWN', 0, 1))
+        self.assertEqual(len(github.dispatches), 6)
+
+    def test_a_run_that_is_alive_in_the_group_is_never_dispatched_over_it_holds_busy_after_the_waits(self):
+        github = FakeGitHub()
+        github.runs[1] = {'id': 1, 'run_attempt': 1, 'path': '.github/workflows/promote-dev.yml', 'event': 'workflow_dispatch',
+                          'status': 'in_progress', 'conclusion': None, 'head_branch': 'develop', 'head_sha': SHA,
+                          'created_at': now_text(), 'run_started_at': now_text(), 'display_title': 'promote DEV other',
+                          'workflow': 'promote-dev.yml', 'inputs': {}, 'left': 10 ** 6}
+        github.tick = lambda run: None
+        _, _, record, _, clock, _ = self.cycle(github)
+        self.assertEqual((record['outcome'], record['hold']['code'], github.dispatches), ('HOLD', 'DESTINATION_BUSY', []))
+        destination = record['hold']['evidence']['destination']
+        self.assertEqual((destination['waits'], len(destination['readings'])), (3, 4))
+        self.assertEqual({tuple(reading['active_runs']) for reading in destination['readings']}, {(1,)})
+        self.assertNotIn('destination_waits', record)
+
+    def test_a_run_that_ends_during_the_wait_frees_the_group_and_only_then_is_the_dispatch_sent(self):
+        github = FakeGitHub()
+        github.runs[1] = {'id': 1, 'run_attempt': 1, 'path': '.github/workflows/promote-dev.yml', 'event': 'workflow_dispatch',
+                          'status': 'in_progress', 'conclusion': None, 'head_branch': 'develop', 'head_sha': SHA,
+                          'created_at': now_text(), 'run_started_at': now_text(), 'display_title': 'promote DEV other',
+                          'workflow': 'promote-dev.yml', 'inputs': {}, 'left': 10 ** 6}
+        tick = github.tick
+        github.tick = lambda run: None if run['id'] == 1 else tick(run)
+        seen, real = [], github.on_dispatch
+        github.on_dispatch = lambda fake: seen.append(sorted(run['id'] for run in fake.runs.values()
+                                                             if run['status'] != 'completed' and run['id'] == 1))
+        listings = {'count': 0}
+        original = github.get
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                listings['count'] += 1
+                if listings['count'] == 3:           # the other run ends after the second reading of the group
+                    github.runs[1].update(status='completed', conclusion='success')
+            return original(path, query)
+        github.get = get
+        _, _, record, _, _, _ = self.cycle(github)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual(seen[0], [])                # at the first dispatch the other run was no longer alive
+        waited = record['destination_waits']
+        self.assertEqual((waited[0]['stage'], waited[0]['waits']), ('build', 2))
+        self.assertEqual({tuple(reading['active_runs']) for reading in waited[0]['readings']}, {(1,)})
+
+    def test_a_busy_group_that_turns_unreadable_is_still_a_hold_never_a_dispatch(self):
+        github = FakeGitHub()
+        github.runs[1] = {'id': 1, 'run_attempt': 1, 'path': '.github/workflows/promote-dev.yml', 'event': 'workflow_dispatch',
+                          'status': 'in_progress', 'conclusion': None, 'head_branch': 'develop', 'head_sha': SHA,
+                          'created_at': now_text(), 'run_started_at': now_text(), 'display_title': 'promote DEV other',
+                          'workflow': 'promote-dev.yml', 'inputs': {}, 'left': 10 ** 6}
+        github.tick = lambda run: None
+        original, calls = github.get, {'n': 0}
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                calls['n'] += 1
+                if calls['n'] % 2 == 0:
+                    return inconsistent(query)
+            return original(path, query)
+        github.get = get
+        _, _, record, _, _, _ = self.cycle(github)
+        self.assertEqual((record['outcome'], github.dispatches), ('HOLD', []))
+        self.assertIn(record['hold']['code'], runner.DESTINATION_NOT_FREE)
+
+    def test_only_a_destination_that_is_not_free_is_waited_for_any_other_outcome_holds_at_once(self):
+        github = FakeGitHub()
+        github.answer = {'status': 422, 'body': {'message': 'Unexpected inputs'}, 'error': None, 'api_version': adapter.API_VERSION}
+        _, _, record, _, clock, _ = self.cycle(github)
+        self.assertEqual((record['hold']['code'], len(github.dispatches), record['hold']['evidence']), ('REJECTED', 1, None))
+        self.assertNotIn('destination_waits', record)
+        self.assertTrue(set(runner.DESTINATION_NOT_FREE) <= set(runner.NOT_SENT))   # the waited outcomes are ones that sent nothing
+
+    def test_the_notes_of_the_listings_read_only_and_change_no_answer(self):
+        github = FakeGitHub()
+        notes = runner.ListingNotes(github, R)
+        self.assertEqual([name for name in dir(notes) if not name.startswith('_') and callable(getattr(notes, name))], ['get', 'take'])
+        branch = notes.get(f'/repos/{R}/branches/develop', {})
+        self.assertEqual(branch, github.get(f'/repos/{R}/branches/develop', {}))
+        self.assertEqual(notes.take(), [])                                        # only the listings of active runs are noted
+        listing = notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'per_page': 100, 'page': 1})
+        self.assertEqual(listing[0], 200)
+        self.assertEqual(notes.take(), [{'status': 'queued', 'page': 1, 'http': 200, 'total_count': 0, 'rows': 0, 'without_path': 0}])
+        self.assertEqual(notes.take(), [])
+        for _ in range(40):
+            notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'per_page': 100, 'page': 1})
+        self.assertEqual(len(notes.take()), runner.ListingNotes.LIMIT)
+        github.get = lambda path, query: (_ for _ in ()).throw(OSError('down'))
+        with self.assertRaises(OSError):
+            notes.get(f'/repos/{R}/actions/runs', {'status': 'queued', 'page': 2})
+        self.assertEqual(notes.take(), [{'status': 'queued', 'page': 2, 'error': 'OSError'}])
+
+
 def time_text(offset=0):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + offset))
 

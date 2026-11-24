@@ -703,7 +703,21 @@ real; a prova no GitHub Actions é o passo seguinte.
 **Para o 3c-2 e o 3c-3.** 3c-2: ligar o gatilho `schedule` mantendo `evaluate` (o registro é o que o agendamento produz e
 observa; o cron só chama a avaliação). 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
 `cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
-despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache), e o ajuste do
-`DESTINATION_UNKNOWN` logo depois do `promote` no runner (uma espera curta antes do `HOLD`), em corte à parte.
+despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
+`DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
+
+**O `DESTINATION_UNKNOWN` depois do `promote` (corte 3c-1b, runner).** Fato lido no código e nos dados reais da prova
+(ciclo 45293993948): o código do `HOLD` é `UNKNOWN`, **não** `BUSY`; o adaptador só dá `UNKNOWN` quando uma das cinco
+listagens de runs ativos não foi lida até o fim (resposta que não é 200, listagem malformada, `total_count` diferente das linhas)
+ou um run ativo não diz o seu workflow, e nenhum run vivo estava no grupo do destino (o único run ativo era o próprio ciclo, fora
+do grupo). O motivo exato dessa ocorrência não foi guardado (o adaptador descarta o motivo; `evidence: null`) e **não é
+recuperável**; a causa é uma **hipótese** (leitura transitória logo depois da transição de status do run que acabava de concluir,
+2 s antes). Como mitigação dessa hipótese e para provar ou refutá-la na próxima ocorrência, o runner, quando o adaptador
+devolve `DESTINATION_UNKNOWN` ou `DESTINATION_BUSY` (nada foi enviado), espera 10 s e chama o adaptador de novo, no máximo 3 vezes e
+dentro do prazo do ciclo; cada chamada lê o grupo outra vez e **só despacha se ele estiver livre**: um run vivo nunca recebe um
+despacho por cima. Ainda não livre depois das esperas, o `HOLD` é o mesmo, sem despacho, agora com `evidence.destination`
+(esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow); livre depois de uma espera,
+o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
+`HOLD` continua.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.

@@ -71,6 +71,13 @@ Rules, each with the mechanism that holds it and what it does not cover:
   cannot be read back are HOLD: no later stage is dispatched, nothing is skipped, nothing is retried. The one
   read that is repeated is the read-back of a run whose only difference is its title (not rendered yet): the
   adapter reads it again within the polls of the step and never accepts a title that is not the expected one.
+  The other is the group of the destination that is not free right before a dispatch (``DESTINATION_UNKNOWN`` or
+  ``DESTINATION_BUSY``; nothing was sent): the adapter is called again after a short wait (``DESTINATION_WAIT_SECONDS``,
+  at most ``DESTINATION_WAITS`` times, inside the budget of the cycle) and every call reads the group again and sends only if
+  it is free, so a run that is alive is never dispatched over. Still not free after the waits: the same HOLD, with
+  what each listing of active runs answered (``evidence.destination``); free after a wait: the record says it waited
+  (``destination_waits``). The cause of the first ``DESTINATION_UNKNOWN`` (#239 cut 3c-1b) is a hypothesis, and this is
+  the mitigation of that hypothesis plus the evidence that settles it.
   The budget is checked before every dispatch and while a run is awaited. A download of the evidence that fails
   in transport is HOLD ``ARTIFACT_TRANSPORT``; the listing must give the digest and the signed address must be
   of the artifact storage.
@@ -207,6 +214,15 @@ DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 POLL_SECONDS = 30
 SETTLE_POLLS = 6
 SETTLE_SECONDS = 10
+# The destination group that is not free right before a dispatch (#239 cut 3c-1b). In the first real cycle the read of the
+# group answered UNKNOWN two seconds after the run of the stage before had concluded, with no run alive in the group (the
+# listing of active runs was not read to its end): not a busy destination, which would have been BUSY. A short, bounded wait
+# and a new read give a listing that is in the middle of a change the time to settle. After the waits it is the same HOLD,
+# without a dispatch, with what each listing answered; a run that is alive is never dispatched over: every new call of the
+# adapter reads the group again and sends only if it is free.
+DESTINATION_NOT_FREE = ('DESTINATION_UNKNOWN', 'DESTINATION_BUSY')
+DESTINATION_WAITS = 3
+DESTINATION_WAIT_SECONDS = SETTLE_SECONDS
 UNREAD_LIMIT = 10          # consecutive reads of a run that do not answer before the cycle holds
 DEADLINE_MINUTES = 340
 VARIABLES_JSON = 'CYCLE_REPOSITORY_VARIABLES'
@@ -261,6 +277,43 @@ class Hold(Exception):
         self.code, self.detail, self.stage, self.units = code, detail, stage, units
         self.expected_title, self.observed_title = expected_title, observed_title
         self.evidence = evidence    # identifiers and counts of the comparison of a head that was not proven
+
+
+class ListingNotes:
+    """The reader of one call of the adapter (GET only, it has no other method) that keeps the shape of every listing of
+    active runs it answers: the status asked, the page, the HTTP status, ``total_count``, the rows read and how many of
+    them did not say their workflow. The adapter keeps only "the group of the destination is not free"; this is what a
+    HOLD needs to say why. It reads nothing of its own and changes no answer."""
+
+    LIMIT = 20
+
+    def __init__(self, reader, repository):
+        self._reader, self._path, self.notes = reader, f'/repos/{repository}/actions/runs', []
+
+    def get(self, path, query):
+        watched = path == self._path and 'status' in query
+        try:
+            status, body = self._reader.get(path, query)
+        except Exception as error:
+            if watched:
+                self._note({'status': query.get('status'), 'page': query.get('page'), 'error': type(error).__name__})
+            raise
+        if watched:
+            rows = body.get('workflow_runs') if isinstance(body, dict) else None
+            self._note({'status': query.get('status'), 'page': query.get('page'), 'http': status,
+                        'total_count': body.get('total_count') if isinstance(body, dict) else None,
+                        'rows': len(rows) if isinstance(rows, list) else None,
+                        'without_path': len([row for row in rows if not (isinstance(row, dict) and isinstance(row.get('path'), str)
+                                                                         and row['path'])]) if isinstance(rows, list) else None})
+        return status, body
+
+    def _note(self, note):
+        if len(self.notes) < self.LIMIT:
+            self.notes.append(note)
+
+    def take(self):
+        taken, self.notes = self.notes, []
+        return taken
 
 
 # ---- what the cycle generates -----------------------------------------------------------------
@@ -823,8 +876,24 @@ class Cycle:
         dispatch = self._prepared(stage, units, inputs, head)
         context = {'execute': True, 'workflows': str(self.workflows), 'holding_groups': [OWN_GROUP],
                    'acknowledged_prior_runs': [], 'polls': SETTLE_POLLS}
-        result = adapter.execute(dispatch, self.transport, self.reader, context, self.authorize, self.journal,
-                                 self.clock, lambda: self.sleep(SETTLE_SECONDS))
+        notes = ListingNotes(self.reader, self.repository)
+
+        def execute():
+            return adapter.execute(dispatch, self.transport, notes, context, self.authorize, self.journal, self.clock,
+                                   lambda: self.sleep(SETTLE_SECONDS))
+        result = execute()
+        readings, waits = [], 0
+        while result['outcome'] in DESTINATION_NOT_FREE:   # nothing was sent: the adapter stops before the journal and the request
+            readings.append({'outcome': result['outcome'], 'active_runs': list(result.get('candidates') or [])[:10],
+                             'listings': notes.take()})
+            if waits >= DESTINATION_WAITS or self.monotonic() + DESTINATION_WAIT_SECONDS >= self.deadline:
+                break
+            waits += 1
+            self._log(f"{stage} {' '.join(units)}: the group of the destination is not free ({result['outcome']}), "
+                      f'reading it again in {DESTINATION_WAIT_SECONDS} s ({waits} of {DESTINATION_WAITS})')
+            self.sleep(DESTINATION_WAIT_SECONDS)
+            result = execute()
+        destination = {'waits': waits, 'wait_seconds': DESTINATION_WAIT_SECONDS, 'readings': readings} if readings else None
         entry = {'stage': stage, 'units': list(units), 'workflow': workflow, 'sha': head, 'step_sha256': dispatch['key'],
                  'dispatch_outcome': result['outcome'], 'run_id': None, 'attempt': None, 'url': None,
                  'conclusion': None}
@@ -837,7 +906,10 @@ class Cycle:
         if result['outcome'] not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or identity is None:
             raise Hold(result['outcome'] or 'NOT_DISPATCHED', result['reason'] or 'the dispatch was not settled',
                        stage, units, dispatch['correlation']['expected_display_title'],
-                       _observed_title(result.get('run')))
+                       _observed_title(result.get('run')),
+                       evidence={'destination': destination} if destination and result['outcome'] in DESTINATION_NOT_FREE else None)
+        if destination:   # the destination was not free at first and was after the wait: the record says it happened
+            self.record.setdefault('destination_waits', []).append(dict(destination, stage=stage, units=list(units)))
         entry.update(run_id=identity['run_id'], attempt=identity['attempt'],
                      url=run_url(self.repository, identity['run_id']))
         self.flush()
