@@ -14,7 +14,9 @@
 #           decision of another run, attempt or workflow, or whose trusted code is not the decided base, then re-reads
 #           the pull request, the base, the develop and the checks, and merges pinned to the decided head.
 # The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
-# `true`, and only from the develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
+# `true`, and only from the develop. The comparison of the expression is case-insensitive, so the job guard is not
+# trusted alone: the first step compares the value and the ref byte by byte, and every later step needs its output.
+# The PAT lives only in the Environment `factory-mechanical-update`, restricted by the Owner to the branch develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
 # The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
 # (docs/engineering/integracao-automatica-d19-r1.md, the configuration of the Owner).
 name: Factory - Atualização mecânica (manual)
@@ -77,10 +79,22 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - name: Check out the pull request tree as data
+      - name: Observe the head of the pull request
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -eu
+          sha="$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)"
+          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the pull request head is not a commit"; exit 2; }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pull request tree as data, pinned to that head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/pull/${{ inputs.pr }}/head
+          ref: ${{ steps.head.outputs.sha }}
           path: candidate
           persist-credentials: false
 
@@ -119,10 +133,26 @@ jobs:
     if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.verify.outputs.result == 'ELIGIBLE' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: factory-mechanical-update
     permissions:
       contents: read
     steps:
+      - name: Confirm the activation and the ref exactly
+        id: guard
+        env:
+          ENABLED: ${{ vars.MECHANICAL_UPDATE_ENABLED }}
+          REF: ${{ github.ref }}
+        run: |
+          set -eu
+          if [ "$ENABLED" = "true" ] && [ "$REF" = "refs/heads/develop" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::the mechanical merge is not enabled for this ref"
+          fi
+
       - name: Fetch the executor and the policy from the protected SHA
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -141,6 +171,7 @@ jobs:
           done
 
       - name: Write the decision of this run
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           DECISION: ${{ needs.verify.outputs.decision }}
         run: |
@@ -148,6 +179,7 @@ jobs:
           printf '%s' "$DECISION" > "$RUNNER_TEMP/exec/decision.json"
 
       - name: Merge the decided pull request
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
           DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}

@@ -21,6 +21,8 @@ Standard library only; no network, no AWS, no git.
 """
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 from tests.contracts.test_promote_dev_workflow import PINS, load
@@ -31,8 +33,9 @@ TEXT = WORKFLOW.read_text(encoding='utf-8')
 PAT = 'FACTORY_MECHANICAL_UPDATE_PAT'
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/upload-artifact')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
+ENVIRONMENT = 'factory-mechanical-update'
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
-                  'secrets: inherit', 'environment:', 'continue-on-error', 'cron', 'pull_request_target', 'uses: ./',
+                  'secrets: inherit', 'continue-on-error', 'cron', 'pull_request_target', 'uses: ./',
                   'pip install', 'pip3 install', 'setup-python')
 
 
@@ -98,8 +101,8 @@ def problems(text):
     paths = {c['with'].get('path'): c['with'].get('ref') for c in checkouts}
     if set(paths) != {'trusted', 'candidate'}:
         out.append('verify must check out exactly trusted and candidate')
-    elif not paths['trusted'].endswith('steps.base.outputs.sha }}') or paths['candidate'] != 'refs/pull/${{ inputs.pr }}/head':
-        out.append('trusted must be the observed develop SHA and candidate the pull request head, as data')
+    elif not paths['trusted'].endswith('steps.base.outputs.sha }}') or paths['candidate'] != '${{ steps.head.outputs.sha }}':
+        out.append('trusted must be the observed develop SHA and candidate the head observed on the API, as data')
     for step in steps(verify):
         run = step.get('run', '')
         if re.search(r'(python3?|bash|sh|source|\.)\s+(-\S+\s+)*\.?/?candidate/', run) or 'candidate/' in run.replace('--candidate-dir candidate', ''):
@@ -128,6 +131,17 @@ def problems(text):
     decide_step = next((s for s in steps(verify) if s.get('id') == 'decide'), None)
     if decide_step is None or not all(flag in decide_step.get('run', '') for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--trusted-sha')):
         out.append('verify must write the run, the attempt, the workflow and the trusted SHA into the decision')
+    if verify.get('environment') is not None or merge.get('environment') != ENVIRONMENT or text.count('environment:') != 1:
+        out.append('only the merge job declares an environment, the dedicated one, and only once')
+    guard = next((st for st in steps(merge) if st.get('id') == 'guard'), None)
+    if guard is None or steps(merge)[0] is not guard or 'if' in guard:
+        out.append('the first step of merge must be the unconditional activation guard')
+    else:
+        for st in steps(merge)[1:]:
+            if st.get('if') != "${{ steps.guard.outputs.enabled == 'true' }}":
+                out.append(f'merge: {st.get("name")!r} must run only when the guard output says so')
+        if '"$ENABLED" = "true"' not in guard['run'] or '"$REF" = "refs/heads/develop"' not in guard['run']:
+            out.append('the guard must compare the activation and the ref byte by byte')
     group = doc.get('concurrency', {})
     if group.get('group') != 'factory-v2-mechanical-update' or str(group.get('cancel-in-progress')).lower() != 'false':
         out.append('the concurrency group must be its own and never cancel in progress')
@@ -180,8 +194,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('  verify:\n    name: Verify\n', '  verify:\n    name: Verify\n    secrets: inherit\n'), 'verify must not see any secret')
 
     def test_the_pat_is_in_the_merge_job_once_and_in_one_step(self):
-        other = '      - name: Write the decision of this run\n        env:\n          DECISION: ${{ needs.verify.outputs.decision }}'
-        self.refused(self.mutated(other, f'      - name: Write the decision of this run\n        env:\n          {PAT}: ${{{{ secrets.{PAT} }}}}\n          DECISION: ${{{{ needs.verify.outputs.decision }}}}'), 'PAT')
+        other = "      - name: Write the decision of this run\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n        env:\n          DECISION: ${{ needs.verify.outputs.decision }}"
+        extra = f"      - name: Write the decision of this run\n        if: ${{{{ steps.guard.outputs.enabled == 'true' }}}}\n        env:\n          {PAT}: ${{{{ secrets.{PAT} }}}}\n          DECISION: ${{{{ needs.verify.outputs.decision }}}}"
+        self.refused(self.mutated(other, extra), 'PAT')
         self.refused(self.mutated(f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n', f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n          GH_TOKEN: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
 
     def test_merge_uses_no_action_checks_nothing_out_and_runs_no_artifact(self):
@@ -208,24 +223,60 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated("      trusted_sha: ${{ steps.base.outputs.sha }}\n", ''), 'verify must publish exactly')
         self.refused(self.mutated("      decision: ${{ steps.decide.outputs.decision }}\n", ''), 'verify must publish exactly')
 
+    def guard_output(self, enabled, ref):
+        guard = next(st for st in load(TEXT)['jobs']['merge']['steps'] if st.get('id') == 'guard')
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'out'
+            out.touch()
+            done = subprocess.run(['bash', '-c', guard['run']], capture_output=True, text=True, timeout=30,
+                                  env={'PATH': '/usr/bin:/bin', 'ENABLED': enabled, 'REF': ref, 'GITHUB_OUTPUT': str(out)})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return out.read_text().strip()
+
+    def test_the_guard_enables_only_on_exact_values_whatever_the_case(self):
+        """The Actions comparison of an expression ignores case: TRUE and refs/heads/Develop must not enable the merge."""
+        self.assertEqual(self.guard_output('true', 'refs/heads/develop'), 'enabled=true')
+        for enabled in ('TRUE', 'True', 'tRuE', ' true', 'true ', 'true\n', '1', 'yes', ''):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.guard_output(enabled, 'refs/heads/develop'), 'enabled=false')
+        for ref in ('refs/heads/Develop', 'refs/heads/DEVELOP', 'refs/heads/develop2', 'refs/heads/feature', 'refs/tags/develop',
+                    'develop', '', 'refs/heads/develop/x'):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.guard_output('true', ref), 'enabled=false')
+
+    def test_the_environment_is_the_dedicated_one_and_only_in_the_merge_job(self):
+        self.refused(self.mutated('    environment: factory-mechanical-update\n', ''), 'environment')
+        self.refused(self.mutated('    environment: factory-mechanical-update\n', '    environment: production\n'), 'environment')
+        self.refused(self.mutated('  verify:\n    name: Verify\n', '  verify:\n    name: Verify\n    environment: factory-mechanical-update\n'), 'environment')
+
+    def test_every_merge_step_after_the_guard_waits_for_it(self):
+        self.refused(self.mutated("        if: ${{ steps.guard.outputs.enabled == 'true' }}\n        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA", "        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA"), 'guard output')
+        self.refused(self.mutated("      - name: Merge the decided pull request\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Merge the decided pull request\n"), 'guard output')
+        self.refused(self.mutated('[ "$ENABLED" = "true" ]', '[ "$ENABLED" == "true" ]'), 'byte by byte')
+        self.refused(self.mutated('&& [ "$REF" = "refs/heads/develop" ]', '&& [ "$REF" != "" ]'), 'byte by byte')
+
+    def test_the_candidate_is_pinned_to_the_head_read_on_the_api(self):
+        self.refused(self.mutated('          ref: ${{ steps.head.outputs.sha }}\n          path: candidate\n', '          ref: refs/pull/${{ inputs.pr }}/head\n          path: candidate\n'), 'head observed on the API')
+        self.assertIn('gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha', TEXT)
+
     def test_the_candidate_is_data_and_never_code(self):
         self.refused(self.mutated('          path: candidate\n', '          path: elsewhere\n'), 'exactly trusted and candidate')
-        self.refused(self.mutated('          ref: refs/pull/${{ inputs.pr }}/head\n', '          ref: ${{ inputs.pr }}\n'), 'as data')
+        self.refused(self.mutated('          ref: ${{ steps.head.outputs.sha }}\n          path: candidate\n', '          ref: ${{ inputs.pr }}\n          path: candidate\n'), 'as data')
         self.refused(self.mutated('          ref: ${{ steps.base.outputs.sha }}\n', '          ref: develop\n'), 'as data')
         self.refused(self.mutated('python3 -B trusted/pipeline/scripts/mechanical_update_verify.py', 'python3 -B candidate/pipeline/scripts/mechanical_update_verify.py'), 'candidate folder')
         self.refused(self.mutated('--policy trusted/pipeline/mechanical-update/D19.json', '--policy candidate/pipeline/mechanical-update/D19.json'), 'candidate folder')
         self.refused(self.mutated('          path: trusted\n          persist-credentials: false', '          path: trusted'), 'persist-credentials')
 
     def test_no_aws_no_id_token_no_local_action_no_install(self):
-        for needle in ('id-token', 'role-to-assume', 'uses: ./', 'pip install', 'secrets: inherit', 'setup-python', 'environment:'):
+        for needle in ('id-token', 'role-to-assume', 'uses: ./', 'pip install', 'secrets: inherit', 'setup-python'):
             with self.subTest(needle=needle):
                 self.refused(self.mutated('permissions:\n  contents: read\n\nconcurrency:', f'# {needle}\npermissions:\n  contents: read\n\nconcurrency:'), 'forbidden text')
 
     def test_permissions_are_the_minimum(self):
         self.refused(self.mutated('      checks: read\n', '      checks: read\n      issues: write\n'), 'verify must have')
         self.refused(self.mutated('      checks: read\n', '      checks: write\n'), 'verify must have')
-        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Fetch', '    permissions:\n      contents: read\n      packages: write\n    steps:\n      - name: Fetch'), 'merge must have')
-        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Fetch', '    permissions:\n      contents: read\n      actions: read\n    steps:\n      - name: Fetch'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Confirm', '    permissions:\n      contents: read\n      packages: write\n    steps:\n      - name: Confirm'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Confirm', '    permissions:\n      contents: read\n      actions: read\n    steps:\n      - name: Confirm'), 'merge must have')
         for duplicated in ('      contents: write\n',):
             self.refused(self.mutated('      checks: read\n', '      checks: read\n' + duplicated), 'unreadable')
 
