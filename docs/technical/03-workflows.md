@@ -22,6 +22,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
 | `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
+| `aws-readonly-proof.yml` | `Factory - Prova AWS somente leitura (manual)` | `workflow_dispatch` | `factory-v2-aws-readonly-proof` | sim | não (só leitura; guarda de operações AWS do código) |
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
@@ -552,11 +553,12 @@ guarda a prova (`proof`). Um estágio gravado como `success` que a leitura contr
 
 *O que decide.* Estágio sem run: é despachado, uma vez, pelo mesmo caminho do ciclo novo (mesmas guardas e adaptador, que
 recusa título que já tem run). Run vivo ou não lido: `HOLD`, nunca despacho por cima (`STAGE_IN_FLIGHT`, `STAGE_NOT_READ`).
-Run falho: só reexecutaria se a política da #243 (`cycle_retry_policy`) autorizasse; o efeito vem dos jobs (`classify` do
-adaptador), a causa o runner não sabe nomear (lê conclusões e jobs, não o log), então a política dá `HOLD` e o runner para
-com `RETRY_NOT_AUTHORIZED`, com a classe, o efeito e o motivo no registro. Quando houver uma causa provável (o ponto de
-extensão é `Cycle.failure_code`) e a política disser `RETRY` ou `REMEDIATE`, o runner ainda para (`RETRY_NOT_IMPLEMENTED`):
-reexecutar um estágio é a parte que falta. Nada create-once se repete: o `promote` não é despachado se existir um run com o
+Run falho: a política da #243 (`cycle_retry_policy`) decide pela causa que a API prova (conclusão do run, dos jobs e dos passos:
+`cycle_failure_evidence`), pelo efeito (`classify` do adaptador: `NONE` só com o job de escrita listado e que não começou) e
+pelas tentativas (`retried_runs`). `RETRY` (causa transitória, efeito `NONE`) despacha o mesmo passo de novo, em qualquer estágio
+menos o `promote`; `REMEDIATE` com `RECONCILE` despacha de novo só `register` e `approve` (create-once: o próprio run relê antes de
+escrever); o resto, e toda causa não provada, é `HOLD`: `RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`,
+com a classe, o efeito e o motivo no registro (`decisions`). Nada create-once se repete: o `promote` não é despachado se existir um run com o
 título da Release dele (nem uma promoção da mesma Release com outro título ou janela, `PROMOTE_BY_OTHER_PATH`), nem se um
 despacho anterior dele ficou sem resposta (`PROMOTE_UNSETTLED`); antes de despachá-lo, a retomada confere que build,
 assinaturas, registro, smokes e aprovação estão provados. Um despacho sem resposta que não deixou run só é lido de novo 300 s
@@ -572,7 +574,7 @@ Códigos de `HOLD` da retomada: `RESUME_INPUT`, `_RERUN`, `_EXISTS`, `_LIMIT`, `
 `_PRIOR_IDENTITY`, `_PRIOR_NOT_RESUMABLE`, `_RECORD_MISSING`, `_RECORD_UNREADABLE`, `_RECORD_INVALID`, `_NOT_THE_SAME_CYCLE`,
 `_STAGE_DIVERGED`, `_KEY_MISMATCH`, `_DISPATCH_UNSETTLED`, `_RUNS_NOT_READ`, `_PLAN_MISMATCH`; `STAGE_IN_FLIGHT`,
 `STAGE_NOT_READ`, `STAGE_RUNS_NOT_READ`, `STAGE_RUN_AMBIGUOUS`, `STAGE_RUN_NOT_ADOPTABLE`, `STAGE_RUN_NOT_OF_THE_CYCLE`,
-`RETRY_NOT_AUTHORIZED`, `RETRY_NOT_IMPLEMENTED`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
+`RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`, `BUDGET_HOLD`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
 
 *O que não cobre.* O destino: a retomada lê runs e a evidência deles, nunca o destino; a leitura independente é o estágio que
 o lê. A causa de uma falha (o log). Um run perdido que a listagem já não mostra. O autorizador continua só dizendo sim dentro
