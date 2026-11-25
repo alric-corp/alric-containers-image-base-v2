@@ -18,6 +18,7 @@ from tools.catalog_support.tests import fixture_path, load
 
 REFERENCE = datetime.date(2026, 11, 6)
 FIXTURES = json.loads(Path(fixture_path('lifecycle_responses.json')).read_text())
+D11 = ('go1-27', 'nodejs26', 'python3-15')
 
 
 def public(label='python-3.13'):
@@ -82,13 +83,38 @@ class PublicCaptureTests(unittest.TestCase):
 
     def test_all_verified_units_work_independently_and_java_remains_absent(self):
         captures = [public(k) for k in FIXTURES['public'] if k != 'ausente']
-        names = list(c.MAPPING) + ['java21', 'java25']
+        # The units with a pinned public example; the three of D11 (#211) are checked in the test below.
+        pinned = [name for name in c.MAPPING if name not in D11]
+        self.assertEqual(sorted(capture['unit'] for capture in captures), sorted(pinned))
+        names = pinned + ['java21', 'java25']
         result = c.collect(context(*names), captures, REFERENCE)
         self.assertTrue(result['valid_document'], result['auxiliary'])
         actual = {u['unit']: u['channels'][s.UPSTREAM_SUPPORT]['state'] for u in result['document']['units']}
-        expected = {name: s.UPSTREAM_MAINTAINED for name in c.MAPPING}
+        expected = {name: s.UPSTREAM_MAINTAINED for name in pinned}
         expected.update({'go1-25': s.UPSTREAM_ENDED, 'java21': s.NO_EVIDENCE, 'java25': s.NO_EVIDENCE})
         self.assertEqual(actual, expected)
+
+    def test_the_d11_units_are_mapped_and_a_capture_of_theirs_is_read_not_refused(self):
+        # D11 (#211): go1-27, nodejs26 and python3-15 map to the cycle of their product, at the endpoint that
+        # answered 200 on 2026-11-19. Without a mapping, a capture of theirs was an unmapped, blocking unit.
+        self.assertEqual({name: c.MAPPING[name] for name in D11},
+                         {'go1-27': ('go', '1.27'), 'nodejs26': ('nodejs', '26'), 'python3-15': ('python', '3.15')})
+        self.assertEqual([c.release_url(name) for name in D11], [
+            'https://endoflife.date/api/v1/products/go/releases/1.27/',
+            'https://endoflife.date/api/v1/products/nodejs/releases/26/',
+            'https://endoflife.date/api/v1/products/python/releases/3.15/'])
+        # A synthetic body of the cycle (not a pinned example): the unit is read and concludes like go1-26 does.
+        model = public('go-1.26')
+        capture = synthetic(model, name='1.27')
+        capture.update(unit='go1-27', requested_url=c.release_url('go1-27'), final_url=c.release_url('go1-27'))
+        result = c.collect(context('go1-27'), [capture], REFERENCE)
+        self.assertTrue(result['valid_document'], result['auxiliary'])
+        self.assertEqual(channel(result)['state'], s.UPSTREAM_MAINTAINED)
+        self.assertNotEqual(result['auxiliary']['captures'][0]['classification'], 'unmapped_unit')
+        # No capture, no conclusion: the unit stays without evidence and nothing is fabricated.
+        bare = c.collect(context(*D11), [], REFERENCE)
+        self.assertEqual({u['unit']: u['channels'][s.UPSTREAM_SUPPORT]['state'] for u in bare['document']['units']},
+                         dict.fromkeys(D11, s.NO_EVIDENCE))
 
     def test_secondary_exact_transition_is_not_an_inclusive_declared_end(self):
         result = c.collect(context(), [public()], REFERENCE)

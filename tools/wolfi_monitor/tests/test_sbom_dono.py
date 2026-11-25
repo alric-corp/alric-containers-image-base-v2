@@ -163,5 +163,27 @@ class OwnerFixTest(unittest.TestCase):
                 self.assertEqual(sbom_dono.upstream(text), numbers)
 
 
+class PurlEncodingTest(unittest.TestCase):
+    """P3 of the reviews of #284: ``libstdc%2B%2B`` in a purl is the package ``libstdc++`` of the APKINDEX."""
+
+    def test_the_name_version_and_origin_of_an_apk_are_decoded_and_the_purl_is_kept(self):
+        purl = 'pkg:apk/wolfi/libstdc%2B%2B@14.2.0-r0?arch=x86_64&origin=gcc'
+        documento = sbom([{'SPDXID': 'S', 'name': 'libstdc++', 'versionInfo': '14.2.0-r0', 'externalRefs': [
+            {'referenceType': 'purl', 'referenceLocator': purl}]}])
+        indice = sbom_dono.IndiceSbom(documento)
+        (apk_,) = indice.apks()
+        self.assertEqual((apk_.nome, apk_.versao, apk_.origem, apk_.purl),
+                         ('libstdc++', '14.2.0-r0', 'gcc', 'pkg:apk/wolfi/libstdc%2B%2B@14.2.0-r0'))
+        # the finding of the scanner carries the same encoded purl: the owner is still found by it
+        self.assertEqual(indice.dono(sbom_dono.OS_PKGS, purl).apks, (apk_,))
+        encoded_origin = sbom_dono.IndiceSbom(sbom([{'SPDXID': 'T', 'name': 'x', 'versionInfo': '1', 'externalRefs': [
+            {'referenceType': 'purl', 'referenceLocator': 'pkg:apk/wolfi/x@1?origin=a%2Bb'}]}]))
+        self.assertEqual(encoded_origin.apks()[0].origem, 'a+b')
+
+    def test_a_name_without_encoding_is_unchanged(self):
+        (apk_,) = sbom_dono.IndiceSbom(sbom([apk('A', 'openjdk-21-jre', '21.0.13.0.3-r0', 'openjdk-21')])).apks()
+        self.assertEqual((apk_.nome, apk_.versao, apk_.origem), ('openjdk-21-jre', '21.0.13.0.3-r0', 'openjdk-21'))
+
+
 if __name__ == '__main__':
     unittest.main()

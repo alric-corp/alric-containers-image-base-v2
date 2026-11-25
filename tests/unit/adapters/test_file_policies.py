@@ -283,7 +283,7 @@ class MatrixSTests(unittest.TestCase):
         self.assertFalse(issubclass(PolicyConfigurationError, PortError))
         self.assertEqual(PolicyConfigurationError.__bases__, (Exception,))
         with self.assertRaises(PolicyConfigurationError) as caught:
-            decode_promotion(DEV_FILE, DEV, DEV_DOCUMENT.replace(b'"go1-26"', b'"go1-27"', 1))
+            decode_promotion(DEV_FILE, DEV, DEV_DOCUMENT.replace(b'"go1-26"', b'"go1-24"', 1))
         error = caught.exception
         self.assertEqual((error.code, error.name, error.field), (C.UNKNOWN_UNIT, DEV_FILE, '/units/0/unit'))
         self.assertIsInstance(error.__cause__, IdentityError)

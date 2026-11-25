@@ -151,18 +151,22 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertNotIn('vars', TEXT.replace('variables', ''))
         for argument in ('--mode "$DISPATCH_MODE"', '--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"',
                          '--expected-interval-minutes "$DISPATCH_INTERVAL"', '--deadline-seconds 600',
-                         '--workflows "$GITHUB_WORKSPACE/.github/workflows"', '--root "$GITHUB_WORKSPACE"'):
+                         '--workflows "$GITHUB_WORKSPACE/.github/workflows"', '--root "$GITHUB_WORKSPACE"',
+                         '--origins "$GITHUB_WORKSPACE/pipeline/route-origins.json"'):
             self.assertIn(argument, code)
         self.assertNotRegex(code, r'\bgh\b|curl|dispatch(es)?\b.*api')
 
     def test_the_evaluate_step_passes_no_limit_so_a_scheduled_run_takes_the_declared_defaults(self):
         run = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Evaluate the schedule')['run']
         options = sorted(re.findall(r'(--[a-z-]+)', run))
-        self.assertEqual(options, ['--cli', '--deadline-seconds', '--expected-interval-minutes', '--mode', '--out-dir', '--root',
+        # --origins is the one declaration of the commit (D42, #239): the evaluator refuses a scheduled run that reads another
+        self.assertEqual(options, ['--cli', '--deadline-seconds', '--expected-interval-minutes', '--mode', '--origins', '--out-dir', '--root',
                                    '--sha', '--units', '--workflows'])
         for limit in ('--max-units', '--max-requests', '--max-cycle-runs-per-day', '--window-hours', '--max-in-flight-minutes',
-                      '--max-baseline-age-days', '--max-active-units', '--origins'):
+                      '--max-baseline-age-days', '--max-active-units'):
             self.assertNotIn(limit, run)
+        self.assertEqual(len(re.findall(r'--origins "\$GITHUB_WORKSPACE/pipeline/route-origins\.json"', run)), 1)
+        self.assertNotIn('inputs.', run)           # the declaration is no input: neither a dispatch nor a schedule picks the file
 
     def test_the_token_is_in_the_evaluate_step_only_and_the_evaluator_runs_isolated(self):
         doc = load(TEXT)

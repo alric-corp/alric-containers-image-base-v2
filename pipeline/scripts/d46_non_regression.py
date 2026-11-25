@@ -1,0 +1,1282 @@
+#!/usr/bin/env python3
+"""D46 non-regression evidence of a Node.js unit: capture, cut, recalculate, verify (#255).
+
+D46 (OWNER_DECISION 7030960347, broad reading confirmed by D59 §5, 7131656216): "Uma unidade só troca para
+a rota se a versão da rota trouxer todas as correções de CVE que o pacote do Wolfi em uso já tem." The Wolfi
+side is the unit's Wolfi package and the system packages the switch removes from the image (README of the
+unit, "O que muda na imagem"): the official binary embeds those libraries instead.
+
+Modes:
+
+  capturar REPO_ROOT OUT_DIR [--unit U] [--version X.Y.Z]
+      The only mode that uses the network. GETs the official sources with the collector of #215
+      (tools/wolfi_monitor/fetch.Collector: https only, every redirect checked, start and end instant and the
+      SHA-256 of each body in coleta.json); hosts are widened, for this process only, to the official sources
+      below. The version comes from the unit's PINS, never from this file.
+  recortar CAPTURE_DIR REPO_ROOT OUT_DIR [--unit U]
+      Offline. Checks the capture (coleta.json, every body against its SHA-256, no future instant), checks each
+      APKINDEX signature against the pinned Wolfi key (tools/wolfi_monitor/apkindex.verify) and cuts what the
+      decision needs into OUT_DIR, with ORIGENS.json (URL, redirects, capture instants, SHA-256 of each
+      original, signature record) and MANIFEST (sha256sum format, every file).
+  recalcular SOURCES_DIR REPO_ROOT [--unit U]
+      Offline. Print non-regression.json (schema 2 of the generator #255) recalculated from the sources.
+  verificar SOURCES_DIR REPO_ROOT EVIDENCE [--unit U] [--originais CAPTURE_DIR]
+      Offline. Check the sources, recalculate and compare bytes with EVIDENCE. With --originais, also check
+      that every cut matches its preserved original and verify the APKINDEX signatures again.
+  decisoes SOURCES_DIR REPO_ROOT [--unit U]
+      Offline. Print the decision of every Wolfi fix, with its basis.
+  frescor SOURCES_DIR CAPTURE_DIR [--unit U]
+      Offline. Freshness rule: the evidence holds only while the signed APKINDEX entries (version and C:) and the
+      secdb fixes of the closure are the ones it pins. A newer capture with any difference: RESULT STALE, exit 1,
+      and the evidence must be recalculated before any automatic use.
+
+Every mode prints one RESULT line: PASS, FAIL <reason> or STALE.
+
+Decision of each fix the Wolfi side has (secdb version other than "0"), algorithm version 2:
+  FIXED_IN_OFFICIAL  every applicable source decides "fixed": the CNA states (CVE 5 semantics, as
+                     node_gate.primary_version_proof: matched rules or the default, all equal and none unknown)
+                     put the embedded version unaffected; or, for a component the Node security releases
+                     patched, the Node advisory's patched range holds the route's Node version; or the post-fix
+                     code of the fix commit is in every compiled copy (zlib);
+  NOT_COMPILED       the vulnerable file is in no build list of the copy (parsed, not searched as text);
+  REGRESSION         a compiled copy has the pre-fix code, or the CNA states put the embedded version affected,
+                     or the Node advisory does not cover the route's version;
+  UNDETERMINED       anything else: ambiguous or unknown CNA states, a version that cannot be ordered, a Wolfi
+                     fix newer than the route's version on the same release line, sources that disagree, code
+                     neither before nor after the fix. It never counts as fixed: unfixed_known_cves, HOLD.
+Wolfi entries under version "0" (declared not affected) are not fixes.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+from datetime import datetime, timezone
+import base64
+import hashlib
+import io
+import json
+import os
+import posixpath
+from pathlib import Path
+import re
+import shlex
+import stat
+import sys
+import tokenize
+from urllib.parse import urlsplit
+
+ALGORITHM = {"name": "d46_non_regression", "version": "2"}
+WOLFI_ARCHES = ("x86_64", "aarch64")
+SUBJECT_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
+WOLFI_KEY = "pipeline/melange/keys/wolfi-signing.rsa.pub"
+WOLFI_KEY_RECORD = "pipeline/melange/keys/wolfi-signing-key.json"
+# Policy per unit (structural: changes only by reviewed PR). No release version is written here.
+UNITS = {
+    "nodejs24": {
+        "release_dir": "pipeline/release/nodejs24",
+        "assessment": "pipeline/release/nodejs24/coverage/assessment.json",
+        "node_line": "24",
+        # The Wolfi packages that leave the image when the unit switches (README of the unit, 2026-11-19).
+        "closure": (
+            "nodejs-24", "openssl-4.0-libcrypto", "openssl-4.0-libssl", "openssl-provider-legacy-allowed",
+            "libicu79", "icu79-data-full", "libbrotlicommon1", "libbrotlidec1", "libbrotlienc1", "c-ares",
+            "libnghttp2-14", "libuv", "zlib",
+        ),
+        "node_origin": "nodejs-24",
+    },
+}
+# Wolfi origin -> (CNA product names, process.versions key of the official binary; None = Node itself).
+EMBEDDED = {
+    "openssl-4.0": (("OpenSSL",), "openssl"),
+    "brotli": (("Brotli",), "brotli"),
+    "c-ares": (("c-ares",), "ares"),
+    "libuv": (("libuv",), "uv"),
+    "nghttp2": (("nghttp2",), "nghttp2"),
+    "icu": (("ICU", "icu4c"), "icu"),
+    "zlib": (("zlib",), "zlib"),
+}
+# zlib is embedded twice: decide from the source of the tag. "gyp"/"gyp_target" name the build list of each copy
+# (the GN list of deps/zlib is read through Node's GN-scraper, emulated below and pinned to its source); "linked"
+# marks the copy that process.versions.zlib of the official binary must name.
+ZLIB_COPIES = {
+    "deps/zlib": {"header": "deps/zlib/zlib.h", "gyp": "deps/zlib/zlib.gyp", "gn": "deps/zlib/BUILD.gn",
+                  "gyp_target": "zlib", "linked": True, "prefixes": ("<(ZLIB_ROOT)/", "./"), "relative_in_copy": True},
+    "deps/v8/third_party/zlib": {"header": "deps/v8/third_party/zlib/zlib.h", "gyp": "tools/v8_gypfiles/v8.gyp",
+                                 "gyp_target": "v8_zlib", "linked": False,
+                                 "prefixes": ("<(V8_ROOT)/third_party/zlib/",), "relative_in_copy": False},
+}
+GN_SCRAPER = "tools/v8_gypfiles/GN-scraper.py"
+GN_SCRAPER_LINES = (  # the two lines of Node's GN-scraper that _gn_sources emulates; any change: UNDETERMINED
+    r"""PLAIN_SOURCE_RE = re.compile(r'\s*"([^/$].+)"\s*')""",
+    r"""scraper_re = re.compile(pattern + r'\[([^\]]+)', re.DOTALL)""",
+)
+_PLAIN_SOURCE_RE = re.compile(r'\s*"([^/$].+)"\s*')
+ZLIB_SOURCE_FIXES = {  # CVE -> (file, recognition, upstream reference)
+    "CVE-2026-85091": ("gzwrite.c", ("patch", "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch"),
+                       "madler/zlib df84af25dc1942490e1d1c899a07619152a46148"),
+    "CVE-2026-27171": ("crc32.c", ("guard", "crc32_combine_gen64", "if ( len2 < 0 ) return 0 ;"),
+                       "madler/zlib v1.3.2: crc32_combine_gen64 returns 0 for len2 < 0"),
+}
+ZLIB_VERSION_FIXES = {  # older zlib CVEs: upstream release with the fix, file that carries the code
+    "CVE-2018-25032": ("1.2.12", "deflate.c"),
+    "CVE-2022-37434": ("1.2.13", "inflate.c"),
+    "CVE-2023-45853": ("1.3.1", "contrib/minizip/zip.c"),
+}
+NODE_SOURCES = (
+    "deps/zlib/zlib.h", "deps/zlib/zlib.gyp", "deps/zlib/BUILD.gn", "deps/zlib/gzwrite.c", "deps/zlib/crc32.c",
+    "deps/v8/third_party/zlib/zlib.h", "tools/v8_gypfiles/v8.gyp", "deps/v8/third_party/zlib/gzwrite.c",
+    "deps/v8/third_party/zlib/crc32.c", GN_SCRAPER,
+)
+CAPTURE_HOSTS = frozenset({"cveawg.mitre.org", "api.osv.dev", "raw.githubusercontent.com",
+                           "patch-diff.githubusercontent.com"})
+# Where every source of the evidence comes from (the requested URL; redirects are recorded in ORIGENS.json).
+SOURCE_HOSTS = frozenset({"packages.wolfi.dev", "cveawg.mitre.org", "api.osv.dev", "api.github.com",
+                          "raw.githubusercontent.com", "github.com"})
+
+_CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
+_NUM_RE = re.compile(r"\A[0-9]+(\.[0-9]+)*\Z")
+_INSTANT_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z\Z")
+
+
+class EvidenceError(Exception):
+    """The sources or the capture are missing, altered, ambiguous or from the future."""
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def dump(doc) -> bytes:
+    return (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+
+
+def num(version: str):
+    """Numeric version tuple, or None when the version cannot be ordered (never guessed)."""
+    return tuple(int(p) for p in version.split(".")) if isinstance(version, str) and _NUM_RE.fullmatch(version) else None
+
+
+def instant(text: str, what: str) -> datetime:
+    if not isinstance(text, str) or not _INSTANT_RE.fullmatch(text):
+        raise EvidenceError(f"{what}: '{text}' is not a UTC instant")
+    value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if value > datetime.now(timezone.utc):
+        raise EvidenceError(f"{what}: {text} is in the future")
+    return value
+
+
+def unit_policy(unit: str) -> dict:
+    if unit not in UNITS:
+        raise EvidenceError(f"no D46 policy for unit '{unit}'")
+    return UNITS[unit]
+
+
+def release_version(repo: Path, unit: str, version: str | None) -> str:
+    """The release of the unit, from its PINS (the newest vX.Y.Z directory, or the one asked)."""
+    base = repo / unit_policy(unit)["release_dir"]
+    names = sorted((num(p.name[1:]), p.name[1:]) for p in base.iterdir()
+                   if p.is_dir() and not p.is_symlink() and p.name.startswith("v") and num(p.name[1:]))
+    if version is None:
+        if not names:
+            raise EvidenceError(f"no release directory in {base}")
+        version = names[-1][1]
+    pins = (base / f"v{version}" / "PINS").read_text()
+    declared = re.findall(r"^version (\S+)$", pins, re.M)
+    if declared != [version]:
+        raise EvidenceError(f"PINS of v{version} declares {declared}")
+    return version
+
+
+def release_inputs(repo: Path, unit: str, version: str) -> tuple[dict, dict]:
+    policy = unit_policy(unit)
+    pins = (repo / policy["release_dir"] / f"v{version}" / "PINS").read_text()
+    binaries = {f[1]: f[2] for f in (l.split() for l in pins.splitlines()) if f and f[0] == "binary"}
+    subjects = {arch: binaries[melange] for arch, melange in SUBJECT_ARCH.items()}
+    assessment = json.loads((repo / policy["assessment"]).read_text())
+    if {s["architecture"]: s["node_sha256"] for s in assessment["subjects"]} != subjects:
+        raise EvidenceError("the coverage assessment is not bound to the bin/node of PINS")
+    inventories = {s["architecture"]: s["inventory"] for s in assessment["subjects"]}
+    if inventories["amd64"] != inventories["arm64"]:
+        raise EvidenceError("the embedded inventory differs between architectures")
+    return subjects, inventories["amd64"]
+
+
+# ---------------------------------------------------------------------------------------------- capture
+
+def _wolfi_selection(repo: Path, raw: dict[str, bytes], closure: tuple[str, ...]) -> tuple[dict, dict]:
+    """Signature check of each APKINDEX and the newest closure block per architecture."""
+    sys.path.insert(0, str(repo))
+    from tools.wolfi_monitor import apkindex  # noqa: E402  (#215: signed APKINDEX)
+
+    key_bytes = (repo / WOLFI_KEY).read_bytes()
+    if sha256(key_bytes) != json.loads((repo / WOLFI_KEY_RECORD).read_text())["expected_sha256"]:
+        raise EvidenceError("the pinned Wolfi key differs from its record")
+    signatures, selected = {}, {}
+    for arch in WOLFI_ARCHES:
+        parsed = apkindex.read(raw[arch])
+        check = apkindex.verify(raw[arch], parsed, key_bytes.decode())
+        if not check["verified"]:
+            raise EvidenceError(f"APKINDEX {arch}: {check['reason']}")
+        signatures[arch] = {"verified": True, "entry": check["entry"], "algorithm": check["algorithm"],
+                            "key": WOLFI_KEY, "key_sha256": sha256(key_bytes),
+                            "signature_b64": base64.b64encode(parsed["signature"]["bytes"]).decode(),
+                            "signed_part_sha256": sha256(raw[arch][parsed["signed_offset"]:])}
+        blocks: dict[str, list[str]] = {}
+        for block in re.split(r"\n\s*\n", parsed["apkindex"]):
+            fields = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
+            if fields.get("P") in closure:
+                blocks.setdefault(fields["P"], []).append(block.strip("\n") + "\n")
+        for name in closure:
+            if name not in blocks:
+                raise EvidenceError(f"APKINDEX {arch} has no {name}")
+            keyed = [(apk_key(re.search(r"^V:(.*)$", b, re.M).group(1)), b) for b in blocks[name]]
+            if any(key is None for key, _ in keyed):
+                raise EvidenceError(f"APKINDEX {arch}: a version of {name} cannot be ordered")
+            keys = [key for key, _ in keyed]
+            if len(set(keys)) != len(keys):
+                raise EvidenceError(f"APKINDEX {arch}: {name} has two entries of the same version")
+            selected.setdefault(arch, []).append(max(keyed)[1])
+    return signatures, selected
+
+
+_APK_VERSION_RE = re.compile(r"\A([0-9]+(?:\.[0-9]+)*)([a-z]?)((?:_(?:alpha|beta|pre|rc|cvs|svn|git|hg|p)[0-9]*)*)-r([0-9]+)\Z")
+_APK_SUFFIX = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "cvs": 1, "svn": 2, "git": 3, "hg": 4, "p": 5}
+
+
+def apk_key(version: str):
+    """Ordering of apk versions (apk-tools: numbers, letter, _suffix with its weight, -rN), or None."""
+    match = _APK_VERSION_RE.fullmatch(version)
+    if not match:
+        return None
+    suffixes = tuple((_APK_SUFFIX[s.rstrip("0123456789")], int(s[len(s.rstrip("0123456789")):] or 0))
+                     for s in match.group(3).split("_")[1:])
+    return (tuple(int(n) for n in match.group(1).split(".")), match.group(2), suffixes + ((0, 0),), int(match.group(4)))
+
+
+def _gh_reader(ident: str) -> bytes | None:
+    import shutil
+    import subprocess
+    if shutil.which("gh") is None:
+        return None
+    proc = subprocess.run(["gh", "api", f"/advisories/{ident}"], capture_output=True, timeout=60, check=False)
+    return proc.stdout if proc.returncode == 0 and proc.stdout else None
+
+
+def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_gh_reader) -> None:
+    sys.path.insert(0, str(repo))
+    from tools.wolfi_monitor import fetch  # noqa: E402  (#215: the GET-only collector)
+
+    policy = unit_policy(unit)
+    version = release_version(repo, unit, version)
+    previous = fetch.ALLOWED_HOSTS
+    fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS  # this process only; the collector checks every hop
+    try:
+        collector = fetch.Collector(str(out))
+
+        def get(label: str, kind: str, url: str) -> bytes:
+            record, body = collector.get(label, kind, url)
+            if body is None:
+                raise EvidenceError(f"{url}: {record.get('outcome')} {record.get('error', '')}")
+            return body
+
+        raw = {arch: get(f"apkindex-{arch}", "apkindex", f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz")
+               for arch in WOLFI_ARCHES}
+        _, selected = _wolfi_selection(repo, raw, policy["closure"])
+        origins = {re.search(r"^o:(.*)$", b, re.M).group(1) for blocks in selected.values() for b in blocks}
+        secdb = json.loads(get("secdb", "secdb", "https://packages.wolfi.dev/os/security.json"))
+        identifiers = {i for p in secdb["packages"] if p["pkg"]["name"] in origins
+                       for ids in (p["pkg"].get("secfixes") or {}).values() for i in ids}
+        cves = {i for i in identifiers if _CVE_RE.fullmatch(i)}
+        for ident in sorted(identifiers - cves):
+            # A missing record is kept in coleta.json; the cut resolves it through another record's aliases or fails.
+            _, body = collector.get(f"osv-{ident.lower()}", "osv", f"https://api.osv.dev/v1/vulns/{ident}")
+            if body is None and ident.startswith("GHSA-"):
+                _, body = collector.get(f"ghsa-{ident.lower()}", "ghsa", f"https://api.github.com/advisories/{ident}")
+            if body is None and ident.startswith("GHSA-") and gh_reader is not None:
+                # Unauthenticated reads of api.github.com are rate-limited: an authenticated, read-only copy
+                # (gh api) is registered as a declared copy, never as observed by the collector.
+                body = gh_reader(ident)
+                if body is not None:
+                    copy = Path(out) / f".gh-{ident}.json"
+                    copy.write_bytes(body)
+                    collector.add_declared(f"ghsa-gh-{ident.lower()}", "ghsa", str(copy),
+                                           f"https://api.github.com/advisories/{ident}", fetch.iso(fetch.utc_now()),
+                                           sha256(body), {"reader": "gh api (authenticated, read-only)"})
+                    copy.unlink()
+            if body is not None:
+                cves |= alias_cves(json.loads(body))
+        for cve in sorted(cves):
+            get(f"cve-{cve.lower()}", "cna", f"https://cveawg.mitre.org/api/cve/{cve}")
+        get("node-security-wg-core", "node-advisories",
+            "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json")
+        for rel in NODE_SOURCES:
+            get("node-src-" + rel.replace("/", "_").lower(), "node-source",
+                f"https://raw.githubusercontent.com/nodejs/node/v{version}/{rel}")
+        for cve, (_, how, _) in ZLIB_SOURCE_FIXES.items():
+            if how[0] == "patch":
+                commit = how[1].rsplit("/", 1)[1].removesuffix(".patch")
+                get(f"zlib-{commit}", "fix-commit", f"https://github.com/madler/zlib/commit/{commit}.patch")
+        collector.save({"unit": unit, "release": version, "algorithm": ALGORITHM})
+    finally:
+        fetch.ALLOWED_HOSTS = previous
+
+
+class Capture:
+    """A capture of the collector, checked before any read: coleta.json, bodies, instants."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.doc = json.loads((root / "coleta.json").read_text())
+        self.by_label = {}
+        for record in self.doc.get("records", []):
+            if record.get("outcome") == "declared":
+                record = {**record, "started_at": record["obtained_at_declared"],
+                          "finished_at": record["obtained_at_declared"], "declared": True}
+                instant(record["registered_at"], f"{record['label']} registered_at")
+            elif record.get("outcome") != "ok" or record.get("status") != 200:
+                continue
+            started = instant(record["started_at"], f"{record['label']} started_at")
+            finished = instant(record["finished_at"], f"{record['label']} finished_at")
+            if finished < started:
+                raise EvidenceError(f"{record['label']}: finished before it started")
+            body = self._read(record["file"])
+            if sha256(body) != record["sha256"]:
+                raise EvidenceError(f"{record['label']}: body differs from coleta.json")
+            self.by_label[record["label"]] = record
+
+    def _read(self, rel: str) -> bytes:
+        path = self.root / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(self.root.resolve()):
+            raise EvidenceError(f"{rel} is not a regular file of the capture")
+        return path.read_bytes()
+
+    def body(self, label: str) -> bytes:
+        if label not in self.by_label:
+            raise EvidenceError(f"the capture has no successful '{label}'")
+        return self._read(self.by_label[label]["file"])
+
+    def origin(self, label: str, cut: str) -> dict:
+        record = self.by_label[label]
+        return {"url": record["url"], "final_url": record.get("final_url"), "redirects": record.get("redirects", []),
+                "started_at": record["started_at"], "captured_at": record["finished_at"],
+                "original_sha256": record["sha256"], "cut": cut,
+                **({"declared_copy": record["meta"].get("reader")} if record.get("declared") else {})}
+
+
+def recortar(capture_dir: Path, repo: Path, out: Path, unit: str) -> None:
+    policy = unit_policy(unit)
+    capture = Capture(capture_dir)
+    version = capture.doc.get("unit") == unit and capture.doc.get("release") or None
+    if not version or release_version(repo, unit, version) != version:
+        raise EvidenceError("the capture does not name this unit and a release of its PINS")
+    out.mkdir(parents=True, exist_ok=False)
+    origins: dict[str, dict] = {}
+
+    def put(rel: str, data: bytes, label: str, cut: str, extra: dict | None = None) -> None:
+        target = out / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        origins[rel] = {**capture.origin(label, cut), **(extra or {})}
+
+    raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
+    signatures, selected = _wolfi_selection(repo, raw, policy["closure"])
+    for arch in WOLFI_ARCHES:
+        put(f"wolfi/apkindex-{arch}.txt", "\n".join(selected[arch]).encode(), f"apkindex-{arch}",
+            "the newest block of each closure package", {"signature": signatures[arch]})
+    wanted = {re.search(r"^o:(.*)$", b, re.M).group(1) for blocks in selected.values() for b in blocks}
+    secdb = json.loads(capture.body("secdb"))
+    closure_secdb = {p["pkg"]["name"]: p["pkg"].get("secfixes") or {} for p in secdb["packages"]
+                     if p["pkg"]["name"] in wanted}
+    put("wolfi/secdb-closure.json", dump(closure_secdb), "secdb", "the secfixes of the closure origins")
+    identifiers = {i for fixes in closure_secdb.values() for ids in fixes.values() for i in ids}
+    cves = {i for i in identifiers if _CVE_RE.fullmatch(i)}
+    records: dict[str, dict] = {}
+    for ident in sorted(identifiers - cves):
+        for folder, label in (("osv", f"osv-{ident.lower()}"), ("ghsa", f"ghsa-{ident.lower()}"),
+                              ("ghsa", f"ghsa-gh-{ident.lower()}")):
+            if label in capture.by_label:
+                body = capture.body(label)
+                put(f"{folder}/{ident}.json", body, label, "full record")
+                records[f"{folder}/{ident}.json"] = json.loads(body)
+                break
+    resolved = alias_map(records.values())
+    # Only fixes need a CVE: identifiers under version "0" (declared not affected) may stay unresolved.
+    fix_identifiers = {i for fixes in closure_secdb.values() for v, ids in fixes.items() if v != "0" for i in ids}
+    unresolved = sorted(i for i in fix_identifiers - cves if i not in resolved)
+    if unresolved:
+        raise EvidenceError(f"fix identifiers without a single CVE in any captured record: {unresolved}")
+    cves |= {resolved[i] for i in identifiers - cves if i in resolved}
+    for cve in sorted(cves):
+        label = f"cve-{cve.lower()}"
+        body = capture.body(label)
+        record = json.loads(body)
+        if record.get("cveMetadata", {}).get("cveId") != cve:
+            raise EvidenceError(f"{label} is not the record of {cve}")
+        published = record["cveMetadata"].get("datePublished")
+        if published and published.replace("Z", "")[:19] > capture.by_label[label]["finished_at"][:19]:
+            raise EvidenceError(f"{cve} published after its capture")
+        put(f"cna/{cve}.json", body, label, "full CVE 5 record")
+    core = json.loads(capture.body("node-security-wg-core"))
+    put("nodejs/security-wg-core.json", dump({k: v for k, v in core.items() if set(v.get("cve", [])) & cves}),
+        "node-security-wg-core", "the entries that name a CVE of the closure")
+    for rel in NODE_SOURCES:
+        label = "node-src-" + rel.replace("/", "_").lower()
+        put(f"node-v{version}/{rel}", capture.body(label), label, "full file")
+    for cve, (_, how, _) in ZLIB_SOURCE_FIXES.items():
+        if how[0] == "patch":
+            commit = how[1].rsplit("/", 1)[1].removesuffix(".patch")
+            put(how[1], capture.body(f"zlib-{commit}"), f"zlib-{commit}", "full file")
+    (out / "ORIGENS.json").write_bytes(dump({"unit": unit, "release": version, "files": origins}))
+    write_manifest(out)
+
+
+def alias_cves(doc: dict) -> set[str]:
+    """CVE identifiers an OSV record (id, aliases) or a GitHub advisory (cve_id, identifiers) names."""
+    names = [doc.get("id"), doc.get("cve_id")] + list(doc.get("aliases") or [])
+    names += [i.get("value") for i in doc.get("identifiers") or [] if isinstance(i, dict)]
+    return {n for n in names if isinstance(n, str) and _CVE_RE.fullmatch(n)}
+
+
+def alias_map(records) -> dict[str, str]:
+    """Identifier -> CVE, from every name each record carries (its own id and its aliases). A record with two
+    CVEs, or two records that disagree, leave the identifier unresolved."""
+    found: dict[str, set[str]] = {}
+    for doc in records:
+        cves = alias_cves(doc)
+        names = [doc.get("id"), doc.get("ghsa_id")] + list(doc.get("aliases") or [])
+        names += [i.get("value") for i in doc.get("identifiers") or [] if isinstance(i, dict)]
+        for name in names:
+            if isinstance(name, str) and not _CVE_RE.fullmatch(name):
+                found.setdefault(name, set()).update(cves)
+    return {name: next(iter(cves)) for name, cves in found.items() if len(cves) == 1}
+
+
+def write_manifest(sources: Path) -> None:
+    lines = [f"{sha256(p.read_bytes())}  {p.relative_to(sources).as_posix()}\n"
+             for p in sorted(sources.rglob("*")) if p.is_file() and p.relative_to(sources).as_posix() != "MANIFEST"]
+    (sources / "MANIFEST").write_text("".join(lines))
+
+
+# ---------------------------------------------------------------------------------------------- sources
+
+class Sources:
+    """The cut sources, checked before any read: real directory, MANIFEST at its root, no link anywhere,
+    every file listed with its digest, every capture instant a past UTC instant."""
+
+    def __init__(self, root: Path) -> None:
+        if root.is_symlink() or not root.is_dir():
+            raise EvidenceError(f"{root} is not a real directory")
+        self.root = root
+        manifest_path = root / "MANIFEST"
+        info = os.lstat(manifest_path)
+        if not stat.S_ISREG(info.st_mode):
+            raise EvidenceError("MANIFEST is not a regular file at the root of the sources")
+        manifest = manifest_path.read_bytes()
+        self.manifest_sha256 = sha256(manifest)
+        listed: dict[str, str] = {}
+        for line in manifest.decode().splitlines():
+            digest, _, rel = line.partition("  ")
+            if (not re.fullmatch(r"[0-9a-f]{64}", digest) or not rel or rel in listed or rel == "MANIFEST"
+                    or rel.startswith("/") or any(p in ("", ".", "..") for p in rel.split("/"))):
+                raise EvidenceError(f"malformed MANIFEST line: {line!r}")
+            listed[rel] = digest
+        present = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in dirnames + filenames:
+                path = Path(dirpath) / name
+                rel = path.relative_to(root).as_posix()
+                mode = os.lstat(path).st_mode
+                if stat.S_ISLNK(mode):
+                    raise EvidenceError(f"{rel} is a symbolic link")
+                if stat.S_ISREG(mode) and rel != "MANIFEST":
+                    present.add(rel)
+                elif not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+                    raise EvidenceError(f"{rel} is not a regular file")
+        if present != set(listed):
+            raise EvidenceError(f"files and MANIFEST differ: {sorted(present ^ set(listed))}")
+        for rel, digest in listed.items():
+            if sha256((root / rel).read_bytes()) != digest:
+                raise EvidenceError(f"{rel} differs from MANIFEST")
+        self.origins = self.json("ORIGENS.json")
+        for rel, origin in self.origins.get("files", {}).items():
+            if rel not in listed:
+                raise EvidenceError(f"ORIGENS.json names {rel}, which is not a source")
+            url = urlsplit(origin.get("url") or "")
+            if url.scheme != "https" or url.hostname not in SOURCE_HOSTS:
+                raise EvidenceError(f"{rel}: origin {origin.get('url')} is not an official https source")
+            if instant(origin.get("started_at"), f"{rel} started_at") > instant(origin.get("captured_at"), f"{rel} captured_at"):
+                raise EvidenceError(f"{rel}: captured before the request started")
+            if not re.fullmatch(r"[0-9a-f]{64}", str(origin.get("original_sha256"))):
+                raise EvidenceError(f"{rel}: no SHA-256 of the original")
+            if str(origin.get("cut")).startswith("full") and listed[rel] != origin["original_sha256"]:
+                raise EvidenceError(f"{rel}: a full copy that differs from its original")
+        missing = set(listed) - set(self.origins.get("files", {})) - {"ORIGENS.json"}
+        if missing:
+            raise EvidenceError(f"sources without an origin: {sorted(missing)}")
+
+    def bytes(self, rel: str) -> bytes:
+        return (self.root / rel).read_bytes()
+
+    def json(self, rel: str):
+        return json.loads(self.bytes(rel))
+
+    def text(self, rel: str) -> str:
+        return self.bytes(rel).decode()
+
+    def has(self, rel: str) -> bool:
+        return (self.root / rel).is_file()
+
+
+# ---------------------------------------------------------------------------------------------- decisions
+
+_BOUND_RE = re.compile(r"\A([0-9]+(?:\.[0-9]+)*)([a-z]*)\Z")
+_COMPARATOR_RE = re.compile(r"\A(<=|>=|<|>|=)\s*(\S+)\Z")
+
+
+def compare(observed: tuple, bound: str) -> int | None:
+    """-1, 0 or 1 for the observed numeric version against a bound; None when it cannot be decided. A bound with
+    a letter suffix (OpenSSL 1.1.1zh) is decided only when its numeric prefix differs from the observed version."""
+    match = _BOUND_RE.fullmatch(bound) if isinstance(bound, str) else None
+    if match is None:
+        return None
+    prefix = tuple(int(x) for x in match.group(1).split("."))
+    width = max(len(prefix), len(observed))
+    a, b = observed + (0,) * (width - len(observed)), prefix + (0,) * (width - len(prefix))
+    if match.group(2) and a == b:
+        return None
+    return (a > b) - (a < b)
+
+
+def _rule_applies(rule: dict, observed: tuple, version: str) -> bool | None:
+    start, end = rule.get("version"), rule.get("lessThan", rule.get("lessThanOrEqual"))
+    if "lessThan" in rule and "lessThanOrEqual" in rule:
+        return None
+    if end is None:
+        if not isinstance(start, str):
+            return None
+        parts = [p.strip() for p in start.split(",")]
+        comparators = [_COMPARATOR_RE.fullmatch(p) for p in parts]
+        if all(comparators):  # GitHub CNA style: "< 1.19.1", ">= 1.45.0, < 1.48.0"
+            results = []
+            for m in comparators:
+                c = compare(observed, m.group(2))
+                if c is None:
+                    return None
+                results.append({"<": c < 0, "<=": c <= 0, ">": c > 0, ">=": c >= 0, "=": c == 0}[m.group(1)])
+            return all(results)
+        c = compare(observed, start)
+        return None if c is None else c == 0
+    if isinstance(end, str) and re.fullmatch(r"[0-9]+\.\*", end):  # "N.*": the whole line N
+        return version.split(".")[0] == end[:-2]
+    low = 1 if start in ("0", None) else compare(observed, start)
+    high = compare(observed, end)
+    if low is None or high is None:
+        return None
+    return low >= 0 and (high < 0 if "lessThan" in rule else high <= 0)
+
+
+_CNA_IDENTITY_KEYS = {"vendor", "product", "packageName", "collectionURL", "packageURL", "repo", "cpes",
+                      "defaultStatus", "versions"}
+
+
+def cna_state(record: dict | None, products: tuple[str, ...], version: str) -> tuple[bool | None, str, str]:
+    """CVE 5 states of the embedded version, as node_gate.primary_version_proof: (state, basis, kind).
+
+    state True affected, False unaffected, None undecided. The matched rules of every entry of the product
+    decide (or, when none matches, its defaultStatus), and they must agree. kind says what the state rests on:
+      "rule"      a matched version rule;
+      "default"   only the defaultStatus;
+      "silent"    no record, no entry for the product, or no matched rule and no defaultStatus: another
+                  source may decide;
+      "ambiguous" an unknown status, states that disagree, a rule or a version that cannot be ordered, an
+                  entry without rules or with platform/module conditions: nothing may decide "fixed"."""
+    if record is None:
+        return None, "no CNA record", "silent"
+    meta = record.get("cveMetadata", {})
+    if meta.get("state") != "PUBLISHED":
+        return None, f"CNA record state {meta.get('state')}", "ambiguous"
+    assigner = meta.get("assignerShortName")
+    observed = num(version)
+    if observed is None:
+        return None, f"embedded version {version} cannot be ordered", "ambiguous"
+    entries = [e for e in record.get("containers", {}).get("cna", {}).get("affected", [])
+               if {e.get("product"), e.get("packageName")} & set(products)]
+    if not entries:
+        return None, f"CNA {assigner}: no product {list(products)}", "silent"
+    states: list[tuple[str, str]] = []
+    for entry in entries:
+        rules = entry.get("versions")
+        if set(entry) - _CNA_IDENTITY_KEYS:
+            return None, f"CNA {assigner}: conditions {sorted(set(entry) - _CNA_IDENTITY_KEYS)}", "ambiguous"
+        if not isinstance(rules, list) or not rules:
+            return None, f"CNA {assigner}: product without version rules", "ambiguous"
+        matched = []
+        for rule in rules:
+            status = rule.get("status")
+            if status not in ("affected", "unaffected", "unknown"):
+                return None, f"CNA {assigner}: rule status {status}", "ambiguous"
+            if "changes" in rule:  # status changes inside the range: not read by this tool
+                return None, f"CNA {assigner}: rule with changes", "ambiguous"
+            applies = _rule_applies(rule, observed, version)
+            if applies is None:
+                bound = rule.get("lessThan", rule.get("lessThanOrEqual"))
+                return None, f"CNA {assigner}: rule {rule.get('version')}..{bound} cannot be ordered against {version}", "ambiguous"
+            if applies:
+                matched.append((status, "rule"))
+        if matched:
+            states.extend(matched)
+        elif "defaultStatus" in entry:
+            states.append((entry["defaultStatus"], "default"))
+        else:
+            states.append(("silent", "silent"))
+    statuses = {s for s, _ in states}
+    if statuses == {"silent"}:
+        return None, f"CNA {assigner}: {version} matches no rule and there is no defaultStatus", "silent"
+    if len(statuses) != 1 or not statuses <= {"affected", "unaffected"}:
+        return None, f"CNA {assigner}: states {sorted(statuses)} for {version}", "ambiguous"
+    kind = "rule" if any(k == "rule" for _, k in states) else "default"
+    word = statuses.pop()
+    return word == "affected", f"CNA {assigner}: {version} {word} ({'version rule' if kind == 'rule' else 'defaultStatus'})", kind
+
+
+def _node_range(expr, observed: tuple) -> bool | None:
+    """Node security-wg ranges: 'N.x', '^x.y.z', '<x.y.z' alternatives joined by '||'; None when unreadable."""
+    if not isinstance(expr, str) or not expr.strip():
+        return None
+    results = []
+    for alt in (a.strip() for a in expr.split("||")):
+        line = re.fullmatch(r"([0-9]+)\.x", alt)
+        comparator = _COMPARATOR_RE.fullmatch(alt)
+        if line:
+            results.append(observed[0] == int(line.group(1)))
+        elif alt.startswith("^") and num(alt[1:]):
+            bound = num(alt[1:])
+            results.append(observed[0] == bound[0] and observed >= bound)
+        elif comparator and num(comparator.group(2)):
+            c = compare(observed, comparator.group(2))
+            results.append({"<": c < 0, "<=": c <= 0, ">": c > 0, ">=": c >= 0, "=": c == 0}[comparator.group(1)])
+        else:
+            return None
+    return any(results)
+
+
+def node_patched(entry: dict | None, node_version: str) -> tuple[bool | None, str]:
+    """True when the Node advisory does not reach the route's Node version or its patched range holds it."""
+    if entry is None:
+        return None, "not in the Node advisories"
+    observed = num(node_version)
+    if observed is None:
+        return None, f"Node version {node_version} cannot be ordered"
+    vulnerable = _node_range(entry.get("vulnerable"), observed)
+    if vulnerable is None:
+        return None, f"Node advisory {entry.get('_id')}: vulnerable '{entry.get('vulnerable')}' cannot be read"
+    if not vulnerable:
+        return True, f"Node advisory {entry.get('_id')}: {node_version} outside vulnerable {entry.get('vulnerable')}"
+    patched = _node_range(entry.get("patched"), observed)
+    if patched is None:
+        return None, f"Node advisory {entry.get('_id')}: patched '{entry.get('patched')}' cannot be read"
+    return patched, f"Node advisory {entry.get('_id')}: {'in' if patched else 'not in'} patched {entry.get('patched')}"
+
+
+# --- structural zlib proofs: build lists parsed, C read as tokens without comments or #if 0 blocks.
+
+def _gn_sources(gn: str, pattern: str) -> set[str] | None:
+    """Node's GN-scraper (tools/v8_gypfiles/GN-scraper.py), line for line: the first '[' list after the pattern,
+    each line that is a plain quoted path."""
+    match = re.compile(pattern + r"\[([^\]]+)", re.DOTALL).search(gn)
+    if not match:
+        return None
+    return {m.group(1) for m in map(_PLAIN_SOURCE_RE.match, match.group(1).splitlines()) if m}
+
+
+_UNKNOWN = object()
+
+
+class _GypUnreadable(Exception):
+    pass
+
+
+def _gyp_eval(expr: str, variables: dict):
+    """Three-valued gyp condition: its Python value, or _UNKNOWN when it names a variable the file does not fix
+    (OS, target_arch, a '%' default that configure may override)."""
+    try:
+        tree = ast.parse(expr, mode="eval").body
+    except SyntaxError as exc:
+        raise _GypUnreadable(expr) from exc
+
+    def ev(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
+            return node.value
+        if isinstance(node, ast.Name):
+            return variables.get(node.id, _UNKNOWN)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items = [ev(e) for e in node.elts]
+            return _UNKNOWN if any(i is _UNKNOWN for i in items) else items
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            value = ev(node.operand)
+            return _UNKNOWN if value is _UNKNOWN else not value
+        if isinstance(node, ast.BoolOp):
+            values = [ev(v) for v in node.values]
+            known = [bool(v) for v in values if v is not _UNKNOWN]
+            decisive = isinstance(node.op, ast.Or)  # True decides an 'or', False decides an 'and'
+            if decisive in known:
+                return decisive
+            return _UNKNOWN if len(known) < len(values) else not decisive
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            left, right, op = ev(node.left), ev(node.comparators[0]), node.ops[0]
+            if left is _UNKNOWN or right is _UNKNOWN:
+                return _UNKNOWN
+            if isinstance(op, (ast.Eq, ast.NotEq)):
+                return (left == right) == isinstance(op, ast.Eq)
+            if isinstance(op, (ast.In, ast.NotIn)) and isinstance(left, str) and isinstance(right, (str, list)):
+                return (left in right) == isinstance(op, ast.In)
+        raise _GypUnreadable(expr)
+
+    return ev(tree)
+
+
+def _gyp_branches(condition, variables: dict) -> list[dict]:
+    """The branches of [expr, then, (expr, then)*, (else)?] a build may take: a decided expression takes its
+    branch, an undecided one adds its branch and goes on (so more sources count as compiled: the safe side)."""
+    if not isinstance(condition, list) or len(condition) < 2:
+        raise _GypUnreadable(repr(condition))
+    items, chosen = list(condition), []
+    while len(items) >= 2:
+        expr, then = items[0], items[1]
+        if not isinstance(expr, str) or not isinstance(then, dict):
+            raise _GypUnreadable(repr(condition))
+        value = _gyp_eval(expr, variables)
+        if value is _UNKNOWN:
+            chosen.append(then)
+        elif value:
+            return chosen + [then]
+        items = items[2:]
+    if items:
+        if not isinstance(items[0], dict):
+            raise _GypUnreadable(repr(condition))
+        chosen.append(items[0])
+    return chosen
+
+
+def _gyp_walk(node, variables: dict, visit) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _gyp_walk(item, variables, visit)
+    elif isinstance(node, dict):
+        visit(node)
+        for key, value in node.items():
+            if key in ("conditions", "target_conditions"):
+                if not isinstance(value, list):
+                    raise _GypUnreadable(key)
+                for condition in value:
+                    for branch in _gyp_branches(condition, variables):
+                        _gyp_walk(branch, variables, visit)
+            elif key != "variables":
+                _gyp_walk(value, variables, visit)
+
+
+def _gyp_sources(text: str, target: str | None) -> set[str] | None:
+    """Every source of the target and of the targets of the same file it depends on (target None: of every
+    target of the file), in every branch a build may take; None when the file or a condition cannot be read."""
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        doc = ast.literal_eval(tokenize.untokenize(tokens))
+        if not isinstance(doc, dict):
+            return None
+        variables = {k: v for k, v in (doc.get("variables") or {}).items()
+                     if not k.endswith("%") and isinstance(v, (str, int))}
+        targets: dict[str, list[dict]] = {}
+        _gyp_walk(doc, variables, lambda d: isinstance(d.get("target_name"), str)
+                  and targets.setdefault(d["target_name"], []).append(d))
+        if target is not None and target not in targets:
+            return None
+        found: set[str] = set()
+        pending, seen = [target] if target is not None else list(targets), set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+
+            def visit(node: dict) -> None:
+                for key in ("sources", "sources+"):
+                    if isinstance(node.get(key), list):
+                        found.update(v for v in node[key] if isinstance(v, str))
+                for dep in node.get("dependencies") or []:
+                    if isinstance(dep, str) and dep in targets:  # a target of this file
+                        pending.append(dep)
+
+            for definition in targets.get(name, []):
+                _gyp_walk(definition, variables, visit)
+        return found
+    except (ValueError, SyntaxError, tokenize.TokenError, _GypUnreadable, RecursionError):
+        return None
+
+
+def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = False) -> tuple[set[str], bool] | None:
+    """(names, unresolved): the file names (relative to the copy) in the build list of the copy (whole_file: of
+    every target of its gyp file), and whether an entry could not be expanded (a list variable, a script other
+    than the pinned GN-scraper of the copy), so it may name any file. None when the list cannot be read."""
+    info = ZLIB_COPIES[copy]
+    base = f"node-v{version}/"
+    listed = _gyp_sources(src.text(base + info["gyp"]), None if whole_file else info["gyp_target"])
+    if listed is None:
+        return None
+    names: set[str] = set()
+    unresolved = False
+    for entry in listed:
+        command = re.fullmatch(r"<!@?pymod_do_main\((.*)\)", entry, re.S)
+        if command:
+            # gyp: shlex.split of the arguments, then DoMain(args) of the named module.
+            args = shlex.split(command.group(1))
+            if len(args) == 3 and args[:2] == ["GN-scraper", "<(ZLIB_ROOT)/BUILD.gn"] and "gn" in info:
+                scraper_lines = {l.strip() for l in src.text(base + GN_SCRAPER).splitlines()}
+                if not set(GN_SCRAPER_LINES) <= scraper_lines:
+                    return None
+                gn = _gn_sources(src.text(base + info["gn"]), args[2])
+                if not gn:
+                    return None
+                for name in gn:
+                    unresolved |= not _add_name(names, name)
+            else:
+                unresolved = True
+            continue
+        prefix = next((p for p in info["prefixes"] if entry.startswith(p)), None)
+        if prefix is not None:
+            unresolved |= not _add_name(names, entry[len(prefix):])
+        elif re.search(r"[<>][@!]?\(", entry):
+            unresolved = True  # an expansion this tool does not resolve
+        elif info["relative_in_copy"]:
+            unresolved |= not _add_name(names, entry)
+    return names, unresolved
+
+
+def _add_name(names: set[str], entry: str) -> bool:
+    """Adds the path normalized inside the copy ('sub/../gzwrite.c' is gzwrite.c); a path that leaves the copy
+    is not added and makes the list unresolved (False)."""
+    name = posixpath.normpath(entry)
+    if name.startswith(("../", "/")) or name in ("..", "."):
+        return False
+    names.add(name)
+    return True
+
+
+_C_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9a-fA-F]+|[0-9]+|->|\+\+|--|<=|>=|==|!=|&&|\|\||[^\sA-Za-z0-9_]")
+
+
+def _c_scan(text: str) -> tuple[list[str], list[bool]]:
+    """C tokens without comments and without #if 0 blocks, and for each token whether it lies inside a
+    preprocessor conditional (#if, #ifdef, #ifndef, the directive lines included): code there may not be built."""
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    tokens: list[str] = []
+    conditional: list[bool] = []
+    skip, depth = 0, 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if skip:
+            if re.match(r"#\s*if", stripped):
+                skip += 1
+            elif re.match(r"#\s*endif", stripped):
+                skip -= 1
+            elif skip == 1 and re.match(r"#\s*(else|elif)", stripped):
+                skip = 0
+            continue
+        if re.fullmatch(r"#\s*if\s+0", stripped):
+            skip = 1
+            continue
+        opens = bool(re.match(r"#\s*if", stripped))
+        closes = bool(re.match(r"#\s*endif", stripped))
+        found = _C_TOKEN_RE.findall(line)
+        tokens.extend(found)
+        conditional.extend([depth > 0 or opens or closes] * len(found))
+        depth = depth + 1 if opens else max(depth - 1, 0) if closes else depth
+    return tokens, conditional
+
+
+def _c_tokens(text: str) -> list[str]:
+    return _c_scan(text)[0]
+
+
+def _positions(tokens: list[str], seq: list[str]) -> list[int]:
+    return [i for i in range(len(tokens) - len(seq) + 1) if seq and tokens[i:i + len(seq)] == seq]
+
+
+def _contains(tokens: list[str], seq: list[str]) -> bool:
+    return bool(seq) and any(tokens[i:i + len(seq)] == seq for i in range(len(tokens) - len(seq) + 1))
+
+
+def _hunk_sides(patch: str, file_name: str) -> tuple[str, str]:
+    old, new, current, in_hunk = [], [], None, False
+    for line in patch.splitlines():
+        if line.startswith("+++ "):
+            current, in_hunk = (line[6:] if line.startswith("+++ b/") else line[4:]), False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and current == file_name and line[:1] in (" ", "-", "+"):
+            if line[0] in (" ", "-"):
+                old.append(line[1:])
+            if line[0] in (" ", "+"):
+                new.append(line[1:])
+    if not old or not new:
+        raise EvidenceError(f"the fix patch has no hunk for {file_name}")
+    return "\n".join(old), "\n".join(new)
+
+
+def _function_spans(tokens: list[str], name: str) -> list[tuple[int, int]]:
+    """(index of '{', index after '}') of every definition of the function (a call or a prototype is not
+    followed by '{')."""
+    spans = []
+    for i in range(len(tokens) - 1):
+        if tokens[i] == name and tokens[i + 1] == "(" and (i == 0 or tokens[i - 1] not in (".", "->")):
+            depth, j = 0, i + 1
+            while j < len(tokens):
+                depth += {"(": 1, ")": -1}.get(tokens[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+            if j < len(tokens) and tokens[j] == "{":
+                depth, k = 0, j
+                while k < len(tokens):
+                    depth += {"{": 1, "}": -1}.get(tokens[k], 0)
+                    k += 1
+                    if depth == 0:
+                        spans.append((j, k))
+                        break
+    return spans
+
+
+def _function_bodies(tokens: list[str], name: str) -> list[list[str]]:
+    return [tokens[start:end] for start, end in _function_spans(tokens, name)]
+
+
+def fix_state(src: Sources, version: str, copy: str, cve: str) -> str:
+    """FIXED only when the post-fix code is certainly what is built:
+      patch  the post-fix side is present outside any preprocessor conditional and the pre-fix side is absent
+             (both present, or the post-fix side only inside a conditional: UNDETERMINED);
+      guard  the guard is the first statement of every definition of the function, outside any preprocessor
+             conditional (after a return, inside 'if (0)', '#ifdef' or a string it is not the guard)."""
+    file_name, how, _ = ZLIB_SOURCE_FIXES[cve]
+    tokens, conditional = _c_scan(src.text(f"node-v{version}/{copy}/{file_name}"))
+    if how[0] == "patch":
+        old, new = (_c_tokens(side) for side in _hunk_sides(src.text(how[1]), file_name))
+        new_at, old_at = _positions(tokens, new), _positions(tokens, old)
+        if old_at and not new_at:
+            return "UNFIXED"
+        if new_at and not old_at and any(not any(conditional[i:i + len(new)]) for i in new_at):
+            return "FIXED"
+        return "UNDETERMINED"
+    spans = _function_spans(tokens, how[1])
+    if not spans:
+        return "UNDETERMINED"
+    guard = _c_tokens(how[2])
+
+    def guarded(start: int) -> bool:
+        first = slice(start + 1, start + 1 + len(guard))
+        return tokens[first] == guard and not any(conditional[first])
+
+    return "FIXED" if all(guarded(start) for start, _ in spans) else "UNFIXED"
+
+
+def _apkindex_entries(src: Sources, closure: tuple[str, ...]) -> dict[str, dict]:
+    files = src.origins["files"]
+    packages: dict[str, dict] = {}
+    for arch in WOLFI_ARCHES:
+        rel = f"wolfi/apkindex-{arch}.txt"
+        if not files[rel].get("signature", {}).get("verified"):
+            raise EvidenceError(f"{rel}: no verified signature record")
+        for block in re.split(r"\n\s*\n", src.text(rel)):
+            fields = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
+            if not fields:
+                continue
+            pkg = packages.setdefault(fields["P"], {"name": fields["P"], "apkindex": {}})
+            for key, value in (("version", fields["V"]), ("origin", fields["o"])):
+                if pkg.setdefault(key, value) != value:
+                    raise EvidenceError(f"{fields['P']}: {key} differs between architectures")
+            pkg["apkindex"][arch] = {"checksum": fields["C"], "index_sha256": files[rel]["original_sha256"]}
+    missing = [n for n in closure if n not in packages or set(packages[n]["apkindex"]) != set(WOLFI_ARCHES)]
+    if missing or set(packages) != set(closure):
+        raise EvidenceError(f"the APKINDEX cut is not exactly the closure: {missing or sorted(set(packages) - set(closure))}")
+    return packages
+
+
+def _upstream(wolfi_version: str):
+    return num(wolfi_version.rpartition("-r")[0]) if "-r" in wolfi_version else None
+
+
+def decide(src: Sources, repo: Path, unit: str) -> dict:
+    policy = unit_policy(unit)
+    version = src.origins.get("release")
+    if src.origins.get("unit") != unit or release_version(repo, unit, version) != version:
+        raise EvidenceError("the sources do not name this unit and a release of its PINS")
+    subjects, inventory = release_inputs(repo, unit, version)
+    packages = _apkindex_entries(src, policy["closure"])
+    secdb = src.json("wolfi/secdb-closure.json")
+    aliases = alias_map(src.json(r) for r in src.origins["files"] if r.startswith(("osv/", "ghsa/")))
+    core = {c: {**v, "_id": k} for k, v in src.json("nodejs/security-wg-core.json").items() for c in v.get("cve", [])}
+    rows, not_affected = [], []
+    for origin in sorted({p["origin"] for p in packages.values()}):
+        for wolfi_version, ids in sorted(secdb.get(origin, {}).items()):
+            groups: dict[str, list[str]] = {}
+            for ident in ids:
+                groups.setdefault(ident if _CVE_RE.fullmatch(ident) else aliases.get(ident, ident), []).append(ident)
+            for cve, names in sorted(groups.items()):
+                row = {"origin": origin, "wolfi_fixed_in": wolfi_version, "id": cve, "identifiers": sorted(names)}
+                if wolfi_version == "0":
+                    not_affected.append(row)
+                    continue
+                record = src.json(f"cna/{cve}.json") if src.has(f"cna/{cve}.json") else None
+                if record is not None:
+                    captured = instant(src.origins["files"][f"cna/{cve}.json"]["captured_at"], f"{cve} capture")
+                    for field in ("datePublished", "dateUpdated"):
+                        stamp = record.get("cveMetadata", {}).get(field)
+                        if stamp and instant(stamp[:19] + "Z", f"{cve} {field}") > captured:
+                            raise EvidenceError(f"{cve}: {field} {stamp} is after its capture")
+                if not _CVE_RE.fullmatch(cve):
+                    row.update(decision="UNDETERMINED", basis="identifier without a CVE alias")
+                elif origin == "zlib":
+                    row.update(_decide_zlib(src, version, cve, inventory))
+                elif origin == policy["node_origin"]:
+                    row.update(_decide_node(record, core.get(cve), version, wolfi_version))
+                elif origin in EMBEDDED and inventory.get(EMBEDDED[origin][1]) is not None:
+                    row.update(_decide_embedded(record, core.get(cve), version, wolfi_version,
+                                                EMBEDDED[origin][0], inventory[EMBEDDED[origin][1]]))
+                else:
+                    row.update(decision="UNDETERMINED", basis=f"{origin} is not in the embedded inventory")
+                rows.append(row)
+    return {"packages": packages, "subjects": subjects, "release": version, "rows": rows,
+            "wolfi_declared_not_affected": not_affected}
+
+
+def _order_lock(wolfi_version: str, embedded: str) -> str | None:
+    """A Wolfi fix that came with an upstream release newer than the route's, on the same release line."""
+    upstream, observed = _upstream(wolfi_version), num(embedded)
+    if upstream is None or observed is None:
+        return None
+    if upstream[0] == observed[0] and upstream > observed:
+        return f"the Wolfi fix ({wolfi_version}) is newer than the route's {embedded}"
+    return None
+
+
+def _decide_node(record, advisory, version: str, wolfi_version: str) -> dict:
+    """Node itself: the CNA record and the Node advisory, cross-checked.
+
+    Two sources that disagree, an ambiguous CNA without a vulnerable verdict, or a CNA "affected" that rests
+    only on its defaultStatus: UNDETERMINED. A version rule of the CNA or the Node advisory saying vulnerable,
+    with no source saying fixed: REGRESSION. One saying fixed and none saying vulnerable: FIXED_IN_OFFICIAL."""
+    cna, cna_basis, kind = cna_state(record, ("node", "Node.js", "nodejs"), version)
+    node, node_basis = node_patched(advisory, version)
+    basis = f"{cna_basis}; {node_basis}"
+    lock = _order_lock(wolfi_version, version)
+    verdicts = {v for v in ({True: "vulnerable", False: "fixed"}.get(cna), {False: "vulnerable", True: "fixed"}.get(node)) if v}
+    if lock:
+        decision, basis = "UNDETERMINED", f"{basis}; {lock}"
+    elif verdicts == {"vulnerable"}:
+        confirmed = node is False or (cna is True and kind == "rule")
+        decision = "REGRESSION" if confirmed else "UNDETERMINED"
+    elif verdicts == {"fixed"} and kind != "ambiguous":
+        decision = "FIXED_IN_OFFICIAL"
+    else:
+        decision = "UNDETERMINED"
+    return {"decision": decision, "basis": basis, "official": version}
+
+
+def _decide_embedded(record, advisory, node_version: str, wolfi_version: str, products, embedded: str) -> dict:
+    if advisory is not None:
+        # The Node security release shipped the fix for this component: its range decides, not the label.
+        node, basis = node_patched(advisory, node_version)
+        decision = {True: "FIXED_IN_OFFICIAL", False: "REGRESSION", None: "UNDETERMINED"}[node]
+        return {"decision": decision, "basis": f"patched by a Node security release: {basis}", "official": embedded}
+    cna, basis, kind = cna_state(record, products, embedded)
+    lock = _order_lock(wolfi_version, embedded)
+    if cna is True and kind == "rule":
+        return {"decision": "REGRESSION", "basis": basis, "official": embedded}
+    if cna is True or kind == "ambiguous":
+        return {"decision": "UNDETERMINED", "basis": basis, "official": embedded}
+    if lock:
+        return {"decision": "UNDETERMINED", "basis": f"{basis}; {lock}", "official": embedded}
+    if cna is False:
+        return {"decision": "FIXED_IN_OFFICIAL", "basis": basis, "official": embedded}
+    upstream, observed = _upstream(wolfi_version), num(embedded)
+    if (wolfi_version.endswith("-r0") and upstream is not None and observed is not None
+            and upstream[0] == observed[0] and upstream <= observed):
+        return {"decision": "FIXED_IN_OFFICIAL", "official": embedded,
+                "basis": f"{basis}; Wolfi fixed it with upstream {wolfi_version[:-3]} (-r0), embedded {embedded}"}
+    return {"decision": "UNDETERMINED", "basis": basis, "official": embedded}
+
+
+def zlib_version(src: Sources, version: str, copy: str) -> str | None:
+    """ZLIB_VERSION of the copy's zlib.h (the header compiled with it), e.g. '1.3.2.1-motley'."""
+    found = re.findall(r'^#\s*define\s+ZLIB_VERSION\s+"([^"]+)"', src.text(f"node-v{version}/{ZLIB_COPIES[copy]['header']}"), re.M)
+    return found[0] if len(found) == 1 else None
+
+
+def _not_compiled(src: Sources, version: str, copy: str, file_name: str) -> tuple[str, str]:
+    """NOT_COMPILED only when the file is in no source list of any target of the build file, in any branch,
+    and every entry of the file could be expanded."""
+    whole = compiled_sources(src, version, copy, whole_file=True)
+    gyp = ZLIB_COPIES[copy]["gyp"]
+    if whole is None:
+        return "UNDETERMINED", f"{gyp} cannot be read"
+    if file_name in whole[0]:
+        return "UNDETERMINED", f"{file_name} is in another target of {gyp}"
+    if whole[1]:
+        return "UNDETERMINED", f"{file_name} is not in the copy's target, but {gyp} has entries this tool does not expand"
+    return "NOT_COMPILED", f"{file_name} is in no source list of {gyp}"
+
+
+def _decide_zlib(src: Sources, version: str, cve: str, inventory: dict) -> dict:
+    copies = []
+    for copy, info in ZLIB_COPIES.items():
+        header = zlib_version(src, version, copy)
+        prefix = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:-[A-Za-z0-9.]+)?", header or "")
+        upstream = prefix.group(1) if prefix else None
+        built = compiled_sources(src, version, copy)
+        reported = inventory.get("zlib")
+        if info["linked"] and not (header and isinstance(reported, str)
+                                   and re.fullmatch(re.escape(header) + r"(-[0-9a-f]{7,40})?", reported)):
+            # The binary must report this copy: otherwise another zlib is linked and this source says nothing.
+            built = None
+            unbound = f"process.versions.zlib '{reported}' does not name this copy's ZLIB_VERSION '{header}'"
+        else:
+            unbound = None
+        if unbound:
+            state, basis = "UNDETERMINED", unbound
+        elif cve in ZLIB_SOURCE_FIXES:
+            file_name = ZLIB_SOURCE_FIXES[cve][0]
+            if built is None:
+                state, basis = "UNDETERMINED", "the build list of the copy cannot be read"
+            elif file_name not in built[0]:
+                state, basis = _not_compiled(src, version, copy, file_name)
+            else:
+                state = fix_state(src, version, copy, cve)
+                basis = f"{file_name} compiled; {ZLIB_SOURCE_FIXES[cve][2]}"
+        elif cve in ZLIB_VERSION_FIXES:
+            fixed_in, file_name = ZLIB_VERSION_FIXES[cve]
+            if built is None:
+                state, basis = "UNDETERMINED", "the build list of the copy cannot be read"
+            elif file_name not in built[0]:
+                state, basis = _not_compiled(src, version, copy, file_name)
+            elif num(upstream) is None:
+                state, basis = "UNDETERMINED", f"upstream label '{upstream}' cannot be ordered"
+            else:
+                state = "FIXED" if num(upstream) >= num(fixed_in) else "UNFIXED"
+                basis = f"{file_name} compiled; upstream {upstream} against the fix in {fixed_in}"
+        else:
+            state, basis = "UNDETERMINED", "no rule for this zlib CVE"
+        copies.append({"copy": copy, "zlib_version": header, "state": state, "basis": basis})
+    states = {c["state"] for c in copies}
+    decision = ("REGRESSION" if "UNFIXED" in states else "UNDETERMINED" if "UNDETERMINED" in states
+                else "NOT_COMPILED" if states == {"NOT_COMPILED"} else "FIXED_IN_OFFICIAL")
+    return {"decision": decision, "copies": copies}
+
+
+def recalcular(src: Sources, repo: Path, unit: str) -> bytes:
+    result = decide(src, repo, unit)
+    rows = result["rows"]
+    if any(not _CVE_RE.fullmatch(r["id"]) for r in rows):
+        raise EvidenceError("a Wolfi fix has no CVE identifier; the evidence cannot list it")
+    fixed = sorted({r["id"] for r in rows})
+    evidence = {
+        "schema_version": 2,
+        "unit": unit,
+        "upstream_version": result["release"],
+        "subjects": result["subjects"],
+        "algorithm": ALGORITHM,
+        "sources_manifest_sha256": src.manifest_sha256,
+        "baseline": {
+            "packages": [{"name": p["name"], "version": p["version"], "origin": p["origin"],
+                          "apkindex": dict(sorted(p["apkindex"].items()))}
+                         for p in (result["packages"][n] for n in unit_policy(unit)["closure"])],
+            "fixed_cves": fixed,
+            "empty_reason": None if fixed else "the secdb of the closure lists no fix at the versions in use",
+        },
+        "candidate_fixed_cves": sorted({r["id"] for r in rows if r["decision"] in ("FIXED_IN_OFFICIAL", "NOT_COMPILED")}),
+        "unfixed_known_cves": sorted({r["id"] for r in rows if r["decision"] in ("REGRESSION", "UNDETERMINED")}),
+    }
+    return dump(evidence)
+
+
+def check_originals(src: Sources, capture_dir: Path, repo: Path, unit: str) -> None:
+    """Every cut against its preserved original, and the APKINDEX signatures verified again."""
+    capture = Capture(capture_dir)
+    by_url = {r["url"]: r for r in capture.by_label.values()}
+    for rel, origin in src.origins["files"].items():
+        record = by_url.get(origin["url"])
+        if record is None or record["sha256"] != origin["original_sha256"]:
+            raise EvidenceError(f"{rel}: the preserved original differs from ORIGENS.json")
+    raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
+    signatures, selected = _wolfi_selection(repo, raw, unit_policy(unit)["closure"])
+    for arch in WOLFI_ARCHES:
+        rel = f"wolfi/apkindex-{arch}.txt"
+        if src.text(rel) != "\n".join(selected[arch]) or src.origins["files"][rel]["signature"] != signatures[arch]:
+            raise EvidenceError(f"{rel}: not the cut of the signed original")
+
+
+def frescor(src: Sources, capture_dir: Path, repo: Path, unit: str) -> list[str]:
+    """Differences between the evidence's Wolfi side and a newer capture (empty: still fresh)."""
+    capture = Capture(capture_dir)
+    raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
+    _, selected = _wolfi_selection(repo, raw, unit_policy(unit)["closure"])
+    diffs = [f"APKINDEX {arch} closure entries changed" for arch in WOLFI_ARCHES
+             if src.text(f"wolfi/apkindex-{arch}.txt") != "\n".join(selected[arch])]
+    secdb = json.loads(capture.body("secdb"))
+    origins = set(src.json("wolfi/secdb-closure.json"))
+    current = {p["pkg"]["name"]: p["pkg"].get("secfixes") or {} for p in secdb["packages"] if p["pkg"]["name"] in origins}
+    if current != src.json("wolfi/secdb-closure.json"):
+        diffs.append("secdb fixes of the closure changed")
+    return diffs
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="d46_non_regression", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="mode", required=True)
+    for name, args in (("capturar", ("repo", "out")), ("recortar", ("capture", "repo", "out")),
+                       ("recalcular", ("sources", "repo")), ("decisoes", ("sources", "repo")),
+                       ("verificar", ("sources", "repo", "evidence")), ("frescor", ("sources", "capture", "repo"))):
+        p = sub.add_parser(name)
+        for arg in args:
+            p.add_argument(arg, type=Path)
+        p.add_argument("--unit", default="nodejs24")
+        if name == "capturar":
+            p.add_argument("--version", default=None)
+        if name == "verificar":
+            p.add_argument("--originais", type=Path, default=None)
+    args = parser.parse_args(argv)
+    try:
+        if args.mode == "capturar":
+            capturar(args.repo, args.out, args.unit, args.version)
+            print(f"RESULT PASS captured into {args.out}")
+            return 0
+        if args.mode == "recortar":
+            recortar(args.capture, args.repo, args.out, args.unit)
+            print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
+            return 0
+        src = Sources(args.sources)
+        if args.mode == "decisoes":
+            sys.stdout.write(dump(decide(src, args.repo, args.unit)).decode())
+            return 0
+        if args.mode == "frescor":
+            diffs = frescor(src, args.capture, args.repo, args.unit)
+            print("RESULT STALE " + "; ".join(diffs) if diffs else "RESULT PASS fresh")
+            return 1 if diffs else 0
+        recalculated = recalcular(src, args.repo, args.unit)
+        if args.mode == "recalcular":
+            sys.stdout.write(recalculated.decode())
+            return 0
+        if args.originais is not None:
+            check_originals(src, args.originais, args.repo, args.unit)
+        if args.evidence.read_bytes() != recalculated:
+            print("RESULT FAIL evidence-differs: the recalculation does not reproduce the evidence bytes")
+            return 1
+        print(f"RESULT PASS sha256={sha256(recalculated)} sources_manifest_sha256={src.manifest_sha256}")
+        return 0
+    except EvidenceError as exc:
+        print(f"RESULT FAIL sources: {exc}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - every failure ends in one RESULT line
+        print(f"RESULT FAIL internal: {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

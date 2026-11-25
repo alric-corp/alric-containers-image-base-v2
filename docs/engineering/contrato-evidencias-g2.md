@@ -592,7 +592,7 @@ Por exemplo, `v2/DEV/receipts/go1-26/op-promote-r200-a1.json` e `v2/DEV/evidence
 - **Sem nome de bucket:** o adapter só conhece chaves lógicas que começam com `v2/`. O transporte resolve conta, região, bucket e prefixo de base (D8g) e devolve chaves lógicas. O adapter é o mesmo com um bucket por ambiente ou com um compartilhado, e os testes usam um bucket do modelo para os dois ambientes.
 - **Sem proteção herdada:** o layout não herda nenhuma proteção da V1. A política `ImmutableReleaseRecords` ([inventário](inventario-contratos-v1.md) §2) cobre `releases/*`, `promoted/*` e `events/*`, não `v2/*`. Até a D8h, o create-once vem só da escrita condicional e das verificações do adapter, e nada impede apagar ou recriar.
 - **Recusados:** operação antes da unidade, que faria `history` varrer todas as operações; release ou produtor na chave, que impediriam `read` e `history` sem varredura; um índice mutável por unidade, que deixaria de ser create-once e poderia divergir dos registros, porque não há transação entre os dois.
-- A admissão do `ExecutePromotion`, que procura um `op_id` em todos os ambientes e unidades, faz leituras exatas nas 9 unidades canônicas de cada ambiente.
+- A admissão do `ExecutePromotion`, que procura um `op_id` em todos os ambientes e unidades, faz leituras exatas nas 12 unidades canônicas de cada ambiente.
 
 | Método | Chave ou prefixo | Operações de armazenamento |
 | --- | --- | --- |

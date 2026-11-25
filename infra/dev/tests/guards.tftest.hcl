@@ -54,6 +54,8 @@ run "outputs_name_the_resources" {
         "go1-25-dev"     = "image-base-go1-25-dev"
         "go1-26"         = "image-base-go1-26"
         "go1-26-dev"     = "image-base-go1-26-dev"
+        "go1-27"         = "image-base-go1-27"
+        "go1-27-dev"     = "image-base-go1-27-dev"
         "java21"         = "image-base-java21"
         "java21-dev"     = "image-base-java21-dev"
         "java25"         = "image-base-java25"
@@ -62,12 +64,16 @@ run "outputs_name_the_resources" {
         "nodejs22-dev"   = "image-base-nodejs22-dev"
         "nodejs24"       = "image-base-nodejs24"
         "nodejs24-dev"   = "image-base-nodejs24-dev"
+        "nodejs26"       = "image-base-nodejs26"
+        "nodejs26-dev"   = "image-base-nodejs26-dev"
         "python3-13"     = "image-base-python3-13"
         "python3-13-dev" = "image-base-python3-13-dev"
         "python3-14"     = "image-base-python3-14"
         "python3-14-dev" = "image-base-python3-14-dev"
+        "python3-15"     = "image-base-python3-15"
+        "python3-15-dev" = "image-base-python3-15-dev"
       }
     })
-    error_message = "The repositories output names the eighteen image-base repositories and the conformance repository."
+    error_message = "The repositories output names the twenty-four image-base repositories and the conformance repository."
   }
 }
