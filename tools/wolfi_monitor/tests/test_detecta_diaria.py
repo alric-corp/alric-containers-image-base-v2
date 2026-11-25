@@ -20,7 +20,7 @@ import unittest
 from tools.wolfi_monitor import detecta_diaria as dd
 from tools.wolfi_monitor import sbom_dono
 from tools.wolfi_monitor import severidade as sv
-from tools.wolfi_monitor.tests import read_fixture
+from tools.wolfi_monitor.tests import fixture, read_fixture
 
 SBOMS = json.loads(read_fixture('sbom-dono-amostra.json'))
 FEED = json.loads(read_fixture('feed-vigente-amostra.json'))
@@ -112,6 +112,18 @@ class Tabela(dd.Classificador):
                 continue
             saida.append(self.tabela.get(chave, self.padrao) if self.padrao else self.tabela[chave])
         return tuple(saida)
+
+
+CHAVE_FIXADA_TESTE = fixture('chave-teste-sub.rsa.pub')
+
+
+def principal(argv, **kw):
+    """``detecta_diaria.main`` with the throwaway key of the fixtures as the pinned one."""
+    return dd.main(list(argv) + ['--chave-fixada', CHAVE_FIXADA_TESTE], **kw)
+
+
+def carregar_teste(caminho, agora, catalogo):
+    return dd.carregar(caminho, agora, catalogo, CHAVE_FIXADA_TESTE)
 
 
 def oficial(valor, nivel='CNA'):
@@ -848,7 +860,7 @@ class NoWriteTest(unittest.TestCase):
 
     def test_detection_and_loading_write_nothing(self):
         with escritas() as feitas:
-            entradas = dd.carregar(self.manifesto, AGORA, CATALOGO)
+            entradas = carregar_teste(self.manifesto, AGORA, CATALOGO)
             resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
                                     entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA,
                                     entradas['severidades'], entradas['wolfi'], entradas['fontes'])
@@ -859,7 +871,7 @@ class NoWriteTest(unittest.TestCase):
     def test_cli_writes_only_its_two_files(self):
         saida = os.path.join(self.tmp.name, 'saida')
         with escritas() as feitas, contextlib.redirect_stdout(io.StringIO()):
-            codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z', '--saida', saida],
+            codigo = principal(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z', '--saida', saida],
                              classificador=Tabela(REAIS), catalogo=CATALOGO)
         # the GHSA ids of the secdb of dotnet-10 reach its subpackages and have no CVE Record: undetermined inside
         self.assertEqual(codigo, 11)
@@ -896,7 +908,7 @@ class NoWriteTest(unittest.TestCase):
                  'SHA-256 divergente': ([], {'secdb': {'arquivo': 'secdb.json', 'sha256': '0' * 64}},
                                         'secdb: SHA-256 diverge'),
                  'chave errada': ([], {'chave': self._grava('outra.pub', read_fixture('chave-teste.rsa.pub'))},
-                                  'assinatura não confere'),
+                                  'a chave do manifesto difere da chave fixada do repositório'),
                  'feed fora da janela': (['--agora', '2026-11-21T16:00:00Z'], {}, 'fora da janela'),
                  'sem SBOM do aarch64': ([], sem_aarch64, 'aarch64: SBOM e relatório ausentes'),
                  'manifesto sem campo': ([], {'unidades': [{'unidade': 'go1-25'}]}, 'sem campo obrigatório'),
@@ -925,7 +937,7 @@ class NoWriteTest(unittest.TestCase):
                     argv[argv.index(args[i]) + 1] = args[i + 1]
                 erro = io.StringIO()
                 with escritas() as feitas, contextlib.redirect_stderr(erro):
-                    self.assertEqual(dd.main(argv, classificador=Tabela(REAIS), catalogo=CATALOGO), 3)
+                    self.assertEqual(principal(argv, classificador=Tabela(REAIS), catalogo=CATALOGO), 3)
                 self.assertEqual(feitas, [])
                 self.assertIn(mensagem, erro.getvalue())
 
@@ -937,7 +949,7 @@ class NoWriteTest(unittest.TestCase):
         with open(self.manifesto, 'w', encoding='utf-8') as handle:
             json.dump(m, handle)
         with contextlib.redirect_stdout(io.StringIO()):
-            codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
+            codigo = principal(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                               '--saida', os.path.join(self.tmp.name, 's')],
                              classificador=Tabela(REAIS), catalogo={**CATALOGO, 'ruby3-3': ('ruby3-3', 'ruby3-3-dev')})
         self.assertEqual(codigo, 0)                               # an absent unit is SEM_RELEASE_STABLE, not 11
@@ -945,7 +957,7 @@ class NoWriteTest(unittest.TestCase):
         with open(self.manifesto, 'w', encoding='utf-8') as handle:
             json.dump(m, handle)
         with contextlib.redirect_stdout(io.StringIO()):
-            codigo = dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
+            codigo = principal(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                               '--saida', os.path.join(self.tmp.name, 't')], classificador=Tabela(REAIS),
                              catalogo=CATALOGO)
         self.assertEqual(codigo, 11)
@@ -953,7 +965,7 @@ class NoWriteTest(unittest.TestCase):
     def test_default_catalog_is_the_canonical_one(self):
         from distroless_factory.catalog.units import canonical_units
         with contextlib.redirect_stdout(io.StringIO()):
-            dd.main(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
+            principal(['--entrada', self.manifesto, '--agora', '2026-11-19T16:00:00Z',
                      '--saida', os.path.join(self.tmp.name, 'c')], classificador=Tabela(REAIS))
         with open(os.path.join(self.tmp.name, 'c', 'deteccao.json'), encoding='utf-8') as handle:
             unidades = [u['unidade'] for u in json.load(handle)['unidades']]
@@ -974,7 +986,7 @@ class CapturedInputsTest(unittest.TestCase):
         caminho = os.path.join(self.base.tmp.name, 'alterado.json')
         with open(caminho, 'w', encoding='utf-8') as handle:
             json.dump(self.m, handle)
-        return dd.carregar(caminho, AGORA, CATALOGO)
+        return carregar_teste(caminho, AGORA, CATALOGO)
 
     def test_the_records_become_official_severities_with_their_source(self):
         entradas = self.carregar()

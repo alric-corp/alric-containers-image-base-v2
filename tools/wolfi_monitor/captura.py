@@ -69,9 +69,14 @@ URL_CVE = 'https://cveawg.mitre.org/api/cve/{id}'
 CHAVE_FIXADA = os.path.join('pipeline', 'melange', 'keys', 'wolfi-signing.rsa.pub')
 MAX_BYTES = 64 * 1024 * 1024
 TIMEOUT = 60
+PRAZO_TOTAL = 900          # seconds for the whole capture (the timeout above is per request): the hosted step has a limit
 USER_AGENT = f'factory-distroless-wolfi-monitor-captura/{__version__}'
 ENTRADA_INVALIDA, FALHA_ESSENCIAL = 3, 3
 COM_FALHAS = 11
+
+
+class PrazoTotal(Exception):
+    """The deadline of the whole capture passed before this request."""
 
 
 class CapturaInvalida(ValueError):
@@ -158,8 +163,10 @@ class Capturador:
     ``obter(url)`` returns ``(status, headers, body)`` or raises; tests give their own, the default is the network.
     """
 
-    def __init__(self, saida, obter=obter_pela_rede, relogio=fetch.utc_now, pausa=0.0, dormir=time.sleep):
+    def __init__(self, saida, obter=obter_pela_rede, relogio=fetch.utc_now, pausa=0.0, dormir=time.sleep,
+                 prazo_total=PRAZO_TOTAL):
         self.saida, self.obter, self.relogio, self.pausa, self.dormir = saida, obter, relogio, pausa, dormir
+        self.prazo_total, self.inicio = prazo_total, relogio()
         self.registros = []
         os.makedirs(os.path.join(saida, 'files'), exist_ok=True)
 
@@ -186,9 +193,13 @@ class Capturador:
             self.dormir(self.pausa)
         try:
             conferir_url(url)
+            if (self.relogio() - self.inicio).total_seconds() > self.prazo_total:
+                # the whole capture has a deadline: a request after it is refused and recorded, like any failure
+                raise PrazoTotal(f'prazo total de {self.prazo_total} s da captura excedido')
             status, cabecalhos, corpo = self.obter(url)
         except Exception as exc:  # noqa: BLE001 - every failure becomes a classified record
-            registro.update(outcome=fetch.classify(exc), status=getattr(exc, 'code', None),
+            registro.update(outcome='prazo_total' if isinstance(exc, PrazoTotal) else fetch.classify(exc),
+                            status=getattr(exc, 'code', None),
                             error=f'{type(exc).__name__}: {exc}'[:300], finished_at=_instante(self.relogio))
             self.registros.append(registro)
             return registro, None
@@ -221,7 +232,7 @@ def _entrada(registro, url=None):
 
 
 def capturar(entrada, saida, raiz, agora_fn=fetch.utc_now, obter=obter_pela_rede, chave=None, monitor=None,
-             historico=None, pausa=0.0, dormir=time.sleep):
+             historico=None, pausa=0.0, dormir=time.sleep, prazo_total=PRAZO_TOTAL):
     """Capture every source and write ``captura.json`` and ``manifesto.json`` into ``saida`` (a new directory).
 
     ``entrada``: the parsed ``--estavel`` document (``esquema`` 1, ``trivy_versao`` and ``unidades`` as in the
@@ -233,10 +244,10 @@ def capturar(entrada, saida, raiz, agora_fn=fetch.utc_now, obter=obter_pela_rede
     dados_chave, texto_chave, sha_chave = _chave_fixada(raiz, chave)
     iniciada = _instante(agora_fn)
     os.makedirs(saida)
-    cap = Capturador(saida, obter, agora_fn, pausa, dormir)
+    cap = Capturador(saida, obter, agora_fn, pausa, dormir, prazo_total)
     try:
         return _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave, sha_chave, iniciada,
-                         monitor, historico, raiz)
+                         monitor, historico, raiz, chave or os.path.join(raiz, CHAVE_FIXADA))
     except CapturaInvalida as exc:       # what was read stays as evidence; no manifest
         fetch.write_file(os.path.join(saida, 'captura.json'), (json.dumps(
             {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/captura', 'versao': __version__, 'iniciada_em': iniciada,
@@ -245,7 +256,7 @@ def capturar(entrada, saida, raiz, agora_fn=fetch.utc_now, obter=obter_pela_rede
 
 
 def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave, sha_chave, iniciada, monitor,
-              historico, raiz):
+              historico, raiz, caminho_chave):
     manifesto = {'esquema': 1, 'trivy_versao': entrada['trivy_versao'], 'unidades': unidades}
     # Wolfi: secdb, signed indexes and the channel's key (essential)
     secdb, corpo = cap.get('secdb', 'wolfi_secdb', URL_SECDB)
@@ -300,7 +311,7 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
         manifesto['historico_receitas'] = _historico(historico)
     # the CVE Records of the findings the detection will read
     manifesto['registros_cve'] = {}
-    ids = _ids_da_deteccao(manifesto, saida, agora_fn)
+    ids = _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave)
     falhas_cve = []
     for identificador in ids:
         registro, corpo = cap.get(f'cve-{identificador.lower()}.json', 'cve_record', URL_CVE.format(id=identificador),
@@ -367,7 +378,7 @@ def _historico(caminho):
     return dados
 
 
-def _ids_da_deteccao(manifesto, saida, agora_fn):
+def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
     """The CVE ids whose record the detector will read: every finding of the very platforms the detector builds (the
     feed's and the subpackages' derived ones), so the two never disagree. The feed's severity does not choose: only the
     official record can say that a finding the feed rates LOW is CRITICAL."""
@@ -376,7 +387,7 @@ def _ids_da_deteccao(manifesto, saida, agora_fn):
     try:
         catalogo = {u['unidade']: tuple(m['membro'] for m in u['membros']) for u in manifesto['unidades']}
         agora = agora_fn()
-        entradas = detecta_diaria.carregar(caminho, agora, catalogo)
+        entradas = detecta_diaria.carregar(caminho, agora, catalogo, caminho_chave)
     except (detecta_diaria.EntradaInvalida, apkindex.IndexFormatError, ValueError, KeyError, OSError) as exc:
         raise CapturaInvalida(f'as entradas estáveis não carregam no detector: {exc}') from None
     finally:
@@ -400,12 +411,14 @@ def main(argv=None, obter=obter_pela_rede, agora_fn=fetch.utc_now):
     analisador.add_argument('--monitor', help='relatorio.json do monitor do #30, de menos de 24 horas (opcional)')
     analisador.add_argument('--historico', help='JSON {origem: instante UTC do commit de remoção} (opcional)')
     analisador.add_argument('--pausa', type=float, default=0.0, help='segundos entre dois GETs')
+    analisador.add_argument('--prazo-total', type=float, default=PRAZO_TOTAL,
+                            help='segundos para a captura inteira; depois dele cada GET é recusado e registrado')
     args = analisador.parse_args(argv)
     try:
         with open(args.estavel, encoding='utf-8') as handle:
             entrada = json.load(handle)
         return capturar(entrada, args.saida, os.path.abspath(args.raiz), agora_fn, obter, args.chave, args.monitor,
-                        args.historico, args.pausa)
+                        args.historico, args.pausa, prazo_total=args.prazo_total)
     except (CapturaInvalida, OSError, ValueError) as exc:
         print(f'erro de captura: {exc}', file=sys.stderr)
         return ENTRADA_INVALIDA

@@ -29,6 +29,7 @@ Pure: no I/O; the caller reads the files and passes the parsed JSON.
 import copy
 from dataclasses import dataclass, replace
 import re
+import urllib.parse
 
 PROPRIO, PELO_SBOM, AMBIGUO, SEM_DONO = 'PROPRIO', 'PELO_SBOM', 'AMBIGUO', 'SEM_DONO'
 SECDB, IDENTIDADE = 'secdb', 'identidade'
@@ -159,7 +160,11 @@ def _apk(locator):
     if match is None:
         return None
     qualifiers = dict(item.partition('=')[::2] for item in (match.group('qualifiers') or '').split('&') if item)
-    return ApkDoSbom(match.group('name'), match.group('version'), qualifiers.get('origin') or None,
+    # a purl percent-encodes what its syntax reserves (``libstdc%2B%2B`` is ``libstdc++``): the APK is known by its
+    # decoded name, as the APKINDEX writes it, so it can be looked up there (``purl`` itself stays as it came)
+    decodificar = urllib.parse.unquote
+    return ApkDoSbom(decodificar(match.group('name')), decodificar(match.group('version')),
+                     decodificar(qualifiers['origin']) if qualifiers.get('origin') else None,
                      qualifiers.get('arch') or None, base_purl(locator))
 
 

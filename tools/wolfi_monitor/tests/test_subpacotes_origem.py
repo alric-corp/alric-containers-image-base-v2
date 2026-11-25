@@ -14,8 +14,9 @@ import unittest
 
 from tools.wolfi_monitor import apkindex, sbom_dono, severidade as sv, subpacotes
 from tools.wolfi_monitor import detecta_diaria as dd
-from tools.wolfi_monitor.tests import read_fixture
-from tools.wolfi_monitor.tests.test_detecta_diaria import FEED, JAVA_MONITOR, OFICIAIS, TodasAltas
+from tools.wolfi_monitor.tests import fixture, read_fixture
+from tools.wolfi_monitor.tests.test_detecta_diaria import (CHAVE_FIXADA_TESTE, FEED, JAVA_MONITOR, OFICIAIS,
+                                                           TodasAltas, carregar_teste)
 
 REAL = json.loads(read_fixture('subpacotes-java-amostra.json'))
 CHAVE = read_fixture('chave-teste-sub.rsa.pub').decode('ascii')
@@ -134,6 +135,15 @@ class RealDefectTest(unittest.TestCase):
         self.assertEqual(avaliacao.estado, subpacotes.INDETERMINADO)
         self.assertIn('o SBOM declara origens diferentes: openjdk-17, openjdk-21', ' '.join(avaliacao.problemas))
         self.assertEqual([a for a in avaliacao.achados if a['pacote'] == 'openjdk-21-jre'], [])
+
+    def test_a_percent_encoded_name_is_looked_up_in_the_index_by_its_decoded_name(self):
+        # the SBOM of python3-13 lists libstdc%2B%2B; the APKINDEX writes libstdc++ (review P3 of PR #284)
+        sbom = sbom_dono.IndiceSbom(REAL['sbom']['python3-13-x86_64'])
+        self.assertTrue(any(a.purl.endswith('libstdc%2B%2B@' + a.versao) for a in sbom.apks()))
+        avaliacao = avaliar_real('python3-13', 'x86_64')
+        self.assertEqual(avaliacao.problemas, [])
+        self.assertIn(('libstdc++', 'gcc', 'apkindex'),
+                      {(m['pacote'], m['origem'], m['fonte']) for m in avaliacao.mapa})
 
     def test_a_factory_package_has_no_wolfi_origin_and_is_not_a_problem(self):
         sbom = sbom_dono.IndiceSbom(REAL['sbom']['java21-x86_64'])
@@ -597,7 +607,7 @@ class LoaderTest(unittest.TestCase):
         base = NoWriteTest('test_detection_and_loading_write_nothing')
         base.setUp()
         self.addCleanup(base.tmp.cleanup)
-        entradas = dd.carregar(base.manifesto, AGORA_19, CATALOGO)
+        entradas = carregar_teste(base.manifesto, AGORA_19, CATALOGO)
         plataformas = entradas['unidades']['dotnet10'][1]
         runtime = next(p for p in plataformas if (p.membro['membro'], p.arquitetura) == ('dotnet10', 'x86_64'))
         self.assertEqual(runtime.subpacotes['estado'], subpacotes.AVALIADO)
@@ -619,8 +629,51 @@ class LoaderTest(unittest.TestCase):
         manifesto['chave'] = base._grava('outra.pub', read_fixture('chave-teste-1b.rsa.pub'))
         with open(base.manifesto, 'w', encoding='utf-8') as handle:
             json.dump(manifesto, handle)
-        with self.assertRaisesRegex(dd.EntradaInvalida, 'assinatura não confere com a chave fixada'):
-            dd.carregar(base.manifesto, AGORA_19, CATALOGO)
+        with self.assertRaisesRegex(dd.EntradaInvalida, 'a chave do manifesto difere da chave fixada do repositório'):
+            carregar_teste(base.manifesto, AGORA_19, CATALOGO)
+
+    def test_the_index_is_verified_with_the_pinned_key_never_with_the_one_the_manifest_brings(self):
+        # P3 of the reviews of #284: a manifest whose index is signed by key B and which brings key B as its own would
+        # have verified; the pinned key is the anchor, so it is refused even with every hash of the manifest redone
+        from tools.wolfi_monitor.tests.test_detecta_diaria import AGORA as AGORA_19, CATALOGO, NoWriteTest
+        base = NoWriteTest('test_detection_and_loading_write_nothing')
+        base.setUp()
+        self.addCleanup(base.tmp.cleanup)
+        with open(base.manifesto, encoding='utf-8') as handle:
+            manifesto = json.load(handle)
+        for arq in ARQUITETURAS:
+            manifesto['indice'][arq] = {**base._grava(f'outro-{arq}', read_fixture(f'APKINDEX-receita-ausente-{arq}.tar.gz')),
+                                        'obtido_em': '2026-11-19T15:00:00Z'}
+        manifesto['chave'] = base._grava('outra.pub', read_fixture('chave-teste-1b.rsa.pub'))
+        with open(base.manifesto, 'w', encoding='utf-8') as handle:
+            json.dump(manifesto, handle)
+        with self.assertRaisesRegex(dd.EntradaInvalida, 'difere da chave fixada'):
+            carregar_teste(base.manifesto, AGORA_19, CATALOGO)
+
+    def test_an_index_signed_by_another_key_is_refused_even_with_the_pinned_key_in_the_manifest(self):
+        from tools.wolfi_monitor.tests.test_detecta_diaria import AGORA as AGORA_19, CATALOGO, NoWriteTest
+        base = NoWriteTest('test_detection_and_loading_write_nothing')
+        base.setUp()
+        self.addCleanup(base.tmp.cleanup)
+        with open(base.manifesto, encoding='utf-8') as handle:
+            manifesto = json.load(handle)
+        manifesto['indice']['x86_64'] = {**base._grava('outro-x86', read_fixture('APKINDEX-receita-ausente-x86_64.tar.gz')),
+                                         'obtido_em': '2026-11-19T15:00:00Z'}
+        with open(base.manifesto, 'w', encoding='utf-8') as handle:
+            json.dump(manifesto, handle)
+        with self.assertRaisesRegex(dd.EntradaInvalida, 'APKINDEX x86_64: assinatura não confere com a chave fixada'):
+            carregar_teste(base.manifesto, AGORA_19, CATALOGO)
+
+    def test_the_default_pinned_key_is_the_one_of_the_repository(self):
+        import hashlib
+        with open(dd.CHAVE_FIXADA, 'rb') as handle:
+            dados = handle.read()
+        # pipeline/PROCEDENCIA.md records this digest for melange/keys/wolfi-signing.rsa.pub
+        self.assertEqual(hashlib.sha256(dados).hexdigest(),
+                         'f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc')
+        self.assertEqual(dd._chave_fixada(None)[1], hashlib.sha256(dados).hexdigest())
+        with self.assertRaisesRegex(dd.EntradaInvalida, 'chave pública fixada do repositório ilegível'):
+            dd._chave_fixada('/nao/existe.pub')
 
 
 if __name__ == '__main__':

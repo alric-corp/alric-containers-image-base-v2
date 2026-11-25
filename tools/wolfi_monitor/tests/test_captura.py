@@ -17,7 +17,8 @@ import urllib.request
 
 from tools.wolfi_monitor import captura, detecta_diaria as dd, fetch
 from tools.wolfi_monitor.tests import fixture, read_fixture
-from tools.wolfi_monitor.tests.test_detecta_diaria import (CATALOGO, CVE5, DIGEST, FEED, REAIS, SBOMS, Tabela)
+from tools.wolfi_monitor.tests.test_detecta_diaria import (CATALOGO, CVE5, DIGEST, FEED, REAIS, SBOMS, Tabela,
+                                                           carregar_teste, principal)
 
 AGORA = datetime.datetime(2026, 11, 19, 15, 0, tzinfo=datetime.timezone.utc)
 CHAVE = fixture('chave-teste-sub.rsa.pub')
@@ -137,7 +138,7 @@ class HappyPathTest(CapturaBase):
         saida_det = os.path.join(self.tmp.name, 'deteccao')
         agora = AGORA + datetime.timedelta(minutes=30)
         with contextlib.redirect_stdout(io.StringIO()):
-            codigo_det = dd.main(['--entrada', os.path.join(self.saida, 'manifesto.json'),
+            codigo_det = principal(['--entrada', os.path.join(self.saida, 'manifesto.json'),
                                   '--agora', agora.strftime('%Y-%m-%dT%H:%M:%SZ'), '--saida', saida_det],
                                  classificador=Tabela(REAIS), catalogo=CATALOGO)
         self.assertEqual(codigo_det, 11)       # dotnet10 keeps GHSA advisories without a CVE Record: undetermined inside
@@ -227,7 +228,7 @@ class FailureTest(CapturaBase):
         self.assertEqual(self.registros()['resumo']['falhas_de_cve'], ['CVE-2026-114149'])
         self.assertFalse(os.path.exists(os.path.join(self.saida, 'files', 'cve-cve-2026-114149.json')))
         # the detector loads it and the severity is undetermined
-        entradas = dd.carregar(os.path.join(self.saida, 'manifesto.json'), AGORA + datetime.timedelta(minutes=30),
+        entradas = carregar_teste(os.path.join(self.saida, 'manifesto.json'), AGORA + datetime.timedelta(minutes=30),
                                CATALOGO)
         self.assertEqual(entradas['severidades']['CVE-2026-114149']['estado'], 'SEM_REGISTRO')
 
@@ -416,6 +417,7 @@ class NetworkRulesTest(CapturaBase):
         sob_ligacao = captura.Capturador.__new__(captura.Capturador)
         sob_ligacao.saida, sob_ligacao.obter, sob_ligacao.relogio = ligado, Rede(), Relogio()
         sob_ligacao.registros, sob_ligacao.pausa, sob_ligacao.dormir = [], 0.0, None
+        sob_ligacao.prazo_total, sob_ligacao.inicio = captura.PRAZO_TOTAL, AGORA
         with self.assertRaisesRegex(captura.CapturaInvalida, 'destino inválido'):
             sob_ligacao.get('secdb', 'wolfi_secdb', captura.URL_SECDB)
 
@@ -426,6 +428,47 @@ class NetworkRulesTest(CapturaBase):
         cap.get('b', 't', captura.URL_CHAVE)
         cap.get('c', 't', captura.URL_SECDB.replace('security.json', 'x'))
         self.assertEqual(pausas, [0.5, 0.5])
+
+    def test_the_whole_capture_has_a_deadline_and_a_request_after_it_is_refused_and_recorded(self):
+        rede = Rede()
+        tempo = {'agora': AGORA}
+
+        def relogio():
+            return tempo['agora']
+
+        cap = captura.Capturador(self.saida, rede, relogio, prazo_total=60)
+        registro, corpo = cap.get('a', 't', captura.URL_SECDB)
+        self.assertEqual((registro['outcome'], corpo is not None), ('ok', True))
+        tempo['agora'] = AGORA + datetime.timedelta(seconds=61)
+        registro, corpo = cap.get('b', 't', captura.URL_CHAVE)
+        self.assertEqual((registro['outcome'], corpo), ('prazo_total', None))
+        self.assertIn('prazo total de 60 s', registro['error'])
+        self.assertEqual(rede.pedidos, [captura.URL_SECDB])          # nothing was asked after the deadline
+        tempo['agora'] = AGORA + datetime.timedelta(seconds=60)      # exactly on the limit is still inside it
+        self.assertEqual(captura.Capturador(os.path.join(self.tmp.name, 'o'), rede, relogio,
+                                            prazo_total=60).get('c', 't', captura.URL_SECDB)[0]['outcome'], 'ok')
+
+    def test_a_capture_that_runs_out_of_time_after_the_essentials_records_the_rest_as_failures(self):
+        rede = Rede()
+        tempo = {'passos': 0}
+
+        def relogio():
+            tempo['passos'] += 1
+            # one second per read until the secdb, the key and both indexes are in; then the deadline has passed
+            return AGORA + datetime.timedelta(seconds=len(rede.pedidos) * (1 if len(rede.pedidos) < 4 else 10000))
+
+        codigo = captura.capturar(self.estavel(), self.saida, self.raiz, relogio, rede, chave=CHAVE, prazo_total=100)
+        self.assertEqual(codigo, 11)
+        resumo = self.registros()['resumo']
+        self.assertEqual(len(rede.pedidos), 4)                         # secdb, key, two indexes
+        self.assertEqual(sorted(resumo['falhas_de_fornecedor']), ['dotnet-10.0-releases.json', 'dotnet-releases-index.json',
+                                                                  'go-dl.json', 'go-release-history.html'])
+        self.assertGreater(len(resumo['falhas_de_cve']), 20)
+        self.assertEqual({e.get('falha') for e in self.manifesto()['registros_cve'].values()}, {'prazo_total'})
+
+    def test_a_deadline_that_passes_before_an_essential_source_stops_the_capture(self):
+        with self.assertRaisesRegex(captura.CapturaInvalida, 'fonte essencial não lida: secdb \\(prazo_total\\)'):
+            captura.capturar(self.estavel(), self.saida, self.raiz, Relogio(), Rede(), chave=CHAVE, prazo_total=-1)
 
     def test_a_body_over_the_limit_is_refused(self):
         class Resposta:

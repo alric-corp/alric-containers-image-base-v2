@@ -827,16 +827,33 @@ def _json(dados, rotulo):
         raise EntradaInvalida(f'{rotulo}: JSON ilegível: {exc}') from None
 
 
-def carregar(caminho_manifesto, agora, catalogo):
-    """The inputs of one run, each checked against the SHA-256 the manifest declares, and the members of each
-    unit against the catalog (``catalogo`` maps each unit to its members)."""
+# The public key the repository pins for the Wolfi channel (the one the builds use): the only anchor of trust for the
+# signature of the APKINDEX. The manifest carries a copy of it, which must be this very key (review 1 and 2, P3 of #284).
+CHAVE_FIXADA = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, 'pipeline', 'melange',
+                            'keys', 'wolfi-signing.rsa.pub')
+
+
+def _chave_fixada(caminho):
     try:
-        return _carregar(caminho_manifesto, agora, _membros_do_catalogo(catalogo))
+        with open(caminho or CHAVE_FIXADA, 'rb') as handle:
+            dados = handle.read()
+        return dados.decode('ascii'), hashlib.sha256(dados).hexdigest()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EntradaInvalida(f'chave pública fixada do repositório ilegível: {exc}') from None
+
+
+def carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
+    """The inputs of one run, each checked against the SHA-256 the manifest declares, and the members of each
+    unit against the catalog (``catalogo`` maps each unit to its members). The signature of each APKINDEX is verified
+    with the key pinned in the repository (``chave_fixada``: a path, by default ``CHAVE_FIXADA``), never with a key
+    the manifest brings: the key of the manifest has to be that one."""
+    try:
+        return _carregar(caminho_manifesto, agora, _membros_do_catalogo(catalogo), chave_fixada)
     except (KeyError, TypeError, AttributeError) as exc:
         raise EntradaInvalida(f'manifesto ou entrada sem campo obrigatório: {type(exc).__name__}: {exc}') from None
 
 
-def _carregar(caminho_manifesto, agora, catalogo):
+def _carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
     base = os.path.dirname(os.path.abspath(caminho_manifesto))
     with open(caminho_manifesto, encoding='utf-8') as handle:
         m = json.load(handle)
@@ -846,8 +863,11 @@ def _carregar(caminho_manifesto, agora, catalogo):
     secdb_doc = _json(_ler(base, m.get('secdb'), 'secdb'), 'secdb')
     secdb = {p['pkg']['name']: p['pkg'].get('secfixes') or {} for p in secdb_doc['packages']}
     fontes = {'secdb': _fonte(m['secdb'], 'secdb', agora)}
-    chave = _ler(base, m.get('chave'), 'chave').decode('ascii')
-    fontes['chave'] = {'sha256': m['chave']['sha256'], 'url': m['chave'].get('url')}
+    bruta = _ler(base, m.get('chave'), 'chave')
+    chave, sha_fixada = _chave_fixada(chave_fixada)
+    if hashlib.sha256(bruta).hexdigest() != sha_fixada:
+        raise EntradaInvalida('a chave do manifesto difere da chave fixada do repositório: o índice só se verifica com a fixada')
+    fontes['chave'] = {'sha256': m['chave']['sha256'], 'url': m['chave'].get('url'), 'fixada': True}
     indices, objetos, wolfi = {}, {}, {}
     comparador = comparador_apk()
     fonte_indice = m.get('fonte_indice', 'https://packages.wolfi.dev/os')
@@ -935,6 +955,7 @@ def main(argv=None, classificador=None, catalogo=None):
     parser.add_argument('--entrada', required=True, help='manifesto JSON das entradas, com o SHA-256 de cada arquivo')
     parser.add_argument('--agora', required=True, help='instante UTC da avaliação (ex.: 2026-11-19T16:00:00Z)')
     parser.add_argument('--saida', required=True, help='diretório novo para deteccao.json e deteccao.md')
+    parser.add_argument('--chave-fixada', help='chave pública fixada do canal Wolfi (padrão: a do repositório)')
     args = parser.parse_args(argv)
     try:
         agora = _instante(args.agora)
@@ -943,7 +964,7 @@ def main(argv=None, classificador=None, catalogo=None):
         if catalogo is None:
             from distroless_factory.catalog.units import canonical_units
             catalogo = {u.unit_id: tuple(u.members) for u in canonical_units()}
-        entradas = carregar(args.entrada, agora, catalogo)
+        entradas = carregar(args.entrada, agora, catalogo, args.chave_fixada)
         if classificador is None:
             classificador = ClassificadorCl14(entradas['indices'], agora, entradas['fonte_indice'])
         resultado = detectar(catalogo, entradas['unidades'], classificador, entradas['secdb'],
