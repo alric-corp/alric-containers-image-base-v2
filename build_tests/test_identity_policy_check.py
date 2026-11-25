@@ -1283,6 +1283,8 @@ class ProtectedGateRules(unittest.TestCase):
         'an escape in a key': 'on:\n  push:\n  "pull_request_\\x74arget":\n',
         'an escape in a flow list that closes': 'on: ["push", "pull_request_\\u0074arget"]\n',
         'an escape in a list item': 'on:\n  - push\n  - "pull_request_\\x74arget"\n',
+        'a quoted on key with a flow list that does not close': '"on": [push,\n  pull_request_target]\n',
+        'a single-quoted on key with a ? key': "'on':\n  push:\n  ? pull_request_target\n  : {}\n",
     }
 
     def workflow(self, on):
@@ -1296,6 +1298,10 @@ class ProtectedGateRules(unittest.TestCase):
                                  'V-6 other.yml: a flow value of on that does not close'))
         self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['a ? key next to a visible trigger'])),
                                  'V-6 other.yml: a ? (complex) key in on'))
+        for how in ('a quoted on key with a flow list that does not close', 'a single-quoted on key with a ? key'):
+            self.assertTrue(messages(self.other(self.workflow(self.PARTIAL[how])), 'V-6 other.yml: a '), how)
+        for how in ('a quoted on key with a flow list that does not close',):
+            self.assertTrue(messages(self.other(self.workflow(self.PARTIAL[how])), 'V-6 other.yml: a flow value'), how)
         self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a key'])),
                                  'V-6 other.yml: an escape'))
         self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a flow list that closes'])),
