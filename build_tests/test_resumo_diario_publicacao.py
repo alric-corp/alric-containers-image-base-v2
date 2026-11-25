@@ -255,6 +255,10 @@ class StateTests(unittest.TestCase):
             'a person with the marker': ([comment(5, good, user={'login': 'someone', 'type': 'User'})], (None, None, [])),
             'the bot name on a user': ([comment(5, good, user={'login': 'github-actions[bot]', 'type': 'User'})],
                                        (None, None, [])),
+            'another bot with a correct digest': ([comment(5, good, user={'login': 'dependabot[bot]', 'type': 'Bot'})],
+                                                  (None, None, [])),
+            'an app that spells the name alike': ([comment(5, good, user={'login': 'github-actions', 'type': 'Bot'})],
+                                                  (None, None, [])),
             'no user': ([dict(comment(5, good), user=None)], (None, None, [])),
             'marker not on the first line': ([comment(5, 'x\n' + good)], (None, None, [])),
             'no body': ([dict(comment(5, good), body=None)], (None, None, [])),
@@ -326,6 +330,23 @@ class DetectionTests(unittest.TestCase):
         for name, data in cases.items():
             with self.subTest(case=name), self.assertRaises(pub.ReadFailed):
                 pub.read_zip(data)
+        with self.assertRaises(pub.ReadFailed) as raised:
+            pub.read_zip(cases['too big'])
+        self.assertEqual(raised.exception.code, 'MEMBRO_GRANDE')
+
+    def test_a_member_far_over_the_limit_is_never_read_whole(self):
+        """40 MB of zeros is a few KB of zip: the read is bounded, so the memory it takes is bounded too."""
+        import tracemalloc
+        data = zipped(b'0' * (40 * 1024 * 1024))
+        tracemalloc.start()
+        try:
+            with self.assertRaises(pub.ReadFailed) as raised:
+                pub.read_zip(data)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(raised.exception.code, 'MEMBRO_GRANDE')
+        self.assertLess(peak, 20 * 1024 * 1024)
 
     def test_the_detection_read_end_to_end_and_the_absent_producer(self):
         github = world()

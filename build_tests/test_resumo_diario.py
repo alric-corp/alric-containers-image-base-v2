@@ -436,6 +436,188 @@ class ConsumptionTests(unittest.TestCase):
                              consumption=rows if isinstance(rows, list) or rows is None else [rows])
 
 
+FIXTURE = ROOT / 'build_tests' / 'fixtures' / 'resumo_diario_deteccao_real_284.json'
+REAL_NOW = '2026-11-25T18:00:00Z'
+
+
+def real_detection():
+    """The detector of #284 as it wrote it on 2026-11-25T17:53:50Z (formato_dados 2), trimmed: the values are the real ones.
+
+    Source: the real run of the detector, 9 units, 673202 bytes, SHA-256
+    d24cbb0cd3616c65e526e36e57665c1b8801d53c2e6540eb60206c2ffe9c269b. Kept, per unit: unidade, release, familia, linha, acoes, acao,
+    receitas, fornecedor; achados (a spread of the real combinations of action, feed severity and policy severity, without the
+    keys the summary never reads: severidade_oficial, correcoes_do_dono, classes_do_dono, versoes_do_secdb, fornecedor);
+    gatilhos_seletor (the first of each unit, without fonte_do_instante). Five units of nine.
+    """
+    return json.loads(FIXTURE.read_text(encoding='utf-8'))
+
+
+def real_unit(document, name):
+    return next(item for item in document['unidades'] if item['unidade'] == name)
+
+
+class RealDetectorTests(unittest.TestCase):
+    """Review of #279, P2-1 and P2-2: the form the detector writes today, not only ``severidade: HIGH``."""
+
+    def test_the_real_shape_has_what_the_review_found_in_it(self):
+        document = real_detection()
+        feed_null = [a for u in document['unidades'] for a in u['achados'] if a['severidade'] is None]
+        self.assertTrue(feed_null)                                   # subpackage findings from the secdb: feed severity null
+        self.assertEqual({a['via'] for a in feed_null}, {'subpacote-origem-secdb'})
+        self.assertTrue(all(a['severidade_politica'] in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INDETERMINADA') for a in feed_null))
+        rules = {g['regra'] for u in document['unidades'] for g in u['gatilhos_seletor']}
+        self.assertEqual(rules, {'imediata', '72h'})
+
+    def test_a_null_feed_severity_is_not_informed_never_unknown(self):
+        found = rd.summarize(real_detection(), now=REAL_NOW)
+        self.assertEqual({tuple(row['indeterminacoes']) for row in found['unidades']}, {()})
+        self.assertNotIn('SEVERIDADE_DESCONHECIDA', json.dumps(found))
+        self.assertFalse(found['avisar'])
+
+    def test_a_real_subpackage_finding_with_no_fix_opens_the_count_and_a_fix_ends_it(self):
+        """The finding is the real CVE of java21 (feed severity null, policy HIGH, RELEASE_NOVA); its action is set to the
+        two the review exercised, because no finding of the real run is REGISTRAR with a null severity."""
+        def day(number, action):
+            document = real_detection()
+            java = real_unit(document, 'java21')
+            java['achados'] = [a for a in java['achados'] if a['acao'] == 'RELEASE_NOVA'][:1]
+            java['achados'][0]['acao'] = action
+            java['acao'], java['acoes'] = action, {action: 1}
+            document['unidades'] = [java]
+            document['agora'] = day_of(number)
+            return document
+        first = rd.summarize(day(0, 'REGISTRAR'), now=instant(at(day_of(0)) + timedelta(hours=1)))
+        item = first['contagens'][0]
+        self.assertEqual((item['unidade'], item['estado'], item['desde']), ('java21', 'CONFIRMADA', day_of(0)))
+        self.assertIsNone(first['unidades'][0]['sem_correcao'][0]['indeterminado_desde'])
+        later = rd.summarize(day(40, 'REGISTRAR'), now=instant(at(day_of(40)) + timedelta(hours=1)),
+                             previous=rd.read_marker(rd.compose(first)))
+        self.assertTrue(later['avisar'])                             # the notice of the 30 days reaches a subpackage finding
+        fixed = rd.summarize(day(41, 'RELEASE_NOVA'), now=instant(at(day_of(41)) + timedelta(hours=1)),
+                             previous=rd.read_marker(rd.compose(later)))
+        self.assertEqual((fixed['contagens'], fixed['avisar']), ([], False))       # and a fix with a null severity ends it
+        gone = day(42, 'REGISTRAR')
+        gone['unidades'][0]['achados'], gone['unidades'][0]['acao'], gone['unidades'][0]['acoes'] = [], 'NENHUMA', {}
+        absent = rd.summarize(gone, now=instant(at(day_of(42)) + timedelta(hours=1)), previous=rd.read_marker(rd.compose(later)))
+        self.assertEqual(absent['contagens'], [])                    # a conclusive unit: the absence is a finding gone
+
+    def test_what_is_unknown_is_a_non_null_value_outside_the_vocabulary_of_its_field(self):
+        base = {'id': 'CVE-1', 'acao': 'REGISTRAR'}
+        for field, value, flagged in (
+                ('severidade', None, False), ('severidade', 'HIGH', False), ('severidade', 'INDETERMINADA', True),
+                ('severidade', 'SEVERE', True), ('severidade', 5, True),
+                ('severidade_politica', None, False), ('severidade_politica', 'INDETERMINADA', False),
+                ('severidade_politica', 'MEDIUM', False), ('severidade_politica', 'SEVERE', True),
+                ('severidade_politica', ['HIGH'], True),
+                ('categoria_severidade', None, False), ('categoria_severidade', 'GRAVE', False),
+                ('categoria_severidade', 'LEVE', False), ('categoria_severidade', 'INDETERMINADA', False),
+                ('categoria_severidade', 'MEDIA', True)):
+            with self.subTest(field=field, value=value):
+                row = rd.summarize(detection(unit('a', 'REGISTRAR', [dict(base, **{field: value})])), now=NOW)['unidades'][0]
+                self.assertEqual(row['indeterminacoes'], ['SEVERIDADE_DESCONHECIDA'] if flagged else [])
+
+    def test_the_real_immediate_rule_is_never_a_72_hour_window(self):
+        found = rd.summarize(real_detection(), now=REAL_NOW)
+        row = next(row for row in found['unidades'] if row['unidade'] == 'dotnet10')
+        self.assertEqual(row['estado'], 'ACAO_IMEDIATA_VENCIDA')
+        self.assertEqual({item['situacao'] for item in row['prazo_72h']}, {'IMEDIATO_VENCIDO'})
+        written = rd.text(found)
+        self.assertIn('| dotnet10 | NAO_INFORMADA | ROTA_ALTERNATIVA | ACAO_IMEDIATA_VENCIDA | imediato desde 2026-11-10T00:00:00Z |',
+                      written)
+        self.assertNotIn('PRAZO_72H_VENCIDO', written.split('go1-25')[0])
+        self.assertNotIn('72 h: 2026-11-10', written)
+        # the 72-hour rule of the same real run is untouched: go1-25 shows its own kind of cell
+        go = real_unit(real_detection(), 'go1-25')
+        self.assertIn('72h', {g['regra'] for g in go['gatilhos_seletor']})
+
+    def test_the_real_72_hour_rule_keeps_its_window(self):
+        document = real_detection()
+        document['unidades'] = [real_unit(document, 'go1-25')]
+        go = document['unidades'][0]
+        go['acao'], go['achados'] = 'ROTA_ALTERNATIVA', []
+        go['gatilhos_seletor'] = [g for g in go['gatilhos_seletor'] if g['regra'] == '72h']
+        row = rd.summarize(document, now=REAL_NOW)['unidades'][0]
+        self.assertEqual(row['estado'], 'PRAZO_72H_VENCIDO')
+        self.assertTrue(all(item['regra'] == '72h' for item in row['prazo_72h']))
+        self.assertIn('72 h: ', rd.text(rd.summarize(document, now=REAL_NOW)))
+
+    def test_the_immediate_rule_by_its_own_states(self):
+        def state(*triggers):
+            return rd.summarize(detection(unit('a', 'ROTA_ALTERNATIVA', [], list(triggers))), now=NOW)['unidades'][0]['estado']
+        later = '2026-11-19T06:00:00Z'               # published 10 h before the detection: a 72-hour window would be open
+        open_window = dict(trigger('C', 'NAO_VENCIDO', rule='imediata', earliest=later, latest=later))
+        self.assertEqual(state(open_window), 'ACAO_IMEDIATA_VENCIDA')             # the detection's NAO_VENCIDO is a 72-hour word
+        self.assertEqual(state(trigger('C', 'VENCIDO', rule='imediata')), 'ACAO_IMEDIATA_VENCIDA')
+        self.assertEqual(state(trigger('C', 'INDETERMINADO', rule='imediata', earliest=None, latest=None)),
+                         'ACAO_IMEDIATA_INDETERMINADA')
+        self.assertEqual(state(trigger('C', 'INDETERMINADO', rule='imediata')), 'ACAO_IMEDIATA_INDETERMINADA')   # the detection says so
+        self.assertEqual(state(trigger('C', 'NAO_VENCIDO', rule='imediata', earliest=None, latest=None)),
+                         'ACAO_IMEDIATA_INDETERMINADA')                               # no start, no "due since"
+        self.assertEqual(state(trigger('D', 'NAO_VENCIDO'), trigger('C', 'INDETERMINADO', rule='imediata', earliest=None, latest=None)),
+                         'ACAO_IMEDIATA_INDETERMINADA')               # an open 72-hour window does not hide it
+        self.assertEqual(state(trigger('D', 'VENCIDO'), open_window), 'ACAO_IMEDIATA_VENCIDA')
+        self.assertEqual(state(trigger('D', 'NAO_VENCIDO'), trigger('E', 'NAO_VENCIDO')), 'DENTRO_DA_TOLERANCIA_72H')
+        self.assertEqual(state(trigger('D', 'VENCIDO')), 'PRAZO_72H_VENCIDO')
+        self.assertEqual(state(trigger('D', 'INDETERMINADO', earliest=None, latest=None)), 'PRAZO_72H_INDETERMINADO')
+        self.assertEqual(state(), 'PRAZO_72H_INDETERMINADO')
+
+    def test_the_cell_of_an_immediate_trigger_says_since_when_and_the_72_hour_cell_is_unchanged(self):
+        def cell(*triggers):
+            text = rd.text(rd.summarize(detection(unit('a', 'ROTA_ALTERNATIVA', [], list(triggers))), now=NOW))
+            return next(line for line in text.splitlines() if line.startswith('| a |')).split(' | ')[-1].rstrip(' |')
+        self.assertEqual(cell(trigger('C', 'VENCIDO', rule='imediata', earliest='2026-11-13T00:00:00Z', latest=None)),
+                         'imediato desde 2026-11-13T00:00:00Z')
+        self.assertEqual(cell(trigger('C', 'VENCIDO')), '72 h: 2026-11-13T00:00:00Z')
+        self.assertEqual(cell(trigger('C', 'VENCIDO', rule='imediata', earliest='2026-11-14T00:00:00Z', latest=None),
+                              trigger('D', 'VENCIDO', rule='imediata', earliest='2026-11-12T00:00:00Z', latest=None),
+                              trigger('E', 'VENCIDO')), 'imediato desde 2026-11-12T00:00:00Z')
+        self.assertEqual(cell(trigger('C', 'INDETERMINADO', rule='imediata', earliest=None, latest=None)), '—')
+        self.assertEqual(cell(trigger('C', 'INDETERMINADO', rule='imediata')), '—')       # a date the detection did not stand by
+        self.assertEqual(cell(trigger('C', 'INDETERMINADO', rule='imediata'), trigger('D', 'VENCIDO')), '72 h: 2026-11-13T00:00:00Z')
+
+
+class ShapeTests(unittest.TestCase):
+    """Review of #279, P3: a value of the wrong type is an input the module refuses, never a TypeError."""
+
+    def test_a_bool_is_not_the_schema(self):
+        with self.assertRaises(rd.InvalidInput):
+            rd.summarize(dict(detection(unit('a')), esquema=True), now=NOW)
+        good = rd.state(rd.summarize(detection(unit('a')), now=NOW))
+        with self.assertRaises(rd.InvalidInput):
+            rd.summarize(detection(unit('a'), seen='2026-11-20T16:00:00Z'), now='2026-11-20T18:00:00Z',
+                         previous=dict(good, esquema=True))
+        raw = rd._canonical(dict(good, esquema=True))
+        sealed = f'<!-- {rd.MARKER_NAME} sha256={rd.hashlib.sha256(raw.encode()).hexdigest()} state={raw} -->\n'
+        with self.assertRaises(rd.InvalidInput):
+            rd.read_marker(sealed)
+
+    def test_each_field_of_the_wrong_type_is_invalid_input(self):
+        cases = {
+            'acoes a list': unit('a', acoes=[1]), 'acoes a text': unit('a', acoes='x'),
+            'fornecedor a list': unit('a', fornecedor=[1]), 'fornecedor a text': unit('a', fornecedor='x'),
+            'receitas a text': unit('a', receitas='x'), 'receitas a list': unit('a', receitas=[]),
+            'removidas not a list': unit('a', receitas={'removidas': 'x'}),
+            'removidas an object': unit('a', receitas={'removidas': {}}),
+            'a removal not an object': unit('a', receitas={'removidas': ['x']}),
+            'remocao_estimada a text': unit('a', receitas={'removidas': [{'remocao_estimada': 'x'}]}),
+            'remocao_estimada with numbers': unit('a', receitas={'removidas': [{'remocao_estimada': [1, 'x']}]}),
+            'fim_suporte a number': unit('a', fornecedor={'fim_suporte': 5}),
+            'release a number': unit('a', release=5),
+            'regra a list': unit('a', 'ROTA_ALTERNATIVA', [], [dict(trigger('C'), regra=['72h'])]),
+            'regra a number': unit('a', 'ROTA_ALTERNATIVA', [], [dict(trigger('C'), regra=72)]),
+            'prazo_72h a list': unit('a', 'ROTA_ALTERNATIVA', [], [dict(trigger('C'), prazo_72h=['VENCIDO'])]),
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name), self.assertRaises(rd.InvalidInput):
+                rd.summarize(detection(case), now=NOW)
+        for name, case in {'acoes null': unit('a', acoes=None), 'fornecedor null': unit('a', fornecedor=None),
+                           'receitas null': unit('a', receitas=None), 'release null': unit('a', release=None),
+                           'removidas null': unit('a', receitas={'removidas': None}),
+                           'remocao_estimada null': unit('a', receitas={'removidas': [{'remocao_estimada': None}]})}.items():
+            with self.subTest(case=name):
+                rd.summarize(detection(case), now=NOW)               # null is "not informed", as the real run has it
+
+
 class StateTests(unittest.TestCase):
     def test_the_72_hour_deadline_and_its_state(self):
         cases = (

@@ -52,8 +52,16 @@ is told, and this adds no rule), and it never carries an amount of money. A cycl
 ``SEM_DADO`` ("sem dado de consumo"), with its code: a missing figure is never shown as a level or as zero. It is not state:
 it is not in the marker.
 
-The 72 hours are the detection's own reading (``gatilhos_seletor``): this module shows the deadline,
-``inicio + 72 h`` (or ``inicio`` for an immediate rule), and the detection's state of it.
+The 72 hours are the detection's own reading (``gatilhos_seletor``), and only for the rule ``72h``: this module shows the
+deadline, ``inicio + 72 h``, and the detection's state of it. The rule ``imediata`` (D21-R1: CRITICAL or HIGH, and a removed
+recipe) has no tolerance: it is due from its start, its state is ``ACAO_IMEDIATA_VENCIDA`` (never a 72-hour label, never
+"inside the tolerance") and its cell says "imediato desde <start>".
+
+Severity (``tools/wolfi_monitor/DETECTOR.md``, section 3): a finding's ``severidade`` is the feed's, informative, and it is
+``null`` for every finding a subpackage received from the origin's secdb; the policy reads ``severidade_politica``
+(``CRITICAL|HIGH|MEDIUM|LOW``, or ``INDETERMINADA`` when it was not read). A ``null`` is "not informed", not unknown. Unknown
+is only a value that is not null and is outside the vocabulary of its field (``categoria_severidade``: ``GRAVE|LEVE|INDETERMINADA``).
+The action of the finding comes from the detector as it is: this module never reads the severity to decide a count.
 
 Nothing is published that names an account, an ARN, a role, a bucket, a login or a path: free text is
 cut, put in a code span, and replaced by a fixed text when it matches ``FORBIDDEN``; ``compose`` refuses a
@@ -71,6 +79,8 @@ ACTIONS = ('SAIDA', 'ROTA_ALTERNATIVA', 'RELEASE_NOVA', 'INDETERMINADO', 'REGIST
 # The actions of a finding that prove a fix somewhere; any other action of a finding proves nothing.
 FIX_ACTIONS = ('RELEASE_NOVA', 'ROTA_ALTERNATIVA')
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')
+POLICY_SEVERITIES = SEVERITIES + ('INDETERMINADA',)           # ``severidade_politica``: INDETERMINADA is a known value
+SEVERITY_CATEGORIES = ('GRAVE', 'LEVE', 'INDETERMINADA')
 DEADLINE_STATES = ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO')
 RULES = {'72h': timedelta(hours=72), 'imediata': timedelta(0)}
 FAILURE_TYPES = ('GATE_REPROVADO', 'CADEIA_PARADA')
@@ -136,7 +146,8 @@ def safe_text(value, limit=TEXT_LIMIT):
 def _units(detection, now):
     """The detection's units, checked, and its instant."""
     _require(isinstance(detection, dict), 'detection: not an object')
-    _require(detection.get('esquema') == DETECTION_SCHEMA and detection.get('ferramenta') == DETECTION_TOOL,
+    _require(type(detection.get('esquema')) is int and detection['esquema'] == DETECTION_SCHEMA
+             and detection.get('ferramenta') == DETECTION_TOOL,
              'detection: not the #215 detection, esquema 1')
     seen = _instant(detection.get('agora'), 'detection.agora')
     _require(seen <= now, 'detection: later than the summary')
@@ -151,12 +162,26 @@ def _units(detection, now):
         names.add(unit['unidade'])
         for key in ('achados', 'gatilhos_seletor'):
             _require(isinstance(unit.get(key, []), list), f'{unit["unidade"]}.{key}: not a list')
+        for key in ('acoes', 'fornecedor', 'receitas'):
+            _require(unit.get(key) is None or isinstance(unit[key], dict), f'{unit["unidade"]}.{key}: not an object')
+        _require(unit.get('release') is None or isinstance(unit['release'], str), f'{unit["unidade"]}.release: not text')
+        support = unit.get('fornecedor') or {}
+        _require(support.get('fim_suporte') is None or isinstance(support['fim_suporte'], str),
+                 f'{unit["unidade"]}.fornecedor.fim_suporte: not text')
+        removed = (unit.get('receitas') or {}).get('removidas')
+        _require(removed is None or (isinstance(removed, list) and all(
+            isinstance(item, dict) and (item.get('remocao_estimada') is None or (
+                isinstance(item['remocao_estimada'], list) and all(isinstance(day, str) for day in item['remocao_estimada'])))
+            for item in removed)), f'{unit["unidade"]}.receitas.removidas: not the list of removals')
         for finding in unit.get('achados', []):
             _require(isinstance(finding, dict) and isinstance(finding.get('id'), str)
                      and FINDING.fullmatch(finding['id']) is not None,
                      f'{unit["unidade"]}: a finding without a valid id')
         for trigger in unit.get('gatilhos_seletor', []):
             _require(isinstance(trigger, dict), f'{unit["unidade"]}: a trigger that is not an object')
+            _require((trigger.get('regra') is None or isinstance(trigger['regra'], str))
+                     and (trigger.get('prazo_72h') is None or isinstance(trigger['prazo_72h'], str)),
+                     f'{unit["unidade"]}: a trigger with a rule or a state that is not text')
     return seen, units
 
 
@@ -187,9 +212,11 @@ def _finding_states(unit, flags):
             state = 'INDETERMINADO'
             if action not in ACTIONS:
                 flags.add('ACAO_DO_ACHADO_DESCONHECIDA')
-        if 'severidade' in finding and finding['severidade'] not in SEVERITIES:
-            state = 'INDETERMINADO'
-            flags.add('SEVERIDADE_DESCONHECIDA')
+        for field, vocabulary in (('severidade', SEVERITIES), ('severidade_politica', POLICY_SEVERITIES),
+                                  ('categoria_severidade', SEVERITY_CATEGORIES)):
+            if finding.get(field) is not None and finding[field] not in vocabulary:   # null is "not informed"
+                state = 'INDETERMINADO'
+                flags.add('SEVERIDADE_DESCONHECIDA')
         known = states.get(finding['id'])
         if known is None or rank[state] < rank[known]:
             states[finding['id']] = state
@@ -377,8 +404,17 @@ def _deadlines(unit, flags):
             'arquitetura': trigger.get('arquitetura'), 'tipo': trigger.get('tipo'), 'regra': trigger['regra'],
             'prazo_mais_cedo': None if earliest is None else _text(_instant(earliest, 'trigger.inicio') + rule),
             'prazo_mais_tarde': None if latest is None else _text(_instant(latest, 'trigger.inicio') + rule),
-            'situacao': state})
+            'situacao': _situation(trigger['regra'], state, earliest)})
     return found
+
+
+def _situation(rule, detected, earliest):
+    """The rule ``72h`` keeps the detection's state of its window. The rule ``imediata`` has no window: it is due from
+    its start, so with a start and a reading the detection did not call indeterminate it is ``IMEDIATO_VENCIDO``,
+    whatever 72-hour state the detection computed for it, and otherwise ``INDETERMINADO``."""
+    if rule != 'imediata':
+        return detected
+    return 'INDETERMINADO' if detected == 'INDETERMINADO' or earliest is None else 'IMEDIATO_VENCIDO'
 
 
 def _state(action, failures, counts, deadlines):
@@ -388,8 +424,12 @@ def _state(action, failures, counts, deadlines):
         return 'SAIDA_POR_DATA'
     if action == 'ROTA_ALTERNATIVA':
         states = {item['situacao'] for item in deadlines}
+        if 'IMEDIATO_VENCIDO' in states:
+            return 'ACAO_IMEDIATA_VENCIDA'            # no tolerance at all (D21-R1), whatever the 72-hour triggers say
         if 'VENCIDO' in states:
             return 'PRAZO_72H_VENCIDO'
+        if any(item['regra'] == 'imediata' and item['situacao'] == 'INDETERMINADO' for item in deadlines):
+            return 'ACAO_IMEDIATA_INDETERMINADA'
         if not states or 'INDETERMINADO' in states:
             return 'PRAZO_72H_INDETERMINADO'      # no trigger is never inside the tolerance
         return 'DENTRO_DA_TOLERANCIA_72H'
@@ -518,7 +558,11 @@ def read_marker(body):
 def _deadline_cell(row):
     if row['saida'] is not None:
         return f"fim do suporte {safe_text(row['saida']['fim_suporte'] or '?', 40)}"
-    dated = [item['prazo_mais_cedo'] for item in row['prazo_72h'] if item['prazo_mais_cedo']]
+    immediate = [item['prazo_mais_cedo'] for item in row['prazo_72h']
+                 if item['regra'] == 'imediata' and item['situacao'] == 'IMEDIATO_VENCIDO' and item['prazo_mais_cedo']]
+    if immediate:
+        return f"imediato desde {min(immediate)}"
+    dated = [item['prazo_mais_cedo'] for item in row['prazo_72h'] if item['regra'] == '72h' and item['prazo_mais_cedo']]
     if dated:
         return f"72 h: {min(dated)}"
     notice = [item['aviso_apos'] for item in row['sem_correcao']]
