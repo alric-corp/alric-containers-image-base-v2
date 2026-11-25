@@ -2588,7 +2588,7 @@ class StructuralTableTests(unittest.TestCase):
         self.assertEqual(record['structural_table']['state'], 'OK')
         self.assertEqual(record['verdict']['decision'], 'HOLD')
         self.assertEqual({item['code'] for item in record['verdict']['indeterminate']}, {'STRUCTURAL_PAIR_UNKNOWN'})
-        self.assertEqual(len(record['verdict']['indeterminate']), 8)
+        self.assertEqual(len(record['verdict']['indeterminate']), REAL_DECISION['counts']['HOLD'])   # every unit without a baseline
 
     def test_a_table_that_cannot_be_read_does_not_stop_the_decisions_of_the_units(self):
         record = evaluate(Sim(), ('python3-13',), local=with_table(raw=False))
