@@ -282,6 +282,7 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
           'max_baseline_age_days': (1, RETENTION_DAYS - 1),
           'max_in_flight_minutes': (CYCLE_JOB_TIMEOUT_MINUTES + 5, 1380)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
+POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
 # ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
@@ -1311,10 +1312,16 @@ class Evaluation:
         if entry['reevaluation']['state'] != 'READ':
             raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where=entry['reevaluation']['reason'])
         return {'source': entry['source']['sha256'], 'components': entry['components']['sha256'],
-                'reevaluation': entry['reevaluation']['sha256'], 'policy': self.policy(sha, read)[0]}
+                'reevaluation': entry['reevaluation']['sha256'], 'policy': self.policy(sha, read, unit)[0]}
 
-    def policy(self, sha, read):
-        """(the hash of the promotion policy at ``sha``, the policy, the units it allows); Stop when not readable."""
+    def policy(self, sha, read, unit=None):
+        """(the hash of the promotion policy at ``sha``, the policy, the units it allows); Stop when not readable.
+
+        The whole file is validated whatever ``unit`` is (its form, the units of the catalog, their members): a policy that is not
+        readable is a Stop, never a pass. With a ``unit`` the hash is the one of the **projection** of the policy on that unit (the global
+        fields ``policy``, ``schema_version``, ``environment``, ``enabled`` and ``soak_hours`` and the entry of the unit itself), so
+        another unit entering or leaving the policy (a new family of the catalog) is not a change of the basis of this one.
+        """
         data = read(POLICY_PATH)
         if data is None:
             raise Stop('POLICY_NOT_READ', commit=sha, reason='the policy file is absent')
@@ -1322,7 +1329,12 @@ class Evaluation:
             policy, allowed = plan.promotion_policy(route.strict_json(data), self.catalog)
         except (route.Refused, plan.Refused) as error:
             raise Stop('POLICY_NOT_READ', commit=sha, reason=str(error)[:200]) from error
-        return plan.fingerprint(policy), policy, allowed
+        if unit is None:
+            return plan.fingerprint(policy), policy, allowed
+        projection = {name: policy[name] for name in POLICY_GLOBAL_FIELDS}
+        projection['projection'] = 'unit'
+        projection['entry'] = next((entry for entry in policy['units'] if entry['unit'] == unit), None)
+        return plan.fingerprint(projection), policy, allowed
 
     # -- the second source of the need (official Wolfi index and vendors), cut 3c second source
     def wolfi_index(self, arch):

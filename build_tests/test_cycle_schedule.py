@@ -544,6 +544,55 @@ class DecisionTests(unittest.TestCase):
         sim = baseline_sim(**{POLICY: json.dumps(real).encode()})
         self.assertEqual(decide(sim, sha=NEW)['reasons'], ['POLICY_CHANGED'])
 
+    def policy_at_the_baseline(self, edit):
+        document = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        edit(document)
+        return baseline_sim(**{POLICY: json.dumps(document).encode()})
+
+    def test_a_unit_entering_or_leaving_the_policy_is_not_a_change_of_the_policy_of_another_unit(self):
+        """Cron 45695432888: the new families of #276 were added to policies/promotion/DEV.json and python3-13 was ELIGIBLE for POLICY_CHANGED."""
+        real = json.loads((ROOT / POLICY).read_text(encoding='utf-8'))
+        newcomers = {'go1-27', 'nodejs26', 'python3-15'}
+        self.assertTrue(newcomers <= {entry['unit'] for entry in real['units']})
+        before = self.policy_at_the_baseline(lambda d: d.update(units=[e for e in d['units'] if e['unit'] not in newcomers]))
+        unit = decide(before, sha=NEW)
+        self.assertEqual((unit['decision'], unit['reasons']), ('NO_CHANGE', []))                  # nine units then, twelve now
+        for dropped in (newcomers, {'go1-26'}, {'dotnet10', 'java21'}):
+            with self.subTest(dropped=sorted(dropped)):
+                sim = self.policy_at_the_baseline(lambda d: d.update(units=[e for e in d['units'] if e['unit'] not in dropped]))
+                self.assertEqual(decide(sim, sha=NEW)['decision'], 'NO_CHANGE')
+        # the policy of the unit itself, and the global fields, are still a change
+        sim = self.policy_at_the_baseline(lambda d: d.update(units=[e for e in d['units'] if e['unit'] != 'python3-13']))
+        self.assertEqual(decide(sim, sha=NEW)['reasons'], ['POLICY_CHANGED'])                      # the unit was not in the policy then
+        for field, value in (('soak_hours', 7), ('enabled', False)):
+            with self.subTest(field=field):
+                sim = self.policy_at_the_baseline(lambda d: d.update({field: value}))
+                self.assertEqual(decide(sim, sha=NEW)['reasons'], ['POLICY_CHANGED'])
+
+    def test_the_projection_of_the_policy_does_not_loosen_the_reading_of_the_whole_file(self):
+        """The file is still validated whole: another unit's entry that is malformed, or a policy that is not readable, is a hold."""
+        def bad_members(document):
+            for entry in document['units']:
+                if entry['unit'] == 'go1-26':
+                    entry['members'] = ['go1-26']
+        unit = decide(self.policy_at_the_baseline(bad_members), sha=NEW)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'POLICY_NOT_READ'))
+        unit = decide(self.policy_at_the_baseline(lambda d: d['units'].append({'unit': 'not-in-the-catalog', 'members': ['x']})), sha=NEW)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'POLICY_NOT_READ'))
+        unit = decide(baseline_sim(**{POLICY: b'{"policy":"promotion"}'}), sha=NEW)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'POLICY_NOT_READ'))
+        # the whole-policy hash is still what policy() gives with no unit; the projection is of the unit, equal for two policies that differ elsewhere
+        ev = evaluation(Sim())
+        ev.catalog = list(CATALOG)
+        data = (ROOT / POLICY).read_bytes()
+        other = json.loads(data)
+        other['units'] = [entry for entry in other['units'] if entry['unit'] != 'go1-26']
+        whole = [ev.policy(HEAD, lambda path, raw=raw: raw)[0] for raw in (data, json.dumps(other).encode())]
+        part = [ev.policy(HEAD, lambda path, raw=raw: raw, 'python3-13')[0] for raw in (data, json.dumps(other).encode())]
+        self.assertNotEqual(whole[0], whole[1])
+        self.assertEqual(part[0], part[1])
+        self.assertNotEqual(part[0], ev.policy(HEAD, lambda path: data, 'go1-26')[0])
+
     def test_a_change_of_a_file_no_fact_hashes_is_not_a_change(self):
         # the evaluator proves only what the facts say: an unrelated file at the baseline commit changes nothing
         sim = baseline_sim(**{'README.md': b'another text\n'})
