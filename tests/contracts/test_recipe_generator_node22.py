@@ -152,7 +152,9 @@ class RecipeGeneratorNode22ContractTests(unittest.TestCase):
                          ("HOLD", "D46_EVIDENCE_ABSENT"))  # ...but its use is not authorized
         held = {k: v for k, v in result.eligibility.gates.items() if v != "PASS"}
         self.assertEqual(held, {"D46_NON_REGRESSION": "HOLD", "ACQUISITION_PATH": "NOT_OBSERVED",
+                                "TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED",
                                 **{k: v for k, v in held.items() if v == "REQUIRED_DOWNSTREAM"}})
+        self.assertIn("TRUST_BINDING", result.eligibility.downstream_gates_required)
         contract = prepare_mechanical_pr_contract(definition, trust=trust, candidate_root=ROOT)
         self.assertEqual((contract["eligibility"]["status"], contract["artifacts"], contract["release_lock"]),
                          ("HOLD", [], None))
