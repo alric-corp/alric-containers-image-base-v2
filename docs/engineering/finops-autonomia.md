@@ -100,3 +100,77 @@ Actions por unidade que constam do relatório r200 são estimativas do relatóri
 * A diferença entre o tempo do job e o tempo faturado além do arredondamento por job.
 * Runs fora da janela `created` lida e jobs ainda em execução (contados como incompletos).
 * A cobrança real: só entra se alguém com permissão a ler e injetar, com o escopo declarado.
+
+## 9. Ligação ao runner do ciclo (Worker D, #238, 2026-11-24; D60 §8, 2026-11-25)
+
+Os dois módulos acima continuam sendo a fonte da conta. O runner do ciclo (`pipeline/scripts/cycle_runner.py`) os chama por
+`pipeline/scripts/cycle_finops.py`, sem editar workflow, Billing nem Settings. **Decisão do Owner, D60 §8 (#36, 7151423243):**
+"Definir como destino inicial: Registro do ciclo. Anotações do GitHub Actions. Consolidação no resumo diário da #220. Alertas em
+50%, 75% e 90%. Política padrão: report. Não bloquear remediações necessárias apenas por estimativa financeira. Preservar limites
+técnicos e gates obrigatórios. Não inventar budget_usd ou tarifas. Utilizar os dados reais de consumo para propor valores de
+orçamento posteriormente. Não criar permissões de organização, integrações externas ou novas credenciais."
+
+### 9.1 Medição por ciclo (sempre)
+
+No fim de toda execução do runner (ciclo, retomada, HOLD ou conclusão) o consumo do ciclo é lido por GET e guardado em
+`finops.measurement` do `cycle-record`: para cada run dos estágios (as tentativas que falharam e as execuções anteriores do
+ciclo incluídas), `GET /actions/runs/{id}/jobs?filter=all`. Segundos medidos (`MEDIDO_API_RUNS`), minutos arredondados por job
+(`ESTIMADO`), por workflow, unidade, arquitetura (amd64 e arm64 pelos rótulos do runner) e run, o pico de jobs simultâneos e as
+arquiteturas sem job lido. Nenhum valor em dinheiro é produzido (não há tarifa no código). A execução do próprio runner está em
+andamento quando ele mede: o job dela não terminou, então ela é **nomeada e deixada de fora** (`RUN_IN_PROGRESS_NOT_COUNTED`) e o
+relatório diz `complete: false`; job que não terminou, tempo inválido ou run ilegível têm o mesmo efeito, e cada número é um limite
+inferior. Uma medição que falha nunca muda o resultado do ciclo. Linha de base real: o ciclo completo de python3-13 de 2026-11-23
+mediu 1306 s e 27 min estimados em 11 jobs (um em runner arm64), 13 min deles do job do próprio ciclo; com ela se propõe o orçamento
+depois, não antes.
+
+### 9.2 Verificação antes de cada dispatch (com `--finops-params`)
+
+O arquivo JSON de parâmetros só exige `limits` (nomes canônicos da #235: `max_attempts`, `max_duration_seconds`, `max_concurrent_jobs`;
+são também os limites do ciclo). Nada que seja dinheiro tem valor padrão. O **bloco financeiro** (`budget_usd`, `hold_percent`,
+`rates`, `max_age_seconds` e `planned_jobs`) é tudo ou nada; sem ele **não há estimativa financeira e nada pode bloquear por
+dinheiro**, e só os limites técnicos são verificados (tentativas, duração planejada se `planned_jobs` for dado, concorrência). Com ele,
+`finops_budget_preflight.evaluate` roda, e uma arquitetura planejada sem tarifa é recusada antes de o ciclo começar. Opcionais:
+`consumed` e `observed_at` (a leitura do consumo do mês; juntos, com o bloco), `alert_percents` (50, 75, 90 por padrão),
+`alert_destination` (`log` por padrão) e `on_threshold` (`report` por padrão).
+
+| Motivo | Padrão (`on_threshold: report`) | `on_threshold: hold` |
+|---|---|---|
+| tentativas, duração ou concorrência acima do limite da #235; entrada inválida (com o motivo guardado) | HOLD `BUDGET_HOLD` | HOLD |
+| teto atingido lido de **cobrança real** (`COBRANCA_REAL`; a plataforma deixa de iniciar jobs) | HOLD | HOLD |
+| teto atingido lido de uma **estimativa** | só reporta | HOLD |
+| projeção acima do limiar (`ACIMA_DO_LIMIAR`) | **só reporta** | HOLD |
+| consumo ausente, leitura velha, no futuro ou sem horário | **só reporta** | HOLD |
+
+Nenhum HOLD vem de estimativa financeira por padrão (D60 §8), e uma atualização necessária não é bloqueada por ela. O critério da #238
+"o preflight bloqueia o início do ciclo acima do limiar" só vale com `on_threshold: hold`, que é decisão do Owner e vem desligada. O HOLD
+é o fim do despacho, nunca um desvio: nenhum gate, scan ou teste é tocado, e nenhum parâmetro converte a recusa de outro gate em passe.
+Valores absurdos (um `budget_usd` como `1e-999999`) são recusados na carga ou viram HOLD `ENTRADA_INVALIDA`, nunca uma exceção. O
+registro guarda só percentuais, nunca valores em dinheiro.
+
+### 9.3 Alerta: destino e formato
+
+Os destinos iniciais são os da D60 §8: o **registro do ciclo** (`finops.alert`) e as **anotações do Actions** (`alert_destination: log`,
+o padrão, que também deixa o registro); a consolidação no **resumo diário da #220** lê o registro. Não há integração externa, segredo
+nem permissão nova. O nível é o maior limiar alcançado pela leitura do consumo; a anotação é `::notice::` no primeiro nível e
+`::warning::` acima dele (nunca `::error::`: o alerta não é falha do run), sem valor em dinheiro, e é dita **uma vez por nível por
+ciclo**, não por execução: os níveis que as execuções anteriores do ciclo já emitiram vêm do registro delas (`emitted_levels`).
+
+Campo `finops.alert` do `cycle-record` (a leitura do resumo diário; `null` sem bloco financeiro ou sem leitura do consumo):
+
+```json
+{"schema": 1, "level": 75, "percent_of_budget": {"value": "80.0", "origin": "COBRANCA_REAL"},
+ "thresholds": [{"percent": 50, "reached": true}, {"percent": 75, "reached": true}, {"percent": 90, "reached": false}],
+ "basis_origin": "COBRANCA_REAL", "observed_at": "2026-11-24T12:00:00Z", "destination": "log", "emitted_levels": [75]}
+```
+
+`level` é `null` abaixo do primeiro limiar. O consumo do mês é **entrada** (`consumed`): a leitura exige permissão de organização que o
+runner não tem, e nenhuma permissão é criada.
+
+### 9.4 O que falta e de quem é
+
+- **OP 1:** passar `--finops-params` ao runner no `cycle-dev.yml` e decidir de onde vem o arquivo e a leitura do consumo do mês que
+  alimenta `consumed` e `observed_at`; ligar a leitura do `finops.alert` no resumo diário (#220, Worker B).
+- **Owner:** orçamento e tarifas, quando propostos a partir dos dados reais de consumo (o código não tem nenhum), `on_threshold`
+  e a leitura de cobrança da organização.
+- Estimativa para o Owner configurar o Billing: a medição real acima (27 min estimados por ciclo de uma unidade, 11 jobs) é o dado de
+  entrada; multiplicada pelos ciclos por mês e pelas tarifas dele, dá a operação recorrente (`ESTIMADO`).
