@@ -114,7 +114,7 @@
           "acceptance": null
         },
         {
-          "kind": "ROUTE_DELIVERY",
+          "kind": "GATE_DELIVERY",
           "item": "#124",
           "pr": "#201",
           "integrated_sha": "7f077ce5b7d582b1ffbc398bef5786eca0096eb9",

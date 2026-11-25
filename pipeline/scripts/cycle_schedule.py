@@ -106,8 +106,10 @@ The verdict of the evaluation, in the record and in the exit of the process (#23
 kept apart, because a daily run that is red for a reason everybody knows hides the day something real happens. The
 verdict has five values:
 
-* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists them (``eligible``); this
-  is what the mutable path of 3c-3 will act on. Exit 0.
+* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists the units that need a cycle
+  (``eligible``) and the requests to move a pin (``pin_updates``, a unit whose row says ``PIN_UPDATE_REQUEST``: the vendor is
+  ahead of the pin of its route; no cycle is needed for it and it takes no active-unit slot); the mutable path of 3c-3 will act
+  on these two lists and on nothing else. With ``eligible`` empty the verdict is a pin request only: no cycle is needed. Exit 0.
 * ``DEFERRED``: no unit is ELIGIBLE, nothing is undetermined and at least one unit waits for a run in flight
   (``deferred``). Exit 0, a green run. It is not ``NO_CHANGE`` and not ``ELIGIBLE``.
 * ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block: a pair (unit, code) of the
@@ -282,7 +284,7 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
 BASIS = ('source', 'components', 'reevaluation', 'policy')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
-# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
+# ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
 # ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
 # or deferred and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven:
 # a red run).
@@ -299,7 +301,8 @@ PROVES = ('the files of the build of the unit (recipes, included files, melange 
           'the promotion policy is the same')
 VERDICT_DOES_NOT_PROVE = (
     'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
-    'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
+    'a green run is not "nothing to do": only ELIGIBLE says that a cycle is needed (the units in eligible) or that a pin is to be moved '
+    '(the units in pin_updates); with eligible empty the verdict is a pin request only and no cycle is needed',
     'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
     'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
     'a unit whose row says action PIN_UPDATE_REQUEST (the vendor is ahead of the pin of its route) is not in eligible and needs no cycle: it '
@@ -1605,6 +1608,8 @@ class Evaluation:
                 continue
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif unit.get('action') == 'PIN_UPDATE_REQUEST':
+                continue          # a request to move a pin starts no cycle: it takes no active-unit slot and waits for no run in flight
             elif deferrals:   # a run is alive in the destination: this unit would start, later; nothing is dispatched now
                 unit.update(decision='DEFERRED', code=deferrals[0], reasons=[], dedup_key=None,
                             data={'deferrals': list(deferrals), 'would_be_eligible_for': list(unit['reasons'])})
@@ -1710,7 +1715,11 @@ def _summary(record, environ):
         return
     lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '',
              f"trigger: {record['trigger']['event']}" + (f" ({record['trigger']['cron']})" if record['trigger']['cron'] else ''), '']
-    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
+    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" + (f" ({unit['action']})" if unit.get('action') else '')
+              for unit in record['units']]
+    for item in record['verdict'].get('pin_updates', []):
+        lines.append(f"- {item['unit']}: {item['action']}, pin update, " + ', '.join(
+            f"{pin['package']} {pin['pinned']} -> {pin['available']}" for pin in item['packages']))
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
         lines += ['', 'Green on purpose: no unit is ELIGIBLE and a run is in flight for the deferred units above. Nothing was '

@@ -2253,6 +2253,8 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(record['verdict']['decision'], 'HOLD')   # ... and the record says so
                 self.assertEqual(record['verdict']['indeterminate'], [{'unit': None, 'code': 'UNEXPECTED_ERROR'}])
                 self.assertEqual(record['units'], [])
+                self.assertEqual({name: record['verdict'][name] for name in ('eligible', 'eligible_not_actionable', 'pin_updates', 'pin_updates_not_actionable')},
+                                 {'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': []})
                 self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
                 self.assertNotIn('a defect in the evaluation', adapter.canonical(record))   # only the type, never the text
 
@@ -2917,7 +2919,8 @@ class ApprovedOriginsTests(unittest.TestCase):
         self.assertEqual(dotnet['deliveries'][0]['integrated_sha'], 'd46c174f369e94559b3a8ba802bab65367d48b64')
         self.assertIsNone(node['real_release'])                                        # told, never invented
         self.assertEqual(node['real_release_absent']['code'], 'NO_REAL_RELEASE')       # a closed code, not a word
-        self.assertEqual({item['kind'] for item in node['deliveries']}, {'ROUTE_DELIVERY'})
+        self.assertEqual([(item['kind'], item['pr'], item['integrated_sha'][:8], item['reviewed_object'][:8]) for item in node['deliveries']],
+                         [('ROUTE_DELIVERY', '#201', '7f077ce5', '02e71325'), ('GATE_DELIVERY', '#201', '7f077ce5', 'd0f0a9ad')])   # the retention delta is the gate
         self.assertEqual({(item['pr'], item['integrated_sha']) for item in node['deliveries']},
                          {('#201', '7f077ce5b7d582b1ffbc398bef5786eca0096eb9')})        # the PR that brought the route and its retention
         for name, unit in units.items():
@@ -3024,6 +3027,8 @@ class ApprovedOriginsTests(unittest.TestCase):
             'an anchor role that is not closed': put('units', 'nodejs22', 'origin', 'anchors', 0, 'role', value='other'),
             'an anchor path outside the folder of the pipeline, with its real hash': lambda d: d['units']['nodejs22']['origin']['anchors'][0].update(
                 path='README.md', sha256=hashlib.sha256((ROOT / 'README.md').read_bytes()).hexdigest()),
+            'an anchor path under another folder than the pipeline, with its real hash': lambda d: d['units']['nodejs22']['origin']['anchors'][0].update(
+                path='docs/technical/03-workflows.md', sha256=hashlib.sha256((ROOT / 'docs/technical/03-workflows.md').read_bytes()).hexdigest()),
             'an anchor path with two dots in a name': put('units', 'nodejs22', 'origin', 'anchors', 0, 'path', value='pipeline/release/a..b/x.yaml'),
             'an anchor repeated whole': put('units', 'nodejs22', 'origin', 'anchors', 1, value=dict(node['origin']['anchors'][0])),
             'an anchor field more': put('units', 'nodejs22', 'origin', 'anchors', 0, 'extra', value=1)}
@@ -3039,7 +3044,7 @@ class ApprovedOriginsTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
         self.assertEqual(self.held(real_evidence()), set())                              # the control: the real document reads
     # -- the evidence binds: the file is pinned, the texts are the published ones, the unit is its own, the pinned files are the files
-    EVIDENCE_HASH = '52731a547e87e1d16c8fc315e9ac957ce234f1d85a4cbb1067251fd34fcfd64f'
+    EVIDENCE_HASH = 'bea134670ee3fa5f37303e15ad1ad2236edc12a7460eabf62dd1e91950e08f66'
     DECLARATION_HASH = 'b8105c962a4b837f9c217be890d6ce494e57f5eddac9477de515f26360473fe3'
     # The sha256 of the literal text of each decision, as its registrar published it in the comment (and as the text hashes to).
     PUBLISHED_TEXT_HASHES = {
@@ -3198,6 +3203,73 @@ class ApprovedOriginsTests(unittest.TestCase):
         record = evaluate(Sim(), UNITS, local=self.local_with(self.node_pin(signer='A' * 40)))
         self.assertIn('approved one', unit_of(record, 'nodejs22')['data']['reason'])        # the unit says why it is refused
         self.assertIn('approved one', record['origins']['evidence']['units']['nodejs22']['reason'])
+
+    def test_a_line_that_is_repeated_where_a_value_is_read_is_a_hold_even_if_the_first_is_the_wrong_one(self):
+        """P3-1 of the review of #281: the last (or the first) of two lines must not decide silently."""
+        folder, recipe_path = 'pipeline/release/nodejs22/v22.99.0', 'pipeline/melange/image-base-nodejs-22.yaml'
+        good_x64 = 'a' * 64
+
+        def with_line(path, line, first=False):
+            files = self.node_pin()
+            text = files[path].decode()
+            files[path] = (line + text if first else text + line).encode()
+            return files
+        cases = (
+            ('the signed manifest, the wrong one first', with_line(f'{folder}/SHASUMS256.txt', f"{'f' * 64}  node-v22.99.0-linux-x64.tar.xz\n", True),
+             'more than once'),
+            ('the signed manifest, the wrong one last', with_line(f'{folder}/SHASUMS256.txt', f"{'f' * 64}  node-v22.99.0-linux-x64.tar.xz\n"),
+             'more than once'),
+            ('a tarball line of the pins', with_line(f'{folder}/PINS', f'tarball node-v22.99.0-linux-x64.tar.xz {good_x64}\n'), 'repeated'),
+            ('a binary line of the pins', with_line(f'{folder}/PINS', f"binary x86_64 {'c' * 64}\n"), 'repeated'))
+        for name, files, expected in cases:
+            with self.subTest(name):
+                self.assertIn(expected, self.reason_of(files, 'nodejs22'))
+        files = self.node_pin()
+        files[recipe_path] = re.sub(r'(?m)^(        x86_64\) expected=[0-9a-f]{64} ;;\n)', lambda m: m[1] + m[1], files[recipe_path].decode(), count=1).encode()
+        self.assertIn('more than once', self.reason_of(files, 'nodejs22'))
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['packages'].append(dict(document['packages'][0]))
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('more than once', self.reason_of(files, 'dotnet10'))
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['packages'][0]['files'].append(dict(document['packages'][0]['files'][0], sha512='9' * 128))
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('more than once', self.reason_of(files, 'dotnet10'))
+
+    def test_the_recipe_the_vendor_and_the_origin_hosts_are_each_held_by_their_own_rule(self):
+        recipe_path = 'pipeline/melange/image-base-nodejs-22.yaml'
+
+        def node(change):
+            files = self.node_pin()
+            files[recipe_path] = change(files[recipe_path].decode()).encode()
+            return files
+        extra_name = node(lambda t: t.replace('  name: image-base-nodejs-22', '  name: image-base-nodejs-22\n  name: image-base-nodejs-22', 1))
+        self.assertIn('does not pin exactly', self.reason_of(extra_name, 'nodejs22'))
+        for version in ('22.99', 'v22.99.0', '22.99.0-rc1', '22.099.0'):
+            with self.subTest(version=version):
+                files = node(lambda t: re.sub(r'(?m)^  version: "[^"]+"$', f'  version: "{version}"', t, count=1))
+                self.assertIn('does not pin exactly', self.reason_of(files, 'nodejs22'))
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['vendor'] = 'Somebody else'
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('not the pins of the approved vendor', self.reason_of(files, 'dotnet10'))
+        files = self.dotnet_pin()
+        files[upstream] = b'not json'
+        self.assertIn('not JSON', self.reason_of(files, 'dotnet10'))
+        real = real_evidence()
+        for unit, edits in (('nodejs22', (('host', 'Nodejs.org'), ('host', 'nodejs.org/'), ('host', 'a' * 70), ('host', 5), ('host', ''))),
+                            ('dotnet10', (('hosts', 'builds.dotnet.microsoft.com'), ('hosts', ['Builds.dotnet.microsoft.com']),
+                                          ('hosts', ['builds.dotnet.microsoft.com', 5]), ('hosts', ['x' * 70]), ('hosts', {})))):
+            for key, value in edits:
+                with self.subTest(unit=unit, key=key, value=value):
+                    document = copy.deepcopy(real)
+                    document['units'][unit]['origin'][key] = value
+                    self.assertEqual(self.held(document), {unit})
 
     def test_each_link_of_upstream_json_is_told_by_its_own_reason(self):
         def edited(files, path, change):
@@ -3689,6 +3761,72 @@ class SecondSourceTests(unittest.TestCase):
         self.assertEqual(quiet['decision'], 'NO_CHANGE')
         wolfi = decided(Source(newer={'xz': '5.8.5-r0'}))
         self.assertEqual((wolfi[1]['action'], wolfi[1]['pin_update'], wolfi[2]['pin_updates']), ('CYCLE', None, []))
+
+    def pin_and_cycle_sim(self):
+        """python3-13 with its baseline (an official Wolfi package newer than its SBOM: it needs a cycle) and nodejs22 with its own baseline
+        and build run (its SBOM already has that package: the Wolfi side is unchanged, only the vendor is ahead of its pin)."""
+        sim = Sim()
+        record = derived(REAL['records']['45295882505'], 45299000001, unit='nodejs22', build_sha=HEAD)
+        for entry in record['stages']:
+            if entry['stage'] == 'build':
+                entry['run_id'] = 45299000099
+                entry['url'] = entry['url'].replace('45294038230', '45299000099')
+        sim.add_run(45299000001, 'nodejs22', HEAD, record=record, conclusion='success')
+        data = signed.sbom_zip(members=['nodejs22', 'nodejs22-dev'], packages=dict(signed.REAL_RUNTIME, xz='5.8.5-r0'))
+        sim.zips[15099000099] = data
+        sim.artifacts[45299000099] = [{'id': 15099000099, 'name': 'sbom-and-build-inputs-1', 'expired': False, 'digest': signed.digest(data)}]
+        return sim
+
+    def test_a_pin_update_request_takes_no_active_unit_slot_and_does_not_starve_the_cycle_of_another_unit(self):
+        """P2-1 of the review of #283: with max_active_units 1, a request to move a pin must not spend the one slot of a cycle, in either order."""
+        for order in (('nodejs22', 'python3-13'), ('python3-13', 'nodejs22')):
+            with self.subTest(order=order):
+                ev = evaluation(self.pin_and_cycle_sim(), order, params={'max_active_units': 1},
+                                source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+                record = ev.run()
+                rows = {row['unit']: row for row in record['units']}
+                self.assertEqual((rows['python3-13']['decision'], rows['python3-13']['action']), ('ELIGIBLE', 'CYCLE'), rows['python3-13'])
+                self.assertEqual((rows['nodejs22']['decision'], rows['nodejs22']['action']), ('ELIGIBLE', 'PIN_UPDATE_REQUEST'), rows['nodejs22'])
+                self.assertEqual((record['verdict']['decision'], record['verdict']['eligible']), ('ELIGIBLE', ['python3-13']))
+                self.assertEqual([item['unit'] for item in record['verdict']['pin_updates']], ['nodejs22'])
+                self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+        # a pin request alone: the verdict is ELIGIBLE with eligible empty, and no active-unit slot is taken
+        ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22',), params={'max_active_units': 1}, source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        record = ev.run()
+        self.assertEqual((record['verdict']['decision'], record['verdict']['eligible'], record['budget']['active_units']['selected']),
+                         ('ELIGIBLE', [], 0))
+        self.assertEqual(len(record['verdict']['pin_updates']), 1)
+
+    def test_a_pin_update_request_is_not_deferred_by_a_run_in_flight_and_a_blocker_of_the_evaluation_still_holds_it(self):
+        for gate, expected in (({'state': 'DEFERRED', 'code': 'ACTIVE_RUN_IN_FLIGHT'}, {'nodejs22': ('ELIGIBLE', 'PIN_UPDATE_REQUEST'),
+                                                                                         'python3-13': ('DEFERRED', 'ACTIVE_RUN_IN_FLIGHT')}),
+                               ({'state': 'HOLD', 'code': 'DEVELOP_CI_RUNNING'}, {'nodejs22': ('HOLD', 'DEVELOP_CI_RUNNING'),
+                                                                                   'python3-13': ('HOLD', 'DEVELOP_CI_RUNNING')})):
+            with self.subTest(gate=gate['code']):
+                ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22', 'python3-13'), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+                ev.active_runs = lambda gate=gate: dict(gate)
+                record = ev.run()
+                self.assertEqual({row['unit']: (row['decision'], row.get('action') if row['decision'] == 'ELIGIBLE' else row['code'])
+                                  for row in record['units']}, {unit: (decision, second if decision == 'ELIGIBLE' else second)
+                                                                for unit, (decision, second) in expected.items()}, record['units'])
+
+    def test_the_summary_of_the_run_shows_the_action_and_the_pin_updates_and_the_verdict_says_no_cycle_for_a_pin_request_only(self):
+        ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22', 'python3-13'), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        record = ev.run()
+        with tempfile.TemporaryDirectory() as folder:
+            summary = Path(folder) / 'summary.md'
+            schedule._summary(record, {'GITHUB_STEP_SUMMARY': str(summary)})
+            text = summary.read_text(encoding='utf-8')
+        self.assertIn('- nodejs22: ELIGIBLE ELIGIBLE (PIN_UPDATE_REQUEST)', text)
+        self.assertIn('- python3-13: ELIGIBLE ELIGIBLE (CYCLE)', text)
+        self.assertIn('- nodejs22: PIN_UPDATE_REQUEST, pin update, image-base-nodejs-22 22.23.5 -> 22.24.0', text)
+        # a pin request only: the verdict says no cycle is needed, in the guide of the run and in what it does not prove
+        only = evaluation(self.pin_and_cycle_sim(), ('nodejs22',), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0')).run()
+        self.assertEqual((only['verdict']['decision'], only['verdict']['eligible']), ('ELIGIBLE', []))
+        joined = ' '.join(only['verdict']['does_not_prove'])
+        self.assertIn('with eligible empty the verdict is a pin request only and no cycle is needed', joined)
+        self.assertNotIn('only ELIGIBLE says a cycle is needed, and only for the units it lists', joined)
+        self.assertIn('no cycle is needed for it and it takes no active-unit slot', schedule.__doc__)
 
     def test_under_a_hold_verdict_a_pin_update_is_information_like_an_eligible_unit(self):
         _, row = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))
