@@ -654,15 +654,54 @@ não do script.
 
 **A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
 estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
-`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25,
-go1-26, java21, java25, nodejs24 e python3-14; `ROUTE_GATE_REFUSED` para dotnet10 e nodejs22 (o estado lido no run 45316504262 e
-conferido por GET: os sete runs de `cycle-dev.yml` são todos da python3-13). Um par fora da tabela (uma unidade nova, ou uma
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para dotnet10,
+go1-25, go1-26, java21, java25, nodejs22, nodejs24 e python3-14 (conferido por GET: os sete runs de `cycle-dev.yml` são todos da
+python3-13). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
+(a declaração de origens abaixo); as duas unidades passam para o bloqueio seguinte, `NO_BASELINE`, e um par da tabela que passou para
+outro bloqueio estrutural é informado em `structural_cleared`. Um par fora da tabela (uma unidade nova, ou uma
 linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
 pessoa olhar e, se for o caso, acrescentar o par por PR. Uma tabela ausente, ilegível, com chave duplicada ou fora da forma
 fechada (chaves exatas, código da lista fechada, pares únicos e em ordem) é `HOLD` `STRUCTURAL_TABLE_NOT_READ`, e nada é estrutural.
 Um par da tabela cuja unidade passou do bloqueio é informado (`structural_cleared`, e um `::notice::` pedindo para tirar o par),
 sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
 registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
+
+**As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
+do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
+recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,
+fora de `policies/`): hoje `dotnet10` (`factory-aspnet-10`, `factory-dotnet-10-sdk`) e `nodejs22` (`image-base-nodejs-22`), o que a
+D42 manda espelhar. O workflow a passa com `--origins "$GITHUB_WORKSPACE/pipeline/route-origins.json"` e o evento `schedule` lê
+**exatamente esse arquivo, do próprio commit, e nenhum outro** (o script recusa, com saída 2, outro arquivo, uma cópia dos mesmos
+bytes em outro caminho, um link ou a ausência da opção); o arquivo é lido uma vez, e os bytes analisados são os bytes dos quais sai o hash.
+
+**A evidência da origem, o que ela prova e o que não prova.** A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`
+(esquema 3, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) guarda, por unidade em rota, **só o que não muda com
+uma versão**: (a) as **decisões do Owner** que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o
+registrador publicou, o SHA-256 do texto literal; (b) as **entregas**, com `kind` fechado e ao menos uma `ROUTE_DELIVERY` (dotnet10, a #221 no
+`d46c174f`; nodejs22, o PR #201, `7f077ce5`, que trouxe os cinco commits da rota e a retenção); (c) a release real que a rota construiu (os
+membros são exatamente `{unidade, unidade-dev}` e a release é do run de build dela) ou o código fechado da ausência (`NO_REAL_RELEASE`, com a
+referência do registro; texto livre não vale); (d) a **identidade da origem**: o tipo (`node-signed-manifest` ou `dotnet-official-hashes`),
+o fornecedor, os hosts oficiais, os assinantes aprovados, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
+`PINNED`, `verify-release.sh`, `derive-binary-hash.sh` e `check-recipe-pins.sh`), que também não mudam com a versão.
+
+O que uma versão move (a receita, o `PINS`, o `SHASUMS256.txt` e a `.sig` da versão, o `upstream.json`, o framework apko) **não está na evidência
+e não tem hash em teste**: o avaliador o lê do checkout e confere a **consistência** (`cycle_origin_links.py`). Node: a versão da receita é a do
+diretório do `PINS`; o assinante do `PINS` é um dos aprovados e está nas chaves fixadas (e os aprovados são exatamente as chaves fixadas); os dois
+hashes de tarball da receita são os do `PINS` e os do `SHASUMS256.txt`; os hashes de `bin/node` que a receita confere são os do `PINS`; a
+`.sig` existe. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
+pacote no `upstream.json`, de mesma versão, com as âncoras dele em hosts oficiais, e o framework apko fixa essa versão. **Uma troca de pino
+coerente passa** (a atualização mecânica da #218 edita só a receita e os arquivos da versão nova, e a evidência não entra na allowlist dela); uma
+incoerente, ou adulterada, é `HOLD` só daquela unidade (`ROUTE_ORIGIN_NO_EVIDENCE`, com o motivo), e a outra rota segue aprovada. O estado é
+`FORM_AND_LOCAL_LINKS` (campo do registro, por unidade e no total; `PARTIAL` quando uma unidade falha; `proves` e `does_not_prove` na
+evidência, e `not_verified`). **Não confere**: a assinatura OpenPGP do manifesto do fornecedor (é do gate do build), o fornecedor ao vivo, o
+texto das decisões nos comentários (vale por leitura de quem revisa), a existência da release no destino, **nem a não regressão da D46**. A
+**aprovação da origem não prova a D46**: a nodejs24 está em `HOLD` por essa classe (#271), e a nodejs22 tem o mesmo desenho sem evidência D46.
+**Uma origem declarada não é uma autorização para produzir**: quem decide a produção são os gates do build, da aprovação e da promoção (D41, D46).
+Para a nodejs22 a aprovação são as decisões D40, D41 e D42 (D59 §7), a entrega da rota é o PR #201, a origem oficial é a do fornecedor, ligada
+por consistência ao `SHASUMS256.txt` e à `.sig` da versão que a receita fixa, e a ausência de release é `NO_REAL_RELEASE`. Problema do arquivo
+(ausente, de outra declaração, fora da forma fechada) é `HOLD` `ORIGINS_EVIDENCE_NOT_READ` e nenhuma rota é aprovada. O registro traz a
+declaração, o hash e a evidência de cada rota (`origins` e `route.evidence`); as referências a comentários valem por leitura, não por consulta
+do avaliador.
 
 **Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação

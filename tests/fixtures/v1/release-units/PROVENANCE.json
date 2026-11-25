@@ -16,8 +16,8 @@
     {
       "path": "catalog.json",
       "origin": "SCENARIOS + CATALOG @ 87e59b4",
-      "content": "18 catalog artifacts and the 9 canonical units (unit_id/runtime/dev/members): the 16 of V1 plus python3-13-dev and python3-14-dev (#122).",
-      "sha256": "a5fcad9a9b1b2627f435a1bc3516ad4406857fce55de83e340f5c71c3721aaa1"
+      "content": "24 catalog artifacts and the 12 canonical units (unit_id/runtime/dev/members): the 16 of V1, python3-13-dev and python3-14-dev (#122), and go1-27, nodejs26 and python3-15 with their -dev (D11, #211).",
+      "sha256": "c4f59e5439c05f1fe1d7f057be012e33ff143bb7a1dcfecdda6ba39fd0ca646b"
     },
     {
       "path": "accepted.json",
@@ -41,6 +41,12 @@
     "source": "owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes",
     "not_from_v1": "the names python3-13-dev and python3-14-dev, the two-member Python units, the -dev members in accepted.json, and the selection of refused.json case singleton-plus-incomplete",
     "still_from_v1": "the input rule (a non-empty list of distinct catalog names), the complete runtime/dev pair rule, the canonical order, the seven other pairs, the 511 cases and their unit_ids, and every V1 error message",
-    "transformation": "the base files at 7a36c200, with each python3-13 or python3-14 followed by its -dev wherever it appears; refused.json keeps the V1 cases and adds python-runtime-only and python-dev-only"
+    "transformation": "the base files at 7a36c200, with each python3-13 or python3-14 followed by its -dev wherever it appears; refused.json keeps the V1 cases and adds python-runtime-only and python-dev-only",
+    "d11": {
+      "item": "#211 (D11)",
+      "source": "owner decision D11 of 2026-11-19 (OWNER_DECISION 6998956195 on #211): go1-27, nodejs26 and python3-15 enter the catalog, each with its runtime and -dev",
+      "not_from_v1": "the units go1-27, nodejs26 and python3-15 and their six names in catalog.json",
+      "still_from_v1": "the rules, the 511 cases of accepted.json over the nine other units and every case of refused.json; none of them selects a D11 unit, so none changes"
+    }
   }
 }

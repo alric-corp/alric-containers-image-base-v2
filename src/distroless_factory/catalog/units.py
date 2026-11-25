@@ -17,8 +17,8 @@ __all__ = (
 _CANONICAL_UNITS = tuple(
     ReleaseUnit(runtime, runtime + DEV_SUFFIX)
     for runtime in (
-        'dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24',
-        'python3-13', 'python3-14',
+        'dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24',
+        'nodejs26', 'python3-13', 'python3-14', 'python3-15',
     )
 )
 _CATALOG_ARTIFACTS = tuple(name for unit in _CANONICAL_UNITS for name in unit.members)
@@ -26,12 +26,12 @@ _ARTIFACT_SET = frozenset(_CATALOG_ARTIFACTS)
 
 
 def canonical_units() -> tuple[ReleaseUnit, ...]:
-    """Return the nine immutable units in canonical order (ADR-0010 D1)."""
+    """Return the twelve immutable units in canonical order (ADR-0010 D1; ADR-0004 of the V2)."""
     return _CANONICAL_UNITS
 
 
 def catalog_artifacts() -> tuple[str, ...]:
-    """Return all eighteen artifacts in unit order, runtime before dev."""
+    """Return all twenty-four artifacts in unit order, runtime before dev."""
     return _CATALOG_ARTIFACTS
 
 

@@ -5,7 +5,7 @@ capacidades, com domínio puro e a linha de comando `distroless-factory`.
 
 > **Estado:** V2-00 concluída tecnicamente no escopo local (sem publicação remota,
 > aprovação corporativa ou cutover). Esta branch tem o empacotamento, o contrato
-> compartilhado do catálogo, a CLI, o domínio das nove unidades (CO-01), as fixtures
+> compartilhado do catálogo, a CLI, o domínio das doze unidades (CO-01; nove até a D11, #211), as fixtures
 > e os testes de contrato da V1 (KI-01), o catálogo de cenários de falha (KI-02 e o
 > suplemento N1–N4), a revisão do modelo S3 (KI-03), o modelo de referência S3
 > offline e só de testes, com enumeração pública de versões (KI-04), os contratos do lifecycle

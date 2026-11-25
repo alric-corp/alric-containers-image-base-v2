@@ -67,13 +67,23 @@ def strict_json(raw):
         raise Refused(f'declaração ilegível: {exc}') from exc
 
 
-def load_declaration(path):
+def read_declaration(path):
+    """The bytes of the declaration file: a regular file, not a link, within the limit; Refused otherwise."""
     if path.is_symlink() or not path.is_file():
         raise Refused('declaração de origem ausente ou não regular')
     with path.open('rb') as stream:
         raw = stream.read(DECLARATION_LIMIT + 1)
     if len(raw) > DECLARATION_LIMIT:
         raise Refused('declaração de origem excede o limite')
+    return raw
+
+
+def load_declaration(path):
+    return parse_declaration(read_declaration(path))
+
+
+def parse_declaration(raw):
+    """The declaration of the bytes read (``read_declaration``): ``{unit: (origin, packages)}``; Refused when it is out of the contract."""
     doc = strict_json(raw)
     if not isinstance(doc, dict) or set(doc) != {'schema_version', 'units'}:
         raise Refused('declaração fora do contrato: campos de topo')
