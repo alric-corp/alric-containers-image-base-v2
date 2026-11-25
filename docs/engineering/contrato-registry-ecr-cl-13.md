@@ -9,6 +9,7 @@
 | Responsáveis | contrato e docstrings de `ports.py` (§9), já publicadas: Claude, integrador. Adapter, driver e testes offline: Kiro (CO-08), com revisão independente do Codex (decisão C1 do owner de 2026-10-26: o Kiro Crew implementa e o Codex revisa; antes a implementação da CO-08 era do Codex). Alinhamento do modelo de referência: Kiro (KI-07). Conformidade hospedada: Kiro (KI-10), na janela do owner |
 | Gate de aceite | um só, na integração (§13.5): defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Insumos, fora do Git | preparação do KI-07 sobre `9555323` (worktree `kiro-contracts`, `_out/kiro/ki07-preparation-9555323/matriz-ecr-ki07.md`, SHA-256 `1306c585a1d1d56458d76007afaa7de9671d26471e7ba067bf0d78566e8b0441`: E-01 a E-39, H-01 a H-17, 23 perguntas); pesquisa ECR verificada do integrador (`_out/claude/aws2-2026-10-23/research-ecr/`, fontes e SHA-256 em `sources-manifest.json`); sondagens offline deste contrato (`_out/claude/aws2-2026-10-23/draft-cl13/`, Anexo A, PB-01 a PB-05) e da revisão adversarial (`_out/claude/aws2-2026-10-23/review-cl13/`, PB-06, PB-07 e STS-01) |
+| Emenda 2026-11-24 (HOM) | Seção **§15** nova e notas "superado por §15" no §1.3 e no §4.3, a partir da RD-06(b) e da RD-08(a) do Owner (#41, comentários 7122082119 e 7113629036) e dos pontos do Codex (7123062986, 7123063019). Só HOM e só texto: acrescenta, não apaga, não muda permissão nem cria recurso. O mecanismo da marca de retenção e da regra é da implementação |
 
 Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
 
@@ -60,8 +61,8 @@ Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract
 | conta do STS, bucket de registros e a combinação de `global_gates_passed` | composição da CL-09; o bucket pela CL-11 |
 | repositórios, lifecycle e criptografia na IaC; role única de pipeline externa por chamado ou CLI, com uma única policy inline, nenhuma managed policy e sem recurso Terraform; não há role de conformidade separada (2026-11-04) | CL-10 (M3-02), com as premissas do §4.3 e a decisão do owner de 2026-10-23; principals de trust e janelas dependem do owner |
 | transporte S3; extra `aws`, capacidade `drivers/` e fronteiras | CL-11 (M1-08); os três últimos já publicados pelo integrador, e nenhuma tarefa os altera (§13.4) |
-| HOM (conta 248908662184, sa-east-1) | extensão HOM: um segundo destino (§4.1) e `copy_image` |
-| retenção de build tags e referrers | M4-10 |
+| HOM (conta 248908662184, sa-east-1) | extensão HOM: um segundo destino (§4.1) e `copy_image`; **retenção das imagens de HOM: §15 (emenda 2026-11-24)** |
+| retenção de build tags e referrers | M4-10 (DEV). Para HOM: **§15**; o destino "M4-10" fica superado por §15 no que toca a HOM |
 | espera antes do read-back ou releitura de divergência | caso de uso, só se o H-07 exigir (§8) |
 | token de registro (`GetAuthorizationToken`) | não usado: as quatro operações não precisam dele (GAT-01); M3-11 para ferramentas OCI |
 
@@ -340,9 +341,9 @@ Ficam fora da verificação, com o motivo: a URI, que repete conta, região e no
 | --- | --- | --- | --- |
 | P-ARC | nenhum arquivamento na V2 DEV: nenhuma regra de lifecycle `transition` nos repositórios `image-base-*`, e nenhum `ecr:UpdateImageStorageClass` em `image-base-*` para nenhuma identidade da V2: a role única `itau-github-repo-factory-distroless-v2` e a role de publicação da D4. A role única só o receberia no repositório de conformidade, só para o K-15 e com decisão do owner e emenda própria da CL-10 (hoje não está na inline, CL-10 §4.8). Identidades de fora da V2 que possam arquivar, como o perfil do owner ou outra que o inventário do KI-09 encontre (M3-01), não o fazem em `image-base-*`: premissa organizacional | é a única base verificada para ler `ImageNotFoundException` como ausência confirmada (§5.3, §5.5) | ARC-01, ARC-02, IAM-01 (VERIFIED; o nome da ação, LIKELY); Q-E2 |
 | P-MUT | os 25 repositórios em `IMMUTABLE_WITH_EXCLUSION`, com exatamente `[{WILDCARD, stable}]` | `stable` mutável e build tags imutáveis; `ImageTagAlreadyExistsException` em `stable` passa a ser deriva (§6.5) | decisão de 2026-10-23; DR-02, DR-03 |
-| P-RET | nenhuma expiração por idade nos `image-base-*`. A proposta da CL-10 §10.4/P-3 protege `stable`, retém as 100 imagens mais recentes com build tag e não tem regra `untagged`, `any` ou `transition`; a decisão de aplicá-la continua com o owner. O índice candidato e seus filhos precisam continuar presentes até `write_stable` e read-back; uma regra por contagem não garante a disponibilidade do índice se ele ficar atrás de 100 ou mais imagens elegíveis mais novas no mesmo repositório | a disponibilidade do candidato é precondição operacional, não garantia de retenção infinita; se ele faltar, W4 aplica a recusa já contratada, sem novo `PutImage`. O read-back não autoriza retenção ou build | CL-10 §10.4/P-3; ARC-02; M4-10 |
+| P-RET | nenhuma expiração por idade nos `image-base-*`. A proposta da CL-10 §10.4/P-3 protege `stable`, retém as 100 imagens mais recentes com build tag e não tem regra `untagged`, `any` ou `transition`; a decisão de aplicá-la continua com o owner. O índice candidato e seus filhos precisam continuar presentes até `write_stable` e read-back; uma regra por contagem não garante a disponibilidade do índice se ele ficar atrás de 100 ou mais imagens elegíveis mais novas no mesmo repositório | a disponibilidade do candidato é precondição operacional, não garantia de retenção infinita; se ele faltar, W4 aplica a recusa já contratada, sem novo `PutImage`. O read-back não autoriza retenção ou build | CL-10 §10.4/P-3; ARC-02; M4-10. **Emenda 2026-11-24:** esta premissa é de DEV; a retenção de HOM está no §15 (superado por §15 para HOM) |
 | P-IAM | `itau-github-repo-factory-distroless-v2`, **classe de produção** P-4 da CL-10 §4.7: as quatro operações deste adapter usam exatamente `ecr:DescribeImages`, `ecr:BatchGetImage`, `ecr:PutImage` e `ecr:DescribeRepositories` (`Sid` `ImageBaseRepositories`) nos repositórios `image-base-*` (`arn:aws:ecr:us-east-1:712107929769:repository/image-base-*`): o prefixo é o limite de recursos, sem restrição aos 24 artefatos atuais. Desde a decisão do owner de 2026-11-09, a mesma classe tem também o envio de camadas (`ImageBasePublishLayers`, para a publicação) e a leitura de camadas (`SignVerifyReadLayers`, para a assinatura), e a role tem o token do registry pela exceção X-1 (`ecr:GetAuthorizationToken` em `*`); este adapter não usa nenhum deles, nem o token. As classes de teste ECR (CL-10 §4.8) são separadas por recurso e não alcançam `image-base-*`; o que o verificador real precisar entra pela CL-14 | o mínimo das quatro operações deste adapter; o resto da classe é de outros consumidores | IAM-01, GAT-01 (VERIFIED); decisão de alinhamento E (§14, O-1); decisão do owner de 2026-11-09 (CL-10 §4.7) |
-| P-ENC | `AES256` nos 25 repositórios, como na V1 | com KMS, `KmsException` continua só no fallback (§7) | PI-07 (LIKELY); decisão O-4 (§14) |
+| P-ENC | `AES256` nos 25 repositórios, como na V1 | com KMS, `KmsException` continua só no fallback (§7) | PI-07 (LIKELY); decisão O-4 (§14). **Emenda 2026-11-24:** `AES256` também em HOM, sem KMS (RD-08(a); §15.8) |
 
 ## 5. `read_stable`
 
@@ -857,6 +858,81 @@ A entrega traz o relatório do §10 do [acordo](acordo-de-trabalho.md), com as o
 | I-7 | correção da H-07, se o K-06 achar leitura antiga | integrador e owner | espera injetada antes do primeiro read-back, ou releitura de divergência no caso de uso, com mudança da CL-05A §5.1 | M3-06 |
 | I-8 | alinhamento com a CL-09, redigida em paralelo | integrador | **DECIDIDA em (a), (b), (c), (d) e (e)** (decisão de alinhamento B): (a) a composição converte `RepositoryCheck` no registro de check da CL-09, por papel, e a CL-09 tem um só tipo de registro de check; (b) e (c) `check_destination` sobre os 16 artefatos do catálogo (18 desde a decisão do owner de 2026-11-10), com uma requisição `DescribeRepositories` por repositório, porque a lista mista não é documentada (DR-01; CL-09 O-8); (e) regra única para toda leitura de gate: 401, 403, 5xx, resposta perdida, resposta não interpretável e status ou código sem linha própria são não concluído (`None`, N2), e só um fato confirmado diferente do esperado reprova (`False`, A2-13); a CL-09 O-2 fica decidida assim, com o 403 não concluído. **(d) DECIDIDA** (G2): a CO-08 entrega `client_config(region)` e `new_ecr_client(session, region)` em `drivers.ecr` e, depois da CO-07 integrada, somente a entrada registry em `composition.py` e a asserção/testes delimitados de `tests/unit/test_composition.py`, nos limites exatos de §13.1; a composição não importa botocore | nada de interface pendente; a composição real chega com a CO-08 |
 | I-9 | conferência do endpoint esperado e `ignore_configured_endpoint_urls=True` nos clientes S3 e STS | integrador, com a CL-11 e a CL-09 | **DECIDIDA** (decisão de alinhamento C): `ignore_configured_endpoint_urls=True` e conferência do endpoint regional esperado nos clientes S3, ECR e STS; a mesma sobreposição de endpoint (PB-06) desviaria recibos, estados e a conferência de identidade | nada |
+
+## 15. Emenda HOM: retenção das imagens no ECR e recovery (2026-11-24)
+
+Esta seção **acrescenta**. Nada do §1 ao §14 foi apagado: as frases que ela supera para HOM continuam no lugar, marcadas "superado por §15". Para DEV, a premissa P-RET (§4.3) e a decisão O-2 (§14) valem sem mudança.
+
+### 15.1 Escopo e limites
+
+- **Só HOM.** É a extensão HOM que a linha "HOM" do §1.3 anunciava, limitada à retenção. A cópia (`copy_image`) e o grafo de cópia continuam com a extensão HOM da promoção (#42).
+- **Fonte:** RD-06(b) do Owner, 2026-11-24, transcrita pela coordenação na #41 (comentário 7122082119); a RD-08(a) (sem KMS) está em 7113629036. Handoff do Codex 7123062986 e evidência de código 7123063019 (#42).
+- **Não autoriza** `terraform apply`, criação de recurso, exclusão de imagem, alteração de lifecycle real nem ativação de workflow HOM. **Não muda nenhuma permissão:** `ecr:PutLifecyclePolicy`, `ecr:BatchDeleteImage` e as demais proibições do §4.9 da CL-10 (PR-4) continuam valendo para a role única. Qualquer permissão que o mecanismo escolhido venha a exigir da identidade de promoção HOM (por exemplo, escrever tags) é decisão própria do Owner, na matriz de identidades; esta emenda não a concede.
+- **O contrato fixa requisito, critério de aceitação e o que fica fail-closed. Não escolhe o mecanismo.** Onde o mecanismo é escolha em aberto, o texto diz "mecanismo a definir pela implementação, com o requisito acima". A infraestrutura é da #41 (PR #258); a promoção e o recovery, da #42.
+
+### 15.2 O que a decisão exige
+
+> RD-06(b), literal: "Manter as três últimas imagens promovidas por repositório image-base HOM (uma stable, duas anteriores para recovery), com expiração automática das excedentes e preservação integral dos manifestos multi-arquitetura, assinaturas, SBOMs, attestations e referrers das releases mantidas. Não aplicar ingenuamente `countNumber=3` sobre todos os manifestos do repositório. A lifecycle deve respeitar a semântica de promoção bem-sucedida e recovery da Factory, não apenas a data de push. Avaliar tags específicas de retenção e lifecycle nativa, preservando a publicação por digest e a autoridade da tag stable."
+
+**Janela de retenção de HOM:** por repositório `image-base-*`, a release que tem a tag `stable` e as **duas** releases promovidas com sucesso imediatamente anteriores. Isso fixa a janela de retenção que a KI-41 (RT-16 e RD-06) deixava pendente (superado por §15). A **janela de execução** do recovery (identidade, role, janela e executor) é pendência nominal do KI-28 e **não** é fixada aqui.
+
+### 15.3 Por que contagem de manifests e data de push não demonstram a garantia
+
+Fatos conferidos no código integrado e nas decisões anteriores:
+
+1. A publicação em HOM é **por digest**: nenhum `imageTag` é enviado; só o índice ativo recebe a tag `stable`. A promoção move somente `stable`, depois dos holds, e verifica por read-back (`hom_promotion`; `publish` em `pipeline/hom/oci.py`).
+2. Os filhos `amd64` e `arm64`, as assinaturas, os SBOM, as attestations e os demais referrers **não têm tag**. Uma regra por contagem de imagens com tag não os enxerga. **Verificado:** uma imagem referenciada por uma lista de manifestos não expira antes dela (CL-10 [F36], VERIFICADO); os filhos de um índice mantido ficam protegidos pelo índice enquanto ele existir. **Não verificado:** se uma regra `untagged` ou `any` seleciona referrers de um sujeito vivo (CL-10 [F37] e KI-41 RQ-11, NÃO VERIFICADO); por isso essa regra continua proibida sem o caso hospedado (C-4). A release anterior perde a tag `stable` na promoção seguinte e fica com o índice sem tag.
+3. **Verificado:** quando um índice expira, os artefatos que o referenciam (referrers) expiram em até 24 horas (CL-10 [F36], VERIFICADO). Os filhos dele, que só estavam protegidos pelo índice, ficam órfãos e **permanecem** enquanto nenhuma regra os selecionar (KI-41 PR-02 e CF-06). Expirar só o índice de uma release que saiu da janela de retenção não reduz o armazenamento dos filhos: a garantia de crescimento controlado exige uma regra que alcance os filhos da quarta release e **não** alcance os de nenhuma release mantida. Essa regra ainda não existe e depende do caso hospedado e do preview (C-4).
+4. **Contagem de manifests:** o número de manifests de uma release varia com o número de SBOMs, attestations e referrers. N manifests não são 3 releases.
+5. **Data de push:** a release que tem a tag `stable` pode ser antiga. Expirar por idade apagaria a release ativa. A própria RD-06(b) diz que a data de push não basta.
+6. O ECR não sabe o que é "promoção bem-sucedida"; quem sabe é a promoção, pelo recibo `PROMOTED` e pelo read-back (CL-05A, CO-02).
+
+Logo, **nenhuma regra por contagem de manifests ou por data de push é aceita como prova** desta garantia, e `countNumber=3` aplicado ao repositório todo é proibido (RD-06(b)).
+
+### 15.4 Requisitos
+
+**C-1, identidade de promoção bem-sucedida.** Só uma promoção com recibo `PROMOTED` e read-back verificado entra na conta das três. Uma promoção que falhou ou ficou incompleta **não conta nas três** e não desloca uma release mantida (a closure copiada dela continua protegida pelo C-8).
+
+**C-2, marca de retenção que acompanha a closure inteira.** Cada release mantida tem uma **marca de retenção** cobrindo **todos** os membros da closure: o índice multi-arquitetura, os filhos `amd64` e `arm64`, as assinaturas, os SBOM, as attestations e **todos** os referrers (inclusive os que apontam para outros referrers). Em nenhum instante pode existir um membro de closure mantida sem a marca enquanto a lifecycle puder selecioná-lo. Cada membro **comprovadamente** carrega a marca, e o conjunto marcado é comparado com o grafo da closure; a forma da prova (leitura de cada membro ou outra) é mecanismo a definir pela implementação. **Mecanismo a definir pela implementação** (tag específica de retenção, outro, ou combinação), com o requisito acima.
+
+**C-3, as três releases.** A regra que escolhe quais são as três (e, por exclusão, quais saem da janela de retenção) usa a identidade de C-1, não a idade nem a contagem de manifests. **Mecanismo a definir pela implementação.**
+
+**C-4, a lifecycle respeita a closure.** A lifecycle nativa **não expira nenhum membro de closure retida**, qualquer que seja o número de SBOMs, attestations e referrers. Ela só expira closures **inteiras** de releases fora da janela de retenção, o índice e também os filhos e os referrers dela (crescimento controlado), por regra que se demonstre, no preview, que não alcança nenhum membro de closure retida nem o candidato em curso (C-8). Regra `untagged` ou `any` em `image-base-*` **continua proibida** (KI-41 §6.1, item 1) até as **duas** condições: (a) o caso hospedado do RT-09 (EM-06 da KI-41), que mostra quais itens sem tag a regra seleciona quando há referrers de sujeito vivo; e (b) a demonstração no preview deste contrato (15.5). **O preview não substitui o caso hospedado: é condição adicional.** Os membros órfãos de uma promoção que falhou ou ficou incompleta não expiram por esta emenda (C-8); a regra para eles exige demonstração própria.
+
+**C-8, o candidato até o `write_stable` (reposição do P-RET para HOM).** O índice candidato copiado para HOM e os filhos, assinaturas, SBOM, attestations e referrers dele continuam presentes **da cópia até o read-back de `stable` e o recibo `PROMOTED`**. A closure copiada e ainda sem marca de retenção (promoção em curso, ainda não bem-sucedida) **não é alcançada por nenhuma regra de expiração**, e continua assim se a promoção falhar ou ficar incompleta, até haver regra demonstrada para esse caso. É o requisito do P-RET do §4.3 (candidato e filhos presentes até `write_stable` e o read-back), que a emenda de HOM repõe aqui e que não depende de contagem de imagens. Se a closure faltar, W4 aplica a recusa já contratada, sem novo `PutImage`. Fail-closed: estado inconclusivo da closure em curso não expira.
+
+**C-5, publicação por digest e autoridade.** A publicação continua por digest, e a tag `stable` continua a **única** autoridade de qual release está ativa. A marca de retenção **nunca** é lida como autoridade de release ativa, não substitui `read_stable` nem o recibo, e não muda a ordem da promoção (holds, escrita de `stable`, read-back, recibo).
+
+**C-6, compatibilidade com a mutabilidade.** Os repositórios continuam `IMMUTABLE_WITH_EXCLUSION` com exatamente a exclusão `stable` (P-MUT). Uma marca que seja tag **não amplia** esse filtro: ou é imutável, ou a emenda da P-MUT é explícita e revisada. A marca nunca é escrita pelo build nem por DEV.
+
+**C-7, fail-closed.** Marca ausente, ilegível, incompleta ou inconsistente com o grafo: a closure é **tratada como retida** (nada dela expira) e o recovery dela é recusado com causa nomeada, nunca reconstruído em silêncio. Estado inconclusivo da lifecycle ou do preview: nenhuma expiração.
+
+### 15.5 Aceitação: lifecycle preview e contraprovas
+
+Antes de qualquer aplicação da lifecycle de HOM, e depois dela nas etapas operacionais autorizadas, com o preview nativo e o read-back. **O caso hospedado do RT-09 (EM-06) continua exigido antes de qualquer regra `untagged` ou `any`; o preview é condição adicional, não substituto.**
+
+1. **Pelo menos quatro releases** no mesmo repositório, com **closures de tamanhos diferentes** (por exemplo, uma com um SBOM e uma attestation, outra com vários referrers, inclusive referrer de referrer).
+2. As **três mantidas** ficam intactas **por membro**; a quarta (a mais antiga) expira **inteira**; nenhuma closure fica pela metade.
+3. **Recuperação da segunda e da terceira**: a leitura completa da closure (índice, filhos, referrers) tem sucesso depois do preview.
+4. **Falha e incompletude da marca**: um membro de closure mantida sem marca, uma marca de closure incompleta, uma marca que falhou ao escrever. Em todos, nada da closure expira e o recovery recusa.
+5. **Contraprovas (mutantes) que têm de falhar o teste:** `countNumber=3` sobre o repositório todo; contagem de manifests; seleção por data de push; regra `untagged` ou `any` sem o caso hospedado do RT-09 ou sem a demonstração do C-4; preview aceito no lugar do caso hospedado; release `stable` antiga expirada por idade; promoção que falhou contada entre as três; closure copiada e ainda sem marca, antes do `write_stable`, selecionada pelo preview (C-8); filhos da quarta release que permanecem sem regra.
+6. A leitura da configuração da lifecycle (read-back) é igual ao que o preview avaliou.
+
+### 15.6 Recovery
+
+O recovery de uma release da janela de retenção exige a closure completa e os registros obrigatórios (KI-28 §9). Fora da janela de retenção, ou com closure incompleta, o recovery é **recusado**. A janela de retenção aprovada é a das três releases (a janela de execução do recovery segue pendência nominal do KI-28); "recovery dentro da janela de retenção aprovada" é garantia do Owner.
+
+### 15.7 O que esta emenda não escolhe
+
+O mecanismo da marca, a regra de seleção das três, o formato do preview, a forma de escrever e ler a marca, e qualquer permissão nova. Tudo isso é da implementação (#41 e #42), com os requisitos e a aceitação acima, e com revisão independente dupla (S3, ECR, estados e IAM). Também não escolhe regra para o **crescimento sem teto** dos órfãos de promoção que falhou ou ficou incompleta e dos filhos da quarta release enquanto não houver regra que os alcance sem alcançar release mantida: eles não expiram (fail-closed declarado) e isso é dado conhecido e pendência com dono (KI-41 §12, ND-09).
+
+### 15.8 Reconciliação
+
+- **P-RET (§4.3) e O-2 (§14):** o texto é de DEV e continua. Para HOM, a regra das 100 builds da CL-10 §10.4 não se aplica; vale este §15, e o requisito do P-RET (candidato e filhos presentes até `write_stable` e o read-back) é reposto para HOM pelo C-8.
+- **P-ENC e O-4:** `AES256` também em HOM, sem KMS e sem chave, alias ou grant (RD-08(a)); valem para HOM sem ramo opcional; o tratamento de erro do §7 não muda.
+- **D4:** sem conflito. A marca é escrita pela promoção HOM; o build por unidade e a publicação em DEV não mudam. A frase da KI-41 "uma proteção por tag mudaria a CL-13 e a D4" fica **superada**: muda esta CL-13, não a D4.
+- **CL-10:** a retenção de S3 e a autoridade da lifecycle estão no §14 dela.
+- **Pin da fundação:** a lifecycle de um repositório `image-base-*` e a criptografia dele entram em `repository_control_hashes`, conferido pelo `foundation_preflight` na promoção e na aprovação HOM (CL-10 §14.6, item 5). Instalar a lifecycle ECR muda esse hash e exige **novo pin revisado**; sem ele, a promoção e a aprovação HOM recusam (fail-closed).
 
 ## Anexo A. Fatos externos
 
