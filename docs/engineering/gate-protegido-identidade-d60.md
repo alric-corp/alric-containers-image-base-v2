@@ -106,6 +106,10 @@ Para o PR que toca caminho protegido, o gate exige uma revisão **APPROVED** que
 9. Lista os check runs do SHA e falha se houver homônimo (§3.1).
 10. Grava o check `identity-gate` **no SHA da cabeça do PR** (`POST /check-runs` com `head_sha` do evento), `success` só se tudo passou, com um resumo sem segredo.
 
+**O veredito é o check, não a saída do job.** O job de `pull_request_target` é registrado no commit da `develop`; se saísse com erro a cada PR bloqueado, deixaria uma falha vermelha lá, sem informação. Por isso o script termina com 0 quando conseguiu gravar o check (sucesso ou falha) e só sai com erro (2 evento ilegível, 3 check não gravado) quando não há veredito: com o check ausente, a proteção da branch continua bloqueando (o check é obrigatório).
+
+**Evento que não chega:** o workflow só dispara para PR com base `develop` e para os quatro tipos acima. Um PR aberto contra outra base e depois **redirecionado** para a `develop` não gera evento até o próximo push (o tipo `edited` não está na lista); como o check é obrigatório, ele fica bloqueado por **ausência**, que é a falha fechada, e um push (ou `reopened`) dispara o gate.
+
 **O que o gate recusa por regra:** workflow com `secrets`, cache, o head do PR ou `refs/pull/` (V-6 do verificador, só da base); qualquer `pull_request_target` fora do arquivo nomeado em `rules.pull_request_target_allowed` (lido só da base); `id-token` e role no gate.
 
 ## 5. Mapa exato: o que fica no repositório
@@ -115,7 +119,7 @@ Para o PR que toca caminho protegido, o gate exige uma revisão **APPROVED** que
 | `pipeline/scripts/identity_policy_check.py` | exceção nominal ao V-6 (`pull_request_target_allowed`, só da base), `--base-matrix`, isenção de destrutivas por ação, V-4 sem a dispensa ampla, prefixos de escrita | 1 |
 | `pipeline/identity/matriz-identidades-autonomia.json` | as regras novas, a função `identity_gate`, depois o workflow | 1 e 2 |
 | este documento e o guia | avaliação, desenho, limites, lista do §6 | 1 |
-| `pipeline/scripts/identity_gate.py` | o gate | 2 |
+| `pipeline/scripts/identity_gate.py` | o gate (implementado na entrega 2; testes em `build_tests/test_identity_gate.py`) | 2 |
 | `.github/workflows/identity-gate.yml` | o workflow | 2 |
 | `.github/CODEOWNERS` | os caminhos protegidos | 2 |
 | `build_tests/test_identity_gate.py`, `tests/contracts/test_identity_gate_workflow.py` | testes do gate e do workflow, com mutantes | 2 |
