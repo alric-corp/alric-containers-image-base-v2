@@ -1,37 +1,52 @@
 # 9. Testes, CI e ambiente de desenvolvimento
 
 **Estado desta capacidade:** implementado e integrado. Evidência: `.github/workflows/ci.yml`
-e o `develop`, onde o job é a verificação exigida de um PR. Resultados medidos para este
-guia, no commit de base, em Python 3.15 (seção 9.3).
+e o `develop`, onde o job agregador é a verificação exigida de um PR. Resultados medidos para este
+guia, no commit de base, em Python 3.15 (seção 9.3); a divisão em shards e a medição de tempo
+(D59 §10) estão na seção 9.7.
 
 ## 9.1 O que o CI faz
 
-`ci.yml` (nome visível `Factory - CI (automático)`), um job `Suite and architecture tests (Python 3.15)`:
+`ci.yml` (nome visível `Factory - CI (automático)`) tem quatro jobs. Três rodam testes em paralelo e o
+quarto, `Suite and architecture tests (Python 3.15)`, é a **verificação exigida** da `develop` (a proteção da
+branch não mudou) e só confere os outros:
+
+| Job | O que faz | Limite |
+| --- | --- | --- |
+| `light` (`Shard plan, architecture and hosted suites`) | descobre todos os ids sem executar e publica o plano; roda `tests/architecture`, `hosted/ecr_conformance/tests` e `hosted/ecr_model_conformance/tests` | 20 min |
+| `unit` (`Tests, shard N of 3`) | a suíte `tests/` sem `tests/architecture`, dividida por módulo em 3 shards | 20 min cada |
+| `build` (`build_tests, shard N of 2`) | `build_tests/`, dividido por módulo em 2 shards, na instalação fixada | 20 min cada |
+| `tests` (`Suite and architecture tests (Python 3.15)`) | roda depois de todos, com `if: always()`; falha se qualquer job anterior não terminou em `success` ou se os ids executados não forem exatamente os descobertos | 5 min |
 
 | Item | Valor |
 | --- | --- |
 | Gatilhos | `push` e `pull_request` em `develop`. Nenhum `workflow_dispatch`, `schedule`, `pull_request_target` ou `workflow_run` |
 | Permissões | `contents: read`. Sem OIDC, sem AWS, sem segredo |
-| Ambiente | `ubuntu-24.04`, Python `3.15`, 25 minutos de limite do job (o pior run medido levou 14 min 38 s; contrato em `tests/contracts/test_ci_timeout.py`) |
-| Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável) |
+| Ambiente | `ubuntu-24.04`, Python `3.15`; limites por job (a faixa de 20 a 30 minutos dos jobs de teste e o nome do check são contrato de `tests/contracts/test_ci_timeout.py`; o resto, de `tests/contracts/test_ci_shards.py`) |
+| Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável); o `build` usa o venv de pacote fixado |
 | Conferência | de um diretório fora do checkout, `distroless_factory` tem de vir do `site-packages` e não de `src/` |
 
-**Os passos de teste** rodam de `$RUNNER_TEMP`, fora da árvore de origem:
+**Os passos de teste** rodam de `$RUNNER_TEMP`, fora da árvore de origem, por
+`pipeline/scripts/ci_shard.py run`, que roda o mesmo `unittest discover -s <início> -t <topo>` de antes, só
+com os módulos do shard:
 
-1. suíte completa: `unittest discover -s <checkout>/tests -t <checkout>`;
-2. `tests/architecture` sozinho;
-3. `hosted/ecr_conformance/tests`;
-4. `hosted/ecr_model_conformance/tests`.
+1. `light`: `tests/architecture` sozinho; `hosted/ecr_conformance/tests`; `hosted/ecr_model_conformance/tests`;
+2. `unit`: `tests/` sem `tests/architecture`, em 3 shards (os 17 testes da arquitetura rodavam duas vezes antes,
+   dentro da suíte completa e sozinhos; agora rodam uma vez, no `light`);
+3. `build`: `build_tests/`, em 2 shards.
 
-Cada passo decide pelos **contadores** do `unittest.TestResult`, não pelo texto do log. Ele
+Cada shard decide pelos **contadores** do `unittest.TestResult`, não pelo texto do log. Ele
 falha se `testsRun` for 0, ou se `failures`, `errors`, `skipped`, `expectedFailures` ou
-`unexpectedSuccesses` for maior que 0. O programa grava um recibo de aceite só depois de
-aceitar o resultado; sem o recibo (um `os._exit(0)` ou um `sys.exit(0)` num teste), o
-passo falha. O texto completo está em
-[`docs/engineering/ci-v2.md`](../engineering/ci-v2.md).
+`unexpectedSuccesses` for maior que 0. O recibo (contadores, número de ids e SHA-256 dos ids que
+começaram) só é gravado depois de aceitar o resultado e é publicado como **saída do job** pelo
+passo `emit`; sem o recibo (um `os._exit(0)` ou um `sys.exit(0)` num teste), o passo falha. O agregador lê
+`toJSON(needs)`, confere o resultado de cada job e compara o recibo de cada shard com o plano feito pela
+descoberta: ids faltando, a mais, diferentes, um recibo ausente, repetido ou inesperado falham. O texto
+completo da regra de aceite está em [`docs/engineering/ci-v2.md`](../engineering/ci-v2.md) e em
+`pipeline/scripts/ci_shard.py`.
 
 **O que o CI não roda.** `hosted/s3_conformance` (não tem pasta de testes própria; os testes
-offline dele estão em `tests/unit/hosted/`), `build_tests/`, `tools/*/tests/`,
+offline dele estão em `tests/unit/hosted/`), `tools/*/tests/`,
 `infra/*/tests/` (Terraform) e qualquer workflow de DEV. Os cheques de `terraform fmt`,
 `init`, `validate` e `test` são o gate offline do CL-10 §7.1, rodados por quem altera
 `infra/`.
@@ -40,11 +55,11 @@ offline dele estão em `tests/unit/hosted/`), `build_tests/`, `tools/*/tests/`,
 
 | Suíte | Onde | Como rodar | CI |
 | --- | --- | --- | --- |
-| Completa | `tests/` (arquitetura, contratos, unidade, modelos de referência) | `python -m unittest discover -s tests -t .` | sim |
-| Arquitetura | `tests/architecture/` | `python -m unittest discover -s tests/architecture -t .` | sim (e dentro da completa) |
+| Completa | `tests/` (arquitetura, contratos, unidade, modelos de referência) | `python -m unittest discover -s tests -t .` | sim (jobs `unit` e `light`, em 4 partes) |
+| Arquitetura | `tests/architecture/` | `python -m unittest discover -s tests/architecture -t .` | sim (job `light`; os `unit` a excluem, e cada id roda uma vez) |
 | Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
 | Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
-| Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | não |
+| Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | sim (job `build`, no pacote fixado) |
 | Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .` | não |
 | Terraform | `infra/bootstrap/tests`, `infra/dev/tests` | `terraform test` (provider simulado, `command = plan`) | não |
 
@@ -85,13 +100,17 @@ pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
 
 ## 9.4 Como ler um CI vermelho
 
-1. `gh pr checks <número>` ou `gh run view <id> --log-failed`.
-2. O passo que falhou diz a suíte. A linha `::error::unittest result rejected for <pasta>`
-   traz os contadores.
+1. `gh pr checks <número>` ou `gh run view <id> --log-failed`. O check exigido é o do agregador: se ele
+   está vermelho, `gh run view <id>` mostra qual job de teste falhou; a mensagem do agregador diz o job e
+   o resultado (`unit: failure`, `build: cancelled`, `light: absent`) ou o shard cujo recibo não bate com o
+   plano (`ran other ids than planned`, `no receipt for ...`).
+2. No job que falhou, o passo diz a suíte. A linha `::error::unittest result rejected for <suíte> <n>/<total>`
+   traz os contadores, e a linha `seconds of <suíte> <n>/<total>` traz o tempo de cada módulo lento.
 3. Para um contador `skipped` ou `expectedFailures`: o repositório não aceita teste pulado.
    Remova o `skip`, não o contador.
-4. Reproduza local como o CI: pacote instalado não editável, `cd` para fora do checkout, mesma
-   chamada do `unittest`.
+4. Reproduza local como o CI: pacote instalado não editável, `cd` para fora do checkout, e o mesmo
+   comando do shard: `python -I <checkout>/pipeline/scripts/ci_shard.py run --root <checkout> --suite <suíte>
+   --shard <n>/<total> --result <arquivo novo>`. Sem `--shard` fora da tabela do script (`SUITES`).
 5. Teste de contrato de workflow vermelho depois de editar um YAML: o teste aponta qual regra
    quebrou (ordem dos passos, permissão, retenção, inventário). Corrija o YAML ou, se a regra
    mudou por decisão, o contrato e o teste **juntos** e com revisão.
