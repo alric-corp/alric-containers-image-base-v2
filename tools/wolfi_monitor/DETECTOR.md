@@ -57,7 +57,7 @@ Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS`
 
 ### Saídas e código de saída
 
-`<saida>/captura.json` (esquema 1) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
+`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s, limita a captura inteira: depois dele cada GET é recusado e registrado como `prazo_total`) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
 
 Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE: o detector mostra cada uma como indeterminada); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
 
@@ -68,7 +68,7 @@ Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não 
 | `trivy_versao`, `unidades` | como em `--estavel` |
 | `secdb` | `{arquivo, sha256, url, obtido_em}`; **`obtido_em` é obrigatório** e a captura tem de estar nas 24 horas anteriores a `--agora` |
 | `chave` | `{arquivo, sha256, url}`: a chave fixada |
-| `indice` | por arquitetura, `{arquivo, sha256, url, obtido_em}`; a assinatura é conferida com `chave` |
+| `indice` | por arquitetura, `{arquivo, sha256, url, obtido_em}`; a assinatura é conferida com a **chave fixada do repositório** (`--chave-fixada`, padrão `pipeline/melange/keys/wolfi-signing.rsa.pub`), e `chave` tem de ser essa mesma chave: uma chave diferente recusa o manifesto |
 | `fonte_indice` | `https://packages.wolfi.dev/os` |
 | `fornecedores` | por família, por documento: `{arquivo, sha256, url, obtido_em, formato?}` |
 | `registros_cve` | por id CVE: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante é obrigatório e tem de estar na janela de 24 horas |
@@ -97,14 +97,14 @@ Novos:
 
 | Campo | Conteúdo |
 | --- | --- |
-| `severidade_oficial` | `{estado, valor, nivel, provedor, metrica, pontuacao, vetor, motivo, fonte, outras, registro_atualizado_em}`. `estado` `LIDA` (com `valor`), `SEM_METRICA`, `SEM_REGISTRO`, `REJEITADA`, `INVALIDA`, `DIVERGENTE`, `NAO_CVE`, `NAO_CAPTURADA`. `nivel` `CNA` (container da CNA do registro) ou `ADP` (só o container do CISA-ADP, quando a CNA não dá métrica; o consumidor pode recusar o nível `ADP`). `fonte` é `{url, sha256, obtido_em}` do registro lido |
+| `severidade_oficial` | `{estado, valor, nivel, provedor, metrica, pontuacao, vetor, motivo, fonte, outras, registro_atualizado_em}`. `estado` `LIDA` (com `valor`), `SEM_METRICA`, `SEM_REGISTRO`, `REJEITADA`, `INVALIDA`, `DIVERGENTE`, `NAO_CVE`, `NAO_CAPTURADA`. `nivel` `CNA` (container da CNA do registro), `CNA_TERCEIRA` (a CNA é uma empresa de inteligência de vulnerabilidades, hoje só a VulnCheck, lista fechada: lida, mas **não** é a avaliação do fornecedor) ou `ADP` (só o container do CISA-ADP, quando a CNA não dá métrica). Os níveis `ADP` e `CNA_TERCEIRA` são lidos e rotulados; **não sustentam troca de origem sozinhos** até a decisão do Owner, e o seletor os recusa pelo `severidade_nivel` do gatilho. `fonte` é `{url, sha256, obtido_em}` do registro lido |
 | `severidade_politica` | `valor` quando `LIDA`; senão `INDETERMINADA`. **É o que a política lê.** Severidade desconhecida nunca é "abaixo de HIGH" e nunca sustenta troca de origem |
 | `categoria_severidade` | `GRAVE` (CRITICAL ou HIGH), `LEVE` (MEDIUM ou LOW) ou `INDETERMINADA` |
 | `via`, `origem_oficial`, `ambigua`, `versoes_do_secdb` | só nos achados que um subpacote recebeu do secdb da origem (`via` `subpacote-origem-secdb`); `ambigua` é a correção em mais de uma linha, com uma já instalada: nunca recebe ação |
 | `fornecedor.instante` | `{estado, publicada, fonte, base}`: `PROVADO` (a data de publicação da release do fornecedor que traz a correção, com `fonte` `{documento, url, sha256, obtido_em}`) ou `SEM_PROVA` (a fonte não data a release) |
 | `correcao_wolfi` | só quando a correção é instalável: `{pacote, versao, construido_em, fonte}`, o carimbo `t` do registro do pacote corrigido no APKINDEX; `NAO_ENCONTRADA` se nenhum o oferece; `None` sem os índices |
 
-Ação por achado: com severidade `GRAVE`, a regra de sempre (`RELEASE_NOVA`, `ROTA_ALTERNATIVA`, `REGISTRAR`, `INDETERMINADO`); `LEVE`, só `ROTA_ALTERNATIVA` (com a janela) ou `INDETERMINADO`, nunca pedido de release nem de registro; `INDETERMINADA`, nunca `ROTA_ALTERNATIVA` (vira `INDETERMINADO`), e `RELEASE_NOVA` ou `REGISTRAR` só se o feed disser CRITICAL ou HIGH.
+Todo achado do relatório é avaliado (a severidade do feed não escolhe: um achado que o feed dá como LOW e o registro dá como CRITICAL, sem correção, registra a pendência). Ação por achado: com severidade `GRAVE`, a regra de sempre (`RELEASE_NOVA`, `ROTA_ALTERNATIVA`, `REGISTRAR`, `INDETERMINADO`); `LEVE`, `ROTA_ALTERNATIVA` (com a janela), `REGISTRAR` (sem correção em nenhuma origem: "continuar monitorando e registrar a pendência", D21-R1) ou `INDETERMINADO`, nunca pedido de release (o ciclo normal a leva); `INDETERMINADA`: **nunca `NENHUMA`** e nunca `ROTA_ALTERNATIVA`; `RELEASE_NOVA` ou `REGISTRAR` só se o feed disser CRITICAL ou HIGH, e em todo outro caso `INDETERMINADO`. Um registro CVE ilegível ou uma captura que falhou nunca deixa a unidade "sem pendência".
 
 ### Gatilho (cada item de `gatilhos_seletor`)
 
@@ -112,7 +112,7 @@ Antigos: `tipo` (`CORRECAO_SO_NO_FORNECEDOR` ou `RECEITA_REMOVIDA`), `achado`, `
 
 - `regra`: `imediata` para severidade `GRAVE` (e para a remoção de receita), `72h` para `LEVE`. Um achado de severidade indeterminada **não gera gatilho**;
 - `prazo_72h`: `VENCIDO`, `NAO_VENCIDO` ou `INDETERMINADO`, sempre dentro do vocabulário que `resumo_diario.py` valida;
-- novos: `janela`, `severidade_oficial`, `instante_estado`, `fonte_do_instante`.
+- novos: `janela`, `severidade_oficial`, `severidade_nivel` e `severidade_provedor` (o nível e o provedor da severidade que decidiu a regra, para o seletor poder recusar), `instante_estado`, `fonte_do_instante`.
 
 `janela` diz o que está provado do início: `NAO_SE_APLICA` (regra imediata), `INICIADA` (há limite inferior do início), `LIMITE_SUPERIOR` (só um limite superior) ou **`NAO_INICIADA`**: **sem prova** de quando a correção oficial ficou disponível, nenhum instante é inventado (`inicio_*` e `horas_*` ficam `null` e `prazo_72h` fica `INDETERMINADO`). O início de uma janela de 72 horas só existe com a data de publicação da release do fornecedor que traz a correção, lida da fonte oficial; data sem hora é o dia UTC inteiro, e `inicio_mais_cedo` e `inicio_mais_tarde` o delimitam.
 
@@ -122,7 +122,7 @@ Antigos: `tipo` (`CORRECAO_SO_NO_FORNECEDOR` ou `RECEITA_REMOVIDA`), `achado`, `
 
 ## 4. Limites
 
-- Os instantes dos fornecedores são as datas de publicação das releases; para o Temurin é o `updated_at` do binário mais novo, que não é anterior à release (a janela pode começar mais tarde do que o necessário, nunca mais cedo).
+- Os instantes dos fornecedores são as datas de publicação das releases (Node, Go, .NET, Python). **O Temurin não tem data oficial da release na API:** o `updated_at` do binário da GA mais nova não prova quando a correção ficou disponível (uma correção de uma release mais velha seria datada pela mais nova), então fica só como `referencia_nao_provada`, o instante é `SEM_PROVA` e a janela de um achado MEDIUM/LOW do Java é `NAO_INICIADA`.
 - Um id que não é CVE (GHSA) não tem registro CVE: severidade `INDETERMINADA`. O banco de avisos do GitHub não é lido.
 - Uma CNA sem métrica CVSS (por exemplo a do Go) deixa a severidade ao container do CISA-ADP, rotulado `ADP`; sem ele, `INDETERMINADA`.
 - Só gerenciador APK; nada afirma cobertura de outro.
