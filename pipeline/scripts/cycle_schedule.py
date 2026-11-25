@@ -325,6 +325,8 @@ DOES_NOT_PROVE = (
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
     'the support and lifecycle sources',
+    'what a step of a recipe does beyond its fetches: a runs: step that downloads something is not seen, only the fetches with a hash are '
+    'compared with the pins',
     'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
     'official channels agree on the version, not on signed bytes. Requirement before the mechanical update (#218) acts on .NET')
 NOT_VERIFIED = DOES_NOT_PROVE + (
@@ -554,7 +556,9 @@ def _evidence_origin(origin, packages):
             and _text(origin['vendor'], 1, 40) and isinstance(origin['host'], str) and HOST.fullmatch(origin['host']) is not None \
             and {origin['package']} == set(packages) and path(origin['recipe']) and path(origin['release_dir']) and path(origin['keys_dir']) \
             and isinstance(origin['signers'], list) and origin['signers'] and len(set(origin['signers'])) == len(origin['signers']) \
-            and all(isinstance(item, str) and links.FINGERPRINT.fullmatch(item) for item in origin['signers'])
+            and all(isinstance(item, str) and links.FINGERPRINT.fullmatch(item) for item in origin['signers']) \
+            and {f"{origin['keys_dir']}/PINNED", *(f"{origin['keys_dir']}/{signer}.asc" for signer in origin['signers'])} \
+            <= {item['path'] for item in origin['anchors']}
     return set(origin) == {'kind', 'vendor', 'hosts', 'upstream', 'recipes', 'frameworks', 'anchors'} \
         and _text(origin['vendor'], 1, 40) and isinstance(origin['hosts'], list) and origin['hosts'] \
         and all(isinstance(item, str) and HOST.fullmatch(item) for item in origin['hosts']) and path(origin['upstream']) \

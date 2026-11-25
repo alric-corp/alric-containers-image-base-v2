@@ -32,6 +32,7 @@ BINARY = re.compile(r'(?m)^        (x86_64|aarch64)\) expected=([0-9a-f]{64}) ;;
 ARCH_OF = {'linux-x64': 'x86_64', 'linux-arm64': 'aarch64'}
 KINDS = ('node-signed-manifest', 'dotnet-official-hashes')
 SIGNATURE_LIMIT = 65536
+MAJOR_OF_NAME = re.compile(r'-([1-9][0-9]*)(?:-|$)')
 
 
 class Unlinked(Exception):
@@ -48,12 +49,34 @@ def _text(read, path, what):
         raise Unlinked(f'{what} {path} is not UTF-8') from error
 
 
+def _strict_json(text):
+    """JSON with no repeated key in any object (the last one must not win silently) and no NaN or Infinity."""
+    def pairs(items):
+        keys = [key for key, _ in items]
+        if len(set(keys)) != len(keys):
+            raise ValueError('a key is repeated')
+        return dict(items)
+
+    def constant(name):
+        raise ValueError(f'{name} is not JSON')
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def major_of(package):
+    """The major version a package of a route is of, from its name (``image-base-nodejs-22``: 22; ``factory-dotnet-10-sdk``: 10)."""
+    found = MAJOR_OF_NAME.findall(package)
+    return found[0] if len(found) == 1 else None
+
+
 def _recipe(read, path, package):
     """``(version, {arch: (uri, algorithm, sum)}, {arch: binary hash})`` of a melange recipe that pins exactly ``package``."""
     text = _text(read, path, 'the recipe')
     names, versions = NAME_LINE.findall(text), VERSION_LINE.findall(text)
     if names != [package] or len(versions) != 1 or STABLE.fullmatch(versions[0]) is None:
         raise Unlinked(f'the recipe {path} does not pin exactly {package} at one stable version')
+    major = major_of(package)
+    if major is None or versions[0].split('.')[0] != major:
+        raise Unlinked(f'the recipe {path} pins {versions[0]}, which is not of the major {major} the name of {package} says')
     fetches = {}
     for uri, algorithm, value in FETCH.findall(text):
         arch = next((arch for key, arch in ARCH_OF.items() if f'-{key}.tar.' in uri), None)
@@ -126,9 +149,9 @@ def _node(read, origin):
 def _dotnet(read, origin):
     hosts = tuple(origin['hosts'])
     try:
-        upstream = json.loads(_text(read, origin['upstream'], 'the upstream pins'))
+        upstream = _strict_json(_text(read, origin['upstream'], 'the upstream pins'))
     except ValueError as error:
-        raise Unlinked('upstream.json is not JSON') from error
+        raise Unlinked('upstream.json is not JSON, or repeats a key') from error
     if not isinstance(upstream, dict) or upstream.get('vendor') != origin['vendor'] or not isinstance(upstream.get('packages'), list) \
             or not isinstance(upstream.get('anchors'), list) or not upstream['anchors']:
         raise Unlinked('upstream.json is not the pins of the approved vendor')
@@ -157,8 +180,9 @@ def _dotnet(read, origin):
                     or item is None or item.get('url') != expanded or item.get('sha512') != value:
                 raise Unlinked(f'the fetch of {package} for {arch} is not the URL and the SHA-512 of upstream.json on an official host')
         framework = _text(read, origin['frameworks'][package], 'the framework')
-        if f'    - {package}={version}-r0' not in framework.splitlines():
-            raise Unlinked(f'the apko framework of {package} does not pin the version {version} of its recipe')
+        lines = [line for line in framework.splitlines() if re.match(rf'\s*- {re.escape(package)}=', line)]
+        if lines != [f'    - {package}={version}-r0']:
+            raise Unlinked(f'the apko framework of {package} does not pin it exactly once, at the version {version} of its recipe')
         versions[package] = version
     if set(by_name) != set(origin['recipes']):
         raise Unlinked('upstream.json pins a package the unit does not have, or lacks one it has')

@@ -340,6 +340,10 @@ class Sim:
         return {call[0] for call in self.calls}
 
 
+def links_major(package):
+    return schedule.links.major_of(package)
+
+
 def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins='real', now=NOW, local=None, workflows=WORKFLOWS,
                limit=100000, ask_=ask, input_error=None, origins_sha256=None, source='fake'):
     """An evaluation as the workflow runs it: with the approved origins of the repository, unless ``origins`` says otherwise
@@ -3273,6 +3277,48 @@ class ApprovedOriginsTests(unittest.TestCase):
                     self.assertEqual(self.held(document), {unit})
                     self.assertIn('identity of the origin', self.read_evidence(document)[0]['units'][unit]['reason'])   # by its shape, not by a later link
 
+    def test_the_major_of_the_package_binds_the_pin_a_framework_and_a_json_key_that_repeat_are_a_hold_and_one_anchor_per_signer(self):
+        # the major comes from the name of the package: a coherent change of pin to another major is a hold of the unit
+        for version in ('24.1.0', '99.0.0', '2.0.0'):
+            with self.subTest(node=version):
+                self.assertIn('major 22', self.reason_of(self.node_pin(version=version), 'nodejs22'))
+        self.assertEqual(self.held(files=self.node_pin(version='22.1.0')), set())     # the direction is not checked here (D19 and the generator do)
+        for runtime, sdk in (('11.0.1', '10.0.499'), ('10.0.99', '11.0.100')):
+            with self.subTest(dotnet=(runtime, sdk)):
+                self.assertIn('major 10', self.reason_of(self.dotnet_pin(runtime=runtime, sdk=sdk), 'dotnet10'))
+        self.assertEqual((links_major('image-base-nodejs-22'), links_major('factory-dotnet-10-sdk'), links_major('factory-aspnet-10'),
+                          links_major('nomajor'), links_major('x-1-y-2')), ('22', '10', '10', None, None))
+        # a key that repeats in upstream.json: the last one must not win silently
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        files = self.dotnet_pin()
+        text = files[upstream].decode()
+        files[upstream] = text.replace('{"vendor"', '{"vendor": "Somebody else", "vendor"', 1).encode() if text.startswith('{"vendor"') else \
+            text.replace('{', '{"vendor": "Somebody else", ', 1).encode()
+        self.assertIn('repeats a key', self.reason_of(files, 'dotnet10'))
+        files[upstream] = self.dotnet_pin()[upstream].replace(b'"version"', b'"version": "1.0.0", "version"', 1)
+        self.assertIn('repeats a key', self.reason_of(files, 'dotnet10'))
+        files[upstream] = self.dotnet_pin()[upstream].replace(b'"version"', b'"nan": NaN, "version"', 1)
+        self.assertIn('not JSON', self.reason_of(files, 'dotnet10'))
+        # a framework that pins the package twice, with another version, is not a pin
+        framework = 'pipeline/frameworks/dotnet10.yaml'
+        files = self.dotnet_pin()
+        files[framework] = files[framework].replace(b'    - factory-aspnet-10=10.0.99-r0\n', b'    - factory-aspnet-10=10.0.99-r0\n    - factory-aspnet-10=10.0.14-r0\n')
+        self.assertIn('exactly once', self.reason_of(files, 'dotnet10'))
+        files = self.dotnet_pin()
+        files[framework] = files[framework].replace(b'    - factory-aspnet-10=10.0.99-r0\n', b'    - factory-aspnet-10=10.0.99-r0\n    - factory-aspnet-10=10.0.99-r0\n')
+        self.assertIn('exactly once', self.reason_of(files, 'dotnet10'))
+        # one anchor per signer, and the pinned list: an evidence that loses one is refused by the shape of the identity
+        real = real_evidence()
+        anchors = real['units']['nodejs22']['origin']['anchors']
+        for index, item in enumerate(anchors):
+            if item['path'].endswith('.asc') or item['path'].endswith('/PINNED'):
+                with self.subTest(without=item['path'].rsplit('/', 1)[1]):
+                    document = copy.deepcopy(real)
+                    del document['units']['nodejs22']['origin']['anchors'][index]
+                    self.assertEqual(self.held(document), {'nodejs22'})
+                    self.assertIn('identity of the origin', self.read_evidence(document)[0]['units']['nodejs22']['reason'])
+        self.assertTrue(any('runs:' in line and 'downloads' in line for line in schedule.DOES_NOT_PROVE))
+
     def test_each_link_of_upstream_json_is_told_by_its_own_reason(self):
         def edited(files, path, change):
             files[path] = change(files[path].decode()).encode()
@@ -3829,6 +3875,53 @@ class SecondSourceTests(unittest.TestCase):
         self.assertIn('with eligible empty the verdict is a pin request only and no cycle is needed', joined)
         self.assertNotIn('only ELIGIBLE says a cycle is needed, and only for the units it lists', joined)
         self.assertIn('no cycle is needed for it and it takes no active-unit slot', schedule.__doc__)
+
+    def two_cycles_sim(self):
+        """python3-13 and nodejs22, each with its own baseline and build run, both with the Wolfi package older than the index."""
+        sim = Sim()
+        record = derived(REAL['records']['45295882505'], 45299000001, unit='nodejs22', build_sha=HEAD)
+        for entry in record['stages']:
+            if entry['stage'] == 'build':
+                entry['run_id'] = 45299000099
+                entry['url'] = entry['url'].replace('45294038230', '45299000099')
+        sim.add_run(45299000001, 'nodejs22', HEAD, record=record, conclusion='success')
+        return sim
+
+    def test_a_unit_with_a_cycle_and_a_pin_takes_the_slot_and_the_other_cycle_waits_for_it_q04(self):
+        """Q04 of the review of #283: a cycle that also has a pin to move is a cycle: it takes the one slot."""
+        source = Source(newer={'xz': '5.8.5-r0'}, node='22.24.0')
+        record = evaluation(self.two_cycles_sim(), ('nodejs22', 'python3-13'), params={'max_active_units': 1}, source=source).run()
+        rows = {row['unit']: row for row in record['units']}
+        self.assertEqual((rows['nodejs22']['decision'], rows['nodejs22']['action'], rows['nodejs22']['reasons']),
+                         ('ELIGIBLE', 'CYCLE', ['WOLFI_CHANGED', 'UPSTREAM_CHANGED']))
+        self.assertIsNotNone(rows['nodejs22']['pin_update'])                      # the pin is still asked, in the same row
+        self.assertEqual((rows['python3-13']['decision'], rows['python3-13']['code']), ('HOLD', 'BUDGET_ACTIVE_UNITS'))
+        self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+        self.assertEqual(record['verdict']['decision'], 'HOLD')                  # a unit held by the budget makes the verdict red
+        self.assertEqual((record['verdict']['eligible'], record['verdict']['eligible_not_actionable']), (['nodejs22'], ['nodejs22']))      # named, not an order
+        # with the other order the cycle of python3-13 has the slot; the unit with the pin loses it and, in that run, its request (record only)
+        reverse = evaluation(self.two_cycles_sim(), ('python3-13', 'nodejs22'), params={'max_active_units': 1}, source=source).run()
+        rows = {row['unit']: row for row in reverse['units']}
+        self.assertEqual((rows['python3-13']['decision'], rows['nodejs22']['decision'], rows['nodejs22']['code']), ('ELIGIBLE', 'HOLD', 'BUDGET_ACTIVE_UNITS'))
+        self.assertEqual(reverse['verdict']['pin_updates'], [])
+        two = evaluation(self.two_cycles_sim(), ('nodejs22', 'python3-13'), params={'max_active_units': 2}, source=source).run()
+        self.assertEqual(two['verdict']['decision'], 'ELIGIBLE')
+        self.assertEqual((two['verdict']['eligible'], [item['unit'] for item in two['verdict']['pin_updates']]),
+                         (['nodejs22', 'python3-13'], ['nodejs22']))
+
+    def test_a_budget_of_requests_that_ran_out_holds_a_pin_update_request_too_q15(self):
+        """Q15 of the review of #283: an evaluation the limit cut decides nothing, a pin request included."""
+        source = Source(newer={'xz': '5.8.5-r0'}, node='22.24.0')
+        alone = evaluation(self.pin_and_cycle_sim(), ('nodejs22',), source=source)
+        record = alone.run()
+        self.assertEqual([item['unit'] for item in record['verdict']['pin_updates']], ['nodejs22'])
+        # a budget that is enough for the pin request and runs out in the next unit: the evaluation was cut, nothing it decided is trusted
+        short = evaluation(self.pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params={'max_requests': alone.reader.made}, source=source)
+        cut = short.run()
+        self.assertTrue(short.reader.exceeded)
+        self.assertEqual((unit_of(cut, 'nodejs22')['decision'], unit_of(cut, 'nodejs22')['code']), ('HOLD', 'BUDGET_REQUESTS'))
+        self.assertEqual((cut['verdict']['decision'], cut['verdict']['pin_updates'], cut['verdict']['pin_updates_not_actionable']), ('HOLD', [], []))
+        self.assertIn({'unit': None, 'code': 'BUDGET_REQUESTS'}, cut['verdict']['holds'])
 
     def test_under_a_hold_verdict_a_pin_update_is_information_like_an_eligible_unit(self):
         _, row = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))
