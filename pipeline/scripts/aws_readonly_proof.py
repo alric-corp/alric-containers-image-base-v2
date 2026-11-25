@@ -25,22 +25,26 @@ IAM action: the result is one of six closed classes (``result_class``), each wit
 ``reason`` and what it ``authorizes``:
   ALLOWED                       ALLOWED_WITH_CONFIGURATION, or ALLOWED_NO_CONFIGURATION (only the code
                                 NoSuchLifecycleConfiguration). Closes G-6; no IAM change.
-  DENIAL_OBSERVED               DENIED, with ``denied_by`` (identity_policy, resource_policy, scp,
-                                permissions_boundary, session_policy or unknown). Needs an authorization code, the
-                                reads HeadBucket and GetBucketVersioning allowed, and a denied action that is absent
-                                or s3:GetLifecycleConfiguration (the IAM action of the API). Only with
-                                ``denied_by`` identity_policy does it authorize the minimal IAM adjustment.
+  DENIAL_OBSERVED               DENIED, with ``denied_by`` (identity_policy_implicit, identity_policy_explicit_deny,
+                                resource_policy, scp, permissions_boundary or session_policy). Needs an authorization
+                                code, the reads HeadBucket and GetBucketVersioning allowed, a denied action that is
+                                absent or s3:GetLifecycleConfiguration (the IAM action of the API) and a cause that
+                                the message names. Only identity_policy_implicit (no identity policy allows the
+                                action) authorizes the minimal IAM adjustment; identity_policy_explicit_deny
+                                recommends the review of that Deny (IAM_DENY_REVIEW), not an added action; the others
+                                change no IAM.
   IDENTITY_OR_ACCOUNT_MISMATCH  IDENTITY_MISMATCH: the identity or the account is not the expected one, a wrong
                                 ExpectedBucketOwner, or every read of the bucket denied. Fix configuration or identity.
-  DENIAL_CAUSE_UNDETERMINED     DENIED_CAUSE_UNKNOWN: an authorization denial without the facts above, or of another
-                                action. Inconclusive: nothing is authorized.
+  DENIAL_CAUSE_UNDETERMINED     DENIED_CAUSE_UNKNOWN: an authorization denial without the facts above, of another
+                                action, or whose cause the message does not name (a bare Access Denied, words outside
+                                the table, several causes). Nothing is authorized; IAM does not change.
   TRANSIENT_ERROR               throttling, server error, network, timeout, anything not understood. Inconclusive.
   INVALID_CONFIGURATION         credential, signature, clock, region, bucket or configuration. Fix the configuration.
 
 Read only, by construction. ``install()`` replaces ``botocore.session.Session.create_client`` so that
 every client of the process, the credential provider included, gets a ``before-call`` handler, registered
-first (two handlers of botocore itself, which do no I/O, still run before it), that refuses any (service, operation) outside READ_OPERATIONS before the request
-is built, signed or sent; ListObjectVersions is also refused for any prefix but v2/DEV/. Nothing here
+first (two handlers of botocore itself, which do no I/O, still run before it), that refuses any
+(service, operation) outside READ_OPERATIONS before the request is built, signed or sent; ListObjectVersions is also refused for any prefix but v2/DEV/. Nothing here
 tries a write to learn that it is denied: the denied reads are the evidence, a write is never sent.
 The role can write (the owner's single role, D-KI33-5); nothing in IAM makes this read only.
 What it does not cover: a client made outside Session.create_client, a child process, code that
@@ -147,13 +151,34 @@ _KEY_ID = re.compile(r'(?:AKIA|ASIA|AIDA|AIPA|AROA|ANPA|ANVA|AGPA|ASCA)[A-Z0-9]{
 _TWELVE = re.compile(r'[0-9]{12}')
 
 
-def closed_name(value, pattern):
-    """A free name from AWS in a closed form, or None: refused (counted by the caller), never masked."""
-    if not (isinstance(value, str) and re.fullmatch(pattern, value)):
+OMITTED_MARK = 'FORBIDDEN_FORM'
+_IPV4 = re.compile(r'(?<![0-9A-Za-z.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9A-Za-z.])')
+
+
+def omitted():
+    """The closed marker that stands in the place of a field of a third party that held a forbidden form."""
+    return {'omitted': OMITTED_MARK}
+
+
+def _forbidden_form(value, digits_ok=False):
+    return bool(_KEY_ID.search(value) or 'arn:aws' in value or _IPV4.search(value) or (not digits_ok and _TWELVE.search(value))
+                or any(shape.search(value) for shape in FORBIDDEN_SHAPES))
+
+
+def closed_name(value, pattern, scalar=False, digits_ok=False):
+    """A free value from AWS in a closed form, or None (it is not closed, and the caller counts it).
+
+    A value with a forbidden form (an account, a key or principal id, an ARN, an assumed role, an address) is never
+    published and never masked: as a scalar field it is replaced by the closed marker ``omitted()``, in a list it is
+    left out and counted by the caller. ``digits_ok`` is for the hex digests, where a run of twelve decimal digits
+    is only a coincidence of the hash.
+    """
+    if not isinstance(value, str):
         return None
-    if _TWELVE.search(value) or _KEY_ID.search(value):
-        return None
-    return value
+    if _forbidden_form(value, digits_ok):
+        return omitted() if scalar else None
+    return value if re.fullmatch(pattern, value) else None
+
 
 class Sanitizer:
     """Replace the identifiers of the run; refuse to write a text in which one remains."""
@@ -185,6 +210,10 @@ class Sanitizer:
         if isinstance(value, dict):
             return {self.text(str(key)): self.clean(item) for key, item in value.items()}
         return value
+
+    def forbidden(self, value):
+        """True when the text of a field of a third party must not be published: an identifier of the run or a shape."""
+        return self.remains(value) or any(pattern.search(value) for pattern, _ in self.rules)
 
     def remains(self, value):
         """True when an identifier of the run, or a shape that must never be published, is in the text.
@@ -235,21 +264,45 @@ def _error(error, sanitizer=None):
     }
 
 
-# The standard words of the AWS access denied message, one pair per cause: "because no <X> allows" and
-# "with an explicit deny in <X>". Exactly one cause found is that cause; none or several is unknown.
-DENIED_BY_WORDS = (
-    ('identity_policy', ('no identity-based policy allows', 'explicit deny in an identity-based policy')),
-    ('resource_policy', ('no resource-based policy allows', 'explicit deny in a resource-based policy')),
-    ('scp', ('no service control policy allows', 'explicit deny in a service control policy')),
-    ('permissions_boundary', ('no permissions boundary allows', 'explicit deny in a permissions boundary')),
-    ('session_policy', ('no session policy allows', 'explicit deny in a session policy')),
+# The standard words of the AWS access denied message, one clause per cause: "because no <X> allows" and "with an
+# explicit deny in <X>", in this exact (lower case) wording. The implicit denial of the identity policy and its
+# explicit deny are two causes: the first is solved by adding the action, the second by reviewing the Deny.
+DENIED_BY_CLAUSES = (
+    ('identity_policy_implicit', 'because no identity-based policy allows'),
+    ('identity_policy_explicit_deny', 'with an explicit deny in an identity-based policy'),
+    ('resource_policy', 'because no resource-based policy allows'),
+    ('resource_policy', 'with an explicit deny in a resource-based policy'),
+    ('scp', 'because no service control policy allows'),
+    ('scp', 'with an explicit deny in a service control policy'),
+    ('permissions_boundary', 'because no permissions boundary allows'),
+    ('permissions_boundary', 'with an explicit deny in a permissions boundary'),
+    ('session_policy', 'because no session policy allows'),
+    ('session_policy', 'with an explicit deny in a session policy'),
 )
+DENIED_BY_VALUES = frozenset({cause for cause, _ in DENIED_BY_CLAUSES} | {'unknown'})
+_ARN_TEXT = re.compile(r'arn:aws[a-z-]*:\S*')
+# Words of a cause that this table does not map (a VPC endpoint policy, a resource control policy, a trust policy,
+# another clause of any kind): if any is left once the one mapped clause is taken out, the cause is not known.
+_OTHER_CAUSE = re.compile(r'\b(?:policy|policies|boundary|endpoint|vpc|control|deny|denied|denies|allow|allows|trust|organizations?)\b',
+                          re.IGNORECASE)
 
 
 def _denied_by(message):
-    text = message.lower() if isinstance(message, str) else ''
-    found = [cause for cause, words in DENIED_BY_WORDS if any(word in text for word in words)]
-    return found[0] if len(found) == 1 else 'unknown'
+    """Who denied, only when the message says it without doubt: exactly one mapped clause and nothing else of that kind.
+
+    More than one clause, none, a clause outside the table (VPC endpoint, resource control policy), or any other
+    word of a cause left in the message is ``unknown``; so is any other spelling of the words.
+    """
+    if not isinstance(message, str):
+        return 'unknown'
+    text = _ARN_TEXT.sub(' ', message)
+    found = [(cause, clause) for cause, clause in DENIED_BY_CLAUSES if clause in text]
+    if len(found) != 1:
+        return 'unknown'
+    cause, clause = found[0]
+    if _OTHER_CAUSE.search(text.replace(clause, ' ', 1)):
+        return 'unknown'
+    return cause
 
 
 DENIED_ACTION = re.compile(r'is not authorized to perform: ([A-Za-z0-9-]{1,32}:[A-Za-z0-9*]{1,64})(?![A-Za-z0-9*])')
@@ -418,12 +471,12 @@ def _lookup(cloudtrail, event_name, bucket, role, start, end):
             if identity.get('type') == 'AssumedRole' and f'assumed-role/{role}/' in arn:
                 actor = 'PIPELINE_ROLE'
             else:
-                actor = closed_name(identity.get('type'), r'[A-Za-z]{1,32}') or 'UNKNOWN'
+                actor = closed_name(identity.get('type'), r'[A-Za-z]{1,32}', scalar=True) or 'UNKNOWN'
             versioning = (body.get('requestParameters') or {}).get('VersioningConfiguration')
-            row = {'event_time': closed_name(body.get('eventTime'), INSTANT.pattern), 'actor': actor,
-                   'error_code': closed_name(body.get('errorCode'), r'[A-Za-z0-9._:-]{1,64}')}
+            row = {'event_time': closed_name(body.get('eventTime'), INSTANT.pattern, scalar=True), 'actor': actor,
+                   'error_code': closed_name(body.get('errorCode'), r'[A-Za-z0-9._:-]{1,64}', scalar=True)}
             if isinstance(versioning, dict):
-                row['versioning_status'] = closed_name(versioning.get('Status'), r'Enabled|Suspended')
+                row['versioning_status'] = closed_name(versioning.get('Status'), r'Enabled|Suspended', scalar=True)
             rows.append(row)
         return {'event_name': event_name, 'range': {'start': start, 'end': end}, 'lookup_complete': complete,
                 'events_seen': len(events), 'events_for_bucket': len(rows), 'events': rows}
@@ -451,8 +504,8 @@ def _recorder(probe, config, bucket, start, end):
                 body = {}
             versioning = body.get('versioningConfiguration') if isinstance(body, dict) else None
             rows.append({'capture_time': _iso(item.get('configurationItemCaptureTime')),
-                         'status': closed_name(item.get('configurationItemStatus'), r'[A-Za-z]{1,32}'),
-                         'versioning': closed_name(versioning.get('status'), r'Enabled|Suspended') if isinstance(versioning, dict) else None})
+                         'status': closed_name(item.get('configurationItemStatus'), r'[A-Za-z]{1,32}', scalar=True),
+                         'versioning': closed_name(versioning.get('status'), r'Enabled|Suspended', scalar=True) if isinstance(versioning, dict) else None})
         return {'items': len(rows), 'history': rows}
     return probe.run('config-bucket-history', 'config', 'GetResourceConfigHistory',
                      lambda: _paginate(config.get_resource_config_history, 'nextToken', 'nextToken', 'configurationItems',
@@ -472,7 +525,7 @@ def _registry(probe, ecr, account):
     for name in entry['facts']['names'][:MAX_REPOSITORIES]:
         def facts(response):
             digests = sorted({item.get('imageDigest') for item in response.get('imageDetails') or []
-                              if closed_name(item.get('imageDigest'), r'sha256:[0-9a-f]{64}')})
+                              if closed_name(item.get('imageDigest'), r'sha256:[0-9a-f]{64}', digits_ok=True)})
             return {'digests': digests}
         probe.run(f'registry-stable:{name}', 'ecr', 'DescribeImages',
                   lambda name=name: ecr.describe_images(registryId=account, repositoryName=name, imageIds=[{'imageTag': 'stable'}]), facts)
@@ -487,8 +540,10 @@ RESULT_CLASS = {
     'DENIED_CAUSE_UNKNOWN': 'DENIAL_CAUSE_UNDETERMINED', 'TRANSIENT_ERROR': 'TRANSIENT_ERROR',
     'INVALID_CONFIGURATION': 'INVALID_CONFIGURATION',
 }
-# What each result authorizes. Only a denial observed with the cause identity_policy leads to the minimal IAM
-# adjustment; every other result leaves IAM as it is.
+# What each result authorizes. Only a denial observed with the cause identity_policy_implicit (no identity policy
+# allows the action) leads to the minimal IAM adjustment; the explicit deny of an identity policy leads to the
+# review of that Deny by the Owner (IAM_DENY_REVIEW: no action is added and the JSON of G-6 is not applied); every
+# other result leaves IAM as it is.
 AUTHORIZES = {
     'ALLOWED': 'CLOSES_G6', 'DENIAL_OBSERVED': 'NO_IAM_CHANGE', 'IDENTITY_OR_ACCOUNT_MISMATCH': 'FIX_CONFIGURATION_OR_IDENTITY',
     'DENIAL_CAUSE_UNDETERMINED': 'INCONCLUSIVE', 'TRANSIENT_ERROR': 'INCONCLUSIVE', 'INVALID_CONFIGURATION': 'FIX_CONFIGURATION_OR_IDENTITY',
@@ -536,12 +591,13 @@ def lifecycle_read(results):
     code (S3 sends it only to a caller allowed to read the configuration). DENIED, the denial observed, needs
     three facts together: an authorization error code, HeadBucket and GetBucketVersioning of the bucket allowed
     (the identity reaches the bucket and the expected owner is right) and a denied action that is absent or is
-    the IAM action of this read; ``denied_by`` says who denied, from the standard words of the AWS message. Every
+    the IAM action of this read, and a cause that the message names (``denied_by`` says who denied, from the
+    standard words of the AWS message: a bare Access Denied is DENIED_CAUSE_UNKNOWN). Every
     other answer is another class and nothing is inferred from it: IDENTITY_MISMATCH (the identity or the
     account is not the expected one, or every read of the bucket is denied), DENIED_CAUSE_UNKNOWN (an
     authorization denial without the facts above, or of another action), TRANSIENT_ERROR (throttling, server,
     network, timeout, anything not understood) and INVALID_CONFIGURATION (credential, signature, clock, region,
-    configuration). Only DENIED with denied_by identity_policy authorizes the minimal IAM adjustment.
+    configuration). Only DENIED with denied_by identity_policy_implicit authorizes the minimal IAM adjustment.
     """
     by_name = {item['probe']: item for item in results}
     entry = by_name.get('bucket-lifecycle')
@@ -573,18 +629,44 @@ def lifecycle_read(results):
             verdict, reason = 'DENIED_CAUSE_UNKNOWN', 'BUCKET_READS_NOT_ALLOWED'
         elif action not in (None, LIFECYCLE_IAM_ACTION):
             verdict, reason = 'DENIED_CAUSE_UNKNOWN', 'OTHER_ACTION_DENIED'
+        elif (error.get('denied_by') or 'unknown') == 'unknown':
+            # An authorization denial whose cause the message does not name (a bare Access Denied, or words outside
+            # the table) is the class "cause of the denial undetermined", not a denial observed (D60 section 6).
+            verdict, reason, denied_by = 'DENIED_CAUSE_UNKNOWN', 'DENIAL_CAUSE_NOT_IDENTIFIED', 'unknown'
         else:
-            verdict, reason, denied_by = 'DENIED', None, error.get('denied_by') or 'unknown'
+            verdict, reason, denied_by = 'DENIED', None, error['denied_by']
     else:
         verdict, reason = classify_error(error)
     result_class = RESULT_CLASS[verdict]
-    authorizes = 'IAM_MINIMAL_ADJUSTMENT' if (verdict, denied_by) == ('DENIED', 'identity_policy') else AUTHORIZES[result_class]
+    if (verdict, denied_by) == ('DENIED', 'identity_policy_implicit'):
+        authorizes = 'IAM_MINIMAL_ADJUSTMENT'
+    elif (verdict, denied_by) == ('DENIED', 'identity_policy_explicit_deny'):
+        authorizes = 'IAM_DENY_REVIEW'
+    elif reason == 'DENIAL_CAUSE_NOT_IDENTIFIED':
+        authorizes = 'NO_IAM_CHANGE'
+    else:
+        authorizes = AUTHORIZES[result_class]
     return {'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': LIFECYCLE_IAM_ACTION, 'verdict': verdict,
             'result_class': result_class, 'authorizes': authorizes, 'reason': reason, 'error_code': code,
             'denied_action': action, 'denied_by': denied_by}
 
 
 # --- the run ------------------------------------------------------------------------------------
+
+def _omit_forbidden(value, sanitizer, counter):
+    """The copy of the facts of a probe in which every text with a forbidden form is replaced by ``omitted()``."""
+    if isinstance(value, dict):
+        if set(value) == {'omitted'}:
+            counter[0] += 1
+            return value
+        return {key: _omit_forbidden(item, sanitizer, counter) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_omit_forbidden(item, sanitizer, counter) for item in value]
+    if isinstance(value, str) and sanitizer.forbidden(value):
+        counter[0] += 1
+        return omitted()
+    return value
+
 
 def build_report(clients, config, guard):
     """Every probe, in order, over injected clients. The identity must match before anything else is read."""
@@ -599,7 +681,7 @@ def build_report(clients, config, guard):
         probe.run('bucket-head', 's3', 'HeadBucket', lambda: s3.head_bucket(Bucket=bucket, **owner),
                   lambda response: {'bucket_region_header': closed_name(
                       response.get('BucketRegion') or response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('x-amz-bucket-region'),
-                      r'[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}')})
+                      r'[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}', scalar=True)})
         probe.run('bucket-versioning', 's3', 'GetBucketVersioning', lambda: s3.get_bucket_versioning(Bucket=bucket, **owner), _versioning)
         probe.run('bucket-lifecycle', 's3', 'GetBucketLifecycleConfiguration',
                   lambda: s3.get_bucket_lifecycle_configuration(Bucket=bucket, **owner), _lifecycle)
@@ -622,6 +704,14 @@ def build_report(clients, config, guard):
         'guard': {'seen': sorted({f'{service}:{operation}' for service, operation in guard.seen}),
                   'refused': sorted({f'{service}:{operation}' for service, operation in guard.refused})},
         'lifecycle_read': lifecycle_read(probe.results), 'writes_attempted': 0})
+    # A forbidden form in a field of a third party (CloudTrail, Config, ECR, the policy of the bucket) is omitted,
+    # never masked, and counted: it must not cost the verdict. The fields of the report itself are not touched
+    # here, so the writer still refuses a forbidden form in one of them.
+    counter = [0]
+    for item in report['probes']:
+        if 'facts' in item:
+            item['facts'] = _omit_forbidden(item['facts'], sanitizer, counter)
+    report['omitted_forbidden_forms'] = counter[0]
     return sanitizer.clean(report), sanitizer
 
 
@@ -633,7 +723,8 @@ def summary_text(report):
              f"bucket lifecycle class: {report['lifecycle_read']['result_class']}",
              f"bucket lifecycle reason: {report['lifecycle_read']['reason'] or 'none'}",
              f"bucket lifecycle denied by: {report['lifecycle_read']['denied_by'] or 'none'}",
-             f"bucket lifecycle authorizes: {report['lifecycle_read']['authorizes']}", '',
+             f"bucket lifecycle authorizes: {report['lifecycle_read']['authorizes']}",
+             f"fields omitted for a forbidden form: {report.get('omitted_forbidden_forms', 0)}", '',
              '| probe | operation | outcome | detail |', '|---|---|---|---|']
     for item in report['probes']:
         error = item.get('error') or {}

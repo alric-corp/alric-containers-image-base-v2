@@ -13,8 +13,11 @@
 # own, in lifecycle_read of the report and in lines of the step summary, as one of six closed classes: ALLOWED
 # (with a configuration, or with none: NoSuchLifecycleConfiguration), DENIAL_OBSERVED (DENIED, with who denied),
 # IDENTITY_OR_ACCOUNT_MISMATCH, DENIAL_CAUSE_UNDETERMINED, TRANSIENT_ERROR and INVALID_CONFIGURATION. A 403 is
-# never read, by itself, as the lack of the IAM action: only a denial observed with the cause identity_policy
-# authorizes the minimal IAM adjustment; every other class changes no IAM.
+# never read, by itself, as the lack of the IAM action: a denial whose cause the message does not name (a bare
+# Access Denied) is DENIAL_CAUSE_UNDETERMINED; only a denial observed with the cause identity_policy_implicit (no
+# identity policy allows the action) authorizes the minimal IAM adjustment, the explicit deny of an identity
+# policy recommends the review of that Deny, and every other class changes no IAM. A forbidden form in a field of
+# a third party (CloudTrail, Config, ECR) is omitted and counted, never masked, and does not cost the verdict.
 #
 # Read only because of its code and its tests, not because of IAM (owner decision D-KI33-5 (a): the
 # single role can write). A botocore before-call guard, installed before any client exists, refuses
