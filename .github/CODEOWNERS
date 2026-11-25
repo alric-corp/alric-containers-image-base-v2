@@ -21,6 +21,7 @@
 /pipeline/melange/melange-version.txt        @alric-corp/factory-code-owners
 /pipeline/reports-version.txt                @alric-corp/factory-code-owners
 /pipeline/scripts/approval_evidence_dev.py   @alric-corp/factory-code-owners
+/pipeline/scripts/aws_readonly_proof.py      @alric-corp/factory-code-owners
 /pipeline/scripts/build_provenance.py        @alric-corp/factory-code-owners
 /pipeline/scripts/catalog_unit.py            @alric-corp/factory-code-owners
 /pipeline/scripts/consumer_smoke_dev.py      @alric-corp/factory-code-owners
