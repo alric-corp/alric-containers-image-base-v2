@@ -92,7 +92,8 @@ class RealTree(unittest.TestCase):
 
     def test_the_real_tree_is_not_vacuous(self):
         self.assertGreaterEqual(len(MATRIX['workflows']), 17)
-        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 13)
+        # 13 until the read-only proof of #207 (aws-readonly-proof.yml), which also takes the token and assumes the role.
+        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 14)
         planned = [entry['file'] for item in MATRIX['functions'] for entry in item.get('planned_workflows', [])]
         self.assertEqual(sorted(planned), ['approve-policy-hom.yml', 'promote-hom.yml'])
 
