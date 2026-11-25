@@ -375,6 +375,30 @@ class CoverageRetentionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.load(doc)
 
+    def test_the_limit_of_subjects_is_exact(self):
+        document, _ = self.candidate_subjects()
+        base = document['subjects']
+        def with_total(total):
+            doc = copy.deepcopy(document)
+            doc['subjects'] = copy.deepcopy(base)
+            while len(doc['subjects']) < total:
+                extra = copy.deepcopy(base[len(doc['subjects']) % 2])
+                extra['node_sha256'] = gate.sha(b'extra %d' % len(doc['subjects']))
+                doc['subjects'].append(extra)
+            return doc
+        self.assertEqual(len(self.load(with_total(gate.MAX_SUBJECTS))['subjects']), gate.MAX_SUBJECTS)
+        with self.assertRaisesRegex(ValueError, 'sujeitos demais'):
+            self.load(with_total(gate.MAX_SUBJECTS + 1))
+        self.assertEqual(gate.MAX_SUBJECTS, 8)
+
+    def test_an_architecture_that_cannot_be_a_key_is_a_value_error_not_a_type_error(self):
+        for arch in ([], {}, None, 7, ['amd64'], {'amd64': 1}):
+            with self.subTest(architecture=arch):
+                document, _ = self.candidate_subjects()
+                document['subjects'][-1]['architecture'] = arch
+                with self.assertRaises(ValueError):
+                    self.load(document)
+
     def test_a_subject_with_a_repeated_architecture_and_executable_is_refused(self):
         document, _ = self.candidate_subjects()
         document['subjects'].append(copy.deepcopy(document['subjects'][0]))
@@ -609,12 +633,15 @@ class CoverageRetentionTests(unittest.TestCase):
         original = json.loads((ROOT / 'pipeline/release/nodejs22/coverage/assessment.json').read_text())
         document = copy.deepcopy(original)
         binaries = {}
-        for subject in document['subjects']:
+        for index, subject in enumerate(document['subjects']):
             component = next(c for c in subject['components'] if c['name'] == 'zlib')
             proof = next(a['proof'] for a in component['advisories'] if a['id'] == 'CVE-2026-27171')
             bodies = {f['symbol']: base64.b64decode(f['body_b64']) for f in proof['functions']}
-            binaries[subject['architecture']] = coverage_elf(subject['architecture'], bodies)
-            subject['node_sha256'] = gate.sha(binaries[subject['architecture']])
+            # one distinct executable per subject, so an assessment with the subjects of two versions has no repeated hash
+            bodies[f'subject_marker_{index}'] = b'\x90' * (4 + index)
+            elf = coverage_elf(subject['architecture'], bodies)
+            subject['node_sha256'] = gate.sha(elf)
+            binaries.setdefault(subject['architecture'], elf)  # the first subject of each architecture
         return document, binaries
 
     def test_verified_material_finding_rejects_despite_inconclusive_other_components(self):
@@ -633,6 +660,41 @@ class CoverageRetentionTests(unittest.TestCase):
                 images = {'nodejs22': [{'result': 'PASS_ANALYSIS', 'analysis': {'cves': []}, 'coverage': assessment}]}
                 self.assertEqual(gate.verdict(images, {'result': 'CURRENT'}, gate.coverage_decision(images)), 'REJECT')
                 self.assertEqual(images['nodejs22'][0]['analysis']['cves'], [])
+
+    def test_a_legitimate_update_of_nodejs22_adds_subjects_and_the_gate_still_picks_each_by_its_hash(self):
+        """P2-1 of 7163335327: the assessment of the updated unit carries the subjects of two versions per architecture."""
+        document, binaries = self.material_zlib_fixture()
+        current = copy.deepcopy(document['subjects'])
+        updated, update_binaries = [], {}
+        for index, subject in enumerate(current):
+            arch = subject['architecture']
+            component = next(c for c in subject['components'] if c['name'] == 'zlib')
+            proof = next(a['proof'] for a in component['advisories'] if a['id'] == 'CVE-2026-27171')
+            bodies = {f['symbol']: base64.b64decode(f['body_b64']) for f in proof['functions']}
+            bodies['update_marker'] = b'\x90' * 9
+            elf = coverage_elf(arch, bodies)
+            candidate = copy.deepcopy(subject)
+            candidate.update(node_sha256=gate.sha(elf), version='22.23.6')
+            updated.append(candidate)
+            update_binaries[arch] = elf
+        for subject in document['subjects']:
+            subject['version'] = '22.23.5'
+        document['subjects'] = document['subjects'] + updated
+        self.assertEqual(len({(s['architecture'], s['node_sha256']) for s in document['subjects']}), 4)
+        context = self.load(document)
+        for arch in ('amd64', 'arm64'):
+            for label, binary in (('22.23.5', binaries[arch]), ('22.23.6', update_binaries[arch])):
+                with self.subTest(architecture=arch, version=label):
+                    subject = context['subjects'][(arch, gate.sha(binary))]
+                    self.assertEqual(subject['version'], label)
+                    assessment = gate.coverage_subject(context, binary, arch, subject['inventory'], self.binding(arch))
+                    self.assertEqual(assessment['node_sha256'], gate.sha(binary))
+
+    def test_the_fixture_gives_every_subject_its_own_executable_hash(self):
+        document, binaries = self.material_zlib_fixture()
+        hashes = [(s['architecture'], s['node_sha256']) for s in document['subjects']]
+        self.assertEqual(len(hashes), len(set(hashes)))
+        self.assertEqual(set(binaries), {'amd64', 'arm64'})
 
     def test_omitting_advisory_or_replacing_zlib_proof_cannot_hide_known_affected_functions(self):
         for change in ('omit-advisory', 'replace-proof', 'alter-function-body'):

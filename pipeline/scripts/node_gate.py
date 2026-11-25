@@ -167,7 +167,7 @@ def load_coverage(path, source_revision=None):
         closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'}
                | ({'version'} if isinstance(subject, dict) and 'version' in subject else set()))
         arch = subject['architecture']
-        if arch not in ARCHES or subject['elf_machine'] != ELF_MACHINES[arch]:
+        if not isinstance(arch, str) or arch not in ARCHES or subject['elf_machine'] != ELF_MACHINES[arch]:
             raise ValueError('arquitetura ELF da cobertura ausente/divergente')
         if not isinstance(subject['node_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
             raise ValueError('hash do sujeito de cobertura inválido')
