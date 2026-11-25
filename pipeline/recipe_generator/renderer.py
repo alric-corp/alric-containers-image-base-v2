@@ -55,6 +55,10 @@ _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
+# Placeholders that only name the unit in comments and descriptions: an approved template may leave them out
+# (the Node 22 recipe names neither its unit nor Wolfi's package). Every placeholder that carries a version, a
+# hash, a URL, a dependency, a repository or a key stays mandatory.
+_DESCRIPTIVE_PLACEHOLDERS = frozenset({"unit", "major", "wolfi_package"})
 _FORBIDDEN_SHELL_CHARS_RE = re.compile(r"[;&|`$\n\r\x00]")
 
 
@@ -171,7 +175,9 @@ def _parse_manifest_checksums(manifest_bytes: bytes) -> dict[str, str]:
     return entries
 
 
-def _render_strict_template(template_text: str, variables: dict[str, str]) -> str:
+def _render_strict_template(
+    template_text: str, variables: dict[str, str], optional: frozenset[str] = frozenset()
+) -> str:
     found_placeholders = set(_PLACEHOLDER_RE.findall(template_text))
     expected_placeholders = set(variables.keys())
     unknown_in_template = found_placeholders - expected_placeholders
@@ -180,7 +186,7 @@ def _render_strict_template(template_text: str, variables: dict[str, str]) -> st
             "TEMPLATE_ERROR",
             f"template references undeclared placeholder(s): {sorted(unknown_in_template)}",
         )
-    unused_variables = expected_placeholders - found_placeholders
+    unused_variables = expected_placeholders - found_placeholders - optional
     if unused_variables:
         raise RecipeGenerationError(
             "TEMPLATE_ERROR",
@@ -939,6 +945,12 @@ def generate_recipe(
     package_name = f"{unit_policy['package_prefix']}-{major}"
     wolfi_package = f"{unit_policy['wolfi_package_prefix']}-{major}"
 
+    if len(deps.runtime) > 1:
+        raise RecipeGenerationError(
+            "TEMPLATE_ERROR",
+            f"the Melange template renders at most one runtime dependency; {definition.unit} authorizes "
+            f"{list(deps.runtime)}",
+        )
     melange_vars = {
         "unit": definition.unit,
         "major": major,
@@ -951,7 +963,6 @@ def generate_recipe(
         "cpe_vendor": origin.cpe_vendor,
         "cpe_product": origin.cpe_product,
         "provides_entry": deps.provides[0],
-        "runtime_dependency": deps.runtime[0],
         "wolfi_repository": deps.repositories[0],
         "wolfi_keyring": deps.keyring[0],
         "build_package": deps.build_packages[0],
@@ -966,8 +977,14 @@ def generate_recipe(
         "x86_64_binary_sha256": amd64_art.binary_sha256,
         "aarch64_binary_sha256": arm64_art.binary_sha256,
     }
+    if deps.runtime:
+        # Offered only when the unit authorizes one: a template that names it for a unit without runtime
+        # dependencies fails closed (undeclared placeholder).
+        melange_vars["runtime_dependency"] = deps.runtime[0]
 
-    melange_yaml = _render_strict_template(tmpl.melange_template_content, melange_vars)
+    melange_yaml = _render_strict_template(
+        tmpl.melange_template_content, melange_vars, optional=_DESCRIPTIVE_PLACEHOLDERS
+    )
     melange_bytes = melange_yaml.encode("utf-8")
     melange_sha256 = sha256_hex(melange_bytes)
 
