@@ -75,4 +75,3 @@ Os instantes de captura desses registros (24/11) são posteriores aos instantes 
 
 - `subpacotes-java-amostra.json` ganhou os SBOMs e os relatórios do Trivy do `python3-13` e do `python3-13-dev` (o run stable da #209, 2026-11-19) e `secdb_vivo`: as mesmas origens lidas por GET no `security.json` do Wolfi em 2026-11-25 (URL, instante e SHA-256 do corpo inteiro em `_procedencia.secdb_vivo`), o dia das revisões, em que o `libexpat1` do `python3-13` tem correção acima da instalada. O índice assinado foi refeito com os nomes do Python, inclusive `libstdc++` (nova chave descartável, só a metade pública guardada).
 - `cve5-amostra.json` agora guarda só os registros que os achados das fixtures leem (36; os já lidos ficam como estavam, os novos foram lidos em 2026-11-25).
-
