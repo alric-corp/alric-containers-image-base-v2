@@ -7,17 +7,24 @@ fake GitHub API that records every check it is asked to write. What the tests pr
 - the pull request is data: a verifier edited by the PR is never run (a marker proves it), a symlink or a
   submodule is refused, the blobs are read raw (filters and ``export-ignore`` change nothing);
 - the verifier that judges is the base's, on the tree of the PR, and the PR cannot weaken what it reads;
-- a protected path needs a valid approval (exact head, not the author, trusted association, no change request);
-- the check is written on the HEAD SHA of the event, never on the base, never twice, never when the head moved;
-- a homonymous check, a moved head, a head that does not contain the base, a closed PR, a base that is not the
-  protected branch, a fetch that fails: all are failures (fail closed).
+- the evaluation is IDEMPOTENT: the same SHA gives the same verdict in ``opened``, ``ready_for_review``,
+  ``reopened`` and a re-run, against an API that returns what the gate wrote; the gate reads neither reviews nor the
+  checks already on the SHA, and only NOTES the protected paths in the summary (the review is the native one);
+- the check is written on the HEAD SHA of the event, never on the base, never when the head moved;
+- a moved head, a head that does not contain the base, a closed PR, a base that is not the protected branch, a fetch
+  that fails or times out, a malformed object: all are failures (fail closed);
+- the token is never on a command line nor in the environment of any child but the one that fetches; the hosts and
+  the protected branch are constants; nothing of the PR reaches the log or the summary as a runner command.
 
 No network, no AWS: the "remote" is a local directory.
 
 Run from the repository root:
     <python> -m unittest discover -s build_tests -t build_tests -p 'test_identity_gate.py' -v
 """
+import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -26,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,8 +46,10 @@ def _load():
 
 
 gate = _load()
+SCRIPT_TEXT = (ROOT / 'pipeline' / 'scripts' / 'identity_gate.py').read_text(encoding='utf-8')
 NUMBER = 7
 AUTHOR = 'author-login'
+TOKEN = 'token-value-0123456789'
 TOOLS = ('pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/identity_gate.py',
          'pipeline/identity/matriz-identidades-autonomia.json')
 
@@ -52,11 +62,6 @@ def run_git(*args, cwd, **env):
     return done.stdout.strip()
 
 
-def review(user, state='APPROVED', commit=None, association='COLLABORATOR', when='2026-11-25T01:00:00Z', ident=1):
-    return {'id': ident, 'state': state, 'user': {'login': user}, 'commit_id': commit, 'author_association': association,
-            'submitted_at': when}
-
-
 class FakeApi:
     """The slice of the GitHub API the gate uses, answering from the real git repositories of the world."""
 
@@ -66,7 +71,7 @@ class FakeApi:
         self.state, self.base_ref = 'open', 'develop'
         self.head_sequence = None       # a list of head SHAs the PR reports, one per call (a moving head)
         self.behind = 0
-        self.reviews_list, self.homonyms, self.files_override = [], [], None
+        self.files_override = None
         self.fail_create = False
 
     def pull(self, number):
@@ -87,13 +92,15 @@ class FakeApi:
         names = run_git('diff', '--name-only', '--no-renames', self.world.base, self.world.head, cwd=self.world.server).splitlines()
         return [{'filename': name} for name in names]
 
-    def reviews(self, number):
-        self.calls.append('reviews')
-        return self.reviews_list
-
     def check_runs(self, sha):
+        """What the gate wrote before on this SHA (an API that echoes). The gate must never call it."""
         self.calls.append('check_runs')
-        return self.homonyms
+        return [{'name': 'identity-gate', 'head_sha': item['head_sha']} for item in self.created if item['head_sha'] == sha]
+
+    def reviews(self, number):
+        """The gate must never call it."""
+        self.calls.append('reviews')
+        return []
 
     def create_check(self, head_sha, conclusion, title, summary):
         self.calls.append('create')
@@ -153,7 +160,7 @@ class World:
         for path, data in (changes or {}).items():
             self.write(work, path, data)
         for path in delete:
-            (work / path).unlink()
+            (shutil.rmtree if (work / path).is_dir() else Path.unlink)(work / path)
         for path, target in (symlinks or {}).items():
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             os.symlink(target, work / path)
@@ -178,10 +185,20 @@ class World:
         return path
 
     def run(self, **override):
-        environ = {'GITHUB_EVENT_PATH': str(self.event(**override)), 'GATE_TOKEN': 'token-value',
-                   'GATE_PYTHON': self.python, 'GITHUB_WORKSPACE': str(self.base_dir), 'GITHUB_REF_NAME': 'develop',
-                   'GATE_REMOTE': f'file://{self.server}', 'PATH': os.environ['PATH']}
-        return gate.main(environ, self.api)
+        environ = {'GITHUB_EVENT_PATH': str(self.event(**override)), 'GATE_TOKEN': TOKEN,
+                   'GATE_PYTHON': self.python, 'GITHUB_WORKSPACE': str(self.base_dir)}
+        return gate.main(environ, self.api, remote=f'file://{self.server}')
+
+    def pr_with_a_malformed_commit(self):
+        """A commit that git accepts but ``fsck`` refuses (an author line with no e-mail) over the tree of the base."""
+        tree = run_git('rev-parse', f'{self.base}^{{tree}}', cwd=self.server)
+        body = f'tree {tree}\nparent {self.base}\nauthor x 1 +0000\ncommitter x <x@example.invalid> 1 +0000\n\nm\n'
+        done = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--literally', '--stdin'], cwd=self.server,
+                              input=body.encode(), capture_output=True, check=True,
+                              env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull))
+        self.head = done.stdout.decode().strip()
+        run_git('update-ref', f'refs/pull/{NUMBER}/head', self.head, cwd=self.server)
+        return self.head
 
     def verdicts(self):
         return [(item['head_sha'], item['conclusion']) for item in self.api.created]
@@ -194,7 +211,7 @@ class TheVerdictIsTheCheckOnTheHeadSha(unittest.TestCase):
         self.assertEqual(world.run(), 0)
         self.assertEqual(world.verdicts(), [(world.head, 'success')])
         self.assertEqual(world.api.created[0]['title'], 'identity-gate: pass')
-        self.assertIn('no protected path changed', world.api.created[0]['summary'])
+        self.assertIn('No protected path touched.', world.api.created[0]['summary'])
         self.assertNotEqual(world.head, world.base)
 
     def test_the_check_is_written_once_with_the_required_name_and_never_on_the_base(self):
@@ -225,17 +242,16 @@ class ThePullRequestIsData(unittest.TestCase):
         marker = world.dir / 'ran'
         evil = f'import pathlib\npathlib.Path({str(marker)!r}).write_text("ran")\nraise SystemExit(0)\n'
         world.pr({'pipeline/scripts/identity_policy_check.py': evil})
-        world.api.reviews_list = [review('approver', commit=world.head)]
         self.assertEqual(world.run(), 0)
         self.assertFalse(marker.exists(), 'code of the pull request ran')
-        self.assertEqual(world.verdicts(), [(world.head, 'success')])   # the approval is what lets a protected file in
+        self.assertEqual(world.verdicts(), [(world.head, 'success')])   # the gate passes it; the review of a code owner is the native one
+        self.assertIn('pipeline/scripts/identity_policy_check.py', world.api.created[0]['summary'])
 
     def test_the_pr_cannot_weaken_the_matrix_it_is_judged_by(self):
         world = World(self)
         matrix = json.loads((ROOT / gate.MATRIX).read_text(encoding='utf-8'))
         matrix['rules']['untrusted_triggers'] = []
         world.pr({gate.MATRIX: json.dumps(matrix)})
-        world.api.reviews_list = [review('approver', commit=world.head)]    # even approved, the verifier of the base refuses
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
         self.assertIn('V-10 rules.untrusted_triggers', world.api.created[0]['summary'])
@@ -244,7 +260,6 @@ class ThePullRequestIsData(unittest.TestCase):
         world = World(self)
         world.pr({'.github/workflows/zz-evil.yml': 'name: x\non:\n  pull_request:\npermissions:\n  id-token: write\njobs:\n'
                                                    '  a:\n    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n'})
-        world.api.reviews_list = [review('approver', commit=world.head)]
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
         self.assertIn('zz-evil.yml', world.api.created[0]['summary'])
@@ -283,7 +298,6 @@ class ThePullRequestIsData(unittest.TestCase):
         matrix_text = (ROOT / gate.MATRIX).read_text(encoding='utf-8')
         world.pr({gate.MATRIX: matrix_text}, attributes='* text eol=crlf\n.github/workflows/identity-gate.yml export-ignore\n'
                                                        'pipeline/identity/** export-ignore filter=evil\n')
-        world.api.reviews_list = [review('approver', commit=world.head)]
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'success')])
 
@@ -341,7 +355,6 @@ class SymlinksAndSubmodules(unittest.TestCase):
         for path in ('.github/workflows/link.yml', 'pipeline/identity/link.json', 'pipeline/scripts/x.py', 'policies/p.json'):
             world = World(self)
             world.pr(symlinks={path: '/etc/passwd'})
-            world.api.reviews_list = [review('approver', commit=world.head)]
             world.run()
             self.assertEqual(world.verdicts(), [(world.head, 'failure')], path)
             self.assertIn(f'symlink in a guarded folder: {path}', world.api.created[0]['summary'])
@@ -349,7 +362,6 @@ class SymlinksAndSubmodules(unittest.TestCase):
     def test_a_symlink_that_replaces_the_matrix_is_refused(self):
         world = World(self)
         world.pr(symlinks={gate.MATRIX: '../../README.md'}, delete=(gate.MATRIX,))
-        world.api.reviews_list = [review('approver', commit=world.head)]
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
 
@@ -370,7 +382,6 @@ class SymlinksAndSubmodules(unittest.TestCase):
     def test_the_matrix_must_be_in_the_pull_request(self):
         world = World(self)
         world.pr(delete=(gate.MATRIX,))
-        world.api.reviews_list = [review('approver', commit=world.head)]
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
         self.assertIn('is not in the pull request', world.api.created[0]['summary'])
@@ -395,20 +406,22 @@ class SymlinksAndSubmodules(unittest.TestCase):
                          sorted([gate.MATRIX, '.github/workflows/a.yml', '.github/workflows/B.YAML', '.github/actions/x/action.yml']))
 
 
-class ProtectedPathsNeedAValidApproval(unittest.TestCase):
-    def blocked(self, world):
-        return world.verdicts() == [(world.head, 'failure')]
+class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
+    """The gate does not judge the review (it blocked itself and cannot see code owners): it notes the paths."""
 
     def protected_pr(self, world):
         world.pr({'.github/workflows/ci.yml': (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8') + '\n# touched\n'})
 
     def test_every_protected_path_is_recognised(self):
-        for path in ('.github/workflows/x.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json', 'policies/p.json',
-                     'pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/identity_gate.py',
+        for path in ('.github/workflows/x.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
+                     'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
+                     'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py',
+                     'pipeline/scripts/sign_selection.py', 'pipeline/melange/melange-version.txt', 'pipeline/reports-version.txt',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
         for path in ('docs/readme.md', 'pipeline/scripts/other.py', '.github/artifact-retention.json', 'src/a.py',
-                     'build_tests/test_other.py', '.github/workflow/x.yml', 'policies2/p.json'):
+                     'src/distroless_factory/lifecycle/model.py', 'build_tests/test_other.py', '.github/workflow/x.yml',
+                     'policies2/p.json', 'pipeline/release/nodejs24/x.json'):
             self.assertFalse(gate.is_protected(path), path)
 
     def test_a_rename_counts_both_names(self):
@@ -418,105 +431,74 @@ class ProtectedPathsNeedAValidApproval(unittest.TestCase):
                          ['.github/workflows/z.yml'])
         self.assertEqual(gate.protected_touched([{'filename': 'docs/a.md'}]), [])
 
-    def test_without_an_approval_the_pull_request_is_blocked(self):
+    def test_a_pr_that_touches_a_protected_path_passes_the_gate_and_the_summary_says_so(self):
         world = World(self)
         self.protected_pr(world)
-        world.run()
-        self.assertTrue(self.blocked(world))
-        self.assertIn('protected path changed without a valid approval', world.api.created[0]['summary'])
-
-    def test_a_valid_approval_lets_it_pass(self):
-        world = World(self)
-        self.protected_pr(world)
-        world.api.reviews_list = [review('approver', commit=world.head)]
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'success')])
-        self.assertIn('with a valid approval', world.api.created[0]['summary'])
+        self.assertIn('Protected paths touched: .github/workflows/ci.yml', world.api.created[0]['summary'])
+        self.assertIn('not by this check', world.api.created[0]['summary'])
 
-    def test_a_pr_that_touches_nothing_protected_asks_no_review_at_all(self):
+    def test_a_pr_that_touches_nothing_protected_says_so(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         world.run()
-        self.assertNotIn('reviews', world.api.calls)     # a healthy mechanical PR needs no human and no review lookup
+        self.assertIn('No protected path touched.', world.api.created[0]['summary'])
 
-    def test_the_author_cannot_approve_their_own_pull_request(self):
+    def test_the_gate_never_reads_reviews_nor_the_checks_already_on_the_sha(self):
         world = World(self)
         self.protected_pr(world)
-        world.api.reviews_list = [review(AUTHOR, commit=world.head), review(AUTHOR.upper(), commit=world.head, ident=2)]
         world.run()
-        self.assertTrue(self.blocked(world))
+        self.assertNotIn('reviews', world.api.calls)
+        self.assertNotIn('check_runs', world.api.calls)
 
-    def test_an_approval_of_another_commit_is_stale(self):
+    def test_the_summary_lists_at_most_ten_protected_paths(self):
         world = World(self)
-        self.protected_pr(world)
-        world.api.reviews_list = [review('approver', commit=world.base), review('b', commit=None, ident=2)]
+        world.pr({f'policies/p{i}.json': '{}' for i in range(12)})
         world.run()
-        self.assertTrue(self.blocked(world))
-
-    def test_only_a_trusted_association_counts(self):
-        for association in ('NONE', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'MANNEQUIN', None):
-            world = World(self)
-            self.protected_pr(world)
-            world.api.reviews_list = [review('approver', commit=world.head, association=association)]
-            world.run()
-            self.assertTrue(self.blocked(world), association)
-        for association in ('OWNER', 'MEMBER', 'COLLABORATOR'):
-            world = World(self)
-            self.protected_pr(world)
-            world.api.reviews_list = [review('approver', commit=world.head, association=association)]
-            world.run()
-            self.assertEqual(world.verdicts(), [(world.head, 'success')], association)
-
-    def test_a_later_change_request_or_dismissal_cancels_an_approval(self):
-        for later in ('CHANGES_REQUESTED', 'DISMISSED'):
-            world = World(self)
-            self.protected_pr(world)
-            world.api.reviews_list = [review('approver', commit=world.head, when='2026-11-25T01:00:00Z'),
-                                      review('approver', state=later, commit=world.head, when='2026-11-25T02:00:00Z', ident=2)]
-            world.run()
-            self.assertTrue(self.blocked(world), later)
-
-    def test_a_later_approval_replaces_an_earlier_change_request_of_the_same_reviewer(self):
-        world = World(self)
-        self.protected_pr(world)
-        world.api.reviews_list = [review('approver', state='CHANGES_REQUESTED', commit=world.head, when='2026-11-25T01:00:00Z'),
-                                  review('approver', commit=world.head, when='2026-11-25T02:00:00Z', ident=2)]
-        world.run()
-        self.assertEqual(world.verdicts(), [(world.head, 'success')])
-
-    def test_a_change_request_of_another_reviewer_blocks_even_with_an_approval(self):
-        world = World(self)
-        self.protected_pr(world)
-        world.api.reviews_list = [review('approver', commit=world.head),
-                                  review('other', state='CHANGES_REQUESTED', commit=world.head, ident=2)]
-        world.run()
-        self.assertTrue(self.blocked(world))
-
-    def test_comments_do_not_count(self):
-        world = World(self)
-        self.protected_pr(world)
-        world.api.reviews_list = [review('approver', state='COMMENTED', commit=world.head)]
-        world.run()
-        self.assertTrue(self.blocked(world))
-
-    def test_valid_approval_unit(self):
-        head = 'a' * 40
-        self.assertTrue(gate.valid_approval([review('x', commit=head)], 'me', head))
-        self.assertFalse(gate.valid_approval([], 'me', head))
-        self.assertFalse(gate.valid_approval([{'state': 'APPROVED', 'user': None, 'commit_id': head}], 'me', head))
-        self.assertFalse(gate.valid_approval([{'state': 'APPROVED', 'user': {'login': 7}, 'commit_id': head,
-                                              'author_association': 'OWNER'}], 'me', head))
+        self.assertIn(', ...', world.api.created[0]['summary'])
 
 
-class HomonymousChecksAndTheStateOfThePullRequest(unittest.TestCase):
-    def test_a_check_with_the_name_of_the_gate_on_the_head_is_a_failure(self):
+class TheEvaluationIsIdempotent(unittest.TestCase):
+    """P2 of both reviews of 290: the gate blocked itself on any second evaluation of the same SHA."""
+
+    ACTIONS = ('opened', 'ready_for_review', 'reopened', 'synchronize', 'synchronize')
+
+    def evaluate_every_event(self, world):
+        out = []
+        for action in self.ACTIONS:
+            world.run(action=action)
+            out.append(world.api.created[-1]['conclusion'])
+        return out
+
+    def test_a_mechanical_pr_is_a_success_in_every_event_on_the_same_sha(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
-        world.api.homonyms = [{'name': 'identity-gate', 'app': {'slug': 'github-actions'}}]
-        world.run()
-        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
-        self.assertIn('homonymous check', world.api.created[0]['summary'])
+        self.assertEqual(self.evaluate_every_event(world), ['success'] * 5)
+        self.assertEqual({item['head_sha'] for item in world.api.created}, {world.head})
+        self.assertEqual(world.api.calls.count('create'), 5)
+        self.assertNotIn('check_runs', world.api.calls)
 
+    def test_a_protected_pr_gives_the_same_verdict_every_time_not_a_failure_after_the_first(self):
+        world = World(self)
+        world.pr({'.github/workflows/ci.yml': (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8') + '\n# t\n'})
+        self.assertEqual(self.evaluate_every_event(world), ['success'] * 5)
+
+    def test_a_blocked_pr_is_blocked_every_time_with_the_same_reasons(self):
+        world = World(self)
+        world.pr(symlinks={'policies/x': '/etc/passwd'})
+        self.assertEqual(self.evaluate_every_event(world), ['failure'] * 5)
+        self.assertEqual(len({item['summary'] for item in world.api.created}), 1)
+
+    def test_the_verdict_is_a_function_of_the_sha_not_of_the_checks_already_there(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.created.extend([{'head_sha': world.head, 'conclusion': 'failure', 'title': 't', 'summary': 's'}] * 3)
+        world.run(action='reopened')
+        self.assertEqual(world.api.created[-1]['conclusion'], 'success')
+
+
+class TheStateOfThePullRequest(unittest.TestCase):
     def test_the_head_that_moved_is_a_failure_on_the_sha_of_the_event_never_a_success(self):
         for moved_at in ('the start', 'the end'):
             world = World(self)
@@ -567,11 +549,11 @@ class HomonymousChecksAndTheStateOfThePullRequest(unittest.TestCase):
     def test_an_unexpected_exception_is_a_failure_without_its_text(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
-        world.api.reviews = None
         world.api.pull_files = lambda number: 1 / 0
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
-        self.assertEqual(world.api.created[0]['summary'], '- unexpected error: ZeroDivisionError')
+        self.assertTrue(world.api.created[0]['summary'].startswith('- unexpected error: ZeroDivisionError'))
+        self.assertNotIn('division', world.api.created[0]['summary'])
 
 
 class TheEvent(unittest.TestCase):
@@ -637,8 +619,6 @@ class TheApiClient(unittest.TestCase):
         method, path, body = calls[0]
         self.assertEqual((method, path), ('POST', '/check-runs'))
         self.assertEqual((body['name'], body['head_sha'], body['conclusion'], body['status']), ('identity-gate', 'a' * 40, 'success', 'completed'))
-        api.check_runs('b' * 40)
-        self.assertIn('check_name=identity-gate', calls[1][1])
 
     def test_pagination_stops_at_the_limit_and_fails_closed(self):
         api = gate.HttpApi('https://api.github.com', 'org/repo', 'tok')
@@ -647,6 +627,265 @@ class TheApiClient(unittest.TestCase):
             api.pull_files(1)
         api._call = lambda method, path, body=None: [{'filename': 'a'}] * 40
         self.assertEqual(len(api.pull_files(1)), 40)
+
+
+class TheTokenAndTheChildren(unittest.TestCase):
+    """P3 of both reviews of 290: the token is not on a command line, not in the environment of any child but the
+    fetch, and never reaches the verifier; every git has a time limit."""
+
+    def shim(self, world, body=''):
+        """A ``git`` first on PATH that logs argv and environment of every call, then runs the real one."""
+        real = shutil.which('git')
+        directory = world.dir / 'shim'
+        directory.mkdir()
+        log = world.dir / 'git-calls.jsonl'
+        script = directory / 'git'
+        script.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                          f'open({str(log)!r}, "a").write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ)}}) + "\\n")\n'
+                          f'{body}os.execv({real!r}, [{real!r}] + sys.argv[1:])\n', encoding='utf-8')
+        script.chmod(0o755)
+        return directory, log
+
+    def calls(self, log):
+        return [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
+
+    def test_the_token_is_on_no_command_line_and_only_the_fetch_has_it_in_its_environment(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        directory, log = self.shim(world)
+        with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}'}):
+            world.run()
+        header = base64.b64encode(f'x-access-token:{TOKEN}'.encode()).decode()
+        calls = self.calls(log)
+        self.assertGreaterEqual(len(calls), 5)
+        for call in calls:
+            self.assertNotIn(TOKEN, ' '.join(call['argv']))
+            self.assertNotIn(header, ' '.join(call['argv']))
+            self.assertNotIn('extraheader', ' '.join(call['argv']))
+            has_token = any(TOKEN in value or header in value for value in call['env'].values())
+            self.assertEqual(has_token, 'fetch' in call['argv'], call['argv'])   # only the fetch
+        self.assertEqual(world.verdicts(), [(world.head, 'success')])
+
+    def test_the_environment_of_every_git_child_is_the_fixed_one(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.files_override = [{'filename': 'docs/readme.md'}]    # the helper of the test must not run git under the hostile environment
+        directory, log = self.shim(world)
+        with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'GIT_DIR': '/nope',
+                                          'GIT_EXEC_PATH': '/nope', 'GIT_SSH_COMMAND': 'evil', 'GITHUB_TOKEN': 'leak',
+                                          'GATE_TOKEN': TOKEN, 'GIT_ASKPASS': 'evil', 'HOME': '/nope-home'}):
+            world.run()
+        for call in self.calls(log):
+            env = call['env']
+            self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
+            self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+            self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
+            self.assertEqual(env['GIT_ATTR_NOSYSTEM'], '1')
+            for name in ('GIT_DIR', 'GIT_EXEC_PATH', 'GIT_SSH_COMMAND', 'GITHUB_TOKEN', 'GIT_ASKPASS'):
+                self.assertNotIn(name, env, name)
+            self.assertNotEqual(env['HOME'], '/nope-home')
+
+    def test_the_verifier_gets_no_variable_of_the_job_even_with_a_token_in_the_process_environment(self):
+        world = World(self)
+        probe = world.dir / 'probe.json'
+        world.write(world.base_dir, 'pipeline/scripts/identity_policy_check.py',
+                    f'import json, os\nopen({str(probe)!r}, "w").write(json.dumps(sorted(os.environ)))\nprint("0 violation(s)")\n')
+        world.pr({'docs/readme.md': 'x\n'})
+        with mock.patch.dict(os.environ, {'GATE_TOKEN': TOKEN, 'GITHUB_TOKEN': 'leak', 'ACTIONS_RUNTIME_TOKEN': 'leak',
+                                          'GITHUB_EVENT_PATH': 'x', 'AWS_SECRET_ACCESS_KEY': 'leak'}):
+            world.run()
+        self.assertEqual(set(json.loads(probe.read_text(encoding='utf-8'))) - {'PATH', 'LC_ALL', 'LANG', '__CF_USER_TEXT_ENCODING'}, set())
+
+    def test_a_git_that_does_not_answer_is_a_failure_by_timeout_not_a_hang(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        directory, _log = self.shim(world, body='if "fetch" in sys.argv:\n    import time\n    time.sleep(30)\n')
+        with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}'}), \
+                mock.patch.object(gate, 'GIT_TIMEOUT', 1):
+            world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('git fetch timed out', world.api.created[0]['summary'])
+
+    def test_the_verifier_of_the_base_that_does_not_answer_is_a_failure_by_timeout(self):
+        world = World(self)
+        world.write(world.base_dir, 'pipeline/scripts/identity_policy_check.py', 'import time\ntime.sleep(30)\n')
+        world.pr({'docs/readme.md': 'x\n'})
+        with mock.patch.object(gate, 'GIT_TIMEOUT', 2):
+            world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('verifier of the base timed out', world.api.created[0]['summary'])
+
+    def test_a_malformed_object_is_refused_by_fsck_at_the_fetch(self):
+        world = World(self)
+        world.pr_with_a_malformed_commit()
+        world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('git fetch failed', world.api.created[0]['summary'])
+
+    def test_the_malformed_object_would_have_passed_without_fsck(self):
+        # The counter-proof: the same head with the check of transfer.fsckObjects off is a success, so the failure above
+        # is the work of fsck and of nothing else (that is what the mutant that removes it is for).
+        world = World(self)
+        world.pr_with_a_malformed_commit()
+        repo_dir = world.dir / 'pr.git'
+        run_git('init', '-q', '--bare', str(repo_dir), cwd=world.dir)
+        run_git('fetch', '-q', '--no-tags', '--depth=1', f'file://{world.server}', f'+refs/pull/{NUMBER}/head:refs/gate/head', cwd=repo_dir)
+        self.assertEqual(run_git('rev-parse', 'refs/gate/head', cwd=repo_dir), world.head)
+
+    def test_a_relative_interpreter_is_refused_even_when_it_exists_from_the_working_folder(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        here = Path.cwd()
+        (world.dir / 'pyrel').symlink_to(sys.executable)
+        os.chdir(world.dir)
+        try:
+            for value in ('pyrel', './pyrel'):
+                world.api.created.clear()
+                world.python = value
+                world.run()
+                self.assertEqual(world.verdicts(), [(world.head, 'failure')], value)
+                self.assertIn('absolute executable', world.api.created[0]['summary'])
+        finally:
+            os.chdir(here)
+
+
+class NothingOfThePrReachesTheLogOrTheSummaryAsACommand(unittest.TestCase):
+    """P3-1 of both reviews of 290 and the leaks of paths of the runner."""
+
+    EVIL = '.github/x\n::add-mask::secret\n::warning::y `tick` | pipe'
+
+    def test_a_file_name_with_runner_commands_is_cleaned_in_the_log_and_in_the_summary(self):
+        world = World(self)
+        world.pr(symlinks={self.EVIL: '/etc/passwd'})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            world.run()
+        summary = world.api.created[0]['summary']
+        for text in (out.getvalue(), summary):
+            self.assertNotIn('::', text)
+            self.assertNotIn('`', text)
+            self.assertNotIn('add-mask::', text)
+        for line in out.getvalue().splitlines():
+            self.assertTrue(line.startswith(('BLOCK ', 'identity-gate:')), line)
+        for line in summary.splitlines():
+            self.assertTrue(line.startswith(('- ', 'Protected paths touched', 'No protected path touched')), line)
+
+    def test_clean_unit(self):
+        self.assertEqual(gate.clean('a\r\nb\x00c\x1b[31m'), 'a b c [31m')
+        self.assertNotIn('::', gate.clean('::add-mask::x::::y'))
+        self.assertEqual(gate.clean('a\u2028b\u202ec'), 'a b c')
+        self.assertEqual(len(gate.clean('x' * 1000)), gate.LINE_LIMIT)
+        self.assertTrue(gate.clean('x' * 1000).endswith('...'))
+        self.assertEqual(gate.clean('ok'), 'ok')
+        self.assertNotIn(tempfile.gettempdir(), gate.clean(f'{tempfile.gettempdir()}/gate-abc/data/x'))
+        self.assertNotIn('/work/dir', gate.clean('error in /work/dir/data', work_dir='/work/dir'))
+
+    def test_the_temporary_paths_of_the_runner_do_not_reach_the_summary(self):
+        world = World(self)
+        world.pr({gate.MATRIX: '{ not json'})
+        world.run()
+        summary = world.api.created[0]['summary']
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertNotIn(tempfile.gettempdir(), summary)
+        self.assertNotIn('gate-cwd-', summary)
+
+    def test_the_input_error_of_the_event_is_cleaned_too(self):
+        world = World(self)
+        path = world.dir / 'bad.json'
+        path.write_text(json.dumps({'action': 'closed\n::warning::x', 'pull_request': {}, 'repository': {}}), encoding='utf-8')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(gate.main({'GITHUB_EVENT_PATH': str(path)}, world.api), 2)
+        self.assertNotIn('::', err.getvalue())
+
+
+class TheHostsAndTheBranchAreConstants(unittest.TestCase):
+    """P3 of both reviews of 290: no variable of the job may send the token somewhere else."""
+
+    def test_the_constants(self):
+        self.assertEqual((gate.API_URL, gate.SERVER_URL, gate.DEFAULT_BRANCH), ('https://api.github.com', 'https://github.com', 'develop'))
+
+    def test_the_environment_does_not_change_the_api_host_the_remote_nor_the_protected_branch(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        seen = {}
+
+        class Spy(gate.HttpApi):
+            def __init__(self, base, repo, token):
+                seen['api'] = base
+                super().__init__(base, repo, token)
+
+            def pull(self, number):
+                raise gate.GateError('stop here')
+
+            def create_check(self, *args):
+                seen['created'] = args
+        environ = {'GITHUB_EVENT_PATH': str(world.event()), 'GATE_TOKEN': TOKEN, 'GATE_PYTHON': sys.executable,
+                   'GITHUB_WORKSPACE': str(world.base_dir), 'GITHUB_API_URL': 'https://evil.example', 'GATE_REMOTE': 'https://evil.example/x.git',
+                   'GITHUB_SERVER_URL': 'https://evil.example', 'GITHUB_REF_NAME': 'feature'}
+        with mock.patch.object(gate, 'HttpApi', Spy), mock.patch.object(gate, 'fetch_head') as fetch:
+            gate.main(environ)
+        self.assertEqual(seen['api'], 'https://api.github.com')
+        self.assertEqual(seen['created'][1], 'failure')
+        fetch.assert_not_called()
+        # and the remote the fetch would use, when it gets that far
+        world.api.created.clear()
+        with mock.patch.object(gate, 'fetch_head', side_effect=gate.GateError('stop')) as fetch:
+            gate.main(environ, world.api)
+        self.assertEqual(fetch.call_args[0][1], 'https://github.com/org/repo.git')
+
+    def test_the_source_reads_none_of_those_variables(self):
+        text = SCRIPT_TEXT
+        for name in ('GITHUB_API_URL', 'GATE_REMOTE', 'GITHUB_SERVER_URL', 'GITHUB_REF_NAME'):
+            self.assertNotIn(name, text.split('"""', 2)[2], name)
+
+    def test_the_base_must_be_develop_whatever_the_job_says(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.base_ref = 'feature'
+        world.run(pull_request={'number': NUMBER, 'head': {'sha': world.head}, 'base': {'sha': world.base, 'ref': 'feature'},
+                                'user': {'login': AUTHOR}})
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('not the protected branch', world.api.created[0]['summary'])
+
+    def test_an_api_that_cannot_be_built_does_not_end_in_a_traceback(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+
+        def boom(base, repo, token):
+            raise gate.GateError('API url is not https')
+        environ = {'GITHUB_EVENT_PATH': str(world.event()), 'GATE_TOKEN': TOKEN, 'GATE_PYTHON': sys.executable,
+                   'GITHUB_WORKSPACE': str(world.base_dir)}
+        with mock.patch.object(gate, 'HttpApi', boom), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.main(environ), 3)
+
+
+class MoreOnTheShapeOfTheTree(unittest.TestCase):
+    def test_a_symlink_named_like_a_guarded_folder_is_refused(self):
+        world = World(self)
+        world.pr(symlinks={'policies': 'docs'})
+        world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('symlink in a guarded folder: policies', world.api.created[0]['summary'])
+
+    def test_a_symlink_that_replaces_the_github_folder_or_the_pipeline_folder_is_refused(self):
+        for name in ('.github', 'pipeline'):
+            world = World(self)
+            world.pr(symlinks={name: 'docs'}, delete=(name,))
+            world.run()
+            self.assertEqual(world.verdicts(), [(world.head, 'failure')], name)
+            self.assertIn(f'symlink in a guarded folder: {name}', world.api.created[0]['summary'])
+
+    def test_a_dot_git_component_is_refused_by_the_gate_itself(self):
+        for path in ('.git/config', 'docs/.GIT/x', 'a/.git'):
+            self.assertTrue([item for item in gate.check_paths([('100644', 'blob', 'a' * 40, path)]) if '.git' in item], path)
+        self.assertEqual(gate.check_paths([('100644', 'blob', 'a' * 40, 'docs/.gitignore')]), [])
+        self.assertEqual(gate.check_paths([('100644', 'blob', 'a' * 40, '.github/workflows/x.yml')]), [])
+
+    def test_the_guarded_first_components(self):
+        self.assertEqual(gate.GUARDED_FIRST, ('.github', 'pipeline', 'policies'))
+        for path in ('docs/link', 'src/link', 'pipelines/link', '.githubx/link'):
+            self.assertEqual(gate.check_paths([('120000', 'blob', 'a' * 40, path)]), [], path)
 
 
 if __name__ == '__main__':

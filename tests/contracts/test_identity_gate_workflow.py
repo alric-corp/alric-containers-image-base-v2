@@ -16,7 +16,9 @@ cache belong to the base, so it must never execute code of the pull request. Thi
 The workflow text is read with a line reader (the YAML subset of the other contract tests has no lists).
 Each rule has a mutant of the text that the check must refuse. No network.
 """
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import unittest
@@ -27,6 +29,8 @@ SCRIPT = ROOT / 'pipeline' / 'scripts' / 'identity_gate.py'
 CODEOWNERS = ROOT / '.github' / 'CODEOWNERS'
 PIN = re.compile(r'^[\w.-]+/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}$')
 EXPECTED_RUN = '"$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"'
+CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
 
 
 def _gate():
@@ -113,6 +117,20 @@ def violations(text):
             problems.append(f'the environment of the run step is not exactly the token and the interpreter: {env}')
     if not re.search(r'(?m)^concurrency:\n  group: identity-gate-\$\{\{ github\.event\.pull_request\.number \}\}\n  cancel-in-progress: true\n', body + '\n'):
         problems.append('the concurrency is not per pull request with cancel-in-progress')
+    # what the job runs on and with: pinned, not left to an edit (P3 of both reviews of 290)
+    if re.findall(r'(?m)^    runs-on: (.+)$', body) != ['ubuntu-24.04'] or len(re.findall(r'runs-on:', body)) != 1:
+        problems.append('runs-on is not exactly ubuntu-24.04')
+    if re.findall(r'(?m)^    timeout-minutes: (.+)$', body) != ['10']:
+        problems.append('timeout-minutes is not exactly 10')
+    if re.search(r'(?m)^(    )?env:', body):
+        problems.append('an env at workflow or job level')
+    if re.search(r'working-directory|container:|services:|strategy:|needs:|outputs:', body):
+        problems.append('a working directory, container, service, strategy or dependency')
+    if not re.search(r'(?m)^defaults:\n  run:\n    shell: bash\n(?!  )', body + '\n'):
+        problems.append('defaults are not exactly the bash shell')
+    uses = [match.group(1) for match in re.finditer(r'(?m)^\s+uses: (\S+)', body)]
+    if uses != [CHECKOUT, SETUP_PYTHON]:
+        problems.append(f'the actions are not exactly the two pinned ones: {uses}')
     names = re.findall(r'(?m)^\s+name: (.+)$', body)
     if any(item.strip() == gate.CHECK_NAME for item in names):
         problems.append('a job or step is named like the check of the gate')
@@ -169,6 +187,17 @@ class TheWorkflow(unittest.TestCase):
             ('    timeout-minutes: 10\n', '    timeout-minutes: 10\n    continue-on-error: true\n', 'condition'),
             ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ github.token }}\n          AWS_ROLE_ARN: x\n', 'credential'),
             ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ github.token }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n', 'head'),
+            ('    runs-on: ubuntu-24.04\n', '    runs-on: self-hosted\n', 'runs-on'),
+            ('    runs-on: ubuntu-24.04\n', '    runs-on: ubuntu-latest\n', 'runs-on'),
+            ('    timeout-minutes: 10\n', '    timeout-minutes: 360\n', 'timeout'),
+            ('    steps:\n', '    env:\n      PYTHONPATH: x\n    steps:\n', 'job env'),
+            ('name: Factory - gate de identidade (base protegida)\n', 'name: Factory - gate de identidade (base protegida)\n\nenv:\n  BASH_ENV: x\n', 'workflow env'),
+            ('    steps:\n', '    defaults:\n      run:\n        working-directory: x\n    steps:\n', 'working directory'),
+            ('    steps:\n', '    container: x\n    steps:\n', 'container'),
+            ('  run:\n    shell: bash\n', '  run:\n    shell: bash\n    working-directory: x\n', 'defaults'),
+            ('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'actions/checkout@' + '0' * 40, 'another action sha'),
+            ('actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'actions/setup-python@' + '1' * 40, 'another action sha'),
+            ('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'other/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'another action'),
         )
         for old, new, label in cases:
             found = self.mutate(old, new)
@@ -204,10 +233,28 @@ class TheScript(unittest.TestCase):
         for match in re.finditer(r'subprocess\.run\(\s*([^,\s][^,]*)', self.TEXT):
             self.assertTrue(match.group(1).startswith(('command', "['git'", '[python', '[')), match.group(1))
 
-    def test_the_token_is_not_put_in_the_environment_of_a_child_process(self):
+    def test_the_token_is_not_put_in_the_environment_of_a_child_process_but_the_fetch(self):
         self.assertNotIn("'GATE_TOKEN'", self.TEXT.split('def main')[0])
         for match in re.finditer(r'env=\{[^}]*\}', self.TEXT):
             self.assertNotIn('token', match.group(0).lower())
+        # the only place the token becomes configuration of a child is _git_env, for the process that fetches
+        self.assertEqual(len(re.findall(r'x-access-token', self.TEXT)), 1)
+        self.assertIn("'GIT_CONFIG_VALUE_0': header", self.TEXT)
+        self.assertNotIn("'-c', f'http.extraheader", self.TEXT)
+
+    def test_the_script_judges_neither_the_reviews_nor_the_checks_already_there(self):
+        code = '\n'.join(code_lines(self.TEXT))
+        for word in ('valid_approval', 'APPROVER', 'api.reviews', '.reviews(', 'check_runs', 'homonymous', 'author_association'):
+            self.assertNotIn(word, code, word)
+
+    def test_the_hosts_and_the_branch_are_constants_and_no_variable_of_the_job_names_them(self):
+        self.assertEqual((gate.API_URL, gate.SERVER_URL, gate.DEFAULT_BRANCH),
+                         ('https://api.github.com', 'https://github.com', 'develop'))
+        code = '\n'.join(code_lines(self.TEXT)).split('import base64', 1)[-1]
+        for name in ('GITHUB_API_URL', 'GATE_REMOTE', 'GITHUB_SERVER_URL', 'GITHUB_REF_NAME'):
+            self.assertNotIn(name, code, name)
+        self.assertEqual(sorted(set(re.findall(r"environ(?:\.get)?[\[(]'(\w+)'", code))),
+                         ['GATE_PYTHON', 'GATE_TOKEN', 'GITHUB_EVENT_PATH', 'GITHUB_WORKSPACE', 'PATH'])  # PATH only to find git
 
     def test_the_check_is_written_on_the_head_sha_of_the_event_and_nowhere_else(self):
         self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 2)
@@ -226,7 +273,9 @@ class TheCodeowners(unittest.TestCase):
 
     def patterns(self):
         rows = [line.split() for line in code_lines(self.TEXT)]
-        self.assertTrue(all(len(row) == 2 and row[1].startswith('@') for row in rows), rows)
+        # every owner is a TEAM (@organization/team), never an individual login
+        self.assertTrue(all(len(row) == 2 and re.fullmatch(r'@[\w.-]+/[\w.-]+', row[1]) for row in rows), rows)
+        self.assertEqual(len({row[1] for row in rows}), 1)
         return [row[0] for row in rows]
 
     def test_the_codeowners_covers_exactly_the_protected_paths_of_the_gate(self):
@@ -247,8 +296,9 @@ class TheCodeowners(unittest.TestCase):
                 if path == rule:
                     return True
             return False
-        for path in ('.github/workflows/ci.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json', 'policies/p.json',
-                     'pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/identity_gate.py',
+        for path in ('.github/workflows/ci.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
+                     'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
+                     'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(matches(path) and gate.is_protected(path), path)
         for path in ('docs/a.md', 'pipeline/scripts/other.py', '.github/artifact-retention.json', 'build_tests/test_other.py'):
@@ -258,8 +308,29 @@ class TheCodeowners(unittest.TestCase):
         self.assertIn('NO EFFECT BY ITSELF', self.TEXT)
         self.assertIn('Require review from Code', self.TEXT)
 
+    def test_what_the_privileged_workflows_run_or_install_from_the_repository_is_protected(self):
+        # Recomputed from the workflows with an OIDC token: a new script called by one of them that is not in the list
+        # makes this test fail.
+        matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
+        privileged = sorted(item['file'] for item in matrix['workflows'] if item['id_token'])
+        self.assertGreaterEqual(len(privileged), 13)
+        called = set()
+        for name in privileged:
+            text = '\n'.join(code_lines((ROOT / '.github' / 'workflows' / name).read_text(encoding='utf-8')))
+            called |= set(re.findall(r'pipeline/(?:scripts|requirements|melange)/[\w./-]+\.(?:py|txt|sh)|pipeline/[\w-]+-version\.txt', text))
+            called |= set(re.findall(r'\.github/actions/[\w./-]+', text))
+        self.assertGreaterEqual(len(called), 15)          # not vacuous
+        for path in sorted(called):
+            self.assertTrue(gate.is_protected(path), f'{path} is run or installed by a privileged workflow and is not protected')
+
+    def test_the_real_matrix_pins_the_real_gate_workflow_byte_for_byte(self):
+        matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
+        pinned = matrix['rules']['pull_request_target_allowed']
+        self.assertEqual(list(pinned), ['identity-gate.yml'])
+        self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
+
     def test_every_real_protected_file_on_disk_is_covered(self):
-        for folder in ('.github/workflows', 'pipeline/identity', 'policies'):
+        for folder in ('.github/workflows', 'pipeline/identity', 'pipeline/requirements', 'policies'):
             for path in (ROOT / folder).rglob('*'):
                 if path.is_file():
                     self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()), path)
