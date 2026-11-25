@@ -864,6 +864,13 @@ class HomBlockV12(unittest.TestCase):
             self.assertFalse(ipc.hom_provisioned(matrix), proof)
             self.assertTrue(messages(ipc.verify(matrix, MATRIX, texts), 'V-12 the HOM role is declared READ_BACK'), proof)
 
+    def test_a_hash_with_a_trailing_newline_or_extra_text_is_refused(self):
+        # P3-1 of both reviews: `$` matched before a final newline.
+        for value in ('a' * 64 + '\n', '\n' + 'a' * 64, 'a' * 64 + ' ', 'a' * 64 + 'a', ' ' + 'a' * 64):
+            for key in ('policy_sha256', 'trust_sha256'):
+                matrix, _ = self.installed_tree({**READ_BACK_PROOF, key: value})
+                self.assertFalse(ipc.hom_provisioned(matrix), (key, value))
+
     def test_the_reference_does_not_matter_while_the_role_is_not_provisioned(self):
         matrix = mutant()
         matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
@@ -939,6 +946,7 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
         carriers = sorted(item['id'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
                           if destructive & set(item['actions']))
         self.assertEqual(carriers, ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(MATRIX['rules']['destructive_exempt_classes'], carriers)
         self.assertEqual(ipc.check_role(MATRIX, MATRIX['rules']), [])
 
     def test_a_new_class_outside_production_classes_with_a_destructive_action_is_refused(self):
@@ -947,14 +955,46 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
             matrix['role']['classes'].append({'id': 'Z-1', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 Z-1: destructive action'), action)
 
-    def test_a_class_named_like_a_test_class_is_the_only_exemption(self):
-        matrix = mutant()
-        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
-        self.assertEqual(messages(ipc.check_role(matrix, MATRIX['rules']), 'V-1 TS-9'), [])
-        for name in ('TX-1', 'T-1', 'P-TS-1', 'XTS-1'):
+    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_list_is(self):
+        # P3-2 of the second review: TS-9 by name used to pass. The exempt set is the base's.
+        for name in ('TS-9', 'TE-9', 'TX-1', 'T-1'):
             matrix = mutant()
             matrix['role']['classes'].append({'id': name, 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
             self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {name}'), name)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {name}'), name)
+
+    def test_a_candidate_that_adds_a_class_to_the_exempt_list_is_refused_by_v10(self):
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
+        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_classes: candidate adds ['TS-9']"))
+        self.assertTrue(messages(found, 'V-1 TS-9'))   # and the base list is the one applied
+
+    def test_the_exempt_set_of_a_base_that_predates_the_key_is_derived_from_its_test_classes(self):
+        old_base = mutant()
+        del old_base['rules']['destructive_exempt_classes']
+        self.assertEqual(ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)['destructive_exempt_classes'],
+                         ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(ipc.verify(mutant(), old_base), [])  # the real matrix passes against a base without the key
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
+        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        self.assertTrue(messages(ipc.verify(matrix, old_base), 'V-10 rules.destructive_exempt_classes'))
+
+    def test_only_conformance_tests_may_use_an_exempt_class(self):
+        # P3-2 of both reviews: in two PRs a publishing function could be given a class that deletes repositories.
+        matrix = mutant()
+        function(matrix, 'build_publish')['needs']['TE-3'] = ['ecr:DeleteRepository']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-4 build_publish: uses the destructive test class TE-3'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])  # conformance_tests itself is fine
+
+    def test_the_exempt_list_is_the_base_s_even_when_the_candidate_drops_it(self):
+        matrix = mutant()
+        del matrix['rules']['destructive_exempt_classes']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])  # TS-2 and friends stay exempt by the base
+        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))  # with no base there is no exemption
 
     def test_production_and_hom_classes_stay_refused(self):
         for target in ('P-3', 'H-6'):
@@ -964,10 +1004,12 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
 
     def test_the_matrix_carries_the_write_prefixes_of_start_restore_replicate_and_import(self):
         prefixes = MATRIX['rules']['write_action_prefixes']
-        for name in ('Start', 'Restore', 'Replicate', 'Import'):
+        for name in ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride'):
             self.assertIn(name, prefixes)
             self.assertTrue(ipc.is_write(f's3:{name}Something', prefixes))
-        for action in ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository'):
+        for action in ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
+                       'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention',
+                       's3:ObjectOwnerOverrideToBucketOwner'):
             matrix = mutant()
             function(matrix, 'detection')['needs']['P-4a'] = ['ecr:BatchGetImage']
             matrix['role']['classes'].append({'id': 'Z-2', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
@@ -991,6 +1033,13 @@ class HomTrustPinned(unittest.TestCase):
         matrix = mutant()
         matrix['role_hom']['trust']['subject_wildcard_count'] = 2
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R4 (HOM)'))
+
+    def test_a_boolean_wildcard_count_is_not_a_count(self):
+        # P3-1 of the first review: False == 0 passed the fixed-ref branch and True == 1 the prefix rule.
+        for role, value in (('role_hom', False), ('role_hom', True), ('role', True), ('role', False)):
+            matrix = mutant()
+            matrix[role]['trust']['subject_wildcard_count'] = value
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R4'), (role, value))
 
 
 class EffectiveReconciliation(unittest.TestCase):

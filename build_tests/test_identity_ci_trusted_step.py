@@ -4,11 +4,16 @@ The step is read from ``.github/workflows/ci.yml`` and its ``run`` script is EXE
 git repository, with the environment the workflow gives it (no copy of the computation: the step under
 test is the step in ci.yml). The scenarios:
 
-- the verifier and the rules come from the base commit: a candidate tree that weakens the verifier and the
-  matrix rules at the same time is refused, while the verifier of the candidate itself accepts it (the
-  self-reference hole the step closes);
+- the verifier and the rules come from the base commit: a candidate tree whose MATRIX, rules or workflows weaken
+  the check is refused even when the same commit also edits the verifier, because the verifier that judges is the
+  base's (the self-reference of a PR that edits the matrix and the verifier together);
 - a candidate that only changes the matrix or the workflows is judged by the base verifier (V-10, V-6);
-- fail closed: no base commit, an all-zero base, a base that does not resolve, an unexpected event.
+- fail closed: no base commit, an all-zero base, a base that does not resolve, an unexpected event;
+- THE LIMITS, pinned as the behavior of today (the tests of the chain below must flip when the protected gate of
+  D60 5 lands): the step judges the matrix, its rules and the workflows, NOT the code of the verifier in the PR.
+  A PR that changes only identity_policy_check.py exits 0, and the PR after it, on the new base, exits 0 with a
+  weakened rule and a privileged pull_request workflow, which the same PR against the unloosened base exits 1.
+  The step does not stop a PR from removing the step either (GitHub runs the ci.yml of the PR).
 
 No AWS, no network (the "remote" is a local directory).
 
@@ -153,7 +158,7 @@ class Scenario:
         return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', text],
                               cwd=self.workspace, env=env, capture_output=True, text=True, check=False)
 
-    def evil_tree(self):
+    def evil_tree(self, edit_verifier=True):
         """The PoC of the second review of 249: weaken a rule, add a privileged pull_request workflow, edit the
         verifier (the candidate verifier says clean)."""
         matrix = self.matrix()
@@ -166,11 +171,12 @@ class Scenario:
                                     'id_token': True, 'assumes_role': True})
         function['workflows'].append('zz-evil.yml')
         self.write_matrix(matrix)
-        verifier = self.workspace / VERIFIER
-        text = verifier.read_text(encoding='utf-8')
-        marker = "    findings = []\n    rules = matrix['rules']\n"
-        assert text.count(marker) == 1
-        verifier.write_text(text.replace(marker, '    return []\n' + marker), encoding='utf-8')
+        if edit_verifier:
+            verifier = self.workspace / VERIFIER
+            text = verifier.read_text(encoding='utf-8')
+            marker = "    findings = []\n    rules = matrix['rules']\n"
+            assert text.count(marker) == 1
+            verifier.write_text(text.replace(marker, '    return []\n' + marker), encoding='utf-8')
 
 
 class StepShape(unittest.TestCase):
@@ -258,7 +264,7 @@ class TrustedBaseJudges(unittest.TestCase):
             '        findings += compare_rules(matrix[\'rules\'], base_matrix[\'rules\'])\n', '        pass\n'),
             encoding='utf-8')
         self.assertNotEqual(text, verifier.read_text(encoding='utf-8'))
-        # The hole: the verifier of the candidate itself, on the candidate tree, accepts the weakening.
+        # The verifier of the candidate itself, on the candidate tree, accepts the weakening; the base's refuses it.
         own = subprocess.run([sys.executable, '-I', '-B', str(verifier), '--repo-root', str(scenario.workspace)],
                              capture_output=True, text=True, check=False)
         self.assertEqual(own.returncode, 0, own.stdout + own.stderr)
@@ -330,6 +336,51 @@ class TrustedBaseJudges(unittest.TestCase):
         marker.unlink()
         subprocess.run([sys.executable, '-I', '-m', 'pip', '--version'], cwd=scenario.workspace, capture_output=True, text=True)
         self.assertFalse(marker.exists())
+
+    LOOSEN = ("    findings = []\n    rules = matrix['rules']\n", '    return []\n')
+
+    def test_limit_a_change_only_in_the_verifier_code_is_not_judged_by_the_step(self):
+        # P2 of the second review of 277. PR-A touches nothing but identity_policy_check.py: the step reads the matrix
+        # and the workflows of the PR with the verifier of the base, so it exits 0. Pinned as today's behavior; only
+        # the review and the suite of the PR itself read the code (the gate of D60 5 is what closes this).
+        scenario = Scenario(self)
+        verifier = scenario.workspace / VERIFIER
+        text = verifier.read_text(encoding='utf-8')
+        marker, prefix = self.LOOSEN
+        self.assertEqual(text.count(marker), 1)
+        verifier.write_text(text.replace(marker, prefix + marker), encoding='utf-8')
+        done = scenario.run()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('0 violation(s)', done.stdout)
+
+    def test_limit_the_chain_of_two_prs_loosen_the_code_then_pass_a_weakening(self):
+        # PR-A lands (the base becomes the loosened verifier); PR-B weakens a rule and adds a privileged pull_request
+        # workflow. Judged by the loosened base it exits 0; the same PR-B against the unloosened base exits 1.
+        scenario = Scenario(self)
+        control = scenario.base
+        marker, prefix = self.LOOSEN
+        for root in (scenario.remote, scenario.workspace):
+            verifier = root / VERIFIER
+            verifier.write_text(verifier.read_text(encoding='utf-8').replace(marker, prefix + marker), encoding='utf-8')
+        git('commit', '-q', '-am', 'PR-A: loosen the verifier code', cwd=scenario.remote)
+        loosened = git('rev-parse', 'HEAD', cwd=scenario.remote)
+        scenario.evil_tree(edit_verifier=False)                      # PR-B: matrix and workflows only
+        passed = scenario.run(pr_base=loosened)
+        self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+        refused = scenario.run(pr_base=control)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn('V-10 rules.untrusted_triggers', refused.stdout)
+
+    def test_limit_a_pr_that_removes_the_step_from_its_own_ci_yml_is_not_stopped_by_the_step(self):
+        # The step is a script of the ci.yml of the PR: a PR that deletes it, or puts `if: false` on it, never runs it.
+        # Nothing in this test can run a step that is not there; what is pinned is that the contract of the step
+        # lives in the same file the PR can edit, and that the step carries no `if` and no `continue-on-error`.
+        block = '\n'.join(step_block())
+        self.assertNotRegex(block, r'(?m)^\s+(if|continue-on-error):')
+        self.assertIn('ci.yml', Path(__file__).read_text(encoding='utf-8'))
+        text = CI.read_text(encoding='utf-8')
+        self.assertIn('so a PR can remove it', text.replace('\n      # ', ' '))  # the comment of the step says so
+        self.assertIn('does NOT judge', text.replace('\n      # ', ' '))
 
     def test_candidate_with_a_privileged_workflow_on_push_is_refused_by_v6(self):
         scenario = Scenario(self)

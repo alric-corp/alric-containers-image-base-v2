@@ -55,7 +55,16 @@ records ALLOWED, DENIED or ERROR per action and class; ``reconcile_effective`` c
 matrix (E-1 to E-4). Write actions are not probed: their proof is a real run of the owning workflow.
 
 In CI the verifier that judges a PR is the one of the BASE commit, run on the PR tree with ``--base-ref``
-(a step of ci.yml; tests in build_tests/test_identity_ci_trusted_step.py).
+(a step of ci.yml; tests in build_tests/test_identity_ci_trusted_step.py). What that step judges is the
+MATRIX, its rules and the WORKFLOWS of the PR. It does NOT judge the CODE of this verifier: a change only in
+this file passes the step with 0 violations, and nothing but the review and the suite of the PR itself reads it.
+Three consequences, all by design of this cut: (1) a PR that only loosens this code is not refused, and the next
+PR, judged by the loosened code on the new base, can then pass a weakening (a chain of two PRs); (2) the first
+step of the two-PR path to a new write key (the key and its owners, with no use) is inert for the verifier and only
+the review sees it; (3) widening the owner of an EXISTING key has no path without editing this file (V-10 refuses
+it in the matrix). It also does not stop a PR from removing the step (GitHub runs the ci.yml of the PR). The
+closure of both is the protected gate of D60 5 (a delivery of its own, not implemented here): code run only from the
+protected base, and the identity tests of the base run against the verifier of the PR.
 
 Use:
     python identity_policy_check.py --repo-root . [--base-ref develop] [--workflows-dir DIR]
@@ -75,9 +84,11 @@ import sys
 MATRIX = 'pipeline/identity/matriz-identidades-autonomia.json'
 WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
-# The only classes that may carry a destructive action (forbidden_in_production): the conformance test classes
-# of CL-10 4.8 (TS-*, TE-*). Any other class, listed as production or not, may not.
+# The only classes that may carry a destructive action (forbidden_in_production) are the conformance test classes
+# of CL-10 4.8 that ``rules.destructive_exempt_classes`` names, and only ``conformance_tests`` may use them. The name
+# pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
 TEST_CLASS = re.compile(r'^T[SE]-')
+EXEMPT_USER = 'conformance_tests'
 
 
 class InputError(Exception):
@@ -89,7 +100,7 @@ def is_write(action, prefixes):
     return any(name.startswith(prefix) for prefix in prefixes)
 
 
-_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+_HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 def hom_provisioned(matrix):
@@ -101,7 +112,8 @@ def hom_provisioned(matrix):
         return False
     proof = block.get('read_back')
     return (isinstance(proof, dict) and type(proof.get('issue_comment')) is int and proof['issue_comment'] >= 1_000_000
-            and all(isinstance(proof.get(key), str) and _HEX64.match(proof[key]) for key in ('policy_sha256', 'trust_sha256')))
+            and all(isinstance(proof.get(key), str) and _HEX64.fullmatch(proof[key])
+                    for key in ('policy_sha256', 'trust_sha256')))
 
 
 def _roles(matrix):
@@ -140,8 +152,8 @@ def check_role(matrix, rules):
                 if action in rules['forbidden_actions']:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
                 if action in rules['forbidden_in_production'] and (
-                        item['id'] in production or not TEST_CLASS.match(item['id'])):
-                    findings.append(f"V-1 {item['id']}: destructive action {action} in a class that is not a test class")
+                        item['id'] in production or item['id'] not in set(rules.get('destructive_exempt_classes') or [])):
+                    findings.append(f"V-1 {item['id']}: destructive action {action} in a class that is not an exempt test class")
             if item.get('env', role_env) != role_env:
                 if role_env == 'DEV':
                     findings.append(f"V-8 {item['id']}: HOM class in the DEV role")
@@ -182,6 +194,9 @@ def check_functions(matrix, rules):
                         findings.append(f"V-12 {function['id']}: DEV function needs the HOM class {class_id}")
                     if function['env'] == HOM and class_env[class_id] != HOM and is_write(action, prefixes):
                         findings.append(f"V-12 {function['id']}: HOM function writes {action}@{class_id} in another environment")
+                    if class_id in set(rules.get('destructive_exempt_classes') or []) and function['id'] != EXEMPT_USER:
+                        findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
+                                        f"which only {EXEMPT_USER} may use")
                     key = f'{action}@{class_id}'
                     owners = rules['exclusive_writes'].get(key)
                     if owners is not None and function['id'] not in owners:
@@ -329,8 +344,9 @@ def check_trust(matrix):
             findings.append(f'V-7 T-R3{label}: audience must be exact')
         if trust.get('subject_immutable_ids') is not True:
             findings.append(f'V-7 T-R4{label}: subject must carry the immutable owner and repository IDs')
-        pinned = role_env != 'DEV' and trust.get('subject_wildcard_count') == 0  # a fixed ref is stricter than the prefix
-        if not pinned and (trust.get('subject_wildcard_count') != 1 or trust.get('subject_wildcards_after') != 'refs/heads/'):
+        count = trust.get('subject_wildcard_count')
+        pinned = role_env != 'DEV' and type(count) is int and count == 0  # a fixed ref is stricter than the prefix
+        if not pinned and (type(count) is not int or count != 1 or trust.get('subject_wildcards_after') != 'refs/heads/'):
             findings.append(f'V-7 T-R4{label}: one wildcard, only after refs/heads/')
         if trust.get('session_name_is_control') is not False:
             findings.append(f'V-7 T-R5{label}: the session name is not a control')
@@ -565,16 +581,29 @@ def compare_rules(candidate, base):
     return findings
 
 
-def effective_rules(candidate, base):
+def _derived_exempt(base_matrix):
+    """The exempt classes of a base that predates ``destructive_exempt_classes``: its test classes that carry a
+    destructive action, by the name pattern. Used only to read the base; a change never chooses its own."""
+    if base_matrix is None:
+        return []
+    destructive = set(base_matrix['rules'].get('forbidden_in_production', []))
+    return sorted(item['id'] for role in _roles(base_matrix) for item in role['classes']
+                  if TEST_CLASS.match(item['id']) and destructive & set(item['actions']))
+
+
+def effective_rules(candidate, base, base_matrix=None):
     """The rules the candidate is judged by: the base's, plus what the candidate adds to the restrictive lists.
 
-    ``exclusive_writes`` is the base's only: the owner of a write that the base does not know is not taken from
-    the change that introduces it, so the write is refused (V-4) until the key has landed in a change that does
-    not use it. The result is never looser than the base."""
+    ``exclusive_writes`` and ``destructive_exempt_classes`` are the base's only (both widen what is allowed): the
+    owner of a write that the base does not know, or an exemption the base does not give, is not taken from the
+    change that introduces it, so the write is refused (V-4) and the class is refused (V-1) until the key has landed
+    in a change that does not use it. The result is never looser than the base."""
     rules = {key: value for key, value in base.items()}
     for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
                 'untrusted_triggers', 'production_classes'):
         rules[key] = sorted(set(base.get(key, [])) | set(candidate.get(key, [])))
+    rules['destructive_exempt_classes'] = sorted(
+        base['destructive_exempt_classes'] if 'destructive_exempt_classes' in base else _derived_exempt(base_matrix))
     return rules
 
 
@@ -587,7 +616,10 @@ def verify(matrix, base_matrix=None, workflow_texts=None, local_actions=None):
     rules = matrix['rules']
     if base_matrix is not None:
         findings += compare_rules(matrix['rules'], base_matrix['rules'])
-        rules = effective_rules(matrix['rules'], base_matrix['rules'])
+        rules = effective_rules(matrix['rules'], base_matrix['rules'], base_matrix)
+        widened = set(matrix['rules'].get('destructive_exempt_classes') or []) - set(rules['destructive_exempt_classes'])
+        if widened:
+            findings.append(f'V-10 rules.destructive_exempt_classes: candidate adds {sorted(widened)}')
     findings += check_role(matrix, rules)
     findings += check_functions(matrix, rules)
     findings += check_workflows(matrix, rules, workflow_texts)
