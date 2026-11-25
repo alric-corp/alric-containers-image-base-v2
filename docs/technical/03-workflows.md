@@ -26,7 +26,8 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
-| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.13) |
+| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
+| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.14) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -36,9 +37,10 @@ um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign
 `independent-read-dev.yml`. Ao renomear, atualize
 esta tabela e o mapa do README.
 
-**Nenhum workflow tem `schedule`.** `grep -n "schedule\|cron" .github/workflows/*.yml` não
-acha nada fora de comentários. A operação automática agendada é **planejada**
-(ver capítulo 9, seção 9.5).
+**Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
+duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz `schedule` (o teste
+`tests/contracts/test_cycle_schedule_workflow.py` confere todos). A operação automática que **dispara** ciclos continua
+**planejada** e não autorizada (ver capítulo 9, seção 9.5): é o corte 3c-3.
 
 **Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
 `tests/contracts/test_*_workflow.py`):
@@ -434,7 +436,7 @@ sem autorização do Owner não deve ocorrer.
 ## 3.10 `ci.yml`: suíte e arquitetura
 
 Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Python 3.15,
-`contents: read`, sem OIDC nem segredo, 10 minutos.
+`contents: read`, sem OIDC nem segredo, 25 minutos de limite do job (o pior run medido levou 14 min 38 s).
 
 ## 3.11 Mapa de leitura e escrita
 
@@ -592,7 +594,230 @@ de identidade; é item próprio (o repositório é privado e nada disso vai ao r
 
 **Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.
 
-## 3.13 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
+## 3.13 `cycle-schedule.yml`: o avaliador de agendamento do ciclo, só avaliação (#179, corte 3c-1; #239)
+
+**Propósito.** Decide, para cada unidade do catálogo (ou a lista pedida), se um ciclo é necessário, **antes** de qualquer
+coisa o iniciar. É a autoridade de disparo, não uma segunda implementação do ciclo: `cycle-dev.yml` continua dono dos sete
+estágios. Neste corte ele **só avalia**: lê (GET) e grava um registro de decisão; o que ele iniciaria (`ELIGIBLE`) fica
+apenas registrado. Não existe caminho mutável. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
+dia, seção "O gatilho agendado" abaixo), sempre só em `evaluate`. O cron não substitui a detecção de mudança: o cron só chama
+esta avaliação.
+
+**Gatilho.** `workflow_dispatch` e `schedule`, os dois só em `develop` (ver "O gatilho agendado"). Os inputs abaixo são do despacho manual; o evento `schedule` não tem inputs.
+
+| Input | Obrigatório | Regra |
+| --- | --- | --- |
+| `sha` | sim | 40 hex minúsculos, igual à cabeça de `develop` e ao `GITHUB_SHA` do run; se `develop` andou, todas as unidades dão `HOLD` |
+| `mode` | sim (padrão `evaluate`) | só `evaluate`; qualquer outro valor é recusado no guarda e no script (saída 2) |
+| `units` | não (vazio) | vazio avalia o catálogo todo; ou até 16 unidades separadas por um espaço; texto fora da forma vira `HOLD` `INPUT_INVALID` no registro |
+| `expected_interval_minutes` | não (`1440`) | o intervalo que o agendamento deve manter entre duas avaliações; o registro diz o atraso desta contra ele (5 a 10080) |
+
+**Permissões e identidade.** Topo: `contents: read`. Job: `actions: read` e `contents: read`. Sem `actions: write`, sem
+`id-token`, sem role, sem AWS, sem variável do repositório (não usa `vars` nem `toJSON(vars)`: o `env:` do passo
+carrega só o `GITHUB_TOKEN`). Com `actions: read` o run lê runs, artifacts e conteúdo e **não pode despachar, escrever nem
+cancelar**. O leitor é o `HttpReader` do adaptador (só `get`) e o download de artifact é o do runner do ciclo (só GET);
+o módulo não nomeia nenhum transporte que escreve (o teste confere). A função `cycle_schedule_evaluation` da matriz de
+identidades não precisa de classe alguma da role. Grupo de concorrência próprio, sem cancelar em andamento.
+
+**A fonte de "um ciclo é necessário".** O resolvedor do plano (`execution_plan.plan`) pede os fatos `release`, `scan` e
+`block`, que só o observador lê, do S3 e do ECR: sem AWS ele dá `INSUFFICIENT_INFORMATION`. O que se lê **sem AWS** e já é a
+definição da base de uma unidade no plano: os fatos materiais (`cycle_facts.material_facts`: `source`, `components`,
+`reevaluation`) e a política de promoção (`policies/promotion/DEV.json`). O avaliador calcula essa base na cabeça de
+`develop` (do checkout) e no commit que o último ciclo `COMPLETE` da unidade construiu (`continuity.build_sha` do registro
+`cycle-dev-record-*`; o conteúdo desse commit sai por GET, com o id git de cada arquivo conferido) e as compara: igual,
+`NO_CHANGE`; diferente, `ELIGIBLE` com `SOURCE_CHANGED`, `COMPONENTS_CHANGED`, `REEVALUATION_CHANGED` ou `POLICY_CHANGED`.
+Sem linha de base, ou qualquer leitura que não se prova, é `HOLD`.
+
+**A linha de base e a sua idade (cortes 3c-1b e 3c-1c).** Os registros `cycle-dev-record-*` ficam 90 dias, e uma unidade que
+não muda perde a sua linha de base. **O que a documentação do GitHub diz (fato):** "By default, GitHub stores build logs and
+artifacts for 90 days" (artifacts e logs; em organização, "retained for 90 days before they are automatically deleted"); o
+esquema REST do artifact tem `expired` (booleano) e `expires_at`, e a página de retenção manda ler `expires_at` para saber a data
+em que o artifact "is scheduled to be deleted"; a documentação **não diz** o que o `expired` significa além do esquema, **nem**
+se um artifact vencido continua nas listagens (as duas listagens só dizem "Lists all artifacts"); runs de workflow seguem a
+retenção da organização a partir de 1º de outubro de 2026 (antes, mais de 400 dias), e "when a workflow run is deleted all
+artifacts associated with the run are also deleted". **O que os dados reais mostram:** os artifacts deste repositório vencem 90
+dias depois de criados (`expires_at` menos `created_at`) e nenhum dos 206 listados está `expired: true`; os runs de ciclo reais
+têm um dia. **O que isso não prova:** que um artifact vencido continue listado com `expired: true` aos 90 dias. Por isso o
+avaliador decide só pelo que as listagens provam. Uma unidade sem registro `COMPLETE` legível é `NO_BASELINE` (estrutural), **a
+menos que** a listagem de runs de `cycle-dev.yml` tenha um run `COMPLETE`-candidato da unidade (concluído em `success`: um ciclo
+que não completou nunca conclui assim) que perdeu o registro: o artifact dele está listado com `expired` **exatamente** `true`,
+ou o run tem a idade da retenção (90 dias) e o artifact dele não está listado. Então é `BASELINE_EXPIRED` (estrutural), com a
+idade desse run (`baseline_age_days`), `retention_days` e a evidência (`ARTIFACT_EXPIRED_FLAG` ou `RUN_OLDER_THAN_RETENTION`);
+nenhum registro é baixado. Um run que nem aparece mais na listagem (a retenção do run também venceu) não é visto, e o estado
+honesto é `NO_BASELINE`. Um run mais novo que a retenção sem o artifact, uma resposta de artifacts ilegível, um artifact repetido
+ou com `expired` que não é booleano continuam `CYCLE_RECORD_NOT_READ` (indeterminado, run vermelho). Uma linha de base ainda
+legível mais velha que `--max-baseline-age-days` (padrão 80, de 1 a 89) é **sinalizada** (`baseline_age_days` e `baseline_aging`
+na unidade, `baselines_aging` no veredito, um `::warning::` no log) e a unidade é decidida como sempre; a sinalização não decide
+nada. **O que uma unidade sem linha de base pode fazer (por exemplo, virar `ELIGIBLE` para criar a primeira) é decisão do Owner**,
+não do script.
+
+**A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
+estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25,
+go1-26, java21, java25, nodejs24 e python3-14; `ROUTE_GATE_REFUSED` para dotnet10 e nodejs22 (o estado lido no run 45316504262 e
+conferido por GET: os sete runs de `cycle-dev.yml` são todos da python3-13). Um par fora da tabela (uma unidade nova, ou uma
+linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
+pessoa olhar e, se for o caso, acrescentar o par por PR. Uma tabela ausente, ilegível, com chave duplicada ou fora da forma
+fechada (chaves exatas, código da lista fechada, pares únicos e em ordem) é `HOLD` `STRUCTURAL_TABLE_NOT_READ`, e nada é estrutural.
+Um par da tabela cuja unidade passou do bloqueio é informado (`structural_cleared`, e um `::notice::` pedindo para tirar o par),
+sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
+registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
+
+**Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
+sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
+`unidade + versão + janela`: a versão é o hash da base na cabeça, a janela é a fatia de `--window-hours` (24) horas UTC);
+`DEFERRED` (adiada: há um run vivo, nada se decide e nada começa; ver abaixo); `HOLD` (com código e dados). Saída 0 para o
+veredito `ELIGIBLE`, `DEFERRED`, `STRUCTURAL_ONLY` e `NO_CHANGE`, 3 para `HOLD`, 2 para uso errado.
+
+**O ciclo em andamento é adiado, não vermelho (corte 3c-1c).** Com um relógio que começa ciclos, um ciclo vivo é o estado
+**normal**. A unidade com um ciclo em andamento (`CYCLE_IN_FLIGHT`) e a que *seria* `ELIGIBLE` enquanto há um run vivo no grupo do
+destino (`ACTIVE_RUN`) ficam `DEFERRED`: run **verde**, o registro traz o run, o estado e a idade (`age_minutes`, `limit_minutes`), e
+a unidade **nunca** é `ELIGIBLE` (não dispara, não tem razão nem chave de deduplicação; `would_be_eligible_for` guarda o que
+seria). Não esconde nada: um run vivo mais velho que `--max-in-flight-minutes` (padrão **680**, de 360 a 1380) é `HOLD`
+indeterminado vermelho, `CYCLE_STUCK` (ciclo da unidade) ou `ACTIVE_RUN_STUCK` (run no destino); a idade de um run no destino não
+vem da listagem de runs ativos, e é lida por GET do run (`ACTIVE_RUNS_NOT_READ`, vermelho, se não for lida). **Por que 680:** o ciclo
+tem o orçamento de 340 minutos (`DEADLINE_MINUTES` do runner) e o job é morto pelo GitHub em 355 (`timeout-minutes` de `cycle-dev.yml`,
+que um teste lê); o dobro do orçamento dá folga para a espera na fila (que conta desde a criação do run) e fica dentro das 24 h entre
+duas avaliações, de modo que um ciclo preso é vermelho na avaliação seguinte; abaixo de 355 um ciclo são seria apontado, e o limite
+inferior (360) recusa isso. `UNIT_OPEN_HOLD` continua `HOLD` vermelho: alguém tem de retomar.
+
+**O veredito do run, cinco valores (cortes 3c-1b e 3c-1c).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
+dia em que algo real acontece; por isso o registro e a saída do processo separam as coisas. `ELIGIBLE`: há unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `DEFERRED`: nenhuma unidade
+`ELIGIBLE`, nada indeterminado e ao menos uma unidade adiada por um run vivo (`deferred`); run verde, e não é `NO_CHANGE` nem
+`ELIGIBLE`. `STRUCTURAL_ONLY`: nenhuma unidade `ELIGIBLE` ou adiada e todo `HOLD` é um **bloqueio estrutural conhecido**: um par
+(unidade, código) da tabela (acima; os códigos são da lista fechada `STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`,
+`ROUTE_GATE_REFUSED`); eles são listados em `structural`, só informam e não têm efeito
+algum; o run fica **verde** e o registro diz que isso **não** é `NO_CHANGE` (as unidades listadas não foram decididas).
+`NO_CHANGE`: toda unidade provada sem mudança; nunca presumido. `HOLD`: qualquer **falha indeterminada** (`indeterminate`):
+leitura não provada, resposta ambígua ou truncada, API fora, histórico ambíguo, `develop` movida, CI que não está verde,
+orçamento estourado, e o `HOLD` de unidade cujo código não está na lista (ciclo em andamento ou `HOLD` aberto, por exemplo).
+Ele vence todos os outros, o `ELIGIBLE` inclusive (que continua nomeado em `eligible`, e **não é acionável**: o registro
+traz `eligible_not_actionable` com essas unidades, porque o 3c-3 só age quando a decisão do veredito é `ELIGIBLE`); saída 3, run
+vermelho, e o `::error::` nomeia só o que o deixou vermelho. Um código estrutural dentro de uma verificação da avaliação (não de uma
+unidade) não é estrutural. O `does_not_prove` do veredito diz que `STRUCTURAL_ONLY` não é `NO_CHANGE` e que um run verde não
+é "nada a fazer".
+
+**Verificações da unidade, nesta ordem, cada uma com código próprio.** `UNIT_NOT_IN_CATALOG`; elegibilidade pela política
+(`POLICY_DISABLED`, `UNIT_NOT_IN_POLICY`, `POLICY_NOT_READ`); o gate de rota da #216 (`route_select.classify`, chamado como
+está: `ROUTE_GATE_REFUSED`; a declaração opcional de origens vem de `--origins`, e sem ela uma unidade de rota alternativa dá
+`HOLD`); ciclo em andamento (`CYCLE_IN_FLIGHT`, adiada; `CYCLE_STUCK` se passou do limite); `HOLD` aberto da unidade (`UNIT_OPEN_HOLD`, com a janela, o estágio, o
+código e as tentativas usadas; o avaliador **nunca** reexecuta um ciclo parado: RETRY, REMEDIATE e a retomada continuam
+da política da #243 e do `resume_run`); leitura dos registros (`CYCLE_HISTORY_NOT_READ`, `CYCLE_HISTORY_AMBIGUOUS`,
+`CYCLE_RECORD_NOT_READ`, `CYCLE_RECORD_INVALID`); leitura dos fatos (`FACTS_NOT_READ`) e `NO_BASELINE`; e, para a que seria
+`ELIGIBLE`, `KEY_ALREADY_STARTED` (um ciclo da mesma unidade e da mesma versão já começou na janela). Uma resposta de
+retomada recusada (`stage: resume`, sem estágios) não conta: nada rodou.
+
+**Verificações da avaliação, que seguram toda unidade `ELIGIBLE` (um `NO_CHANGE` fica `NO_CHANGE`).** A cabeça de `develop`
+é a esperada (`DEVELOP_MOVED`, `DEVELOP_NOT_READ`: estas duas encerram a avaliação, tudo é `HOLD`); o CI do push dessa cabeça
+está verde (`DEVELOP_CI_ABSENT`, `_RUNNING`, `_NOT_GREEN`, `_NOT_READ`); nenhum run ativo dos workflows que escrevem no destino
+nem do ciclo, a mesma noção de destino do runner (`ACTIVE_RUN`: a unidade que seria `ELIGIBLE` fica adiada; `ACTIVE_RUN_STUCK`,
+`ACTIVE_RUNS_NOT_READ`, `WORKFLOWS_NOT_READ`: `HOLD`); o orçamento:
+unidades por avaliação (`BUDGET_UNITS`, encerra a avaliação), runs de ciclo nas últimas 24 horas (`BUDGET_CYCLE_RUNS`),
+requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entram na conta) e unidades que um início posterior pode processar de uma vez, `max_active_units` da #235
+(`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
+é `HOLD` `EVALUATION_ERROR`, nunca uma decisão. Os valores dos limites são parâmetros declarados (o Owner os fixa).
+
+**Prazo de relógio (corte 3c-1b).** O passo do workflow tem `timeout-minutes: 15`, e um passo morto por ele não deixa
+registro. O script tem o **seu** prazo (`--deadline-seconds`, padrão 600, no máximo 600; o workflow passa 600): passado o prazo
+nenhuma leitura, download ou chamada da CLI do catálogo é feita (todas falham na hora, e nenhuma camada que transforma uma
+leitura recusada em `HOLD` de unidade consegue escondê-lo), a avaliação termina logo e o registro é gravado com o `HOLD`
+`EVALUATION_DEADLINE` (`gates.deadline` traz o prazo e o tempo gasto; a unidade que não foi decidida vira `HOLD`, e um
+`NO_CHANGE` ou `ELIGIBLE` decidido por uma avaliação que não terminou não é confiado) e saída 3. Cada leitura tem um **prazo total** (corte 3c-1c): o
+`timeout` do cliente HTTP é por operação de soquete (conectar, cada recebimento), então um servidor que manda um byte de vez em
+quando manteria uma leitura viva para sempre; uma leitura do leitor tem `READ_SECONDS` (60) no total e um download de artifact
+`DOWNLOAD_SECONDS` (120), e nenhuma recebe mais do que sobra do prazo global (`Deadline.allowance`). A leitura que estoura é
+abandonada (`ReadTimeout`, a resposta tardia é descartada) e é uma leitura não provada, que as camadas de cima viram `HOLD`; quando foi o
+prazo global que a limitou, o registro diz `EVALUATION_DEADLINE`. Só a CLI do catálogo (120 s, um subprocesso) ainda pode estar em
+voo no prazo: o prazo mais essa leitura (`OVERSHOOT_SECONDS`) e um minuto para gravar ficam dentro do passo (o teste confere). Uma
+decisão cujas leituras todas terminaram vale, mesmo que a última tenha passado do prazo: o prazo só recusa leituras. Na rede
+de segurança do topo, um erro que nada tratou é impresso com o traceback (não é engolido), o registro é gravado com `HOLD`
+`UNEXPECTED_ERROR` e só o **tipo** do erro, e a saída é 3.
+
+**Atraso.** O registro traz, em `schedule`, quando a última avaliação concluída terminou, `since_last_seconds`,
+`late_by_seconds` e `late` contra o intervalo esperado, e `failed_since_last_success`. A primeira avaliação não tem anterior
+(`FIRST_EVALUATION`). Com o gatilho agendado o registro também traz `trigger` e `missed_slots` (seção "O gatilho agendado").
+
+**Artifact.** `cycle-schedule-decision-r<run>-a<tentativa>` (90 dias): `cycle-schedule-decision.json`, só identificadores
+(unidades, hashes, ids de runs, janela, códigos); `writes` diz `performed: false` e `dispatches: 0`.
+
+**O que não cobre.** O upstream do Wolfi (um pacote novo não muda arquivo nenhum aqui: os fatos dizem isso), o estado de
+`stable` e do destino (S3 e ECR são do observador), mudanças nos scripts, na CLI e no workflow de build que nenhum fato
+hasheia, o catálogo no commit da base (os membros de uma unidade são a unidade e o `-dev`, por construção), as fontes de
+suporte e de ciclo de vida, e um push entre as leituras e a decisão. O leitor real foi exercitado só por leitura contra o serviço
+real; a prova no GitHub Actions é o passo seguinte.
+
+**Para o 3c-3.** O 3c-2 ligou o gatilho `schedule` mantendo `evaluate`. 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
+`cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
+despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
+`DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
+
+**O `DESTINATION_UNKNOWN` depois do `promote` (corte 3c-1b, runner).** Fato lido no código e nos dados reais da prova
+(ciclo 45293993948): o código do `HOLD` é `UNKNOWN`, **não** `BUSY`; o adaptador só dá `UNKNOWN` quando uma das cinco
+listagens de runs ativos não foi lida até o fim (resposta que não é 200, listagem malformada, `total_count` diferente das linhas)
+ou um run ativo não diz o seu workflow, e nenhum run vivo estava no grupo do destino (o único run ativo era o próprio ciclo, fora
+do grupo). O motivo exato dessa ocorrência não foi guardado (o adaptador descarta o motivo; `evidence: null`) e **não é
+recuperável**; a causa é uma **hipótese** (leitura transitória logo depois da transição de status do run que acabava de concluir,
+2 s antes). Como mitigação dessa hipótese e para provar ou refutá-la na próxima ocorrência, o runner, quando o adaptador
+devolve `DESTINATION_UNKNOWN` ou `DESTINATION_BUSY` (nada foi enviado), espera 10 s e chama o adaptador de novo, no máximo 3 vezes e
+dentro do prazo do ciclo; cada chamada lê o grupo outra vez e **só despacha se ele estiver livre**: um run vivo nunca recebe um
+despacho por cima. Ainda não livre depois das esperas, o `HOLD` é o mesmo, sem despacho, agora com `evidence.destination`
+(esperas e, por leitura, o que cada listagem respondeu: status HTTP, `total_count`, linhas e runs sem workflow, a hora da leitura
+(`at`, UTC) e, quando vieram, os números `remaining` e `reset` do limite de taxa dessa resposta, só números: o `RateReader` do runner
+guarda os dois cabeçalhos `x-ratelimit-*` sem mudar nada do adaptador); livre depois de uma espera,
+o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
+`HOLD` continua.
+
+**O gatilho agendado (corte 3c-2; D58).**
+
+| | |
+| --- | --- |
+| Entradas do cron | `17 11 * * *` e `17 23 * * *` (as duas em UTC; o texto do YAML e `SCHEDULE_CRONS` do avaliador são iguais, um teste lê os dois) |
+| Horário em UTC | 11:17 e 23:17 |
+| Horário em São Paulo | 08:17 e 20:17 (UTC-3, sem horário de verão desde 2019). O 20:17 é a janela segura posterior do mesmo dia |
+| Quantas por dia | 2, dentro das 12 avaliações por dia autorizadas. O minuto 17 foge do início da hora, o horário de maior carga que a documentação do GitHub cita |
+
+O que a documentação oficial do GitHub diz sobre o evento `schedule` (fato, lido em 24/11/2026 em "Events that trigger
+workflows"): "Scheduled workflows run on the latest commit on the default branch" e "will only run on the default branch"
+(`GITHUB_SHA` é o último commit da branch padrão e `GITHUB_REF` é a branch padrão; aqui a padrão é `develop`, conferido por
+GET); "The `schedule` event can be delayed during periods of high loads of GitHub Actions workflow runs. High load times
+include the start of every hour" e, sob carga alta, "some queued jobs may be dropped"; "In a public repository, scheduled
+workflows are automatically disabled when no repository activity has occurred in 60 days" (**este repositório é privado**: a
+regra dos 60 dias é dita para repositório público e a página não a estende a privado; ainda assim **não é garantia**, por isso o
+registro diz o buraco, `missed_slots`); "Notifications for scheduled workflows are sent to the user who last modified the cron
+syntax in the workflow file" (a página não diz de forma direta quem é o `github.actor` de um run agendado: não se usa o ator
+como prova; a prova de que não houve humano é o `event` do run); "By default, scheduled workflows run in UTC"; o intervalo mínimo é
+de 5 minutos; a expressão que disparou está em `github.event.schedule`. O contexto `github` não tem `run_started_at`: o
+avaliador usa o relógio dele como início (alguns minutos depois da criação do run).
+
+**O guarda de origem por evento.** Aceitos: o despacho manual e o `schedule` de uma das duas expressões declaradas, os dois com
+`GITHUB_REF` igual a `refs/heads/develop`, repositório e `workflow_ref` do próprio `cycle-schedule.yml`. Qualquer outro evento
+(`push`, `pull_request`, `workflow_run`, `repository_dispatch`, `workflow_call`...) é recusado (saída 2). Num run agendado não há
+inputs: o `sha` é o `GITHUB_SHA` do próprio run, o modo é fixo `evaluate` (o input `mode` não é lido), o catálogo inteiro,
+`expected_interval_minutes` = 720 (as duas execuções são 12 h uma da outra; um slot que não rodou aparece como atraso). O script
+repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 9
+unidades, 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
+registro é `HOLD`, como já era.
+
+**O registro do gatilho.** `trigger`: `event` (`schedule` ou `workflow_dispatch`), `cron` (só o texto da expressão que
+disparou), `started_at` (relógio do avaliador) e `started_at_source`, `scheduled_slot` (o instante UTC mais recente da
+expressão não posterior ao início), `start_delay_seconds`, `late_start` (atraso maior que `late_start_limit_seconds`, 30 min:
+bem acima dos minutos de atraso comuns fora do início da hora e bem abaixo das 12 h até o próximo slot) e `declared_crons`. No
+despacho manual não há slot (campos `null`). Em `schedule`, `missed_slots` conta os slots declarados depois do fim da última
+avaliação concluída e antes do slot deste run (no despacho, até agora): um avaliador que acorda depois de um buraco o diz.
+`late_start` e `missed_slots` maior que zero saem como `::warning::`; **não falham o run** nem mudam o significado de nenhum
+veredito. **Prova de execução sem humano:** o registro diz `schedule`; a evidência independente é o próprio run na API
+(`event` igual a `schedule`).
+
+**Limites autorizados (D58) e o que não está autorizado.** Autorizado: avaliação agendada e automática, consultas só de leitura,
+registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 9 unidades,
+400 requisições por avaliação e janela de 24 horas. **Não autorizado e inexistente neste workflow:** disparar ciclos AWS
+mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraestrutura. O workflow não ganhou `actions: write`,
+`id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.
+
+**Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
+
+## 3.14 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
 
 **Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
 receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o orquestrador (#179) é o chamador

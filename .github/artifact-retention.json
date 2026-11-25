@@ -12,6 +12,7 @@
     {"workflow": "cycle-dev.yml", "name_prefix": "cycle-dev-record-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "mechanical-update.yml", "name_prefix": "factory-v2-mechanical-update-decision-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-facts.yml", "name_prefix": "cycle-facts-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-decision-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-platform-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-summary-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-observe-dev.yml", "name_prefix": "factory-v2-dev-cycle-observe-reports-r", "retention_days": 90, "basis": "RD-09"},

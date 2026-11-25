@@ -195,7 +195,8 @@ class PolicyTests(unittest.TestCase):
         # #219 (D20, D51): the approval by policy adds one, its sanitized reports.
         # #219 (slice 1b-2): the approval given by a person is retired, and its reports with it.
         # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.
-        self.assertEqual(len(decided), 19)
+        # #179 (cut 3c-1, #239): the schedule evaluator adds one, its decision record of identifiers.
+        self.assertEqual(len(decided), 20)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):
