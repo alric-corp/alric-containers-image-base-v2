@@ -587,7 +587,7 @@ class CatalogParityTests(unittest.TestCase):
 class OfflineTestHygieneTests(unittest.TestCase):
     def test_py06_every_terraform_test_is_a_mocked_plan(self):
         paths = list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 7)
+        self.assertEqual(len(paths), 8)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -605,7 +605,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
                            r'|skip_credentials_validation|skip_requesting_account_id)\b')
         blocks = re.compile(r'\b(assume_role|assume_role_with_web_identity)\s*\{')
         paths = list(infra_files('.tf')) + list(infra_files('.tftest.hcl'))
-        self.assertEqual(len(paths), 38)
+        self.assertEqual(len(paths), 40)
         for path in paths:
             with self.subTest(path=str(path.relative_to(INFRA))):
                 code = hcl_code(path.read_text(encoding='ascii'))
@@ -636,13 +636,21 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertNotIn('NO_EXPIRATION', root_code)
         self.assertNotIn('image_base_lifecycle_decision', root_code)
         self.assertIn('self.account_id == local.account_id', root_code)
-        self.assertIn('condition     = var.records_retention_readiness == "PENDING"', root_code)
-        self.assertIn('condition     = var.image_base_lifecycle_readiness == "PENDING"', root_code)
+        self.assertIn('condition     = module.retention_readiness.records_retention_ready', root_code)
+        self.assertIn('condition     = module.retention_readiness.image_base_lifecycle_ready', root_code)
+        self.assertIn('records_retention_ready    = false', root_code)
+        self.assertIn('image_base_lifecycle_ready = false', root_code)
+        self.assertFalse((INFRA / 'hom' / 'variables.tf').exists())
         self.assertEqual(root_code.count('object_lock_enabled = false'), 3)
         self.assertNotIn('object_lock_enabled = true', root_code)
         self.assertIn('encryption_type  = "AES256"', root_code)
         self.assertIn('kms_key_id       = null', root_code)
-        self.assertNotIn('"ENABLED"', (INFRA / 'hom' / 'variables.tf').read_text(encoding='ascii'))
+        self.assertFalse((INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json').exists())
+        readiness_module = hcl_code(
+            (INFRA / 'modules' / 'hom-retention-readiness' / 'main.tf').read_text(encoding='ascii')
+        )
+        self.assertIn('output "records_retention_ready"', readiness_module)
+        self.assertIn('output "image_base_lifecycle_ready"', readiness_module)
         bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
         self.assertIn('sse_algorithm = "AES256"', bucket_module)
         self.assertIn('blocked_encryption_types = ["SSE-C"]', bucket_module)
@@ -710,7 +718,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
 
     def test_roots_declare_only_the_contract_blocks(self):
         bootstrap = hcl_code((INFRA / 'bootstrap' / 'main.tf').read_text(encoding='ascii'))
-        bootstrap_hom = hcl_code((INFRA / 'bootstrap-hom' / 'locals.tf').read_text(encoding='ascii'))
+        bootstrap_hom = hcl_code((INFRA / 'bootstrap-hom' / 'main.tf').read_text(encoding='ascii'))
         dev = hcl_code((INFRA / 'dev' / 'main.tf').read_text(encoding='ascii'))
         hom = hcl_code((INFRA / 'hom' / 'main.tf').read_text(encoding='ascii'))
         declaration = re.compile(r'^(resource|data|module|import)\s+"([^"]+)"(?:\s+"([^"]+)")?', re.MULTILINE)
@@ -724,7 +732,8 @@ class OfflineTestHygieneTests(unittest.TestCase):
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
         ])
         self.assertEqual(declaration.findall(hom), [
-            ('data', 'aws_caller_identity', 'current'), ('module', 'records_bucket', ''),
+            ('data', 'aws_caller_identity', 'current'), ('module', 'retention_readiness', ''),
+            ('module', 'records_bucket', ''),
             ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
         ])
@@ -1100,9 +1109,8 @@ class EcrLifecycleTests(unittest.TestCase):
         main = (INFRA / 'hom' / 'main.tf').read_text(encoding='ascii')
         self.assertIn('lifecycle_profile   = "NONE"', main)
         self.assertIn('lifecycle_policy = null', main)
-        variables = (INFRA / 'hom' / 'variables.tf').read_text(encoding='ascii')
-        self.assertIn('variable "image_base_lifecycle_readiness"', variables)
-        self.assertIn('default     = "PENDING"', variables)
+        self.assertIn('image_base_lifecycle_ready = false', main)
+        self.assertFalse((INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json').exists())
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))

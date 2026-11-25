@@ -6,11 +6,6 @@ mock_provider "aws" {
   }
 }
 
-variables {
-  records_retention_readiness    = "PENDING"
-  image_base_lifecycle_readiness = "PENDING"
-}
-
 run "hom_plan_stays_blocked_until_safe_retention_is_ready" {
   command         = plan
   expect_failures = [data.aws_caller_identity.current]

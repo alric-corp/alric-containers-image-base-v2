@@ -7,13 +7,21 @@ data "aws_caller_identity" "current" {
       error_message = "The credentials do not belong to the HOM account 248908662184."
     }
     postcondition {
-      condition = (
-        var.records_retention_readiness != "PENDING" &&
-        var.image_base_lifecycle_readiness != "PENDING"
-      )
-      error_message = "RD-02 retention and RD-06 release lifecycle must be ready before planning or applying HOM."
+      condition     = module.retention_readiness.records_retention_ready
+      error_message = "RD-02 retention must be safe before planning or applying HOM."
+    }
+    postcondition {
+      condition     = module.retention_readiness.image_base_lifecycle_ready
+      error_message = "RD-06 release retention must be safe before planning or applying HOM."
     }
   }
+}
+
+module "retention_readiness" {
+  source = "../modules/hom-retention-readiness"
+
+  records_retention_ready    = false
+  image_base_lifecycle_ready = false
 }
 
 module "records_bucket" {
