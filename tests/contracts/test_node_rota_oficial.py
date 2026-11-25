@@ -575,7 +575,8 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(sorted(document), ['review_basis', 'schema_version', 'scope', 'sources', 'subjects'])
                 self.assertEqual((document['schema_version'], document['scope']), (1, 'official-node-embedded'))
                 if unit in UNITS:  # the nodejs22 folder also keeps the inputs of its assessment (control, advisories)
-                    self.assertEqual(sorted(p.name for p in (RELEASE / unit / 'coverage').iterdir()), ['assessment.json'])
+                    self.assertEqual(sorted(p.name for p in (RELEASE / unit / 'coverage').iterdir()),
+                                     ['assessment.json', 'd46-sources', 'non-regression.json'] if unit == 'nodejs24' else ['assessment.json'])
                 for reference in document['review_basis']:
                     self.assertEqual(sorted(reference), ['bytes', 'id', 'scope_note', 'sha256', 'url'])
                     self.assertTrue(reference['url'].startswith('https://'))

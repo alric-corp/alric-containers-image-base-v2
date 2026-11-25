@@ -19,7 +19,7 @@ import hashlib
 import json
 from typing import Any
 
-GENERATOR_VERSION = "1.2.0"
+GENERATOR_VERSION = "2.0.0"
 
 FORBIDDEN_UNTRUSTED_KEYS = frozenset({
     "ai_generated",
@@ -65,6 +65,9 @@ FORBIDDEN_EVIDENCE_ORIGINS = frozenset({
 # REQUIRED_DOWNSTREAM: the generator does not verify it; a named later step must. NOT_OBSERVED/RECORDED:
 # informational, never counted as verification.
 GATE_PASS = "PASS"
+# DECLARED: the generator checked it against the trust commit the caller named, but cannot prove that commit is
+# the protected base; it is never counted as verified (gates_verified false) and TRUST_BINDING stays downstream.
+GATE_DECLARED = "DECLARED"
 GATE_HOLD = "HOLD"
 GATE_DOWNSTREAM = "REQUIRED_DOWNSTREAM"
 GATE_NOT_OBSERVED = "NOT_OBSERVED"
@@ -73,7 +76,11 @@ GATE_RECORDED = "RECORDED_BY_COLLECTOR"
 # The contract never claims that the trust commit is the protected base: the caller asserts it.
 TRUST_BINDING = "CALLER_ASSERTED"
 
-# Gates that must be PASS for ELIGIBLE, in the order used to pick the reason code of a HOLD.
+# Gates that may be DECLARED instead of PASS for ELIGIBLE: their check runs against the trust commit the caller
+# asserts (trust_binding CALLER_ASSERTED); only the #218 wrapper binds that commit to the protected base.
+DECLARED_GATES = ("TRUST_ROOT", "GENERATOR_CODE")
+# Gates that must be PASS (or DECLARED, for DECLARED_GATES) for ELIGIBLE, in the order used to pick the reason
+# code of a HOLD.
 ELIGIBILITY_GATES = (
     "TRUST_ROOT",
     "GENERATOR_CODE",
@@ -95,6 +102,8 @@ DOWNSTREAM_GATES = {
     "D41_VERDICT": "coverage verdict of the D41 gate over the built image (node_gate)",
     "SCAN": "vulnerability scan of the built image",
     "TRUST": "trust gate of the build and publish pipeline",
+    "TRUST_BINDING": "the #218 wrapper authenticates the trust commit as the protected develop base and runs the "
+    "generator code of that commit; until then TRUST_ROOT and GENERATOR_CODE are DECLARED",
 }
 
 
@@ -457,6 +466,9 @@ class TrustPolicy:
     approved_assessment: TrustedBlob | None
     approved_non_regression: TrustedBlob | None
     package_files: tuple[tuple[str, str], ...]  # (path, sha256) of every generator file at the trust commit
+    # (path, sha256) of the regular files directly in the unit's release directory at the trust commit (helper
+    # scripts, README), the verifier excluded (it is a trust anchor of its own); P3-3.
+    release_files: tuple[tuple[str, str], ...] = ()
 
     def identity(self) -> dict[str, Any]:
         return {
