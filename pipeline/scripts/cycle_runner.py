@@ -137,21 +137,27 @@ Rules, each with the mechanism that holds it and what it does not cover:
   says what the runner then does: RETRY (a transient cause, effect NONE) is a new dispatch of the same step; REMEDIATE
   with RECONCILE is a new dispatch only of ``register`` and ``approve``, which are create-once and whose own run reads
   what exists before it writes (the run is the reconciliation, and the runner judges its result like any stage);
-  ``promote`` is never dispatched again; every other REMEDIATE is a HOLD (``RECONCILE_NOT_AVAILABLE``). The new
+  ``promote`` is never dispatched again; every other REMEDIATE is a HOLD (``RECONCILE_NOT_AVAILABLE``). The effect is
+  NONE only with the writer job listed and not begun (``skipped``, or with no start time): a writer job that is not in the
+  listing is UNKNOWN. ``max_duration_seconds`` counts from the start of the run that decides (the bound of one execution,
+  as the contract of #235 defines it), ``max_attempts`` across the runs. The new
   dispatch goes through the same path as any stage (the same guards, the adapter, the destination group, the budget
   check), after the backoff of the policy, and the adapter is told which earlier runs may carry the title; nothing
   else may. One new dispatch per stage per resume run; the cycle runs of a window are bounded by ``max_attempts``.
   Every decision, executed or not, is in ``decisions`` of the record with the cause, its basis, the effect, the class,
   the policy answer and what was requested. A failure in a run that is not a resume stays a HOLD (a resume decides).
-* FinOps (#238). The consumption of the cycle (every run of its stages, the failed attempts and the earlier cycle
-  runs; seconds measured, minutes estimated, no money) is measured by GET at the end of every run and kept in
-  ``finops.measurement``; a measurement that cannot be made never changes the outcome. With ``--finops-params`` the
-  budget is checked before every dispatch (``cycle_finops.check``, the modules of #244 and #247): the limits of #235,
-  the cap and invalid input stop the dispatch (HOLD ``BUDGET_HOLD``, no gate is touched); the estimate of the threshold
-  and a reading that is missing or old are reported and do not stop a necessary update, unless the parameters say
-  ``on_threshold: hold``. The alert (50, 75, 90 by default) is emitted once per level to the destination declared in
-  the parameters. The consumption of the month is an input of the parameters: reading it needs a permission of the
-  organisation and Billing is not changed.
+* FinOps (#238, D60 section 8). The consumption of the cycle (every run of its stages, the failed attempts and the earlier
+  cycle runs; seconds measured, minutes estimated, no money) is measured by GET at the end of every run and kept in
+  ``finops.measurement``; the run that measures is in progress, so it is named and left out and the report says it is partial;
+  a measurement that cannot be made never changes the outcome. With ``--finops-params`` the dispatch is checked first
+  (``cycle_finops.check``, the modules of #244 and #247): the technical limits of #235 and invalid input stop it (HOLD
+  ``BUDGET_HOLD``, no gate is touched) and so does a cap read from a real billing; with no financial block in the parameters
+  nothing can be held for money, and the estimate of the threshold, a reading that is missing or old and a cap read from an
+  estimate are reported and never stop a necessary update, unless the parameters say ``on_threshold: hold``. The alert (50,
+  75, 90 by default) is in ``finops.alert`` of the record (a stable shape, ``schema`` 1, for the daily summary of #220) and,
+  with the destination ``log`` (the default), an annotation of the run; a level is said once per CYCLE: the levels the earlier
+  runs emitted come from their record. The consumption of the month is an input of the parameters: reading it needs a
+  permission of the organisation and Billing is not changed.
 * The record. ``cycle-record.json`` is written after each stage and holds only identifiers: run ids, urls of
   runs, units, the window, the hash of the configuration, the chain of shas (``continuity``: the sha the cycle
   started at, the build sha, and each accepted advance with its base, head, number of commits and files, the
@@ -785,9 +791,14 @@ def check_record(document):
             _invalid('resumed_from')
         links = [{name: link.get(name) for name in LINK_FIELDS
                   if isinstance(link.get(name), (int, str)) and not isinstance(link.get(name), bool)} for link in chain]
+    finops_part = document.get('finops')
+    alert = finops_part.get('alert') if isinstance(finops_part, dict) else None
+    levels = alert.get('emitted_levels') if isinstance(alert, dict) else None
     return {'cycle': cycle, 'advances': advances, 'build_sha': build_sha, 'entries': entries,
             'outcome': document['outcome'], 'hold': hold, 'links': links,
-            'input': origin.get('input') if origin else None}
+            'input': origin.get('input') if origin else None,
+            'alert_levels': [level for level in levels if isinstance(level, int) and not isinstance(level, bool)]
+            if isinstance(levels, list) else []}
 
 
 # ---- the cycle ---------------------------------------------------------------------------------
@@ -883,7 +894,8 @@ class Cycle:
                 'files_cut_at': COMPARE_FILES_SHOWN, 'max_advances': MAX_ADVANCES}},
             'stages': [], 'hold': None, 'not_verified': list(NOT_VERIFIED),
             'decisions': [],   # every decision about a failed run: the policy, the cause and what was done
-            'finops': {'configured': finops_params is not None, 'limits': {
+            'finops': {'configured': finops_params is not None,
+                       'financial': bool(finops_params is not None and finops_params.financial), 'limits': {
                 'max_attempts': self.limits.max_attempts, 'max_duration_seconds': self.limits.max_duration_seconds},
                 'preflights': [], 'alert': None, 'measurement': None}}
         if resume is not None:  # the link to the earlier cycle; its fields are filled as the earlier record is read
@@ -1163,6 +1175,8 @@ class Cycle:
         self._no_other_resume(run_id)
         prior = self._read_prior(run_id, attempt)
         self.prior = prior
+        if self.alerts is not None:   # the levels the earlier runs of this cycle already emitted are not said again
+            self.alerts.seed(prior['alert_levels'])
         cycle, run = prior['cycle'], prior['run']
         self.record['resumed_from'].update(attempt=prior['attempt'])
         # the same cycle: the record is of this repository, workflow and units, and of the run that was read
@@ -1437,6 +1451,8 @@ class Cycle:
                      'step_sha256': again['key'], 'dispatch_outcome': entry['dispatch_outcome'] if entry else 'FOUND_BY_LISTING',
                      'run_id': run['id'], 'attempt': 1, 'url': run_url(self.repository, run['id']),
                      'conclusion': 'success', 'origin': 'INHERITED', 'proof': proof}
+        if entry is not None and entry.get('retried_runs'):   # the failed attempts of this stage stay named for the next resume
+            inherited['retried_runs'] = [dict(item) for item in entry['retried_runs']]
         self.record['stages'].append(inherited)
         self.flush()
         self.proven.add((stage, tuple(units)))
@@ -1535,7 +1551,8 @@ class Cycle:
     def _alert(self):
         """The alert of the consumption read: emitted once per level to the destination of the parameters."""
         if self.alerts is not None:
-            self.alerts.consider()
+            if self.resume is None or self.prior is not None:   # a resume that did not read its earlier record cannot know
+                self.alerts.consider()                           # the levels already said, so it says nothing
             self.record['finops']['alert'] = self.alerts.level()
 
     def _measure(self):
@@ -1551,7 +1568,7 @@ class Cycle:
             runs.append({'run_id': link['run_id'], 'workflow': WORKFLOW_FILE, 'cycle': self.window,
                          'unit': '+'.join(self.names)})
         try:
-            measurement = cycle_finops.measure(self._listing, self.repository, runs)
+            measurement = cycle_finops.measure(self._listing, self.repository, runs, in_progress=[self.run_id])
         except Exception as error:   # a report of consumption must never stop or change a cycle
             measurement = {'complete': False, 'problems': [f'NOT_MEASURED {type(error).__name__}']}
         self.record['finops']['measurement'] = measurement
@@ -1565,10 +1582,10 @@ class Cycle:
 
     def run(self):
         """Run the chain. The record is the result; a HOLD is a result, not an exception."""
-        self._alert()
         try:
             if self.resume is not None:
                 self._prepare_resume()
+            self._alert()
             self._chain()
             self.record['outcome'] = 'COMPLETE'
         except Hold as hold:
@@ -1577,6 +1594,7 @@ class Cycle:
                                    'units': list(hold.units) if hold.units else None,
                                    'expected_title': hold.expected_title, 'observed_title': hold.observed_title,
                                    'evidence': hold.evidence}
+        self._alert()   # idempotent: a level is emitted once, also when the cycle held before it could say it
         if self.resume is not None:
             kinds = [entry.get('origin') for entry in self.record['stages']]
             self.record['resumed_from']['summary'] = {

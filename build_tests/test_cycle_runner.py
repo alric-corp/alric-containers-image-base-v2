@@ -3286,6 +3286,20 @@ def writer_cancelled_mid_step(github, workflow):
     github.shape_jobs = shape
 
 
+def writer_not_listed(github, workflow):
+    """The jobs of ``workflow`` do not list the writer job at all (a name that changed, a job that was never planned)."""
+    def shape(run, jobs):
+        return [item for item in jobs if item['name'] == 'job'] if run['workflow'] == workflow else jobs
+    github.shape_jobs = shape
+
+
+def technical_params(**over):
+    """The FinOps parameters with the limits only: no budget, no rate, no reading of the consumption (D60 section 8)."""
+    document = {'limits': {'max_attempts': 3, 'max_duration_seconds': 1800, 'max_concurrent_jobs': 4}}
+    document.update(over)
+    return runner.cycle_finops.load_params(json.dumps(document))
+
+
 def writer_never_started(github, workflow):
     """The writer job of ``workflow`` was skipped: nothing of the stage reached the destination."""
     def shape(run, jobs):
@@ -3587,6 +3601,92 @@ class RetryTests(ResumeCase):
         self.assertEqual((self.code(record), sent, self.decision(record)['reason']),
                          ('RETRY_NOT_AUTHORIZED', [], 'MAX_DURATION_BEFORE_NEXT'))
 
+    def test_the_effect_is_none_only_with_the_writer_job_listed_and_not_begun(self):
+        # review of #282: with the writer job absent from the listing a timed out sign used to be dispatched again
+        for workflow, stage in (('sign-dev.yml', 'sign'), ('build-scan-publish-dev.yml', 'build')):
+            with self.subTest(stage=stage):
+                github, one = self.failed_once(workflow, 'timed_out', shape=writer_not_listed)
+                count = len(github.dispatches)
+                record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+                self.assertEqual((record['outcome'], self.code(record), sent, len(github.dispatches)),
+                                 ('HOLD', 'RECONCILE_NOT_AVAILABLE', [], count))
+                row = self.decision(record)
+                self.assertEqual((row['code'], row['effect'], row['policy'], row['executed']), ('TIMEOUT', 'UNKNOWN', 'REMEDIATE', None))
+        # the writer listed and skipped is the positive proof: the build is dispatched again
+        github, one = self.failed_once('build-scan-publish-dev.yml', 'timed_out', shape=writer_never_started)
+        record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        self.assertEqual((record['outcome'], sent[0]), ('COMPLETE', 'build-scan-publish-dev.yml'), record['hold'])
+        self.assertEqual((self.decision(record)['effect'], self.decision(record)['policy']), ('NONE', 'RETRY'))
+
+    def test_a_stage_dispatched_again_and_inherited_keeps_its_failed_attempts_through_the_next_resumes(self):
+        # review of #282, P2-1: the inherited entry lost retried_runs and the third resume stopped on STAGE_RUN_AMBIGUOUS
+        github, one = self.failed_once('consumer-smoke-dev.yml')
+        failed = one['stages'][-1]['run_id']
+        limits = runner.retry.RetryLimits(max_attempts=5)
+
+        def reject_approve(g):   # the smoke is dispatched again and succeeds, the dispatch of the approval is rejected
+            g.fail.clear()
+            return reject_at(g, len(g.dispatches) + 2)
+        first, _, _ = self.resume(github, prepare=reject_approve, run_id='45200001999', limits=limits)
+        self.assertEqual((self.code(first), first['hold']['stage']), ('REJECTED', 'approve'))
+        add_cycle_run(github, first, '45200001999', resume=RUN_ID)
+        second, sent, _ = self.resume(github, target='45200001999', run_id='45200002999', limits=limits,
+                                      prepare=lambda g: reject_at(g, len(g.dispatches) + 1))
+        self.assertEqual((self.code(second), sent), ('REJECTED', ['approve-policy-dev.yml']), second['hold'])
+        inherited = next(entry for entry in second['stages'] if entry['stage'] == 'consumer_smoke')
+        self.assertEqual((inherited['origin'], [item['run_id'] for item in inherited['retried_runs']]), ('INHERITED', [failed]))
+        self.assertIn(str(failed), second['finops']['measurement']['by_run'])   # the failed attempt is still measured
+        add_cycle_run(github, second, '45200002999', resume='45200001999')
+        third, sent, _ = self.resume(github, target='45200002999', run_id='45200003999', limits=limits)
+        self.assertEqual((third['outcome'], sent), ('COMPLETE', list(CHAIN_ORDER[4:])), third['hold'])
+        smoke = next(entry for entry in third['stages'] if entry['stage'] == 'consumer_smoke')
+        self.assertEqual([item['run_id'] for item in smoke['retried_runs']], [failed])
+        self.assertIn(str(failed), third['finops']['measurement']['by_run'])
+
+    def test_the_duration_is_counted_from_the_start_of_the_run_that_decides_and_the_edge_is_the_limit(self):
+        for elapsed, outcome in ((1760, 'COMPLETE'), (1770, 'HOLD')):   # the 30 s of backoff must still fit in 1800 s
+            with self.subTest(elapsed=elapsed):
+                github, one = self.failed_once('consumer-smoke-dev.yml')
+                cycle = make_resume(github, ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN)
+                github.fail.clear()
+                cycle.started -= elapsed   # the time that went by since this run started, when it decides
+                with contextlib.redirect_stdout(io.StringIO()):
+                    record = cycle.run()
+                self.assertEqual(record['outcome'], outcome, record['hold'])
+                if outcome == 'HOLD':
+                    self.assertEqual((self.code(record), self.decision(record)['reason']),
+                                     ('RETRY_NOT_AUTHORIZED', 'MAX_DURATION_BEFORE_NEXT'))
+        beyond = make_resume(FakeGitHub(), ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN, clock=lambda: 12345.0)
+        self.assertEqual(beyond.started, 12345.0)   # the anchor is the clock of the run when it starts
+
+    def test_the_repair_a_create_once_stage_may_get_is_a_reconciliation_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cycle = make_cycle(FakeGitHub(), ('alpha',), tmp)
+        policy = runner.retry
+        for stage in ('register', 'approve'):
+            for action, allowed in (('RECONCILE', True), ('REPLAN', False), ('REPRODUCE_EVIDENCE', False), ('RERUN_SAME_OP_ID', False), (None, False)):
+                with self.subTest(stage=stage, action=action):
+                    decision = policy.Decision(policy.REMEDIATE, 'X', policy.REMEDIABLE, action)
+                    refusal = cycle.may_redispatch(stage, decision)
+                    self.assertEqual(refusal is None, allowed)
+                    if not allowed:
+                        self.assertEqual(refusal[0], 'RECONCILE_NOT_AVAILABLE')
+        for stage in runner.STAGES:   # a RETRY is a new dispatch of every stage but the promotion
+            retry_decision = policy.Decision(policy.RETRY, 'TIMEOUT', policy.TRANSIENT, 'RERUN_SAME_OP_ID')
+            self.assertEqual(cycle.may_redispatch(stage, retry_decision) is None, stage != 'promote', stage)
+
+    def test_the_decisions_kept_in_the_record_are_capped(self):
+        github, one = self.failed_once('consumer-smoke-dev.yml', 'failure')
+        original = runner.MAX_DECISIONS
+        runner.MAX_DECISIONS = 0
+        try:
+            record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
+        finally:
+            runner.MAX_DECISIONS = original
+        self.assertEqual((self.code(record), record['decisions']), ('RETRY_NOT_AUTHORIZED', []))   # the HOLD itself is not lost
+        again, _, _ = self.resume(github, run_id='45200001999')
+        self.assertEqual(len(again['decisions']), 1)
+
     def test_a_hold_of_the_cycle_of_one_unit_does_not_stop_the_cycle_of_another_unit(self):
         github, one = self.failed_once('consumer-smoke-dev.yml', 'failure', names=('alpha',))
         self.assertEqual(one['hold']['stage'], 'consumer_smoke')
@@ -3614,8 +3714,10 @@ class FinopsInTheCycleTests(ResumeCase):
         finops = record['finops']
         self.assertEqual((finops['configured'], finops['preflights'], finops['alert']), (False, [], None))
         measurement = finops['measurement']
-        self.assertEqual((measurement['complete'], measurement['runs_read'], sorted(measurement['by_workflow'])),
-                         (True, 7, sorted(CHAIN_ORDER)))
+        # the run of the runner is in progress while it measures: it is named, left out, and the report is partial
+        self.assertEqual((measurement['complete'], measurement['problems'], measurement['runs_read'],
+                          sorted(measurement['by_workflow'])),
+                         (False, [f'RUN_IN_PROGRESS_NOT_COUNTED run={RUN_ID}'], 7, sorted(CHAIN_ORDER)))
         self.assertEqual(list(measurement['by_unit']), ['alpha'])
         self.assertEqual(finops['limits'], {'max_attempts': 3, 'max_duration_seconds': 1800})
         self.assertNotIn('FinOps', out)
@@ -3629,7 +3731,8 @@ class FinopsInTheCycleTests(ResumeCase):
         record, sent, _ = self.resume(github, prepare=lambda g: g.fail.clear())
         self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
         measurement = record['finops']['measurement']
-        self.assertEqual((measurement['complete'], measurement['problems'], measurement['jobs_not_counted']), (True, [], {}))
+        self.assertEqual((measurement['complete'], measurement['problems'], measurement['jobs_not_counted']),
+                         (False, [f'RUN_IN_PROGRESS_NOT_COUNTED run={self.RESUME_RUN}'], {}))
         runs = set(measurement['by_run'])
         self.assertIn(str(failed), runs)                  # the failed attempt consumed minutes too
         self.assertIn(RUN_ID, runs)                       # the cycle run of the earlier attempt of the cycle
@@ -3650,11 +3753,11 @@ class FinopsInTheCycleTests(ResumeCase):
         _, record, _ = self.fresh(github=github)
         self.assertEqual(record['outcome'], 'COMPLETE')
         measurement = record['finops']['measurement']
-        self.assertEqual((measurement['complete'], len(measurement['problems'])), (False, 7))
+        self.assertEqual((measurement['complete'], len(measurement['problems'])), (False, 8))   # seven runs, and the run in progress
 
     def test_a_measurement_that_breaks_never_changes_the_outcome(self):
         original = runner.cycle_finops.measure
-        runner.cycle_finops.measure = lambda *arguments: (_ for _ in ()).throw(RuntimeError('boom'))
+        runner.cycle_finops.measure = lambda *arguments, **keywords: (_ for _ in ()).throw(RuntimeError('boom'))
         try:
             _, record, _ = self.fresh()
         finally:
@@ -3730,7 +3833,7 @@ class FinopsInTheCycleTests(ResumeCase):
         github, record, out = self.fresh(finops_params=params)
         lines = [line for line in out.splitlines() if 'FinOps' in line and line.startswith('::')]
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith('::error::FinOps: the consumption read is at the 90% level of the budget'))
+        self.assertTrue(lines[0].startswith('::warning::FinOps: the consumption read is at the 90% level of the budget'))
         self.assertEqual((record['finops']['alert']['level'], record['finops']['alert']['destination']), (90, 'log'))
         for amount in ('480', '500'):
             self.assertNotIn(amount, json.dumps(record['finops']) + out)
@@ -3741,7 +3844,67 @@ class FinopsInTheCycleTests(ResumeCase):
         params = finops_params(consumed={'usd': '500', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
         github, record, out = self.fresh(finops_params=params)
         self.assertEqual((record['hold']['code'], github.dispatches), ('BUDGET_HOLD', []))
-        self.assertEqual(len([line for line in out.splitlines() if line.startswith('::error::FinOps')]), 1)
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith('::warning::FinOps')]), 1)
+
+    def test_the_alert_of_a_cycle_is_said_once_not_once_per_resume(self):
+        said = lambda out: [line for line in out.splitlines() if line.startswith('::') and 'FinOps' in line]
+        params = finops_params(consumed={'usd': '300', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
+        github = FakeGitHub()
+        smoke_timeout(github)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            one = make_cycle(github, ('alpha',), self.dir(), finops_params=params).run()
+        self.assertEqual((one['hold']['code'], len(said(out.getvalue())), one['finops']['alert']['emitted_levels']), ('RUN_NOT_SUCCESS', 1, [50]))
+        add_cycle_run(github, one)
+        github.fail.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            two = make_resume(github, ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN, finops_params=params).run()
+        self.assertEqual((two['outcome'], said(out.getvalue()), two['finops']['alert']['emitted_levels'], two['finops']['alert']['level']),
+                         ('COMPLETE', [], [50], 50))    # the level is in the record, nothing is said again
+        # a higher level is a new thing to say, once
+        github2 = FakeGitHub()
+        smoke_timeout(github2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            one = make_cycle(github2, ('alpha',), self.dir(), finops_params=params).run()
+        add_cycle_run(github2, one)
+        github2.fail.clear()
+        higher = finops_params(consumed={'usd': '480', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            two = make_resume(github2, ('alpha',), self.dir(), RUN_ID, self.RESUME_RUN, finops_params=higher).run()
+        self.assertEqual((len(said(out.getvalue())), two['finops']['alert']['emitted_levels']), (1, [50, 90]))
+
+    def test_a_resume_that_could_not_read_its_earlier_record_says_nothing_it_cannot_know(self):
+        github, one = self.first(prepare=smoke_timeout)
+        params = finops_params(consumed={'usd': '300', 'origin': 'COBRANCA_REAL'}, alert_destination='log')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            record = make_resume(github, ('alpha',), self.dir(), '45299999998', self.RESUME_RUN, finops_params=params).run()
+        self.assertEqual(record['hold']['stage'], 'resume')
+        self.assertEqual([line for line in out.getvalue().splitlines() if 'FinOps' in line], [])
+        self.assertEqual(record['finops']['alert']['level'], 50)
+
+    def test_without_the_financial_block_the_cycle_is_checked_on_the_technical_limits_and_never_held_for_money(self):
+        github, record, out = self.fresh(finops_params=technical_params())
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        finops = record['finops']
+        self.assertEqual((finops['configured'], finops['financial'], finops['alert']), (True, False, None))
+        self.assertTrue(all(item['financial'] is False and item['reasons'] == [] and item['projected_percent_of_budget'] is None
+                            for item in finops['preflights']))
+        self.assertEqual(len(finops['preflights']), 7)
+        self.assertNotIn('FinOps', out)
+        text = json.dumps(record)
+        for word in ('budget_usd', '"rates"', '"usd"', 'cost'):
+            self.assertNotIn(word, text)
+        # the technical limit still holds: planned job longer than max_duration_seconds
+        github, record, _ = self.fresh(finops_params=technical_params(planned_jobs=[{'arch': 'x64', 'minutes': 31}]))
+        self.assertEqual((record['hold']['code'], github.dispatches), ('BUDGET_HOLD', []))
+
+    def test_a_cap_read_from_an_estimate_does_not_hold_by_default_and_a_real_one_does(self):
+        github, record, _ = self.fresh(finops_params=finops_params(consumed={'usd': '500', 'origin': 'ESTIMADO'}))
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertIn('TETO_ATINGIDO', record['finops']['preflights'][0]['reported'])
 
     def test_no_reading_of_the_consumption_means_no_alert_and_a_report_that_it_is_missing(self):
         bare = finops_params()
@@ -3794,7 +3957,7 @@ class FinopsCommandTests(unittest.TestCase):
         self.assertEqual((status, record['outcome']), (0, 'COMPLETE'), err)
         self.assertEqual(record['finops']['limits'], {'max_attempts': 2, 'max_duration_seconds': 900})
         self.assertEqual(len(record['finops']['preflights']), 7)
-        self.assertIn('::warning::FinOps:', out)
+        self.assertIn('::notice::FinOps:', out)
 
     def test_parameters_that_are_not_usable_exit_2_and_dispatch_nothing(self):
         github = FakeGitHub()
