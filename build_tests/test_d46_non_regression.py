@@ -363,6 +363,8 @@ class CveRecordTests(unittest.TestCase):
             "unordered bound": self.record({**base, "versions": [self.rule("unaffected", "3.5.0", lessThan="3.x")]}),
             "letter at the same prefix": self.record({**base, "versions": [self.rule("unaffected", "3.5.9a")]}),
             "rejected": self.record({**base, "versions": [self.rule("unaffected", "3.5.9")]}, state="REJECTED"),
+            "changes": self.record({**base, "versions": [dict(self.rule("unaffected", "3.5.0", lessThan="3.6.0"),
+                                                              changes=[{"at": "3.5.5", "status": "affected"}])]}),
         }
         for name, record in cases.items():
             with self.subTest(case=name):
@@ -433,10 +435,17 @@ class DecisionMechanismTests(unittest.TestCase):
 
     def test_every_definition_of_the_guarded_function_needs_the_guard(self) -> None:
         crc = f"{V}/deps/v8/third_party/zlib/crc32.c"
-        second = ("\n#ifdef OTHER\nuLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {\n    if (len2 < 0)\n"
-                  "        return 0;\n    return 1;\n}\n#endif\n")
-        rows = rows_after(lambda root: (root / crc).write_text((root / crc).read_text() + second))
+        head = "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {"
+        # The live definition has the guard first; another definition, built under a flag, does not.
+        second = "\n#ifdef OTHER\nuLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {\n    return 1;\n}\n#endif\n"
+
+        def change(root: Path) -> None:
+            replace_in(crc, head, f"{head}\n    if (len2 < 0)\n        return 0;")(root)
+            (root / crc).write_text((root / crc).read_text() + second)
+        rows = rows_after(change)
         self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+        rows = rows_after(replace_in(crc, head, f"{head}\n    if (len2 < 0)\n        return 0;"))
+        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "FIXED")
 
     def test_a_wolfi_fix_newer_than_the_route_is_never_fixed(self) -> None:
         rows = rows_after(edit_json("wolfi/secdb-closure.json", lambda d: (
@@ -480,6 +489,68 @@ class DecisionMechanismTests(unittest.TestCase):
         rows = rows_after(replace_in(gz, pre, fixed))
         self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "FIXED")
         self.assertEqual(rows["CVE-2026-85091"]["decision"], "UNDETERMINED")  # the V8 copy still has neither
+
+    def test_the_guard_must_be_the_first_statement_outside_preprocessor_conditionals(self) -> None:
+        # P2-1 of the unpublished review 1 of f5dfea08 (forwarded by the coordination): dead code is not the fix.
+        crc = f"{V}/deps/v8/third_party/zlib/crc32.c"
+        head = "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {"
+        variants = {
+            "D03 after a return": "    return x2nmodp(len2, 3);\n    if (len2 < 0)\n        return 0;",
+            "D04 inside if (0)": "    if (0) {\n        if (len2 < 0)\n            return 0;\n    }",
+            "D05 inside #ifdef": "#ifdef NEVER_DEFINED\n    if (len2 < 0)\n        return 0;\n#endif",
+            "in a string": '    (void)"if (len2 < 0) return 0;";',
+        }
+        for name, body in variants.items():
+            with self.subTest(case=name):
+                rows = rows_after(replace_in(crc, head, f"{head}\n{body}"))
+                self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+                self.assertEqual(rows["CVE-2026-27171"]["decision"], "REGRESSION")
+        # A definition inside a preprocessor conditional never proves the fix, even with the guard first.
+        wrapped = replace_in(crc, head, f"#ifdef SOME_BUILD_FLAG\n{head}\n    if (len2 < 0)\n        return 0;")
+
+        def close_after_the_function(root: Path) -> None:
+            wrapped(root)
+            text = (root / crc).read_text()
+            end = text.index("    return x2nmodp(len2, 3);\n}\n", text.index("SOME_BUILD_FLAG")) + len("    return x2nmodp(len2, 3);\n}\n")
+            (root / crc).write_text(text[:end] + "#endif\n" + text[end:])
+        rows = rows_after(close_after_the_function)
+        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+        # The guard as the first statement, as in deps/zlib and upstream 1.3.2, is the fix.
+        main = (SOURCES / f"{V}/deps/zlib/crc32.c").read_text()
+        self.assertIn(f"{head}\n    if (len2 < 0)\n        return 0;", main)
+
+    def test_post_fix_code_counts_only_when_built_and_alone(self) -> None:
+        gz = f"{V}/deps/zlib/gzwrite.c"
+        patch = (SOURCES / "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch").read_text()
+        old_side, new_side = d46._hunk_sides(patch, "gzwrite.c")
+        pre = "            if (ret == -1)\n                return state->again ? put - len : 0;"
+
+        def append(code: str, drop_pre: bool):
+            def change(root: Path) -> None:
+                text = (root / gz).read_text()
+                if drop_pre:
+                    self.assertIn(pre, text)
+                    text = text.replace(pre, "            (void)ret;", 1)
+                (root / gz).write_text(text + "\n" + code + "\n")
+            return change
+
+        # Post-fix code live, pre-fix code live too: which one runs is not decided.
+        rows = rows_after(append(f"static void live_copy(void) {{\n{new_side}\n}}", drop_pre=False))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "UNDETERMINED")
+        # Post-fix code only inside a preprocessor conditional: it may not be built.
+        rows = rows_after(append(f"#ifdef NEVER_DEFINED\n{new_side}\n#endif", drop_pre=True))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "UNDETERMINED")
+        # Post-fix code live and the pre-fix code only in a removed #if 0 block: fixed.
+        rows = rows_after(append(f"#if 0\n{old_side}\n#endif\nstatic void live_copy(void) {{\n{new_side}\n}}",
+                                 drop_pre=True))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "FIXED")
+
+    def test_build_entries_are_normalized_inside_the_copy(self) -> None:
+        gn = f"{V}/deps/zlib/BUILD.gn"
+        rows = rows_after(replace_in(gn, '    "gzwrite.c",\n', '    "sub/../gzwrite.c",\n'))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "UNFIXED")
+        rows = rows_after(replace_in(gn, '    "gzwrite.c",\n', '    "../elsewhere/gzwrite.c",\n'))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "UNDETERMINED")
 
     def test_build_lists_are_parsed_not_searched(self) -> None:
         gyp = f"{V}/tools/v8_gypfiles/v8.gyp"

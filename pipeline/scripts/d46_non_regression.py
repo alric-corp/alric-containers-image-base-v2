@@ -56,6 +56,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 from pathlib import Path
 import re
 import shlex
@@ -613,6 +614,8 @@ def cna_state(record: dict | None, products: tuple[str, ...], version: str) -> t
             status = rule.get("status")
             if status not in ("affected", "unaffected", "unknown"):
                 return None, f"CNA {assigner}: rule status {status}", "ambiguous"
+            if "changes" in rule:  # status changes inside the range: not read by this tool
+                return None, f"CNA {assigner}: rule with changes", "ambiguous"
             applies = _rule_applies(rule, observed, version)
             if applies is None:
                 bound = rule.get("lessThan", rule.get("lessThanOrEqual"))
@@ -832,24 +835,42 @@ def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = F
                 gn = _gn_sources(src.text(base + info["gn"]), args[2])
                 if not gn:
                     return None
-                names |= {n.removeprefix("./") for n in gn}
+                for name in gn:
+                    unresolved |= not _add_name(names, name)
             else:
                 unresolved = True
             continue
         prefix = next((p for p in info["prefixes"] if entry.startswith(p)), None)
         if prefix is not None:
-            names.add(entry[len(prefix):].removeprefix("./"))
+            unresolved |= not _add_name(names, entry[len(prefix):])
         elif re.search(r"[<>][@!]?\(", entry):
             unresolved = True  # an expansion this tool does not resolve
         elif info["relative_in_copy"]:
-            names.add(entry.removeprefix("./"))
+            unresolved |= not _add_name(names, entry)
     return names, unresolved
 
 
-def _c_tokens(text: str) -> list[str]:
+def _add_name(names: set[str], entry: str) -> bool:
+    """Adds the path normalized inside the copy ('sub/../gzwrite.c' is gzwrite.c); a path that leaves the copy
+    is not added and makes the list unresolved (False)."""
+    name = posixpath.normpath(entry)
+    if name.startswith(("../", "/")) or name in ("..", "."):
+        return False
+    names.add(name)
+    return True
+
+
+_C_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9a-fA-F]+|[0-9]+|->|\+\+|--|<=|>=|==|!=|&&|\|\||[^\sA-Za-z0-9_]")
+
+
+def _c_scan(text: str) -> tuple[list[str], list[bool]]:
+    """C tokens without comments and without #if 0 blocks, and for each token whether it lies inside a
+    preprocessor conditional (#if, #ifdef, #ifndef, the directive lines included): code there may not be built."""
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     text = re.sub(r"//[^\n]*", " ", text)
-    lines, skip = [], 0
+    tokens: list[str] = []
+    conditional: list[bool] = []
+    skip, depth = 0, 0
     for line in text.splitlines():
         stripped = line.strip()
         if skip:
@@ -863,9 +884,21 @@ def _c_tokens(text: str) -> list[str]:
         if re.fullmatch(r"#\s*if\s+0", stripped):
             skip = 1
             continue
-        lines.append(line)
-    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|0[xX][0-9a-fA-F]+|[0-9]+|->|\+\+|--|<=|>=|==|!=|&&|\|\||[^\sA-Za-z0-9_]",
-                      "\n".join(lines))
+        opens = bool(re.match(r"#\s*if", stripped))
+        closes = bool(re.match(r"#\s*endif", stripped))
+        found = _C_TOKEN_RE.findall(line)
+        tokens.extend(found)
+        conditional.extend([depth > 0 or opens or closes] * len(found))
+        depth = depth + 1 if opens else max(depth - 1, 0) if closes else depth
+    return tokens, conditional
+
+
+def _c_tokens(text: str) -> list[str]:
+    return _c_scan(text)[0]
+
+
+def _positions(tokens: list[str], seq: list[str]) -> list[int]:
+    return [i for i in range(len(tokens) - len(seq) + 1) if seq and tokens[i:i + len(seq)] == seq]
 
 
 def _contains(tokens: list[str], seq: list[str]) -> bool:
@@ -889,9 +922,10 @@ def _hunk_sides(patch: str, file_name: str) -> tuple[str, str]:
     return "\n".join(old), "\n".join(new)
 
 
-def _function_bodies(tokens: list[str], name: str) -> list[list[str]]:
-    """The token bodies of every definition of the function (a call or a prototype is not followed by '{')."""
-    bodies = []
+def _function_spans(tokens: list[str], name: str) -> list[tuple[int, int]]:
+    """(index of '{', index after '}') of every definition of the function (a call or a prototype is not
+    followed by '{')."""
+    spans = []
     for i in range(len(tokens) - 1):
         if tokens[i] == name and tokens[i + 1] == "(" and (i == 0 or tokens[i - 1] not in (".", "->")):
             depth, j = 0, i + 1
@@ -906,22 +940,41 @@ def _function_bodies(tokens: list[str], name: str) -> list[list[str]]:
                     depth += {"{": 1, "}": -1}.get(tokens[k], 0)
                     k += 1
                     if depth == 0:
-                        bodies.append(tokens[j:k])
+                        spans.append((j, k))
                         break
-    return bodies
+    return spans
+
+
+def _function_bodies(tokens: list[str], name: str) -> list[list[str]]:
+    return [tokens[start:end] for start, end in _function_spans(tokens, name)]
 
 
 def fix_state(src: Sources, version: str, copy: str, cve: str) -> str:
+    """FIXED only when the post-fix code is certainly what is built:
+      patch  the post-fix side is present outside any preprocessor conditional and the pre-fix side is absent
+             (both present, or the post-fix side only inside a conditional: UNDETERMINED);
+      guard  the guard is the first statement of every definition of the function, outside any preprocessor
+             conditional (after a return, inside 'if (0)', '#ifdef' or a string it is not the guard)."""
     file_name, how, _ = ZLIB_SOURCE_FIXES[cve]
-    tokens = _c_tokens(src.text(f"node-v{version}/{copy}/{file_name}"))
+    tokens, conditional = _c_scan(src.text(f"node-v{version}/{copy}/{file_name}"))
     if how[0] == "patch":
         old, new = (_c_tokens(side) for side in _hunk_sides(src.text(how[1]), file_name))
-        return "FIXED" if _contains(tokens, new) else "UNFIXED" if _contains(tokens, old) else "UNDETERMINED"
-    bodies = _function_bodies(tokens, how[1])
-    if not bodies:
+        new_at, old_at = _positions(tokens, new), _positions(tokens, old)
+        if old_at and not new_at:
+            return "UNFIXED"
+        if new_at and not old_at and any(not any(conditional[i:i + len(new)]) for i in new_at):
+            return "FIXED"
+        return "UNDETERMINED"
+    spans = _function_spans(tokens, how[1])
+    if not spans:
         return "UNDETERMINED"
     guard = _c_tokens(how[2])
-    return "FIXED" if all(_contains(body, guard) for body in bodies) else "UNFIXED"
+
+    def guarded(start: int) -> bool:
+        first = slice(start + 1, start + 1 + len(guard))
+        return tokens[first] == guard and not any(conditional[first])
+
+    return "FIXED" if all(guarded(start) for start, _ in spans) else "UNFIXED"
 
 
 def _apkindex_entries(src: Sources, closure: tuple[str, ...]) -> dict[str, dict]:
