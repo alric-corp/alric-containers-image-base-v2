@@ -18,6 +18,9 @@ diz "Nenhum aviso":
 | `LEITURA` | uma leitura de que o resumo precisa falhou (detecção, cadeia, estado): o resumo não finge que o dia foi limpo |
 | `SEM_CORRECAO_ALEM_DE_30_DIAS` | um achado sem correção em lugar nenhum com **mais** de 30 dias contados (30 dias exatos não avisam; um segundo depois avisam) |
 
+O resumo também consolida, só como relato, o **consumo** dos ciclos do dia (D60 §8, #238): o alerta de FinOps que o ciclo grava no
+registro (seção 4). Ele não é aviso: a regra de quando o Owner é avisado é a da D21 e da D49, e nada aqui a amplia.
+
 Os dois módulos: `pipeline/scripts/resumo_diario.py` é puro (dados entram, dados saem; sem arquivo, relógio, rede ou AWS) e
 `pipeline/scripts/resumo_diario_publicacao.py` faz as leituras e a publicação.
 
@@ -84,6 +87,18 @@ a defesa é o campo de edição do comentário (rejeitado) e a leitura humana do
 - **Falhas da cadeia.** Os runs de `cycle-dev.yml` com `failure` ou `timed_out` nas últimas 24 h; uma falha por unidade do título
   do run. Listagem que pode não alcançar o início da janela (página cheia toda dentro dela) é `LISTAGEM_INCOMPLETA`, nunca "sem
   falha". Não cobre: gate rodado à mão fora de um ciclo; o estágio dentro do registro do ciclo (só "a cadeia parou" é lido).
+- **Consumo dos ciclos (D60 §8, #238).** Para os runs de `cycle-dev.yml` concluídos nas últimas 24 h (os 10 mais novos), o resumo lê o
+  artifact `cycle-dev-record-r<run>-a<tentativa>` (a tentativa mais recente; só o membro `cycle-record.json`) e, dele, só o campo
+  `finops.alert`, na forma que o runner do ciclo grava (esquema 1: `level`, `observed_at`, `basis_origin`; o formato é do PR #282 e do
+  guia `docs/engineering/finops-autonomia.md`, 9.3, do Worker D). Sai uma linha por unidade do título do run: nível (50, 75 ou 90 por
+  padrão; qualquer inteiro de 1 a 100), data da leitura e a base (`COBRANCA_REAL` ou `ESTIMADO`). Nada em dinheiro, nenhum orçamento,
+  nenhuma tarifa. **Tudo o que o registro não diz exatamente vira `SEM_DADO` ("sem dado de consumo") com o motivo, nunca zero e nunca um
+  nível**: registro ausente ou expirado, campo `alert` ausente ou nulo (o runner o deixa nulo sem bloco financeiro ou sem leitura do
+  consumo), esquema desconhecido, nível, instante ou base fora da forma, unidades do registro diferentes das do título. Um nível `null`
+  com o alerta válido é "abaixo do primeiro limiar" (leitura feita). O consumo não é estado (não vai no marcador) e não gera aviso. Uma
+  resposta de limite de uso interrompe a leitura dos registros seguintes (`LIMITE_DE_USO`), sem nova requisição e sem repetição. Sem
+  permissão, integração externa ou credencial novas: o mesmo `actions: read` que já lê os runs. **Dependência:** enquanto o campo
+  `finops.alert` não existir nos registros integrados (o #282 está em corretivo), todas as linhas saem `CAMPO_AUSENTE`.
 - **Origem por unidade.** `route_select.classify` chamado por unidade, com os dois membros, contra a declaração opcional
   (`--origins`). Unidade que o seletor recusa aparece como `NAO_INFORMADA` e fica no registro do run; a recusa é bloqueio
   estrutural conhecido (`pipeline/cycle-schedule-structural.json`), não aviso.
