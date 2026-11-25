@@ -11,7 +11,8 @@
 # Order matters: the last matching pattern takes precedence. Every owner is a team, never an individual login.
 # The lines at the end WITHOUT an owner are the exact files of the mechanical update (D19, #218): inside the protected
 # directories, a later pattern with no owner leaves the file without a code owner, and the mechanical contract
-# (allowlist, generator, downstream trust binding) is what covers them (design document, sections 3.2 and 7).
+# (allowlist, generator, downstream trust binding) is what covers them (design document, sections 3.2 and 7). The
+# exception is by PATH, not by author: a human PR that changes only those files has no code owner either.
 
 /.github/workflows/                          @alric-corp/factory-code-owners
 /.github/actions/                            @alric-corp/factory-code-owners
@@ -24,6 +25,7 @@
 /pipeline/reports/                           @alric-corp/factory-code-owners
 /pipeline/upload-layouts/                    @alric-corp/factory-code-owners
 /pipeline/upload-sbom/                       @alric-corp/factory-code-owners
+/pipeline/mechanical-update/                 @alric-corp/factory-code-owners
 /policies/                                   @alric-corp/factory-code-owners
 /hosted/                                     @alric-corp/factory-code-owners
 /tools/smoke/                                @alric-corp/factory-code-owners
@@ -36,5 +38,7 @@
 /pipeline/reports-version.txt                @alric-corp/factory-code-owners
 /pipeline/cycle-schedule-structural.json     @alric-corp/factory-code-owners
 /pipeline/reevaluation.json                  @alric-corp/factory-code-owners
+/setup.py                                    @alric-corp/factory-code-owners
+/pyproject.toml                              @alric-corp/factory-code-owners
 /pipeline/melange/image-base-nodejs-22.yaml
 /pipeline/melange/image-base-nodejs-24.yaml

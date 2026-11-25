@@ -252,6 +252,48 @@ def on_unreadable(text):
     return any(re.match(r"""^['"]?on['"]?:\s*[*&!|>]""", line) for line in text.splitlines())
 
 
+_ON_KEY = re.compile(r"""^['"]?on['"]?\s*:""")
+
+
+def _on_block(text):
+    """The lines of the top-level ``on`` key: its own line and what is indented below it, comments left out."""
+    block, inside = [], False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if _ON_KEY.match(line):
+            inside = True
+            block.append(line)
+        elif inside and re.match(r'^\S', line):
+            inside = False
+        elif inside:
+            block.append(line)
+    return block
+
+
+def on_hidden_forms(text):
+    """Forms of ``on`` that this line reader reads only in part, so a trigger can be there and not be seen (round 3 of the
+    reviews of 289): a flow value that does not close on the line of ``on:``, a ``?`` (complex) key in the block, and an
+    escape inside double quotes (``"pull_request_\\x74arget"``). Each is refused in a workflow the base does not name."""
+    block = _on_block(text)
+    found = []
+    for line in block[:1]:
+        value = _ON_KEY.sub('', line, count=1).strip()
+        if value[:1] in ('[', '{') and sum(value.count(c) for c in '[{') != sum(value.count(c) for c in ']}'):
+            found.append('a flow value of on that does not close on the same line')
+    if any(re.match(r'^\s*(?:-\s+)?\?(?:\s|$)', line) for line in block):
+        found.append('a ? (complex) key in on')
+    if any(re.search(r'"[^"\n]*\\[xuU]', line) for line in block):
+        found.append('an escape (\\x, \\u, \\U) inside quotes in on')
+    return found
+
+
+def mentions_pull_request_target(text):
+    """The word outside a comment, in any form (a key, a tag, an anchor, an escape-free string): a workflow the base does
+    not name has no business with it."""
+    return any('pull_request_target' in re.sub(r'(^|\s)#.*$', '', line) for line in text.splitlines())
+
+
 def scan_workflow(text):
     """Line scan of one workflow: triggers, id-token write, role assumption, environment."""
     triggers, in_on, on_indent = [], False, None
@@ -358,6 +400,11 @@ def check_workflows(matrix, rules, workflow_texts):
                             f'flow list on the same line, with no alias, anchor or tag')
         if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
+        if name not in allowed_target:
+            for form in on_hidden_forms(text):
+                findings.append(f'V-6 {name}: {form}: the line reader would not see a trigger there')
+            if mentions_pull_request_target(text):
+                findings.append(f'V-6 {name}: the word pull_request_target appears outside a comment')
         # The pin is checked for EVERY workflow the base names, whatever triggers the line reader saw.
         if name in allowed_target:
             digest = hashlib.sha256(text.encode('utf-8')).hexdigest()

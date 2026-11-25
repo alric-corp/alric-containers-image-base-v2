@@ -1262,6 +1262,78 @@ class ProtectedGateRules(unittest.TestCase):
             scanned = ipc.scan_workflow(body)
             self.assertTrue(scanned['triggers'] and not ipc.on_unreadable(body), name)
 
+    # Round 4 (P3 of the reviews of 289): forms of `on` the line reader reads only in part, in a workflow the base does not name.
+    def other(self, text):
+        matrix, base, texts = self.tree(pin=False)
+        del texts['identity-gate.yml']
+        matrix['workflows'] = [item for item in matrix['workflows'] if item['file'] != 'identity-gate.yml']
+        function(matrix, 'identity_gate')['workflows'] = []
+        texts['other.yml'] = text
+        matrix['workflows'].append({'file': 'other.yml', 'function': 'identity_gate', 'triggers': ipc.scan_workflow(text)['triggers'],
+                                    'id_token': False, 'assumes_role': False})
+        function(matrix, 'identity_gate')['workflows'] = ['other.yml']
+        return ipc.verify(matrix, base, texts)
+
+    PARTIAL = {
+        'a flow list that does not close on the line': 'on: [push,\n  pull_request_target]\n',
+        'a flow map that does not close on the line': 'on: {push: {},\n  pull_request_target: {}}\n',
+        'a ? key next to a visible trigger': 'on:\n  push:\n  ? pull_request_target\n  : {}\n',
+        'a tagged key': 'on:\n  push:\n  !!str pull_request_target:\n',
+        'an anchored key': 'on:\n  push:\n  &a pull_request_target:\n',
+        'an escape in a key': 'on:\n  push:\n  "pull_request_\\x74arget":\n',
+        'an escape in a flow list that closes': 'on: ["push", "pull_request_\\u0074arget"]\n',
+        'an escape in a list item': 'on:\n  - push\n  - "pull_request_\\x74arget"\n',
+    }
+
+    def workflow(self, on):
+        return f'name: x\n{on}permissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n'
+
+    def test_a_trigger_hidden_in_a_form_the_reader_reads_in_part_is_refused_outside_the_named_gate(self):
+        for how, on in self.PARTIAL.items():
+            found = self.other(self.workflow(on))
+            self.assertTrue(messages(found, 'V-6 other.yml'), how)
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['a flow list that does not close on the line'])),
+                                 'V-6 other.yml: a flow value of on that does not close'))
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['a ? key next to a visible trigger'])),
+                                 'V-6 other.yml: a ? (complex) key in on'))
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a key'])),
+                                 'V-6 other.yml: an escape'))
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a flow list that closes'])),
+                                 'V-6 other.yml: an escape'))
+
+    def test_the_word_pull_request_target_outside_a_comment_is_refused_outside_the_named_gate(self):
+        for line in ('      - run: echo pull_request_target\n', '      - run: echo ok # pull_request_target\n    x: !tag pull_request_target\n'):
+            found = self.other(self.workflow('on:\n  push:\n') + line)
+            self.assertTrue(messages(found, 'V-6 other.yml: the word pull_request_target'), line)
+        found = self.other(self.workflow('on:\n  push:\n') + '      # pull_request_target in a comment\n')
+        self.assertEqual(messages(found, 'V-6 other.yml'), [])
+        found = self.other(self.workflow('on:\n  push:\n') + '      - run: echo ok # pull_request_target\n')
+        self.assertEqual(messages(found, 'V-6 other.yml'), [])
+
+    def test_the_legitimate_forms_of_on_are_not_refused(self):
+        for on in ('on: push\n', 'on: [push, pull_request]\n', 'on: {push: {}}\n', '"on": [push]\n',
+                   'on:\n  push:\n    branches: [develop,\n      main]\n    paths:\n      - "a/**"\n  workflow_dispatch:\n',
+                   'on:\n  schedule:\n    - cron: "0 6 * * *"\n', 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        description: "a \\"b\\""\n'):
+            self.assertEqual(ipc.on_hidden_forms(self.workflow(on)), [], on)
+            self.assertFalse(ipc.mentions_pull_request_target(self.workflow(on)), on)
+
+    def test_the_named_gate_is_not_judged_by_the_word_rules_its_digest_holds_it(self):
+        matrix, base, texts = self.tree()
+        self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])       # it names the trigger and is pinned
+
+    def test_an_anchor_a_tag_a_block_scalar_and_a_quoted_on_are_unreadable(self):
+        # mutants R02, R03, R04 and R09 of the reviews of 289: each branch of on_unreadable needs its own case
+        for on in ('on: &events [push]\n', 'on: !!seq [push]\n', 'on: |\n  push\n', 'on: >\n  push\n', 'on: *events\n',
+                   '"on": *events\n', "'on': &events [push]\n", '"on": !!seq [push]\n', "'on': |\n  push\n"):
+            self.assertTrue(ipc.on_unreadable(self.workflow(on)), on)
+            matrix, base, texts = self.tree(pin=False)
+            texts['hidden.yml'] = self.workflow(on)
+            matrix['workflows'].append({'file': 'hidden.yml', 'function': 'identity_gate', 'triggers': ipc.scan_workflow(texts['hidden.yml'])['triggers'],
+                                        'id_token': False, 'assumes_role': False})
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 hidden.yml: the triggers (on) cannot be read'), on)
+        for on in ('on: push\n', '"on": push\n', 'on: [push]\n', 'on:\n  push:\n'):
+            self.assertFalse(ipc.on_unreadable(self.workflow(on)), on)
+
     def test_pull_request_target_without_a_workflow_on_disk_but_in_the_matrix(self):
         matrix, base, texts = self.tree(pin=False)
         del texts['identity-gate.yml']

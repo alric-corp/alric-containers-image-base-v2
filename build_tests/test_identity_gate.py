@@ -425,12 +425,14 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'pipeline/cycle-schedule-structural.json', 'pipeline/reevaluation.json',
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
-                     'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py',
+                     'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',
+                     'pipeline/mechanical-update/D19.json',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
         for path in ('docs/readme.md', '.github/artifact-retention.json', 'src/a.py', 'src/distroless_factory/lifecycle/model.py',
                      'build_tests/test_other.py', '.github/workflow/x.yml', 'policies2/p.json', 'tools/projects_sync/x.py',
-                     'pipeline/hom/x.py', 'pipeline/recipe_generator/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py'):
+                     'pipeline/hom/x.py', 'pipeline/recipe_generator/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py',
+                     'setup.py.bak', 'xsetup.py', 'pyproject.toml2', 'sub/setup.py', 'pipeline/mechanical-updates/D19.json'):
             self.assertFalse(gate.is_protected(path), path)
 
     def test_the_mechanical_update_files_are_not_protected_but_the_rest_of_their_folder_is(self):

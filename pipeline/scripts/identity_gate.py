@@ -49,21 +49,25 @@ DEFAULT_BRANCH = 'develop'
 # what the PRIVILEGED workflows (the ones with an OIDC token) execute or read from the repository: every script of
 # pipeline/scripts (they import each other), the pinned requirements, the recipes, the frameworks and the pinned
 # releases the build reads, the hosted conformance tests and the consumer smoke they run with the role, the tools
-# packages and the reference model the scripts import, and the two data documents the cycle reads (the structural
-# schedule and the reevaluation requests). The same list is in .github/CODEOWNERS and a contract test equates them
-# and recomputes the privileged part from the workflows (relative paths, working directories and the closure of the
-# imports of the scripts). src/distroless_factory and the contract of CL-09 that promote-dev only hashes are NOT
-# protected (it would put almost every PR under a code owner): declared limits (design document, section 7).
+# packages and the reference model the scripts import, the two data documents the cycle reads (the structural
+# schedule and the reevaluation requests) and the project root that `python -m build` and `pip install` of the
+# checkout execute and read in the job with the token (setup.py, pyproject.toml). Also the policy of the mechanical
+# update (pipeline/mechanical-update/): it defines what is merged without a human. The same list is in
+# .github/CODEOWNERS and a contract test equates them and recomputes the privileged part from the workflows (relative
+# paths, working directories, the project root and the closure of the imports of the scripts). src/distroless_factory
+# and the contract of CL-09 that promote-dev only hashes are NOT protected (it would put almost every PR under a code
+# owner): declared limits (design document, section 7).
 PROTECTED_PREFIXES = (
     '.github/workflows/', '.github/actions/', 'pipeline/identity/', 'pipeline/requirements/', 'pipeline/scripts/',
     'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
-    'pipeline/upload-sbom/', 'policies/', 'hosted/', 'tools/smoke/', 'tools/catalog_support/', 'tools/wolfi_monitor/',
-    'tests/reference_ecr/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
+    'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
+    'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
-                   'pipeline/reevaluation.json')
+                   'pipeline/reevaluation.json', 'setup.py', 'pyproject.toml')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
 # are the expansion of the ``paths`` of pipeline/mechanical-update/D19.json per unit (a contract test equates them) and
 # are covered by the mechanical contract of #218 (allowlist, generator, downstream trust binding), not by a code owner.
+# The exception is by PATH, not by author: a human PR that changes only these files has no code owner either.
 MECHANICAL_PATHS = ('pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-nodejs-24.yaml')
 # A symlink whose FIRST component is one of these is refused (the verifier reads there, a link would point out of the
 # data), and so is a symlink that IS one of these names.

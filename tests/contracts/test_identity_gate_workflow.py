@@ -287,13 +287,40 @@ def exact(root, relative):
     return True
 
 
+BUILD_COMMAND = re.compile(r'-m\s+build\b|\bpip3?\s+(?:install|wheel)\b|-m\s+pip\s+(?:install|wheel)\b')
+PROJECT_FILES = ('setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in')
+_WORKSPACE_ARG = re.compile(r"""(?:^|\s)["']?(?P<arg>\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{ github\.workspace \}\}|\.)(?:\[[\w,]*\])?["']?(?=\s|$)""")
+
+
+def document_forbidden():
+    return json.loads(D19.read_text(encoding='utf-8'))['forbidden_prefixes']
+
+
+def project_roots(text, root):
+    """The project files that ``python -m build`` or ``pip install|wheel`` of the checkout execute and read (setup.py, the
+    backend named in pyproject.toml): the directory is a VARIABLE (``$GITHUB_WORKSPACE``) or ``.`` in the text, so the
+    word scan does not see it. A command may span lines with a backslash."""
+    joined = re.sub(r'\\\s*\n\s*', ' ', '\n'.join(code_lines(text)))
+    directories = [''] + [item.strip('\'"') for item in re.findall(r'working-directory:\s*(\S+)', joined)
+                          if re.fullmatch(r'[\w./-]+', item.strip('\'"'))]
+    found = set()
+    for line in joined.splitlines():
+        if not BUILD_COMMAND.search(line):
+            continue
+        for match in _WORKSPACE_ARG.finditer(line):
+            for directory in ([''] if match.group('arg').startswith('$') else directories):
+                found |= {(Path(directory) / name).as_posix() for name in PROJECT_FILES if exact(root, (Path(directory) / name).as_posix())}
+    return found
+
+
 def referenced(text, root):
     """What a workflow names of the repository: every path-like word, as written, from the working directories it sets
     (relative paths) and as a module (``python -m hosted.x.y``). Directories are expanded to their files."""
+    original = text
     text = '\n'.join(code_lines(text)).replace('${{ github.workspace }}/', '').replace('$GITHUB_WORKSPACE/', '')
     directories = [''] + [item.strip('\'"') for item in re.findall(r'working-directory:\s*(\S+)', text)
                           if re.fullmatch(r'[\w./-]+', item.strip('\'"'))]
-    found = set()
+    found = project_roots(original, root)
     for word in _PATH.findall(text):
         word = word.strip('.,:;')
         word = word[2:] if word.startswith('./') else word
@@ -419,11 +446,12 @@ class TheCodeowners(unittest.TestCase):
                      'pipeline/melange/image-base-java-21.yaml', 'pipeline/frameworks/go1-26.yaml', 'pipeline/release/nodejs22/verify-release.sh',
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
                      'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
+                     'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(self.owned(path) and gate.is_protected(path), path)
         for path in ('docs/a.md', '.github/artifact-retention.json', 'build_tests/test_other.py', 'src/a.py',
                      'src/distroless_factory/lifecycle/model.py', 'tools/projects_sync/x.py', 'pipeline/hom/x.py',
-                     'pipeline/recipe_generator/cli.py', 'catalog/units/a.json'):
+                     'pipeline/recipe_generator/cli.py', 'catalog/units/a.json', 'setup.cfg2', 'README.md', 'pipeline/mechanical-updates/D19.json'):
             self.assertFalse(self.owned(path) or gate.is_protected(path), path)
 
     def test_the_file_says_it_has_no_effect_by_itself(self):
@@ -441,7 +469,7 @@ class TheCodeowners(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
                      'hosted/ecr_model_conformance/oidc_token.py', 'tools/smoke/go1-26', 'pipeline/frameworks/go1-26.yaml',
                      'pipeline/melange/image-base-ca-certificates.yaml', 'pipeline/release/nodejs22/verify-release.sh',
-                     'tools/catalog_support/schema.py', 'src/distroless_factory/cli.py'):
+                     'tools/catalog_support/schema.py', 'src/distroless_factory/cli.py', 'setup.py', 'pyproject.toml'):
             self.assertTrue(any(item == must or item.startswith(must.rstrip('/') + '/') for item in files), must)
         for path in sorted(files):
             self.assertTrue(gate.is_protected(path) or path in gate.MECHANICAL_PATHS or path.startswith(DECLARED_UNPROTECTED),
@@ -473,6 +501,44 @@ class TheCodeowners(unittest.TestCase):
             self.assertEqual(files, {'pipeline/scripts/a.py', 'pipeline/scripts/b.py', 'c/d.py', 'c/__init__.py', 'c/e.py',
                                      'pipeline/release/x/verify.sh', 'hosted/m/run.py', 'tools/smoke/t/main.go'})
             self.assertEqual(referenced('      - run: echo hi\n', root), set())
+
+    def test_the_recompute_counts_the_project_root_when_the_checkout_is_built_or_installed(self):
+        # P2 of the review of 290, round 3: `python -m build ... "$GITHUB_WORKSPACE"` runs setup.py and reads pyproject.toml,
+        # and the directory is a variable, not a path the word scan sees.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for name in ('setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in', 'pipeline/setup.py'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('', encoding='utf-8')
+            everything = {'setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in'}
+            for command in ('"$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \\\n'
+                            '            || fail "the build failed"',
+                            'python -m build --wheel ${GITHUB_WORKSPACE}', 'python -m pip install --no-deps "$GITHUB_WORKSPACE"',
+                            'python -m pip install .', "python -m pip install '.[aws]'", 'pip install .',
+                            'pip wheel --no-deps $GITHUB_WORKSPACE', 'python3 -m build'):
+                found = project_roots(f'      - run: |\n          {command}\n', root)
+                if command == 'python3 -m build':
+                    self.assertEqual(found, set(), command)           # no directory argument: not the checkout by name
+                else:
+                    self.assertEqual(found, everything, command)
+            # not a build or install of the checkout: other directories, other commands, a comment
+            for command in ('python -m pip install requests', 'python -m pip install -r pipeline/requirements/a.txt',
+                            'echo "$GITHUB_WORKSPACE"', 'python -m pip install ./other',
+                            'pip install "$GITHUB_WORKSPACE/pipeline/x"'):
+                self.assertEqual(project_roots(f'      - run: {command}\n', root), set(), command)
+            self.assertEqual(project_roots('      - run: echo\n      # python -m build "$GITHUB_WORKSPACE"\n', root), set())   # a comment
+            # the working directory of the step makes `.` that directory too
+            self.assertIn('pipeline/setup.py', project_roots('      - working-directory: pipeline\n        run: pip install .\n', root))
+            self.assertEqual(referenced('      - run: python -m build "$GITHUB_WORKSPACE"\n', root), everything)
+
+    def test_the_policy_of_the_mechanical_update_is_protected_and_has_an_owner(self):
+        # P3-1 of both reviews of 290 (decision of the coordination): D19.json defines what is merged without a human, so a PR
+        # that widens it needs a code owner. The two recipes it names are another path, and stay outside.
+        for path in ('pipeline/mechanical-update/D19.json', 'pipeline/mechanical-update/anything.json'):
+            self.assertTrue(gate.is_protected(path) and self.owned(path), path)
+        self.assertIn('pipeline/mechanical-update/', document_forbidden())
+        for path in gate.MECHANICAL_PATHS:
+            self.assertFalse(gate.is_protected(path) or self.owned(path), path)
 
     def test_the_mechanical_paths_are_exactly_the_expansion_of_the_d19_paths_and_are_not_protected(self):
         # D60 5: the files the mechanical update rewrites (pipeline/mechanical-update/D19.json, ``paths`` per unit) are
