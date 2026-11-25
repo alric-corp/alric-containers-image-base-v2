@@ -375,7 +375,7 @@ class TokenContractTests(unittest.TestCase):
         expected = {'promote-dev.yml': 5, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
                     'approve-policy-dev.yml': 2,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
-                    'consumer-smoke-dev.yml': 1,
+                    'consumer-smoke-dev.yml': 1, 'aws-readonly-proof.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
         self.assertLessEqual(set(expected), {name for name, _ in _all_workflows()})
         for name, text in _all_workflows():
@@ -487,7 +487,7 @@ class PythonVersionTests(unittest.TestCase):
     """
 
     VERSION = '3.15'
-    OPERATIONAL = ('approve-policy-dev.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
+    OPERATIONAL = ('approve-policy-dev.yml', 'aws-readonly-proof.yml', 'build-scan-publish-dev.yml', 'health-collect-dev.yml',
                    'consumer-smoke-dev.yml', 'cycle-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml', 'cycle-schedule.yml',
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
