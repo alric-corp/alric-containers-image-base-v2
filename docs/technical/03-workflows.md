@@ -670,13 +670,30 @@ recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipel
 fora de `policies/`): hoje `dotnet10` (`factory-aspnet-10`, `factory-dotnet-10-sdk`) e `nodejs22` (`image-base-nodejs-22`), o que a
 D42 manda espelhar. O workflow a passa com `--origins "$GITHUB_WORKSPACE/pipeline/route-origins.json"` e o evento `schedule` lê
 **exatamente esse arquivo, do próprio commit, e nenhum outro** (o script recusa, com saída 2, outro arquivo, uma cópia dos mesmos
-bytes em outro caminho, um link ou a ausência da opção). A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`,
-ligado a ela pelo SHA-256, traz, por unidade em rota, as decisões do Owner que a aprovam (id, comentário e, quando publicado, o
-SHA-256 do texto literal), a entrega integrada (item, PR, SHA integrado, revisão e aceite) e a release real que a rota construiu ou,
-em palavras, por que não há (a nodejs22 não tem release real: a rota está integrada e com gate, e os quatro artefatos do candidato
-ficaram `REJECT`). Evidência ilegível, de outra declaração ou fora da forma fechada é `HOLD` `ORIGINS_EVIDENCE_NOT_READ`, e cada
-unidade em rota fica `ROUTE_ORIGIN_NO_EVIDENCE` (indeterminado, vermelho): a origem foi declarada, não aprovada. O registro traz a
-declaração, o hash e a evidência de cada rota (`origins` e `route.evidence`).
+bytes em outro caminho, um link ou a ausência da opção); o arquivo é lido uma vez, e os bytes analisados são os bytes dos quais sai o hash.
+
+**A evidência da origem, o que ela prova e o que não prova.** A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`
+(esquema 2, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) traz, por unidade em rota: (a) as **decisões do Owner**
+que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o registrador publicou, o SHA-256 do texto literal;
+(b) as **entregas**, com `kind` fechado, a da rota (`ROUTE_DELIVERY`: dotnet10, a #221 no `d46c174f`; nodejs22, o commit `6be8408`) e, quando
+há, a do gate (`GATE_DELIVERY`: nodejs22, a retenção da #201); (c) o que a rota **fixa no repositório**: a versão de cada pacote e os arquivos
+(receitas melange e apko, `upstream.json`, `PINS`, `SHASUMS256.txt` e a assinatura `.sig`, as chaves fixadas), cada um com o SHA-256; (d) a
+release real que a rota construiu, com os membros exatamente `{unidade, unidade-dev}`, ou o código fechado da ausência (`NO_REAL_RELEASE`,
+com a referência do registro; texto livre não vale).
+
+O avaliador confere **a forma fechada, a ligação à declaração, a ligação à unidade** (os membros da release e as decisões são da própria
+unidade, e uma entrada trocada entre as duas é recusada) **e os vínculos locais**: o SHA-256 de cada arquivo fixado é o do arquivo do checkout e
+a versão que a receita fixa é a registrada. Uma evidência de outra versão, ou de um arquivo fixado que mudou, é `HOLD`: uma troca de pino (a
+atualização mecânica da #218) tem de levar a evidência no mesmo PR. Isso é o estado `FORM_AND_LOCAL_LINKS` e o registro o diz (`proves` e
+`does_not_prove` na evidência, e `not_verified`). **Não confere**: a assinatura OpenPGP do manifesto do fornecedor, o fornecedor ao vivo, o texto
+das decisões nos comentários (o texto citado vale por leitura de quem revisa), a existência da release no destino, **nem a não regressão da D46**.
+A **aprovação da origem não prova a D46**: a nodejs24 está em `HOLD` por essa classe (#271), e a nodejs22 tem o mesmo desenho sem evidência D46.
+**Uma origem declarada não é uma autorização para produzir**: quem decide a produção são os gates do build, da aprovação e da promoção (D41, D46).
+Para a nodejs22 a aprovação são as decisões D40, D41 e D42 (D59 §7), a entrega da rota é o commit que a trouxe, a origem oficial fica ligada por hash
+ao `SHASUMS256.txt` e à `.sig` fixados, e a ausência de release é o código `NO_REAL_RELEASE`. Evidência ilegível, de outra declaração, de outra
+unidade, fora da forma fechada ou de arquivos que mudaram é `HOLD` `ORIGINS_EVIDENCE_NOT_READ`, e cada unidade em rota fica
+`ROUTE_ORIGIN_NO_EVIDENCE` (indeterminado, vermelho): a origem foi declarada, não aprovada. O registro traz a declaração, o hash e a evidência de
+cada rota (`origins` e `route.evidence`); as referências a comentários valem por leitura, não por consulta do avaliador.
 
 **Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
