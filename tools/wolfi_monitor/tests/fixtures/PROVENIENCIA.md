@@ -52,3 +52,26 @@ Os textos e o FAQ são inteiros. Os demais arquivos são trechos. Os dois índic
 | `politica/apk-package.5.scd` | `doc/apk-package.5.scd` do apk-tools no commit `84f46aecf4100b943c55eeab327da9ba28aff1d1` (SHA-256 `36d6b46a…`), lido por GET em 2026-11-03 |
 
 Os testes de renomeação com vínculo demonstrado usam registros sintéticos em `test_politica.py`. Esses registros têm os campos dos registros reais de `npm` e `npm-12` de `APKINDEX-amostra.txt`, porque nenhum pacote travado tem hoje esse caso no índice real. O gerador está no pacote de evidências da fatia 1b, em `evidencias/scripts/gerar_fixtures_1b.py`.
+
+## Fixtures do #215 (subpacotes APK, Worker A)
+
+Fontes reais do defeito do #215 (comentário 7032861798), lidas em 2026-11-20 pela sessão que o reportou e conferidas por SHA-256 em `subpacotes-java-amostra.json` (`_procedencia.sha256_dos_originais`): os SBOMs stable de `java21`, `java21-dev`, `java25` e `java25-dev` (builds de 2026-11-11), o Trivy 0.76.2 sobre eles (banco de 2026-11-20T01:04Z), o `APKINDEX.tar.gz` assinado das duas arquiteturas e o `security.json` do Wolfi (06:21Z). `scripts/montar_fixtures_subpacotes.py` do pacote de entrega gera tudo a partir dessas fontes.
+
+| Arquivo | O que é |
+| --- | --- |
+| `subpacotes-java-amostra.json` | `sbom`: os pacotes com purl apk de cada SBOM, só os campos que o detector lê (`SPDXID`, `name`, `versionInfo`, `externalRefs`); `trivy`: o cabeçalho e as `Vulnerabilities` de cada resultado; `secdb`: só as origens dos APKs, com as correções intactas |
+| `APKINDEX-subpacotes-x86_64.tar.gz`, `APKINDEX-subpacotes-aarch64.tar.gz` | Os registros reais do índice (texto e ordem originais) dos APKs de todas as fixtures de SBOM do monitor (as versões instaladas e a mais nova de cada nome), no layout do índice do Wolfi, assinados por `openssl dgst -sha256 -sign` com uma chave descartável de 2048 bits (`.SIGN.RSA256.chave-teste-sub.rsa.pub`) |
+| `chave-teste-sub.rsa.pub` | A metade pública da chave descartável |
+
+### Registros CVE do #215 (severidade oficial, D21-R1)
+
+| Arquivo | O que é |
+| --- | --- |
+| `cve5-amostra.json` | Os **36** registros CVE (CVE JSON 5) dos ids que os achados das outras fixtures citam: os dos relatórios do Trivy de `feed-vigente-amostra.json` e de `subpacotes-java-amostra.json` e os que o secdb de uma origem dá aos subpacotes de cada SBOM das fixtures (o que o detector deriva, no secdb do dia do defeito e no `secdb_vivo`). A primeira versão do arquivo tinha 92, com ids antigos do secdb que nenhum achado usa; `scripts/montar_fixture_cve5.py` do pacote de entrega gera a amostra atual (os registros já lidos ficam como estavam; os lidos em 2026-11-24 e 2026-11-25), por GET na CVE Services API do cve.org. Cada registro está cortado ao que `severidade.ler` lê (`dataType`, `cveMetadata` e, na CNA e em cada container ADP, `providerMetadata` e `metrics`); `fonte` guarda a URL, o instante do GET e o SHA-256 do corpo **inteiro** como servido. Os corpos brutos ficam no pacote de entrega (`scripts/montar_fixture_cve5.py`) |
+
+Os instantes de captura desses registros (24/11) são posteriores aos instantes fixos dos testes antigos (19/11 e 20/11): onde um teste passa pelo carregador, que exige captura dentro de 24 horas, o manifesto do teste coloca o instante dentro da janela do teste; o conteúdo é o lido.
+
+### Acréscimos do corretivo do PR #284
+
+- `subpacotes-java-amostra.json` ganhou os SBOMs e os relatórios do Trivy do `python3-13` e do `python3-13-dev` (o run stable da #209, 2026-11-19) e `secdb_vivo`: as mesmas origens lidas por GET no `security.json` do Wolfi em 2026-11-25 (URL, instante e SHA-256 do corpo inteiro em `_procedencia.secdb_vivo`), o dia das revisões, em que o `libexpat1` do `python3-13` tem correção acima da instalada. O índice assinado foi refeito com os nomes do Python, inclusive `libstdc++` (nova chave descartável, só a metade pública guardada).
+- `cve5-amostra.json` agora guarda só os registros que os achados das fixtures leem (36; os já lidos ficam como estavam, os novos foram lidos em 2026-11-25).
