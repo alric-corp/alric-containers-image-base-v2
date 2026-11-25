@@ -1,0 +1,192 @@
+C:Q1iU6JcZjHyQtwiwUmZSWvVUhXmeY=
+P:nodejs-24
+V:24.22.3-r2
+A:x86_64
+S:29845320
+I:85255958
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-24
+m:wolfi
+t:1794518391
+c:2945fade05d474775d224d2f12abe61cbdb9929b
+D:ca-certificates-bundle so:ld-linux-x86-64.so.2 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.4 so:libgcc_s.so.1 so:libicui18n.so.79 so:libicuuc.so.79 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.4 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=24.22.3-r2 nodejs=24.22.3-r2
+
+C:Q1W9piTcgyubhrducJCMM7+qErDxo=
+P:openssl-4.0-libcrypto
+V:4.0.3-r8
+A:x86_64
+S:2403081
+I:6124765
+T:OpenSSL libcrypto library
+L:Apache-2.0
+o:openssl-4.0
+m:wolfi
+t:1792447220
+c:53fb2f6751f832fa61ddba06cb8a40dbba5f409f
+D:openssl-provider-legacy-allowed so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6
+p:so-ver:libcrypto.so.4=4.0.3-r8 so:libcrypto.so.4=4
+
+C:Q1arwi4n4L3VZ3S8YJ6P4WwY/7JjY=
+P:openssl-4.0-libssl
+V:4.0.3-r8
+A:x86_64
+S:575950
+I:1232616
+T:OpenSSL libssl library
+L:Apache-2.0
+o:openssl-4.0
+m:wolfi
+t:1792447220
+c:53fb2f6751f832fa61ddba06cb8a40dbba5f409f
+D:so:libc.so.6 so:libcrypto.so.4
+p:so-ver:libssl.so.4=4.0.3-r8 so:libssl.so.4=4
+
+C:Q1MJbi7jyRBoS1VddlE1o/2DO4hEg=
+P:openssl-provider-legacy-allowed
+V:4.1.0-r1
+A:x86_64
+S:370663
+I:845759
+T:Chainguard Legacy Allowed FIPS 140-3 I.G. 2.4.A Provider
+L:Apache-2.0
+o:openssl-provider-legacy-allowed
+m:wolfi
+t:1795443515
+c:15995f0e0351e7b2013113658afb030045e00331
+D:so:libc.so.6
+
+C:Q1O/RbRibJa3fV//6UGPrbxMFZKc0=
+P:libicu79
+V:79.1-r2
+A:x86_64
+S:3220000
+I:8179360
+T:International Components for Unicode library (libs)
+L:MIT
+o:icu
+m:wolfi
+t:1794256763
+c:a052d5db0ca3a271debecf012e57ed1e2b3bae06
+D:icu79-data-full so:ld-linux-x86-64.so.2 so:libc.so.6 so:libgcc_s.so.1 so:libm.so.6 so:libstdc++.so.6
+p:so-ver:libicudata.so.79=79.1-r2 so-ver:libicui18n.so.79=79.1-r2 so-ver:libicuio.so.79=79.1-r2 so-ver:libicuuc.so.79=79.1-r2 so:libicudata.so.79=79 so:libicui18n.so.79=79 so:libicuio.so.79=79 so:libicuuc.so.79=79
+
+C:Q1+eppVg4k8eqeQMCEF1kz+BYPb+E=
+P:icu79-data-full
+V:79.1-r2
+A:x86_64
+S:14005111
+I:33601533
+T:Full ICU data
+L:MIT
+o:icu
+m:wolfi
+t:1794256763
+c:a052d5db0ca3a271debecf012e57ed1e2b3bae06
+
+C:Q1COZSrx/FvfYz7P8A5i8Efk+Te4Y=
+P:libbrotlicommon1
+V:1.2.1-r4
+A:x86_64
+S:87014
+I:177261
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:libc.so.6
+p:so-ver:libbrotlicommon.so.1=1.2.1-r4 so:libbrotlicommon.so.1=1
+
+C:Q1ytpxBJMhBm3PQEnszbJfHgljQDg=
+P:libbrotlidec1
+V:1.2.1-r4
+A:x86_64
+S:50288
+I:97682
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:libbrotlicommon.so.1 so:libc.so.6
+p:so-ver:libbrotlidec.so.1=1.2.1-r4 so:libbrotlidec.so.1=1
+
+C:Q1WvMjqhPxtupIzptfF5isxhh/qs8=
+P:libbrotlienc1
+V:1.2.1-r4
+A:x86_64
+S:449619
+I:936714
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:libbrotlicommon.so.1 so:libc.so.6 so:libm.so.6
+p:so-ver:libbrotlienc.so.1=1.2.1-r4 so:libbrotlienc.so.1=1
+
+C:Q1JA8EwXvUvFlQvKtv15GQRf3Q6g4=
+P:c-ares
+V:1.34.9-r1
+A:x86_64
+S:169112
+I:363685
+T:an asynchronous DNS resolution library
+L:MIT
+o:c-ares
+m:wolfi
+t:1795014119
+c:d688b31366eea0a02ede2129296e0b22c213ec8b
+D:so:libc.so.6
+p:so-ver:libcares.so.2=1.34.9-r1 so:libcares.so.2=2
+
+C:Q14CXaoIv17RGgwgI5duq7zrvtGVo=
+P:libnghttp2-14
+V:1.71.0-r2
+A:x86_64
+S:122162
+I:263312
+T:nghttp2 client library
+L:MIT
+o:nghttp2
+m:wolfi
+t:1795444095
+c:5803aa2c6610683afc9934a930b86ea380a5e80c
+D:so:libc.so.6
+p:so-ver:libnghttp2.so.14=1.71.0-r2 so:libnghttp2.so.14=14
+
+C:Q1uFC1+FQX+MCUsuYCxpe6HgJRWHw=
+P:libuv
+V:1.53.0-r1
+A:x86_64
+S:142583
+I:323828
+T:cross-platform asynchronous I/O library
+L:MIT AND ISC
+o:libuv
+m:wolfi
+t:1794880304
+c:e1148fd209a975d67351fb60a37001fc375b81d7
+D:so:libc.so.6
+p:so-ver:libuv.so.1=1.53.0-r1 so:libuv.so.1=1
+
+C:Q1qVwTiCkkizmeQd8KP04a2CqR+38=
+P:zlib
+V:1.4-r0
+A:x86_64
+S:85157
+I:151082
+T:a library implementing the zlib compression algorithms
+L:MPL-2.0 AND MIT
+o:zlib
+m:wolfi
+t:1794772799
+c:39dffadc2ebd903e1e9159176da4c86af805b44b
+D:merged-lib so:libc.so.6 wolfi-baselayout
+p:so-ver:libz.so.1=1.4-r0 so:libz.so.1=1
+k:100
