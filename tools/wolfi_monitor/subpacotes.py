@@ -14,8 +14,10 @@ This module closes that gap with two official sources and no guess:
   versions of the name agree on; only for a name the index no longer knows does the origin the SBOM
   declares (``origin=`` of its purl, which the build tool took from the index at build time) stand, and
   it is labelled ``sbom`` (and an origin the SBOM declares equal to the package's own name proves nothing: it is
-  undetermined). An ``o`` field that is empty or absent is never read as "the origin is the name". An origin the SBOM
-  declares that differs from the index is a conflict, never settled by choosing one. A Factory package (``image-base-*``) has no Wolfi origin and is not looked up;
+  undetermined). An ``o`` field that is empty, blank (a space, a tab), absent or outside the pattern of a source
+  package name (``[A-Za-z0-9][A-Za-z0-9._+-]*``) is never read as "the origin is the name", on the exact record or on
+  any record of the name. An origin the SBOM declares that differs from the index is a conflict, never settled by
+  choosing one. A Factory package (``image-base-*``) has no Wolfi origin and is not looked up;
 - **findings**: for an APK whose origin differs from its name, every id the secdb of the origin lists under
   a fixed version above the installed one (compared with the APK comparator of #111, injected). The secdb
   version ``0`` means "origin not affected" and gives nothing. An id listed under several versions with the
@@ -30,6 +32,7 @@ APK this module could not map. Pure: no I/O, no clock.
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import functools
+import re
 
 from . import apkindex
 
@@ -37,6 +40,9 @@ AVALIADO, INDETERMINADO = 'AVALIADO', 'INDETERMINADO'
 ORIGEM_APKINDEX_EXATO, ORIGEM_APKINDEX_NOME, ORIGEM_SBOM, ORIGEM_FABRICA = (
     'apkindex', 'apkindex-nome', 'sbom', 'fabrica')
 FABRICA = 'image-base-'
+# what the ``o`` field of the index must look like: a source package name. Anything else (blank, a tab, a CR, a leading
+# dash or dot, an inner space) is not an origin and the platform is undetermined, never "the origin is the name".
+PADRAO_ORIGEM = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]*')
 VIA = 'subpacote-origem-secdb'
 
 
@@ -67,6 +73,10 @@ class Avaliacao:
                 'problemas': list(self.problemas), 'mapa': list(self.mapa)}
 
 
+def _origem_valida(valor):
+    return isinstance(valor, str) and PADRAO_ORIGEM.fullmatch(valor) is not None
+
+
 def origem_do_apk(apk, indice):
     """The origin of ``apk`` (an ``ApkDoSbom``) by ``indice`` (an ``apkindex.Index`` of its architecture)."""
     if apk.nome.startswith(FABRICA):
@@ -75,19 +85,22 @@ def origem_do_apk(apk, indice):
     registro = indice.exact(apk.nome, apk.versao)
     if registro is not None:
         achada, fonte = registro.get('o'), ORIGEM_APKINDEX_EXATO
-        if not achada:         # an empty or absent o: is not "the origin is the name"; nothing proves it
-            return Origem(None, None, f'{apk.nome} {apk.versao}: o registro do APKINDEX não tem origem (campo o vazio '
-                                      f'ou ausente)')
+        if not _origem_valida(achada):    # empty, blank or absent is not "the origin is the name": nothing proves it
+            return Origem(None, None, f'{apk.nome} {apk.versao}: o campo o do registro do APKINDEX é vazio, ausente ou '
+                                      f'fora do padrão de um nome de origem: {achada!r}')
     else:
-        todas = indice.origins_of(apk.nome)
-        if len(todas) > 1:
-            return Origem(None, None, f'{apk.nome} {apk.versao}: o APKINDEX dá origens diferentes para o nome: '
-                                      f'{", ".join(todas)}')
-        if len(todas) == 1:
+        registros = (indice.versions.get(apk.nome) or {}).values()
+        if registros:
+            valores = [r.get('o') for r in registros]
+            foras = sorted({repr(v) for v in valores if not _origem_valida(v)})
+            if foras:              # one bad record of the name is enough: the index does not say what this package is
+                return Origem(None, None, f'{apk.nome} {apk.versao}: o campo o de um registro do nome no APKINDEX é '
+                                          f'vazio, ausente ou fora do padrão: {", ".join(foras)}')
+            todas = sorted(set(valores))
+            if len(todas) > 1:
+                return Origem(None, None, f'{apk.nome} {apk.versao}: o APKINDEX dá origens diferentes para o nome: '
+                                          f'{", ".join(todas)}')
             achada, fonte = todas[0], ORIGEM_APKINDEX_NOME
-        elif indice.has_name(apk.nome):
-            return Origem(None, None, f'{apk.nome} {apk.versao}: nenhum registro do nome no APKINDEX tem origem (campo '
-                                      f'o vazio ou ausente)')
         elif declarada == apk.nome:
             # the index no longer knows the package and the SBOM only says "its own name": nothing can be checked
             return Origem(None, None, f'{apk.nome} {apk.versao}: o APKINDEX não conhece o pacote e o SBOM declara a '

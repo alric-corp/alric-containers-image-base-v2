@@ -183,21 +183,51 @@ class OriginResolutionTest(unittest.TestCase):
         self.assertEqual(subpacotes.origem_do_apk(apk('gone', '1-r0', 'decl'), indice),
                          subpacotes.Origem('decl', 'sbom'))
 
-    def test_an_empty_or_absent_origin_is_not_the_package_name(self):
-        for o in ('', None):
-            with self.subTest(repr(o)):
-                indice = indice_de(('lib', '1.0-r0', o))
+    FORMAS_SEM_ORIGEM = {'vazio': 'o:', 'espaço': 'o: ', 'tabulação': 'o:\t', 'CR': 'o:\r', 'chave em maiúscula': 'O:lib',
+                         'ausente': None, 'espaço antes': 'o: lib', 'espaço dentro': 'o:src lib', 'começa por traço': 'o:-lib',
+                         'começa por ponto': 'o:.lib', 'barra': 'o:src/lib', 'acento': 'o:orígem'}
+
+    @staticmethod
+    def indice_com_linha_o(linha, *versoes):
+        """An index whose records have the given raw ``o`` line (None: no such line)."""
+        return subpacotes.indice_do_texto('\n\n'.join('\n'.join(
+            ['P:lib', f'V:{v}', 'A:x86_64'] + ([] if linha is None else [linha])) for v in versoes) + '\n', 'x86_64')
+
+    def test_an_empty_blank_absent_or_malformed_origin_is_not_the_package_name(self):
+        # review 1 of the delta 300765d9 (P2) and review 2 (P3-6): an o field of only a space or a tab came out as the
+        # origin " " (the unit NENHUMA); the field must look like a source package name
+        for nome, linha in self.FORMAS_SEM_ORIGEM.items():
+            with self.subTest(nome):
+                indice = self.indice_com_linha_o(linha, '1.0-r0', '1.1-r0')
                 exato = subpacotes.origem_do_apk(apk('lib', '1.0-r0'), indice)           # the exact record
                 self.assertEqual((exato.origem, exato.fonte), (None, None))
-                self.assertIn('campo o vazio ou ausente', exato.motivo)
+                self.assertIn('o campo o do registro do APKINDEX é vazio, ausente ou fora do padrão', exato.motivo)
                 por_nome = subpacotes.origem_do_apk(apk('lib', '0.9-r0'), indice)        # the version left the index
-                self.assertIsNone(por_nome.origem)
-                self.assertIn('nenhum registro do nome', por_nome.motivo)
+                self.assertEqual((por_nome.origem, por_nome.fonte), (None, None))
+                self.assertIn('o campo o de um registro do nome no APKINDEX é vazio, ausente ou fora do padrão',
+                              por_nome.motivo)
                 # not even an agreeing declaration settles it: the index is the source
                 self.assertIsNone(subpacotes.origem_do_apk(apk('lib', '1.0-r0', 'lib'), indice).origem)
                 avaliacao = avaliar([apk('lib', '1.0-r0')], indice, {'lib': {'2.0-r0': ['CVE-2026-2']}})
-                self.assertEqual((avaliacao.estado, avaliacao.achados), (subpacotes.INDETERMINADO, []))
-                self.assertEqual(avaliacao.origens, {})
+                self.assertEqual((avaliacao.estado, avaliacao.achados, avaliacao.origens),
+                                 (subpacotes.INDETERMINADO, [], {}))
+
+    def test_one_bad_record_of_the_name_is_enough(self):
+        texto = ('P:lib\nV:1.0-r0\nA:x86_64\no:src\n\nP:lib\nV:1.1-r0\nA:x86_64\no:\t\n')
+        indice = subpacotes.indice_do_texto(texto, 'x86_64')
+        self.assertEqual(subpacotes.origem_do_apk(apk('lib', '1.0-r0'), indice).origem, 'src')   # its own record is fine
+        resolvida = subpacotes.origem_do_apk(apk('lib', '0.9-r0'), indice)
+        self.assertIsNone(resolvida.origem)
+        self.assertIn("'\\t'", resolvida.motivo)
+
+    def test_the_forms_inside_the_pattern_are_origins(self):
+        for valor in ('src', 'openssl-4.0', 'libstdc++', 'a_b.c-d', 'gcc', 'py3-pip', 'openjdk-21', '7zip'):
+            with self.subTest(valor):
+                indice = self.indice_com_linha_o(f'o:{valor}', '1.0-r0')
+                self.assertEqual(subpacotes.origem_do_apk(apk('lib', '1.0-r0'), indice),
+                                 subpacotes.Origem(valor, 'apkindex'))
+                self.assertEqual(subpacotes.origem_do_apk(apk('lib', '0.9-r0'), indice),
+                                 subpacotes.Origem(valor, 'apkindex-nome'))
 
     def test_a_declared_origin_equal_to_the_name_proves_nothing_when_the_index_does_not_know_the_apk(self):
         resolvida = subpacotes.origem_do_apk(apk('gone', '1-r0', 'gone'), indice_de(('lib', '1-r0', 'src')))
