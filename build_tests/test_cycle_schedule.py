@@ -459,7 +459,7 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}, 'holds': [],
-            'eligible': [], 'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
@@ -3654,6 +3654,66 @@ class SecondSourceTests(unittest.TestCase):
         self.assertEqual([item['newer'] for item in sdk['necessity']['upstream']], [False, True])
         both = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))[1]
         self.assertEqual(both['reasons'], ['WOLFI_CHANGED', 'UPSTREAM_CHANGED'])
+
+    def test_a_vendor_ahead_of_the_pin_is_a_pin_update_request_and_not_a_cycle_to_start(self):
+        """3c-3 condition 1 (review of #283): a cycle does not move a pin, so UPSTREAM_CHANGED alone must not be an order to start a cycle."""
+        def decided(source, window_seconds=None, unit_name='dotnet10', origin=None):
+            ev, row = self.unit(self.route_sim(unit_name), unit_name, source=source)
+            return ev, row, schedule.Evaluation._verdict([row], [])
+        runtime = Source(dotnet='10.0.16')
+        ev, row, verdict = decided(runtime)
+        self.assertEqual((row['decision'], row['action'], row['reasons']), ('ELIGIBLE', 'PIN_UPDATE_REQUEST', ['UPSTREAM_CHANGED']))
+        self.assertEqual(row['pin_update']['packages'], [{'package': 'factory-aspnet-10', 'pinned': '10.0.15', 'available': '10.0.16'}])
+        self.assertEqual((row['dedup_key'], row['window']), (row['pin_update']['dedup_key'], None))       # the key of the request has no window
+        self.assertEqual((verdict['decision'], verdict['eligible'], [item['unit'] for item in verdict['pin_updates']]),
+                         ('ELIGIBLE', [], ['dotnet10']))
+        self.assertEqual(verdict['pin_updates'][0]['dedup_key'], row['pin_update']['dedup_key'])
+        self.assertEqual(verdict['pin_updates'][0]['action'], 'PIN_UPDATE_REQUEST')
+        # the same offer is the same request in any window, and another offer is another request
+        later = schedule.Evaluation(sha=ev.sha, context=ev.context, params=ev.params, units=['dotnet10'], reader=ev.reader, fetcher=ev.fetcher,
+                                    ask=ev.ask, workflows=ev.workflows, root=ROOT, now=ev.now + 25 * 3600, origins=REAL_ORIGINS,
+                                    origins_sha256=REAL_ORIGINS_SHA, external=ev.external)
+        self.assertNotEqual(later.window, ev.window)
+        self.assertEqual(schedule.pin_update_key('dotnet10', row['pin_update']['packages']), row['pin_update']['dedup_key'])
+        other = schedule.pin_update_key('dotnet10', [dict(row['pin_update']['packages'][0], available='10.0.17')])
+        self.assertNotEqual(other, row['pin_update']['dedup_key'])
+        self.assertNotEqual(schedule.pin_update_key('nodejs22', row['pin_update']['packages']), row['pin_update']['dedup_key'])
+        # a unit that needs a cycle for Wolfi and has a vendor ahead: a cycle AND a request, in both lists, the cycle key keeps its window
+        both = decided(Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))
+        self.assertEqual((both[1]['action'], both[1]['reasons']), ('CYCLE', ['WOLFI_CHANGED', 'UPSTREAM_CHANGED']))
+        self.assertEqual((both[2]['eligible'], [item['unit'] for item in both[2]['pin_updates']]), (['dotnet10'], ['dotnet10']))
+        self.assertNotEqual(both[1]['dedup_key'], both[1]['pin_update']['dedup_key'])
+        self.assertEqual(both[1]['window'], ev.window)
+        # nothing newer, nothing to request; a Wolfi change alone is a cycle with no request
+        quiet = decided(Source())[1]
+        self.assertEqual(quiet['decision'], 'NO_CHANGE')
+        wolfi = decided(Source(newer={'xz': '5.8.5-r0'}))
+        self.assertEqual((wolfi[1]['action'], wolfi[1]['pin_update'], wolfi[2]['pin_updates']), ('CYCLE', None, []))
+
+    def test_under_a_hold_verdict_a_pin_update_is_information_like_an_eligible_unit(self):
+        _, row = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))
+        self.assertEqual(row['action'], 'PIN_UPDATE_REQUEST')
+        hold = dict(unit='python3-13', decision='HOLD', code='NO_CHANGE_X', reasons=[], dedup_key=None, data={})
+        verdict = schedule.Evaluation._verdict([row, hold], [])
+        self.assertEqual((verdict['decision'], verdict['eligible'], verdict['eligible_not_actionable']), ('HOLD', [], []))
+        self.assertEqual(len(verdict['pin_updates']), 1)
+        self.assertEqual(verdict['pin_updates_not_actionable'], verdict['pin_updates'])
+        self.assertTrue(any('PIN_UPDATE_REQUEST' in line for line in verdict['does_not_prove']))
+
+    def test_the_window_of_the_wolfi_index_is_declared_in_the_record_and_in_what_a_no_change_proves(self):
+        ev, row = self.unit()
+        self.assertEqual(row['decision'], 'NO_CHANGE')
+        self.assertEqual(row['necessity']['index_window_days'], schedule.necessity.INDEX_MAX_AGE_DAYS)
+        self.assertEqual({item['max_age_days'] for item in row['necessity']['wolfi']['reads']}, {schedule.necessity.INDEX_MAX_AGE_DAYS})
+        days = str(schedule.necessity.INDEX_MAX_AGE_DAYS)
+        self.assertTrue(any(f'at most {days} days old' in line and 'is not seen' in line for line in row['proves']))
+        self.assertEqual(schedule.INDEX_WINDOW_DAYS, schedule.necessity.INDEX_MAX_AGE_DAYS)
+
+    def test_the_record_registers_that_the_dotnet_signature_is_not_verified_before_the_218_acts_on_it(self):
+        self.assertTrue(any('.p7s' in line and 'DigiCert' in line and '#218' in line for line in schedule.DOES_NOT_PROVE))
+        self.assertTrue(any('.p7s' in line for line in schedule.NOT_VERIFIED))
+        _, row = self.unit()
+        self.assertTrue(any('.p7s' in line for line in row['does_not_prove']))
 
     def test_two_dotnet_channels_that_disagree_or_a_channel_that_is_lost_are_a_hold(self):
         source = Source()

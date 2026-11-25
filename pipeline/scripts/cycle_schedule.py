@@ -302,21 +302,28 @@ VERDICT_DOES_NOT_PROVE = (
     'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
     'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
     'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
+    'a unit whose row says action PIN_UPDATE_REQUEST (the vendor is ahead of the pin of its route) is not in eligible and needs no cycle: it '
+    'is listed in pin_updates with a key that has no window, and the request to move the pin is not an authorization to move it (the '
+    'mechanical update and its gates decide); a unit that needs a cycle and also a pin update is in both lists',
     'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
     'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
     'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
+INDEX_WINDOW_DAYS = necessity.INDEX_MAX_AGE_DAYS
 # What the second source (``cycle_necessity``) adds to a NO_CHANGE: the official sources were read and say nothing is newer.
 PROVES_SECOND_SOURCE = (
     'every Wolfi package of the SBOMs of the last COMPLETE build has no newer version in the signed index of packages.wolfi.dev '
-    '(x86_64 and aarch64), read now',
+    '(x86_64 and aarch64), read now, from an index whose newest package is at most ' + str(INDEX_WINDOW_DAYS) + ' days old (the index '
+    'may be that old: a package Wolfi published after it was last built is not seen)',
     'the Factory packages of a route have no newer version of their pinned line in the official release data of their vendor, read now')
 DOES_NOT_PROVE = (
     'a Wolfi package that is not in the SBOMs of the last COMPLETE build (a new dependency of a package) and an upstream line other than '
     'the pinned one: only what the baseline resolved is compared with the officials',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
-    'the support and lifecycle sources')
+    'the support and lifecycle sources',
+    'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
+    'official channels agree on the version, not on signed bytes. Requirement before the mechanical update (#218) acts on .NET')
 NOT_VERIFIED = DOES_NOT_PROVE + (
     'that the evidence of a route origin is true: the evaluator checks its form, its binding to the unit, the sha256 of the trust anchors '
     'and the consistency of what the checkout pins for the route (state FORM_AND_LOCAL_LINKS), not the signature of the vendor manifest, '
@@ -858,6 +865,12 @@ def window_of(now, seconds):
     return _stamp(start), start
 
 
+def pin_update_key(unit, pins):
+    """The key of one request to move the pin of a route: the unit and what the vendor offers over each pin. No window: the same offer
+    is the same request until the pin moves, however many evaluations see it."""
+    return facts.fingerprint({'unit': unit, 'pin_update': sorted((item['package'], item['available']) for item in pins)})
+
+
 def dedup_key(unit, basis, window):
     """The key of one cycle: one unit, one version (the hash of the basis it is built from) and one window."""
     return facts.fingerprint({'unit': unit, 'version': facts.fingerprint(basis), 'window': window})
@@ -942,7 +955,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -1370,7 +1383,8 @@ class Evaluation:
         except necessity.Unread as unread:
             raise Stop(unread.code, **unread.data) from unread
         reasons = wolfi['reasons'] + (['UPSTREAM_CHANGED'] if any(item['newer'] for item in upstream) else [])
-        return {'baseline_sbom': sbom, 'wolfi': wolfi, 'upstream': upstream, 'reasons': reasons}
+        return {'baseline_sbom': sbom, 'wolfi': wolfi, 'upstream': upstream, 'reasons': reasons,
+                'index_window_days': necessity.INDEX_MAX_AGE_DAYS}
 
     # -- the decision of one unit
     def decide(self, unit):
@@ -1456,7 +1470,16 @@ class Evaluation:
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
-                   version=version, window=self.window)
+                   version=version, window=self.window, action='CYCLE', pin_update=None)
+        newer = [item for item in (second or {}).get('upstream', []) if item['newer']]
+        if newer:
+            # The vendor is ahead of the pin of the recipe. A cycle does not move a pin (the recipe is not edited by it), so a cycle alone
+            # would rebuild the same pin every window: the request to move the pin has its own key, with no window and no basis, and it is
+            # the same request until the pin moves.
+            pins = [{'package': item['package'], 'pinned': item['pinned'], 'available': item['available']} for item in newer]
+            row['pin_update'] = {'packages': pins, 'dedup_key': pin_update_key(unit, pins)}
+            if changed == ['UPSTREAM_CHANGED']:
+                row.update(action='PIN_UPDATE_REQUEST', dedup_key=row['pin_update']['dedup_key'], window=None)
         return row
 
     # -- the approved origins and their evidence
@@ -1617,7 +1640,9 @@ class Evaluation:
         counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
         failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
         failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
-        eligible = [unit['unit'] for unit in units if unit['decision'] == 'ELIGIBLE']
+        ready = [unit for unit in units if unit['decision'] == 'ELIGIBLE']
+        eligible = [unit['unit'] for unit in ready if unit.get('action', 'CYCLE') == 'CYCLE']
+        pin_updates = [{'unit': unit['unit'], 'action': unit['action'], **unit['pin_update']} for unit in ready if unit.get('pin_update')]
         deferred = [{'unit': unit['unit'], 'code': unit['code'], **{name: unit['data'][name] for name in ('run', 'age_minutes')
                                                                   if name in unit.get('data', {})}}
                     for unit in units if unit['decision'] == 'DEFERRED']
@@ -1642,7 +1667,7 @@ class Evaluation:
             indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
         if indeterminate:
             decision = 'HOLD'
-        elif eligible:
+        elif ready:
             decision = 'ELIGIBLE'
         elif deferred:
             decision = 'DEFERRED'
@@ -1653,7 +1678,8 @@ class Evaluation:
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
                  if unit.get('baseline_aging')]
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
-                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'deferred': deferred,
+                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
+                'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
                 'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,

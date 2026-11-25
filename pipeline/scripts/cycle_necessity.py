@@ -230,7 +230,7 @@ def read_index(raw, key_text, arch, now):
     if age < -DAY_SECONDS or age > INDEX_MAX_AGE_DAYS * DAY_SECONDS:
         raise unread('the newest package of the index is too old (or in the future): a replayed index is not a source',
                      newest_package_built_at=_stamp(newest), max_age_days=INDEX_MAX_AGE_DAYS)
-    return versions, {'arch': arch, 'packages': count, 'newest_package_built_at': _stamp(newest),
+    return versions, {'arch': arch, 'packages': count, 'newest_package_built_at': _stamp(newest), 'max_age_days': INDEX_MAX_AGE_DAYS,
                       'signature': 'VERIFIED', 'key_name': verdict['key_name'], 'key_sha256': hashlib.sha256(key_text.encode()).hexdigest()}
 
 
