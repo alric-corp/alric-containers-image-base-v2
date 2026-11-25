@@ -1,0 +1,271 @@
+"""Contract of the protected identity gate (#234, D60 5): the workflow, the script and the CODEOWNERS.
+
+The workflow runs on ``pull_request_target``: its definition comes from the default branch and its token and
+cache belong to the base, so it must never execute code of the pull request. This test pins, on the text:
+
+- the one trigger, the minimal permissions, no secret, no cache, no artifact, no cloud token;
+- one ``actions/checkout`` and it checks out the BASE: no ``ref``, no ``repository``, no credentials kept;
+- no reference to the head of the pull request anywhere (``head_ref``, ``pull_request.head``, ``refs/pull/``);
+- one ``run`` step, a single command, no interpolation, the interpreter by the absolute path of setup-python
+  with ``-I -B``, and a script of the checkout of the base;
+- the gate's own check name is not the name of any job or step, in this workflow or in any other;
+- every action pinned by a full commit SHA;
+- the CODEOWNERS covers exactly the protected paths of the script;
+- the script uses no shell, no ``eval``, no ``exec``, no ``os.system`` and puts nothing on ``sys.path``.
+
+The workflow text is read with a line reader (the YAML subset of the other contract tests has no lists).
+Each rule has a mutant of the text that the check must refuse. No network.
+"""
+import importlib.util
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / '.github' / 'workflows' / 'identity-gate.yml'
+SCRIPT = ROOT / 'pipeline' / 'scripts' / 'identity_gate.py'
+CODEOWNERS = ROOT / '.github' / 'CODEOWNERS'
+PIN = re.compile(r'^[\w.-]+/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}$')
+EXPECTED_RUN = '"$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"'
+
+
+def _gate():
+    spec = importlib.util.spec_from_file_location('identity_gate_contract', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = _gate()
+
+
+def code_lines(text):
+    return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+
+
+def steps(text):
+    """The steps of the single job, each as the list of its lines."""
+    lines = code_lines(text)
+    start = next(i for i, line in enumerate(lines) if line == '    steps:') + 1
+    out, current = [], None
+    for line in lines[start:]:
+        if line.startswith('      - '):
+            current = [line]
+            out.append(current)
+        elif current is not None:
+            current.append(line)
+    return out
+
+
+def violations(text):
+    problems = []
+    lines = code_lines(text)
+    body = '\n'.join(lines)
+    if lines.count('on:') != 1 or not re.search(r'(?m)^on:\n  pull_request_target:\n    branches: \[develop\]\n'
+                                                r'    types: \[opened, reopened, synchronize, ready_for_review\]\n', body + '\n'):
+        problems.append('the trigger is not exactly pull_request_target on develop with the four types')
+    other = re.findall(r'(?m)^  (\w+):', body.split('permissions:')[0])
+    if other != ['pull_request_target']:
+        problems.append(f'other triggers: {other}')
+    perms = re.search(r'(?m)^permissions:\n((?:  [\w-]+: \w+\n)+)', body + '\n')
+    if perms is None or perms.group(1) != '  contents: read\n  pull-requests: read\n  checks: write\n':
+        problems.append('top-level permissions are not exactly contents read, pull-requests read, checks write')
+    if len(re.findall(r'(?m)^\s+permissions:', body)) != 0 or len(re.findall(r'(?m)^permissions:', body)) != 1:
+        problems.append('permissions are set in more than one place')
+    for pattern, what in ((r'secrets', 'secrets'), (r'actions/cache', 'a cache'), (r'(?m)^\s+cache(-dependency-path)?:', 'a cache key'),
+                          (r'id-token', 'an id-token'), (r'write-all', 'write-all'), (r'upload-artifact|download-artifact', 'an artifact'),
+                          (r'role-to-assume|AWS_|configure-aws-credentials', 'a cloud credential'),
+                          (r'(?i)head_ref|pull_request\.head|head\.sha|head\.ref|refs/pull/|head\.repo', 'the head of the pull request'),
+                          (r'python-version-file|pip-version|requirements', 'a file of the pull request read by setup'),
+                          (r'(?i)continue-on-error|^\s+if:', 'a condition on a step')):
+        if re.search(pattern, body, re.M):
+            problems.append(f'uses {what}')
+    for match in re.findall(r'\$\{\{\s*([^}]*?)\s*\}\}', body):
+        if match not in ('github.event.pull_request.number', 'github.token', 'steps.setup-python.outputs.python-path'):
+            problems.append(f'expression not allowed: {match}')
+    for line in lines:
+        used = re.match(r'\s+uses: (\S+)', line)
+        if used and not PIN.match(used.group(1)):
+            problems.append(f'action not pinned by a full SHA: {used.group(1)}')
+    all_steps = steps(text)
+    checkout = [block for block in all_steps if any('actions/checkout@' in line for line in block)]
+    if len(checkout) != 1:
+        problems.append('there must be exactly one checkout')
+    else:
+        block = '\n'.join(checkout[0])
+        if re.search(r'(?m)^\s+(ref|repository|token|ssh-key|path|submodules|lfs|sparse-checkout):', block):
+            problems.append('the checkout names a ref, a repository, a token or something else than the base')
+        if 'persist-credentials: false' not in block:
+            problems.append('the checkout keeps credentials')
+    setups = [block for block in all_steps if any('actions/setup-python@' in line for line in block)]
+    if len(setups) != 1 or "python-version: '3.15'" not in '\n'.join(setups[0]) or '        id: setup-python' not in setups[0]:
+        problems.append('setup-python is not one step with id setup-python and python-version 3.15')
+    runs = [block for block in all_steps if any(re.match(r'\s+run:', line) for line in block)]
+    if len(runs) != 1:
+        problems.append('there must be exactly one run step')
+    else:
+        block = runs[0]
+        command = [line.strip() for line in block[block.index(next(l for l in block if l.strip() == 'run: |')) + 1:]]
+        if command != [EXPECTED_RUN]:
+            problems.append(f'the command is not exactly the base script by the absolute interpreter: {command}')
+        env = dict(re.findall(r'(?m)^\s{10}(\w+): (.+)$', '\n'.join(block)))
+        if env != {'GATE_TOKEN': '${{ github.token }}', 'GATE_PYTHON': '${{ steps.setup-python.outputs.python-path }}'}:
+            problems.append(f'the environment of the run step is not exactly the token and the interpreter: {env}')
+    if not re.search(r'(?m)^concurrency:\n  group: identity-gate-\$\{\{ github\.event\.pull_request\.number \}\}\n  cancel-in-progress: true\n', body + '\n'):
+        problems.append('the concurrency is not per pull request with cancel-in-progress')
+    names = re.findall(r'(?m)^\s+name: (.+)$', body)
+    if any(item.strip() == gate.CHECK_NAME for item in names):
+        problems.append('a job or step is named like the check of the gate')
+    return problems
+
+
+class TheWorkflow(unittest.TestCase):
+    TEXT = WORKFLOW.read_text(encoding='utf-8')
+
+    def test_the_real_workflow_satisfies_the_contract(self):
+        self.assertEqual(violations(self.TEXT), [])
+
+    def test_the_steps_are_the_three_expected(self):
+        names = [re.match(r'      - name: (.+)', block[0]).group(1) for block in steps(self.TEXT)]
+        self.assertEqual(names, ['Check out the BASE branch (never the head of the pull request)', 'Set up Python 3.15',
+                                 'Judge the pull request as data with the code of the base'])
+
+    def mutate(self, old, new, count=1):
+        self.assertEqual(self.TEXT.count(old), count, old)
+        return violations(self.TEXT.replace(old, new))
+
+    def test_each_rule_has_a_mutant_that_is_refused(self):
+        cases = (
+            ('    branches: [develop]\n', '    branches: [develop, main]\n', 'trigger'),
+            ('on:\n  pull_request_target:\n', 'on:\n  pull_request:\n', 'trigger'),
+            ('on:\n  pull_request_target:\n', 'on:\n  workflow_dispatch:\n  pull_request_target:\n', 'other triggers'),
+            ('  checks: write\n', '  checks: write\n  statuses: write\n', 'permissions'),
+            ('  pull-requests: read\n', '  pull-requests: write\n', 'permissions'),
+            ('  contents: read\n', '  contents: write\n', 'permissions'),
+            ('  contents: read\n  pull-requests: read\n  checks: write\n', '  contents: read\n  pull-requests: read\n  checks: write\n  id-token: write\n', 'permissions'),
+            ('jobs:\n  gate:\n', 'jobs:\n  gate:\n    permissions:\n      contents: write\n', 'more than one place'),
+            ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n', 'secrets'),
+            ('          fetch-depth: 1\n', '          fetch-depth: 1\n          ref: ${{ github.head_ref }}\n', 'head'),
+            ('          fetch-depth: 1\n', '          fetch-depth: 1\n          ref: refs/pull/7/head\n', 'refs/pull/'),
+            ('          fetch-depth: 1\n', '          fetch-depth: 1\n          repository: other/repo\n', 'repository'),
+            ('          persist-credentials: false\n', '          persist-credentials: true\n', 'credentials'),
+            ('          python-version: \'3.15\'\n', '          python-version: \'3.15\'\n          cache: pip\n', 'cache'),
+            ('          python-version: \'3.15\'\n', '          python-version-file: .python-version\n', 'setup'),
+            ('        id: setup-python\n', '', 'id setup-python'),
+            ('"$GATE_PYTHON" -I -B', '"$GATE_PYTHON" -B', 'command'),
+            ('"$GATE_PYTHON" -I -B', 'python -I -B', 'command'),
+            ('"$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"', '"$RUNNER_TEMP/pr/pipeline/scripts/identity_gate.py"', 'command'),
+            ('          "$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"\n',
+             '          "$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"\n          python pr/run.py\n', 'command'),
+            ('          GATE_PYTHON: ${{ steps.setup-python.outputs.python-path }}\n',
+             '          GATE_PYTHON: ${{ steps.setup-python.outputs.python-path }}\n          EXTRA: ${{ github.event.pull_request.title }}\n', 'expression'),
+            ('      - name: Set up Python 3.15\n', '      - name: Cache\n        uses: actions/cache@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          path: x\n\n      - name: Set up Python 3.15\n', 'cache'),
+            ('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'actions/checkout@v4', 'pinned'),
+            ('actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'actions/setup-python@6d4fd22', 'pinned'),
+            ('  cancel-in-progress: true\n', '  cancel-in-progress: false\n', 'concurrency'),
+            ('identity-gate-${{ github.event.pull_request.number }}', 'identity-gate', 'concurrency'),
+            ('    name: Identity gate runner\n', '    name: identity-gate\n', 'named like'),
+            ('      - name: Set up Python 3.15\n', '      - name: identity-gate\n        if: always()\n        run: echo hi\n\n      - name: Set up Python 3.15\n', 'condition'),
+            ('    timeout-minutes: 10\n', '    timeout-minutes: 10\n    continue-on-error: true\n', 'condition'),
+            ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ github.token }}\n          AWS_ROLE_ARN: x\n', 'credential'),
+            ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ github.token }}\n          HEAD: ${{ github.event.pull_request.head.sha }}\n', 'head'),
+        )
+        for old, new, label in cases:
+            found = self.mutate(old, new)
+            self.assertTrue(found, (label, old, new))
+
+    def test_no_other_workflow_names_a_job_or_step_like_the_check_of_the_gate(self):
+        for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
+            if path.name == 'identity-gate.yml':
+                continue
+            for line in path.read_text(encoding='utf-8').splitlines():
+                self.assertNotEqual(re.sub(r'^\s*(-\s+)?name:\s*', '', line).strip().strip('\'"'), gate.CHECK_NAME if 'name:' in line else None,
+                                    f'{path.name}: {line}')
+
+    def test_the_gate_is_the_only_pull_request_target_workflow_and_the_only_one_with_checks_write(self):
+        for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
+            text = path.read_text(encoding='utf-8')
+            if path.name == 'identity-gate.yml':
+                continue
+            self.assertNotIn('pull_request_target', '\n'.join(code_lines(text)), path.name)
+            self.assertNotRegex('\n'.join(code_lines(text)), r'checks:\s*write', path.name)
+
+
+class TheScript(unittest.TestCase):
+    TEXT = SCRIPT.read_text(encoding='utf-8')
+
+    def test_no_shell_no_eval_no_exec_and_nothing_on_the_path(self):
+        code = '\n'.join(code_lines(self.TEXT))
+        for pattern in (r'shell\s*=\s*True', r'\beval\(', r'\bexec\(', r'os\.system', r'os\.popen', r'sys\.path', r'importlib', r'__import__',
+                        r'pickle', r'import yaml', r'yaml\.', r'runpy', r'(?<!re\.)\bcompile\('):
+            self.assertIsNone(re.search(pattern, code), pattern)
+
+    def test_every_subprocess_takes_a_list_not_a_string(self):
+        for match in re.finditer(r'subprocess\.run\(\s*([^,\s][^,]*)', self.TEXT):
+            self.assertTrue(match.group(1).startswith(('command', "['git'", '[python', '[')), match.group(1))
+
+    def test_the_token_is_not_put_in_the_environment_of_a_child_process(self):
+        self.assertNotIn("'GATE_TOKEN'", self.TEXT.split('def main')[0])
+        for match in re.finditer(r'env=\{[^}]*\}', self.TEXT):
+            self.assertNotIn('token', match.group(0).lower())
+
+    def test_the_check_is_written_on_the_head_sha_of_the_event_and_nowhere_else(self):
+        self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 2)
+        for match in re.finditer(r'api\.create_check\(([^,]+),', self.TEXT):
+            self.assertEqual(match.group(1), "event['head_sha']")
+        self.assertNotIn('base_sha', ''.join(re.findall(r'create_check\([^)]*\)', self.TEXT)))
+
+    def test_the_check_name_is_the_one_of_the_settings(self):
+        self.assertEqual(gate.CHECK_NAME, 'identity-gate')
+        text = (ROOT / 'docs' / 'engineering' / 'gate-protegido-identidade-d60.md').read_text(encoding='utf-8')
+        self.assertIn('**`identity-gate`**', text)
+
+
+class TheCodeowners(unittest.TestCase):
+    TEXT = CODEOWNERS.read_text(encoding='utf-8')
+
+    def patterns(self):
+        rows = [line.split() for line in code_lines(self.TEXT)]
+        self.assertTrue(all(len(row) == 2 and row[1].startswith('@') for row in rows), rows)
+        return [row[0] for row in rows]
+
+    def test_the_codeowners_covers_exactly_the_protected_paths_of_the_gate(self):
+        expected = {'/' + item.rstrip('/') + ('/' if item.endswith('/') else '') for item in gate.PROTECTED_FILES + gate.PROTECTED_PREFIXES}
+        expected = {item + '*' if item.endswith('_') else item for item in expected}
+        self.assertEqual(set(self.patterns()), expected)
+
+    def test_every_protected_path_matches_some_pattern_and_nothing_else_does(self):
+        patterns = self.patterns()
+
+        def matches(path):
+            for pattern in patterns:
+                rule = pattern.lstrip('/')
+                if rule.endswith('/') and path.startswith(rule):
+                    return True
+                if rule.endswith('*') and path.startswith(rule[:-1]):
+                    return True
+                if path == rule:
+                    return True
+            return False
+        for path in ('.github/workflows/ci.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json', 'policies/p.json',
+                     'pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/identity_gate.py',
+                     'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
+            self.assertTrue(matches(path) and gate.is_protected(path), path)
+        for path in ('docs/a.md', 'pipeline/scripts/other.py', '.github/artifact-retention.json', 'build_tests/test_other.py'):
+            self.assertFalse(matches(path) or gate.is_protected(path), path)
+
+    def test_the_file_says_it_has_no_effect_by_itself(self):
+        self.assertIn('NO EFFECT BY ITSELF', self.TEXT)
+        self.assertIn('Require review from Code', self.TEXT)
+
+    def test_every_real_protected_file_on_disk_is_covered(self):
+        for folder in ('.github/workflows', 'pipeline/identity', 'policies'):
+            for path in (ROOT / folder).rglob('*'):
+                if path.is_file():
+                    self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()), path)
+        for path in list((ROOT / 'build_tests').glob('test_identity_*.py')) + list((ROOT / 'tests' / 'contracts').glob('test_identity_*.py')):
+            self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()), path)
+
+
+if __name__ == '__main__':
+    unittest.main()
