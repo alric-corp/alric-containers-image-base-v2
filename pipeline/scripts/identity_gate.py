@@ -46,21 +46,25 @@ SERVER_URL = 'https://github.com'
 DEFAULT_BRANCH = 'develop'
 # What the PR may not change without the review of a code owner (S2 of the design document): the definition of the
 # trust (verifier, gate, matrix, workflows, local actions, trust policies, CODEOWNERS, the tests that pin them) and
-# what the PRIVILEGED workflows (the ones with an OIDC token) run or install from the repository: the scripts they
-# call, the pinned requirements and the pinned versions of tools. The same list is in .github/CODEOWNERS and a
-# contract test equates them and recomputes the privileged part from the workflows. src/distroless_factory is
-# NOT protected (it would put almost every PR under a code owner): a declared limit.
-PROTECTED_PREFIXES = ('.github/workflows/', '.github/actions/', 'pipeline/identity/', 'pipeline/requirements/',
-                      'policies/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
-PROTECTED_FILES = (
-    '.github/CODEOWNERS', 'pipeline/melange/melange-version.txt', 'pipeline/reports-version.txt',
-    'pipeline/scripts/approval_evidence_dev.py', 'pipeline/scripts/aws_readonly_proof.py', 'pipeline/scripts/build_provenance.py',
-    'pipeline/scripts/catalog_unit.py', 'pipeline/scripts/consumer_smoke_dev.py', 'pipeline/scripts/cycle_observer.py',
-    'pipeline/scripts/dotnet_gate.py', 'pipeline/scripts/health_collect_guard.py',
-    'pipeline/scripts/health_collect_sources.py', 'pipeline/scripts/identity_gate.py',
-    'pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/independent_read_dev.py',
-    'pipeline/scripts/inspect_dev_checks.py', 'pipeline/scripts/node_gate.py', 'pipeline/scripts/prefetch_candidate.py',
-    'pipeline/scripts/sign_selection.py', 'pipeline/scripts/window_attestation.py')
+# what the PRIVILEGED workflows (the ones with an OIDC token) execute or read from the repository: every script of
+# pipeline/scripts (they import each other), the pinned requirements, the recipes, the frameworks and the pinned
+# releases the build reads, the hosted conformance tests and the consumer smoke they run with the role, the tools
+# packages and the reference model the scripts import, and the two data documents the cycle reads (the structural
+# schedule and the reevaluation requests). The same list is in .github/CODEOWNERS and a contract test equates them
+# and recomputes the privileged part from the workflows (relative paths, working directories and the closure of the
+# imports of the scripts). src/distroless_factory and the contract of CL-09 that promote-dev only hashes are NOT
+# protected (it would put almost every PR under a code owner): declared limits (design document, section 7).
+PROTECTED_PREFIXES = (
+    '.github/workflows/', '.github/actions/', 'pipeline/identity/', 'pipeline/requirements/', 'pipeline/scripts/',
+    'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
+    'pipeline/upload-sbom/', 'policies/', 'hosted/', 'tools/smoke/', 'tools/catalog_support/', 'tools/wolfi_monitor/',
+    'tests/reference_ecr/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
+PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
+                   'pipeline/reevaluation.json')
+# The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
+# are the expansion of the ``paths`` of pipeline/mechanical-update/D19.json per unit (a contract test equates them) and
+# are covered by the mechanical contract of #218 (allowlist, generator, downstream trust binding), not by a code owner.
+MECHANICAL_PATHS = ('pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-nodejs-24.yaml')
 # A symlink whose FIRST component is one of these is refused (the verifier reads there, a link would point out of the
 # data), and so is a symlink that IS one of these names.
 GUARDED_FIRST = ('.github', 'pipeline', 'policies')
@@ -193,7 +197,7 @@ def check_read_set(chosen):
 # ------------------------------------------------------------------------------------------------- protected paths
 
 def is_protected(path):
-    return path in PROTECTED_FILES or path.startswith(PROTECTED_PREFIXES)
+    return path not in MECHANICAL_PATHS and (path in PROTECTED_FILES or path.startswith(PROTECTED_PREFIXES))
 
 
 def protected_touched(files):
@@ -298,6 +302,17 @@ def run_verifier(python, base_dir, data_dir):
 
 # ----------------------------------------------------------------------------------------------------------- API
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The token is sent to the API host and nowhere else: a redirect is an error, not a second request that would carry
+    the Authorization header along (urllib copies the headers when it follows one)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
 class HttpApi:
     """The GitHub REST API of the repository, with the token of the run. ``base`` must be https."""
 
@@ -312,7 +327,7 @@ class HttpApi:
                                          headers={'Authorization': f'Bearer {self.token}', 'Accept': 'application/vnd.github+json',
                                                   'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json'})
         try:
-            with urllib.request.urlopen(request, timeout=30) as answer:
+            with _OPENER.open(request, timeout=30) as answer:
                 return json.loads(answer.read().decode('utf-8'))
         except (urllib.error.URLError, ValueError) as error:
             raise GateError(f'API {method} {path.split("?")[0]} failed: {type(error).__name__}') from None

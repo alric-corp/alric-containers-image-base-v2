@@ -9,31 +9,32 @@
 # contract test equates the two and recomputes the scripts the privileged workflows call.
 #
 # Order matters: the last matching pattern takes precedence. Every owner is a team, never an individual login.
+# The lines at the end WITHOUT an owner are the exact files of the mechanical update (D19, #218): inside the protected
+# directories, a later pattern with no owner leaves the file without a code owner, and the mechanical contract
+# (allowlist, generator, downstream trust binding) is what covers them (design document, sections 3.2 and 7).
 
 /.github/workflows/                          @alric-corp/factory-code-owners
 /.github/actions/                            @alric-corp/factory-code-owners
 /pipeline/identity/                          @alric-corp/factory-code-owners
 /pipeline/requirements/                      @alric-corp/factory-code-owners
+/pipeline/scripts/                           @alric-corp/factory-code-owners
+/pipeline/melange/                           @alric-corp/factory-code-owners
+/pipeline/frameworks/                        @alric-corp/factory-code-owners
+/pipeline/release/                           @alric-corp/factory-code-owners
+/pipeline/reports/                           @alric-corp/factory-code-owners
+/pipeline/upload-layouts/                    @alric-corp/factory-code-owners
+/pipeline/upload-sbom/                       @alric-corp/factory-code-owners
 /policies/                                   @alric-corp/factory-code-owners
+/hosted/                                     @alric-corp/factory-code-owners
+/tools/smoke/                                @alric-corp/factory-code-owners
+/tools/catalog_support/                      @alric-corp/factory-code-owners
+/tools/wolfi_monitor/                        @alric-corp/factory-code-owners
+/tests/reference_ecr/                        @alric-corp/factory-code-owners
 /build_tests/test_identity_*                 @alric-corp/factory-code-owners
 /tests/contracts/test_identity_*             @alric-corp/factory-code-owners
 /.github/CODEOWNERS                          @alric-corp/factory-code-owners
-/pipeline/melange/melange-version.txt        @alric-corp/factory-code-owners
 /pipeline/reports-version.txt                @alric-corp/factory-code-owners
-/pipeline/scripts/approval_evidence_dev.py   @alric-corp/factory-code-owners
-/pipeline/scripts/aws_readonly_proof.py      @alric-corp/factory-code-owners
-/pipeline/scripts/build_provenance.py        @alric-corp/factory-code-owners
-/pipeline/scripts/catalog_unit.py            @alric-corp/factory-code-owners
-/pipeline/scripts/consumer_smoke_dev.py      @alric-corp/factory-code-owners
-/pipeline/scripts/cycle_observer.py          @alric-corp/factory-code-owners
-/pipeline/scripts/dotnet_gate.py             @alric-corp/factory-code-owners
-/pipeline/scripts/health_collect_guard.py    @alric-corp/factory-code-owners
-/pipeline/scripts/health_collect_sources.py  @alric-corp/factory-code-owners
-/pipeline/scripts/identity_gate.py           @alric-corp/factory-code-owners
-/pipeline/scripts/identity_policy_check.py   @alric-corp/factory-code-owners
-/pipeline/scripts/independent_read_dev.py    @alric-corp/factory-code-owners
-/pipeline/scripts/inspect_dev_checks.py      @alric-corp/factory-code-owners
-/pipeline/scripts/node_gate.py               @alric-corp/factory-code-owners
-/pipeline/scripts/prefetch_candidate.py      @alric-corp/factory-code-owners
-/pipeline/scripts/sign_selection.py          @alric-corp/factory-code-owners
-/pipeline/scripts/window_attestation.py      @alric-corp/factory-code-owners
+/pipeline/cycle-schedule-structural.json     @alric-corp/factory-code-owners
+/pipeline/reevaluation.json                  @alric-corp/factory-code-owners
+/pipeline/melange/image-base-nodejs-22.yaml
+/pipeline/melange/image-base-nodejs-24.yaml

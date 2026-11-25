@@ -16,11 +16,13 @@ cache belong to the base, so it must never execute code of the pull request. Thi
 The workflow text is read with a line reader (the YAML subset of the other contract tests has no lists).
 Each rule has a mutant of the text that the check must refuse. No network.
 """
+import ast
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -268,60 +270,226 @@ class TheScript(unittest.TestCase):
         self.assertIn('**`identity-gate`**', text)
 
 
+D19 = ROOT / 'pipeline' / 'mechanical-update' / 'D19.json'
+# Read by a privileged workflow (or by a script it runs) and NOT protected, on purpose and declared in the design document
+# (section 7): the contract of CL-09 that promote-dev only hashes into a record, and the package the scripts import.
+DECLARED_UNPROTECTED = ('src/distroless_factory/', 'docs/engineering/contrato-composicao-cli-cl-09.md')
+_PATH = re.compile(r'[A-Za-z0-9_.][A-Za-z0-9_./-]*')
+
+
+def exact(root, relative):
+    """The path exists with exactly this case (the test also runs on a case-insensitive file system)."""
+    current = root
+    for part in Path(relative).parts:
+        if part not in {item.name for item in current.iterdir()}:
+            return False
+        current = current / part
+    return True
+
+
+def referenced(text, root):
+    """What a workflow names of the repository: every path-like word, as written, from the working directories it sets
+    (relative paths) and as a module (``python -m hosted.x.y``). Directories are expanded to their files."""
+    text = '\n'.join(code_lines(text)).replace('${{ github.workspace }}/', '').replace('$GITHUB_WORKSPACE/', '')
+    directories = [''] + [item.strip('\'"') for item in re.findall(r'working-directory:\s*(\S+)', text)
+                          if re.fullmatch(r'[\w./-]+', item.strip('\'"'))]
+    found = set()
+    for word in _PATH.findall(text):
+        word = word.strip('.,:;')
+        word = word[2:] if word.startswith('./') else word
+        if '/' not in word and '.' in word and (root / word.split('.')[0]).is_dir():
+            for size in range(word.count('.') + 1, 0, -1):
+                module = '/'.join(word.split('.')[:size])
+                if exact(root, module + '.py'):
+                    found.add(module + '.py')
+                    break
+                if size > 1 and exact(root, module):
+                    found.add(module)
+                    break
+        for directory in directories:
+            relative = (Path(directory) / word).as_posix()
+            if word and '..' not in relative and not relative.startswith('/') and '/' in relative and exact(root, relative):
+                found.add(relative)
+    files = set()
+    for item in found:
+        if (root / item).is_dir():
+            files |= {path.relative_to(root).as_posix() for path in (root / item).rglob('*')
+                      if path.is_file() and '__pycache__' not in path.parts}
+        else:
+            files.add(item)
+    return files
+
+
+def local_imports(root, relative):
+    """The repository files a script imports (``import``, ``from``, relative) and the repository paths among its string
+    constants (resolved from the repository, from ``pipeline`` and from its own folder: ``HERE.parent / 'release/x'``)."""
+    try:
+        tree = ast.parse((root / relative).read_text(encoding='utf-8'))
+    except (SyntaxError, UnicodeDecodeError, OSError):
+        return set()
+    out, package = set(), Path(relative).parent
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ''
+            if node.level:
+                anchor = package
+                for _ in range(node.level - 1):
+                    anchor = anchor.parent
+                base = '.'.join(filter(None, [*anchor.parts, base]))
+            names = [base] + [f'{base}.{alias.name}' for alias in node.names]
+        for name in names:
+            path = name.replace('.', '/')
+            for candidate in (f'{path}.py', f'{path}/__init__.py', f'src/{path}.py', f'src/{path}/__init__.py',
+                              f'{(package / path).as_posix()}.py'):
+                if exact(root, candidate) and (root / candidate).is_file():
+                    out.add(candidate)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r'[\w./-]{3,120}', node.value) \
+                and '/' in node.value.strip('/'):
+            for base in ('', 'pipeline', package.as_posix()):
+                candidate = (Path(base) / node.value.strip('/')).as_posix()
+                if exact(root, candidate):
+                    out |= {path.relative_to(root).as_posix() for path in ((root / candidate).rglob('*') if (root / candidate).is_dir()
+                                                                         else [root / candidate])
+                            if path.is_file() and '__pycache__' not in path.parts}
+    return out
+
+
+def closure(root, files):
+    """``files`` and everything the Python ones import or name (a path constant), transitively."""
+    seen, queue = set(files), [item for item in files if item.endswith('.py')]
+    while queue:
+        for item in local_imports(root, queue.pop()):
+            if item not in seen:
+                seen.add(item)
+                if item.endswith('.py'):
+                    queue.append(item)
+    return seen
+
+
+def privileged_files(root=ROOT):
+    matrix = json.loads((root / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
+    names = sorted(item['file'] for item in matrix['workflows'] if item['id_token'])
+    files = set()
+    for name in names:
+        files |= referenced((root / '.github' / 'workflows' / name).read_text(encoding='utf-8'), root)
+    return names, closure(root, files)
+
+
 class TheCodeowners(unittest.TestCase):
     TEXT = CODEOWNERS.read_text(encoding='utf-8')
 
-    def patterns(self):
+    def rows(self):
         rows = [line.split() for line in code_lines(self.TEXT)]
-        # every owner is a TEAM (@organization/team), never an individual login
-        self.assertTrue(all(len(row) == 2 and re.fullmatch(r'@[\w.-]+/[\w.-]+', row[1]) for row in rows), rows)
-        self.assertEqual(len({row[1] for row in rows}), 1)
-        return [row[0] for row in rows]
+        # an owner is a TEAM (@organization/team), never an individual login; a row with NO owner is the mechanical exception
+        self.assertTrue(all(len(row) == 1 or (len(row) == 2 and re.fullmatch(r'@[\w.-]+/[\w.-]+', row[1])) for row in rows), rows)
+        self.assertEqual(len({row[1] for row in rows if len(row) == 2}), 1)
+        return rows
+
+    def patterns(self):
+        return [row[0] for row in self.rows() if len(row) == 2]
 
     def test_the_codeowners_covers_exactly_the_protected_paths_of_the_gate(self):
         expected = {'/' + item.rstrip('/') + ('/' if item.endswith('/') else '') for item in gate.PROTECTED_FILES + gate.PROTECTED_PREFIXES}
         expected = {item + '*' if item.endswith('_') else item for item in expected}
         self.assertEqual(set(self.patterns()), expected)
 
-    def test_every_protected_path_matches_some_pattern_and_nothing_else_does(self):
-        patterns = self.patterns()
+    def test_the_rows_without_an_owner_are_exactly_the_mechanical_paths_and_come_last(self):
+        rows = self.rows()
+        ownerless = [row[0] for row in rows if len(row) == 1]
+        self.assertEqual(ownerless, ['/' + item for item in gate.MECHANICAL_PATHS])
+        self.assertTrue(all(len(row) == 1 for row in rows[len(rows) - len(ownerless):]))          # the last match wins
 
-        def matches(path):
-            for pattern in patterns:
-                rule = pattern.lstrip('/')
-                if rule.endswith('/') and path.startswith(rule):
-                    return True
-                if rule.endswith('*') and path.startswith(rule[:-1]):
-                    return True
-                if path == rule:
-                    return True
-            return False
+    def owned(self, path):
+        """Whether the LAST matching row of the file gives it an owner (the rule of GitHub)."""
+        owner = False
+        for row in self.rows():
+            rule = row[0].lstrip('/')
+            if (rule.endswith('/') and path.startswith(rule)) or (rule.endswith('*') and path.startswith(rule[:-1])) or path == rule:
+                owner = len(row) == 2
+        return owner
+
+    def test_every_protected_path_matches_some_pattern_and_nothing_else_does(self):
         for path in ('.github/workflows/ci.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
                      'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
-                     'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py',
+                     'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py', 'pipeline/scripts/oci_artifact.py',
+                     'pipeline/scripts/anything_new.py', 'pipeline/melange/keys/k.rsa.pub', 'pipeline/melange/image-base-nodejs-26.yaml',
+                     'pipeline/melange/image-base-java-21.yaml', 'pipeline/frameworks/go1-26.yaml', 'pipeline/release/nodejs22/verify-release.sh',
+                     'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
+                     'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
-            self.assertTrue(matches(path) and gate.is_protected(path), path)
-        for path in ('docs/a.md', 'pipeline/scripts/other.py', '.github/artifact-retention.json', 'build_tests/test_other.py'):
-            self.assertFalse(matches(path) or gate.is_protected(path), path)
+            self.assertTrue(self.owned(path) and gate.is_protected(path), path)
+        for path in ('docs/a.md', '.github/artifact-retention.json', 'build_tests/test_other.py', 'src/a.py',
+                     'src/distroless_factory/lifecycle/model.py', 'tools/projects_sync/x.py', 'pipeline/hom/x.py',
+                     'pipeline/recipe_generator/cli.py', 'catalog/units/a.json'):
+            self.assertFalse(self.owned(path) or gate.is_protected(path), path)
 
     def test_the_file_says_it_has_no_effect_by_itself(self):
         self.assertIn('NO EFFECT BY ITSELF', self.TEXT)
         self.assertIn('Require review from Code', self.TEXT)
 
-    def test_what_the_privileged_workflows_run_or_install_from_the_repository_is_protected(self):
-        # Recomputed from the workflows with an OIDC token: a new script called by one of them that is not in the list
-        # makes this test fail.
-        matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
-        privileged = sorted(item['file'] for item in matrix['workflows'] if item['id_token'])
-        self.assertGreaterEqual(len(privileged), 13)
-        called = set()
-        for name in privileged:
-            text = '\n'.join(code_lines((ROOT / '.github' / 'workflows' / name).read_text(encoding='utf-8')))
-            called |= set(re.findall(r'pipeline/(?:scripts|requirements|melange)/[\w./-]+\.(?:py|txt|sh)|pipeline/[\w-]+-version\.txt', text))
-            called |= set(re.findall(r'\.github/actions/[\w./-]+', text))
-        self.assertGreaterEqual(len(called), 15)          # not vacuous
-        for path in sorted(called):
-            self.assertTrue(gate.is_protected(path), f'{path} is run or installed by a privileged workflow and is not protected')
+    def test_what_the_privileged_workflows_run_or_read_from_the_repository_is_protected_or_declared(self):
+        # Recomputed from the workflows with an OIDC token: the paths they name (relative ones too, with the working
+        # directory), the folders they read, and the closure of the imports and path constants of the scripts. A file that
+        # is none of protected, the D19 exception or declared (section 7) makes this test fail.
+        names, files = privileged_files()
+        self.assertGreaterEqual(len(names), 13)
+        self.assertGreaterEqual(len(files), 150)          # not vacuous
+        for must in ('pipeline/scripts/oci_artifact.py', 'pipeline/scripts/publish_ecr.py', 'pipeline/scripts/scan_counts.py',
+                     'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
+                     'hosted/ecr_model_conformance/oidc_token.py', 'tools/smoke/go1-26', 'pipeline/frameworks/go1-26.yaml',
+                     'pipeline/melange/image-base-ca-certificates.yaml', 'pipeline/release/nodejs22/verify-release.sh',
+                     'tools/catalog_support/schema.py', 'src/distroless_factory/cli.py'):
+            self.assertTrue(any(item == must or item.startswith(must.rstrip('/') + '/') for item in files), must)
+        for path in sorted(files):
+            self.assertTrue(gate.is_protected(path) or path in gate.MECHANICAL_PATHS or path.startswith(DECLARED_UNPROTECTED),
+                            f'{path} is run or read by a privileged workflow and is neither protected nor declared')
+
+    def test_the_recompute_resolves_relative_paths_with_the_working_directory_and_follows_imports(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for relative, body in (('pipeline/scripts/a.py', 'import b\nfrom c import d\nX = "release/x"\n'),
+                                   ('pipeline/scripts/b.py', ''), ('c/__init__.py', ''), ('c/d.py', 'from . import e\n'), ('c/e.py', ''),
+                                   ('pipeline/release/x/verify.sh', ''), ('hosted/m/run.py', ''), ('tools/smoke/t/main.go', ''),
+                                   ('pipeline/data/v.json', '')):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(body, encoding='utf-8')
+            workflow = ('jobs:\n  j:\n    steps:\n      - working-directory: pipeline\n        run: python3 scripts/a.py\n'
+                        '      - run: python3 -m hosted.m.run\n      - run: docker build tools/smoke/t\n'
+                        '      - run: echo "# not code"\n')
+            files = closure(root, referenced(workflow, root))
+            self.assertEqual(files, {'pipeline/scripts/a.py', 'pipeline/scripts/b.py', 'c/d.py', 'c/__init__.py', 'c/e.py',
+                                     'pipeline/release/x/verify.sh', 'hosted/m/run.py', 'tools/smoke/t/main.go'})
+            self.assertEqual(referenced('      - run: echo hi\n', root), set())
+
+    def test_the_mechanical_paths_are_exactly_the_expansion_of_the_d19_paths_and_are_not_protected(self):
+        # D60 5: the files the mechanical update rewrites (pipeline/mechanical-update/D19.json, ``paths`` per unit) are
+        # covered by the mechanical contract of #218, not by a code owner. If D19 gets another path, this fails: the new
+        # path must be looked at (is it executed with the role?) before it is added to MECHANICAL_PATHS.
+        document = json.loads(D19.read_text(encoding='utf-8'))
+        expanded = set()
+        for pattern, entry in document['paths'].items():
+            self.assertEqual(set(re.findall(r'\{(\w+)\}', pattern)), {'major'}, pattern)
+            expanded |= {pattern.replace('{major}', major) for major in entry['units'].values()}
+        self.assertEqual(sorted(expanded), sorted(gate.MECHANICAL_PATHS))
+        for path in expanded:
+            self.assertTrue((ROOT / path).is_file(), path)
+            self.assertFalse(gate.is_protected(path), path)
+            self.assertFalse(self.owned(path), path)
+            self.assertEqual(Path(path).suffix, '.yaml')        # a recipe (data), not a script
+            self.assertFalse(any(path.startswith(prefix) for prefix in document['forbidden_prefixes']), path)
+
+    def test_every_other_file_of_the_directories_the_privileged_workflows_read_is_protected(self):
+        names, files = privileged_files()
+        read_folders = {'/'.join(item.split('/')[:2]) for item in files if item.startswith(('pipeline/melange/', 'pipeline/frameworks/'))}
+        self.assertEqual(read_folders, {'pipeline/melange', 'pipeline/frameworks'})
+        for folder in sorted(read_folders):
+            for path in (ROOT / folder).rglob('*'):
+                relative = path.relative_to(ROOT).as_posix()
+                if path.is_file() and relative not in gate.MECHANICAL_PATHS:
+                    self.assertTrue(gate.is_protected(relative) and self.owned(relative), relative)
 
     def test_the_real_matrix_pins_the_real_gate_workflow_byte_for_byte(self):
         matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
@@ -330,10 +498,11 @@ class TheCodeowners(unittest.TestCase):
         self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
 
     def test_every_real_protected_file_on_disk_is_covered(self):
-        for folder in ('.github/workflows', 'pipeline/identity', 'pipeline/requirements', 'policies'):
+        for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):
             for path in (ROOT / folder).rglob('*'):
-                if path.is_file():
-                    self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()), path)
+                relative = path.relative_to(ROOT).as_posix()
+                if path.is_file() and '__pycache__' not in path.parts and relative not in gate.MECHANICAL_PATHS:
+                    self.assertTrue(gate.is_protected(relative) and self.owned(relative), path)
         for path in list((ROOT / 'build_tests').glob('test_identity_*.py')) + list((ROOT / 'tests' / 'contracts').glob('test_identity_*.py')):
             self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()), path)
 

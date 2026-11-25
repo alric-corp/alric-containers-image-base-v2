@@ -32,7 +32,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -416,13 +418,34 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
         for path in ('.github/workflows/x.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
                      'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
                      'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py',
-                     'pipeline/scripts/sign_selection.py', 'pipeline/melange/melange-version.txt', 'pipeline/reports-version.txt',
+                     'pipeline/scripts/sign_selection.py', 'pipeline/scripts/oci_artifact.py', 'pipeline/scripts/other.py',
+                     'pipeline/melange/melange-version.txt', 'pipeline/melange/keys/k.pub', 'pipeline/melange/image-base-nodejs-26.yaml',
+                     'pipeline/melange/image-base-java-21.yaml', 'pipeline/frameworks/go1-26.yaml', 'pipeline/release/nodejs24/x.json',
+                     'pipeline/reports/a.json', 'pipeline/upload-layouts/a', 'pipeline/upload-sbom/a', 'pipeline/reports-version.txt',
+                     'pipeline/cycle-schedule-structural.json', 'pipeline/reevaluation.json',
+                     'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
+                     'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
+                     'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
-        for path in ('docs/readme.md', 'pipeline/scripts/other.py', '.github/artifact-retention.json', 'src/a.py',
-                     'src/distroless_factory/lifecycle/model.py', 'build_tests/test_other.py', '.github/workflow/x.yml',
-                     'policies2/p.json', 'pipeline/release/nodejs24/x.json'):
+        for path in ('docs/readme.md', '.github/artifact-retention.json', 'src/a.py', 'src/distroless_factory/lifecycle/model.py',
+                     'build_tests/test_other.py', '.github/workflow/x.yml', 'policies2/p.json', 'tools/projects_sync/x.py',
+                     'pipeline/hom/x.py', 'pipeline/recipe_generator/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py'):
             self.assertFalse(gate.is_protected(path), path)
+
+    def test_the_mechanical_update_files_are_not_protected_but_the_rest_of_their_folder_is(self):
+        # D60 5: the exact files of the D19 mechanical update are covered by its own contract; nothing else of the folder is.
+        self.assertEqual(gate.MECHANICAL_PATHS, ('pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-nodejs-24.yaml'))
+        for path in gate.MECHANICAL_PATHS:
+            self.assertFalse(gate.is_protected(path), path)
+            self.assertEqual(gate.protected_touched([{'filename': path}]), [])
+        for path in ('pipeline/melange/image-base-nodejs-26.yaml', 'pipeline/melange/image-base-nodejs-22.yaml.bak',
+                     'pipeline/melange/keys/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-java-21.yaml',
+                     'pipeline/melange/certificates/anchors/a.pem', 'pipeline/melange/melange-version.txt'):
+            self.assertTrue(gate.is_protected(path), path)
+        # a rename out of the mechanical file or onto a protected name is still seen
+        self.assertEqual(gate.protected_touched([{'filename': 'pipeline/melange/image-base-nodejs-22.yaml',
+                                                  'previous_filename': 'pipeline/scripts/x.py'}]), ['pipeline/scripts/x.py'])
 
     def test_a_rename_counts_both_names(self):
         files = [{'filename': 'docs/new.md', 'previous_filename': 'pipeline/identity/old.json'}]
@@ -620,6 +643,47 @@ class TheApiClient(unittest.TestCase):
         self.assertEqual((method, path), ('POST', '/check-runs'))
         self.assertEqual((body['name'], body['head_sha'], body['conclusion'], body['status']), ('identity-gate', 'a' * 40, 'success', 'completed'))
 
+    def test_the_authorization_header_is_not_resent_on_a_redirect(self):
+        # P3 of the reviews of 290: urllib copies the headers when it follows a redirect, so the token would go to wherever the
+        # answer points. The client refuses a 3xx; the second request never happens.
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get('Authorization')))
+                if self.path.startswith('/repos/'):
+                    self.send_response(302)
+                    self.send_header('Location', '/elsewhere')
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{}')
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = gate.HttpApi('https://api.github.com', 'org/repo', 'tok')
+            api.base = f'http://127.0.0.1:{server.server_address[1]}'
+            env = {key: value for key, value in os.environ.items() if 'proxy' not in key.lower()}
+            with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(gate.GateError) as caught:
+                api.pull(1)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(seen, [('/repos/org/repo/pulls/1', 'Bearer tok')])
+        self.assertIn('HTTPError', str(caught.exception))
+        self.assertNotIn('tok', str(caught.exception))
+
+    def test_the_redirect_handler_follows_nothing(self):
+        handler = gate._NoRedirect()
+        request = gate.urllib.request.Request('https://api.github.com/x', headers={'Authorization': 'Bearer tok'})
+        for code in (301, 302, 303, 307, 308):
+            self.assertIsNone(handler.redirect_request(request, None, code, 'x', {}, 'https://elsewhere.example/'), code)
+
     def test_pagination_stops_at_the_limit_and_fails_closed(self):
         api = gate.HttpApi('https://api.github.com', 'org/repo', 'tok')
         api._call = lambda method, path, body=None: [{'filename': 'a'}] * 100
@@ -756,6 +820,29 @@ class NothingOfThePrReachesTheLogOrTheSummaryAsACommand(unittest.TestCase):
 
     EVIL = '.github/x\n::add-mask::secret\n::warning::y `tick` | pipe'
 
+    def test_the_summary_shows_thirty_reasons_and_counts_the_rest(self):
+        # mutants G05 and G15 of the review of 290: the cut of the summary was not pinned
+        lines = gate.summary_lines([f'reason {i}' for i in range(45)], []).splitlines()
+        self.assertEqual([line for line in lines if line.startswith('- reason')], [f'- reason {i}' for i in range(30)])
+        self.assertIn('- and 15 more', lines)
+        self.assertEqual(len(gate.summary_lines([f'r{i}' for i in range(30)], []).splitlines()), 31)    # 30 + the note; no "more"
+        self.assertNotIn('more', gate.summary_lines([f'r{i}' for i in range(30)], []))
+
+    def test_every_git_call_and_the_verifier_get_the_timeout_constant(self):
+        seen = []
+        real = subprocess.run
+
+        def spy(*args, **kwargs):
+            seen.append((args[0][:3], kwargs.get('timeout')))
+            return real(*args, **kwargs)
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        with mock.patch.object(gate.subprocess, 'run', spy):
+            world.run()
+        self.assertGreaterEqual(len(seen), 5)
+        # (the `git diff` is the test's own world building the pull request, not the gate)
+        self.assertEqual([item for item in seen if item[1] != gate.GIT_TIMEOUT and item[0][1] != 'diff'], [])
+
     def test_a_file_name_with_runner_commands_is_cleaned_in_the_log_and_in_the_summary(self):
         world = World(self)
         world.pr(symlinks={self.EVIL: '/etc/passwd'})
@@ -806,6 +893,8 @@ class TheHostsAndTheBranchAreConstants(unittest.TestCase):
 
     def test_the_constants(self):
         self.assertEqual((gate.API_URL, gate.SERVER_URL, gate.DEFAULT_BRANCH), ('https://api.github.com', 'https://github.com', 'develop'))
+        # the limits are values, not just names: a huge timeout or line limit would pass every test that patches them
+        self.assertEqual((gate.GIT_TIMEOUT, gate.LINE_LIMIT), (120, 300))
 
     def test_the_environment_does_not_change_the_api_host_the_remote_nor_the_protected_branch(self):
         world = World(self)
