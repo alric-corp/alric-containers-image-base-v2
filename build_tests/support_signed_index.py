@@ -133,20 +133,25 @@ def spdx(packages, arch):
     return {'spdxVersion': 'SPDX-2.3', 'name': 'sbom', 'packages': items}
 
 
+def _entry(name):
+    """A zip entry with a fixed date, so the bytes (and their digest) do not depend on the second the test runs in."""
+    return zipfile.ZipInfo(name, date_time=(2026, 11, 24, 0, 0, 0))
+
+
 def sbom_zip(packages=None, members=MEMBERS, arches=ARCHES, extra=(), skip=()):
     packages = REAL_RUNTIME if packages is None else packages
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w') as archive:
         for member in members:
-            archive.writestr(f'{member}.oci/validated-index.json', '{}')
-            archive.writestr(f'{member}.oci/sbom/sbom-index.spdx.json', '{}')
+            archive.writestr(_entry(f'{member}.oci/validated-index.json'), '{}')
+            archive.writestr(_entry(f'{member}.oci/sbom/sbom-index.spdx.json'), '{}')
             for arch in arches:
                 if (member, arch) in skip:
                     continue
                 name = f'{member}.oci/sbom/sbom-{arch}.spdx.json'
-                archive.writestr(name, json.dumps(spdx(packages, arch)))
+                archive.writestr(_entry(name), json.dumps(spdx(packages, arch)))
         for name, data in extra:
-            archive.writestr(name, data)
+            archive.writestr(_entry(name), data)
     return out.getvalue()
 
 

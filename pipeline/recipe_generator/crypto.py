@@ -1,0 +1,156 @@
+"""Signature verification of a release manifest by the repository's own GnuPG verifier.
+
+The generator does not parse OpenPGP. It runs the unit's ``verify-release.sh`` (GnuPG and gpgv, the
+verifier the route already uses) with the script bytes, ``keys/PINNED`` and the key files taken from the
+trust commit, never from the candidate's tree. The script imports only the pinned keys into an empty
+keyring, requires the keyring to hold exactly the pinned primaries, and refuses BADSIG, NO_PUBKEY,
+EXPKEYSIG, REVKEYSIG, EXPSIG and ERRSIG, an expired or revoked signer, a signer other than the one of
+PINS, and a gpgv rejection. GnuPG itself turns a signature with an unknown critical subpacket or notation
+into BADSIG (RFC 9580 section 5.2.3.7).
+
+What this does not cover: expiry and revocation are judged at the time the verifier runs, against what the
+pinned ``.asc`` files carry; a revocation published upstream after the files were pinned does not reach
+here (README of the unit, "O que a âncora não cobre").
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from .models import RecipeGenerationError, TrustPolicy, sha256_hex
+
+REQUIRED_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
+VERIFIER_TIMEOUT_SECONDS = 120
+
+_FINGERPRINT_RE = re.compile(r"\A[0-9A-F]{40}\Z")
+_RESULT_FAIL_RE = re.compile(r"\ARESULT FAIL ([a-z0-9-]+): (.*)\Z")
+
+
+@dataclass(frozen=True)
+class SignatureVerification:
+    signer: str
+    verifier_path: str
+    verifier_sha256: str
+    gnupg_versions: str
+    manifest_sha256: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "gnupg_versions": self.gnupg_versions,
+            "manifest_sha256": self.manifest_sha256,
+            "path": self.verifier_path,
+            "sha256": self.verifier_sha256,
+            "signer": self.signer,
+        }
+
+
+def missing_verifier_tools() -> list[str]:
+    return [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+
+
+def verify_manifest_signature(
+    *,
+    trust: TrustPolicy,
+    pins_text: str,
+    manifest_bytes: bytes,
+    signature_bytes: bytes,
+) -> SignatureVerification:
+    """Run the trusted verify-release.sh over the candidate manifest, signature and generated PINS.
+
+    Returns the verified signer, or raises RecipeGenerationError: HOLD when the verifier cannot run,
+    REFUSED (INVALID_SIGNATURE) when it rejects; the detail names the verifier's own failure code.
+    """
+    missing = missing_verifier_tools()
+    if missing:
+        raise RecipeGenerationError(
+            "SIGNATURE_VERIFIER_UNAVAILABLE",
+            f"the GnuPG verifier needs {missing}, absent from PATH; the signature cannot be proven",
+            status="HOLD",
+        )
+    if sha256_hex(trust.verifier.content) != trust.verifier.sha256:
+        raise RecipeGenerationError(
+            "TRUST_ROOT_INCONSISTENT",
+            f"verifier bytes differ from their recorded SHA-256 ({trust.verifier.path})",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="recipe-generator-gpg-") as tmp:
+        work = Path(tmp)
+        keys_dir = work / "keys"
+        release_dir = work / "release"
+        home = work / "home"
+        for directory in (keys_dir, release_dir, home):
+            directory.mkdir(mode=0o700)
+        (keys_dir / "PINNED").write_bytes(trust.pinned_file.content)
+        for anchor in trust.pinned_keys:
+            (keys_dir / anchor.filename).write_bytes(anchor.armored_public_key)
+        (release_dir / "PINS").write_text(pins_text, encoding="utf-8")
+        (release_dir / "SHASUMS256.txt").write_bytes(manifest_bytes)
+        (release_dir / "SHASUMS256.txt.sig").write_bytes(signature_bytes)
+        script = work / "verify-release.sh"
+        script.write_bytes(trust.verifier.content)
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "LC_ALL": "C",
+            "LANG": "C",
+            "TZ": "UTC",
+            "TMPDIR": str(work),
+        }
+        try:
+            proc = subprocess.run(
+                [shutil.which("bash") or "bash", str(script), str(release_dir), str(keys_dir)],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=VERIFIER_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RecipeGenerationError(
+                "SIGNATURE_VERIFIER_UNAVAILABLE",
+                f"the GnuPG verifier did not finish in {VERIFIER_TIMEOUT_SECONDS} s",
+                status="HOLD",
+            ) from exc
+        except OSError as exc:
+            raise RecipeGenerationError(
+                "SIGNATURE_VERIFIER_UNAVAILABLE",
+                f"the GnuPG verifier could not start: {exc}",
+                status="HOLD",
+            ) from exc
+
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    if proc.returncode == 0 and last == "RESULT PASS":
+        signers = [line.split()[1] for line in lines if line.startswith("verified-signer ") and len(line.split()) == 2]
+        if len(signers) != 1 or not _FINGERPRINT_RE.fullmatch(signers[0]):
+            raise RecipeGenerationError(
+                "INVALID_SIGNATURE",
+                "[verifier-output] RESULT PASS without exactly one verified-signer line",
+            )
+        versions = next((line.removeprefix("verifier: ") for line in lines if line.startswith("verifier: ")), "")
+        return SignatureVerification(
+            signer=signers[0],
+            verifier_path=trust.verifier.path,
+            verifier_sha256=trust.verifier.sha256,
+            gnupg_versions=versions,
+            manifest_sha256=sha256_hex(manifest_bytes),
+        )
+
+    match = _RESULT_FAIL_RE.fullmatch(last)
+    if proc.returncode == 1 and match:
+        raise RecipeGenerationError(
+            "INVALID_SIGNATURE",
+            f"[{match.group(1)}] verify-release.sh rejected the signed manifest: {match.group(2)}",
+        )
+    stderr_tail = proc.stderr.strip().splitlines()[-1:] if proc.stderr.strip() else []
+    raise RecipeGenerationError(
+        "INVALID_SIGNATURE",
+        f"[verifier-exit-{proc.returncode}] verify-release.sh did not pass: {last or stderr_tail}",
+    )
