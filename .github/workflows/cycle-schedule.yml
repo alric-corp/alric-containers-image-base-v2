@@ -1,0 +1,185 @@
+# The schedule evaluator of the DEV cycle (#179 cut 3c-1, #239): it decides, for each unit, whether a cycle is needed,
+# and starts nothing. It is the authority that will trigger a cycle; the cycle itself stays in cycle-dev.yml, which
+# owns the seven stages. It has the evaluation mode only: the mode is `evaluate`, the mutable path does not exist.
+# It runs as a manual dispatch and, since cut 3c-2 (D58 authorizes the scheduled evaluation and only it), on the
+# `schedule` event: twice a day, evaluation only. Its only credential is the GITHUB_TOKEN of this run with
+# `actions: read` and `contents: read`: it can read runs, artifacts and contents and cannot dispatch, write or cancel
+# anything. No AWS, no OIDC token, no role, no repository variable, no secret. It writes one artifact of its own run:
+# the decision record, identifiers only. What it would start (ELIGIBLE) is written in the record and nothing more.
+# The schedule runs only on the latest commit of the default branch (develop), so it starts when this file is
+# on develop; GitHub may delay it under load (the record says by how much) and a public repository's schedule is
+# disabled after 60 days without activity (this repository is private; the record also says a slot that never ran).
+name: Factory - Agendamento do ciclo DEV (avaliacao)
+run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
+
+on:
+  # Two daily slots, in UTC; the same two expressions are in SCHEDULE_CRONS of the evaluator (a test reads both).
+  #   17 11 * * *  =  11:17 UTC  =  08:17 in Sao Paulo (UTC-3, no daylight time)
+  #   17 23 * * *  =  23:17 UTC  =  20:17 in Sao Paulo (the later safe window of the same day)
+  # Minute 17, off the start of the hour (the high-load time GitHub names). Two a day, inside the 12 a day authorized.
+  schedule:
+    - cron: '17 11 * * *'
+    - cron: '17 23 * * *'
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the develop head at the dispatch; the evaluation is of that head and holds if develop moved
+        required: true
+        type: string
+      mode:
+        description: The one mode of this cut, `evaluate`; any other value is refused. Evaluation only; nothing is started
+        required: true
+        type: string
+        default: evaluate
+      units:
+        description: Optional. Unit ids of the catalog separated by single spaces; empty evaluates the whole catalog
+        required: false
+        default: ''
+        type: string
+      expected_interval_minutes:
+        description: The interval between two evaluations the schedule is expected to keep, in minutes; the record says how late this one is
+        required: false
+        default: '1440'
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: factory-v2-cycle-schedule
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: Evaluate the cycle schedule
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      # A scheduled run has no inputs: the commit is the one it runs, the mode is fixed, the whole catalog is evaluated
+      # and the interval is the 720 minutes between the two slots (a mode input is never read on the schedule).
+      DISPATCH_SHA: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}
+      DISPATCH_MODE: ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}
+      DISPATCH_UNITS: ${{ github.event_name == 'schedule' && '' || inputs.units }}
+      DISPATCH_INTERVAL: ${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}
+    steps:
+      - name: Check dispatch origin
+        timeout-minutes: 2
+        env:
+          SCHEDULE_WORKFLOW_REF: ${{ github.workflow_ref }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 2; }
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) ;;
+            schedule)
+              [ "$SCHEDULE_CRON" = '17 11 * * *' ] || [ "$SCHEDULE_CRON" = '17 23 * * *' ] || fail "unexpected schedule expression"
+              [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"
+              [ "$DISPATCH_INTERVAL" = 720 ] || fail "a scheduled run keeps the 720 minute interval" ;;
+            *) fail "manual dispatch or the declared schedule required" ;;
+          esac
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unexpected repository"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"
+          [ "$SCHEDULE_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/cycle-schedule.yml@$GITHUB_REF" ] || fail "unexpected workflow ref"
+          [ "$DISPATCH_MODE" = evaluate ] || fail "the only mode is evaluate"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "invalid commit SHA"
+          [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "input SHA differs from executed ref"
+          unit='[a-z0-9][a-z0-9-]{0,62}'
+          [[ "$DISPATCH_UNITS" =~ ^(${unit}(\ ${unit}){0,15})?$ ]] || fail "units must be empty or one to sixteen unit ids separated by single spaces"
+          [[ "$DISPATCH_INTERVAL" =~ ^[1-9][0-9]{0,4}$ ]] || fail "the expected interval is a whole number of minutes"
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "invalid run ID"
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "invalid run attempt"
+
+      - name: Check out the requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm checked-out commit
+        run: |
+          set -euo pipefail
+          checkout_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" || { echo "::error::cannot inspect checkout SHA"; exit 3; }
+          [ "$checkout_sha" = "$DISPATCH_SHA" ] || { echo "::error::checkout SHA mismatch"; exit 3; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then
+            echo "::error::detached checkout required"; exit 3
+          else
+            ref_status=$?
+            [ "$ref_status" -eq 1 ] || { echo "::error::cannot inspect checkout attachment"; exit 3; }
+          fi
+          checkout_status="$(git -C "$GITHUB_WORKSPACE" status --porcelain)" || { echo "::error::cannot inspect checkout status"; exit 3; }
+          [ -z "$checkout_status" ] || { echo "::error::clean checkout required"; exit 3; }
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install the pinned core package
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          venv="$RUNNER_TEMP/cycle-schedule-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          "$venv/bin/python" -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import sysconfig
+          import distroless_factory
+          from distroless_factory import _build_info
+          origin = Path(distroless_factory.__file__).resolve()
+          site = Path(sysconfig.get_paths()['purelib']).resolve()
+          checkout = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          expected = os.environ['DISPATCH_SHA']
+          if site not in origin.parents or checkout in origin.parents:
+              raise SystemExit('expected a normal installation outside the checkout')
+          if _build_info.REVISION != expected or _build_info.VERSION != _build_info.PUBLIC_VERSION + '+g' + expected:
+              raise SystemExit('installed revision differs from the checked-out commit')
+          print('core installation verified at ' + expected)
+          PY
+
+      - name: Evaluate the schedule
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          python="$RUNNER_TEMP/cycle-schedule-venv/bin/python"
+          mkdir "$RUNNER_TEMP/cycle-schedule-record"
+          # The evaluator only reads (GET) and writes the record. It runs isolated: no PYTHONPATH, no user site, no
+          # script folder on the path; its components are loaded by file from the checkout. It ends by its own clock
+          # deadline (600 s) well before the timeout of this step, so a slow API still leaves a record (HOLD, exit 3).
+          "$python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_schedule.py" evaluate \
+            --mode "$DISPATCH_MODE" --sha "$DISPATCH_SHA" --units "$DISPATCH_UNITS" \
+            --expected-interval-minutes "$DISPATCH_INTERVAL" \
+            --deadline-seconds 600 \
+            --cli "$RUNNER_TEMP/cycle-schedule-venv/bin/distroless-factory" \
+            --workflows "$GITHUB_WORKSPACE/.github/workflows" --root "$GITHUB_WORKSPACE" \
+            --out-dir "$RUNNER_TEMP/cycle-schedule-record"
+
+      - name: Upload the decision record
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-decision-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-schedule-record/cycle-schedule-decision.json
+          if-no-files-found: warn
+          include-hidden-files: false
+          retention-days: 90
