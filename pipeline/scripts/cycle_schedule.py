@@ -316,6 +316,11 @@ DOES_NOT_PROVE = (
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
     'the support and lifecycle sources')
 NOT_VERIFIED = DOES_NOT_PROVE + (
+    'that the evidence of a route origin is true: the evaluator checks its form, its binding to the unit and the sha256 of the files the '
+    'repository pins for the route (state FORM_AND_LOCAL_LINKS), not the signature of the vendor manifest, the vendor live, the text of the '
+    'decisions at their comments or the release in the destination',
+    'that a route is free of regression against the Wolfi package it replaces (D46): the approval of the origin does not prove it, a '
+    'declared origin is not an authorization to produce, and the gates of the build, the approval and the promotion (D41, D46) decide',
     'the catalog at the baseline commit: the members of a unit are the unit and its -dev by construction, so the '
     'catalog of the head is used',
     'a push between the reads and the decision: the cycle workflow refuses a sha that is not the head',
@@ -458,42 +463,85 @@ RELEASE_ID = re.compile(r'r[1-9][0-9]{0,15}-a[1-9][0-9]{0,3}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 
 
+ORIGINS_EVIDENCE_SCHEMA = 2
+DELIVERY_KINDS = ('ROUTE_DELIVERY', 'GATE_DELIVERY')
+FILE_ROLES = ('recipe', 'framework', 'upstream', 'pins', 'manifest', 'signature', 'keys')
+ABSENT_RELEASE_CODES = ('NO_REAL_RELEASE',)
+PINNED_PATH = re.compile(r'pipeline/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)+[A-Za-z0-9][A-Za-z0-9._-]*')
+RECIPE_NAME = re.compile(r'(?m)^  name: ([A-Za-z0-9][A-Za-z0-9._+-]*)$')
+RECIPE_VERSION = re.compile(r'(?m)^  version: "([0-9][0-9A-Za-z._+-]*)"$')
+# What the evaluator checks of the evidence of a route, and what it does not (told in the record and in the guide).
+EVIDENCE_CHECKED = ('the closed shape of the evidence and its sha256 binding to the declaration',
+                    'that each unit has its own decisions (each names the unit, or is D42), deliveries, release members and pinned files',
+                    'that the sha256 of every pinned file of the evidence is the one of the file in the checkout, and that the version '
+                    'registered for each package is the one the recipe pins')
+EVIDENCE_NOT_CHECKED = ('the OpenPGP signature of the vendor manifest', 'the vendor, live', 'the text of the decisions at their comments',
+                        'that the release exists in the destination', 'the non-regression of the route against the package it replaces (D46)')
+
+
+def _text(value, low, high):
+    return isinstance(value, str) and low <= len(value) <= high
+
+
 def _evidence_decision(entry):
     return isinstance(entry, dict) and set(entry) == {'id', 'ref', 'quote', 'text_sha256'} \
         and isinstance(entry['id'], str) and DECISION_ID.fullmatch(entry['id']) is not None \
         and isinstance(entry['ref'], str) and COMMENT_REF.fullmatch(entry['ref']) is not None \
-        and isinstance(entry['quote'], str) and 1 <= len(entry['quote']) <= 300 \
+        and _text(entry['quote'], 1, 300) \
         and (entry['text_sha256'] is None or (isinstance(entry['text_sha256'], str)
                                               and re.fullmatch(r'[0-9a-f]{64}', entry['text_sha256']) is not None))
 
 
 def _evidence_delivery(entry):
-    return isinstance(entry, dict) and set(entry) == {'item', 'pr', 'integrated_sha', 'reviewed_object', 'review', 'acceptance'} \
-        and all(isinstance(entry[name], str) and ITEM_REF.fullmatch(entry[name]) for name in ('item', 'pr')) \
+    return isinstance(entry, dict) and set(entry) == {'kind', 'item', 'pr', 'integrated_sha', 'reviewed_object', 'review', 'acceptance'} \
+        and entry['kind'] in DELIVERY_KINDS \
+        and isinstance(entry['item'], str) and ITEM_REF.fullmatch(entry['item']) is not None \
+        and (entry['pr'] is None or (isinstance(entry['pr'], str) and ITEM_REF.fullmatch(entry['pr']) is not None)) \
         and all(isinstance(entry[name], str) and SHA.fullmatch(entry[name]) for name in ('integrated_sha', 'reviewed_object')) \
         and isinstance(entry['review'], str) and COMMENT_REF.fullmatch(entry['review']) is not None \
         and (entry['acceptance'] is None or (isinstance(entry['acceptance'], str)
                                              and COMMENT_REF.fullmatch(entry['acceptance']) is not None))
 
 
-def _evidence_release(entry):
+def _evidence_release(entry, unit):
+    """A real release of the unit: its members are exactly the unit and its -dev, each with a digest."""
     return isinstance(entry, dict) and set(entry) == {'release', 'build_run', 'record', 'members'} \
         and isinstance(entry['release'], str) and RELEASE_ID.fullmatch(entry['release']) is not None \
-        and type(entry['build_run']) is int and entry['build_run'] > 0 \
+        and type(entry['build_run']) is int and 0 < entry['build_run'] < 10 ** 18 \
         and isinstance(entry['record'], str) and COMMENT_REF.fullmatch(entry['record']) is not None \
-        and isinstance(entry['members'], dict) and entry['members'] \
-        and all(isinstance(name, str) and UNIT.fullmatch(name) and isinstance(value, str) and DIGEST.fullmatch(value)
-                for name, value in entry['members'].items())
+        and isinstance(entry['members'], dict) and set(entry['members']) == {unit, unit + '-dev'} \
+        and all(isinstance(value, str) and DIGEST.fullmatch(value) for value in entry['members'].values())
 
 
-def load_origins_evidence(read, declaration_sha256, declared):
+def _evidence_absent(entry):
+    return isinstance(entry, dict) and set(entry) == {'code', 'reference', 'note'} and entry['code'] in ABSENT_RELEASE_CODES \
+        and isinstance(entry['reference'], str) and COMMENT_REF.fullmatch(entry['reference']) is not None \
+        and _text(entry['note'], 1, 300)
+
+
+def _evidence_pinned(entry, packages):
+    """The files the route is pinned by and the version of each package: the shape (the files are read against the checkout later)."""
+    if not isinstance(entry, dict) or set(entry) != {'versions', 'files'} or not isinstance(entry['versions'], dict) \
+            or set(entry['versions']) != set(packages) or not isinstance(entry['files'], list) or not entry['files']:
+        return False
+    if not all(isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z._+-]{0,40}', value) for value in entry['versions'].values()):
+        return False
+    paths = [item.get('path') if isinstance(item, dict) else None for item in entry['files']]
+    return len(set(paths)) == len(paths) and all(
+        isinstance(item, dict) and set(item) == {'path', 'role', 'sha256'} and isinstance(item['path'], str)
+        and PINNED_PATH.fullmatch(item['path']) is not None and '..' not in item['path'] and item['role'] in FILE_ROLES
+        and isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']) is not None for item in entry['files'])
+
+
+def load_origins_evidence(read, declaration_sha256, declared, packages=None):
     """The evidence that approves the routes of the declaration: (the record of it, ``{unit: evidence}``); Stop when it is not
-    readable or not exactly the closed shape. ``declared`` is the set of the units the declaration puts on a route.
+    readable, not exactly the closed shape, not of the unit it is filed under, or not of the files the repository pins today.
+    ``declared`` is the set of the units the declaration puts on a route and ``packages`` says the packages of each.
 
-    The file is read from the checkout of the head and is bound to the declaration by its sha256, so a changed declaration needs
-    a changed evidence in the same commit. Every route unit has the decisions of the Owner that approve it (with the published
-    sha256 of the literal text when there is one), the integrated delivery, and the real release the route built or, when there is
-    none, the reason in words: an absent release is told, never invented.
+    What it proves, and what it does not (``EVIDENCE_CHECKED``, ``EVIDENCE_NOT_CHECKED``): the form, the binding to the declaration and to
+    the unit (the release members are the unit and its -dev; every decision names the unit, or is D42), and the sha256 of every pinned
+    file and the version of every package against the checkout. It does not verify the signature of the vendor manifest, the vendor
+    live, the text of the decisions at their comments, nor the D46 non-regression: the approval of an origin is not an authorization to produce: the gates of the build, the approval and the promotion decide that.
     """
     def unread(reason):
         return Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH, reason=reason)
@@ -504,41 +552,61 @@ def load_origins_evidence(read, declaration_sha256, declared):
         raise unread('the evidence is larger than the evaluator reads')
     try:
         document = route.strict_json(data)
-    except route.Refused as refusal:
+    except (route.Refused, ValueError) as refusal:        # a number past the limit of the integers is a ValueError of the decoder
         raise unread(str(refusal)[:120]) from refusal
     if not isinstance(document, dict) or set(document) != {'schema_version', 'kind', 'declaration_sha256', 'units'} \
-            or document['schema_version'] != SCHEMA or isinstance(document['schema_version'], bool) \
+            or document['schema_version'] != ORIGINS_EVIDENCE_SCHEMA or isinstance(document['schema_version'], bool) \
             or document['kind'] != ORIGINS_EVIDENCE_KIND or not isinstance(document['units'], dict):
         raise unread('the evidence is not of the declared shape')
     if document['declaration_sha256'] != declaration_sha256:
         raise unread('the evidence is not of this declaration (sha256 differs)')
     if set(document['units']) != set(declared):
         raise unread('the evidence units are not exactly the route units of the declaration')
+    packages = packages or {}
     for unit, entry in document['units'].items():
-        if not isinstance(entry, dict) or set(entry) != {'decisions', 'deliveries', 'real_release', 'real_release_reason'} \
+        if not isinstance(entry, dict) or set(entry) != {'decisions', 'deliveries', 'pinned', 'real_release', 'real_release_absent'} \
                 or not isinstance(entry['decisions'], list) or not entry['decisions'] \
                 or not all(_evidence_decision(item) for item in entry['decisions']) \
                 or not isinstance(entry['deliveries'], list) or not entry['deliveries'] \
                 or not all(_evidence_delivery(item) for item in entry['deliveries']):
             raise unread(f'{unit}: decisions or deliveries are not of the declared shape')
-        if (entry['real_release'] is None) == (entry['real_release_reason'] is None) \
-                or (entry['real_release'] is not None and not _evidence_release(entry['real_release'])) \
-                or (entry['real_release_reason'] is not None and not (
-                    isinstance(entry['real_release_reason'], str) and 1 <= len(entry['real_release_reason']) <= 400)):
-            raise unread(f'{unit}: a real release or the reason for its absence, one of the two')
+        if not any(item['kind'] == 'ROUTE_DELIVERY' for item in entry['deliveries']):
+            raise unread(f'{unit}: no delivery of the route itself')
+        if not all(item['id'] == 'D42' or unit in item['quote'] for item in entry['decisions']):
+            raise unread(f'{unit}: a decision that neither names the unit nor is D42')
+        if (entry['real_release'] is None) == (entry['real_release_absent'] is None) \
+                or (entry['real_release'] is not None and not _evidence_release(entry['real_release'], unit)) \
+                or (entry['real_release_absent'] is not None and not _evidence_absent(entry['real_release_absent'])):
+            raise unread(f'{unit}: a real release of the unit, or the closed code of its absence, one of the two')
+        if not _evidence_pinned(entry['pinned'], packages.get(unit, ())):
+            raise unread(f'{unit}: the pinned files and versions are not of the declared shape or of the packages of the unit')
+        for item in entry['pinned']['files']:
+            found = read(item['path'])
+            if found is None or hashlib.sha256(found).hexdigest() != item['sha256']:
+                raise unread(f"{unit}: the pinned file {item['path']} is not the one the evidence is of")
+            if item['role'] == 'recipe':
+                text = found.decode('utf-8', 'replace')
+                names, versions = RECIPE_NAME.findall(text), RECIPE_VERSION.findall(text)
+                if len(names) != 1 or len(versions) != 1 or entry['pinned']['versions'].get(names[0]) != versions[0]:
+                    raise unread(f"{unit}: the version the recipe {item['path']} pins is not the one registered")
+        recipes = {RECIPE_NAME.findall(read(item['path']).decode('utf-8', 'replace'))[0]
+                   for item in entry['pinned']['files'] if item['role'] == 'recipe'}
+        if recipes != set(entry['pinned']['versions']):
+            raise unread(f'{unit}: a recipe for every package of the unit, and no other, is pinned')
     record = {'state': 'OK', 'path': ORIGINS_EVIDENCE_PATH, 'sha256': hashlib.sha256(data).hexdigest(),
-              'declaration_sha256': declaration_sha256}
+              'declaration_sha256': declaration_sha256, 'proves': list(EVIDENCE_CHECKED), 'does_not_prove': list(EVIDENCE_NOT_CHECKED)}
     return record, {unit: entry for unit, entry in document['units'].items()}
 
 
 def evidence_summary(entry):
-    """What the record says of the evidence of one route unit: the decisions, the deliveries and the real release (or none)."""
+    """What the record says of the evidence of one route unit: the decisions, the deliveries, the pinned versions and the release."""
     return {'decisions': [{'id': item['id'], 'ref': item['ref']} for item in entry['decisions']],
-            'deliveries': [{'item': item['item'], 'integrated_sha': item['integrated_sha'], 'acceptance': item['acceptance']}
-                           for item in entry['deliveries']],
+            'deliveries': [{'kind': item['kind'], 'item': item['item'], 'integrated_sha': item['integrated_sha'],
+                            'acceptance': item['acceptance']} for item in entry['deliveries']],
+            'pinned_versions': dict(entry['pinned']['versions']), 'pinned_files': len(entry['pinned']['files']),
             'real_release': None if entry['real_release'] is None else {
                 'release': entry['real_release']['release'], 'record': entry['real_release']['record']},
-            'real_release_reason': entry['real_release_reason']}
+            'real_release_absent': None if entry['real_release_absent'] is None else entry['real_release_absent']['code']}
 
 
 # ---- the transports: GET only -------------------------------------------------------------------
@@ -1299,10 +1367,11 @@ class Evaluation:
         row['route'] = {'origin': routed[0]['origin'], 'packages': routed[0]['packages'], 'gates': routed[0]['gates']}
         if routed[0]['origin'] == route.ROTA:
             # a route that is not backed by the evidence of its approval is not decided: the origin was declared, not approved
-            if self.evidence is None or unit not in self.evidence:
+            entry = (self.evidence or {}).get(unit)
+            if entry is None:
                 raise Stop('ROUTE_ORIGIN_NO_EVIDENCE', origin=route.ROTA, evidence_path=ORIGINS_EVIDENCE_PATH,
                            reason='the route of the unit has no readable evidence of its approval')
-            row['route']['evidence'] = evidence_summary(self.evidence[unit])
+            row['route']['evidence'] = evidence_summary(entry)
         # the cycle of the unit: in flight, open in HOLD, or the last COMPLETE one
         state = self.cycle_state(unit)
         if state[0] == 'IN_FLIGHT':
@@ -1367,8 +1436,11 @@ class Evaluation:
         try:
             if self.origins_sha256 is None:
                 raise Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH, reason='the declaration file was not hashed')
-            record['origins']['evidence'], self.evidence = load_origins_evidence(self.local[0], self.origins_sha256, routes)
-        except Stop as stop:
+            record['origins']['evidence'], self.evidence = load_origins_evidence(
+                self.local[0], self.origins_sha256, routes, {unit: packages for unit, (_, packages) in self.origins.items()})
+        except Exception as error:   # a Stop says why; any other defect (a file the checkout cannot read) is told by its type, never decided on
+            stop = error if isinstance(error, Stop) else Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH,
+                                                              reason=type(error).__name__)
             record['origins']['evidence'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
             holds.append({'unit': None, 'code': stop.code})
 
@@ -1620,9 +1692,9 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             input_error = str(error)
         origins, origins_sha256 = {}, None
         if arguments.origins is not None:
-            try:
-                origins = route.load_declaration(Path(arguments.origins))
-                origins_sha256 = hashlib.sha256(Path(arguments.origins).read_bytes()).hexdigest()
+            try:   # the file is read once: the bytes that are parsed are the bytes that are hashed
+                raw = route.read_declaration(Path(arguments.origins))
+                origins, origins_sha256 = route.parse_declaration(raw), hashlib.sha256(raw).hexdigest()
             except route.Refused as refusal:
                 raise Refused(f'the origin declaration is refused: {refusal}') from refusal
             except OSError as error:
