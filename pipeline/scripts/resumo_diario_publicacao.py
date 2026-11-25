@@ -72,6 +72,11 @@ DETECTION_LIMIT = 4 * 1024 * 1024
 CHAIN_WORKFLOW = 'cycle-dev.yml'
 CHAIN_FAILURES = ('failure', 'timed_out')
 CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}(?: resume [A-Za-z0-9-]{1,40})?')
+CHAIN_RECORD = re.compile(r'cycle-dev-record-r([1-9][0-9]*)-a([1-9][0-9]{0,2})')
+CHAIN_RECORD_MEMBER = 'cycle-record.json'
+CONSUMPTION_RUNS = 10            # the newest cycle runs of the window whose record is read: a bound on the requests
+ALERT_SCHEMA = 1                 # ``finops.alert`` of the cycle record (#238, finops-autonomia.md 9.3)
+LIMIT_CODES = ('HTTP_403', 'HTTP_429')
 BOT_LOGIN, BOT_TYPE = 'github-actions[bot]', 'Bot'
 WINDOW = timedelta(hours=24)
 # A comment of the bot is untouched when its last update is within this of its creation (the API may stamp the
@@ -252,23 +257,29 @@ def pick_artifact(artifacts, run_id):
     return found[0]
 
 
-def read_zip(data):
-    """``deteccao.json`` of the artifact zip, bounded and strict; nothing is extracted to disk."""
+def read_member(data, member, source):
+    """One named JSON member of an artifact zip, bounded and strict; nothing is extracted to disk. The zip must
+    hold exactly the members it is expected to (the one asked for; the detection also carries its Markdown)."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             info = {item.filename: item for item in archive.infolist()}
-            if DETECTION_MEMBER not in info:      # the size in the header is not trusted: the read below is bounded
-                raise ReadFailed('DETECCAO', 'MEMBRO_AUSENTE')
-            with archive.open(DETECTION_MEMBER) as member:
-                raw = member.read(DETECTION_LIMIT + 1)
+            if member not in info:      # the size in the header is not trusted: the read below is bounded
+                raise ReadFailed(source, 'MEMBRO_AUSENTE')
+            with archive.open(member) as handle:
+                raw = handle.read(DETECTION_LIMIT + 1)
     except zipfile.BadZipFile:
-        raise ReadFailed('DETECCAO', 'ZIP_ILEGIVEL') from None
+        raise ReadFailed(source, 'ZIP_ILEGIVEL') from None
     if len(raw) > DETECTION_LIMIT:
-        raise ReadFailed('DETECCAO', 'MEMBRO_GRANDE')
+        raise ReadFailed(source, 'MEMBRO_GRANDE')
     try:
         return _strict_json(raw)
     except (UnicodeDecodeError, ValueError):
-        raise ReadFailed('DETECCAO', 'JSON_ILEGIVEL') from None
+        raise ReadFailed(source, 'JSON_ILEGIVEL') from None
+
+
+def read_zip(data):
+    """``deteccao.json`` of the detection artifact zip."""
+    return read_member(data, DETECTION_MEMBER, 'DETECCAO')
 
 
 def read_detection(github, override=None):
@@ -287,16 +298,11 @@ def read_detection(github, override=None):
 
 
 # --- the chain failures -------------------------------------------------------------------------------
-def chain_failures(runs, now):
-    """``(failures, read_failures)`` from the runs of the chain workflow listed newest first.
-
-    A failure is a run that ended ``failure`` or ``timed_out`` and was last updated inside the window; its
-    title names the units. A full page whose oldest run is still inside the window may hide older failures of
-    the same window, so the listing is incomplete and that is a notice, never "no failure".
-    """
+def window_runs(runs, now):
+    """``(the runs updated inside the 24-hour window, the readings that failed)``; a run with no usable instant is a
+    failed reading, never a run outside the window."""
     start = now - WINDOW
-    failures, reads = [], []
-    inside = []
+    inside, reads = [], []
     for item in runs:
         try:
             updated = rd._instant(item.get('updated_at'), 'run.updated_at')
@@ -305,6 +311,18 @@ def chain_failures(runs, now):
             continue
         if updated >= start:
             inside.append((item, updated))
+    return inside, reads
+
+
+def chain_failures(runs, now):
+    """``(failures, read_failures)`` from the runs of the chain workflow listed newest first.
+
+    A failure is a run that ended ``failure`` or ``timed_out`` and was last updated inside the window; its
+    title names the units. A full page whose oldest run is still inside the window may hide older failures of
+    the same window, so the listing is incomplete and that is a notice, never "no failure".
+    """
+    failures = []
+    inside, reads = window_runs(runs, now)
     if len(runs) >= PAGE and len(inside) == len(runs):
         reads.append({'fonte': 'CADEIA', 'codigo': 'LISTAGEM_INCOMPLETA'})
     for item, _ in inside:
@@ -320,12 +338,89 @@ def chain_failures(runs, now):
     return failures, reads
 
 
-def read_chain(github, now):
+def read_chain_runs(github):
     runs = github.json('GET', f'/actions/workflows/{CHAIN_WORKFLOW}/runs', {'status': 'completed', 'per_page': PAGE})
     listed = runs.get('workflow_runs') if isinstance(runs, dict) else None
     if not isinstance(listed, list):
         raise ReadFailed('CADEIA', 'LISTA_ILEGIVEL')
-    return chain_failures(listed, now)
+    return listed
+
+
+def read_chain(github, now):
+    return chain_failures(read_chain_runs(github), now)
+
+
+# --- the consumption of the cycles (D60 section 8, #238) ------------------------------------------------
+def _no_data(units, run, code):
+    return [{'unidade': unit, 'run': run, 'estado': 'SEM_DADO', 'nivel': None, 'observado_em': None,
+             'base': None, 'codigo': code} for unit in units]
+
+
+def alert_row(document, units, run):
+    """The consumption rows of one cycle run from its record, one per unit of the run title, tolerantly: anything
+    the record does not say exactly is ``SEM_DADO`` with a code, never a level and never zero. Only the shape of
+    ``finops.alert`` of the record is read (schema 1: ``level``, ``observed_at``, ``basis_origin``); no amount."""
+    def none(code):
+        return _no_data(units, run, code)
+    cycle = document.get('cycle') if isinstance(document, dict) else None
+    recorded = cycle.get('units') if isinstance(cycle, dict) else None
+    if not isinstance(recorded, list) or sorted(map(str, recorded)) != sorted(units):
+        return none('UNIDADES_DIVERGEM')
+    part = document.get('finops')
+    alert = part.get('alert') if isinstance(part, dict) else None
+    if not isinstance(alert, dict):
+        return none('CAMPO_AUSENTE')
+    if alert.get('schema') != ALERT_SCHEMA or type(alert.get('schema')) is not int:
+        return none('ESQUEMA_DESCONHECIDO')
+    level = alert.get('level')
+    if level is not None and not (type(level) is int and 1 <= level <= 100):
+        return none('NIVEL_INVALIDO')
+    try:
+        observed = rd._text(rd._instant(alert.get('observed_at'), 'alert.observed_at'))
+    except rd.InvalidInput:
+        return none('INSTANTE_INVALIDO')
+    if alert.get('basis_origin') not in rd.CONSUMPTION_BASES:
+        return none('BASE_DESCONHECIDA')
+    return [{'unidade': unit, 'run': run, 'estado': 'LIDO', 'nivel': level, 'observado_em': observed,
+             'base': alert['basis_origin'], 'codigo': None} for unit in units]
+
+
+def read_consumption(github, runs, now):
+    """``(rows, note)``: the consumption rows of the newest cycle runs of the window (``CONSUMPTION_RUNS`` at most,
+    each read once, no retry). A run whose record cannot be read still has its rows, ``SEM_DADO`` with the reason,
+    from the units of its title; a run whose title cannot be read has none and is counted in the note. After an
+    answer that says the quota is used up, the remaining runs are ``SEM_DADO`` ``LIMITE_DE_USO`` without a request."""
+    inside, _ = window_runs(runs, now)
+    rows, skipped, stopped = [], 0, False
+    for item, _ in inside[:CONSUMPTION_RUNS]:
+        run = item.get('id')
+        titled = CHAIN_TITLE.fullmatch(item.get('display_title') or '')
+        units = titled.group(1).split(' ') if titled else []
+        if type(run) is not int or run <= 0 or not units or any(rd.UNIT.fullmatch(unit) is None for unit in units):
+            skipped += 1
+            continue
+        try:
+            if stopped:
+                raise ReadFailed('CADEIA', 'LIMITE_DE_USO')
+            listed = github.json('GET', f'/actions/runs/{run}/artifacts', {'per_page': PAGE})
+            artifacts = listed.get('artifacts') if isinstance(listed, dict) else None
+            if not isinstance(artifacts, list):
+                raise ReadFailed('CADEIA', 'LISTA_ILEGIVEL')
+            named = [(int(found.group(2)), entry) for entry in artifacts if isinstance(entry, dict)
+                     and isinstance(entry.get('name'), str) and isinstance(entry.get('id'), int)
+                     and (found := CHAIN_RECORD.fullmatch(entry['name'])) and int(found.group(1)) == run]
+            if not named:
+                raise ReadFailed('CADEIA', 'SEM_ARTIFACT')
+            entry = max(named, key=lambda pair: pair[0])[1]
+            if entry.get('expired') is not False:
+                raise ReadFailed('CADEIA', 'ARTIFACT_EXPIRADO')
+            document = read_member(github.download(f'/actions/artifacts/{entry["id"]}/zip'), CHAIN_RECORD_MEMBER, 'CADEIA')
+            rows += alert_row(document, units, run)
+        except ReadFailed as error:
+            code = error.code if rd.CODE.fullmatch(error.code or '') else 'LEITURA_FALHOU'
+            stopped = stopped or code in LIMIT_CODES
+            rows += _no_data(units, run, code)
+    return rows, {'execucoes_sem_titulo': skipped, 'execucoes_lidas': min(len(inside), CONSUMPTION_RUNS)}
 
 
 # --- the origins --------------------------------------------------------------------------------------
@@ -368,9 +463,15 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
         read = True
     except ReadFailed as error:
         reads.append(_notice(error, 'DETECCAO'))
-    failures, chain_reads = [], []
+    failures, chain_reads, use = [], [], []
     try:
-        failures, chain_reads = read_chain(github, now)
+        listed = read_chain_runs(github)
+        failures, chain_reads = chain_failures(listed, now)
+        use, record['consumo_leitura'] = read_consumption(github, listed, now)
+        rd._consumption(use)
+    except rd.InvalidInput as error:
+        use = []
+        record['consumo_recusado'] = str(error)[:200]
     except ReadFailed as error:
         chain_reads = [_notice(error, 'CADEIA')]
     reads += chain_reads
@@ -389,13 +490,14 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
         else:
             try:
                 summary = rd.summarize(detection, now=now_text, previous=previous, failures=failures,
-                                       origins=origins, read_failures=reads)
+                                       origins=origins, read_failures=reads, consumption=use)
             except rd.InvalidInput as error:
                 record['deteccao_recusada'] = str(error)[:200]
                 reads.append({'fonte': 'DETECCAO', 'codigo': 'DETECCAO_RECUSADA'})
     if plan['publicar'] and summary is None:
         try:
-            summary = rd.unavailable(now=now_text, previous=previous, read_failures=reads, failures=failures)
+            summary = rd.unavailable(now=now_text, previous=previous, read_failures=reads, failures=failures,
+                                     consumption=use)
         except rd.InvalidInput as error:
             raise Refused(f'the state cannot be carried: {error}') from None
     record.update(detection_run=detection_id)

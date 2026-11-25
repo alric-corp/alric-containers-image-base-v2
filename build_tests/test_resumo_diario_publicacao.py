@@ -75,7 +75,9 @@ class FakeGitHub:
     """Answers by path, in the form of the REST API; records every call."""
 
     def __init__(self, comments=(), producer_runs=None, chain_runs=(), artifacts=None, archive=None,
-                 post_echo=None, fail=None):
+                 post_echo=None, fail=None, cycle_artifacts=None, cycle_zips=None):
+        self.cycle_artifacts = cycle_artifacts or {}      # cycle run id -> its artifact list
+        self.cycle_zips = cycle_zips or {}                # artifact id -> zip bytes
         self.comments = list(comments)
         self.producer_runs = producer_runs
         self.chain_runs = list(chain_runs)
@@ -104,6 +106,9 @@ class FakeGitHub:
         if path == f'/actions/workflows/{pub.CHAIN_WORKFLOW}/runs':
             return {'workflow_runs': self.chain_runs}
         if path.endswith('/artifacts'):
+            run = int(path.split('/')[3])
+            if run in self.cycle_artifacts:
+                return {'artifacts': self.cycle_artifacts[run]}
             return {'artifacts': self.artifacts if self.artifacts is not None else []}
         raise AssertionError(f'unexpected {method} {path}')
 
@@ -116,7 +121,10 @@ class FakeGitHub:
 
     def download(self, path):
         self.calls.append(('GET', path))
-        return self.archive
+        if path in self.fail:
+            raise pub.ReadFailed('CADEIA', self.fail[path])
+        number = int(path.split('/')[3])
+        return self.cycle_zips.get(number, self.archive)
 
 
 def producer(number=500, **options):
@@ -377,6 +385,134 @@ class ChainTests(unittest.TestCase):
             pub.read_chain(Github(), NOW)
 
 
+# The record of a cycle as the cycle runner writes it (#238: finops.alert, schema 1), the example of the guide of the
+# FinOps of the autonomy (finops-autonomia.md, 9.3); only the keys this reading uses are kept.
+def cycle_record(units=('go1-25',), alert='default'):
+    alert = {'schema': 1, 'level': 75, 'percent_of_budget': {'value': '80.0', 'origin': 'COBRANCA_REAL'},
+             'thresholds': [{'percent': 50, 'reached': True}, {'percent': 75, 'reached': True},
+                            {'percent': 90, 'reached': False}],
+             'basis_origin': 'COBRANCA_REAL', 'observed_at': '2026-11-24T08:00:00Z', 'destination': 'log',
+             'emitted_levels': [75]} if alert == 'default' else alert
+    return {'record': 'cycle-record', 'schema_version': 1, 'outcome': 'COMPLETE', 'cycle': {'units': list(units)},
+            'finops': {'configured': True, 'financial': True, 'preflights': [], 'alert': alert, 'measurement': None}}
+
+
+def record_artifact(run, attempt=1, number=None, expired=False):
+    return {'id': number or run * 10 + attempt, 'name': f'cycle-dev-record-r{run}-a{attempt}', 'expired': expired}
+
+
+class ConsumptionReadingTests(unittest.TestCase):
+    """D60 section 8: the alert of the cycle record, read tolerantly; a missing figure is never zero."""
+
+    def test_the_alert_of_the_record_becomes_one_row_per_unit(self):
+        rows = pub.alert_row(cycle_record(('go1-25', 'python3-13')), ['go1-25', 'python3-13'], 77)
+        self.assertEqual(rows, [{'unidade': unit_name, 'run': 77, 'estado': 'LIDO', 'nivel': 75,
+                                 'observado_em': '2026-11-24T08:00:00Z', 'base': 'COBRANCA_REAL', 'codigo': None}
+                                for unit_name in ('go1-25', 'python3-13')])
+        below = pub.alert_row(cycle_record(alert=dict(cycle_record()['finops']['alert'], level=None)), ['go1-25'], 77)
+        self.assertEqual((below[0]['estado'], below[0]['nivel']), ('LIDO', None))     # read, and below the first threshold
+
+    def test_everything_the_record_does_not_say_exactly_is_no_data_with_its_code(self):
+        good = cycle_record()['finops']['alert']
+        cases = {
+            'CAMPO_AUSENTE': [cycle_record(alert=None), {'cycle': {'units': ['go1-25']}},
+                              dict(cycle_record(), finops=None), dict(cycle_record(), finops={'alert': 'x'})],
+            'ESQUEMA_DESCONHECIDO': [cycle_record(alert=dict(good, schema=2)), cycle_record(alert=dict(good, schema=True)),
+                                     cycle_record(alert={k: v for k, v in good.items() if k != 'schema'})],
+            'NIVEL_INVALIDO': [cycle_record(alert=dict(good, level=v)) for v in (0, 101, '75', True, 75.0, [])],
+            'INSTANTE_INVALIDO': [cycle_record(alert=dict(good, observed_at=v)) for v in (None, 'ontem', 5)],
+            'BASE_DESCONHECIDA': [cycle_record(alert=dict(good, basis_origin=v)) for v in (None, 'FATURA', 'estimado')],
+            'UNIDADES_DIVERGEM': [cycle_record(('other',)), {'cycle': None}, [], None, {'cycle': {'units': 'go1-25'}}],
+        }
+        for code, documents in cases.items():
+            for document in documents:
+                with self.subTest(code=code, document=str(document)[:60]):
+                    rows = pub.alert_row(document, ['go1-25'], 5)
+                    self.assertEqual([(row['estado'], row['nivel'], row['codigo']) for row in rows],
+                                     [('SEM_DADO', None, code)])
+
+    def read(self, github, runs=None, now=NOW):
+        return pub.read_consumption(github, runs if runs is not None else github.chain_runs, now)
+
+    def cycle_run(self, number, units='go1-25', updated='2026-11-24T09:00:00Z', conclusion='success'):
+        return run_of(number, conclusion=conclusion, title=f'cycle DEV {units} at ' + '0' * 40, created=updated)
+
+    def test_the_record_of_a_cycle_run_is_read_from_its_artifact(self):
+        github = FakeGitHub(chain_runs=[self.cycle_run(77, 'go1-25 python3-13')],
+                            cycle_artifacts={77: [record_artifact(77)]},
+                            cycle_zips={771: zipped(cycle_record(('go1-25', 'python3-13')), name='cycle-record.json')})
+        rows, note = self.read(github)
+        self.assertEqual([(row['unidade'], row['run'], row['estado'], row['nivel']) for row in rows],
+                         [('go1-25', 77, 'LIDO', 75), ('python3-13', 77, 'LIDO', 75)])
+        self.assertEqual(note, {'execucoes_sem_titulo': 0, 'execucoes_lidas': 1})
+        self.assertEqual([call for call in github.calls if call[0] == 'GET'],
+                         [('GET', '/actions/runs/77/artifacts'), ('GET', '/actions/artifacts/771/zip')])
+
+    def test_the_latest_attempt_of_the_record_is_the_one_read(self):
+        github = FakeGitHub(chain_runs=[self.cycle_run(77)],
+                            cycle_artifacts={77: [record_artifact(77, 1), record_artifact(77, 2),
+                                                  {'id': 9, 'name': 'cycle-dev-record-r78-a9', 'expired': False}]},
+                            cycle_zips={772: zipped(cycle_record(alert=dict(cycle_record()['finops']['alert'], level=90)),
+                                                    name='cycle-record.json')})
+        self.assertEqual(self.read(github)[0][0]['nivel'], 90)
+
+    def test_a_record_that_cannot_be_read_still_has_its_rows_with_the_reason(self):
+        good = zipped(cycle_record(), name='cycle-record.json')
+        cases = {
+            'SEM_ARTIFACT': ({}, {}), 'ARTIFACT_EXPIRADO': ({77: [record_artifact(77, expired=True)]}, {}),
+            'MEMBRO_AUSENTE': ({77: [record_artifact(77)]}, {771: zipped({}, name='other.json')}),
+            'ZIP_ILEGIVEL': ({77: [record_artifact(77)]}, {771: b'PK nothing'}),
+            'JSON_ILEGIVEL': ({77: [record_artifact(77)]}, {771: zipped('{x', name='cycle-record.json')}),
+            'CAMPO_AUSENTE': ({77: [record_artifact(77)]}, {771: zipped(cycle_record(alert=None), name='cycle-record.json')}),
+        }
+        for code, (artifacts, zips) in cases.items():
+            with self.subTest(code=code):
+                github = FakeGitHub(chain_runs=[self.cycle_run(77)], cycle_artifacts=artifacts, cycle_zips=zips, archive=good if not zips and artifacts else None)
+                rows, _ = self.read(github)
+                self.assertEqual([(row['estado'], row['nivel'], row['codigo']) for row in rows], [('SEM_DADO', None, code)])
+
+    def test_a_listing_or_a_download_that_fails_is_no_data_for_that_run_and_the_others_go_on(self):
+        github = FakeGitHub(chain_runs=[self.cycle_run(77), self.cycle_run(78, 'python3-13')],
+                            cycle_artifacts={77: [record_artifact(77)], 78: [record_artifact(78)]},
+                            cycle_zips={781: zipped(cycle_record(('python3-13',)), name='cycle-record.json')},
+                            fail={'/actions/artifacts/771/zip': 'DOWNLOAD_HTTP_500'})
+        rows, _ = self.read(github)
+        self.assertEqual([(row['unidade'], row['estado'], row['codigo']) for row in rows],
+                         [('go1-25', 'SEM_DADO', 'DOWNLOAD_HTTP_500'), ('python3-13', 'LIDO', None)])
+
+    def test_an_answer_that_says_the_quota_is_used_up_stops_the_reading_without_another_request(self):
+        runs = [self.cycle_run(n) for n in (80, 79, 78)]
+        github = FakeGitHub(chain_runs=runs, fail={'/actions/runs/79/artifacts': 'HTTP_403'},
+                            cycle_artifacts={80: [record_artifact(80)]},
+                            cycle_zips={801: zipped(cycle_record(), name='cycle-record.json')})
+        rows, _ = self.read(github)
+        self.assertEqual([(row['run'], row['codigo']) for row in rows], [(80, None), (79, 'HTTP_403'), (78, 'LIMITE_DE_USO')])
+        self.assertNotIn(('GET', '/actions/runs/78/artifacts'), github.calls)
+
+    def test_only_the_newest_runs_of_the_window_are_read_and_a_run_outside_it_is_not(self):
+        runs = [self.cycle_run(n) for n in range(100, 100 - pub.CONSUMPTION_RUNS - 3, -1)]
+        runs.insert(2, self.cycle_run(5, updated='2026-11-23T11:59:59Z'))
+        github = FakeGitHub(chain_runs=runs)
+        rows, note = self.read(github)
+        self.assertEqual(len(rows), pub.CONSUMPTION_RUNS)
+        self.assertEqual(len([call for call in github.calls if call[1].endswith('/artifacts')]), pub.CONSUMPTION_RUNS)
+        self.assertNotIn(('GET', '/actions/runs/5/artifacts'), github.calls)
+        self.assertEqual(note['execucoes_lidas'], pub.CONSUMPTION_RUNS)
+
+    def test_a_run_whose_title_cannot_be_read_has_no_rows_and_is_counted(self):
+        github = FakeGitHub(chain_runs=[run_of(9, title='something else', updated='2026-11-24T09:00:00Z'),
+                                        dict(self.cycle_run(10), id='x')])
+        rows, note = self.read(github)
+        self.assertEqual((rows, note['execucoes_sem_titulo']), ([], 2))
+        self.assertEqual(github.calls, [])
+
+    def test_the_artifact_zip_must_hold_the_record(self):
+        self.assertEqual(pub.read_member(zipped({'a': 1}, name='cycle-record.json'), 'cycle-record.json', 'CADEIA'), {'a': 1})
+        with self.assertRaises(pub.ReadFailed) as raised:
+            pub.read_member(zipped({'a': 1}), 'cycle-record.json', 'CADEIA')
+        self.assertEqual((raised.exception.source, raised.exception.code), ('CADEIA', 'MEMBRO_AUSENTE'))
+
+
 class OriginTests(unittest.TestCase):
     def test_each_unit_goes_to_the_selector_with_its_two_members(self):
         calls = []
@@ -440,6 +576,28 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(asked, [['go1-25', 'go1-25-dev'], ['python3-13', 'python3-13-dev']])
         self.assertIn('python3-13', json.loads((out / 'record.json').read_text())['origens_recusadas'])
         self.assertFalse(plan['avisar'])                # a refused route is a known block, not a notice
+
+    def test_the_consumption_of_the_cycles_of_the_day_is_in_the_body_and_is_not_a_notice(self):
+        ran = run_of(77, conclusion='success', title='cycle DEV go1-25 at ' + '0' * 40, created='2026-11-24T05:00:00Z')
+        noisy = run_of(78, conclusion='success', title='cycle DEV python3-13 at ' + '0' * 40, created='2026-11-24T06:00:00Z')
+        github = world(previous_units=[unit('go1-25')], chain_runs=[ran, noisy])
+        github.cycle_artifacts = {77: [record_artifact(77)]}
+        github.cycle_zips = {771: zipped(cycle_record(), name='cycle-record.json')}
+        plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertIn('| go1-25 | r77 | 75% | 2026-11-24T08:00:00Z | COBRANCA_REAL |', body)
+        self.assertIn('| python3-13 | r78 | sem dado de consumo (SEM_ARTIFACT) | — | — |', body)
+        self.assertFalse(plan['avisar'])                              # the consumption is information
+        self.assertNotIn('consumo', rd.read_marker(body))
+        self.assertEqual(len(json.loads((out / 'record.json').read_text())['resumo']['consumo']), 2)
+
+    def test_the_consumption_is_reported_even_when_the_detection_is_unavailable(self):
+        ran = run_of(77, conclusion='success', title='cycle DEV go1-25 at ' + '0' * 40, created='2026-11-24T05:00:00Z')
+        github = FakeGitHub([published_yesterday(unit('go1-25'))[0]], None, [ran],
+                            cycle_artifacts={77: [record_artifact(77)]},
+                            cycle_zips={771: zipped(cycle_record(), name='cycle-record.json')})
+        plan, out = self.build(github)
+        self.assertIn('| go1-25 | r77 | 75% |', (out / 'body.md').read_text())
 
     def test_the_detection_already_published_is_not_published_twice(self):
         github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25')])

@@ -350,6 +350,92 @@ class IndeterminateCountTests(unittest.TestCase):
             rd.unavailable(now=NOW, previous=None, read_failures=[])
 
 
+def reading(unit_name='go1-25', run=123, level=75, observed='2026-11-19T12:00:00Z', base='COBRANCA_REAL'):
+    return {'unidade': unit_name, 'run': run, 'estado': 'LIDO', 'nivel': level, 'observado_em': observed, 'base': base,
+            'codigo': None}
+
+
+def no_data(unit_name='go1-25', run=123, code='CAMPO_AUSENTE'):
+    return {'unidade': unit_name, 'run': run, 'estado': 'SEM_DADO', 'nivel': None, 'observado_em': None, 'base': None,
+            'codigo': code}
+
+
+class ConsumptionTests(unittest.TestCase):
+    """D60 section 8 (#238): the FinOps alert of the cycle record, level, date and unit, consolidated in the summary."""
+
+    def test_the_level_the_date_and_the_unit_are_in_the_summary_and_in_its_text(self):
+        found = rd.summarize(detection(unit('go1-25'), unit('python3-13')), now=NOW,
+                             consumption=[reading('python3-13', 124, 90), reading('go1-25', 123, 75),
+                                          reading('go1-25', 125, None, '2026-11-19T13:00:00Z', 'ESTIMADO')])
+        self.assertEqual([(row['unidade'], row['run'], row['nivel']) for row in found['consumo']],
+                         [('go1-25', 123, 75), ('go1-25', 125, None), ('python3-13', 124, 90)])
+        written = rd.text(found)
+        self.assertIn('### Consumo dos ciclos do dia (FinOps; só relato, não é aviso)', written)
+        self.assertIn('| go1-25 | r123 | 75% | 2026-11-19T12:00:00Z | COBRANCA_REAL |', written)
+        self.assertIn('| go1-25 | r125 | abaixo do primeiro limiar | 2026-11-19T13:00:00Z | ESTIMADO |', written)
+        self.assertIn('| python3-13 | r124 | 90% | 2026-11-19T12:00:00Z | COBRANCA_REAL |', written)
+        self.assertNotRegex(written, r'USD|\$|dólar|R\$')              # no amount of money, ever
+        json.dumps(found)
+
+    def test_a_missing_figure_is_no_data_never_a_level_and_never_zero(self):
+        found = rd.summarize(detection(unit('go1-25')), now=NOW, consumption=[no_data(code='SEM_ARTIFACT')])
+        row = found['consumo'][0]
+        self.assertEqual((row['estado'], row['nivel'], row['observado_em'], row['base']), ('SEM_DADO', None, None, None))
+        written = rd.text(found)
+        self.assertIn('| go1-25 | r123 | sem dado de consumo (SEM_ARTIFACT) | — | — |', written)
+        self.assertNotIn('0%', written)
+        self.assertNotIn('abaixo do primeiro limiar', written)
+
+    def test_the_consumption_never_makes_a_notice_whatever_the_level(self):
+        for level in (50, 75, 90, 100, None):
+            with self.subTest(level=level):
+                found = rd.summarize(detection(unit('go1-25')), now=NOW, consumption=[reading(level=level)])
+                self.assertEqual((found['avisar'], found['avisos']), (False, []))
+                self.assertIn('Nenhum aviso', rd.text(found))
+        found = rd.summarize(detection(unit('go1-25')), now=NOW, consumption=[no_data()])
+        self.assertEqual((found['avisar'], found['avisos']), (False, []))
+
+    def test_without_consumption_there_is_no_section(self):
+        found = rd.summarize(detection(unit('go1-25')), now=NOW)
+        self.assertEqual(found['consumo'], [])
+        self.assertNotIn('Consumo', rd.text(found))
+
+    def test_the_consumption_is_not_state(self):
+        found = rd.summarize(detection(registered()), now=NOW, consumption=[reading()])
+        self.assertNotIn('consumo', rd.state(found))
+        self.assertNotIn('consumo', rd.compose(found).split('\n', 1)[0])
+        self.assertEqual(rd.state(found), rd.state(rd.summarize(detection(registered()), now=NOW)))
+
+    def test_a_run_with_no_detection_still_reports_its_consumption(self):
+        held = rd.unavailable(now=NOW, previous=None, read_failures=[{'fonte': 'DETECCAO', 'codigo': 'X'}],
+                              consumption=[reading()])
+        self.assertEqual(held['consumo'][0]['nivel'], 75)
+        self.assertIn('| go1-25 | r123 | 75% |', rd.text(held))
+
+    def test_rows_that_are_not_what_the_reader_gives_are_refused(self):
+        bad = {
+            'not a list': None, 'a row not an object': ['x'], 'no unit': dict(reading(), unidade=None),
+            'unit not a name': dict(reading(), unidade='A b'), 'no run': dict(reading(), run=None),
+            'run a bool': dict(reading(), run=True), 'run zero': dict(reading(), run=0),
+            'unknown state': dict(reading(), estado='TALVEZ'),
+            'level a string': dict(reading(), nivel='75'), 'level a bool': dict(reading(), nivel=True),
+            'level zero': dict(reading(), nivel=0), 'level above 100': dict(reading(), nivel=101),
+            'level a float': dict(reading(), nivel=75.0),
+            'no base': dict(reading(), base=None), 'unknown base': dict(reading(), base='FATURA'),
+            'no instant': dict(reading(), observado_em=None), 'bad instant': dict(reading(), observado_em='ontem'),
+            'a code on a reading': dict(reading(), codigo='X'),
+            'a figure with no data': dict(no_data(), nivel=75), 'a base with no data': dict(no_data(), base='ESTIMADO'),
+            'an instant with no data': dict(no_data(), observado_em=SEEN), 'no code': dict(no_data(), codigo=None),
+            'a code with spaces': dict(no_data(), codigo='com espaço'),
+            'a row twice': [reading(), reading()],
+            'too many': [reading(run=n + 1) for n in range(rd.CONSUMPTION_LIMIT + 1)],
+        }
+        for name, rows in bad.items():
+            with self.subTest(case=name), self.assertRaises(rd.InvalidInput):
+                rd.summarize(detection(unit('a')), now=NOW,
+                             consumption=rows if isinstance(rows, list) or rows is None else [rows])
+
+
 class StateTests(unittest.TestCase):
     def test_the_72_hour_deadline_and_its_state(self):
         cases = (

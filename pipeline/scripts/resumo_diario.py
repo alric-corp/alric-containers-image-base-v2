@@ -45,6 +45,13 @@ The state travels in the published comment (``marker`` / ``read_marker``): the c
 counts and the instants, with its SHA-256, in one HTML comment line. A comment of the repository does not
 expire, a GitHub artifact does. A marker that is not exactly what this module wrote is refused.
 
+The consumption (D60 section 8, #238): the FinOps alert of the cycle (``finops.alert`` of the cycle record: the level
+reached, 50, 75 or 90 by default, the date of the reading and the unit) is reported in its own section, one row per unit
+of each cycle of the day. It is information, never a notice (the default policy is "report": D21 and D49 fix when the owner
+is told, and this adds no rule), and it never carries an amount of money. A cycle whose record has no usable alert is
+``SEM_DADO`` ("sem dado de consumo"), with its code: a missing figure is never shown as a level or as zero. It is not state:
+it is not in the marker.
+
 The 72 hours are the detection's own reading (``gatilhos_seletor``): this module shows the deadline,
 ``inicio + 72 h`` (or ``inicio`` for an immediate rule), and the detection's state of it.
 
@@ -71,6 +78,9 @@ ORIGINS = ('WOLFI', 'ROTA_ALTERNATIVA')
 COUNT_CONFIRMED, COUNT_HELD = 'CONFIRMADA', 'INDETERMINADA'
 HOLD_REASONS = ('ACHADO_INDETERMINADO', 'UNIDADE_INCONCLUSIVA', 'UNIDADE_AUSENTE', 'DETECCAO_INDISPONIVEL')
 READ_SOURCES = ('DETECCAO', 'CADEIA', 'ESTADO', 'ORIGEM')
+CONSUMPTION_STATES = ('LIDO', 'SEM_DADO')
+CONSUMPTION_BASES = ('COBRANCA_REAL', 'ESTIMADO')       # what the level was read from (the report module of #244)
+CONSUMPTION_LIMIT = 200
 # D21, "me avisa se passar de 30 dias": strictly more than 30 days (D49, P1 a).
 NOTICE_AFTER = timedelta(days=30)
 # The summary of a day reads the detection of that day: at most this old, and never later than ``now``.
@@ -311,6 +321,36 @@ def _reads(read_failures):
     return found
 
 
+def _consumption(items):
+    """The consumption rows, checked and sorted by unit and run. A row is ``LIDO`` (a level, or None below the first
+    threshold, with the instant of the reading and what it was read from) or ``SEM_DADO`` (a code, and no figure)."""
+    _require(isinstance(items, (list, tuple)) and len(items) <= CONSUMPTION_LIMIT, 'consumption: not a list')
+    found, seen = [], set()
+    for item in items:
+        _require(isinstance(item, dict) and isinstance(item.get('unidade'), str)
+                 and UNIT.fullmatch(item['unidade']) is not None, 'consumption: a row without a valid unit')
+        run = item.get('run')
+        _require(type(run) is int and run > 0, 'consumption: a row without a run')
+        _require((item['unidade'], run) not in seen, 'consumption: a row twice')
+        seen.add((item['unidade'], run))
+        state = item.get('estado')
+        _require(state in CONSUMPTION_STATES, 'consumption: unknown state')
+        if state == 'LIDO':
+            level = item.get('nivel')
+            _require(level is None or (type(level) is int and 1 <= level <= 100), 'consumption: not a level')
+            _require(item.get('base') in CONSUMPTION_BASES and item.get('codigo') is None, 'consumption: no base')
+            found.append({'unidade': item['unidade'], 'run': run, 'estado': state, 'nivel': level,
+                          'observado_em': _text(_instant(item.get('observado_em'), 'consumption.observado_em')),
+                          'base': item['base'], 'codigo': None})
+        else:
+            _require(item.get('nivel') is None and item.get('base') is None and item.get('observado_em') is None
+                     and isinstance(item.get('codigo'), str) and CODE.fullmatch(item['codigo']) is not None,
+                     'consumption: a row without data carries a code and no figure')
+            found.append({'unidade': item['unidade'], 'run': run, 'estado': state, 'nivel': None,
+                          'observado_em': None, 'base': None, 'codigo': item['codigo']})
+    return sorted(found, key=lambda row: (row['unidade'], row['run']))
+
+
 def _origins(origins, names):
     if origins is None:
         return {}
@@ -370,7 +410,7 @@ def _notices(failures, counts, reads):
     return notices
 
 
-def summarize(detection, *, now, previous=None, failures=(), origins=None, read_failures=()):
+def summarize(detection, *, now, previous=None, failures=(), origins=None, read_failures=(), consumption=()):
     """The summary of one run: every unit of the detection, the counts and the notices of the day."""
     now = _instant(now, 'now')
     seen, units = _units(detection, now)
@@ -378,6 +418,7 @@ def summarize(detection, *, now, previous=None, failures=(), origins=None, read_
     carried = _carried(previous, seen, now)
     by_unit = _failures(failures)
     reads = _reads(read_failures)
+    use = _consumption(consumption)
     origin = _origins(origins, names)
     flagged = {unit['unidade']: set() for unit in units}
     actions = {unit['unidade']: _unit_action(unit, flagged[unit['unidade']]) for unit in units}
@@ -406,10 +447,10 @@ def summarize(detection, *, now, previous=None, failures=(), origins=None, read_
     notices = _notices(by_unit, derived, reads)
     return {'registro': RECORD, 'esquema': SCHEMA, 'agora': _text(now), 'dia': now.date().isoformat(),
             'deteccao_agora': _text(seen), 'avisar': bool(notices), 'avisos': notices, 'unidades': rows,
-            'contagens': derived}
+            'contagens': derived, 'consumo': use}
 
 
-def unavailable(*, now, previous, read_failures, failures=()):
+def unavailable(*, now, previous, read_failures, failures=(), consumption=()):
     """The summary of a run with no detection to read: nothing is invented, every count is held.
 
     The detection instant of the previous state is kept, so the next detection must be newer than it, and
@@ -418,13 +459,14 @@ def unavailable(*, now, previous, read_failures, failures=()):
     now = _instant(now, 'now')
     carried = _carried(previous, None, now)
     reads = _reads(read_failures)
+    use = _consumption(consumption)
     _require(reads, 'unavailable: the reason of the missing detection is the notice, give at least one')
     held = {key: _held(item, 'DETECCAO_INDISPONIVEL', now) for key, item in carried.items()}
     derived = [_derived(held[key]) for key in sorted(held)]
     notices = _notices(_failures(failures), derived, reads)
     return {'registro': RECORD, 'esquema': SCHEMA, 'agora': _text(now), 'dia': now.date().isoformat(),
             'deteccao_agora': None if previous is None else previous.get('deteccao_agora'),
-            'avisar': True, 'avisos': notices, 'unidades': [], 'contagens': derived}
+            'avisar': True, 'avisos': notices, 'unidades': [], 'contagens': derived, 'consumo': use}
 
 
 # --- the durable state: one marker line in the published comment -----------------------------------
@@ -489,6 +531,20 @@ def _code(value):
     return f'`{safe_text(value)}`'
 
 
+def _consumption_text(rows):
+    if not rows:
+        return []
+    lines = ['### Consumo dos ciclos do dia (FinOps; só relato, não é aviso)', '',
+             '| Unidade | Ciclo | Nível | Observado em | Base |', '| --- | --- | --- | --- | --- |']
+    for row in rows:
+        if row['estado'] == 'SEM_DADO':
+            lines.append(f"| {row['unidade']} | r{row['run']} | sem dado de consumo ({row['codigo']}) | — | — |")
+        else:
+            level = 'abaixo do primeiro limiar' if row['nivel'] is None else f"{row['nivel']}%"
+            lines.append(f"| {row['unidade']} | r{row['run']} | {level} | {row['observado_em']} | {row['base']} |")
+    return lines + ['']
+
+
 def text(summary):
     """The summary as Markdown, for a comment: one row per unit, the counts, then the notices."""
     lines = [f"## Resumo diário do self-healing (DEV) — {summary['dia']}", '',
@@ -505,6 +561,7 @@ def text(summary):
                   f"{item['dias']:.1f} | {item['estado']}{'' if item['motivo'] is None else ' (' + item['motivo'] + ')'} |"
                   for item in summary['contagens']]
         lines.append('')
+    lines += _consumption_text(summary.get('consumo') or [])
     if not summary['avisos']:
         lines.append('Nenhum aviso: nenhuma falha, nenhuma leitura que falhou e nenhum achado sem correção '
                      'há mais de 30 dias.')
