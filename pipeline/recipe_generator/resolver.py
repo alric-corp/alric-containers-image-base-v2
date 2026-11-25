@@ -307,6 +307,29 @@ def load_trust_policy(
         assert blob is not None
         package_files.append((path, blob.sha256))
 
+    release_dir = _check_repo_path(unit_policy.get("release_dir"), "release directory")
+    release_listing = _git(git_dir, "ls-tree", "-z", trust_commit, "--", f"{release_dir}/")
+    if release_listing.returncode != 0:
+        raise _trust_error("TRUST_ROOT_UNAVAILABLE", "git could not list the release directory at the trust commit",
+                           hold=True)
+    release_files: list[tuple[str, str]] = []
+    for record in release_listing.stdout.split(b"\0"):
+        if not record:
+            continue
+        meta, _, raw_path = record.partition(b"\t")
+        mode, kind = meta.split()[0], meta.split()[1]
+        path = raw_path.decode("utf-8")
+        if kind == b"tree" or path == verifier_blob.path:
+            continue  # version directories, keys/ and coverage/ have their own rules; the verifier is an anchor
+        if kind != b"blob" or mode not in _REGULAR_MODES:
+            raise _trust_error(
+                "TRUST_ROOT_INCONSISTENT",
+                f"release path '{path}' at the trust commit is not a regular file (mode {mode.decode()})",
+            )
+        blob = _read_blob(git_dir, trust_commit, path)
+        assert blob is not None
+        release_files.append((path, blob.sha256))
+
     return TrustPolicy(
         trust_commit=trust_commit,
         family=family,
@@ -321,6 +344,7 @@ def load_trust_policy(
         approved_assessment=assessment,
         approved_non_regression=non_regression,
         package_files=tuple(sorted(package_files)),
+        release_files=tuple(sorted(release_files)),
     )
 
 
@@ -386,6 +410,30 @@ def read_candidate(root: Path, rel: str) -> bytes | None:
 
 def _candidate_error(exc: CandidatePathError) -> RecipeGenerationError:
     return RecipeGenerationError("CANDIDATE_PATH_REFUSED", str(exc))
+
+
+def _top_level_files(root: Path, repo_dir: str, skip: str) -> tuple[list[str], list[str]]:
+    """Entries directly in ``repo_dir`` that are not directories: regular files, and the odd ones (links,
+    FIFOs, devices), whose targets are never read. ``skip`` (the verifier) has its own rule."""
+    base = _candidate_root(root)
+    start = base / repo_dir
+    try:
+        if not stat.S_ISDIR(os.lstat(start).st_mode):
+            return [], [repo_dir]
+    except FileNotFoundError:
+        return [], []
+    files, odd = [], []
+    with os.scandir(start) as listing:
+        names = sorted(entry.name for entry in listing)
+    for name in names:
+        rel = f"{repo_dir}/{name}"
+        if rel == skip:
+            continue
+        mode = os.lstat(start / name).st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        (files if stat.S_ISREG(mode) else odd).append(rel)
+    return files, odd
 
 
 def _tree_entries(root: Path, repo_dir: str) -> tuple[dict[str, str], list[str]]:
@@ -464,6 +512,16 @@ def compare_candidate_tree(candidate_root: Path, trust: TrustPolicy) -> list[Tre
     for blob in trust.template_blobs:
         if blob.path not in trusted_package:
             compare(blob.path, blob.sha256, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD")
+    # Release helpers and README (derive-binary-hash.sh, check-recipe-pins.sh, ...): a structural change (P3-3).
+    if trust.release_files:
+        release_dir = trust.release_files[0][0].rsplit("/", 1)[0]
+        trusted_release = dict(trust.release_files)
+        candidate_release, release_odd = _top_level_files(candidate_root, release_dir, trust.verifier.path)
+        for path in release_odd:
+            findings.append(TreeFinding("STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD", path,
+                                        "not a regular in-tree file"))
+        for path in sorted((set(trusted_release) | set(candidate_release)) - set(release_odd)):
+            compare(path, trusted_release.get(path), "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD")
     package_files, package_odd = _tree_entries(candidate_root, PACKAGE_REPO_DIR)
     for path in package_odd:
         findings.append(TreeFinding("STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD", path,
