@@ -21,10 +21,12 @@ from . import validate as v
 
 API = 'https://endoflife.date/api/v1'
 MAPPING = {
-    'dotnet10': ('dotnet', '10'), 'go1-25': ('go', '1.25'), 'go1-26': ('go', '1.26'),
-    'nodejs22': ('nodejs', '22'), 'nodejs24': ('nodejs', '24'),
-    'python3-13': ('python', '3.13'), 'python3-14': ('python', '3.14'),
+    'dotnet10': ('dotnet', '10'), 'go1-25': ('go', '1.25'), 'go1-26': ('go', '1.26'), 'go1-27': ('go', '1.27'),
+    'nodejs22': ('nodejs', '22'), 'nodejs24': ('nodejs', '24'), 'nodejs26': ('nodejs', '26'),
+    'python3-13': ('python', '3.13'), 'python3-14': ('python', '3.14'), 'python3-15': ('python', '3.15'),
 }
+# The units the pinned public examples of tests/fixtures cover; go1-27, nodejs26 and python3-15 (D11, #211) were
+# mapped after them, by the product/cycle endpoints that answered 200 on 2026-11-19.
 UNMAPPED_JAVA = frozenset({'java21', 'java25'})
 OFFICIAL_URLS = {
     'dotnet': 'https://dotnet.microsoft.com/platform/support/policy/dotnet-core',
