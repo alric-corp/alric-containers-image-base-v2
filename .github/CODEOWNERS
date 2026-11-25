@@ -1,0 +1,18 @@
+# Code owners of the files that define what the Factory trusts (#234, D60 5).
+#
+# THIS FILE HAS NO EFFECT BY ITSELF. It only takes effect when the Owner turns on "Require review from Code
+# Owners" in the protection of the develop branch and creates the team below with the accounts that may approve
+# (docs/engineering/gate-protegido-identidade-d60.md, section 6, S2 and S4). The CODEOWNERS file that counts is the
+# one on the BASE branch of the pull request. pipeline/scripts/identity_gate.py holds the same list of paths
+# (PROTECTED_PREFIXES and PROTECTED_FILES) and a contract test equates the two.
+#
+# Order matters: the last matching pattern takes precedence.
+
+/.github/workflows/                       @alric-corp/factory-code-owners
+/.github/CODEOWNERS                       @alric-corp/factory-code-owners
+/pipeline/identity/                       @alric-corp/factory-code-owners
+/pipeline/scripts/identity_policy_check.py @alric-corp/factory-code-owners
+/pipeline/scripts/identity_gate.py        @alric-corp/factory-code-owners
+/policies/                                @alric-corp/factory-code-owners
+/build_tests/test_identity_*              @alric-corp/factory-code-owners
+/tests/contracts/test_identity_*          @alric-corp/factory-code-owners
