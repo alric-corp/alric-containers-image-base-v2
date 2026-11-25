@@ -236,8 +236,8 @@ class WorkflowMutantTests(unittest.TestCase):
     def test_a_condition_or_a_quiet_failure_anywhere_else_is_rejected(self):
         self.assertRejects(self.mutate('    timeout-minutes: 5\n', '    timeout-minutes: 5\n    continue-on-error: true\n'), 'continue-on-error')
         self.assertRejects(self.mutate('  build:\n    name:', "  build:\n    if: github.event_name == 'push'\n    name:"), 'only condition')
-        self.assertRejects(self.mutate('      - name: Show the interpreter\n        run: |\n          python -VV\n          python -m pip --version\n',
-                                       '      - name: Show the interpreter\n        if: always()\n        run: |\n          python -VV\n          python -m pip --version\n', 3), 'only condition')
+        self.assertRejects(self.mutate('      - name: Show the interpreter\n        run: |\n          python -I -VV\n          python -I -m pip --version\n',
+                                       '      - name: Show the interpreter\n        if: always()\n        run: |\n          python -I -VV\n          python -I -m pip --version\n', 3), 'only condition')
 
     def test_a_renamed_or_duplicated_check_name_is_rejected(self):
         self.assertRejects(self.mutate(f'    name: {CHECK_NAME}\n', '    name: Suite and architecture tests (Python 3.14)\n'), 'exactly one job is named')

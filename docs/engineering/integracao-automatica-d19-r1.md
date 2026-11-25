@@ -1,0 +1,108 @@
+# Integração automática de PR mecânico (#218, D19-R1): corte 1
+
+| Campo | Valor |
+| --- | --- |
+| Item | #218 (D19-R1 do Owner, em [#214](https://github.com/alric-corp/alric-containers-image-base-v2/issues/214#issuecomment-7034161655)) |
+| Autora | Claude Code, sessão OP 2 (transferência 7080434269, D56) |
+| Estado | CORTE 1 = **fundação**: o verificador e o executor, provados com dados e API simulados. **Não** é a #218 completa e **não** torna elegível uma atualização completa de Node: a atualização real traz também o diretório de release (`PINS`, manifesto, assinatura), que a política v1 ainda proíbe. O cenário 1 da D19-R1 (atualização elegível, PR, CI e merge sem humano) é inatingível até o corte 2. Não é aceite do Owner, não ativa nada e não toca em permissões, Settings nem proteção |
+| Código | `pipeline/scripts/mechanical_update_eligibility.py` (verificador), `pipeline/scripts/mechanical_update_merge.py` (executor) |
+| Política | `pipeline/mechanical-update/D19.json`, **fora de `policies/`** (a pasta é o conjunto fechado da CL-08; ver a [nota 7046571739](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7046571739)) |
+| Testes | `build_tests/test_mechanical_update_eligibility.py`, `build_tests/test_mechanical_update_merge.py` |
+
+## O que este corte entrega
+
+Os três papéis da D19-R1 §3 são separados por código e por credencial. Este corte entrega os dois que decidem e mesclam.
+
+| Papel | Quem | O que faz | Credencial (corte 2) |
+| --- | --- | --- | --- |
+| Gerador do PR | #255/#257 e o detector (#215), fora deste item | abre o PR com versão, hashes e pins | a do gerador, sem permissão de merge |
+| Verificador independente | `mechanical_update_eligibility.decide` | decide ELIGIBLE ou HOLD, só com dados | só leitura |
+| Executor de merge | `mechanical_update_merge.execute` | relê o PR vivo, confere e mescla | a única com escrita na `develop`: a Fine-grained PAT `FACTORY_MECHANICAL_UPDATE_PAT` (decisão definitiva do Owner; sem GitHub App), nunca administradora nem com bypass |
+
+O corte 2 acrescenta os dois workflows e as linhas deles nos arquivos compartilhados (matriz de identidades, inventário, dependências, retenção de artefatos e `docs/technical/03-workflows.md`). Fica de fora por pedido da transferência: só linhas próprias, em commits separados.
+
+## Como a decisão é tomada
+
+O verificador não lê label, título, corpo, autor nem commit message do PR. Entra com a política, lida da `develop` (nunca do head do PR), e com `facts`: o PR, os arquivos alterados (antes e depois), os check runs, o SHA vigente da `develop` e a **evidência de origem**. A evidência vem do arquivo oficial de checksums e da assinatura do fornecedor, lidos pelo corte 2; o gerador não a fornece. O PR é conferido contra a evidência, não contra o que ele declara.
+
+Cada regra devolve um motivo próprio, e todo erro não previsto vira HOLD:
+
+| Regra (D19-R1 §2) | Código |
+| --- | --- |
+| mudança fora da allowlist | `OUTSIDE_ALLOWLIST`, `FORBIDDEN_PATH`, `UNIT_MISMATCH` |
+| workflow, IAM, Terraform, política, contrato, âncora de confiança | `FORBIDDEN_PATH` (prefixos da política) |
+| arquivo que não é edição de texto no lugar | `FILE_NOT_MODIFIED_IN_PLACE`, `FILE_NOT_TEXT_OR_TRUNCATED`, `FILE_TOO_LARGE`, `FILE_UNCHANGED` |
+| linha extra ou estrutura alterada | `LINE_COUNT_CHANGED`, `LINE_KIND_NOT_ALLOWED`, `LINE_STRUCTURE_CHANGED` |
+| hash divergente | `HASH_MISMATCH`; assinatura não comprovada: `SIGNATURE_NOT_VERIFIED` |
+| origem fora dos hosts da política | `ORIGIN_NOT_ALLOWED` |
+| versão não maior ou diferente da evidência | `VERSION_NOT_NEWER`, `VERSION_INVALID`, `VERSION_MISMATCH` |
+| componentes embutidos sem cobertura (D41) | `COVERAGE_MISSING`, `COVERAGE_UNKNOWN` |
+| regressão de CVE (D46) | `CVE_REGRESSION` |
+| CI incompleta, reprovada ou inconclusiva | `CI_INCONCLUSIVE`, `CI_FAILED` |
+| divergência de SHA, base ou identidade | `BASE_NOT_CURRENT`, `BASE_REF_DIFFERENT`, `HEAD_FROM_ANOTHER_REPOSITORY`, `PR_NOT_OPEN` |
+| terminador de linha que não é LF | `LINE_TERMINATOR_NOT_ALLOWED` |
+| texto que não é o objeto git do PR, ou lista de arquivos cortada | `BLOB_MISMATCH`, `FILES_INCOMPLETE` |
+| autor que não é a identidade de automação | `AUTHOR_NOT_ALLOWED` |
+| classe de mudança que não é `version_update` | `CHANGE_CLASS_NOT_SUPPORTED` |
+| estado desconhecido | `FACTS_INVALID`, `FILES_INVALID`, `POLICY_INVALID`, `PINS_UNREADABLE`, `EVIDENCE_INVALID`, `UNEXPECTED_STATE` |
+
+A mudança de cada arquivo é conferida linha a linha. Só trocam as linhas de versão, `epoch`, `url`, `uri`, `expected-sha256`, o hash do binário e comentários, e cada linha mantém a estrutura: depois de trocar a versão por um marcador e os hashes por outro, a linha antiga e a nova têm de ser iguais. Os hashes do tarball e do binário, por arquitetura, têm de ser exatamente os da evidência, e a versão nova, a da evidência.
+
+## O executor de merge
+
+Roda num job próprio, sem checkout e sem executar nada do PR. Recebe a decisão e a **refaz contra o estado vivo**:
+
+- a decisão tem de ser ELIGIBLE e do mesmo SHA de política que o executor leu agora;
+- o PR tem de estar aberto, com o head e a base da decisão, e a base tem de ser a `develop` vigente. Se outro PR mecânico entrou antes, a base mudou e o resultado é HOLD (corrida entre dois PRs);
+- o check obrigatório é lido de novo no head vivo;
+- o merge usa `sha=<head decidido>`: o GitHub recusa se o head mudou entre a conferência e o merge;
+- depois do merge, o executor lê de volta: o PR está mesclado, o merge commit é o que a API devolveu e os pais são a base e o head decididos.
+
+Repetir a execução em PR já mesclado no head decidido devolve `ALREADY_MERGED` e não chama o merge de novo.
+
+## Fronteira de autoridade do executor
+
+A decisão é um dado, não uma ordem. O executor valida o formato exato dela (chaves, tipos, SHAs de 40 e 64 hex, `pr` inteiro positivo, sem booleano, decimal nem texto) e o SHA-256 canônico que o job de verificação publicou. Decisão forjada, de outro PR, de outra política ou adulterada é HOLD antes de qualquer chamada. O verificador exige que o autor do PR seja a identidade de automação listada na política (`authors`, lida da `develop`); com a lista vazia, que é o estado de hoje, nenhum PR é elegível. Cada arquivo traz o objeto git (`before_blob`, `after_blob`) e o texto tem de reproduzi-lo, e o PR traz a contagem total de arquivos: lista cortada e `before` forjado são HOLD. O check obrigatório tem de ser do app `github-actions`, um só no head; a leitura de check runs pagina até o total ou é HOLD.
+
+## Falha antes e depois do merge
+
+| Família | Resultado | O que significa | O que fazer |
+| --- | --- | --- | --- |
+| antes de escrever | `HOLD` | nenhum merge foi feito | corrigir a causa e repetir |
+| a API confirmou o merge, mas o read-back falhou, ou a resposta se perdeu e o PR consta mesclado | `MERGED_UNVERIFIED` | **o merge existe**; a base ou o head lidos de volta não são os decididos | reconciliar; nunca repetir o merge |
+| a resposta se perdeu e o estado não pôde ser relido | `MERGE_OUTCOME_UNKNOWN` | não se sabe se o merge ocorreu | reconciliar; nunca repetir o merge |
+
+## A corrida da base e a proteção da `develop`
+
+Uma leitura imediatamente antes do merge **não** elimina a corrida da base: a `develop` pode andar entre a leitura e o PUT, e o PUT só aceita o head (`sha`), não a base. O que garante a base é a proteção da `develop`, não o código:
+
+1. com a proteção atual (um check obrigatório e branch atualizada exigida, `strict`), o GitHub recusa o merge de um PR cuja base não é a ponta da `develop` (HTTP 405); o executor devolve HOLD e nada foi escrito;
+2. essa recusa **só vale para quem não contorna a proteção**. Com `enforce_admins` desligado, uma credencial de administrador mescla mesmo com a base velha ou com o check vermelho. Por isso a PAT não pode ser de administrador nem ter bypass, e a configuração exigida do Owner está no fim deste documento;
+3. se, ainda assim, a `develop` andar e o merge sair, o read-back vê que os pais não são a base e o head decididos e devolve `MERGED_UNVERIFIED` (o merge existe, a reconciliação decide), em vez de declarar sucesso.
+
+## Credencial: Fine-grained PAT
+
+Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escrita é uma Fine-grained PAT, no segredo `FACTORY_MECHANICAL_UPDATE_PAT`, criada pelo Owner. O corte 2 a entrega só ao job `merge`; o job `verify` usa o token de leitura do run e nunca a recebe. Ausente, inválida ou expirada, a credencial resulta em HOLD (`CREDENTIAL_ABSENT`, `CREDENTIAL_REJECTED`), sem caminho alternativo. A PAT autentica o merge, então o merge dispara a CI de push e a continuação da Factory (o `GITHUB_TOKEN` não dispara novos workflows).
+
+## O que a garantia não cobre
+
+- **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v2`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
+- **D41 e D46 como cálculo.** São campos obrigatórios da evidência, não são calculados aqui: o verificador recusa a ausência e o estado desconhecido, mas não decide se há CVE.
+- **A proteção da `develop`.** O merge respeita a proteção atual (um check obrigatório, branch atualizada, `enforce_admins` desligado). Este corte não a altera; ela é a barreira final, e só vale para uma credencial que não a contorne (seção acima).
+- **O que acontece depois do merge.** A CI de push e a continuação da Factory dependem de a identidade do merge não ser o `GITHUB_TOKEN` (que não dispara novos workflows). Isso é do corte 2 e do GitHub App dedicado, que é do Owner (lacuna 3 da reserva).
+- **Outras rotas e o diretório de release.** A política v1 cobre só a receita Melange da rota A do Node (nodejs22 e nodejs24). O diretório `pipeline/release/<unidade>/v<versão>/` (`PINS`, manifesto, assinatura), Java, .NET, `upstream.json` e `coverage/` voltam como HOLD até o corte 2, que os admite com padrões exatos.
+- **Classes de mudança.** Só `version_update` (versão dentro da mesma origem). `origin_transition` (troca de origem, D21-R1: CRITICAL ou HIGH imediata, MEDIUM ou LOW só com a janela de até 72 horas provada) e `coverage_evidence` (D41 e D46) são HOLD `CHANGE_CLASS_NOT_SUPPORTED`; entram em cortes próprios, sem alterar o seletor #216 nem duplicar o gerador #255.
+- **Tempo.** Uma decisão antiga nunca vale: o head e a base são conferidos de novo no merge. Não há janela de validade por tempo, porque o SHA é o vínculo.
+- **Duplicidade de PR.** Não é deste corte (o gerador abre o PR). A prova hospedada do cenário 6 (execução repetida) cobre o PR e o merge duplicados.
+
+## Prova hospedada (D19-R1 §5, do Conductor e do Owner)
+
+Os seis cenários são provados em execução real, depois da revisão e de autorização própria: atualização elegível (PR, CI e merge sem humano), mudança extra (HOLD), hash inválido (HOLD), CI reprovada (HOLD), head ou base alterados (nova validação ou HOLD) e execução repetida (sem PR nem merge duplicado). Os testes deste corte provam a lógica de cada recusa por código; não substituem a prova hospedada.
+
+## Configuração que o Owner precisa fazer (nada foi alterado por este corte)
+
+1. Criar uma **Fine-grained PAT** de uma conta que **não** seja administradora do repositório e não esteja em lista de bypass, restrita a este repositório, com o mínimo para mesclar: Contents (escrita), Pull requests (escrita), Checks e Metadata (leitura). Sem permissão de administração.
+2. Guardá-la como segredo de repositório `FACTORY_MECHANICAL_UPDATE_PAT`.
+3. **Ou** ligar `enforce_admins` na proteção da `develop`. Sem um dos dois (conta sem bypass, ou `enforce_admins` ligado), a proteção não barra uma credencial que a contorna, e a garantia da base cai para o read-back.
+4. Informar o id numérico da conta da automação para a lista `authors` de `pipeline/mechanical-update/D19.json` (a coordenação o registra por PR revisado).
+5. Só no corte 2: definir a variável `MECHANICAL_UPDATE_ENABLED=true` quando decidir ativar. Este corte não a define.
