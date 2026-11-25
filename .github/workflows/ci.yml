@@ -44,14 +44,66 @@ jobs:
           fetch-depth: 2
 
       - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
+      # --- #234, D59: identity matrix judged by the BASE commit (begin) -------------------------
+      # What this step judges: the MATRIX, its rules and the WORKFLOWS of the PR, with the verifier of
+      # the base commit (V-10, V-6, V-11, V-12). What it does NOT judge: the CODE of the verifier in
+      # the PR (a change only in identity_policy_check.py passes with 0 violations; only the review
+      # and the PR's own suite read it, so a chain of two PRs can loosen it and then pass a
+      # weakening), and the step itself (GitHub runs the ci.yml of the PR, so a PR can remove it).
+      # The closure is the protected gate of D60 5, a delivery of its own, not implemented here
+      # (docs/engineering/matriz-identidades-autonomia.md, 8 and 13).
+      # Position and interpreter matter: it comes right after setup-python, before any step that
+      # runs Python, pip or a script with the checkout as the working directory (a pip.py at the
+      # root of the PR would run there and could put a fake python on GITHUB_PATH), it calls the
+      # interpreter by the absolute path setup-python reports, with -I -B and from RUNNER_TEMP.
+      # Fail closed: no resolvable base commit, no pass. Tested by
+      # build_tests/test_identity_ci_trusted_step.py, which runs this very script.
+      - name: Judge the identity matrix with the verifier of the base commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          FETCH_TOKEN: ${{ github.token }}
+          TRUSTED_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          cd "$RUNNER_TEMP"
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push) base="$PUSH_BEFORE_SHA" ;;
+            *) echo "::error::identity gate: unexpected event $EVENT_NAME"; exit 1 ;;
+          esac
+          if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || [[ "$base" =~ ^0{40}$ ]]; then
+            echo "::error::identity gate: no base commit to judge against"
+            exit 1
+          fi
+          if [[ "$TRUSTED_PYTHON" != /* ]] || [ ! -x "$TRUSTED_PYTHON" ]; then
+            echo "::error::identity gate: setup-python did not report an absolute interpreter path"
+            exit 1
+          fi
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
+          git -C "$GITHUB_WORKSPACE" -c "http.extraheader=$header" fetch --no-tags --depth=1 origin "$base"
+          resolved="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify "$base^{commit}")" || resolved=""
+          if [ "$resolved" != "$base" ]; then
+            echo "::error::identity gate: the base is not a commit that resolved"
+            exit 1
+          fi
+          trusted="$RUNNER_TEMP/identity-trusted-base"
+          rm -rf "$trusted"
+          mkdir -p "$trusted"
+          git -C "$GITHUB_WORKSPACE" archive "$base" pipeline/scripts/identity_policy_check.py | tar -x -C "$trusted"
+          "$TRUSTED_PYTHON" -I -B "$trusted/pipeline/scripts/identity_policy_check.py" \
+            --repo-root "$GITHUB_WORKSPACE" --base-ref "$base"
+      # --- #234, D59: identity matrix judged by the BASE commit (end) ---------------------------
+
       - name: Show the interpreter
         run: |
-          python -VV
-          python -m pip --version
+          python -I -VV
+          python -I -m pip --version
 
       - name: Install the package from the checkout
         run: python -m pip install '.[aws]'

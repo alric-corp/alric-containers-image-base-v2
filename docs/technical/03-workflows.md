@@ -827,8 +827,8 @@ avaliador usa o relógio dele como início (alguns minutos depois da criação d
 (`push`, `pull_request`, `workflow_run`, `repository_dispatch`, `workflow_call`...) é recusado (saída 2). Num run agendado não há
 inputs: o `sha` é o `GITHUB_SHA` do próprio run, o modo é fixo `evaluate` (o input `mode` não é lido), o catálogo inteiro,
 `expected_interval_minutes` = 720 (as duas execuções são 12 h uma da outra; um slot que não rodou aparece como atraso). O script
-repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 9
-unidades, 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
+repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 12
+unidades (D60 §4; eram 9 na D58), 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
 registro é `HOLD`, como já era.
 
 **O registro do gatilho.** `trigger`: `event` (`schedule` ou `workflow_dispatch`), `cron` (só o texto da expressão que
@@ -842,7 +842,7 @@ veredito. **Prova de execução sem humano:** o registro diz `schedule`; a evid�
 (`event` igual a `schedule`).
 
 **Limites autorizados (D58) e o que não está autorizado.** Autorizado: avaliação agendada e automática, consultas só de leitura,
-registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 9 unidades,
+registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 12 unidades (D60 §4, eram 9 na D58),
 400 requisições por avaliação e janela de 24 horas. **Não autorizado e inexistente neste workflow:** disparar ciclos AWS
 mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraestrutura. O workflow não ganhou `actions: write`,
 `id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.

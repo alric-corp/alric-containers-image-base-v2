@@ -213,7 +213,8 @@ DAY_SECONDS = 86400
 # The parameters and their bounds (the Owner fixes the values; these are the declared defaults of this cut).
 DEFAULT_INTERVAL_MINUTES = 1440
 DEFAULT_WINDOW_HOURS = 24
-DEFAULT_MAX_UNITS = 9
+# D60 section 4 (the Owner approved the raise from 9 to 12 units per evaluation; the other limits stay as D58 fixed them).
+DEFAULT_MAX_UNITS = 12
 DEFAULT_MAX_CYCLE_RUNS = 12
 DEFAULT_MAX_REQUESTS = 400
 # A cycle in flight is a normal state once a clock starts cycles (#239 cut 3c-1c): the unit is DEFERRED (green), not a failure.
@@ -238,7 +239,7 @@ SCHEDULE_INTERVAL_MINUTES = 720
 # is far over the minutes seen at an off-the-hour minute and far under the 12 hours to the next slot. It informs, it decides nothing.
 LATE_START_SECONDS = 1800
 # What a scheduled evaluation is authorized to do (D58): at most these, whatever the arguments say. They are the defaults.
-SCHEDULE_AUTHORIZED = {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
+SCHEDULE_AUTHORIZED = {'max_units': 12, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
 # The records of the cycles (``cycle-dev-record-*``) are kept 90 days, and the baseline of a unit is the record of its last
 # COMPLETE cycle: a unit that does not change loses its baseline. A baseline older than ``max_baseline_age_days`` is flagged
 # in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); a COMPLETE-candidate run whose record

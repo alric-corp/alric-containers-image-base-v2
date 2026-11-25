@@ -9,6 +9,7 @@
 | Autoria | Claude Code, designado implementador desta rodada pelo owner em 2026-11-01. Às 21:11Z o Issue #56 não tinha IMPLEMENTATION_REQUEST; a base e a branch foram escolhidas pelo implementador e aguardam confirmação do Conductor |
 | Revisão | Codex, REVIEW_RESULT no SHA exato; aceite e decisões são do owner |
 | Escopo de arquivos | só este documento, novo. Nenhum contrato, política, Terraform ou código muda |
+| Emenda 2026-11-24 | **§14 novo** e notas "superado por §14" nas fichas RT-14 a RT-17, no §6, no EM-07, nos RD-02, RD-06, RD-07 e RD-08 e nas premissas PR-03 e PR-04. O documento segue como a proposta de 2026-11-01; as decisões do Owner RD-02(b), RD-06(b), RD-07(a) e RD-08(a) estão no §14 (#41, comentário 7122082119). O prazo de 90 dias foi **aprovado pelo Owner em 2026-11-24 (D59)**; a expiração segue fail-closed até os mecanismos estarem provados |
 
 ## 0. Como ler
 
@@ -138,6 +139,8 @@ Estes requisitos já valem. Uma proposta que contrarie algum deles precisa de em
 | RQ-17 | **Executor compartilhado (D4, opção A, ainda proposta).** O executor sobe artifacts com retenção própria: `validated-oci-<framework>`, 3 dias; `sbom-*` (com `apko.lock.json`), `build-scans-*`, `runtime-*` e `melange-*`, 30 dias. Mudar o executor exige autorização do owner | {D4:12}, {EX-VAL:1610}, {EX-VAL:1568}, {EX-VAL:1599}, {EX-RT:111}, {EX-VAL:744}, {AC:153} |
 | RQ-18 | **Mudanças de configuração.** Nenhuma alteração de retenção sem autorização específica do owner. Contratos `contrato-*.md` pertencem ao integrador | {AC:153}, {AC:38} |
 
+**Emenda 2026-11-24 (superado por §14, só para HOM).** RQ-01 (nenhuma expiração sob `v2/`) e RQ-12 ("Object Lock fica adiado; rever para HOM") não valem mais para HOM: a RD-02(b) decide lifecycle e expiração automática dos registros (fail-closed até os mecanismos estarem provados; a D59 já confirmou o prazo) e a RD-07(a) desabilita o Object Lock definitivamente. RQ-13 (criptografia) vale para HOM como `AES256` e SSE-S3, sem KMS (RD-08(a)). RQ-02 e RQ-06 continuam e geram os requisitos R-1 e R-2 da CL-10 §14.4.
+
 ## 4. Tabela de retenção por classe e ambiente
 
 ### 4.1 Resumo
@@ -157,10 +160,10 @@ Estes requisitos já valem. Uma proposta que contrarie algum deles precisa de em
 | RT-11 | DEV | C5 | artifacts e logs próprios da V2 | política declarada por prefixo, com lint | RD-09 |
 | RT-12 | DEV | C5 | artifacts do executor compartilhado | aceitar a retenção do executor ou pedir mudança | RD-10 |
 | RT-13 | DEV | — | recursos de conformidade | sem mudança | — |
-| RT-14 | HOM | C1 | recibos e evidências | sem expiração; Object Lock decidido antes da criação | RD-02, RD-07 |
+| RT-14 | HOM | C1 | recibos e evidências | sem expiração; Object Lock decidido antes da criação | RD-02, RD-07 **Emenda 2026-11-24: superado por §14.** |
 | RT-15 | HOM | C2 | estado V2 e Terraform HOM | corrente nunca expira; não correntes como em DEV | RD-03, RD-04 |
-| RT-16 | HOM | C3 | índices copiados por digest | sem lifecycle até o recovery fixar a janela | RD-06 |
-| RT-17 | HOM | C4 | sujeitos e referrers copiados | nenhuma regra `untagged`; referrers seguem o sujeito | RD-06, RD-11 |
+| RT-16 | HOM | C3 | índices copiados por digest | sem lifecycle até o recovery fixar a janela | RD-06 **Emenda 2026-11-24: superado por §14.** |
+| RT-17 | HOM | C4 | sujeitos e referrers copiados | nenhuma regra `untagged`; referrers seguem o sujeito | RD-06, RD-11 **Emenda 2026-11-24: superado por §14.** |
 | RT-18 | HOM | C5 | artifacts dos workflows HOM | mesma política declarada do RT-11 | RD-09 |
 
 ### 4.2 Fichas
@@ -355,6 +358,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
   - os do RT-01 na extensão HOM da CL-10;
   - com Object Lock, read-back `GetObjectLockConfiguration` igual ao decidido;
   - teste hospedado da interação com `If-None-Match` e com a regra RQ-02 antes do aceite.
+- **Emenda 2026-11-24 (superado por §14).** A regra "sem expiração" e o "Object Lock decidido antes da criação" desta ficha estão superados para HOM: RD-02(b) decide lifecycle e expiração automática (prazo de 90 dias aprovado pelo Owner em 2026-11-24, D59; fail-closed até os mecanismos estarem provados), com veto `FAILED`, `op_id` e registros das três releases preservados (CL-10 §14); RD-07(a) desabilita o Object Lock para sempre, e o teste hospedado do Object Lock desta ficha fica sem objeto.
 
 #### RT-15 — HOM, C2, estado V2 e estado do Terraform HOM
 
@@ -366,6 +370,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Efeito em custo:** CF-03 e CF-04 em HOM.
 - **Decisão:** RD-03 e RD-04.
 - **Teste e read-back:** os do RT-03 ao RT-06 na extensão HOM.
+- **Emenda 2026-11-24.** Sem mudança de regra: o estado corrente, a promotion-lock e o Terraform State ficam fora da lifecycle (RD-02(b); CL-10 §14.3).
 
 #### RT-16 — HOM, C3, índices copiados por digest
 
@@ -377,6 +382,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Efeito em custo:** CF-05 em HOM, sem limite: cresce com cada promoção (ND-05).
 - **Decisão:** RD-06.
 - **Teste e read-back:** na extensão HOM, um TF-E1 HOM que exija ausência de lifecycle, ou a regra decidida, e o R-02 HOM.
+- **Emenda 2026-11-24 (superado por §14).** "Nenhuma lifecycle até a KI-28 fixar a janela" e "uma proteção por tag mudaria a CL-13 e a D4" estão superados: RD-06(b) fixa a janela de retenção em três releases por repositório, exige marca de retenção que acompanhe a closure inteira e proíbe `countNumber=3` ingênuo; muda a CL-13 (§15), não a D4.
 
 #### RT-17 — HOM, C4, sujeitos e referrers copiados
 
@@ -388,6 +394,7 @@ Cada ficha tem os mesmos campos. Os campos de efeito seguem o critério 1 do Iss
 - **Efeito em custo:** CF-06 em HOM.
 - **Decisão:** RD-06 e RD-11.
 - **Teste e read-back:** os do RT-16.
+- **Emenda 2026-11-24 (superado por §14).** "Os referrers seguem o sujeito, com o RT-16 sem lifecycle, nada expira" fica superado: com lifecycle em HOM, a marca de retenção tem de cobrir todos os referrers da closure da release mantida (CL-13 §15.4, C-2); a proibição de regra `untagged` ou `any` **continua** (§6.1, item 1): cede só ao caso hospedado do RT-09 (EM-06) **e** à demonstração do C-4; o preview não substitui o caso hospedado.
 
 #### RT-18 — HOM, C5, artifacts dos workflows HOM
 
@@ -472,6 +479,8 @@ São proibidas sem decisão expressa do owner e emenda do contrato citado (crit�
 6. qualquer expiração da versão corrente de `v2/<ENV>/state/` (RQ-04);
 7. uma lifecycle em HOM que possa expirar um índice com recibo `PROMOTED` (RT-16).
 
+**Emenda 2026-11-24 (superado por §14).** O item 5 e o item 7 acima valem para HOM com a regra da RD-02(b) e da RD-06(b): uma lifecycle de HOM só alcança `v2/HOM/receipts/`, `v2/HOM/evidence/` e `v2/HOM/approvals/` depois do sinal de elegibilidade, e nenhuma lifecycle pode expirar um índice de release mantida nem um membro da closure dela (CL-10 §14; CL-13 §15). Os itens 1 a 4 e 6 continuam sem mudança; o item 1 mantém o caso hospedado do RT-09 além do preview da CL-13 §15 (C-4).
+
 ### 6.2 O que este documento não afirma
 
 Nenhuma configuração descrita aqui é WORM. Os Deny de política podem ser retirados por quem tem `s3:PutBucketPolicy`, e o root sempre tem esse acesso; uma lifecycle ignora Deny (RQ-12). O Object Lock não está configurado e não tem prova hospedada nesta fase. Um registro imutável não é chamado de WORM sem essa prova. "Imutável" aqui quer dizer só que a política recusa sobrescrita e exclusão às identidades que não podem alterá-la.
@@ -505,8 +514,9 @@ As emendas da CL-10 são do integrador, dono dos `contrato-*.md` (RQ-18). O Terr
 | EM-04 | CL-10 §10.4 e `infra/dev/policies/ecr-lifecycle-image-base.json` | só se o RD-05 escolher (b): o `countNumber` da regra 2. A política continua presente nos 16 repositórios, com as duas regras | antes do apply da fundação |
 | EM-05 | política versionada de artifacts e lint da V2 | arquivo novo e lint, com a M4-01 | primeiro workflow que sobe artifact |
 | EM-06 | CL-13 §11, casos hospedados | caso novo no repositório de conformidade: seleção de uma regra `untagged` com referrers de sujeito vivo, e expiração de referrers e filhos depois do sujeito | antes de qualquer regra `untagged` |
-| EM-07 | extensão HOM da CL-10 (M3-13, KI-26) | KMS do ECR HOM decidido antes da criação dos repositórios (RD-08), porque a criptografia não muda depois (RQ-13); Object Lock do bucket de registros HOM decidido antes da criação (RD-07); lifecycle HOM conforme o RD-06 | antes do plano HOM |
+| EM-07 | extensão HOM da CL-10 (M3-13, KI-26) | KMS do ECR HOM decidido antes da criação dos repositórios (RD-08), porque a criptografia não muda depois (RQ-13); Object Lock do bucket de registros HOM decidido antes da criação (RD-07); lifecycle HOM conforme o RD-06 | antes do plano HOM **Emenda 2026-11-24:** feita como emenda de contrato (CL-10 §14, CL-13 §15, KI-28 §9); o KMS ficou decidido como ausente (RD-08(a)), o Object Lock como desabilitado (RD-07(a)) e a lifecycle conforme RD-02(b) e RD-06(b); Terraform, código e testes são da #41 e da #42 |
 | EM-08 | CL-10 §3.3 (tabela dos repositórios, total de recursos e `plan-addresses.txt`), §3.4 (interface do `modules/ecr-repository`), §10.4 (P-3), TF-E1 e R-02; `modules/ecr-repository` e `infra/dev/main.tf` | só se o RD-05 escolher (c): a política sai dos 16 `image-base-*` e continua no repositório de conformidade. Trocar uma contagem não faz isso. No objeto citado, o módulo declara `aws_ecr_lifecycle_policy.this` sem `count` nem `for_each` ({TF-ECR:28-31}), a variável exige um JSON com `rules` ({TF-ECR-VAR:15-23}), a saída `settings` lê o recurso ({TF-ECR-OUT:25-26}) e o root passa o arquivo da P-3 aos 16 ({TF-DEV:43-50}). A emenda precisa: (1) tornar a presença da política uma escolha por chamada do módulo; (2) tirar do plano contratado os 16 endereços `module.image_base_repository["<artefato>"].aws_ecr_lifecycle_policy.this` ({TF-ADDR:20-50}), que passa de 57 para 41 recursos ({CL-10:163}), e fixar o endereço resultante da política de conformidade, hoje `module.conformance_repository.aws_ecr_lifecycle_policy.this` ({TF-ADDR:8}); (3) trocar no TF-E1 a lifecycle exigida em cada repositório ({TF-E1T:45}, {TF-E1T:54}) pela ausência nos `image-base-*`; (4) trocar no R-02 a lifecycle igual ao arquivo ({CL-10:1441}) por `LifecyclePolicyNotFoundException` em cada `image-base-*` (AWS-8). Os testes de ausência de lifecycle dos buckets S3 ({TF-S3:86-87}, {TF-BOOT:72}) não dizem nada sobre o ECR. A forma da mudança é da emenda; esta proposta não a desenha | antes do apply da fundação |
+| EM-09 | CL-10 (nova §14), CL-13 (nova §15), KI-28 (nova §9) | emendas HOM de 2026-11-24: requisitos de S3 (op_id, veto `FAILED`, elegibilidade, autoridade da lifecycle), de ECR (marca de retenção, closure, preview) e de recovery; Object Lock e KMS fora | feitas; o Terraform, o código e os testes são da #41 e da #42 |
 
 ## 8. Testes e read-back para a aplicação futura
 
@@ -544,6 +554,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Recomendação:** (a). O recovery HOM é o único rollback ({RM:120}).
 - **Bloqueia:** extensão HOM da CL-10 (KI-26).
 - **Origem:** DEC-13; M3-13.
+- **Decisão registrada em 2026-11-24 (superado por §14):** opção (b), com prazo de 90 dias **aprovado pelo Owner em 2026-11-24 (D59)**; a expiração segue fail-closed até os mecanismos estarem provados. A recomendação (a) acima foi revogada pelo Owner. Opções e recomendação anteriores ficam como escritas.
 
 #### RD-03 — Versões não correntes do estado V2, por ambiente
 
@@ -593,6 +604,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Recomendação:** (a).
 - **Bloqueia:** EM-07; KI-26.
 - **Origem:** DEC-13; M3-13; KI-28.
+- **Decisão registrada em 2026-11-24 (superado por §14):** o Owner decidiu, no registro com o rótulo (b), manter as três últimas imagens promovidas por repositório, com expiração automática das excedentes, closure inteira preservada e sem `countNumber=3` ingênuo. O conteúdo literal não é a contagem simples da opção (b) desta proposta. A recomendação (a) acima foi superada.
 
 #### RD-07 — Object Lock
 
@@ -604,6 +616,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Recomendação:** (a) em DEV. Em HOM, decidir antes da criação do bucket e só depois de um teste hospedado da interação com a escrita condicional, a regra RQ-02 e o estado mutável (PR-03). Uma retenção padrão do bucket alcançaria também as versões de estado (PR-04).
 - **Bloqueia:** EM-07.
 - **Origem:** DEC-13, DEC-14, D8h; D-A5 ("rever para HOM").
+- **Decisão registrada em 2026-11-24 (superado por §14):** opção (a), de forma definitiva em HOM: sem GOVERNANCE, sem COMPLIANCE, sem trabalho futuro. A recomendação de testar antes (PR-03, PR-04) fica sem objeto.
 
 #### RD-08 — KMS
 
@@ -614,6 +627,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 - **Recomendação:** (a) em DEV, onde a troca no ECR exigiria substituir repositórios (RQ-13). Em HOM, decidir antes da criação dos repositórios. O custo é dado não disponível (ND-01).
 - **Bloqueia:** EM-07.
 - **Origem:** DEC-13; roadmap §7.
+- **Decisão registrada em 2026-11-23 e mantida em 2026-11-24 (superado por §14 na opção (b)):** opção (a) em HOM: SSE-S3 e `AES256`, nenhuma chave, alias, grant ou dependência IAM de KMS.
 
 #### RD-09 — Artifacts e logs próprios da V2
 
@@ -698,8 +712,8 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | --- | --- | --- |
 | PR-01 | Num bucket versionado, cada exclusão do `.tflock` pelo Terraform deixa a versão do lock como não corrente e um marcador corrente. Fonte: um DELETE sem `versionId` insere marcador ({KI-03:33}) e o Terraform apaga o lock a cada operação ({CL-10:286}) | conformidade hospedada ou read-back do bucket de estado depois do primeiro apply (KI-09) |
 | PR-02 | Na V2, como na V1, filhos sem tag de um índice expirado permanecem sem regra que os selecione | caso hospedado da EM-06 |
-| PR-03 | O Object Lock convive com o `If-None-Match` obrigatório e com a regra "uma versão, nenhum marcador" da G2 | teste hospedado antes do RD-07 |
-| PR-04 | Uma retenção padrão de Object Lock alcança cada nova versão de estado e impede expirar versões não correntes durante o prazo | documentação AWS e teste hospedado, antes do RD-07 |
+| PR-03 | O Object Lock convive com o `If-None-Match` obrigatório e com a regra "uma versão, nenhum marcador" da G2 | teste hospedado antes do RD-07 **Sem objeto desde 2026-11-24 (RD-07(a)): Object Lock desabilitado em HOM, sem teste hospedado a fazer.** |
+| PR-04 | Uma retenção padrão de Object Lock alcança cada nova versão de estado e impede expirar versões não correntes durante o prazo | documentação AWS e teste hospedado, antes do RD-07 **Sem objeto desde 2026-11-24 (RD-07(a)): Object Lock desabilitado em HOM, sem teste hospedado a fazer.** |
 | PR-05 | Um alarme filtrado por tag `Repository` exige ativar a tag de alocação de custo no faturamento da conta | owner, na decisão do RD-12 |
 | PR-06 | Nenhuma chave do bucket de estado além do lock começa com o nome completo de um lock (`dev/terraform.tfstate.tflock`, `bootstrap/terraform.tfstate.tflock`). Fonte: nenhuma role da V2 tem permissão no bucket, só o owner, com o perfil de apply, e o leitor do KI-09 ({CL-10:287}); o Terraform grava o estado e apaga o lock ({CL-10:286}). Uma chave conta se tiver qualquer versão ou marcador, corrente ou não. Nenhuma fonte garante que outra chave nunca seja criada, e nenhuma opção do RD-04 impõe a premissa: a guarda de nomes da (b2) só recusa novas gravações por `s3:PutObject`. Vale nas opções do RD-04 com a regra do lock, (b1), (b2) e (c); a (a) não tem regra, e na (c) o prefixo `dev/terraform.tfstate` tem abrangência própria, maior (RD-04). Em HOM, vale para os locks do backend HOM, que ainda não existe (RT-15) | **antes da ativação da regra:** o leitor do KI-09 enumera todas as versões e todos os marcadores sob cada prefixo de lock, no bucket de estado do ambiente em que a regra será ativada, e não encontra entrada de outra chave. Em DEV, como o R-04: bucket `712107929769-distroless-v2-tfstate`, `--expected-bucket-owner 712107929769` e sessão aberta pelo R-00 ({CL-10:1424}, {CL-10:1293}); em HOM, o bucket e a conta vêm da extensão HOM da CL-10 (KI-26). A conferência vale para o que a enumeração viu entre o início e o fim da leitura. As gravações e exclusões do próprio lock durante a leitura não a violam, porque são da chave do lock; uma entrada de outra chave criada depois do fim só aparece no read-back seguinte. Uma entrada de outra chave torna a premissa falsa: a regra não é ativada, e o caso volta ao owner, sem apagar dados. **Depois:** o read-back R-04 depois do primeiro apply e a cada read-back seguinte (KI-09), que detecta e não impede |
 
@@ -715,6 +729,7 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
 | ND-06 | cota e consumo de armazenamento de artifacts do plano da organização | owner, no faturamento do GitHub |
 | ND-07 | requisitos corporativos, legais ou de auditoria de prazo mínimo de retenção de evidências | owner, Auditoria, Jurídico e AppSec |
 | ND-08 | tamanho medido de recibos, evidências e versões de estado (`s_rec`, `s_est`) | o `Size` de `ListObjectVersions` no read-back do bucket de registros, depois das primeiras operações (KI-08 ou R2) |
+| ND-09 | regra e dono para o **crescimento sem teto** que a decisão de 2026-11-24 não cobriu: os órfãos de uma promoção que falhou ou ficou incompleta (CL-13 C-4 e C-8), os filhos da quarta release e dos seguintes enquanto não houver regra que os alcance sem alcançar release mantida (CL-13 §15.3) e o recibo `FAILED` de release nunca promovida (CL-10 §14.5). Nenhum deles expira: fail-closed declarado. **Dado conhecido e pendência; esta emenda não propõe regra** | Owner, em decisão própria, com a coordenação e a implementação (#41 e #42) |
 
 ## 13. Fontes e evidências
 
@@ -735,3 +750,43 @@ Nenhuma está tomada. Cada uma diz a pergunta, as opções, a recomendação des
   - as reproduções offline do autor sobre o modelo local: versões anteriores à guarda, marcador criado por `DeleteObject`, read-back que só detecta, conferência da PR-06 e o padrão `<lock>?*`, em Python 3.12 e 3.15;
   - o verificador deste documento, as contraprovas e os handoffs.
 - **O que não houve:** nenhuma chamada AWS, nenhum preço consultado e nenhuma escrita remota. As páginas oficiais foram lidas por GET público, sem credencial.
+
+## 14. Emenda de 2026-11-24 — decisões do Owner para HOM e pontos de contrato
+
+Esta seção **acrescenta**. O documento continua sendo a proposta de 2026-11-01; as fichas e as decisões dos §4 a §9 mantêm o texto, com a marca "superado por §14" onde a decisão do Owner de 2026-11-24 muda a proposta para HOM. Para DEV nada muda. Nenhum contrato, política, Terraform ou código muda por esta seção; nenhuma permissão muda; nada é aplicado.
+
+**Fonte das decisões:** registro da coordenação na #41, comentário 7122082119, que transcreve a decisão literal do Owner (a RD-08(a) já estava em 7113629036). **Pontos de emenda:** handoff do Codex 7123062986 e evidência de código 7123063019, conferidos no código integrado.
+
+### 14.1 Decisões
+
+| Decisão | Estado | O que decidiu | Supera |
+| --- | --- | --- | --- |
+| RD-02(b) | decidida e confirmada na D59; **prazo de 90 dias aprovado pelo Owner em 2026-11-24** | revoga a recomendação de manter indefinidamente; HOM terá lifecycle e expiração automática dos recibos, evidências, aprovações e planos de cópia; preserva os registros das três releases mantidas; exclui o estado corrente, a promotion-lock e o Terraform State; considera versões não correntes e delete markers; preserva o veto `FAILED`, a identidade operacional e a não reutilização de `op_id` por contrato adequado à retenção limitada | recomendação (a) do RD-02; RT-14 |
+| RD-06(b) | decidida | três últimas imagens promovidas por repositório `image-base-*` (uma `stable`, duas anteriores), expiração automática das excedentes, closure inteira preservada; proíbe `countNumber=3` ingênuo; publicação por digest e autoridade da `stable` preservadas | recomendação (a) do RD-06; RT-16, RT-17; item 7 do §6.1 como proibição sem condição |
+| RD-07(a) | decidida | Object Lock definitivamente desabilitado em HOM: sem GOVERNANCE, sem COMPLIANCE, sem trabalho futuro | opções (b) e (c) do RD-07; PR-03 e PR-04; a frase "rever para HOM" |
+| RD-08(a) | decidida (mantida) | S3 SSE-S3 e ECR `AES256`; nenhuma chave, alias, grant ou dependência IAM de KMS | opção (b) do RD-08 |
+
+**Os 90 dias estão aprovados (D59, #36, comentário 7131656216, item 4). O comportamento continua fail-closed: nenhuma expiração é habilitada até os mecanismos R-1 a R-3 e C-1 a C-8 existirem e estarem provados.** A D59 confirma a RD-02(b), a RD-06(b), a RD-07(a) e a RD-08(a) e manda "preservar evidências das releases retidas, identidade operacional, vetos e estado corrente"; por isso `v2/HOM/releases/` fica fora da lifecycle.
+
+### 14.2 Onde cada ponto do Codex ficou
+
+| Ponto | Requisito | Onde |
+| --- | --- | --- |
+| 1. `op_id` e veto `FAILED` sobrevivem à expiração dos recibos | identidade não reutilizável e veto duráveis fora da janela de retenção, ou contrato alterado antes de expirar; estado intermediário da expiração não torna a unidade ilegível (ponto adicional achado na leitura do código) | CL-10 §14.4; KI-28 §9.2 |
+| 2. Elegibilidade de recibos, evidências, aprovações e planos | sinal gravado e lido de volta, consumido pela promoção e pelo recovery, só depois de a release sair da janela de retenção das três; ausente ou inconsistente é fail-closed; `v2/HOM/state/` e o Terraform State fora | CL-10 §14.3 e §14.5; KI-28 §9.3 |
+| 3. Autoridade da lifecycle S3 | reconciliar a autoridade externa existente, sem criar role nem recurso e sem remover o controle de forma ampla | CL-10 §14.6 |
+| 4. ECR e recovery | identidade de promoção bem-sucedida e marca que acompanha a closure inteira; contagem e data não bastam; preview e contraprovas com closures de tamanhos diferentes | CL-13 §15; KI-28 §9.4 |
+| 5. RD-07(a) e RD-08(a) | Object Lock desabilitado e sem KMS; preservar versionamento, CAS, create-once, Deny e testes; não chamar de WORM | CL-10 §14.7 |
+
+O contrato fixa o requisito e a aceitação. **Mecanismo a definir pela implementação** (a infraestrutura na #41, a promoção e o recovery na #42).
+
+### 14.3 Conflitos reconciliados
+
+- **D4 (build por unidade):** sem conflito; a marca de retenção é da promoção HOM. A frase de RT-16 "mudaria a CL-13 e a D4" fica superada: muda a CL-13.
+- **CL-12 (recorte DEV):** sem conflito; não trata de retenção.
+- **KI-28:** o veto deixa de depender só de o recibo existir (KI-28 §9.2). A janela de retenção (três releases) é decidida pela RD-06(b) e é distinta da janela de execução do recovery, que segue pendência nominal do KI-28; a frase "até a KI-28 fixar a janela" do RT-16 e do RD-06 é desta proposta e fica superada.
+- **CL-10:** §11 e §12 com nota "superado por §14"; fixtures e tabela de requisitos do §4 (DEV) intactos.
+
+### 14.4 O que a emenda não faz
+
+Não aplica, não cria recurso, não muda permissão, não habilita lifecycle, não apaga imagem nem registro, não ativa workflow HOM, e não substitui a prova dos mecanismos: a expiração dos 90 dias aprovados segue fail-closed.
