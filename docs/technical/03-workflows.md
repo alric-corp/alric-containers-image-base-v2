@@ -820,7 +820,7 @@ mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraest
 ## 3.14 `resumo-diario.yml`: o resumo diário do self-healing na #214 (#220; D49)
 
 **Propósito.** Publica um comentário por dia na #214 com a tabela das unidades, a contagem dos 30 dias de cada achado sem
-correção em lugar nenhum e os avisos ao Owner (falha, leitura que falhou, achado com mais de 30 dias). Sem falha e sem os 30
+correção em lugar nenhum e os avisos ao Owner (falha, leitura que falhou, achado com mais de 30 dias) e, só como relato, o consumo dos ciclos do dia (o alerta de FinOps do registro do ciclo; D60 §8). Sem falha e sem os 30
 dias, o texto diz que não há aviso. A regra, o estado durável e as entradas estão em
 `docs/engineering/resumo-diario-self-healing.md`; aqui só o workflow.
 
