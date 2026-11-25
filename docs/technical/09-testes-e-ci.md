@@ -15,7 +15,7 @@ branch não mudou) e só confere os outros:
 | --- | --- | --- |
 | `light` (`Shard plan, architecture and hosted suites`) | descobre todos os ids sem executar e publica o plano; roda `tests/architecture`, `hosted/ecr_conformance/tests` e `hosted/ecr_model_conformance/tests` | 20 min |
 | `unit` (`Tests, shard N of 3`) | a suíte `tests/` sem `tests/architecture`, dividida por módulo em 3 shards | 20 min cada |
-| `build` (`build_tests, shard N of 2`) | `build_tests/`, dividido por módulo em 2 shards, na instalação fixada | 20 min cada |
+| `build` (`build_tests, shard N of 3`) | `build_tests/`, dividido por módulo em 3 shards, na instalação fixada | 20 min cada |
 | `tests` (`Suite and architecture tests (Python 3.15)`) | roda depois de todos, com `if: always()`; falha se qualquer job anterior não terminou em `success` ou se os ids executados não forem exatamente os descobertos | 5 min |
 
 | Item | Valor |
@@ -33,7 +33,7 @@ com os módulos do shard:
 1. `light`: `tests/architecture` sozinho; `hosted/ecr_conformance/tests`; `hosted/ecr_model_conformance/tests`;
 2. `unit`: `tests/` sem `tests/architecture`, em 3 shards (os 17 testes da arquitetura rodavam duas vezes antes,
    dentro da suíte completa e sozinhos; agora rodam uma vez, no `light`);
-3. `build`: `build_tests/`, em 2 shards.
+3. `build`: `build_tests/`, em 3 shards.
 
 Cada shard decide pelos **contadores** do `unittest.TestResult`, não pelo texto do log. Ele
 falha se `testsRun` for 0, ou se `failures`, `errors`, `skipped`, `expectedFailures` ou
@@ -55,7 +55,7 @@ offline dele estão em `tests/unit/hosted/`), `tools/*/tests/`,
 
 | Suíte | Onde | Como rodar | CI |
 | --- | --- | --- | --- |
-| Completa | `tests/` (arquitetura, contratos, unidade, modelos de referência) | `python -m unittest discover -s tests -t .` | sim (jobs `unit` e `light`, em 4 partes) |
+| Completa | `tests/` (arquitetura, contratos, unidade, modelos de referência) | `python -m unittest discover -s tests -t .` | sim (jobs `unit`, 3 partes, e `light`, a arquitetura) |
 | Arquitetura | `tests/architecture/` | `python -m unittest discover -s tests/architecture -t .` | sim (job `light`; os `unit` a excluem, e cada id roda uma vez) |
 | Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
 | Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
@@ -167,3 +167,50 @@ resumo. Quem mantém a V2 não precisa conhecer a história de cada contribuiç�
 - **Documentação.** Em português; código, docstrings e mensagens de erro em inglês.
   `docs/engineering/` e `docs/adr/` seguem como fonte de contrato e de decisão; este guia
   as referencia e não as copia.
+
+## 9.7 Divisão em shards e medição de tempo (D59 §10)
+
+**Regra de partição.** `pipeline/scripts/ci_shard.py` descobre os testes sem executar, agrupa por **módulo** e
+põe cada módulo, do mais caro ao mais barato, no shard mais leve até ali. O custo de um módulo é o tempo
+medido (`WEIGHT_SECONDS`, só para os de 2 s ou mais) ou 10 ms por teste. A tabela decide só o equilíbrio: se
+ficar velha, os shards ficam desiguais, e nunca um teste deixa de rodar, porque o plano e o agregador comparam
+**ids** (número e SHA-256 dos ids de cada shard), não segundos. Todo job do mesmo run calcula a mesma partição.
+O número de shards de cada suíte também vem do script (`SUITES`); o contrato confere a matriz do `ci.yml`
+contra ele.
+
+**Como religar os pesos.** Cada shard imprime `seconds of <suíte> <n>/<total>: total ...; modules of 1 s or
+more: ...`. Some os módulos que levam 2 s ou mais de dois ou três runs, atualize `WEIGHT_SECONDS` e confira com
+`python -I pipeline/scripts/ci_shard.py plan --root <checkout> --output <arquivo novo>`, que imprime os segundos
+previstos por shard (o contrato exige no máximo 5% de diferença entre eles). Um módulo novo e lento pode ficar
+fora da tabela sem risco; só desequilibra.
+
+**Garantia de ids.** O job `light` descobre os ids de `tests/`, `build_tests/` e das duas suítes `hosted`,
+confere que não há id repetido, que nenhum módulo falhou ao importar, que nenhum shard ficou vazio e que as
+suítes de cada universo são uma partição exata dele. Cada shard publica o que realmente rodou. O agregador
+falha para shard ausente, cancelado, pulado ou com id a mais, a menos ou diferente do plano. Contra a base
+(`develop` em `6c50dbe9`): 3.763 ids de `tests/` + 56 novos do contrato dos shards, 1.928 de `build_tests/`,
+215 e 135 das suítes `hosted`; 0 ids perdidos, 0 repetidos. Os 17 testes de `tests/architecture` rodavam duas
+vezes e agora rodam uma.
+
+**Medição.** Duração do check obrigatório (`Suite and architecture tests (Python 3.15)`), minutos faturáveis
+(soma dos jobs, arredondando cada job para cima), no mesmo runner `ubuntu-24.04` de dois vCPU:
+
+| | Antes (job único) | Depois (shards) |
+| --- | --- | --- |
+| 20 runs de 23 e 24/11, árvore da época | parede 560 a 975 s (mediana 809 s, desvio 130 s); 10 a 17 min faturáveis (média 13,2) | |
+| 5 runs na `develop` de 25/11, árvore atual | parede 612 a 918 s (mediana 746 s); 11 a 16 min faturáveis (mediana 13) | |
+| Runs do PR #278, configuração final (`unit` 3, `build` 3, pesos religados) | | parede 153 s e 187 s (mesmo commit, duas tentativas); 19 min faturáveis nas duas |
+| Run do PR #278, `unit` 3 e `build` 2, depois da fusão da `develop` e antes de religar os pesos | | parede 246 s; 21 min faturáveis |
+| Run do PR #278 de 24/11, `unit` 3 e `build` 2, árvore da época | | parede 204 s; 19 min faturáveis |
+
+A parede cai cerca de 77% (mediana 746 s para cerca de 170 s) e os minutos faturáveis sobem cerca de 46%
+(13 para 19): cada job paga a instalação (cerca de 30 s) e arredonda para cima. A escolha (3 + 3) vem destes números: com 2 + 2 a estimativa
+(tempo medido por módulo mais 30 s de preparo por job, arredondado por job) é de cerca de 17 minutos e 4 minutos de
+parede; com 4 + 3, mais de 22 minutos para menos de 2 minutos e meio. Estimativas, não runs. O tempo de teste somado quase não mudou (cerca de 830 s antes, de 830 a 880 s
+agora); o ganho é só o paralelismo. A cobertura de linhas não é medida (o repositório não tem ferramenta de
+cobertura): a garantia de cobertura é o conjunto de ids, idêntico ao da base mais os testes novos.
+**Estabilidade:** dos seis runs do PR (45399499978, 45400479111, 45401622466, 45685378198 e as duas tentativas
+de 45686710273), cinco passaram e o primeiro ficou vermelho de propósito do código: um teste existente proíbe o
+argumento `--receipt` em qualquer workflow, o shard `unit` 2 falhou e o agregador ficou vermelho com `unit:
+failure`, a prova real do fail-closed. A duração de um mesmo módulo varia até 40% de um run para outro
+(`test_build_identity` de 86 a 123 s), por isso o tempo de cada shard varia de 100 a 170 s.
