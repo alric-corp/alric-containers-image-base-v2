@@ -246,6 +246,12 @@ ROLE_ASSUMPTION = re.compile(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS
                              r'|configure-aws-credentials|assume-role-with-web-identity', re.I)
 
 
+def on_unreadable(text):
+    """True when ``on`` is an alias, an anchor, a tag or a block scalar: a trigger list ``scan_workflow`` cannot see
+    (it would take the alias name for a trigger)."""
+    return any(re.match(r"""^['"]?on['"]?:\s*[*&!|>]""", line) for line in text.splitlines())
+
+
 def scan_workflow(text):
     """Line scan of one workflow: triggers, id-token write, role assumption, environment."""
     triggers, in_on, on_indent = [], False, None
@@ -345,9 +351,15 @@ def check_workflows(matrix, rules, workflow_texts):
         scanned = scan_workflow(text)
         privileged = scanned['id_token'] or scanned['assumes_role']
         allowed_target = allowed_gate_map(rules)
+        # An `on` the line reader cannot read (`on :`, a flow list or flow map on the next line, an alias) gives no
+        # trigger at all: that is refused in EVERY workflow (fail closed), whatever the matrix declares.
+        if not scanned['triggers'] or on_unreadable(text):
+            findings.append(f'V-6 {name}: the triggers (on) cannot be read: write `on:` as a block mapping or a '
+                            f'flow list on the same line, with no alias, anchor or tag')
         if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
-        if name in allowed_target and 'pull_request_target' in scanned['triggers']:
+        # The pin is checked for EVERY workflow the base names, whatever triggers the line reader saw.
+        if name in allowed_target:
             digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
             if digest not in allowed_target[name]:
                 findings.append(f'V-6 {name}: the content (sha256 {digest[:12]}) is not one the base pins for the protected gate')
