@@ -2,12 +2,14 @@
   "marker": "matriz-identidades-autonomia",
   "schema_version": 1,
   "source": "docs/engineering/matriz-identidades-autonomia.md",
-  "evidence_level": "Derivada de CL-10 4.6 a 4.9 e do codigo e dos workflows da base; nao observada em execucao nem no IAM vivo (o read-back da inline e do owner).",
+  "evidence_level": "Derivada de CL-10 4.6 a 4.9 e do codigo e dos workflows da base; nao observada em execucao nem no IAM vivo (o read-back da inline e do owner). A permissao efetiva se confere por observacao de um workflow hospedado so de leitura (reconcile_effective, --observations); as classes H-* sao requisitos derivados de docs/engineering/promocao-hom-ki-27.md, nao observados (D57).",
   "rules": {
     "write_action_prefixes": [
-      "Abort", "Attach", "BatchDelete", "Complete", "Create", "Delete", "Detach", "Initiate",
-      "Pass", "Put", "Set", "Tag", "Untag", "Update", "Upload"
+      "Abort", "Attach", "BatchDelete", "BatchImport", "Bypass", "Complete", "Create", "Delete", "Detach", "Import",
+      "Initiate", "ObjectOwnerOverride", "Pass", "Put", "Replicate", "Restore", "Set", "Start", "Tag", "Untag",
+      "Update", "Upload"
     ],
+    "destructive_exempt_classes": ["TE-1w", "TE-3", "TS-2"],
     "forbidden_services": ["iam", "kms", "organizations", "secretsmanager", "ssm"],
     "forbidden_actions": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
     "forbidden_in_production": [
@@ -21,9 +23,15 @@
       "ecr:InitiateLayerUpload@P-4b": ["build_publish", "sign"],
       "ecr:UploadLayerPart@P-4b": ["build_publish", "sign"],
       "ecr:PutImage@P-4a": ["build_publish", "promote_dev", "retry_remediate", "sign"],
-      "s3:PutObject@P-3": ["approve_dev", "promote_dev", "release_register", "retry_remediate"]
+      "s3:PutObject@P-3": ["approve_dev", "promote_dev", "release_register", "retry_remediate"],
+      "ecr:CompleteLayerUpload@H-6": ["promote_hom"],
+      "ecr:InitiateLayerUpload@H-6": ["promote_hom"],
+      "ecr:PutImage@H-6": ["promote_hom"],
+      "ecr:UploadLayerPart@H-6": ["promote_hom"],
+      "s3:PutObject@H-3": ["approve_hom", "promote_hom"],
+      "s3:PutObject@H-4": ["promote_hom"]
     },
-    "production_classes": ["P-1", "P-2", "P-3", "P-4a", "P-4b", "P-4c", "X-1"]
+    "production_classes": ["P-1", "P-2", "P-3", "P-4a", "P-4b", "P-4c", "X-1", "H-1", "H-2", "H-3", "H-4", "H-5", "H-6"]
   },
   "role": {
     "name": "role-unica-de-pipeline",
@@ -57,6 +65,35 @@
       {"id": "TE-3", "sid": "Ki11TestRepositories", "resource_class": "repositorios de teste do prefixo da KI-11", "actions": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:CreateRepository", "ecr:DeleteRepository", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}
     ]
   },
+  "role_hom": {
+    "name": "role-operacional-hom",
+    "count": 1,
+    "environment": "HOM",
+    "external_to_iac": true,
+    "decision": "D57",
+    "status": "NAO_PROVISIONADA",
+    "status_note": "Bootstrap do Owner na conta HOM, sob a #41, com leitura de volta da trust e da unica inline (D57). Enquanto NAO_PROVISIONADA, nenhum workflow HOM entra em .github/workflows e as funcoes HOM so tem planned_needs e planned_workflows. Quando READ_BACK, a coordenacao move o plano para needs e workflows e o verificador passa a exigir V-3 a V-6 deles.",
+    "trust": {
+      "actions": ["sts:AssumeRoleWithWebIdentity"],
+      "federated_providers": 1,
+      "audience_exact": true,
+      "subject_immutable_ids": true,
+      "subject_wildcards_after": "refs/heads/",
+      "subject_wildcard_count": 1,
+      "distinguishes_workflow": false,
+      "distinguishes_environment": false,
+      "distinguishes_ref_beyond_branch_prefix": false,
+      "session_name_is_control": false
+    },
+    "classes": [
+      {"id": "H-1", "env": "HOM", "resource_class": "bucket de registros HOM (nivel do bucket)", "actions": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:ListBucketVersions"]},
+      {"id": "H-2", "env": "HOM", "resource_class": "bucket de registros HOM, prefixos v2/HOM/ de releases, approvals, evidence e receipts (leitura)", "actions": ["s3:GetObject", "s3:GetObjectVersion"]},
+      {"id": "H-3", "env": "HOM", "resource_class": "bucket de registros HOM, os mesmos quatro prefixos (escrita create-once)", "actions": ["s3:PutObject"]},
+      {"id": "H-4", "env": "HOM", "resource_class": "bucket de registros HOM, chaves individuais de estado e a trava do destino", "actions": ["s3:GetObject", "s3:PutObject"]},
+      {"id": "H-5", "env": "HOM", "resource_class": "repositorios image-base aprovados em HOM (leitura)", "actions": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy"]},
+      {"id": "H-6", "env": "HOM", "resource_class": "repositorios image-base aprovados em HOM (copia: camadas e manifestos)", "actions": ["ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}
+    ]
+  },
   "functions": [
     {"id": "detection", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["cycle-observe-dev.yml", "health-collect-dev.yml", "inspect-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
@@ -79,14 +116,18 @@
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
     {"id": "promote_dev", "env": "DEV", "read_only": false, "status": "DEV completo", "workflows": ["promote-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"], "P-4c": ["ecr:GetDownloadUrlForLayer"]}},
-    {"id": "approve_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): sem workflow, sem classe na role; a RG-4 da CL-10 proibe ARN HOM na inline DEV", "workflows": [], "needs": {}},
-    {"id": "promote_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): idem", "workflows": [], "needs": {}},
+    {"id": "approve_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): role HOM propria (D57) nao provisionada; o workflow-molde esta em pipeline/hom e nao esta instalado; a RG-4 da CL-10 proibe ARN HOM na inline DEV, e a leitura de DEV pelo job usa a role DEV", "workflows": [], "needs": {},
+     "planned_workflows": [{"file": "approve-policy-hom.yml", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true, "installed": false, "template": "pipeline/hom/approve-policy-hom.yml"}],
+     "planned_needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "H-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:ListBucketVersions"], "H-2": ["s3:GetObject", "s3:GetObjectVersion"], "H-5": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy"], "H-3": ["s3:PutObject"]}},
+    {"id": "promote_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): idem; o job de copia le DEV (role DEV) e escreve em HOM (role HOM); o job de read-back usa outra sessao da role HOM", "workflows": [], "needs": {},
+     "planned_workflows": [{"file": "promote-hom.yml", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true, "installed": false, "template": "pipeline/hom/promote-hom.yml"}],
+     "planned_needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"], "H-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:ListBucketVersions"], "H-2": ["s3:GetObject", "s3:GetObjectVersion"], "H-5": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy"], "H-3": ["s3:PutObject"], "H-4": ["s3:GetObject", "s3:PutObject"], "H-6": ["ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}},
     {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["independent-read-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
-    {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV INCOMPLETO: a leitura de retencao exige s3:GetBucketLifecycleConfiguration, que a role nao concede (lacuna G-6); sem ela o preflight da #237 devolve HOLD; linha unica (dono #234)", "workflows": [],
-     "not_granted": ["s3:GetBucketLifecycleConfiguration@P-1"],
+    {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV INCOMPLETO: a leitura de retencao (API GetBucketLifecycleConfiguration) exige a acao IAM s3:GetLifecycleConfiguration, que a role nao concede (lacuna G-6); sem ela o preflight da #237 devolve HOLD; linha unica (dono #234)", "workflows": [],
+     "not_granted": ["s3:GetLifecycleConfiguration@P-1"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"]}},
-    {"id": "retry_remediate", "env": "DEV", "read_only": false, "status": "sem workflow proprio: so o --resume roda no promote-dev; a CLI reconcile --mode repair nao tem workflow e roda os gates de destino (GetBucketPolicy); escrita igual a de promote_dev", "workflows": [],
+    {"id": "retry_remediate", "env": "DEV", "read_only": false, "carried_by": ["promote-dev.yml"], "status": "sem workflow proprio: so o --resume roda no promote-dev; a CLI reconcile --mode repair nao tem workflow e roda os gates de destino (GetBucketPolicy); escrita igual a de promote_dev", "workflows": [],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"]}},
     {"id": "conformance_tests", "env": "DEV", "read_only": false, "status": "DEV; so por workflow_dispatch do owner", "workflows": ["ki08-s3-conformance.yml", "ki10-ecr-conformance.yml", "ki11-ecr-model-conformance.yml"],
      "needs": {"TS-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "TS-2": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"], "TE-1r": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "TE-1w": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:CompleteLayerUpload", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"], "TE-2": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "TE-3": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:CreateRepository", "ecr:DeleteRepository", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}},
@@ -117,22 +158,25 @@
     {"id": "R-ISOL", "title": "Isolamento so por verificacao de codigo nao vale quando a mesma role permite a operacao",
      "mechanism": "A trust nao distingue workflow, environment nem ref alem do prefixo de branch; qualquer job do repositorio, em qualquer branch (refs/heads/*), com id-token: write assume a role com todas as classes. Vetores: workflow_dispatch de workflow existente a partir de uma branch e push em branch com workflow novo ou alterado.",
      "not_covered_by": "a matriz e o verificador provam o que cada funcao declara precisar, nao o que um job pode fazer com a role",
-     "controls": ["C-1", "C-2", "C-3", "C-4", "C-5"]}
+     "controls": ["C-1", "C-2", "C-3", "C-4", "C-5", "C-6", "C-7"]}
   ],
   "controls": [
     {"id": "C-1", "title": "Condicao de trust que fixa job_workflow_ref com o ref da branch padrao (ou environment); com uma role so NAO separa funcoes entre workflows autorizados (R-ISOL permanece)", "status": "proposto", "owner_action": "mudanca do template do subject nas Settings ou claim adicional; decisao do owner (P-14 da CL-10); nao aplicada aqui"},
     {"id": "C-2", "title": "Protecao da branch padrao e das branches que podem assumir a role (sem push direto, CI obrigatoria)", "status": "proposto", "owner_action": "Settings do repositorio; fora da allowlist"},
-    {"id": "C-3", "title": "CODEOWNERS para .github/workflows, pipeline/scripts e policies", "status": "ausente", "owner_action": "arquivo novo fora da allowlist desta reserva; pedir reserva propria"},
-    {"id": "C-4", "title": "Escopo por job: id-token: write so no job que assume a role; workflows privilegiados so por workflow_dispatch", "status": "parcial: consistencia da arvore examinada; nao e barreira; sem --base-ref na CI", "owner_action": "manter como deteccao; nao fecha o risco"},
+    {"id": "C-3", "title": "CODEOWNERS para .github/workflows, pipeline/scripts, pipeline/identity e policies (a matriz saiu de policies/ em 2026-11-22: sem pipeline/identity o dono do verificador e das regras ficaria fora da cobertura)", "status": "ausente", "owner_action": "pendencia de governanca: criar CODEOWNERS e exigir a revisao de codeowners e pedido ao Owner (Settings e arquivo novo); nao e feito por esta tarefa"},
+    {"id": "C-4", "title": "Escopo por job: id-token: write so no job que assume a role; workflows privilegiados so por workflow_dispatch", "status": "parcial: consistencia da arvore examinada, julgada na CI pelo verificador e pelas regras do commit base (--base-ref, V-10; passo do ci.yml, #234 D59). O passo julga a MATRIZ, as regras e os WORKFLOWS do PR com o verificador da base; NAO julga o CODIGO do verificador do PR: uma mudanca so em identity_policy_check.py passa com 0 violacoes e so a revisao e a suite do proprio PR a leem (cadeia de dois PRs: o primeiro afrouxa o codigo, o seguinte, julgado pelo codigo afrouxado, passa um enfraquecimento); o primeiro passo do caminho em dois PRs para uma chave de escrita nova e inerte para o verificador e so a revisao o ve; alargar o dono de uma chave existente nao tem caminho sem editar o verificador. NAO protege contra a remocao do proprio passo, porque em pull_request o GitHub roda o ci.yml do proprio PR (revisoes do PR 277); nao e barreira", "owner_action": "manter como deteccao; o fechamento e o gate protegido da D60 5 (C-7), entrega propria, nao implementada neste PR"},
+    {"id": "C-7", "title": "Gate independente do PR: um workflow em pull_request_target (definicao vinda da base, que o PR nao apaga), contents: read, sem token de nuvem, que traz a arvore do PR so como dados (checkout ou worktree, nao git archive, por causa de export-ignore; recusa symlink e submodulo), roda so o verificador da base por caminho absoluto, roda os testes de identidade da base contra o verificador do PR (D60 5), tem excecao nominal ao V-6, protege contra check homonimo emitido por workflow candidato (app_id do check obrigatorio), o job do gate entre os checks obrigatorios da develop e CODEOWNERS do gate, do verificador e de pipeline/identity", "status": "proposto; nao implementado: mudar Settings e criar o workflow dependem do Owner", "owner_action": "decisao do Owner (checks obrigatorios da develop, CODEOWNERS); depois uma entrega propria com revisao dupla"},
+    {"id": "C-6", "title": "Isolamento por ambiente por IAM (D57): uma role por conta; a role DEV nao tem ARN de HOM (RG-4) e a role HOM nao tem ARN de DEV; um job de HOM le DEV so com a role DEV e escreve em HOM so com a role HOM", "status": "decidido (D57); a parte HOM depende do bootstrap e da leitura de volta da trust e da inline HOM", "owner_action": "bootstrap da role HOM pelo Owner (sessao temporaria do IAM Identity Center), sob a #41; nada a aplicar em DEV"},
     {"id": "C-5", "title": "Restricao de quem cria branch e de qual branch assume a role (ruleset de criacao de ref)", "status": "proposto", "owner_action": "Settings do repositorio; decisao do owner"}
   ],
   "gaps": [
-    {"id": "G-1", "env": "HOM", "title": "Nenhuma classe HOM na role; a CL-10 RG-4 proibe ARN HOM na inline DEV", "adjustment": "decisao do owner sobre como a role unica existente cobre HOM; nao e proposta de role nova; depende de #41"},
+    {"id": "G-1", "env": "HOM", "title": "A role HOM propria (D57) ainda nao existe: as classes H-1 a H-6 sao requisitos derivados de promocao-hom-ki-27, nao observados; a CL-10 RG-4 segue proibindo ARN HOM na inline DEV", "adjustment": "bootstrap do Owner na conta HOM, sob a #41, com leitura de volta; depois a coordenacao instala os workflows e move planned_needs e planned_workflows para needs e workflows (status READ_BACK)"},
     {"id": "G-2", "env": "DEV", "title": "Terraform plan e apply nao sao executaveis pela role (sem estado, sem IAM)", "adjustment": "nenhum; permanecem do owner (privilegio minimo)"},
     {"id": "G-3", "env": "DEV", "title": "A CL-10 4.7 atribui o X-1 so a assinatura, mas o consumer smoke tambem obtem o token", "adjustment": "nenhum na role; corrigir o texto da CL-10 por emenda (proposta no documento)"},
     {"id": "G-4", "env": "DEV", "title": "Escrita em P-3 e P-4 e acessivel a qualquer job que assuma a role, nao so as funcoes de escrita", "adjustment": "nenhum na role; controles C-1 a C-5"},
-    {"id": "G-5", "env": "DEV", "title": "A inline viva nao foi lida nesta tarefa (sem AWS); a inline unica e requisito da CL-10 e exige leitura AWS", "adjustment": "read-back do owner, conforme CL-10 4.10"},
-    {"id": "G-6", "env": "DEV", "title": "A leitura de retencao do preflight do S3 de registros (#237) exige s3:GetBucketLifecycleConfiguration e a role nao a concede; sem ela o preflight devolve HOLD, nunca PASS", "missing_actions": ["s3:GetBucketLifecycleConfiguration@P-1"], "adjustment": "proposta minima: acrescentar essa unica acao de leitura ao Sid e ao bucket da classe P-1 da inline existente; sem role, inline, managed policy ou recurso novo (D53); PENDENTE de decisao do Owner (alternativas (a) ou (b) da #237); nao verificada contra a role viva (G-5)"},
-    {"id": "G-7", "env": "HOM", "title": "O mesmo preflight de retencao em HOM precisaria da mesma leitura no bucket de registros de HOM, que nao tem classe na role", "adjustment": "segue G-1: decisao do Owner depois de #41; nenhuma permissao HOM e proposta aqui"}
+    {"id": "G-5", "env": "DEV", "title": "A inline viva nao foi lida nesta tarefa (sem AWS); a inline unica e requisito da CL-10 e exige leitura AWS", "adjustment": "texto: read-back do owner, conforme CL-10 4.10 (a role nao le a si mesma: sem IAM). Efeito: observacao de um workflow hospedado so de leitura que chama cada acao de leitura com a role e grava ALLOWED, DENIED ou ERROR; a coordenacao compara o arquivo com a matriz por --observations (E-1 a E-4), sem credencial pessoal. Escritas nao se sondam: a prova e a execucao real do workflow dono"},
+    {"id": "G-6", "env": "DEV", "title": "A leitura de retencao do preflight do S3 de registros (#237) exige a acao IAM s3:GetLifecycleConfiguration (a API se chama GetBucketLifecycleConfiguration; esse nao e nome de acao IAM) e a role nao a concede; sem ela o preflight devolve HOLD, nunca PASS", "missing_actions": ["s3:GetLifecycleConfiguration@P-1"], "adjustment": "D59 2: comprovar por workflow hospedado so de leitura se a role nega a acao; se negar, acrescentar essa unica acao de leitura, restrita ao bucket de registros, a classe P-1 da inline existente; sem role, inline, managed policy ou recurso novo (D53); o JSON exato e a instrucao de aplicacao seguem ao Owner, que e quem altera a role; nao verificada contra a role viva (G-5)"},
+    {"id": "G-7", "env": "HOM", "title": "O mesmo preflight de retencao em HOM precisa de s3:GetLifecycleConfiguration no bucket de registros de HOM", "adjustment": "ja esta em H-1 (requisito da role HOM a provisionar); segue G-1"},
+    {"id": "G-8", "env": "HOM", "title": "promocao-hom-ki-27 lista s3:GetBucketObjectLockConfiguration e s3:GetEncryptionConfiguration entre as acoes do bucket HOM; a D59 4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a))", "adjustment": "H-1 omite as duas leituras; o Codex (#42) confirma se a conferencia de ausencia ainda as exige antes do bootstrap"}
   ]
 }
