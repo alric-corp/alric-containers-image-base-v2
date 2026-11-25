@@ -31,7 +31,7 @@ module "records_bucket" {
 
   name                = local.records_bucket_name
   versioning          = "Enabled"
-  lifecycle_profile   = "NONE"
+  lifecycle_profile   = "HOM_90_DAY_TAGGED"
   policy              = jsonencode(local.records_bucket_policy)
   object_lock_enabled = false
   tags                = merge(local.tags, { Purpose = "records" })
@@ -70,7 +70,7 @@ module "image_base_repository" {
   depends_on = [data.aws_caller_identity.current]
 
   name             = "image-base-${each.key}"
-  lifecycle_policy = null
+  lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")
   encryption_type  = "AES256"
   kms_key_id       = null
   tags             = merge(local.tags, { Purpose = "image-base", Artifact = each.key })

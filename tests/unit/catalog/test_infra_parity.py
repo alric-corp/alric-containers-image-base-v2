@@ -470,6 +470,18 @@ BUILD_RETENTION_RULE = {
     'action': {'type': 'expire'},
 }
 IMAGE_BASE_LIFECYCLE = {'rules': [STABLE_PROTECTION_RULE, BUILD_RETENTION_RULE]}
+HOM_IMAGE_BASE_LIFECYCLE = {'rules': [{
+    'rulePriority': 1,
+    'description': 'Expire only HOM manifests explicitly retired by the promotion ledger',
+    'selection': {
+        'tagStatus': 'tagged',
+        'tagPrefixList': ['factory-hom-retire-'],
+        'countType': 'sinceImagePushed',
+        'countUnit': 'days',
+        'countNumber': 1,
+    },
+    'action': {'type': 'expire'},
+}]}
 CONFORMANCE_LIFECYCLE = {'rules': [{
     'rulePriority': 1,
     'description': 'Disposable test images: expire every image one day after push',
@@ -565,7 +577,7 @@ class CatalogParityTests(unittest.TestCase):
         bootstrap_hom = (INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(
             encoding='ascii')
         hom = (INFRA / 'hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 39)):
+        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 58)):
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -578,10 +590,10 @@ class CatalogParityTests(unittest.TestCase):
         self.assertNotIn('module.operator_role', dev)
         hom_ecr = [line for line in hom.splitlines() if line.startswith('module.image_base_repository[')]
         self.assertEqual(hom_ecr, sorted(
-            f'module.image_base_repository["{artifact}"].aws_ecr_repository.this' for artifact in catalog_artifacts()
+            f'module.image_base_repository["{artifact}"].{resource}'
+            for artifact in catalog_artifacts()
+            for resource in ('aws_ecr_lifecycle_policy.this[0]', 'aws_ecr_repository.this')
         ))
-        self.assertFalse(any('module.image_base_repository[' in line and 'lifecycle_policy' in line
-                             for line in hom.splitlines()))
 
 
 class OfflineTestHygieneTests(unittest.TestCase):
@@ -645,7 +657,9 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertNotIn('object_lock_enabled = true', root_code)
         self.assertIn('encryption_type  = "AES256"', root_code)
         self.assertIn('kms_key_id       = null', root_code)
-        self.assertFalse((INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json').exists())
+        self.assertEqual(load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json'),
+                         HOM_IMAGE_BASE_LIFECYCLE)
+        self.assertIn('lifecycle_profile   = "HOM_90_DAY_TAGGED"', root_code)
         readiness_module = hcl_code(
             (INFRA / 'modules' / 'hom-retention-readiness' / 'main.tf').read_text(encoding='ascii')
         )
@@ -664,7 +678,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         verifier = (INFRA / 'tools' / 'verify_plan.py').read_text(encoding='ascii')
         self.assertIn("ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')", verifier)
         self.assertIn("'no_kms_resources_or_permissions'", verifier)
-        self.assertEqual(len(contract_addresses('hom')), 39)
+        self.assertEqual(len(contract_addresses('hom')), 58)
         self.assertEqual(len(contract_addresses('bootstrap-hom')), 6)
 
     def test_providers_backends_and_module_versions_are_the_contract_text(self):
@@ -1099,18 +1113,26 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertEqual(rule['selection'], {'tagStatus': 'any', 'countType': 'sinceImagePushed',
                                              'countUnit': 'days', 'countNumber': 1})
 
-    def test_hom_image_base_lifecycle_stays_blocked_until_safe_three_release_retention(self):
+    def test_hom_image_base_lifecycle_expires_only_explicitly_retired_manifests(self):
         addresses = contract_addresses('hom')
         self.assertEqual(len([item for item in addresses if item.startswith('module.image_base_repository[')]),
-                         len(catalog_artifacts()))
-        self.assertFalse(any(item.startswith('module.image_base_repository[') and 'lifecycle_policy' in item
-                             for item in addresses))
+                         2 * len(catalog_artifacts()))
         self.assertIn('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', addresses)
+        self.assertIn('module.records_bucket.aws_s3_bucket_lifecycle_configuration.this[0]', addresses)
         main = (INFRA / 'hom' / 'main.tf').read_text(encoding='ascii')
-        self.assertIn('lifecycle_profile   = "NONE"', main)
-        self.assertIn('lifecycle_policy = null', main)
+        self.assertIn('lifecycle_profile   = "HOM_90_DAY_TAGGED"', main)
+        self.assertIn('lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")', main)
         self.assertIn('image_base_lifecycle_ready = false', main)
-        self.assertFalse((INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json').exists())
+        document = load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
+        self.assertEqual(document, HOM_IMAGE_BASE_LIFECYCLE)
+        selection = document['rules'][0]['selection']
+        self.assertEqual(selection['tagPrefixList'], ['factory-hom-retire-'])
+        self.assertEqual((selection['countType'], selection['countUnit'], selection['countNumber']),
+                         ('sinceImagePushed', 'days', 1))
+        self.assertNotIn('countNumber=3', main + json.dumps(document))
+        bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
+        self.assertIn('"receipts", "evidence", "approvals"', bucket_module)
+        self.assertNotIn('v2/HOM/state/', bucket_module)
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
@@ -1155,6 +1177,10 @@ POLICY_FILES = {
     ('hom', 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'):
         INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json',
 }
+for artifact in catalog_artifacts():
+    POLICY_FILES[(
+        'hom', f'module.image_base_repository["{artifact}"].aws_ecr_lifecycle_policy.this[0]'
+    )] = INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json'
 
 
 def contract_addresses(root):
@@ -1245,7 +1271,7 @@ class PlanVerifierTests(unittest.TestCase):
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
         # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
-        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 39)):
+        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 58)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -1263,7 +1289,7 @@ class PlanVerifierTests(unittest.TestCase):
                         'bootstrap': 1,
                         'bootstrap-hom': 1,
                         'dev': 22,
-                        'hom': 4,
+                        'hom': 22,
                     }[root]
                     self.assertEqual(sum(check.startswith('policy ') for check in checks), expected_policies)
                     self.assertEqual(sum(check == 'no_iam_resources' for check in checks), 1)

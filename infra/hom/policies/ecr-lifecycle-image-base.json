@@ -1,0 +1,20 @@
+{
+  "rules": [
+    {
+      "rulePriority": 1,
+      "description": "Expire only HOM manifests explicitly retired by the promotion ledger",
+      "selection": {
+        "tagStatus": "tagged",
+        "tagPrefixList": [
+          "factory-hom-retire-"
+        ],
+        "countType": "sinceImagePushed",
+        "countUnit": "days",
+        "countNumber": 1
+      },
+      "action": {
+        "type": "expire"
+      }
+    }
+  ]
+}

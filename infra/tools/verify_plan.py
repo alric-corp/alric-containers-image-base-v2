@@ -151,7 +151,7 @@ def expected_policies(root, addresses):
                 ('bucket_policy', INFRA / expected / 'tests' / 'expected' / 'state-bucket-policy.json')}
     if root == 'hom':
         fixtures = INFRA / 'hom' / 'tests' / 'expected'
-        return {
+        policies = {
             'module.records_bucket.aws_s3_bucket_policy.this': ('bucket_policy', fixtures / 'records-bucket-policy.json'),
             'module.conformance_bucket.aws_s3_bucket_policy.this':
                 ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
@@ -160,6 +160,10 @@ def expected_policies(root, addresses):
             'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
                 ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json'),
         }
+        for address in addresses:
+            if IMAGE_BASE_LIFECYCLE.fullmatch(address):
+                policies[address] = ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
+        return policies
     fixtures = INFRA / 'dev' / 'tests' / 'expected'
     lifecycles = INFRA / 'dev' / 'policies'
     policies = {
