@@ -3264,7 +3264,8 @@ class ApprovedOriginsTests(unittest.TestCase):
         real = real_evidence()
         for unit, edits in (('nodejs22', (('host', 'Nodejs.org'), ('host', 'nodejs.org/'), ('host', 'a' * 70), ('host', 5), ('host', ''))),
                             ('dotnet10', (('hosts', 'builds.dotnet.microsoft.com'), ('hosts', ['Builds.dotnet.microsoft.com']),
-                                          ('hosts', ['builds.dotnet.microsoft.com', 5]), ('hosts', ['x' * 70]), ('hosts', {})))):
+                                          ('hosts', ['builds.dotnet.microsoft.com', 5]), ('hosts', ['x' * 70]), ('hosts', {}),
+                                          ('hosts', {'builds.dotnet.microsoft.com': 1, 'raw.githubusercontent.com': 1})))):
             for key, value in edits:
                 with self.subTest(unit=unit, key=key, value=value):
                     document = copy.deepcopy(real)
