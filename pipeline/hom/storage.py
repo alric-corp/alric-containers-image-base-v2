@@ -117,15 +117,29 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     enabled = datetime.fromisoformat(foundation['versioning_enabled_at'])
     require(enabled.utcoffset() is not None and now - enabled >= timedelta(minutes=15),
             'versioning activation interval is unproven')
+    from retention import LEDGER_PREFIX, ecr_rules, s3_rules
+    profile = foundation.get('retention_profile')
+    require(profile in (None, 'D59-v1'), 'unknown HOM retention profile')
+    if profile:
+        require(foundation.get('retention_ledger_prefix') == LEDGER_PREFIX,
+                'HOM retention ledger namespace differs from reviewed foundation')
     lifecycle = optional(s3.get_bucket_lifecycle_configuration, 'NoSuchLifecycleConfiguration', **scope)
+    rules = lifecycle['Rules'] if lifecycle else None
+    require((rules is None and profile is None)
+            or (profile == 'D59-v1' and sorted(rules or [], key=lambda rule: rule['ID'])
+                == sorted(s3_rules(), key=lambda rule: rule['ID'])), 'unapproved HOM S3 lifecycle selectors')
     lock = optional(s3.get_object_lock_configuration, 'ObjectLockConfigurationNotFoundError', **scope)
+    require(lock is None, 'HOM Object Lock must be disabled')
     policy_bytes = s3.get_bucket_policy(**scope)['Policy']
     observation = SimpleNamespace(versioning_status=lambda: versioning, policy_document=lambda: policy_bytes)
     require(gates_passed(check_records_bucket(observation, config.records.policy_deny_sids)) is True,
             'bucket create-once protection did not pass CL-09')
     policy = json.loads(policy_bytes)
     encryption = s3.get_bucket_encryption(**scope)['ServerSideEncryptionConfiguration']
-    observed = {'policy': policy, 'lifecycle': lifecycle['Rules'] if lifecycle else None,
+    if profile:
+        require(encryption == {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]},
+                'retention profile requires SSE-S3 encryption')
+    observed = {'policy': policy, 'lifecycle': rules,
                 'object_lock': lock['ObjectLockConfiguration'] if lock else None,
                 'encryption': encryption}
     require(isinstance(policy, dict) and bool(policy.get('Statement'))
@@ -142,5 +156,13 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
         lifecycle = optional(ecr.get_lifecycle_policy, 'LifecyclePolicyNotFoundException', **args)
         controls = {'encryption': repos[0]['encryptionConfiguration'],
                     'lifecycle': _document(lifecycle, 'lifecyclePolicyText')}
+        require(controls['lifecycle'] == (ecr_rules() if profile else None),
+                'unapproved image-base ECR lifecycle selector')
+        if profile:
+            require(controls['encryption'] == {'encryptionType': 'AES256'}
+                    and repos[0].get('imageTagMutability') == 'IMMUTABLE_WITH_EXCLUSION'
+                    and repos[0].get('imageTagMutabilityExclusionFilters') ==
+                    [{'filterType': 'WILDCARD', 'filter': 'stable'}],
+                    'HOM retention requires immutable tags and AES256')
         require(canonical_hash(controls) == foundation['repository_control_hashes'][artifact],
                 'repository encryption or lifecycle differs from approved inventory')

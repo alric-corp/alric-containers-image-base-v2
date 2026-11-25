@@ -1,6 +1,7 @@
 """KI-27 contract and adversarial tests for the ECR, S3 and administrative boundaries."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 import hashlib
 import io
@@ -40,9 +41,12 @@ class Registry:
     def __init__(self, account, repo):
         self.account, self.repo = account, repo
         self.manifests, self.blobs, self.refs, self.uploads = {}, {}, {}, {}
+        self.tags = {}
+        self.aliases = set()
 
     def check(self, scope):
-        assert scope == {'registryId': self.account, 'repositoryName': self.repo}, scope
+        assert set(scope) == {'registryId', 'repositoryName'}, scope
+        assert scope['registryId'] == self.account and scope['repositoryName'] in self.aliases | {self.repo}, scope
 
     def store(self, data, media, manifest=False):
         if isinstance(data, dict):
@@ -51,12 +55,12 @@ class Registry:
         (self.manifests if manifest else self.blobs)[d] = data
         return {'digest': d, 'mediaType': media, 'size': len(data)}
 
-    def seed(self):
+    def seed(self, revision=None):
         children = []
         conf = self.store(b'{}', CONFIG)
         for arch in ('amd64', 'arm64'):
             child = self.store({'schemaVersion': 2, 'mediaType': MANIFEST, 'config': conf,
-                                'layers': [self.store(arch.encode(), LAYER)]}, MANIFEST, True)
+                                'layers': [self.store((arch if arch == 'arm64' or not revision else arch + str(revision)).encode(), LAYER)]}, MANIFEST, True)
             children.append(dict(child, platform={'os': 'linux', 'architecture': arch}))
         index = self.store({'schemaVersion': 2, 'mediaType': INDEX, 'manifests': children}, INDEX, True)
         for item in [*children, index]:
@@ -65,10 +69,12 @@ class Registry:
                 layer = self.store((role + item['digest']).encode(), BUNDLE)
                 ref = self.store({'schemaVersion': 2, 'mediaType': MANIFEST, 'config': conf,
                                   'artifactType': BUNDLE, 'layers': [layer], 'subject': subject}, MANIFEST, True)
-                self.refs.setdefault(item['digest'], []).append(ref['digest'])
+                refs = self.refs.setdefault(item['digest'], [])
+                if ref['digest'] not in refs:
+                    refs.append(ref['digest'])
         return index['digest']
 
-    def batch_get_image(self, imageIds, acceptedMediaTypes, **scope):
+    def batch_get_image(self, imageIds, acceptedMediaTypes=None, **scope):
         self.check(scope)
         d = imageIds[0]['imageDigest']
         return {'images': [dict(scope, imageId={'imageDigest': d}, imageManifest=self.manifests[d].decode())]}
@@ -110,8 +116,23 @@ class Registry:
         self.blobs[sha(blob)] = blob
         return {'layerDigest': sha(blob)}
 
-    def put_image(self, imageManifest, imageManifestMediaType, imageDigest, **scope):
-        self.check(scope)  # imageTag would also fail here.
+    def describe_images(self, *, imageIds, **scope):
+        self.check(scope)
+        identity, = imageIds
+        tags = self.tags.get(scope['repositoryName'], {})
+        digest = identity.get('imageDigest', tags.get(identity.get('imageTag')))
+        if digest not in self.manifests:
+            raise S3Error('ImageNotFoundException')
+        return {'imageDetails': [dict(scope, imageDigest=digest,
+                                     imageTags=[tag for tag, member in tags.items() if member == digest])]}
+
+    def put_image(self, imageManifest, imageManifestMediaType, imageDigest, *, imageTag=None, **scope):
+        self.check(scope)
+        if imageTag is not None:
+            tags = self.tags.setdefault(scope['repositoryName'], {})
+            if imageTag in tags:
+                raise S3Error('ImageTagAlreadyExistsException')
+            tags[imageTag] = imageDigest
         body = imageManifest.encode()
         assert sha(body) == imageDigest
         self.manifests[imageDigest] = body
@@ -372,7 +393,9 @@ class ComposedPromotionTests(unittest.TestCase):
         self.release = r
         dev_transport, hom_transport = ModelTransport(FakeBucket()), ModelTransport(FakeBucket())
         for env, transport, reg in ((DEV, dev_transport, self.origin), (HOM, hom_transport, self.destination)):
-            view = RecordsView(ports.states, ports.receipts, ports.registry)
+            from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
+            view = RecordsView(ports.states, S3TerminalReceipts(transport) if env is HOM else ports.receipts,
+                               ports.registry)
             records = PromotionRecords(transport, env)
             if env is DEV:
                 records.create_release(r, {'source_run':'100','source_attempt':'1','build_evidence':'build',
@@ -434,6 +457,113 @@ class ComposedPromotionTests(unittest.TestCase):
         self.destination.refs[self.index].pop()
         with self.assertRaisesRegex(PromotionHold, 'inventory differs'):
             self.runtime.run('verify', expected_sha=sha, **self.opts)
+
+
+    def promote_series(self, total=4):
+        from dataclasses import replace
+        from distroless_factory.adapters.release_codec import decode_release
+        from distroless_factory.lifecycle.identity import OperationId
+        from tests.unit.lifecycle.usecase_fakes import GO, release
+
+        runtime = self.runtime
+        options = dict(self.opts)
+        results = []
+        for run in range(410, 410 + total):
+            index = self.origin.seed(run)
+            candidate = release(run=run, units=(GO,))
+            candidate = replace(candidate, images=tuple(replace(image, digest=index) for image in candidate.images))
+            self.world.publish(candidate, environments=(DEV, HOM))
+            source, target = self.endpoints
+            source.records.create_release(candidate, {'source_run':str(run), 'source_attempt':'1',
+                                                      'build_evidence':'build', 'scan_evidence':'scan',
+                                                      'signature':'sign'})
+            approver = 'test-policy'
+            approval = self.world.approvals[candidate.ref, HOM]
+            target.records.create_approval(approval, approver)
+            original = source.records.original(candidate.ref)
+            self.assertEqual(decode_release(original.body).release, candidate)
+            operation = OperationId.parse(f'op-promote-r{run + 100}-a1')
+            options.update(ref=candidate.ref, op=operation)
+            with patch.object(runtime, 'authority', return_value=(candidate, approval, original, {})):
+                plan = runtime.run('plan', expected_sha=None, **options)['plan_sha256']
+                runtime.run('execute', expected_sha=plan, **options)
+            results.append((candidate, operation))
+        return results
+
+    def test_four_real_runtime_promotions_and_rollback_protect_shared_oci(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import RetentionLedger
+
+        a, b, c, d = self.promote_series()
+        writer = self.endpoints[1]
+        store = RetentionLedger(writer.transport)
+        snap = store.load()
+        repository = next(iter(snap.windows))
+        self.assertEqual(snap.windows[repository], [str(r[1]) for r in (d, c, b)])
+        signal = snap.retired[self.runtime.release_identity(a[0].ref)]
+        retired = set(signal['manifests'][repository])
+        self.assertIn(a[0].image(repository).digest, retired)
+        self.assertTrue(retired)
+        retained = set().union(*(set(snap.reserved[str(r[1])].manifests[repository]) for r in (b, c, d)))
+        self.assertFalse(retired & retained)
+        self.assertTrue((set(snap.reserved[str(a[1])].manifests[repository]) & retained) - retired)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(PromotionHold, 'outside'):
+                self.runtime.recovery_admission(snap, writer, a[0], a[1], Path(folder) / 'a', verify_marks=False)
+            operation = Operation(OperationId.parse('op-recover-r700-a1'), HOM, b[0].ref, b[0].units, 'offline test')
+            kwargs = dict(writer=writer, reader=writer, operation=operation, release=b[0], original_op=b[1],
+                          clock=self.opts['clock'], foundation=self.opts['foundation'], root=Path(folder) / 'b')
+            with self.assertRaisesRegex(PromotionHold, 'not authorized'):
+                self.runtime.recover(**kwargs, authorize=lambda *_: False)
+            self.runtime.recover(**kwargs, authorize=lambda *_: True)
+        after = store.load()
+        self.assertEqual(after.windows[repository], [str(r[1]) for r in (b, d, c)])
+        self.assertEqual(after.retired, snap.retired)
+        for image in b[0].images:
+            self.assertEqual(writer.view.registry.read_stable(HOM, image.artifact).digest, image.digest)
+            self.assertEqual(writer.view.states.read(HOM, image.artifact).hold.cause.value, 'POST_RECOVERY')
+
+
+    def test_active_lifecycle_selectors_only_arm_after_fourth_promotion(self):
+        from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
+        from retention import EXPIRE_ECR, KEEP_TAG, S3_TAG, RetentionLedger
+
+        endpoint = self.endpoints[1]
+        store = RetentionLedger(endpoint.transport)
+        endpoint.view = replace(endpoint.view, receipts=S3TerminalReceipts(
+            endpoint.transport, hom_expiration=lambda prefix: store.load().expiration(prefix)))
+        endpoint.s3.tags = {}
+        def tagging(*, Key, VersionId, **scope):
+            return {'VersionId':VersionId, 'TagSet':endpoint.s3.tags.get((Key, VersionId), [])}
+        def write_tag(*, Key, VersionId, Tagging, **scope):
+            self.assertIn(Key, store.load().expiration(Key))
+            endpoint.s3.tags[Key, VersionId] = Tagging['TagSet']
+        endpoint.s3.get_object_tagging = tagging
+        endpoint.s3.put_object_tagging = write_tag
+        repo_prefix = endpoint.config.registry.repository_prefix
+        self.destination.aliases = {repo_prefix + img.artifact for img in self.release.images}
+        self.opts['foundation']['retention_profile'] = 'D59-v1'
+        a, b, c, d = self.promote_series()
+        snapshot = store.load()
+        signal, = snapshot.retired.values()
+        for artifact, window in snapshot.windows.items():
+            repo = repo_prefix + artifact
+            expired = {digest for tag, digest in self.destination.tags[repo].items() if tag.startswith(EXPIRE_ECR)}
+            self.assertEqual(expired, set(signal['manifests'][artifact]))
+            protected = {digest for op in window for digest in snapshot.reserved[op].manifests[artifact]}
+            for member in protected:
+                self.assertNotIn(member, expired)
+                self.assertEqual(self.destination.tags[repo][KEEP_TAG + '-' + member[7:]], member)
+        self.assertEqual(endpoint.s3.tags.keys(), {(key, bound[0]) for key, bound in signal['records'].items()})
+        self.assertTrue(all(value == [S3_TAG] for value in endpoint.s3.tags.values()))
+        # Run the model's lifecycle after lock release and verify that independent
+        # history still contains the three untouched receipts.
+        bucket = endpoint.transport.bucket
+        for key in signal['records']:
+            bucket.delete_object(key)
+        self.assertEqual({entry.op_id for entry in endpoint.view.receipts.history(HOM, a[0].units[0])},
+                         {b[1], c[1], d[1]})
 
     def test_false_coverage_and_foreign_approval_do_not_copy(self):
         from dataclasses import replace

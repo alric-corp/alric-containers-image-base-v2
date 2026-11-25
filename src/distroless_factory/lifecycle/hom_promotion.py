@@ -110,6 +110,23 @@ def execute_hom(operation, release, *, writer, reader, policies, approval, clock
     bind_plan()
     copy_and_verify(read_only=False)
 
+    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous)
+
+
+def execute_hom_recovery(operation, release, *, writer, reader, clock):
+    """Use the same release-wide barriers after protected KI-28 admission."""
+    require(isinstance(operation, Operation) and operation.environment is Environment.HOM
+            and operation.action is OperationAction.RECOVER and operation.release == release.ref
+            and operation.units == release.units, 'recovery does not bind the whole HOM release')
+    observations = reader.observe(release, Environment.HOM)
+    require(all(not obs.held and all(state.digest == seen.digest for state, seen in
+                                    zip(obs.states, obs.stable, strict=True)) for obs in observations),
+            'HOM recovery requires a reconciled destination')
+    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, {})
+
+
+def _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous):
+    env = operation.environment
     # Release-wide barriers: all holds, all registry writes, all independent reads.
     for obs in observations:
         for old, held in zip(obs.states, rules.holds_for(operation, obs, release=release), strict=True):
@@ -138,4 +155,9 @@ def execute_hom(operation, release, *, writer, reader, policies, approval, clock
         final.extend(rules.states_after_success(operation, release, obs, receipt=receipt, evidence=evidence))
     for state in final:
         writer.states.write(state)
+    if operation.action is OperationAction.RECOVER:
+        require(all(reader.states.read(env, state.artifact) == state
+                    and reader.registry.read_stable(env, state.artifact).digest == state.digest for state in final),
+                'HOM recovery final state or stable differs')
+        return receipts
     return reader.proven(release, env, (operation.op_id,) * len(release.units))

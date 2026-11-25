@@ -40,3 +40,64 @@ Para a #41 foi proposto um plano imutável em `v2/HOM/evidence/copy-plans/<op>.j
 3. A #42 entrega os templates `pipeline/hom/approve-policy-hom.yml` e `pipeline/hom/promote-hom.yml` para instalação nos caminhos homônimos de `.github/workflows/`, junto com a matriz, inventário e retenção RD-09 sob reserva. Os jobs requerem dispatch em develop protegida, OIDC, artefatos autenticados e exclusão de escritores por destino. O job independente publica `hom-promotion-attestation`, com SHA, operação, plano e hashes dos recibos, depois de verificar o destino. A retenção proposta para os dois artefatos de Actions é de 90 dias conforme a política de relatórios vigente.
 4. Após o bootstrap e o read-back, configurar os bindings de HOM e selecionar uma release com provas válidas. Na janela controlada da #46, restringir o escopo da política à unidade da prova por alteração revisada. Executar plano, cópia e leitura independente com os mesmos digests. Registrar SHA do checkout, do plano, versões S3, recibos e tentativas GitHub. Repetir a mesma operação e conferir a ausência de novos objetos de autoridade. Executar contraprovas de autoridade e integridade em escopo isolado autorizado.
 5. Entregar o resultado hospedado à #179 para decidir a ativação recorrente. O estado atual da #42 é implementação offline com preflight administrativo observado. A política HOM integrada está desabilitada.
+
+## Retenção D59 e recovery
+
+A promoção registra reserva, conclusão e elegibilidade em
+`v2/HOM/retention/<sequência>.json`, na mesma trava CAS de promoção. Cada
+entrada é create-once, lida por versão via leitor independente. A reserva
+vincula `op_id`, release, plano e inventário OCI antes da cópia. A conclusão
+exige o read-back integral, os recibos e os hashes/versões dos registros
+históricos. O veto observado em um recibo FAILED também entra no diário
+durável. Recibos FAILED de releases sem promoção continuam fora da expiração.
+
+Por repositório, a janela usa a ordem das conclusões confirmadas e dos recoveries
+confirmados, com stable seguida de até dois alvos distintos. Uma release sai da
+retenção somente quando sai de todas as suas janelas, porque o recovery é da
+release inteira. O diário preserva a closure das releases ainda mantidas e das
+reservas incompletas. Um manifesto compartilhado só se torna elegível com a
+aposentadoria do último consumidor. O mecanismo gera marcas por manifesto
+(inclusive índices, filhos e referrers), sem selecionar blobs individualmente:
+o ECR gerencia blobs pelo vínculo aos manifestos.
+
+A elegibilidade é irreversível. A promoção bloqueia a reutilização de uma release
+ou de um manifesto já indicado para expiração, mesmo que ele ainda exista ou
+tenha sido republicado externamente. Isso também protege contra uma execução
+assíncrona que comece depois da liberação da trava. Um `op_id` de promoção ou de
+recovery continua vinculado no diário quando os registros históricos deixam de
+existir. O leitor HOM trata somente o marcador e a versão vinculados em um sinal
+durável como histórico em expiração. Um marcador não explicado ou uma segunda
+versão ainda causam recusa. O leitor DEV preserva a regra de histórico anterior.
+
+A integração do recovery no runtime usa a mesma trava e as mesmas barreiras de
+escrita de stable. Exige release original, aprovação, plano, recibos, evidências,
+marcas e closure. O resultado confirmado reordena a janela e preserva o
+`POST_RECOVERY` e o watermark. A identidade, janela de execução e dispatch
+protegido aguardam a KI-28. A função interna depende de um autorizador desse
+executor e ainda não possui ponto de entrada hospedado.
+
+### Interface da fundação e prova
+
+- Perfil pinado `D59-v1`: acrescenta `retention_ledger_prefix`. Os hashes da
+  política, versionamento observado, lifecycle S3, ausência de Object Lock,
+  SSE-S3 e controles do ECR continuam sujeitos ao preflight. No ECR a regra
+  positiva deve usar apenas `factory-hom-retire-`, e a configuração preserva
+  AES256, `IMMUTABLE_WITH_EXCLUSION` e a única exceção `stable`. No S3 os três
+  prefixos históricos exigem `factory-hom-retire=v1` na versão e 90 dias para
+  objetos correntes e não correntes. Marcadores órfãos têm uma regra separada
+  nos mesmos prefixos, dependente do Deny de exclusões e da autoridade externa
+  exclusiva de lifecycle. Estado, diário, releases e Terraform State ficam
+  fora dos seletores. Ver `pipeline/hom/retention.py` para os objetos exatos.
+- O primeiro inventário ativo requer fundação vazia ou migração revisada do
+  histórico e das marcas. Diário, vetos e reservas incompletas são duráveis.
+  Uma resposta ambígua ao gravar o diário conserva a trava para reconciliação.
+  O perfil sem lifecycle não arma seletores. Ativar o perfil depende da prova
+  hospedada e da ratificação do inventário e das permissões na #41/#234.
+- A prova hospedada futura usa pelo menos quatro promoções, tempos de push fora
+  de ordem, closures de tamanhos diferentes e membros compartilhados. Deve
+  comparar o preview e o read-back por digest, recuperar o segundo/terceiro
+  alvo em cenários isolados e testar perda de runner, expiração parcial e replay.
+  Em particular, deve demonstrar o efeito das marcas em referrers, a coleta de
+  filhos órfãos sem perda de membros compartilhados e a remoção de marcadores
+  órfãos após expiração das versões. Os testes Python controlam o modelo, sem
+  decidir o comportamento nativo dos serviços.
