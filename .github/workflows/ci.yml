@@ -1,15 +1,26 @@
-# Minimal CI of the V2 (IN-13).
+# Minimal CI of the V2 (IN-13), in parallel shards (D59 section 10).
 #
-# Runs the full unittest suite and tests/architecture on Python 3.15
-# against the package installed from the checkout with a normal (non-editable)
-# install, from a directory outside the source tree, so that the tests import
-# the installed package and not src/. Each test step decides from the counters
-# of the unittest.TestResult, never from the text of the log: a failure, an
-# error, a skip, an expected failure, an unexpected success or a run without
-# tests fails the job.
+# The required check "Suite and architecture tests (Python 3.15)" is the job `tests` at the end of this
+# file: an aggregator that runs after, and depends on, every shard job. The shards run the same suites
+# the old single job ran in sequence, against the package installed from the checkout with a normal
+# (non-editable) install, from a directory outside the source tree, so that the tests import the
+# installed package and not src/:
 #
-# The job only reads the repository: no AWS, no OIDC token, no secrets. The job
-# and check names are a proposal for DEC-31; see docs/engineering/ci-v2.md.
+#   light  the plan of ids (discovery without running), tests/architecture and the two hosted suites;
+#   unit   the rest of tests/, split by module in shards;
+#   build  build_tests/, split by module in shards, in the pinned install.
+#
+# pipeline/scripts/ci_shard.py decides which module goes to which shard, the same on every job of a run,
+# and each shard decides from the counters of the unittest.TestResult, never from the text of the log: a
+# failure, an error, a skip, an expected failure, an unexpected success or a run without tests fails the
+# shard. A shard publishes a receipt (counters, number of ids, SHA-256 of the ids it ran) as a job
+# output, only after an accepted result. The aggregator fails unless every shard job ended in success
+# (failed, cancelled, skipped and absent all fail), a receipt exists for every shard, and each receipt
+# equals what the plan (made by discovery, without running anything) assigned to that shard, so that
+# the ids executed by the shards are exactly the ids discovery lists, each once. Contract: tests/contracts/test_ci_shards.py and tests/contracts/test_ci_timeout.py.
+#
+# The jobs only read the repository: no AWS, no OIDC token and no secret. The job and check names are
+# a proposal for DEC-31; see docs/engineering/ci-v2.md and docs/technical/09-testes-e-ci.md.
 name: Factory - CI (automático)
 
 on:
@@ -26,14 +37,15 @@ defaults:
     shell: bash
 
 jobs:
-  tests:
-    name: Suite and architecture tests (Python ${{ matrix.python-version }})
+  light:
+    name: Shard plan, architecture and hosted suites
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.15']
+    timeout-minutes: 20
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      architecture_1: ${{ steps.architecture.outputs.architecture_1 }}
+      hosted_ecr_1: ${{ steps.hosted_ecr.outputs.hosted_ecr_1 }}
+      hosted_model_1: ${{ steps.hosted_model.outputs.hosted_model_1 }}
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
@@ -43,15 +55,67 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.15
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.15'
+
+      # --- #234, D59: identity matrix judged by the BASE commit (begin) -------------------------
+      # What this step judges: the MATRIX, its rules and the WORKFLOWS of the PR, with the verifier of
+      # the base commit (V-10, V-6, V-11, V-12). What it does NOT judge: the CODE of the verifier in
+      # the PR (a change only in identity_policy_check.py passes with 0 violations; only the review
+      # and the PR's own suite read it, so a chain of two PRs can loosen it and then pass a
+      # weakening), and the step itself (GitHub runs the ci.yml of the PR, so a PR can remove it).
+      # The closure is the protected gate of D60 5, a delivery of its own, not implemented here
+      # (docs/engineering/matriz-identidades-autonomia.md, 8 and 13).
+      # Position and interpreter matter: it comes right after setup-python, before any step that
+      # runs Python, pip or a script with the checkout as the working directory (a pip.py at the
+      # root of the PR would run there and could put a fake python on GITHUB_PATH), it calls the
+      # interpreter by the absolute path setup-python reports, with -I -B and from RUNNER_TEMP.
+      # Fail closed: no resolvable base commit, no pass. Tested by
+      # build_tests/test_identity_ci_trusted_step.py, which runs this very script.
+      - name: Judge the identity matrix with the verifier of the base commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          FETCH_TOKEN: ${{ github.token }}
+          TRUSTED_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          cd "$RUNNER_TEMP"
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA" ;;
+            push) base="$PUSH_BEFORE_SHA" ;;
+            *) echo "::error::identity gate: unexpected event $EVENT_NAME"; exit 1 ;;
+          esac
+          if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]] || [[ "$base" =~ ^0{40}$ ]]; then
+            echo "::error::identity gate: no base commit to judge against"
+            exit 1
+          fi
+          if [[ "$TRUSTED_PYTHON" != /* ]] || [ ! -x "$TRUSTED_PYTHON" ]; then
+            echo "::error::identity gate: setup-python did not report an absolute interpreter path"
+            exit 1
+          fi
+          header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 | tr -d '\n')"
+          git -C "$GITHUB_WORKSPACE" -c "http.extraheader=$header" fetch --no-tags --depth=1 origin "$base"
+          resolved="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify "$base^{commit}")" || resolved=""
+          if [ "$resolved" != "$base" ]; then
+            echo "::error::identity gate: the base is not a commit that resolved"
+            exit 1
+          fi
+          trusted="$RUNNER_TEMP/identity-trusted-base"
+          rm -rf "$trusted"
+          mkdir -p "$trusted"
+          git -C "$GITHUB_WORKSPACE" archive "$base" pipeline/scripts/identity_policy_check.py | tar -x -C "$trusted"
+          "$TRUSTED_PYTHON" -I -B "$trusted/pipeline/scripts/identity_policy_check.py" \
+            --repo-root "$GITHUB_WORKSPACE" --base-ref "$base"
+      # --- #234, D59: identity matrix judged by the BASE commit (end) ---------------------------
 
       - name: Show the interpreter
         run: |
-          python -VV
-          python -m pip --version
+          python -I -VV
+          python -I -m pip --version
 
       - name: Install the package from the checkout
         run: python -m pip install '.[aws]'
@@ -74,47 +138,135 @@ jobs:
               raise SystemExit(f'expected the installed package under {site}, not the checkout')
           PY
 
-      - name: Run the full suite outside the source tree
+      - name: Plan the shards (every id, discovered and not run)
+        id: plan
         run: |
           cd "$RUNNER_TEMP"
-          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
-          python - "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE" "$accepted" <<'PY'
-          import json
-          import sys
-          import unittest
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" plan \
+            --root "$GITHUB_WORKSPACE" --output "$GITHUB_OUTPUT"
 
-          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
-          # TestResult counters instead of the text of the log.
-          start, top, accepted = sys.argv[1:]
-          try:
-              result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
-          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
-              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
-              sys.exit(1)
-          counts = {
-              'testsRun': result.testsRun,
-              'failures': len(result.failures),
-              'errors': len(result.errors),
-              'skipped': len(result.skipped),
-              'expectedFailures': len(result.expectedFailures),
-              'unexpectedSuccesses': len(result.unexpectedSuccesses),
-          }
-          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
-          if counts['testsRun'] == 0 or any(counts[name] for name in (
-                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
-              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
-              sys.exit(1)
-          print(f'unittest result accepted for {start}: {summary}', flush=True)
-          # Written only after an accepted result: an interpreter that ends with status 0
-          # before this point, as os._exit(0) in a test does, leaves no receipt.
-          with open(accepted, 'x', encoding='utf-8') as receipt:
-              json.dump(counts, receipt)
+      # Place for the checks that run on the commit under test and are not a test suite: the identity
+      # gate above is one. A step added here fails this job, so it fails the aggregator.
+
+      - name: Run tests/architecture on its own
+        id: architecture
+        run: |
+          cd "$RUNNER_TEMP"
+          receipt="$RUNNER_TEMP/receipt-architecture-1.json"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
+            --root "$GITHUB_WORKSPACE" --suite architecture --shard 1/1 --result "$receipt"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
+
+      - name: Run hosted/ecr_conformance/tests on its own
+        id: hosted_ecr
+        run: |
+          cd "$RUNNER_TEMP"
+          receipt="$RUNNER_TEMP/receipt-hosted_ecr-1.json"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
+            --root "$GITHUB_WORKSPACE" --suite hosted_ecr --shard 1/1 --result "$receipt"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
+
+      - name: Run hosted/ecr_model_conformance/tests on its own
+        id: hosted_model
+        run: |
+          cd "$RUNNER_TEMP"
+          receipt="$RUNNER_TEMP/receipt-hosted_model-1.json"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
+            --root "$GITHUB_WORKSPACE" --suite hosted_model --shard 1/1 --result "$receipt"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
+
+  unit:
+    name: Tests, shard ${{ matrix.shard }} of 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    # Each leg declares the outputs of every leg and sets only its own; GitHub keeps the non-empty value.
+    outputs:
+      unit_1: ${{ steps.shard.outputs.unit_1 }}
+      unit_2: ${{ steps.shard.outputs.unit_2 }}
+      unit_3: ${{ steps.shard.outputs.unit_3 }}
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Show the interpreter
+        run: |
+          python -I -VV
+          python -I -m pip --version
+
+      - name: Install the package from the checkout
+        run: python -m pip install '.[aws]'
+
+      - name: Check that the installed package is the one imported
+        run: |
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import os
+          import pathlib
+          import sysconfig
+
+          import distroless_factory
+
+          origin = pathlib.Path(distroless_factory.__file__).resolve()
+          workspace = pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          site = pathlib.Path(sysconfig.get_paths()['purelib']).resolve()
+          print(f'distroless_factory imported from {origin}')
+          if workspace in origin.parents or site not in origin.parents:
+              raise SystemExit(f'expected the installed package under {site}, not the checkout')
           PY
-          if [ ! -f "$accepted" ]; then
-            echo "::error::the unittest run ended without an accepted result"
-            exit 1
-          fi
+
+      - name: Run the shard of the suite outside the source tree
+        id: shard
+        run: |
+          cd "$RUNNER_TEMP"
+          receipt="$RUNNER_TEMP/receipt-unit-${{ matrix.shard }}.json"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
+            --root "$GITHUB_WORKSPACE" --suite unit --shard ${{ matrix.shard }}/3 --result "$receipt"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
+
+  build:
+    name: build_tests, shard ${{ matrix.shard }} of 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    outputs:
+      build_1: ${{ steps.shard.outputs.build_1 }}
+      build_2: ${{ steps.shard.outputs.build_2 }}
+      build_3: ${{ steps.shard.outputs.build_3 }}
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Show the interpreter
+        run: |
+          python -I -VV
+          python -I -m pip --version
 
       - name: Prepare locked build-test wheels
         run: |
@@ -150,177 +302,46 @@ jobs:
           print(f'build_tests package: {origin}; revision: {REVISION}')
           PY
 
-      - name: Run build_tests outside the source tree
+      - name: Run the shard of build_tests outside the source tree
+        id: shard
         env:
           BUILD_TESTS_REPOSITORY: ${{ github.workspace }}
           BUILD_TESTS_COMMIT: ${{ github.sha }}
           BUILD_TESTS_WHEELS: ${{ runner.temp }}/build-tests-wheels
         run: |
           cd "$RUNNER_TEMP"
-          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
-          "$RUNNER_TEMP/build-tests-venv/bin/python" -I -B - "$GITHUB_WORKSPACE/build_tests" "$GITHUB_WORKSPACE/build_tests" "$accepted" <<'PY'
-          import json
-          import os
-          import sys
-          import unittest
+          receipt="$RUNNER_TEMP/receipt-build-${{ matrix.shard }}.json"
+          "$RUNNER_TEMP/build-tests-venv/bin/python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
+            --root "$GITHUB_WORKSPACE" --suite build --shard ${{ matrix.shard }}/3 --result "$receipt"
+          python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
 
-          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
-          # TestResult counters instead of the text of the log.
-          start, top, accepted = sys.argv[1:]
-          # Test fixtures import tests.* from the checkout; production stays installed.
-          sys.path.insert(0, os.environ['GITHUB_WORKSPACE'])
-          try:
-              result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-v', '-s', start, '-t', top]).result
-          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
-              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
-              sys.exit(1)
-          counts = {
-              'testsRun': result.testsRun,
-              'failures': len(result.failures),
-              'errors': len(result.errors),
-              'skipped': len(result.skipped),
-              'expectedFailures': len(result.expectedFailures),
-              'unexpectedSuccesses': len(result.unexpectedSuccesses),
-          }
-          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
-          if counts['testsRun'] == 0 or any(counts[name] for name in (
-                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
-              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
-              sys.exit(1)
-          print(f'unittest result accepted for {start}: {summary}', flush=True)
-          # Written only after an accepted result: an interpreter that ends with status 0
-          # before this point, as os._exit(0) in a test does, leaves no receipt.
-          with open(accepted, 'x', encoding='utf-8') as receipt:
-              json.dump(counts, receipt)
-          PY
-          if [ ! -f "$accepted" ]; then
-            echo "::error::the unittest run ended without an accepted result"
-            exit 1
-          fi
+  # The required check of `develop` (branch protection, unchanged). It runs even when a shard failed,
+  # was cancelled or was skipped (`if: always()`), and fails unless every shard job ended in success and
+  # the ids the shards ran are exactly the ids discovery lists. A check that is skipped would not block
+  # a merge, so nothing here may be conditional on the shards' results.
+  tests:
+    name: Suite and architecture tests (Python 3.15)
+    needs: [light, unit, build]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run tests/architecture on its own
-        run: |
-          cd "$RUNNER_TEMP"
-          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
-          python - "$GITHUB_WORKSPACE/tests/architecture" "$GITHUB_WORKSPACE" "$accepted" <<'PY'
-          import json
-          import sys
-          import unittest
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
 
-          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
-          # TestResult counters instead of the text of the log.
-          start, top, accepted = sys.argv[1:]
-          try:
-              result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
-          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
-              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
-              sys.exit(1)
-          counts = {
-              'testsRun': result.testsRun,
-              'failures': len(result.failures),
-              'errors': len(result.errors),
-              'skipped': len(result.skipped),
-              'expectedFailures': len(result.expectedFailures),
-              'unexpectedSuccesses': len(result.unexpectedSuccesses),
-          }
-          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
-          if counts['testsRun'] == 0 or any(counts[name] for name in (
-                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
-              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
-              sys.exit(1)
-          print(f'unittest result accepted for {start}: {summary}', flush=True)
-          # Written only after an accepted result: an interpreter that ends with status 0
-          # before this point, as os._exit(0) in a test does, leaves no receipt.
-          with open(accepted, 'x', encoding='utf-8') as receipt:
-              json.dump(counts, receipt)
-          PY
-          if [ ! -f "$accepted" ]; then
-            echo "::error::the unittest run ended without an accepted result"
-            exit 1
-          fi
+      - name: Check that every shard job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python -I pipeline/scripts/ci_shard.py needs --needs-env NEEDS
 
-      - name: Run hosted/ecr_conformance/tests on its own
-        run: |
-          cd "$RUNNER_TEMP"
-          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
-          python - "$GITHUB_WORKSPACE/hosted/ecr_conformance/tests" "$GITHUB_WORKSPACE" "$accepted" <<'PY'
-          import json
-          import sys
-          import unittest
-
-          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
-          # TestResult counters instead of the text of the log.
-          start, top, accepted = sys.argv[1:]
-          try:
-              result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
-          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
-              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
-              sys.exit(1)
-          counts = {
-              'testsRun': result.testsRun,
-              'failures': len(result.failures),
-              'errors': len(result.errors),
-              'skipped': len(result.skipped),
-              'expectedFailures': len(result.expectedFailures),
-              'unexpectedSuccesses': len(result.unexpectedSuccesses),
-          }
-          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
-          if counts['testsRun'] == 0 or any(counts[name] for name in (
-                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
-              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
-              sys.exit(1)
-          print(f'unittest result accepted for {start}: {summary}', flush=True)
-          # Written only after an accepted result: an interpreter that ends with status 0
-          # before this point, as os._exit(0) in a test does, leaves no receipt.
-          with open(accepted, 'x', encoding='utf-8') as receipt:
-              json.dump(counts, receipt)
-          PY
-          if [ ! -f "$accepted" ]; then
-            echo "::error::the unittest run ended without an accepted result"
-            exit 1
-          fi
-
-      - name: Run hosted/ecr_model_conformance/tests on its own
-        run: |
-          cd "$RUNNER_TEMP"
-          accepted="$(mktemp -d "$RUNNER_TEMP/unittest.XXXXXX")/accepted.json"
-          python - "$GITHUB_WORKSPACE/hosted/ecr_model_conformance/tests" "$GITHUB_WORKSPACE" "$accepted" <<'PY'
-          import json
-          import sys
-          import unittest
-
-          # The same run as `python -m unittest discover -s <start> -t <top>`, decided from the
-          # TestResult counters instead of the text of the log.
-          start, top, accepted = sys.argv[1:]
-          try:
-              result = unittest.main(module=None, exit=False,
-                                     argv=['python -m unittest', 'discover', '-s', start, '-t', top]).result
-          except BaseException as exc:  # SystemExit or KeyboardInterrupt out of a fixture
-              print(f'::error::the unittest run did not complete: {exc!r}', flush=True)
-              sys.exit(1)
-          counts = {
-              'testsRun': result.testsRun,
-              'failures': len(result.failures),
-              'errors': len(result.errors),
-              'skipped': len(result.skipped),
-              'expectedFailures': len(result.expectedFailures),
-              'unexpectedSuccesses': len(result.unexpectedSuccesses),
-          }
-          summary = ', '.join(f'{name}={value}' for name, value in counts.items())
-          if counts['testsRun'] == 0 or any(counts[name] for name in (
-                  'failures', 'errors', 'skipped', 'expectedFailures', 'unexpectedSuccesses')):
-              print(f'::error::unittest result rejected for {start}: {summary}', flush=True)
-              sys.exit(1)
-          print(f'unittest result accepted for {start}: {summary}', flush=True)
-          # Written only after an accepted result: an interpreter that ends with status 0
-          # before this point, as os._exit(0) in a test does, leaves no receipt.
-          with open(accepted, 'x', encoding='utf-8') as receipt:
-              json.dump(counts, receipt)
-          PY
-          if [ ! -f "$accepted" ]; then
-            echo "::error::the unittest run ended without an accepted result"
-            exit 1
-          fi
+      - name: Check that the shards ran exactly the discovered ids
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python -I pipeline/scripts/ci_shard.py verify --needs-env NEEDS

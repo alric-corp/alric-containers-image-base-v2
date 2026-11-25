@@ -22,6 +22,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
 | `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
+| `aws-readonly-proof.yml` | `Factory - Prova AWS somente leitura (manual)` | `workflow_dispatch` | `factory-v2-aws-readonly-proof` | sim | não (só leitura; guarda de operações AWS do código) |
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
@@ -434,8 +435,16 @@ sem autorização do Owner não deve ocorrer.
 
 ## 3.10 `ci.yml`: suíte e arquitetura
 
-Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Python 3.15,
-`contents: read`, sem OIDC nem segredo, 25 minutos de limite do job (o pior run medido levou 14 min 38 s).
+Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, `contents: read`, sem OIDC nem segredo,
+Python 3.15. Desde a D59 §10 não é mais um job único: são três jobs de teste em paralelo (`light`: plano de
+ids, `tests/architecture` e as duas suítes `hosted`; `unit`: `tests/` em 3 shards por módulo; `build`:
+`build_tests/` em 2 shards, na instalação fixada, 20 minutos de limite cada) e o job `tests`, **com o nome
+exato do check obrigatório** `Suite and architecture tests (Python 3.15)`, que roda depois de todos, com
+`if: always()`, e **falha** se qualquer shard não terminou em `success` (falha, cancelamento, pulo ou ausência)
+ou se os ids executados não forem exatamente os ids que a descoberta lista, cada um uma vez (5 minutos de
+limite). O particionamento e a conferência de ids são do script `pipeline/scripts/ci_shard.py`; o contrato está
+em `tests/contracts/test_ci_shards.py` e `tests/contracts/test_ci_timeout.py`. A proteção da `develop` continua
+a mesma: exige só o check do agregador.
 
 ## 3.11 Mapa de leitura e escrita
 
@@ -552,11 +561,12 @@ guarda a prova (`proof`). Um estágio gravado como `success` que a leitura contr
 
 *O que decide.* Estágio sem run: é despachado, uma vez, pelo mesmo caminho do ciclo novo (mesmas guardas e adaptador, que
 recusa título que já tem run). Run vivo ou não lido: `HOLD`, nunca despacho por cima (`STAGE_IN_FLIGHT`, `STAGE_NOT_READ`).
-Run falho: só reexecutaria se a política da #243 (`cycle_retry_policy`) autorizasse; o efeito vem dos jobs (`classify` do
-adaptador), a causa o runner não sabe nomear (lê conclusões e jobs, não o log), então a política dá `HOLD` e o runner para
-com `RETRY_NOT_AUTHORIZED`, com a classe, o efeito e o motivo no registro. Quando houver uma causa provável (o ponto de
-extensão é `Cycle.failure_code`) e a política disser `RETRY` ou `REMEDIATE`, o runner ainda para (`RETRY_NOT_IMPLEMENTED`):
-reexecutar um estágio é a parte que falta. Nada create-once se repete: o `promote` não é despachado se existir um run com o
+Run falho: a política da #243 (`cycle_retry_policy`) decide pela causa que a API prova (conclusão do run, dos jobs e dos passos:
+`cycle_failure_evidence`), pelo efeito (`classify` do adaptador: `NONE` só com o job de escrita listado e que não começou) e
+pelas tentativas (`retried_runs`). `RETRY` (causa transitória, efeito `NONE`) despacha o mesmo passo de novo, em qualquer estágio
+menos o `promote`; `REMEDIATE` com `RECONCILE` despacha de novo só `register` e `approve` (create-once: o próprio run relê antes de
+escrever); o resto, e toda causa não provada, é `HOLD`: `RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`,
+com a classe, o efeito e o motivo no registro (`decisions`). Nada create-once se repete: o `promote` não é despachado se existir um run com o
 título da Release dele (nem uma promoção da mesma Release com outro título ou janela, `PROMOTE_BY_OTHER_PATH`), nem se um
 despacho anterior dele ficou sem resposta (`PROMOTE_UNSETTLED`); antes de despachá-lo, a retomada confere que build,
 assinaturas, registro, smokes e aprovação estão provados. Um despacho sem resposta que não deixou run só é lido de novo 300 s
@@ -572,7 +582,7 @@ Códigos de `HOLD` da retomada: `RESUME_INPUT`, `_RERUN`, `_EXISTS`, `_LIMIT`, `
 `_PRIOR_IDENTITY`, `_PRIOR_NOT_RESUMABLE`, `_RECORD_MISSING`, `_RECORD_UNREADABLE`, `_RECORD_INVALID`, `_NOT_THE_SAME_CYCLE`,
 `_STAGE_DIVERGED`, `_KEY_MISMATCH`, `_DISPATCH_UNSETTLED`, `_RUNS_NOT_READ`, `_PLAN_MISMATCH`; `STAGE_IN_FLIGHT`,
 `STAGE_NOT_READ`, `STAGE_RUNS_NOT_READ`, `STAGE_RUN_AMBIGUOUS`, `STAGE_RUN_NOT_ADOPTABLE`, `STAGE_RUN_NOT_OF_THE_CYCLE`,
-`RETRY_NOT_AUTHORIZED`, `RETRY_NOT_IMPLEMENTED`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
+`RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`, `BUDGET_HOLD`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
 
 *O que não cobre.* O destino: a retomada lê runs e a evidência deles, nunca o destino; a leitura independente é o estágio que
 o lê. A causa de uma falha (o log). Um run perdido que a listagem já não mostra. O autorizador continua só dizendo sim dentro
@@ -652,15 +662,85 @@ não do script.
 
 **A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
 estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
-`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25,
-go1-26, java21, java25, nodejs24 e python3-14; `ROUTE_GATE_REFUSED` para dotnet10 e nodejs22 (o estado lido no run 45316504262 e
-conferido por GET: os sete runs de `cycle-dev.yml` são todos da python3-13). Um par fora da tabela (uma unidade nova, ou uma
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para dotnet10,
+go1-25, go1-26, java21, java25, nodejs22, nodejs24 e python3-14 (conferido por GET: os sete runs de `cycle-dev.yml` são todos da
+python3-13). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
+(a declaração de origens abaixo); as duas unidades passam para o bloqueio seguinte, `NO_BASELINE`, e um par da tabela que passou para
+outro bloqueio estrutural é informado em `structural_cleared`. Um par fora da tabela (uma unidade nova, ou uma
 linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
 pessoa olhar e, se for o caso, acrescentar o par por PR. Uma tabela ausente, ilegível, com chave duplicada ou fora da forma
 fechada (chaves exatas, código da lista fechada, pares únicos e em ordem) é `HOLD` `STRUCTURAL_TABLE_NOT_READ`, e nada é estrutural.
 Um par da tabela cuja unidade passou do bloqueio é informado (`structural_cleared`, e um `::notice::` pedindo para tirar o par),
 sem erro; os pares de unidades que o run não avaliou ficam à parte (`structural_not_evaluated`). A tabela e o sha256 dela entram no
 registro (`structural_table`); um teste fixa o conteúdo e o hash, de modo que qualquer edição da tabela é uma edição revisada.
+
+**A segunda fonte de necessidade (#239, D59 §7; `pipeline/scripts/cycle_necessity.py`).** A base material de uma unidade não vê o
+que o mundo mudou sob o mesmo commit (o Wolfi construiu um pacote novo, o fornecedor lançou um runtime novo). Uma unidade com linha de base e
+base inalterada é, por isso, comparada também com as **fontes oficiais** (nenhum dado de terceiro, nenhum agregador de ciclo de vida):
+(1) **Wolfi**: as versões do SBOM SPDX do build da linha de base (artifact `sbom-and-build-inputs-<tentativa>` do run de build do último
+ciclo `COMPLETE`, conferido pelo digest da listagem e com o SBOM de cada membro e arquitetura) contra o `APKINDEX.tar.gz` oficial de
+`packages.wolfi.dev` (`x86_64` e `aarch64`), cuja **assinatura é verificada** com a chave pública que o repositório já fixa
+(`pipeline/melange/keys/wolfi-signing.rsa.pub`, a mesma de que o melange depende); um índice cujo pacote mais novo tem mais de 7 dias é
+recusado (uma assinatura não carrega tempo; um índice antigo reenviado não pode ler como "nada novo"); a ordem das versões é a do apk-tools;
+(2) **fornecedor**, para os pacotes da Factory de uma rota: Node, o `SHASUMS256.txt` assinado de `latest-vNN.x` verificado com as chaves fixadas
+pelo `verify-release.sh` do repositório; .NET, o `releases.json` oficial do canal lido de **dois canais oficiais que precisam concordar**
+(builds.dotnet.microsoft.com e o repositório dotnet/core; o arquivo da Microsoft nomeia uma assinatura PKCS#7 que este módulo **não**
+verifica, e o registro diz isso). O pino é a versão da receita melange. Versão disponível maior que a da linha de base é `ELIGIBLE`
+com `WOLFI_CHANGED` ou `UPSTREAM_CHANGED` e a evidência (cada leitura com origem, instante UTC e SHA-256); fonte ilegível, sem verificação,
+ambígua, que discorda da gêmea, ou pacote que o índice não conhece é `HOLD` indeterminado (`WOLFI_INDEX_NOT_READ`, `WOLFI_SOURCE_AMBIGUOUS`,
+`NECESSITY_BASELINE_NOT_READ`, `UPSTREAM_NOT_READ`, `UPSTREAM_SOURCES_DISAGREE`, `UPSTREAM_UNSUPPORTED`), nunca `NO_CHANGE` nem `ELIGIBLE`. Cada
+leitura conta no orçamento de 400 requisições e respeita o prazo de 600 s. Uma unidade cuja base mudou já é `ELIGIBLE` e não lê as
+oficiais. **Para uma rota**, `UPSTREAM_CHANGED` diz que o pino está atrás do fornecedor: o ciclo constrói o pino, então o pino anda primeiro (a
+atualização mecânica); o registro traz o pinado e o disponível. Por isso a linha da unidade traz `action`: `CYCLE` (um ciclo é necessário) ou
+`PIN_UPDATE_REQUEST` (só o fornecedor está à frente do pino: nenhum ciclo adianta, ele reconstruiria o mesmo pino a cada janela). Um pedido de
+pino **não está em `eligible`**: está em `pin_updates` (unidade, pacotes com pinado e disponível, `dedup_key`), com chave **sem a janela** (a
+mesma oferta é o mesmo pedido até o pino andar; outra versão oferecida é outro pedido); uma unidade que precisa de ciclo e também de pino está
+nas duas listas. Sob um veredito `HOLD`, `pin_updates` é informação (`pin_updates_not_actionable`), como `eligible`. Um pedido de pino **não gasta o slot de unidade ativa** (`max_active_units`), não vira `BUDGET_ACTIVE_UNITS` e não é `DEFERRED` por um ciclo vivo, para não esfomear o ciclo de outra unidade; os bloqueios da avaliação continuam valendo para ele. Com só pedidos de pino o veredito é `ELIGIBLE` com `eligible` vazio: **nenhum ciclo é necessário** (o texto do veredito e o resumo do run dizem; um valor de veredito próprio fica para o corte 3c-3, que lê as duas listas). O resumo do run mostra a `action` de cada unidade e os pedidos de pino. O pedido não autoriza
+a troca de pino: a atualização mecânica e os gates dela decidem. **A janela do índice**: o índice do Wolfi aceito tem o pacote mais novo com
+até 7 dias (`index_window_days` na linha e `max_age_days` em cada leitura); o `NO_CHANGE` diz "lido agora" **dentro dessa janela**, e um pacote
+que o Wolfi publicou depois do último build do índice não é visto. O que não cobre: dependência nova que não está no SBOM da linha de base,
+linha do fornecedor diferente da pinada, vulnerabilidades (é o scan) e a assinatura do arquivo .NET. **Requisito registrado, não implementado
+aqui:** o `.p7s` da Microsoft é verificável (CMS com a raiz DigiCert Trusted Root G4, assinante Microsoft Corporation, `OU=.NET Release`, medido
+com `openssl` na revisão do #283); o arquivo do repositório `dotnet/core` não leva o campo de assinatura e lê o ramo `main`, então os dois
+canais concordam na versão, não nos bytes assinados. Isso basta para o sinal de necessidade; **antes de a #218 agir sobre o .NET** a assinatura
+deve ser verificada com a raiz fixada, e uma divergência passageira entre os canais, que hoje dá `HOLD` vermelho, deve ser tratada.
+
+**As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
+do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
+recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,
+fora de `policies/`): hoje `dotnet10` (`factory-aspnet-10`, `factory-dotnet-10-sdk`) e `nodejs22` (`image-base-nodejs-22`), o que a
+D42 manda espelhar. O workflow a passa com `--origins "$GITHUB_WORKSPACE/pipeline/route-origins.json"` e o evento `schedule` lê
+**exatamente esse arquivo, do próprio commit, e nenhum outro** (o script recusa, com saída 2, outro arquivo, uma cópia dos mesmos
+bytes em outro caminho, um link ou a ausência da opção); o arquivo é lido uma vez, e os bytes analisados são os bytes dos quais sai o hash.
+
+**A evidência da origem, o que ela prova e o que não prova.** A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`
+(esquema 3, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) guarda, por unidade em rota, **só o que não muda com
+uma versão**: (a) as **decisões do Owner** que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o
+registrador publicou, o SHA-256 do texto literal; (b) as **entregas**, com `kind` fechado e ao menos uma `ROUTE_DELIVERY` (dotnet10, a #221 no
+`d46c174f`; nodejs22, o PR #201, `7f077ce5`: a `ROUTE_DELIVERY` é o objeto revisado `02e71325` com os cinco commits da rota e o delta da retenção, `d0f0a9ad`, é a `GATE_DELIVERY`); (c) a release real que a rota construiu (os
+membros são exatamente `{unidade, unidade-dev}` e a release é do run de build dela) ou o código fechado da ausência (`NO_REAL_RELEASE`, com a
+referência do registro; texto livre não vale); (d) a **identidade da origem**: o tipo (`node-signed-manifest` ou `dotnet-official-hashes`),
+o fornecedor, os hosts oficiais, os assinantes aprovados, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
+`PINNED`, `verify-release.sh`, `derive-binary-hash.sh` e `check-recipe-pins.sh`), que também não mudam com a versão.
+
+O que uma versão move (a receita, o `PINS`, o `SHASUMS256.txt` e a `.sig` da versão, o `upstream.json`, o framework apko) **não está na evidência
+e não tem hash em teste**: o avaliador o lê do checkout e confere a **consistência** (`cycle_origin_links.py`). Node: a versão da receita é a do
+diretório do `PINS`; o assinante do `PINS` é um dos aprovados e está nas chaves fixadas (e os aprovados são exatamente as chaves fixadas); os dois
+hashes de tarball da receita são os do `PINS` e os do `SHASUMS256.txt`; os hashes de `bin/node` que a receita confere são os do `PINS`; a
+`.sig` existe; **uma linha repetida** (no manifesto assinado, no `PINS`, nos hashes de binário da receita, nos pacotes ou nos arquivos do `upstream.json`) é `HOLD` da unidade, não vale a primeira nem a última. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
+pacote no `upstream.json`, de mesma versão, com as âncoras dele em hosts oficiais, e o framework apko fixa essa versão. **Uma troca de pino
+coerente passa** (a atualização mecânica da #218 edita só a receita e os arquivos da versão nova, e a evidência não entra na allowlist dela); uma
+incoerente, ou adulterada, é `HOLD` só daquela unidade (`ROUTE_ORIGIN_NO_EVIDENCE`, com o motivo), e a outra rota segue aprovada. O estado é
+`FORM_AND_LOCAL_LINKS` (campo do registro, por unidade e no total; `PARTIAL` quando uma unidade falha; `proves` e `does_not_prove` na
+evidência, e `not_verified`). **Não confere**: a assinatura OpenPGP do manifesto do fornecedor (é do gate do build), o fornecedor ao vivo, o
+texto das decisões nos comentários (vale por leitura de quem revisa), a existência da release no destino, **nem a não regressão da D46**. A
+**aprovação da origem não prova a D46**: a nodejs24 está em `HOLD` por essa classe (#271), e a nodejs22 tem o mesmo desenho sem evidência D46.
+**Uma origem declarada não é uma autorização para produzir**: quem decide a produção são os gates do build, da aprovação e da promoção (D41, D46).
+Para a nodejs22 a aprovação são as decisões D40, D41 e D42 (D59 §7), a entrega da rota é o PR #201, a origem oficial é a do fornecedor, ligada
+por consistência ao `SHASUMS256.txt` e à `.sig` da versão que a receita fixa, e a ausência de release é `NO_REAL_RELEASE`. Problema do arquivo
+(ausente, de outra declaração, fora da forma fechada) é `HOLD` `ORIGINS_EVIDENCE_NOT_READ` e nenhuma rota é aprovada. O registro traz a
+declaração, o hash e a evidência de cada rota (`origins` e `route.evidence`); as referências a comentários valem por leitura, não por consulta
+do avaliador.
 
 **Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação
@@ -794,8 +874,8 @@ avaliador usa o relógio dele como início (alguns minutos depois da criação d
 (`push`, `pull_request`, `workflow_run`, `repository_dispatch`, `workflow_call`...) é recusado (saída 2). Num run agendado não há
 inputs: o `sha` é o `GITHUB_SHA` do próprio run, o modo é fixo `evaluate` (o input `mode` não é lido), o catálogo inteiro,
 `expected_interval_minutes` = 720 (as duas execuções são 12 h uma da outra; um slot que não rodou aparece como atraso). O script
-repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 9
-unidades, 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
+repete a trava: no evento `schedule` recusa unidades, declaração de origem, outro intervalo e qualquer limite diferente de 12
+unidades (D60 §4; eram 9 na D58), 400 requisições, 12 ciclos por dia e janela de 24 h. Se `develop` andou entre o commit do gatilho e a leitura, o
 registro é `HOLD`, como já era.
 
 **O registro do gatilho.** `trigger`: `event` (`schedule` ou `workflow_dispatch`), `cron` (só o texto da expressão que
@@ -809,7 +889,7 @@ veredito. **Prova de execução sem humano:** o registro diz `schedule`; a evid�
 (`event` igual a `schedule`).
 
 **Limites autorizados (D58) e o que não está autorizado.** Autorizado: avaliação agendada e automática, consultas só de leitura,
-registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 9 unidades,
+registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 12 unidades (D60 §4, eram 9 na D58),
 400 requisições por avaliação e janela de 24 horas. **Não autorizado e inexistente neste workflow:** disparar ciclos AWS
 mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraestrutura. O workflow não ganhou `actions: write`,
 `id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.

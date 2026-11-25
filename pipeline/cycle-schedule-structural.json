@@ -4,8 +4,8 @@
   "pairs": [
     {
       "unit": "dotnet10",
-      "code": "ROUTE_GATE_REFUSED",
-      "reason": "declared wolfi but the recipes use Factory packages (factory-aspnet-10, factory-dotnet-10-sdk); an origin declaration is pending"
+      "code": "NO_BASELINE",
+      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; its route origin is declared and approved with evidence (pipeline/route-origins.json), so the route gate no longer refuses it"
     },
     {
       "unit": "go1-25",
@@ -16,6 +16,11 @@
       "unit": "go1-26",
       "code": "NO_BASELINE",
       "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
+    },
+    {
+      "unit": "go1-27",
+      "code": "NO_BASELINE",
+      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; the unit is new in the twelve-unit catalog (D11, D60 section 4) and has no cycle"
     },
     {
       "unit": "java21",
@@ -29,8 +34,8 @@
     },
     {
       "unit": "nodejs22",
-      "code": "ROUTE_GATE_REFUSED",
-      "reason": "declared wolfi but the recipes use a Factory package (image-base-nodejs-22); an origin declaration is pending"
+      "code": "NO_BASELINE",
+      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; its route origin is declared and approved with evidence (pipeline/route-origins.json), so the route gate no longer refuses it"
     },
     {
       "unit": "nodejs24",
@@ -38,9 +43,19 @@
       "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
     },
     {
+      "unit": "nodejs26",
+      "code": "NO_BASELINE",
+      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; the unit is new in the twelve-unit catalog (D11, D60 section 4) and has no cycle"
+    },
+    {
       "unit": "python3-14",
       "code": "NO_BASELINE",
       "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
+    },
+    {
+      "unit": "python3-15",
+      "code": "NO_BASELINE",
+      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; the unit is new in the twelve-unit catalog (D11, D60 section 4) and has no cycle"
     }
   ]
 }

@@ -129,9 +129,9 @@ class UnitIdTests(unittest.TestCase):
     def test_every_canonical_unit_has_an_identity_in_order(self):
         identities = [UnitId.of(unit) for unit in canonical_units()]
         self.assertEqual([str(identity) for identity in identities],
-                         ['dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24',
-                          'python3-13', 'python3-14'])
-        self.assertEqual([identity.position for identity in identities], list(range(9)))
+                         ['dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24',
+                          'nodejs26', 'python3-13', 'python3-14', 'python3-15'])
+        self.assertEqual([identity.position for identity in identities], list(range(12)))
         self.assertEqual(tuple(identity.unit for identity in identities), canonical_units())
 
     def test_only_the_runtime_of_a_canonical_unit_is_a_unit_id(self):

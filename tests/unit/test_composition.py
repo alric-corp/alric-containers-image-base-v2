@@ -1792,7 +1792,7 @@ class DefaultRegistryBackendTests(unittest.TestCase):
     """CO-08 slice 2 through the real compose -> destination() path (CL-13 §1.3, §4.1, §13.1).
 
     The default registry backend is the DEV one: HOM is the future extension of CL-13 §1.3, so a
-    HOM plan needs the registry injected. What the default reads is the 18 repositories of the
+    HOM plan needs the registry injected. What the default reads is the 24 repositories of the
     catalog, one DescribeRepositories each, only when destination() runs. The ECR transport is
     scripted; this proves the composition, not ECR (the hosted conformance is KI-10).
     """
@@ -1812,7 +1812,7 @@ class DefaultRegistryBackendTests(unittest.TestCase):
 
     def assert_summary(self, detail):
         names = self.names()
-        self.assertEqual(len(names), 18)
+        self.assertEqual(len(names), 24)
         self.assertIn(f'checked {len(names)} of {len(names)} catalog repositories: ' + ', '.join(names), detail)
 
     # R1: the default registry backend serves DEV only.
@@ -1859,7 +1859,7 @@ class DefaultRegistryBackendTests(unittest.TestCase):
         self.assert_summary(found.detail)
         self.assertIn(f'{names[7][len("image-base-"):]}: DescribeRepositories', found.detail)
         self.assertIn('AccessDeniedException', found.detail)
-        self.assertEqual(len(transport.described), 18)
+        self.assertEqual(len(transport.described), 24)
 
     def test_divergence_detail_has_the_scope_and_the_findings_in_order(self):
         names = self.names()

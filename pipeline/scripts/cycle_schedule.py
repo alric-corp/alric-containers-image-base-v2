@@ -44,6 +44,19 @@ Different: ``ELIGIBLE``, with the names that changed (``SOURCE_CHANGED``, ``COMP
 ``REEVALUATION_CHANGED``, ``POLICY_CHANGED``). No cycle in the records, or any value that cannot be read:
 ``HOLD``, never ``NO_CHANGE``.
 
+The second source (cut 3c, #239, D59 section 7; ``cycle_necessity``). A basis that did not change says nothing of what the world
+changed under the same commit, so a unit with a baseline and an unchanged basis is also compared with the officials (official
+sources only, no third party): its Wolfi packages (the versions of the SPDX SBOMs of the baseline build, from the artifact
+``sbom-and-build-inputs`` of that build run) against the signed ``APKINDEX`` of packages.wolfi.dev, and the Factory packages of a
+route against the release data of their vendor (Node: signed ``SHASUMS256.txt``; .NET: two official channels that must agree). A
+newer version is ``ELIGIBLE`` with the reason ``WOLFI_CHANGED`` or ``UPSTREAM_CHANGED`` and the evidence (every read with its
+source, instant and SHA-256, in ``necessity``); an unreadable, unverified, ambiguous or disagreeing source is a HOLD of the
+unit (``WOLFI_INDEX_NOT_READ``, ``WOLFI_SOURCE_AMBIGUOUS``, ``NECESSITY_BASELINE_NOT_READ``, ``UPSTREAM_NOT_READ``,
+``UPSTREAM_SOURCES_DISAGREE``, ``UPSTREAM_UNSUPPORTED``, ``SECOND_SOURCE_NOT_CONFIGURED``), never ``NO_CHANGE`` and never
+``ELIGIBLE``. Each read counts in the budget of requests and is bounded by the deadline. A unit whose basis changed is already
+ELIGIBLE and does not read the officials. For a route, ``UPSTREAM_CHANGED`` says the pin of the recipe is behind the vendor: the
+cycle builds the pin, so the pin moves first (the mechanical update), and the record says which version is pinned and which is available.
+
 Per-unit checks, in this order, each with its own HOLD code: the unit is in the catalog and its name is well formed
 (``UNIT_NOT_IN_CATALOG``, ``INPUT_INVALID``); it is eligible by the promotion policy (``POLICY_DISABLED``,
 ``UNIT_NOT_IN_POLICY``, ``POLICY_NOT_READ``); the route gate of #216 accepts it (``route_select.classify``, called
@@ -73,6 +86,16 @@ The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedul
 ``late_start``) and the schedule gate adds ``missed_slots`` (declared slots with no concluded evaluation after them). A
 scheduled run takes no input and is refused outside the limits D58 authorizes; it is evaluation only, as before.
 
+The approved origins (#239, D59 section 7). The route gate of #216 reads a declaration of the origin of the runtime of each
+unit (``pipeline/route-origins.json``, the format of ``route_select``): without it a unit whose recipes use Factory packages
+(a route) is refused as declared wolfi. The workflow passes it with ``--origins``, and a scheduled evaluation reads exactly that
+file of its own commit (``scheduled_arguments``), never another. The declaration alone is not an approval: the file
+``pipeline/route-origins-evidence.json`` (bound to it by its sha256) names, for each route unit, the decisions of the Owner that
+approve the route, the integrated delivery and the real release the route built, or in words why there is none. A route unit
+whose evidence is not readable is the red HOLD ``ROUTE_ORIGIN_NO_EVIDENCE`` (and the evaluation holds, ``ORIGINS_EVIDENCE_NOT_READ``);
+the record carries the declaration, its hash and the evidence of each route (``origins``, ``route.evidence``). A unit that passes the
+gate goes on to the checks below: with no cycle it is ``NO_BASELINE``, which is its next, real block.
+
 What it does not cover, written in the record (``not_verified``): the upstream of Wolfi (a new package version
 changes no file here: the facts say so themselves), the state of the destination and of ``stable`` (S3 and ECR are
 read by the observer, never here), changes of the scripts, the CLI and the build workflow that no fact hashes,
@@ -83,8 +106,10 @@ The verdict of the evaluation, in the record and in the exit of the process (#23
 kept apart, because a daily run that is red for a reason everybody knows hides the day something real happens. The
 verdict has five values:
 
-* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists them (``eligible``); this
-  is what the mutable path of 3c-3 will act on. Exit 0.
+* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists the units that need a cycle
+  (``eligible``) and the requests to move a pin (``pin_updates``, a unit whose row says ``PIN_UPDATE_REQUEST``: the vendor is
+  ahead of the pin of its route; no cycle is needed for it and it takes no active-unit slot); the mutable path of 3c-3 will act
+  on these two lists and on nothing else. With ``eligible`` empty the verdict is a pin request only: no cycle is needed. Exit 0.
 * ``DEFERRED``: no unit is ELIGIBLE, nothing is undetermined and at least one unit waits for a run in flight
   (``deferred``). Exit 0, a green run. It is not ``NO_CHANGE`` and not ``ELIGIBLE``.
 * ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block: a pair (unit, code) of the
@@ -94,7 +119,8 @@ verdict has five values:
   (``structural_table``). A structural code for a pair that is not in the table (a new unit in ``ROUTE_GATE_REFUSED``, a baseline
   that expired) is the red HOLD ``STRUCTURAL_PAIR_UNKNOWN`` with the pair; a table that is absent, unreadable or not the closed
   shape is the red HOLD ``STRUCTURAL_TABLE_NOT_READ`` and nothing is structural. A pair of the table whose unit went past the
-  block is informed (``structural_cleared``, a ``::notice::``), never an error; the pairs of units this run did not evaluate
+  block, or is now in another structural block (``ROUTE_GATE_REFUSED`` that became ``NO_BASELINE`` once the origin was declared), is informed
+  (``structural_cleared``, a ``::notice::``), never an error; the pairs of units this run did not evaluate
   are listed apart (``structural_not_evaluated``). Exit 0, a green run. It is not ``NO_CHANGE``: the
   units it lists were not decided at all.
 * ``NO_CHANGE``: every unit was proved unchanged. Never presumed. Exit 0.
@@ -174,6 +200,8 @@ catalog_unit = runner.catalog_unit
 retry = runner.retry
 facts = _sibling('cycle_facts')
 route = _sibling('route_select')
+necessity = _sibling('cycle_necessity')
+links = _sibling('cycle_origin_links')
 plan = _guarded('execution_plan')
 
 SCHEMA = 1
@@ -189,13 +217,21 @@ POLICY_PATH = 'policies/promotion/DEV.json'
 STRUCTURAL_PATH = 'pipeline/cycle-schedule-structural.json'
 STRUCTURAL_KIND = 'cycle-schedule-structural-pairs'
 STRUCTURAL_LIMIT = 16384
+# The approved origin of the runtime of each unit on a route (#216 declaration, D42), and the evidence that approves it (#239,
+# D59 section 7). Both are files of the repository at the head, outside ``policies/`` (a closed snapshot). A scheduled evaluation
+# reads exactly this declaration and no other (``scheduled_arguments``); a route without evidence is a red HOLD.
+ORIGINS_PATH = 'pipeline/route-origins.json'
+ORIGINS_EVIDENCE_PATH = 'pipeline/route-origins-evidence.json'
+ORIGINS_EVIDENCE_KIND = 'route-origins-evidence'
+ORIGINS_EVIDENCE_LIMIT = 32768
 UNIT = re.compile(adapter.NAME)
 SHA = re.compile(adapter.SHA)
 DAY_SECONDS = 86400
 # The parameters and their bounds (the Owner fixes the values; these are the declared defaults of this cut).
 DEFAULT_INTERVAL_MINUTES = 1440
 DEFAULT_WINDOW_HOURS = 24
-DEFAULT_MAX_UNITS = 9
+# D60 section 4 (the Owner approved the raise from 9 to 12 units per evaluation; the other limits stay as D58 fixed them).
+DEFAULT_MAX_UNITS = 12
 DEFAULT_MAX_CYCLE_RUNS = 12
 DEFAULT_MAX_REQUESTS = 400
 # A cycle in flight is a normal state once a clock starts cycles (#239 cut 3c-1c): the unit is DEFERRED (green), not a failure.
@@ -220,7 +256,7 @@ SCHEDULE_INTERVAL_MINUTES = 720
 # is far over the minutes seen at an off-the-hour minute and far under the 12 hours to the next slot. It informs, it decides nothing.
 LATE_START_SECONDS = 1800
 # What a scheduled evaluation is authorized to do (D58): at most these, whatever the arguments say. They are the defaults.
-SCHEDULE_AUTHORIZED = {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
+SCHEDULE_AUTHORIZED = {'max_units': 12, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
 # The records of the cycles (``cycle-dev-record-*``) are kept 90 days, and the baseline of a unit is the record of its last
 # COMPLETE cycle: a unit that does not change loses its baseline. A baseline older than ``max_baseline_age_days`` is flagged
 # in the record while it can still be read (``baseline_age_days``, ``baseline_aging``); a COMPLETE-candidate run whose record
@@ -248,7 +284,7 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
 BASIS = ('source', 'components', 'reevaluation', 'policy')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
-# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
+# ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
 # ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
 # or deferred and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven:
 # a red run).
@@ -265,19 +301,38 @@ PROVES = ('the files of the build of the unit (recipes, included files, melange 
           'the promotion policy is the same')
 VERDICT_DOES_NOT_PROVE = (
     'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
-    'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
+    'a green run is not "nothing to do": only ELIGIBLE says that a cycle is needed (the units in eligible) or that a pin is to be moved '
+    '(the units in pin_updates); with eligible empty the verdict is a pin request only and no cycle is needed',
     'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
     'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
+    'a unit whose row says action PIN_UPDATE_REQUEST (the vendor is ahead of the pin of its route) is not in eligible and needs no cycle: it '
+    'is listed in pin_updates with a key that has no window, and the request to move the pin is not an authorization to move it (the '
+    'mechanical update and its gates decide); a unit that needs a cycle and also a pin update is in both lists',
     'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
     'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
     'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
+INDEX_WINDOW_DAYS = necessity.INDEX_MAX_AGE_DAYS
+# What the second source (``cycle_necessity``) adds to a NO_CHANGE: the official sources were read and say nothing is newer.
+PROVES_SECOND_SOURCE = (
+    'every Wolfi package of the SBOMs of the last COMPLETE build has no newer version in the signed index of packages.wolfi.dev '
+    '(x86_64 and aarch64), read now, from an index whose newest package is at most ' + str(INDEX_WINDOW_DAYS) + ' days old (the index '
+    'may be that old: a package Wolfi published after it was last built is not seen)',
+    'the Factory packages of a route have no newer version of their pinned line in the official release data of their vendor, read now')
 DOES_NOT_PROVE = (
-    'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
+    'a Wolfi package that is not in the SBOMs of the last COMPLETE build (a new dependency of a package) and an upstream line other than '
+    'the pinned one: only what the baseline resolved is compared with the officials',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
-    'the support and lifecycle sources')
+    'the support and lifecycle sources',
+    'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
+    'official channels agree on the version, not on signed bytes. Requirement before the mechanical update (#218) acts on .NET')
 NOT_VERIFIED = DOES_NOT_PROVE + (
+    'that the evidence of a route origin is true: the evaluator checks its form, its binding to the unit, the sha256 of the trust anchors '
+    'and the consistency of what the checkout pins for the route (state FORM_AND_LOCAL_LINKS), not the signature of the vendor manifest, '
+    'the vendor live, the text of the decisions at their comments or the release in the destination',
+    'that a route is free of regression against the Wolfi package it replaces (D46): the approval of the origin does not prove it, a '
+    'declared origin is not an authorization to produce, and the gates of the build, the approval and the promotion (D41, D46) decide',
     'the catalog at the baseline commit: the members of a unit are the unit and its -dev by construction, so the '
     'catalog of the head is used',
     'a push between the reads and the decision: the cycle workflow refuses a sha that is not the head',
@@ -411,6 +466,195 @@ def load_structural(read):
     return record, frozenset(keys)
 
 
+# ---- the evidence of the approved origins ------------------------------------------------------------
+
+COMMENT_REF = re.compile(r'#[1-9][0-9]{0,8}/[1-9][0-9]{0,15}')
+ITEM_REF = re.compile(r'#[1-9][0-9]{0,8}')
+DECISION_ID = re.compile(r'D[0-9]{1,3}(?:-[a-z0-9]{1,24})*')
+RELEASE_ID = re.compile(r'r[1-9][0-9]{0,15}-a[1-9][0-9]{0,3}')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+ORIGINS_EVIDENCE_SCHEMA = 3
+DELIVERY_KINDS = ('ROUTE_DELIVERY', 'GATE_DELIVERY')
+ANCHOR_ROLES = ('keys', 'verifier')
+ABSENT_RELEASE_CODES = ('NO_REAL_RELEASE',)
+EVIDENCE_STATE = 'FORM_AND_LOCAL_LINKS'      # the state of a verified route unit: what the evaluator proved, and no more
+PINNED_PATH = re.compile(r'pipeline/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)+[A-Za-z0-9][A-Za-z0-9._-]*')
+HOST = re.compile(r'[a-z0-9][a-z0-9.-]{0,60}')
+# What the evaluator checks of the evidence of a route, and what it does not (told in the record and in the guide).
+EVIDENCE_CHECKED = ('the closed shape of the evidence and its sha256 binding to the declaration',
+                    'that each route unit has its own decisions (each names the unit, or is D42), deliveries, real release (its members are the '
+                    'unit and its -dev, and the release is of its build run) or the closed code of its absence, and the identity of its origin',
+                    'the sha256 of the trust anchors of the origin (the approved keys and the verifier scripts), which do not change with a version',
+                    'the consistency, derived from the checkout with no literal hash, of what a version moves: the recipe, the vendor pins, the '
+                    'signed manifest and its signature file (or upstream.json and the framework), with the approved signers and official hosts')
+EVIDENCE_NOT_CHECKED = ('the OpenPGP signature of the vendor manifest', 'the vendor, live', 'the text of the decisions at their comments',
+                        'that the release exists in the destination', 'the non-regression of the route against the package it replaces (D46)')
+
+
+def _text(value, low, high):
+    return isinstance(value, str) and low <= len(value) <= high
+
+
+def _evidence_decision(entry):
+    return isinstance(entry, dict) and set(entry) == {'id', 'ref', 'quote', 'text_sha256'} \
+        and isinstance(entry['id'], str) and DECISION_ID.fullmatch(entry['id']) is not None \
+        and isinstance(entry['ref'], str) and COMMENT_REF.fullmatch(entry['ref']) is not None \
+        and _text(entry['quote'], 1, 300) \
+        and (entry['text_sha256'] is None or (isinstance(entry['text_sha256'], str)
+                                              and re.fullmatch(r'[0-9a-f]{64}', entry['text_sha256']) is not None))
+
+
+def _evidence_delivery(entry):
+    return isinstance(entry, dict) and set(entry) == {'kind', 'item', 'pr', 'integrated_sha', 'reviewed_object', 'review', 'acceptance'} \
+        and entry['kind'] in DELIVERY_KINDS \
+        and isinstance(entry['item'], str) and ITEM_REF.fullmatch(entry['item']) is not None \
+        and (entry['pr'] is None or (isinstance(entry['pr'], str) and ITEM_REF.fullmatch(entry['pr']) is not None)) \
+        and all(isinstance(entry[name], str) and SHA.fullmatch(entry[name]) for name in ('integrated_sha', 'reviewed_object')) \
+        and isinstance(entry['review'], str) and COMMENT_REF.fullmatch(entry['review']) is not None \
+        and (entry['acceptance'] is None or (isinstance(entry['acceptance'], str)
+                                             and COMMENT_REF.fullmatch(entry['acceptance']) is not None))
+
+
+def _evidence_release(entry, unit):
+    """A real release of the unit: its members are exactly the unit and its -dev, each with a digest, and it is of its build run."""
+    found = RELEASE_ID.fullmatch(entry['release']) if isinstance(entry, dict) and isinstance(entry.get('release'), str) else None
+    return isinstance(entry, dict) and set(entry) == {'release', 'build_run', 'record', 'members'} and found is not None \
+        and type(entry['build_run']) is int and 0 < entry['build_run'] < 10 ** 18 \
+        and entry['release'].startswith(f"r{entry['build_run']}-a") \
+        and isinstance(entry['record'], str) and COMMENT_REF.fullmatch(entry['record']) is not None \
+        and isinstance(entry['members'], dict) and set(entry['members']) == {unit, unit + '-dev'} \
+        and all(isinstance(value, str) and DIGEST.fullmatch(value) for value in entry['members'].values())
+
+
+def _evidence_absent(entry):
+    return isinstance(entry, dict) and set(entry) == {'code', 'reference', 'note'} and entry['code'] in ABSENT_RELEASE_CODES \
+        and isinstance(entry['reference'], str) and COMMENT_REF.fullmatch(entry['reference']) is not None \
+        and _text(entry['note'], 1, 300)
+
+
+def _evidence_anchors(items):
+    paths = [item.get('path') if isinstance(item, dict) else None for item in items] if isinstance(items, list) else []
+    return bool(paths) and len(set(paths)) == len(paths) and all(
+        isinstance(item, dict) and set(item) == {'path', 'role', 'sha256'} and isinstance(item['path'], str)
+        and PINNED_PATH.fullmatch(item['path']) is not None and '..' not in item['path'] and item['role'] in ANCHOR_ROLES
+        and isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']) is not None for item in items)
+
+
+def _evidence_origin(origin, packages):
+    """The identity of the origin, which a version does not move: its kind, the vendor, the official hosts, the approved signers,
+    where its files are, and the trust anchors that never change with a version (they carry a hash)."""
+    def path(value):
+        return isinstance(value, str) and PINNED_PATH.fullmatch(value) is not None and '..' not in value
+    if not isinstance(origin, dict) or origin.get('kind') not in links.KINDS or not _evidence_anchors(origin.get('anchors')):
+        return False
+    if origin['kind'] == 'node-signed-manifest':
+        return set(origin) == {'kind', 'vendor', 'host', 'package', 'recipe', 'release_dir', 'keys_dir', 'signers', 'anchors'} \
+            and _text(origin['vendor'], 1, 40) and isinstance(origin['host'], str) and HOST.fullmatch(origin['host']) is not None \
+            and {origin['package']} == set(packages) and path(origin['recipe']) and path(origin['release_dir']) and path(origin['keys_dir']) \
+            and isinstance(origin['signers'], list) and origin['signers'] and len(set(origin['signers'])) == len(origin['signers']) \
+            and all(isinstance(item, str) and links.FINGERPRINT.fullmatch(item) for item in origin['signers'])
+    return set(origin) == {'kind', 'vendor', 'hosts', 'upstream', 'recipes', 'frameworks', 'anchors'} \
+        and _text(origin['vendor'], 1, 40) and isinstance(origin['hosts'], list) and origin['hosts'] \
+        and all(isinstance(item, str) and HOST.fullmatch(item) for item in origin['hosts']) and path(origin['upstream']) \
+        and isinstance(origin['recipes'], dict) and set(origin['recipes']) == set(packages) and all(path(v) for v in origin['recipes'].values()) \
+        and isinstance(origin['frameworks'], dict) and set(origin['frameworks']) == set(packages) \
+        and all(path(v) for v in origin['frameworks'].values())
+
+
+def _verify_unit(unit, entry, packages, read):
+    """One route unit of the evidence: its shape, its binding to the unit, the hash of its trust anchors and the consistency of its pins
+    in the checkout. Returns what the checkout pins (``links.derive``); Stop otherwise."""
+    def unread(reason):
+        return Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH, unit=unit, reason=reason)
+    if not isinstance(entry, dict) or set(entry) != {'decisions', 'deliveries', 'origin', 'real_release', 'real_release_absent'} \
+            or not isinstance(entry['decisions'], list) or not entry['decisions'] \
+            or not all(_evidence_decision(item) for item in entry['decisions']) \
+            or not isinstance(entry['deliveries'], list) or not entry['deliveries'] \
+            or not all(_evidence_delivery(item) for item in entry['deliveries']):
+        raise unread('decisions or deliveries are not of the declared shape')
+    if not any(item['kind'] == 'ROUTE_DELIVERY' for item in entry['deliveries']):
+        raise unread('no delivery of the route itself')
+    if not all(item['id'] == 'D42' or unit in item['quote'] for item in entry['decisions']):
+        raise unread('a decision that neither names the unit nor is D42')
+    if (entry['real_release'] is None) == (entry['real_release_absent'] is None) \
+            or (entry['real_release'] is not None and not _evidence_release(entry['real_release'], unit)) \
+            or (entry['real_release_absent'] is not None and not _evidence_absent(entry['real_release_absent'])):
+        raise unread('a real release of the unit (of its build run), or the closed code of its absence, one of the two')
+    if not _evidence_origin(entry['origin'], packages):
+        raise unread('the identity of the origin is not of the declared shape or of the packages of the unit')
+    for item in entry['origin']['anchors']:
+        found = read(item['path'])
+        if found is None or hashlib.sha256(found).hexdigest() != item['sha256']:
+            raise unread(f"the trust anchor {item['path']} is not the one the evidence approves")
+    try:
+        return links.derive(read, entry['origin'])
+    except links.Unlinked as unlinked:
+        raise unread(str(unlinked)[:240]) from unlinked
+
+
+def load_origins_evidence(read, declaration_sha256, declared, packages=None):
+    """The evidence that approves the routes of the declaration: ``(the record of it, {unit: entry})`` with the units that verified.
+
+    A **file-level** problem (absent, too large, not JSON, not the closed shape, of another declaration, units that are not exactly the
+    route units) is a Stop: no route is approved. A problem of **one unit** (its shape, its binding, an anchor that changed, pins that are
+    not coherent) leaves that unit out of ``{unit: entry}`` and in the record with the reason, and the other units stay: one route does
+    not recuse the other.
+
+    The evidence holds only what a version does not move (decisions, deliveries, real release, the identity of the origin and the hash of
+    its trust anchors), so its sha256 is pinned in a test. What a version moves is read from the checkout and checked for consistency
+    (``cycle_origin_links``), so a coherent change of pin passes. State ``FORM_AND_LOCAL_LINKS`` (``EVIDENCE_CHECKED``,
+    ``EVIDENCE_NOT_CHECKED``): not the vendor signature, the vendor live, the text of the decisions, nor the D46 non-regression; the
+    approval of an origin is not an authorization to produce: the gates of the build, the approval and the promotion decide that.
+    """
+    def unread(reason):
+        return Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH, reason=reason)
+    data = read(ORIGINS_EVIDENCE_PATH)
+    if data is None:
+        raise unread('the evidence is absent')
+    if len(data) > ORIGINS_EVIDENCE_LIMIT:
+        raise unread('the evidence is larger than the evaluator reads')
+    try:
+        document = route.strict_json(data)
+    except (route.Refused, ValueError) as refusal:        # a number past the limit of the integers is a ValueError of the decoder
+        raise unread(str(refusal)[:120]) from refusal
+    if not isinstance(document, dict) or set(document) != {'schema_version', 'kind', 'declaration_sha256', 'units'} \
+            or document['schema_version'] != ORIGINS_EVIDENCE_SCHEMA or isinstance(document['schema_version'], bool) \
+            or document['kind'] != ORIGINS_EVIDENCE_KIND or not isinstance(document['units'], dict):
+        raise unread('the evidence is not of the declared shape')
+    if document['declaration_sha256'] != declaration_sha256:
+        raise unread('the evidence is not of this declaration (sha256 differs)')
+    if set(document['units']) != set(declared):
+        raise unread('the evidence units are not exactly the route units of the declaration')
+    packages = packages or {}
+    entries, states = {}, {}
+    for unit, entry in sorted(document['units'].items()):
+        try:
+            derived = _verify_unit(unit, entry, packages.get(unit, ()), read)
+        except Exception as error:      # a Stop says why; a file the checkout cannot read is told by its type, never decided on
+            stop = error if isinstance(error, Stop) else Stop('ORIGINS_EVIDENCE_NOT_READ', unit=unit, reason=type(error).__name__)
+            states[unit] = {'state': 'HOLD', 'code': stop.code, 'reason': stop.data.get('reason')}
+            continue
+        entries[unit] = dict(entry, derived=derived)
+        states[unit] = {'state': EVIDENCE_STATE, 'versions': derived['versions']}
+    record = {'state': EVIDENCE_STATE if len(entries) == len(states) else 'PARTIAL', 'path': ORIGINS_EVIDENCE_PATH,
+              'sha256': hashlib.sha256(data).hexdigest(), 'declaration_sha256': declaration_sha256, 'units': states,
+              'proves': list(EVIDENCE_CHECKED), 'does_not_prove': list(EVIDENCE_NOT_CHECKED)}
+    return record, entries
+
+
+def evidence_summary(entry):
+    """What the record says of the evidence of one route unit: the decisions, the deliveries, what the checkout pins and the release."""
+    return {'decisions': [{'id': item['id'], 'ref': item['ref']} for item in entry['decisions']],
+            'deliveries': [{'kind': item['kind'], 'item': item['item'], 'integrated_sha': item['integrated_sha'],
+                            'acceptance': item['acceptance']} for item in entry['deliveries']],
+            'pinned_versions': dict(entry['derived']['versions']), 'anchors': len(entry['origin']['anchors']),
+            'real_release': None if entry['real_release'] is None else {
+                'release': entry['real_release']['release'], 'record': entry['real_release']['record']},
+            'real_release_absent': None if entry['real_release_absent'] is None else entry['real_release_absent']['code']}
+
+
 # ---- the transports: GET only -------------------------------------------------------------------
 
 class CountingReader:
@@ -420,6 +664,15 @@ class CountingReader:
     def __init__(self, reader, limit, deadline=None, read_seconds=None):
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
         self.deadline, self.read_seconds = deadline, read_seconds
+
+    def charge(self, count=1):
+        """Count requests that are not ``get`` (the second source, an artifact download): refused past the limit and the deadline."""
+        if self.deadline is not None and self.deadline.reached():
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached')
+        if self.made + count > self.limit:
+            self.exceeded = True
+            raise BudgetExceeded('the requests of the evaluation reached the limit')
+        self.made += count
 
     def get(self, path, query):
         if self.deadline is not None and self.deadline.reached():
@@ -443,6 +696,22 @@ class DeadlineFetcher:
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
         return bounded_by(self._deadline, DOWNLOAD_SECONDS if self._download_seconds is None else self._download_seconds,
                           lambda: self._fetcher.artifact_zip(repository, artifact_id))
+
+
+EXTERNAL_SECONDS = 120   # the total time of one read of an official source (the Wolfi index is 11 MB); never more than the deadline leaves
+
+
+class ExternalReader:
+    """The reads of the second source: ``get(url, limit)`` of an official site, each one counted in the same budget of requests
+    as the reads of the service, bounded in time and never past the deadline. It has no other method."""
+
+    def __init__(self, source, counting, deadline, seconds=None):
+        self._source, self._counting, self._deadline = source, counting, deadline
+        self._seconds = EXTERNAL_SECONDS if seconds is None else seconds
+
+    def get(self, url, limit):
+        self._counting.charge(1)
+        return bounded_by(self._deadline, self._seconds, lambda: self._source.get(url, limit))
 
 
 def deadline_ask(ask, deadline):
@@ -522,9 +791,15 @@ def scheduled_arguments(context, arguments, params):
     Refused otherwise (the workflow already gives exactly this; this is the second lock)."""
     if context['event'] != SCHEDULE_EVENT:
         return
-    if arguments.units or arguments.origins is not None \
-            or params['expected_interval_seconds'] != SCHEDULE_INTERVAL_MINUTES * 60:
-        raise Refused('a scheduled evaluation takes no units, no origin declaration and the schedule interval')
+    if arguments.units or params['expected_interval_seconds'] != SCHEDULE_INTERVAL_MINUTES * 60:
+        raise Refused('a scheduled evaluation takes no units and the schedule interval')
+    # The one origin declaration a scheduled evaluation reads is the file of the commit it runs, at its fixed path: another
+    # file, another folder or a link is refused, and so is its absence (a scheduled run that read no declaration would see
+    # every unit on a route as declared wolfi).
+    declared = Path(arguments.root) / ORIGINS_PATH
+    if arguments.origins is None or declared.is_symlink() or Path(arguments.origins).is_symlink() \
+            or Path(arguments.origins).resolve() != declared.resolve():
+        raise Refused(f'a scheduled evaluation reads the origin declaration {ORIGINS_PATH} of its own commit and no other')
     limits = {'max_units': params['max_units'], 'max_cycle_runs_per_day': params['max_cycle_runs_per_day'],
               'max_requests': params['max_requests'], 'window_hours': params['window_seconds'] // 3600}
     if limits != SCHEDULE_AUTHORIZED:
@@ -591,6 +866,12 @@ def window_of(now, seconds):
     """The slot (UTC, aligned to the epoch) the evaluation falls in: (id, start epoch)."""
     start = int(now // seconds) * seconds
     return _stamp(start), start
+
+
+def pin_update_key(unit, pins):
+    """The key of one request to move the pin of a route: the unit and what the vendor offers over each pin. No window: the same offer
+    is the same request until the pin moves, however many evaluations see it."""
+    return facts.fingerprint({'unit': unit, 'pin_update': sorted((item['package'], item['available']) for item in pins)})
 
 
 def dedup_key(unit, basis, window):
@@ -663,7 +944,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'origins': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -677,7 +958,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -687,7 +968,7 @@ class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
-                 input_error=None, local=None, deadline=None):
+                 origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None):
         self.sha, self.context, self.params, self.requested = sha, context, params, units
         self.deadline = deadline         # the clock deadline (Deadline), or None
         self.input_error = input_error   # why the units asked for are not well formed, or None
@@ -695,6 +976,13 @@ class Evaluation:
         self.workflows, self.root, self.now = Path(workflows), root, now
         self.local = local or (facts._reader(root), facts._lister(root))   # (read, listing) of the checkout at the head
         self.origins = origins or {}
+        self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
+        self.evidence = None        # {route unit: evidence} of the units that verified, or None while the evidence is not read
+        self.evidence_errors = {}   # {route unit: why its evidence did not verify}
+        self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
+        self.verifiers = verifiers or {}   # the OpenPGP check of the Node manifest, replaceable by a test
+        self.journal = necessity.Journal(external.get, clock or (lambda: self.now)) if external is not None else None
+        self._indexes = {}          # arch -> (the versions of the verified Wolfi index, the facts of it) or the Stop
         self.window, self.window_start = window_of(now, params['window_seconds'])
         self.repository = REPOSITORY
         self._rows = None           # the cycle runs, newest first, or the Stop that stopped the reading
@@ -1032,6 +1320,75 @@ class Evaluation:
             raise Stop('POLICY_NOT_READ', commit=sha, reason=str(error)[:200]) from error
         return plan.fingerprint(policy), policy, allowed
 
+    # -- the second source of the need (official Wolfi index and vendors), cut 3c second source
+    def wolfi_index(self, arch):
+        """The versions of the signed Wolfi index of ``arch`` and the facts of the read; Stop when it is not proven. Read once."""
+        if arch not in self._indexes:
+            try:
+                key = self.local[0](necessity.WOLFI_KEY_PATH)
+                if key is None:
+                    raise necessity.Unread('WOLFI_INDEX_NOT_READ', arch=arch, reason='the pinned Wolfi key is absent from the checkout')
+                raw, read = self.journal.get(necessity.WOLFI_INDEX_URL.format(arch=arch), necessity.INDEX_LIMIT, 'WOLFI_INDEX_NOT_READ')
+                versions, facts_of = necessity.read_index(raw, key.decode('utf-8'), arch, self.now)
+                self._indexes[arch] = (versions, {**facts_of, **read})
+            except necessity.Unread as unread:
+                self._indexes[arch] = Stop(unread.code, **{'arch': arch, **unread.data})
+            except Exception as error:   # a defect is not a source
+                self._indexes[arch] = Stop('WOLFI_INDEX_NOT_READ', arch=arch, reason=type(error).__name__)
+        if isinstance(self._indexes[arch], Stop):
+            raise self._indexes[arch]
+        return self._indexes[arch]
+
+    def baseline_sbom(self, unit, members, read):
+        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read)."""
+        def unread(reason, **data):
+            return Stop('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
+        built = [entry for entry in read['entries'] if entry['stage'] == 'build' and entry.get('run_id') is not None]
+        if len(built) != 1:
+            raise unread('the baseline record does not name exactly one build run')
+        run, attempt = built[0]['run_id'], built[0]['attempt']
+        state, found = adapter._listing(self.reader, f'/repos/{self.repository}/actions/runs/{run}/artifacts', {}, 'artifacts')
+        if state != 'OK':
+            raise unread('the artifacts of the build run were not listed', run=run, detail=str(found)[:120])
+        name = necessity.SBOM_ARTIFACT.format(attempt=attempt)
+        listed = [item for item in found if item.get('name') == name]
+        if len(listed) != 1 or listed[0].get('expired') is not False or not isinstance(listed[0].get('id'), int) \
+                or not isinstance(listed[0].get('digest'), str):
+            raise unread(f'the build run has not exactly one live artifact {name} with a digest', run=run)
+        try:
+            self.reader.charge(2)       # the download is two calls (the address, then the storage)
+            data = self.fetcher.artifact_zip(self.repository, listed[0]['id'])
+        except Exception as error:
+            raise unread('the SBOM artifact was not downloaded', run=run, detail=type(error).__name__) from error
+        try:
+            packages = necessity.baseline_packages(data, listed[0]['digest'], members, route.factory_packages())
+        except necessity.Unread as unread_error:
+            raise Stop(unread_error.code, run=run, **unread_error.data) from unread_error
+        return packages, {'run': run, 'artifact': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
+                          'packages': len(packages)}
+
+    def second_source(self, unit, row, read):
+        """What the officials say is new for a unit whose basis did not change: the evidence and the reasons (``WOLFI_CHANGED``,
+        ``UPSTREAM_CHANGED``). Stop when anything is not proven: never a presumed "nothing new"."""
+        if self.external is None:
+            raise Stop('SECOND_SOURCE_NOT_CONFIGURED', reason='the evaluation was given no official source to read')
+        members = dict(self.catalog)[unit]
+        indexes, index_reads = {}, []
+        for arch in necessity.ARCHES:
+            indexes[arch], facts_of = self.wolfi_index(arch)
+            index_reads.append(facts_of)
+        baseline, sbom = self.baseline_sbom(unit, members, read)
+        try:
+            wolfi = necessity.wolfi_check(baseline, indexes, index_reads)
+            upstream = [necessity.upstream_check(self.journal, self.local[0], self.local[1], self.root, package,
+                                                 verifiers=self.verifiers)
+                        for package in row['route']['packages']]
+        except necessity.Unread as unread:
+            raise Stop(unread.code, **unread.data) from unread
+        reasons = wolfi['reasons'] + (['UPSTREAM_CHANGED'] if any(item['newer'] for item in upstream) else [])
+        return {'baseline_sbom': sbom, 'wolfi': wolfi, 'upstream': upstream, 'reasons': reasons,
+                'index_window_days': necessity.INDEX_MAX_AGE_DAYS}
+
     # -- the decision of one unit
     def decide(self, unit):
         """The decision of one unit: a dict with ``decision`` (NO_CHANGE, ELIGIBLE or HOLD) and what backs it."""
@@ -1062,6 +1419,13 @@ class Evaluation:
         except route.Refused as refusal:
             raise Stop('ROUTE_GATE_REFUSED', reason=str(refusal)[:300]) from refusal
         row['route'] = {'origin': routed[0]['origin'], 'packages': routed[0]['packages'], 'gates': routed[0]['gates']}
+        if routed[0]['origin'] == route.ROTA:
+            # a route that is not backed by the evidence of its approval is not decided: the origin was declared, not approved
+            entry = (self.evidence or {}).get(unit)
+            if entry is None:
+                raise Stop('ROUTE_ORIGIN_NO_EVIDENCE', origin=route.ROTA, evidence_path=ORIGINS_EVIDENCE_PATH,
+                           reason=self.evidence_errors.get(unit) or 'the route of the unit has no readable evidence of its approval')
+            row['route']['evidence'] = evidence_summary(entry)
         # the cycle of the unit: in flight, open in HOLD, or the last COMPLETE one
         state = self.cycle_state(unit)
         if state[0] == 'IN_FLIGHT':
@@ -1084,17 +1448,68 @@ class Evaluation:
         row['baseline'] = {'run_id': baseline['id'], 'window': read['cycle']['window'], 'build_sha': read['build_sha'],
                            'basis': before}
         changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
+        second, key_basis = None, current
         if not changed:
-            row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES), does_not_prove=list(DOES_NOT_PROVE))
-            return row
-        version = facts.fingerprint(current)
-        duplicates = self.started_in_window(unit, current)
-        key = dedup_key(unit, current, self.window)
+            # the basis is the same: the second source decides (what the officials say is new under an unchanged commit)
+            second = self.second_source(unit, row, read)
+            row['necessity'] = second
+            if not second['reasons']:
+                row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES) + list(PROVES_SECOND_SOURCE),
+                           does_not_prove=list(DOES_NOT_PROVE))
+                return row
+            changed = second['reasons']
+            key_basis = {**current, 'second_source': facts.fingerprint({
+                'wolfi': [(item['package'], item['arch'], item['available']) for item in second['wolfi']['changed']],
+                'wolfi_count': second['wolfi']['changed_count'],
+                'upstream': [(item['package'], item['available']) for item in second['upstream'] if item['newer']]})}
+        else:
+            row['necessity'] = {'state': 'NOT_CONSULTED', 'reason': 'the basis of the unit already changed'}
+        version = facts.fingerprint(key_basis)
+        # A cycle of the unit started in this window with the same basis is a duplicate of a change of the basis. A change the second
+        # source found is under the baseline: any later cycle of the unit is its newest run (in flight, open or COMPLETE, and then it
+        # is the new baseline), so a cycle of the window that is not the baseline is older than the evidence and no duplicate of it.
+        duplicates = self.started_in_window(unit, current) if second is None else []
+        key = dedup_key(unit, key_basis, self.window)
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
-                   version=version, window=self.window)
+                   version=version, window=self.window, action='CYCLE', pin_update=None)
+        newer = [item for item in (second or {}).get('upstream', []) if item['newer']]
+        if newer:
+            # The vendor is ahead of the pin of the recipe. A cycle does not move a pin (the recipe is not edited by it), so a cycle alone
+            # would rebuild the same pin every window: the request to move the pin has its own key, with no window and no basis, and it is
+            # the same request until the pin moves.
+            pins = [{'package': item['package'], 'pinned': item['pinned'], 'available': item['available']} for item in newer]
+            row['pin_update'] = {'packages': pins, 'dedup_key': pin_update_key(unit, pins)}
+            if changed == ['UPSTREAM_CHANGED']:
+                row.update(action='PIN_UPDATE_REQUEST', dedup_key=row['pin_update']['dedup_key'], window=None)
         return row
+
+    # -- the approved origins and their evidence
+    def _origins(self, record, holds):
+        """The declaration this evaluation read and the evidence that approves its routes. A problem of the evidence file is the red HOLD
+        ``ORIGINS_EVIDENCE_NOT_READ`` of the evaluation and every route unit is refused; a problem of one unit refuses that unit only
+        (``ROUTE_ORIGIN_NO_EVIDENCE``), whatever the other route units are."""
+        routes = sorted(unit for unit, (origin, _) in self.origins.items() if origin == route.ROTA)
+        record['origins'] = {'declaration': {'path': ORIGINS_PATH, 'sha256': self.origins_sha256,
+                                             'units': {unit: {'origin': origin, 'packages': sorted(packages)}
+                                                       for unit, (origin, packages) in sorted(self.origins.items())}},
+                             'evidence': None}
+        self.evidence_errors = {}
+        if not routes:
+            return
+        try:
+            if self.origins_sha256 is None:
+                raise Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH, reason='the declaration file was not hashed')
+            record['origins']['evidence'], self.evidence = load_origins_evidence(
+                self.local[0], self.origins_sha256, routes, {unit: packages for unit, (_, packages) in self.origins.items()})
+            self.evidence_errors = {unit: state['reason'] for unit, state in record['origins']['evidence']['units'].items()
+                                    if state['state'] == 'HOLD'}
+        except Exception as error:   # a Stop says why; any other defect is told by its type, never decided on
+            stop = error if isinstance(error, Stop) else Stop('ORIGINS_EVIDENCE_NOT_READ', path=ORIGINS_EVIDENCE_PATH,
+                                                              reason=type(error).__name__)
+            record['origins']['evidence'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
+            holds.append({'unit': None, 'code': stop.code})
 
     # -- the whole evaluation
     def run(self):
@@ -1106,6 +1521,7 @@ class Evaluation:
         except Stop as stop:
             record['structural_table'] = {'state': 'HOLD', 'code': stop.code, **stop.data}
             holds.append({'unit': None, 'code': stop.code})
+        self._origins(record, holds)
         try:
             self._evaluate(record, holds)
         except (Stop, Exception) as error:           # the evaluation stops: every unit is HOLD with this code
@@ -1192,6 +1608,8 @@ class Evaluation:
                 continue
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif unit.get('action') == 'PIN_UPDATE_REQUEST':
+                continue          # a request to move a pin starts no cycle: it takes no active-unit slot and waits for no run in flight
             elif deferrals:   # a run is alive in the destination: this unit would start, later; nothing is dispatched now
                 unit.update(decision='DEFERRED', code=deferrals[0], reasons=[], dedup_key=None,
                             data={'deferrals': list(deferrals), 'would_be_eligible_for': list(unit['reasons'])})
@@ -1227,7 +1645,9 @@ class Evaluation:
         counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
         failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
         failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
-        eligible = [unit['unit'] for unit in units if unit['decision'] == 'ELIGIBLE']
+        ready = [unit for unit in units if unit['decision'] == 'ELIGIBLE']
+        eligible = [unit['unit'] for unit in ready if unit.get('action', 'CYCLE') == 'CYCLE']
+        pin_updates = [{'unit': unit['unit'], 'action': unit['action'], **unit['pin_update']} for unit in ready if unit.get('pin_update')]
         deferred = [{'unit': unit['unit'], 'code': unit['code'], **{name: unit['data'][name] for name in ('run', 'age_minutes')
                                                                   if name in unit.get('data', {})}}
                     for unit in units if unit['decision'] == 'DEFERRED']
@@ -1244,13 +1664,15 @@ class Evaluation:
         for unit, code in sorted(table or ()):
             if unit not in names:
                 not_evaluated.append({'unit': unit, 'code': code})
-            elif decided and names[unit]['decision'] != 'HOLD':   # the unit went past the block: informed, not an error
+            elif decided and (names[unit]['decision'] != 'HOLD' or (names[unit]['code'] in STRUCTURAL_CODES and names[unit]['code'] != code)):
+                # the unit went past the block, or is blocked by another structural block (its next, real one): informed, not an
+                # error; the pair of the block it is in now has its own line in the table (or is the red STRUCTURAL_PAIR_UNKNOWN)
                 cleared.append({'unit': unit, 'code': code, 'now': names[unit]['decision'], 'now_code': names[unit]['code']})
         if not units and not indeterminate:
             indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
         if indeterminate:
             decision = 'HOLD'
-        elif eligible:
+        elif ready:
             decision = 'ELIGIBLE'
         elif deferred:
             decision = 'DEFERRED'
@@ -1261,7 +1683,8 @@ class Evaluation:
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
                  if unit.get('baseline_aging')]
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
-                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'deferred': deferred,
+                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
+                'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
                 'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
@@ -1292,7 +1715,11 @@ def _summary(record, environ):
         return
     lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '',
              f"trigger: {record['trigger']['event']}" + (f" ({record['trigger']['cron']})" if record['trigger']['cron'] else ''), '']
-    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
+    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" + (f" ({unit['action']})" if unit.get('action') else '')
+              for unit in record['units']]
+    for item in record['verdict'].get('pin_updates', []):
+        lines.append(f"- {item['unit']}: {item['action']}, pin update, " + ', '.join(
+            f"{pin['package']} {pin['pinned']} -> {pin['available']}" for pin in item['packages']))
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
         lines += ['', 'Green on purpose: no unit is ELIGIBLE and a run is in flight for the deferred units above. Nothing was '
@@ -1304,7 +1731,7 @@ def _summary(record, environ):
         stream.write('\n'.join(lines) + '\n')
 
 
-def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time):
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1339,12 +1766,15 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             names = _units(arguments.units)
         except Refused as error:   # the units are data of the evaluation: the record says it, as a HOLD
             input_error = str(error)
-        origins = {}
+        origins, origins_sha256 = {}, None
         if arguments.origins is not None:
-            try:
-                origins = route.load_declaration(Path(arguments.origins))
+            try:   # the file is read once: the bytes that are parsed are the bytes that are hashed
+                raw = route.read_declaration(Path(arguments.origins))
+                origins, origins_sha256 = route.parse_declaration(raw), hashlib.sha256(raw).hexdigest()
             except route.Refused as refusal:
                 raise Refused(f'the origin declaration is refused: {refusal}') from refusal
+            except OSError as error:
+                raise Refused(f'the origin declaration was not read: {type(error).__name__}') from error
         out_dir = Path(arguments.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
     except Refused as error:
@@ -1356,10 +1786,12 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
         evaluation = Evaluation(
             sha=arguments.sha, context=context, params=params, units=names, reader=counted,
+            external=ExternalReader(source if source is not None else necessity.HttpSource(), counted, deadline), clock=clock,
+            verifiers=verifiers,
             fetcher=DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline),
             ask=deadline_ask(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), deadline),
-            workflows=arguments.workflows, root=arguments.root, now=now, origins=origins, input_error=input_error,
-            deadline=deadline)
+            workflows=arguments.workflows, root=arguments.root, now=now, origins=origins,
+            origins_sha256=origins_sha256, input_error=input_error, deadline=deadline)
         record = evaluation.run()
     except Exception as error:
         traceback.print_exc()

@@ -1,0 +1,4 @@
+include: distroless/runtime.yaml
+contents:
+  packages:
+    - python-3.15

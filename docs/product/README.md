@@ -39,22 +39,26 @@ e este guia não herda comportamento dela: cada capacidade descrita aqui tem pro
 
 ## 2. Catálogo atual
 
-O catálogo tem **nove unidades e 18 artefatos** (dois por unidade). A fonte é o código
+O catálogo tem **doze unidades e 24 artefatos** (dois por unidade). A fonte é o código
 ([`src/distroless_factory/catalog/units.py`](../../src/distroless_factory/catalog/units.py)) e o
 arquivo [`infra/catalog/artifacts.json`](../../infra/catalog/artifacts.json), que o teste de
-paridade mantém iguais. A decisão está no [ADR-0003](../adr/0003-catalogo-de-nove-unidades-de-dois-membros.md).
+paridade mantém iguais. A decisão está no [ADR-0003](../adr/0003-catalogo-de-nove-unidades-de-dois-membros.md) e,
+para `go1-27`, `nodejs26` e `python3-15`, no [ADR-0004](../adr/0004-catalogo-de-doze-unidades-de-dois-membros.md) (D11).
 
 | Unidade | Runtime | Dev |
 | --- | --- | --- |
 | `dotnet10` | `dotnet10` | `dotnet10-dev` |
 | `go1-25` | `go1-25` | `go1-25-dev` |
 | `go1-26` | `go1-26` | `go1-26-dev` |
+| `go1-27` | `go1-27` | `go1-27-dev` |
 | `java21` | `java21` | `java21-dev` |
 | `java25` | `java25` | `java25-dev` |
 | `nodejs22` | `nodejs22` | `nodejs22-dev` |
 | `nodejs24` | `nodejs24` | `nodejs24-dev` |
+| `nodejs26` | `nodejs26` | `nodejs26-dev` |
 | `python3-13` | `python3-13` | `python3-13-dev` |
 | `python3-14` | `python3-14` | `python3-14-dev` |
+| `python3-15` | `python3-15` | `python3-15-dev` |
 
 Situação no ambiente DEV (detalhes e evidências na seção 7): **oito unidades chegaram a `stable`
 e uma, a `nodejs22`, está bloqueada.** O build da `nodejs22` falhou porque a versão corrigida do
@@ -62,7 +66,10 @@ pacote `nodejs-22` que o scan exige não está publicada no repositório de paco
 concluiu que a receita saiu do repositório upstream). A integração candidata da rota A usa o binário oficial 22.23.5 em APK próprio
 `image-base-nodejs-22`, sobre Wolfi, com gate complementar fail-closed. Ela ainda requer
 revisão e CI; a parada R107 e a pendência de hardening permanecem. A política de scan
-não foi relaxada e a unidade não conta como promovida. Por isso o placar é **8/9**, nunca 8/8.
+não foi relaxada e a unidade não conta como promovida. Por isso o placar é **8/9**, nunca 8/8, nas nove
+unidades de antes da D11. As três da D11 (`go1-27`, `nodejs26` e `python3-15`) ainda não têm repositório nem
+cadeia no DEV: os repositórios vêm do apply depois da revisão (D17), e a primeira cadeia de cada uma segue a
+autorização permanente da cadeia DEV.
 
 Uma seleção só vale com unidades completas: pedir `python3-13` sem `python3-13-dev` é recusado
 como unidade incompleta, e nenhuma seleção parcial é devolvida.
@@ -226,13 +233,13 @@ Está no ramo `develop` (testado por CI):
 - O pacote Python `distroless_factory` com domínio puro, casos de uso, adapters e a CLI
   `distroless-factory`, incluindo `units list`, `units validate`, `plan`, `promote`, `reconcile`,
   `register-release` e `approve-by-policy`.
-- O catálogo de nove unidades e 18 artefatos e as receitas de build dos 18 membros em
+- O catálogo de doze unidades e 24 artefatos e as receitas de build dos 24 membros em
   `pipeline/frameworks/`.
 - Os workflows manuais da cadeia DEV, aceitando **qualquer unidade do catálogo**, uma por release
   (Issue #123), e os workflows de leitura.
 - O registro de release e a aprovação para **várias unidades** (Issue #117, F-1), sobre o modelo
   de registros, com revisão independente PASS (comentário 6888396471).
-- Política de promoção DEV (`policies/promotion/DEV.json`) com as nove unidades. A política HOM
+- Política de promoção DEV (`policies/promotion/DEV.json`) com as doze unidades. A política HOM
   existe, desabilitada.
 - Roteiros e contratos em `docs/engineering/` e decisões em `docs/adr/`.
 
@@ -260,7 +267,7 @@ Executado de verdade no ambiente DEV, com evidência publicada:
 - **Consumo em `linux/amd64`, sob emulação**, dos mesmos digests: aplicação com resultado
   idêntico. [#124, comentário 6887884670](https://github.com/alric-corp/alric-containers-image-base-v2/issues/124#issuecomment-6887884670).
   Execução amd64 nativa não foi feita.
-- **Oito de nove unidades em `stable` no DEV**, uma cadeia por unidade, registradas no
+- **Oito de nove unidades em `stable` no DEV** (as nove de antes da D11), uma cadeia por unidade, registradas no
   [#124](https://github.com/alric-corp/alric-containers-image-base-v2/issues/124): `go1-26`,
   `nodejs24` e `java25` no [comentário 6803475878](https://github.com/alric-corp/alric-containers-image-base-v2/issues/124#issuecomment-6803475878)
   (a `java25` fechou por uma exceção pontual do Owner, decisão 6800773562, que não vale para as
@@ -287,7 +294,8 @@ Não use como pronto:
 - **F-3 (#119):** veredito da promoção parcial no `promote-dev` e no atestado.
 - **Assinatura seletiva por unidade** de uma release ou lote (#178).
 - **F-4 (#125):** workflow só de leitura para a leitura independente do estado.
-- **9/9 unidades em `stable`**, dependente da `nodejs22`.
+- **12/12 unidades em `stable`**: depende da `nodejs22` e da primeira cadeia de `go1-27`, `nodejs26` e
+  `python3-15`, depois do apply dos seis repositórios (D17).
 - **HOM** (ambiente de homologação): política desabilitada, sem operação.
 - **Automação programada:** hoje todos os workflows da cadeia são disparados manualmente. Não há
   agendamento de rebuild nem de detecção de versões novas em funcionamento.

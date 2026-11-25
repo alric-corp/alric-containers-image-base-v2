@@ -6,6 +6,8 @@
     "go1-25-dev",
     "go1-26",
     "go1-26-dev",
+    "go1-27",
+    "go1-27-dev",
     "java21",
     "java21-dev",
     "java25",
@@ -14,12 +16,16 @@
     "nodejs22-dev",
     "nodejs24",
     "nodejs24-dev",
+    "nodejs26",
+    "nodejs26-dev",
     "python3-13",
     "python3-13-dev",
     "python3-14",
-    "python3-14-dev"
+    "python3-14-dev",
+    "python3-15",
+    "python3-15-dev"
   ],
-  "description": "The 9 canonical units and the catalog in unit order. V1 at 87e59b4 for every name and pairing, except python3-13-dev and python3-14-dev, which come from the owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes (in V1 the two Python units have one member).",
+  "description": "The 12 canonical units and the catalog in unit order. V1 at 87e59b4 for every name and pairing, except python3-13-dev and python3-14-dev, which come from the owner decision of 2026-11-10, point 3 (OWNER_DECISION 6773150459 on #122): python3-13 and python3-14 have a -dev variant like the other runtimes (in V1 the two Python units have one member); and except go1-27, nodejs26 and python3-15 with their -dev, which come from the owner decision D11 of 2026-11-19 (OWNER_DECISION 6998956195 on #211): go1-27, nodejs26 and python3-15 enter the catalog, each with its runtime and -dev.",
   "units": [
     {
       "dev": "dotnet10-dev",
@@ -47,6 +53,15 @@
       ],
       "runtime": "go1-26",
       "unit_id": "go1-26"
+    },
+    {
+      "dev": "go1-27-dev",
+      "members": [
+        "go1-27",
+        "go1-27-dev"
+      ],
+      "runtime": "go1-27",
+      "unit_id": "go1-27"
     },
     {
       "dev": "java21-dev",
@@ -85,6 +100,15 @@
       "unit_id": "nodejs24"
     },
     {
+      "dev": "nodejs26-dev",
+      "members": [
+        "nodejs26",
+        "nodejs26-dev"
+      ],
+      "runtime": "nodejs26",
+      "unit_id": "nodejs26"
+    },
+    {
       "dev": "python3-13-dev",
       "members": [
         "python3-13",
@@ -101,6 +125,15 @@
       ],
       "runtime": "python3-14",
       "unit_id": "python3-14"
+    },
+    {
+      "dev": "python3-15-dev",
+      "members": [
+        "python3-15",
+        "python3-15-dev"
+      ],
+      "runtime": "python3-15",
+      "unit_id": "python3-15"
     }
   ]
 }
