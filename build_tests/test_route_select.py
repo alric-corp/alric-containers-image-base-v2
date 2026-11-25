@@ -477,5 +477,43 @@ class RefusalTests(unittest.TestCase):
                     self.refused(Tree(self), ['nodejs22', 'nodejs22-dev'], reason, operation=operation, **kwargs)
 
 
+class DeclarationReadTests(unittest.TestCase):
+    """The declaration is read once and parsed from the bytes (#239): ``load_declaration`` is the two together, with the same refusals."""
+
+    def module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('route_select_under_test', SELECTOR)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_the_parse_of_the_bytes_is_the_load_of_the_file(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'origins.json'
+            path.write_text(json.dumps(MIRROR), encoding='utf-8')
+            raw = module.read_declaration(path)
+            self.assertEqual(raw, path.read_bytes())
+            self.assertEqual(module.parse_declaration(raw), module.load_declaration(path))
+            self.assertEqual(module.parse_declaration(raw)['nodejs22'], ('rota-alternativa', frozenset({'image-base-nodejs-22'})))
+
+    def test_the_refusals_are_the_same_in_the_file_and_in_the_bytes(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as folder:
+            real, link, big = Path(folder) / 'a.json', Path(folder) / 'link.json', Path(folder) / 'big.json'
+            real.write_text(json.dumps(MIRROR), encoding='utf-8')
+            link.symlink_to(real)
+            big.write_bytes(b' ' * (module.DECLARATION_LIMIT + 1))
+            for path in (Path(folder) / 'absent.json', link, Path(folder), big):
+                with self.subTest(path=path.name), self.assertRaises(module.Refused):
+                    module.read_declaration(path)
+                with self.subTest(load=path.name), self.assertRaises(module.Refused):
+                    module.load_declaration(path)
+            for raw in (b'{', b'[]', b'{"schema_version": 1}', b'{"schema_version": 1, "schema_version": 1, "units": {}}',
+                        b'{"schema_version": 2, "units": {}}'):
+                with self.subTest(raw=raw), self.assertRaises(module.Refused):
+                    module.parse_declaration(raw)
+
+
 if __name__ == '__main__':
     unittest.main()
