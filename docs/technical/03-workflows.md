@@ -22,6 +22,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
 | `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
+| `aws-readonly-proof.yml` | `Factory - Prova AWS somente leitura (manual)` | `workflow_dispatch` | `factory-v2-aws-readonly-proof` | sim | não (só leitura; guarda de operações AWS do código) |
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
@@ -552,11 +553,12 @@ guarda a prova (`proof`). Um estágio gravado como `success` que a leitura contr
 
 *O que decide.* Estágio sem run: é despachado, uma vez, pelo mesmo caminho do ciclo novo (mesmas guardas e adaptador, que
 recusa título que já tem run). Run vivo ou não lido: `HOLD`, nunca despacho por cima (`STAGE_IN_FLIGHT`, `STAGE_NOT_READ`).
-Run falho: só reexecutaria se a política da #243 (`cycle_retry_policy`) autorizasse; o efeito vem dos jobs (`classify` do
-adaptador), a causa o runner não sabe nomear (lê conclusões e jobs, não o log), então a política dá `HOLD` e o runner para
-com `RETRY_NOT_AUTHORIZED`, com a classe, o efeito e o motivo no registro. Quando houver uma causa provável (o ponto de
-extensão é `Cycle.failure_code`) e a política disser `RETRY` ou `REMEDIATE`, o runner ainda para (`RETRY_NOT_IMPLEMENTED`):
-reexecutar um estágio é a parte que falta. Nada create-once se repete: o `promote` não é despachado se existir um run com o
+Run falho: a política da #243 (`cycle_retry_policy`) decide pela causa que a API prova (conclusão do run, dos jobs e dos passos:
+`cycle_failure_evidence`), pelo efeito (`classify` do adaptador: `NONE` só com o job de escrita listado e que não começou) e
+pelas tentativas (`retried_runs`). `RETRY` (causa transitória, efeito `NONE`) despacha o mesmo passo de novo, em qualquer estágio
+menos o `promote`; `REMEDIATE` com `RECONCILE` despacha de novo só `register` e `approve` (create-once: o próprio run relê antes de
+escrever); o resto, e toda causa não provada, é `HOLD`: `RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`,
+com a classe, o efeito e o motivo no registro (`decisions`). Nada create-once se repete: o `promote` não é despachado se existir um run com o
 título da Release dele (nem uma promoção da mesma Release com outro título ou janela, `PROMOTE_BY_OTHER_PATH`), nem se um
 despacho anterior dele ficou sem resposta (`PROMOTE_UNSETTLED`); antes de despachá-lo, a retomada confere que build,
 assinaturas, registro, smokes e aprovação estão provados. Um despacho sem resposta que não deixou run só é lido de novo 300 s
@@ -572,7 +574,7 @@ Códigos de `HOLD` da retomada: `RESUME_INPUT`, `_RERUN`, `_EXISTS`, `_LIMIT`, `
 `_PRIOR_IDENTITY`, `_PRIOR_NOT_RESUMABLE`, `_RECORD_MISSING`, `_RECORD_UNREADABLE`, `_RECORD_INVALID`, `_NOT_THE_SAME_CYCLE`,
 `_STAGE_DIVERGED`, `_KEY_MISMATCH`, `_DISPATCH_UNSETTLED`, `_RUNS_NOT_READ`, `_PLAN_MISMATCH`; `STAGE_IN_FLIGHT`,
 `STAGE_NOT_READ`, `STAGE_RUNS_NOT_READ`, `STAGE_RUN_AMBIGUOUS`, `STAGE_RUN_NOT_ADOPTABLE`, `STAGE_RUN_NOT_OF_THE_CYCLE`,
-`RETRY_NOT_AUTHORIZED`, `RETRY_NOT_IMPLEMENTED`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
+`RETRY_NOT_AUTHORIZED`, `RECONCILE_NOT_AVAILABLE`, `PROMOTE_NOT_REDISPATCHED`, `BUDGET_HOLD`, `PROMOTE_BY_OTHER_PATH`, `PROMOTE_UNSETTLED`, `PROMOTE_DEPENDENCY_MISSING`.
 
 *O que não cobre.* O destino: a retomada lê runs e a evidência deles, nunca o destino; a leitura independente é o estágio que
 o lê. A causa de uma falha (o log). Um run perdido que a listagem já não mostra. O autorizador continua só dizendo sim dentro
@@ -693,27 +695,33 @@ D42 manda espelhar. O workflow a passa com `--origins "$GITHUB_WORKSPACE/pipelin
 bytes em outro caminho, um link ou a ausência da opção); o arquivo é lido uma vez, e os bytes analisados são os bytes dos quais sai o hash.
 
 **A evidência da origem, o que ela prova e o que não prova.** A declaração sozinha não é aprovação: `pipeline/route-origins-evidence.json`
-(esquema 2, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) traz, por unidade em rota: (a) as **decisões do Owner**
-que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o registrador publicou, o SHA-256 do texto literal;
-(b) as **entregas**, com `kind` fechado, a da rota (`ROUTE_DELIVERY`: dotnet10, a #221 no `d46c174f`; nodejs22, o commit `6be8408`) e, quando
-há, a do gate (`GATE_DELIVERY`: nodejs22, a retenção da #201); (c) o que a rota **fixa no repositório**: a versão de cada pacote e os arquivos
-(receitas melange e apko, `upstream.json`, `PINS`, `SHASUMS256.txt` e a assinatura `.sig`, as chaves fixadas), cada um com o SHA-256; (d) a
-release real que a rota construiu, com os membros exatamente `{unidade, unidade-dev}`, ou o código fechado da ausência (`NO_REAL_RELEASE`,
-com a referência do registro; texto livre não vale).
+(esquema 3, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) guarda, por unidade em rota, **só o que não muda com
+uma versão**: (a) as **decisões do Owner** que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o
+registrador publicou, o SHA-256 do texto literal; (b) as **entregas**, com `kind` fechado e ao menos uma `ROUTE_DELIVERY` (dotnet10, a #221 no
+`d46c174f`; nodejs22, o PR #201, `7f077ce5`, que trouxe os cinco commits da rota e a retenção); (c) a release real que a rota construiu (os
+membros são exatamente `{unidade, unidade-dev}` e a release é do run de build dela) ou o código fechado da ausência (`NO_REAL_RELEASE`, com a
+referência do registro; texto livre não vale); (d) a **identidade da origem**: o tipo (`node-signed-manifest` ou `dotnet-official-hashes`),
+o fornecedor, os hosts oficiais, os assinantes aprovados, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
+`PINNED`, `verify-release.sh`, `derive-binary-hash.sh` e `check-recipe-pins.sh`), que também não mudam com a versão.
 
-O avaliador confere **a forma fechada, a ligação à declaração, a ligação à unidade** (os membros da release e as decisões são da própria
-unidade, e uma entrada trocada entre as duas é recusada) **e os vínculos locais**: o SHA-256 de cada arquivo fixado é o do arquivo do checkout e
-a versão que a receita fixa é a registrada. Uma evidência de outra versão, ou de um arquivo fixado que mudou, é `HOLD`: uma troca de pino (a
-atualização mecânica da #218) tem de levar a evidência no mesmo PR. Isso é o estado `FORM_AND_LOCAL_LINKS` e o registro o diz (`proves` e
-`does_not_prove` na evidência, e `not_verified`). **Não confere**: a assinatura OpenPGP do manifesto do fornecedor, o fornecedor ao vivo, o texto
-das decisões nos comentários (o texto citado vale por leitura de quem revisa), a existência da release no destino, **nem a não regressão da D46**.
-A **aprovação da origem não prova a D46**: a nodejs24 está em `HOLD` por essa classe (#271), e a nodejs22 tem o mesmo desenho sem evidência D46.
+O que uma versão move (a receita, o `PINS`, o `SHASUMS256.txt` e a `.sig` da versão, o `upstream.json`, o framework apko) **não está na evidência
+e não tem hash em teste**: o avaliador o lê do checkout e confere a **consistência** (`cycle_origin_links.py`). Node: a versão da receita é a do
+diretório do `PINS`; o assinante do `PINS` é um dos aprovados e está nas chaves fixadas (e os aprovados são exatamente as chaves fixadas); os dois
+hashes de tarball da receita são os do `PINS` e os do `SHASUMS256.txt`; os hashes de `bin/node` que a receita confere são os do `PINS`; a
+`.sig` existe. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
+pacote no `upstream.json`, de mesma versão, com as âncoras dele em hosts oficiais, e o framework apko fixa essa versão. **Uma troca de pino
+coerente passa** (a atualização mecânica da #218 edita só a receita e os arquivos da versão nova, e a evidência não entra na allowlist dela); uma
+incoerente, ou adulterada, é `HOLD` só daquela unidade (`ROUTE_ORIGIN_NO_EVIDENCE`, com o motivo), e a outra rota segue aprovada. O estado é
+`FORM_AND_LOCAL_LINKS` (campo do registro, por unidade e no total; `PARTIAL` quando uma unidade falha; `proves` e `does_not_prove` na
+evidência, e `not_verified`). **Não confere**: a assinatura OpenPGP do manifesto do fornecedor (é do gate do build), o fornecedor ao vivo, o
+texto das decisões nos comentários (vale por leitura de quem revisa), a existência da release no destino, **nem a não regressão da D46**. A
+**aprovação da origem não prova a D46**: a nodejs24 está em `HOLD` por essa classe (#271), e a nodejs22 tem o mesmo desenho sem evidência D46.
 **Uma origem declarada não é uma autorização para produzir**: quem decide a produção são os gates do build, da aprovação e da promoção (D41, D46).
-Para a nodejs22 a aprovação são as decisões D40, D41 e D42 (D59 §7), a entrega da rota é o commit que a trouxe, a origem oficial fica ligada por hash
-ao `SHASUMS256.txt` e à `.sig` fixados, e a ausência de release é o código `NO_REAL_RELEASE`. Evidência ilegível, de outra declaração, de outra
-unidade, fora da forma fechada ou de arquivos que mudaram é `HOLD` `ORIGINS_EVIDENCE_NOT_READ`, e cada unidade em rota fica
-`ROUTE_ORIGIN_NO_EVIDENCE` (indeterminado, vermelho): a origem foi declarada, não aprovada. O registro traz a declaração, o hash e a evidência de
-cada rota (`origins` e `route.evidence`); as referências a comentários valem por leitura, não por consulta do avaliador.
+Para a nodejs22 a aprovação são as decisões D40, D41 e D42 (D59 §7), a entrega da rota é o PR #201, a origem oficial é a do fornecedor, ligada
+por consistência ao `SHASUMS256.txt` e à `.sig` da versão que a receita fixa, e a ausência de release é `NO_REAL_RELEASE`. Problema do arquivo
+(ausente, de outra declaração, fora da forma fechada) é `HOLD` `ORIGINS_EVIDENCE_NOT_READ` e nenhuma rota é aprovada. O registro traz a
+declaração, o hash e a evidência de cada rota (`origins` e `route.evidence`); as referências a comentários valem por leitura, não por consulta
+do avaliador.
 
 **Uma decisão por unidade, quatro valores.** `NO_CHANGE` (nada que a unidade usa mudou desde o último ciclo completo: sem build,
 sem promoção; o registro diz o que isso prova e o que não prova); `ELIGIBLE` (com a razão e a chave de deduplicação

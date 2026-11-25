@@ -716,7 +716,7 @@ class UnitHoldTests(unittest.TestCase):
         self.assertEqual(unit['code'], 'NO_BASELINE')                 # past the gate: no cycle of the unit
         self.assertEqual({name: unit['route'][name] for name in ('origin', 'packages', 'gates')},
                          {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22'], 'gates': ['node']})
-        self.assertEqual(sorted(unit['route']['evidence']), ['decisions', 'deliveries', 'pinned_files', 'pinned_versions', 'real_release', 'real_release_absent'])
+        self.assertEqual(sorted(unit['route']['evidence']), ['anchors', 'decisions', 'deliveries', 'pinned_versions', 'real_release', 'real_release_absent'])
         wolfi = decide(Sim(), 'python3-13')
         self.assertEqual(wolfi['route'], {'origin': 'wolfi', 'packages': [], 'gates': []})
 
@@ -2865,11 +2865,24 @@ class ApprovedOriginsTests(unittest.TestCase):
     def read_evidence(self, document=None, raw=None, sha=REAL_ORIGINS_SHA, declared=('dotnet10', 'nodejs22'), files=None,
                       packages=REAL_ORIGIN_PACKAGES):
         """The evidence read as the evaluator reads it; ``files`` ({path: bytes | None}) replace files of the checkout."""
+        return schedule.load_origins_evidence(self.reader(document, raw, files), sha, declared, packages)
+
+    @staticmethod
+    def reader(document=None, raw=None, files=None):
         read = with_evidence(document, raw)[0]
         if files:
             inner = read
             read = lambda path: files[path] if path in files else inner(path)
-        return schedule.load_origins_evidence(read, sha, declared, packages)
+        return read
+
+    def held(self, document=None, files=None, **kwargs):
+        """The route units whose evidence did not verify. A problem of the file is a Stop: no unit is approved."""
+        try:
+            record, _ = self.read_evidence(document, files=files, **kwargs)
+        except schedule.Stop as stop:
+            self.assertEqual(stop.code, 'ORIGINS_EVIDENCE_NOT_READ')
+            return {'dotnet10', 'nodejs22'}
+        return {unit for unit, state in record['units'].items() if state['state'] == 'HOLD'}
 
     def test_the_declaration_is_the_mirror_of_d42_and_the_recipes_agree_with_it_for_the_whole_catalog(self):
         self.assertEqual(REAL_ORIGINS, {'dotnet10': ('rota-alternativa', frozenset({'factory-aspnet-10', 'factory-dotnet-10-sdk'})),
@@ -2894,34 +2907,39 @@ class ApprovedOriginsTests(unittest.TestCase):
     def test_the_evidence_of_the_repository_is_read_bound_to_the_declaration_and_shaped(self):
         record, units = self.read_evidence()
         self.assertEqual((record['state'], record['path'], record['declaration_sha256']),
-                         ('OK', schedule.ORIGINS_EVIDENCE_PATH, REAL_ORIGINS_SHA))
+                         ('FORM_AND_LOCAL_LINKS', schedule.ORIGINS_EVIDENCE_PATH, REAL_ORIGINS_SHA))
         self.assertEqual(record['sha256'], hashlib.sha256((ROOT / schedule.ORIGINS_EVIDENCE_PATH).read_bytes()).hexdigest())
         self.assertEqual(sorted(units), ['dotnet10', 'nodejs22'])
+        self.assertEqual({unit: state['state'] for unit, state in record['units'].items()},
+                         {'dotnet10': 'FORM_AND_LOCAL_LINKS', 'nodejs22': 'FORM_AND_LOCAL_LINKS'})
         dotnet, node = units['dotnet10'], units['nodejs22']
         self.assertEqual(dotnet['real_release']['release'], 'r45119998752-a1')        # the real release of the chain of #219
         self.assertEqual(dotnet['deliveries'][0]['integrated_sha'], 'd46c174f369e94559b3a8ba802bab65367d48b64')
         self.assertIsNone(node['real_release'])                                        # told, never invented
         self.assertEqual(node['real_release_absent']['code'], 'NO_REAL_RELEASE')       # a closed code, not a word
-        self.assertEqual([item['kind'] for item in node['deliveries']], ['ROUTE_DELIVERY', 'GATE_DELIVERY'])
-        self.assertEqual(node['deliveries'][0]['integrated_sha'], '6be840815050e628f2a7ad36556ab6d0f95fa90d')   # the route, not the retention gate
+        self.assertEqual({item['kind'] for item in node['deliveries']}, {'ROUTE_DELIVERY'})
+        self.assertEqual({(item['pr'], item['integrated_sha']) for item in node['deliveries']},
+                         {('#201', '7f077ce5b7d582b1ffbc398bef5786eca0096eb9')})        # the PR that brought the route and its retention
         for name, unit in units.items():
             self.assertIn('D42', {item['id'] for item in unit['decisions']})
             self.assertTrue(all(item['id'] == 'D42' or name in item['quote'] for item in unit['decisions']))
-        self.assertEqual(units['dotnet10']['pinned']['versions'], {'factory-aspnet-10': '10.0.15', 'factory-dotnet-10-sdk': '10.0.404'})
-        self.assertEqual(units['nodejs22']['pinned']['versions'], {'image-base-nodejs-22': '22.23.5'})
+        # what a version moves is derived from the checkout: the version is the one the recipes pin, with no literal in this test
+        recipe = lambda path: re.search(r'(?m)^  version: "([^"]+)"$', (ROOT / path).read_text(encoding='utf-8'))[1]
+        self.assertEqual(dotnet['derived']['versions'], {'factory-aspnet-10': recipe('pipeline/melange/dotnet10.melange.yaml'),
+                                                         'factory-dotnet-10-sdk': recipe('pipeline/melange/dotnet10-dev.melange.yaml')})
+        self.assertEqual(node['derived']['versions'], {'image-base-nodejs-22': recipe('pipeline/melange/image-base-nodejs-22.yaml')})
         self.assertEqual(record['does_not_prove'], list(schedule.EVIDENCE_NOT_CHECKED))
         self.assertEqual(record['proves'], list(schedule.EVIDENCE_CHECKED))
-
     def test_the_summary_in_the_record_names_the_decisions_the_deliveries_and_the_release(self):
         _, units = self.read_evidence()
         summary = schedule.evidence_summary(units['dotnet10'])
         self.assertEqual(summary['real_release'], {'release': 'r45119998752-a1', 'record': '#219/7093075432'})
         self.assertIn({'id': 'D42', 'ref': '#216/7021486658'}, summary['decisions'])
         self.assertEqual((summary['deliveries'][0]['kind'], summary['deliveries'][0]['acceptance']), ('ROUTE_DELIVERY', '#221/7131681313'))
-        self.assertEqual((summary['real_release_absent'], summary['pinned_versions']['factory-aspnet-10'], summary['pinned_files']), (None, '10.0.15', 5))
+        self.assertEqual((summary['real_release_absent'], summary['pinned_versions'], summary['anchors']),
+                         (None, units['dotnet10']['derived']['versions'], 1))
         none = schedule.evidence_summary(units['nodejs22'])
-        self.assertEqual((none['real_release'], none['real_release_absent']), (None, 'NO_REAL_RELEASE'))
-
+        self.assertEqual((none['real_release'], none['real_release_absent'], none['anchors']), (None, 'NO_REAL_RELEASE', 6))
     def test_the_evidence_is_refused_unless_it_is_exactly_the_closed_shape(self):
         def changed(edit):
             document = real_evidence()
@@ -2946,11 +2964,12 @@ class ApprovedOriginsTests(unittest.TestCase):
                     target = target[key]
                 target[path[-1]] = value
             return edit
+        node = real_evidence()['units']['nodejs22']
         digest = 'sha256:' + 'a' * 64
         cases = {
-            'a top field more': put('extra', value=1), 'kind': put('kind', value='other'), 'schema': put('schema_version', value=1),
+            'a top field more': put('extra', value=1), 'kind': put('kind', value='other'), 'schema': put('schema_version', value=2),
             'schema as a bool': put('schema_version', value=True), 'no declaration hash': pop('declaration_sha256'),
-            'a unit more': put('units', 'go1-25', value=real_evidence()['units']['nodejs22']),
+            'a unit more': put('units', 'go1-25', value=node),
             'a route unit less': pop('units', 'nodejs22'), 'a unit as a list': put('units', 'dotnet10', value=[]),
             'no decisions': put('units', 'dotnet10', 'decisions', value=[]), 'decisions not a list': put('units', 'dotnet10', 'decisions', value={}),
             'a decision field more': put('units', 'dotnet10', 'decisions', 0, 'extra', value=1),
@@ -2964,9 +2983,9 @@ class ApprovedOriginsTests(unittest.TestCase):
             'a delivery sha of 7 digits': put('units', 'nodejs22', 'deliveries', 0, 'integrated_sha', value='7f077ce'),
             'a delivery item out of form': put('units', 'nodejs22', 'deliveries', 0, 'item', value='124'),
             'a delivery kind that is not closed': put('units', 'nodejs22', 'deliveries', 0, 'kind', value='DELIVERY'),
-            'a delivery pr out of form': put('units', 'nodejs22', 'deliveries', 1, 'pr', value='201'),
             'the kind of the second delivery is not closed': put('units', 'nodejs22', 'deliveries', 1, 'kind', value='DELIVERY'),
-            'no delivery of the route itself': put('units', 'nodejs22', 'deliveries', 0, 'kind', value='GATE_DELIVERY'),
+            'a delivery pr out of form': put('units', 'nodejs22', 'deliveries', 1, 'pr', value='201'),
+            'no delivery of the route itself': lambda d: [item.update(kind='GATE_DELIVERY') for item in d['units']['nodejs22']['deliveries']],
             'a delivery without review': put('units', 'nodejs22', 'deliveries', 0, 'review', value=None),
             'a delivery acceptance out of form': put('units', 'nodejs22', 'deliveries', 0, 'acceptance', value='x'),
             'a release and a code': put('units', 'dotnet10', 'real_release_absent', value={'code': 'NO_REAL_RELEASE', 'reference': '#124/6966304627', 'note': 'both'}),
@@ -2977,41 +2996,50 @@ class ApprovedOriginsTests(unittest.TestCase):
             'a reference out of form': put('units', 'nodejs22', 'real_release_absent', 'reference', value='6966304627'),
             'an absence field more': put('units', 'nodejs22', 'real_release_absent', 'extra', value=1),
             'a release id out of form': put('units', 'dotnet10', 'real_release', 'release', value='r1'),
+            'a release that is not of its build run': put('units', 'dotnet10', 'real_release', 'release', value='r45119998753-a1'),
+            'a build run that is not of its release': put('units', 'dotnet10', 'real_release', 'build_run', value=45119998753),
             'a build run as a string': put('units', 'dotnet10', 'real_release', 'build_run', value='45119998752'),
             'a build run as a bool': put('units', 'dotnet10', 'real_release', 'build_run', value=True),
+            'a build run past any run': put('units', 'dotnet10', 'real_release', 'build_run', value=10 ** 30),
             'a member digest out of form': put('units', 'dotnet10', 'real_release', 'members', 'dotnet10', value='sha256:abc'),
             'no member': put('units', 'dotnet10', 'real_release', 'members', value={}),
             'a release field more': put('units', 'dotnet10', 'real_release', 'extra', value=digest),
             'a unit field less': pop('units', 'dotnet10', 'deliveries'),
-            'a build run past any run': put('units', 'dotnet10', 'real_release', 'build_run', value=10 ** 30),
             'the old reason field': put('units', 'nodejs22', 'real_release_reason', value='x'),
-            'pinned versions of another package': put('units', 'nodejs22', 'pinned', 'versions', value={'other': '1.0'}),
-            'a pinned version out of form': put('units', 'nodejs22', 'pinned', 'versions', 'image-base-nodejs-22', value='v22'),
-            'no pinned files': put('units', 'nodejs22', 'pinned', 'files', value=[]),
-            'a pinned path out of the repository folders': put('units', 'nodejs22', 'pinned', 'files', 0, 'path', value='../etc/passwd'),
-            'a pinned path with a parent step': put('units', 'nodejs22', 'pinned', 'files', 0, 'path', value='pipeline/release/../melange/x.yaml'),
-            'a pinned file outside the folder of the pipeline, with its real hash': lambda d: d['units']['nodejs22']['pinned']['files'][1].update(      # a file that is not a recipe, so only its path is wrong
+            'the old pinned block': put('units', 'nodejs22', 'pinned', value={'versions': {}, 'files': []}),
+            'an origin of a kind that is not closed': put('units', 'nodejs22', 'origin', 'kind', value='other'),
+            'an origin field more': put('units', 'nodejs22', 'origin', 'extra', value=1),
+            'an origin of another package': put('units', 'nodejs22', 'origin', 'package', value='image-base-nodejs-24'),
+            'an origin host out of form': put('units', 'nodejs22', 'origin', 'host', value='Nodejs.org/x'),
+            'no signer': put('units', 'nodejs22', 'origin', 'signers', value=[]),
+            'a signer that is not a fingerprint': put('units', 'nodejs22', 'origin', 'signers', 0, value='5be8'),
+            'a signer repeated': put('units', 'nodejs22', 'origin', 'signers', 1, value=node['origin']['signers'][0]),
+            'a signer that is not pinned in the keys': put('units', 'nodejs22', 'origin', 'signers', 1, value='A' * 40),
+            'an origin recipe path with a parent step': put('units', 'nodejs22', 'origin', 'recipe', value='pipeline/../x.yaml'),
+            'recipes of another package of dotnet10': put('units', 'dotnet10', 'origin', 'recipes', value={'factory-other': 'pipeline/melange/x.yaml'}),
+            'a host of dotnet10 that is not official': put('units', 'dotnet10', 'origin', 'hosts', value=['example.com']),
+            'no host of dotnet10': put('units', 'dotnet10', 'origin', 'hosts', value=[]),
+            'no anchor': put('units', 'nodejs22', 'origin', 'anchors', value=[]),
+            'an anchor hash out of form': put('units', 'nodejs22', 'origin', 'anchors', 0, 'sha256', value='abc'),
+            'an anchor role that is not closed': put('units', 'nodejs22', 'origin', 'anchors', 0, 'role', value='other'),
+            'an anchor path outside the folder of the pipeline, with its real hash': lambda d: d['units']['nodejs22']['origin']['anchors'][0].update(
                 path='README.md', sha256=hashlib.sha256((ROOT / 'README.md').read_bytes()).hexdigest()),
-            'a pinned file with two dots in a name': put('units', 'nodejs22', 'pinned', 'files', 0, 'path', value='pipeline/release/a..b/x.yaml'),
-            'a pinned role that is not closed': put('units', 'nodejs22', 'pinned', 'files', 0, 'role', value='other'),
-            'a pinned hash out of form': put('units', 'nodejs22', 'pinned', 'files', 0, 'sha256', value='abc'),
-            'a pinned file repeated': put('units', 'nodejs22', 'pinned', 'files', 1, 'path', value=real_evidence()['units']['nodejs22']['pinned']['files'][0]['path']),
-            'a pinned file field more': put('units', 'nodejs22', 'pinned', 'files', 0, 'extra', value=1)}
+            'an anchor path with two dots in a name': put('units', 'nodejs22', 'origin', 'anchors', 0, 'path', value='pipeline/release/a..b/x.yaml'),
+            'an anchor repeated whole': put('units', 'nodejs22', 'origin', 'anchors', 1, value=dict(node['origin']['anchors'][0])),
+            'an anchor field more': put('units', 'nodejs22', 'origin', 'anchors', 0, 'extra', value=1)}
         for name, edit in cases.items():
             with self.subTest(name):
-                with self.assertRaises(schedule.Stop) as caught:
-                    self.read_evidence(changed(edit))
-                self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
+                self.assertTrue(self.held(changed(edit)), 'the evidence of no unit was refused')
         for name, raw in (('absent', False), ('not JSON', b'{'), ('a list', b'[]'), ('a duplicate key', b'{"kind": 1, "kind": 2}'),
-                          ('NaN', b'{"schema_version": NaN}'), ('an integer past the limit of the decoder', b'{"schema_version": ' + b'9' * 5000 + b'}'), ('too large', json.dumps(real_evidence()).encode('utf-8') + b' ' * schedule.ORIGINS_EVIDENCE_LIMIT),
+                          ('NaN', b'{"schema_version": NaN}'), ('an integer past the limit of the decoder', b'{"schema_version": ' + b'9' * 5000 + b'}'),
+                          ('too large', json.dumps(real_evidence()).encode('utf-8') + b' ' * schedule.ORIGINS_EVIDENCE_LIMIT),
                           ('not UTF-8', b'\xff')):
             with self.subTest(name), self.assertRaises(schedule.Stop) as caught:
                 self.read_evidence(raw=raw)
             self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
-        self.assertEqual(self.read_evidence(real_evidence())[0]['state'], 'OK')         # the control: the real document reads
-
+        self.assertEqual(self.held(real_evidence()), set())                              # the control: the real document reads
     # -- the evidence binds: the file is pinned, the texts are the published ones, the unit is its own, the pinned files are the files
-    EVIDENCE_HASH = '6619d3eb7b649755b58d1fdf6d43fe174a9d01b4b15a0e0ff604c4e387dd6c39'
+    EVIDENCE_HASH = '52731a547e87e1d16c8fc315e9ac957ce234f1d85a4cbb1067251fd34fcfd64f'
     DECLARATION_HASH = 'b8105c962a4b837f9c217be890d6ce494e57f5eddac9477de515f26360473fe3'
     # The sha256 of the literal text of each decision, as its registrar published it in the comment (and as the text hashes to).
     PUBLISHED_TEXT_HASHES = {
@@ -3038,81 +3066,226 @@ class ApprovedOriginsTests(unittest.TestCase):
     def test_the_evidence_of_one_unit_is_not_the_evidence_of_the_other_and_a_release_of_another_unit_is_refused(self):
         def swapped(document):
             document['units']['dotnet10'], document['units']['nodejs22'] = document['units']['nodejs22'], document['units']['dotnet10']
-        for name, edit in (
-                ('the two entries swapped', swapped),
+        for name, edit, expected in (
+                ('the two entries swapped', swapped, {'dotnet10', 'nodejs22'}),
                 ('the real release of dotnet10 given to nodejs22',
-                 lambda d: d['units']['nodejs22'].update(real_release=d['units']['dotnet10']['real_release'], real_release_absent=None)),
+                 lambda d: d['units']['nodejs22'].update(real_release=d['units']['dotnet10']['real_release'], real_release_absent=None), {'nodejs22'}),
                 ('the members of the release are another unit', lambda d: d['units']['dotnet10']['real_release'].update(
-                    members={'python3-13': 'sha256:' + '1' * 64, 'python3-13-dev': 'sha256:' + '2' * 64})),
+                    members={'python3-13': 'sha256:' + '1' * 64, 'python3-13-dev': 'sha256:' + '2' * 64}), {'dotnet10'}),
                 ('the members are the unit alone', lambda d: d['units']['dotnet10']['real_release'].update(
-                    members={'dotnet10': d['units']['dotnet10']['real_release']['members']['dotnet10']})),
-                ('a member more', lambda d: d['units']['dotnet10']['real_release']['members'].update({'dotnet10-extra': 'sha256:' + '3' * 64})),
+                    members={'dotnet10': d['units']['dotnet10']['real_release']['members']['dotnet10']}), {'dotnet10'}),
+                ('a member more', lambda d: d['units']['dotnet10']['real_release']['members'].update({'dotnet10-extra': 'sha256:' + '3' * 64}),
+                 {'dotnet10'}),
                 ('a decision that names the other unit and is not D42', lambda d: d['units']['nodejs22']['decisions'].insert(
-                    0, d['units']['dotnet10']['decisions'][0])),
+                    0, d['units']['dotnet10']['decisions'][0]), {'nodejs22'}),
                 ('a decision of nodejs22 given to dotnet10', lambda d: d['units']['dotnet10']['decisions'].insert(
-                    0, d['units']['nodejs22']['decisions'][0]))):
+                    0, d['units']['nodejs22']['decisions'][0]), {'dotnet10'})):
             document = real_evidence()
             edit(document)
-            with self.subTest(name), self.assertRaises(schedule.Stop) as caught:
-                self.read_evidence(document)
-            self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
-        self.assertEqual(self.read_evidence(real_evidence())[0]['state'], 'OK')
-
+            with self.subTest(name):
+                self.assertEqual(self.held(document), expected)      # only the unit whose evidence is wrong: one route does not recuse the other
+        self.assertEqual(self.held(real_evidence()), set())
     def test_every_decision_of_the_evidence_names_its_unit_or_is_d42(self):
         for unit, entry in real_evidence()['units'].items():
             for decision in entry['decisions']:
                 self.assertTrue(decision['id'] == 'D42' or unit in decision['quote'], (unit, decision['id']))
 
-    def test_the_evidence_is_of_the_files_the_repository_pins_and_a_file_that_changed_is_a_hold(self):
+    def test_a_trust_anchor_that_changed_is_a_hold_of_its_unit_only(self):
         real = real_evidence()
-        pinned = [(unit, item) for unit, entry in real['units'].items() for item in entry['pinned']['files']]
-        self.assertEqual({unit: len(entry['pinned']['files']) for unit, entry in real['units'].items()}, {'dotnet10': 5, 'nodejs22': 7})
-        for unit, item in pinned:
-            data = (ROOT / item['path']).read_bytes()
-            self.assertEqual(hashlib.sha256(data).hexdigest(), item['sha256'], item['path'])                 # the real files are the pinned ones
-            for name, files in (('a byte appended', {item['path']: data + b'\n'}), ('absent', {item['path']: None}),
-                                ('empty', {item['path']: b''})):
-                with self.subTest(unit=unit, path=item['path'], change=name), self.assertRaises(schedule.Stop) as caught:
-                    self.read_evidence(files=files)
-                self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
-                self.assertIn(item['path'], caught.exception.data['reason'])
+        for unit, entry in real['units'].items():
+            self.assertTrue(entry['origin']['anchors'])
+            for anchor in entry['origin']['anchors']:
+                data = (ROOT / anchor['path']).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), anchor['sha256'], anchor['path'])      # the real files are the approved ones
+                for name, files in (('a byte appended', {anchor['path']: data + b'\n'}), ('absent', {anchor['path']: None}),
+                                    ('empty', {anchor['path']: b''})):
+                    with self.subTest(unit=unit, path=anchor['path'], change=name):
+                        self.assertEqual(self.held(files=files), {unit})
+        self.assertEqual({unit: sorted(a['role'] for a in entry['origin']['anchors']) for unit, entry in real['units'].items()},
+                         {'dotnet10': ['verifier'], 'nodejs22': ['keys', 'keys', 'keys', 'verifier', 'verifier', 'verifier']})
+    # -- a coherent change of pin passes (the mechanical update of the #218), an incoherent or adulterated one is a hold
+    def node_pin(self, version='22.99.0', **break_it):
+        """The files a coherent change of pin of nodejs22 writes (the recipe, and the PINS, the signed manifest and the signature file of
+        the new version), as {path: bytes}; ``break_it`` makes one of them incoherent."""
+        recipe_path, folder = 'pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/release/nodejs22'
+        old = (ROOT / recipe_path).read_text(encoding='utf-8')
+        new_version = break_it.pop('recipe_version', version)
+        x64, arm = break_it.pop('x64', 'a' * 64), break_it.pop('arm', 'b' * 64)
+        bin_x, bin_a = break_it.pop('bin_x', 'c' * 64), break_it.pop('bin_a', 'd' * 64)
+        recipe = re.sub(r'(?m)^  version: "[^"]+"$', f'  version: "{new_version}"', old)
+        sums = iter((x64, arm))
+        recipe = re.sub(r'(?m)^(      expected-sha256: )[0-9a-f]{64}$', lambda m: m[1] + next(sums), recipe)
+        recipe = re.sub(r'(x86_64\) expected=)[0-9a-f]{64}', lambda m: m[1] + bin_x, recipe)
+        recipe = re.sub(r'(aarch64\) expected=)[0-9a-f]{64}', lambda m: m[1] + bin_a, recipe)
+        signer = break_it.pop('signer', '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356')
+        pins = (f"version {break_it.pop('pins_version', version)}\nsigner {signer}\n"
+                f"tarball node-v{version}-linux-x64.tar.xz {break_it.pop('pins_x64', x64)}\n"
+                f"tarball node-v{version}-linux-arm64.tar.xz {arm}\nbinary x86_64 {bin_x}\nbinary aarch64 {break_it.pop('pins_bin_a', bin_a)}\n")
+        manifest = (f"{'e' * 64}  node-v{version}-aix-ppc64.tar.gz\n{break_it.pop('manifest_x64', x64)}  node-v{version}-linux-x64.tar.xz\n"
+                    f"{arm}  node-v{version}-linux-arm64.tar.xz\n")
+        files = {recipe_path: recipe.encode(), f'{folder}/v{version}/PINS': pins.encode(),
+                 f'{folder}/v{version}/SHASUMS256.txt': manifest.encode(), f'{folder}/v{version}/SHASUMS256.txt.sig': b'signature'}
+        for path in break_it.pop('drop', ()):
+            files[f'{folder}/v{version}/{path}'] = None
+        self.assertEqual(break_it, {})
+        return files
 
-    def test_a_pinned_path_with_two_dots_is_refused_by_its_shape_before_any_file_is_read(self):
+    def test_a_coherent_change_of_pin_of_nodejs22_passes_the_evidence_and_the_evaluator(self):
+        files = self.node_pin()
+        record, units = self.read_evidence(files=files)
+        self.assertEqual(record['units']['nodejs22']['versions'], {'image-base-nodejs-22': '22.99.0'})       # the new version, with no edit of the evidence
+        self.assertEqual(self.held(files=files), set())
+        base = schedule.facts._reader(ROOT)
+        local = ((lambda path: files[path] if path in files else base(path)), schedule.facts._lister(ROOT))
+        evaluated = evaluate(Sim(), UNITS, local=local)
+        self.assertEqual(evaluated['verdict']['decision'], 'STRUCTURAL_ONLY')
+        self.assertEqual(unit_of(evaluated, 'nodejs22')['code'], 'NO_BASELINE')
+        self.assertEqual(unit_of(evaluated, 'nodejs22')['route']['evidence']['pinned_versions'], {'image-base-nodejs-22': '22.99.0'})
+
+    def test_an_incoherent_change_of_pin_of_nodejs22_is_a_hold_of_that_unit_only(self):
+        for name, broken in (
+                ('the recipe moved and no pins of its version exist', dict(drop=('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'))),
+                ('the PINS name another version', dict(pins_version='22.99.1')),
+                ('the recipe version is not the folder of the pins', dict(recipe_version='22.99.1')),
+                ('the signer is not an approved one', dict(signer='A' * 40)),
+                ('a tarball hash of the PINS is not the recipe one', dict(pins_x64='f' * 64)),
+                ('a tarball hash of the signed manifest is not the recipe one', dict(manifest_x64='f' * 64)),
+                ('a binary hash of the PINS is not the recipe one', dict(pins_bin_a='f' * 64)),
+                ('the signature file of the manifest is absent', dict(drop=('SHASUMS256.txt.sig',))),
+                ('the signed manifest is absent', dict(drop=('SHASUMS256.txt',))),
+                ('the pins are absent', dict(drop=('PINS',)))):
+            with self.subTest(name):
+                self.assertEqual(self.held(files=self.node_pin(**broken)), {'nodejs22'})
+        files = self.node_pin()
+        files['pipeline/release/nodejs22/v22.99.0/SHASUMS256.txt.sig'] = b''
+        self.assertEqual(self.held(files=files), {'nodejs22'})                                   # an empty signature file
+        files['pipeline/release/nodejs22/v22.99.0/SHASUMS256.txt.sig'] = b'x' * (schedule.links.SIGNATURE_LIMIT + 1)
+        self.assertEqual(self.held(files=files), {'nodejs22'})
+        files = self.node_pin()
+        files['pipeline/release/nodejs22/v22.99.0/PINS'] += b'signer ' + b'5BE8A3F6C8A5C01D106C0AD820B1A390B168D356\n'
+        self.assertEqual(self.held(files=files), {'nodejs22'})                                   # a repeated line
+        record = evaluate(Sim(), UNITS, local=self.local_with(self.node_pin(signer='A' * 40)))
+        self.assertEqual({item['unit']: item['code'] for item in record['units'] if item['unit'] in ('dotnet10', 'nodejs22')},
+                         {'dotnet10': 'NO_BASELINE', 'nodejs22': 'ROUTE_ORIGIN_NO_EVIDENCE'})     # the other route stays approved
+        self.assertEqual(record['origins']['evidence']['state'], 'PARTIAL')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
+    def reason_of(self, files, unit):
+        return self.read_evidence(files=files)[0]['units'][unit].get('reason') or ''
+
+    def test_each_link_of_the_pins_is_told_by_its_own_reason(self):
+        folder, recipe_path = 'pipeline/release/nodejs22/v22.99.0', 'pipeline/melange/image-base-nodejs-22.yaml'
+
+        def edited(path, change):
+            files = self.node_pin()
+            files[path] = change(files[path].decode()).encode()
+            return files
+        cases = (
+            ('PINS is not of the version', self.node_pin(pins_version='22.99.1')),
+            ('PINS is absent', self.node_pin(recipe_version='22.99.1')),
+            ('approved one', self.node_pin(signer='A' * 40)),
+            ('tarball hash', self.node_pin(pins_x64='f' * 64)),
+            ('tarball hash', self.node_pin(manifest_x64='f' * 64)),
+            ('binary hash', self.node_pin(pins_bin_a='f' * 64)),
+            ('signature file', self.node_pin(drop=('SHASUMS256.txt.sig',))),
+            ('does not pin exactly', edited(recipe_path, lambda t: t.replace('  name: image-base-nodejs-22', '  name: image-base-nodejs-23', 1))),
+            ('official tarball', edited(recipe_path, lambda t: t.replace('expected-sha256:', 'expected-sha512:', 1))),
+            ('official tarball', edited(recipe_path, lambda t: t.replace('      uri: https://nodejs.org/dist', '      uri: https://example.com/dist', 1))),
+            ('both architectures', edited(recipe_path, lambda t: re.sub(r"(?s)  - if: \$\{\{build.arch\}\} == 'aarch64'\n    uses: fetch\n.*?\n\n", '', t, count=1))))
+        for expected, files in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.reason_of(files, 'nodejs22'))
+        record = evaluate(Sim(), UNITS, local=self.local_with(self.node_pin(signer='A' * 40)))
+        self.assertIn('approved one', unit_of(record, 'nodejs22')['data']['reason'])        # the unit says why it is refused
+        self.assertIn('approved one', record['origins']['evidence']['units']['nodejs22']['reason'])
+
+    def test_each_link_of_upstream_json_is_told_by_its_own_reason(self):
+        def edited(files, path, change):
+            files[path] = change(files[path].decode()).encode()
+            return files
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        recipe = 'pipeline/melange/dotnet10.melange.yaml'
+        extra = self.dotnet_pin()
+        document = json.loads(extra[upstream])
+        document['packages'].append(dict(document['packages'][0], package='factory-other'))
+        extra[upstream] = json.dumps(document).encode()
+        other_url = self.dotnet_pin()
+        document = json.loads(other_url[upstream])
+        document['packages'][0]['files'][0]['url'] = document['packages'][0]['files'][0]['url'].replace('/dotnet/aspnetcore/', '/dotnet/other/')
+        other_url[upstream] = json.dumps(document).encode()
+        host = self.dotnet_pin()                       # the recipe and upstream.json agree, on a host that is not official
+        host = edited(host, recipe, lambda t: t.replace('https://builds.dotnet.microsoft.com', 'https://example.com'))
+        document = json.loads(host[upstream])
+        for item in document['packages'][0]['files']:
+            item['url'] = item['url'].replace('https://builds.dotnet.microsoft.com', 'https://example.com')
+        host[upstream] = json.dumps(document).encode()
+        cases = (('URL and the SHA-512', self.dotnet_pin(recipe_sha={'factory-aspnet-10': '9' * 128})), ('URL and the SHA-512', other_url),
+                 ('URL and the SHA-512', host), ('does not pin', self.dotnet_pin(upstream_version={'factory-dotnet-10-sdk': '10.0.498'})),
+                 ('apko framework', self.dotnet_pin(framework={'factory-aspnet-10': '10.0.15'})), ('official host', self.dotnet_pin(host=True)),
+                 ('pins a package the unit does not have', extra))
+        for expected, files in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.reason_of(files, 'dotnet10'))
+
+    def test_an_anchor_path_with_two_dots_is_refused_by_its_shape_before_a_file_is_read(self):
         document = real_evidence()
-        document['units']['nodejs22']['pinned']['files'][1]['path'] = 'pipeline/release/a..b/x.yaml'
-        with self.assertRaises(schedule.Stop) as caught:
-            self.read_evidence(document)
-        self.assertIn('declared shape', caught.exception.data['reason'])         # the shape, not a file that is absent
+        document['units']['nodejs22']['origin']['anchors'][0]['path'] = 'pipeline/release/a..b/x.yaml'
+        record, _ = self.read_evidence(document)
+        self.assertIn('identity of the origin', record['units']['nodejs22']['reason'])         # the shape, not a file that is absent
 
-    def test_a_recipe_that_pins_another_version_than_the_one_registered_is_a_hold_even_if_its_hash_was_updated(self):
-        document = real_evidence()
-        item = next(item for item in document['units']['nodejs22']['pinned']['files'] if item['role'] == 'recipe')
-        recipe = (ROOT / item['path']).read_text(encoding='utf-8')
-        other = recipe.replace('version: "22.23.5"', 'version: "22.23.6"').encode('utf-8')
-        item['sha256'] = hashlib.sha256(other).hexdigest()               # the evidence follows the file, but not the version it registers
-        with self.assertRaises(schedule.Stop) as caught:
-            self.read_evidence(document, files={item['path']: other})
-        self.assertIn('version', caught.exception.data['reason'])
-        document['units']['nodejs22']['pinned']['versions'] = {'image-base-nodejs-22': '22.23.6'}      # and with the version registered too, it reads
-        self.assertEqual(self.read_evidence(document, files={item['path']: other})[0]['state'], 'OK')
-        for name, edit in (('a recipe of the unit is not pinned', lambda d: d['units']['dotnet10']['pinned']['files'].pop(1)),
-                           ('a recipe with a package of no declared unit', lambda d: d['units']['dotnet10']['pinned']['versions'].update(
-                               {'factory-other': '1.0.0'}))):
-            changed = real_evidence()
-            edit(changed)
-            with self.subTest(name), self.assertRaises(schedule.Stop):
-                self.read_evidence(changed)
+    def local_with(self, files):
+        base = schedule.facts._reader(ROOT)
+        return (lambda path: files[path] if path in files else base(path)), schedule.facts._lister(ROOT)
 
-    def test_a_declaration_that_gives_a_unit_other_packages_than_the_evidence_pins_is_a_hold(self):
+    def dotnet_pin(self, runtime='10.0.99', sdk='10.0.499', **break_it):
+        """The files a coherent change of pin of dotnet10 writes: both recipes, upstream.json and both apko frameworks."""
+        files, upstream = {}, json.loads((ROOT / 'pipeline/release/dotnet10/upstream.json').read_text(encoding='utf-8'))
+        for package, version, recipe_path, framework_path in (
+                ('factory-aspnet-10', runtime, 'pipeline/melange/dotnet10.melange.yaml', 'pipeline/frameworks/dotnet10.yaml'),
+                ('factory-dotnet-10-sdk', sdk, 'pipeline/melange/dotnet10-dev.melange.yaml', 'pipeline/frameworks/dotnet10-dev.yaml')):
+            old = (ROOT / recipe_path).read_text(encoding='utf-8')
+            shown = break_it.get('recipe_version', {}).get(package, version)
+            hashes = {'x86_64': ('1' if package.endswith('10') else '2') * 128, 'aarch64': ('3' if package.endswith('10') else '4') * 128}
+            sums = iter((break_it.get('recipe_sha', {}).get(package, hashes['x86_64']), hashes['aarch64']))   # upstream.json keeps the true one
+            recipe = re.sub(r'(?m)^  version: "[^"]+"$', f'  version: "{shown}"', old)
+            recipe = re.sub(r'(?m)^(      expected-sha512: )[0-9a-f]{128}$', lambda m: m[1] + next(sums), recipe)
+            files[recipe_path] = recipe.encode()
+            framework = (ROOT / framework_path).read_text(encoding='utf-8')
+            files[framework_path] = re.sub(rf'(    - {package}=)[0-9.]+-r0', lambda m: f"{m[1]}{break_it.get('framework', {}).get(package, version)}-r0", framework).encode()
+            entry = next(item for item in upstream['packages'] if item['package'] == package)
+            was = entry['version']
+            entry['version'] = break_it.get('upstream_version', {}).get(package, version)
+            for item in entry['files']:
+                item['sha512'] = hashes[item['arch']]
+                item['url'] = item['url'].replace(was, version)
+        if 'host' in break_it:
+            upstream['anchors'][0]['url'] = 'https://example.com/x'
+        files['pipeline/release/dotnet10/upstream.json'] = json.dumps(upstream).encode()
+        return files
+
+    def test_a_coherent_change_of_pin_of_dotnet10_passes_and_an_incoherent_one_is_a_hold_of_that_unit_only(self):
+        files = self.dotnet_pin()
+        record, _ = self.read_evidence(files=files)
+        self.assertEqual(record['units']['dotnet10']['versions'], {'factory-aspnet-10': '10.0.99', 'factory-dotnet-10-sdk': '10.0.499'})
+        self.assertEqual(self.held(files=files), set())
+        for name, broken in (('the SHA-512 of the recipe is not the one of upstream.json', dict(recipe_sha={'factory-aspnet-10': '9' * 128})),
+                             ('upstream.json pins another version than the recipe', dict(upstream_version={'factory-dotnet-10-sdk': '10.0.498'})),
+                             ('the recipe pins another version than upstream.json', dict(recipe_version={'factory-aspnet-10': '10.0.98'})),
+                             ('the apko framework pins the old version', dict(framework={'factory-aspnet-10': '10.0.15'})),
+                             ('an anchor of upstream.json is not on an official host', dict(host=True))):
+            with self.subTest(name):
+                self.assertEqual(self.held(files=self.dotnet_pin(**broken)), {'dotnet10'})
+        record = evaluate(Sim(), UNITS, local=self.local_with(files))
+        self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
+    def test_a_declaration_that_gives_a_unit_other_packages_than_the_origin_names_is_a_hold_of_that_unit(self):
         packages = dict(REAL_ORIGIN_PACKAGES, nodejs22=frozenset({'image-base-nodejs-22', 'image-base-nodejs-24'}))
-        with self.assertRaises(schedule.Stop):
-            self.read_evidence(packages=packages)
-
+        self.assertEqual(self.held(packages=packages), {'nodejs22'})
+        self.assertEqual(self.held(packages=dict(REAL_ORIGIN_PACKAGES, dotnet10=frozenset({'factory-aspnet-10'}))), {'dotnet10'})
     def test_the_record_says_what_the_evaluator_checks_and_what_it_does_not_and_the_d46_limit(self):
         record = evaluate(Sim(), UNITS)
         evidence = record['origins']['evidence']
-        self.assertEqual(evidence['state'], 'OK')
-        self.assertTrue(any('sha256 of every pinned file' in line for line in evidence['proves']))
+        self.assertEqual(evidence['state'], 'FORM_AND_LOCAL_LINKS')
+        self.assertTrue(any('consistency, derived from the checkout with no literal hash' in line for line in evidence['proves']))
         for named in ('OpenPGP signature of the vendor manifest', 'the vendor, live', 'text of the decisions', 'D46'):
             self.assertTrue(any(named in line for line in evidence['does_not_prove']), named)
         joined = ' '.join(record['not_verified'])
@@ -3131,17 +3304,18 @@ class ApprovedOriginsTests(unittest.TestCase):
 
     def test_a_file_the_checkout_cannot_read_is_told_by_its_type_and_the_evaluation_goes_on(self):
         base = schedule.facts._reader(ROOT)
-        pinned = real_evidence()['units']['nodejs22']['pinned']['files'][1]['path']
+        pins = 'pipeline/release/nodejs22/v' + re.search(r'(?m)^  version: "([^"]+)"$', (ROOT / 'pipeline/melange/image-base-nodejs-22.yaml').read_text(
+            encoding='utf-8'))[1] + '/PINS'
 
         def read(path):
-            if path == pinned:
+            if path == pins:
                 raise OSError('cannot read')
             return base(path)
         record = evaluate(Sim(), UNITS, local=(read, schedule.facts._lister(ROOT)))
-        self.assertEqual((record['origins']['evidence']['code'], record['origins']['evidence']['reason']), ('ORIGINS_EVIDENCE_NOT_READ', 'OSError'))
+        self.assertEqual({unit: (state['state'], state.get('reason')) for unit, state in record['origins']['evidence']['units'].items()},
+                         {'dotnet10': ('FORM_AND_LOCAL_LINKS', None), 'nodejs22': ('HOLD', 'OSError')})
         self.assertNotIn('stop', record['gates'])
-        self.assertEqual(unit_of(record, 'nodejs22')['code'], 'ROUTE_ORIGIN_NO_EVIDENCE')
-
+        self.assertEqual((unit_of(record, 'nodejs22')['code'], unit_of(record, 'dotnet10')['code']), ('ROUTE_ORIGIN_NO_EVIDENCE', 'NO_BASELINE'))
     def test_a_route_unit_missing_from_the_evidence_is_refused_by_the_gate_of_the_unit(self):
         ev = evaluation(Sim(), ('nodejs22',))
         ev.catalog = list(CATALOG)
@@ -3175,7 +3349,7 @@ class ApprovedOriginsTests(unittest.TestCase):
     def test_a_wolfi_entry_of_the_declaration_asks_for_no_evidence(self):
         origins = dict(REAL_ORIGINS, **{'python3-13': ('wolfi', frozenset())})
         record = evaluate(Sim(), UNITS, origins=origins, origins_sha256=REAL_ORIGINS_SHA)
-        self.assertEqual(record['origins']['evidence']['state'], 'OK')
+        self.assertEqual(record['origins']['evidence']['state'], 'FORM_AND_LOCAL_LINKS')
         self.assertEqual(sorted(record['origins']['declaration']['units']), ['dotnet10', 'nodejs22', 'python3-13'])
         self.assertEqual(unit_of(record, 'python3-13')['decision'], 'NO_CHANGE')
         self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
@@ -3197,7 +3371,7 @@ class ApprovedOriginsTests(unittest.TestCase):
         self.assertEqual(record['origins']['declaration']['units']['nodejs22'],
                          {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']})
         self.assertEqual((record['origins']['evidence']['state'], record['origins']['evidence']['declaration_sha256']),
-                         ('OK', REAL_ORIGINS_SHA))
+                         ('FORM_AND_LOCAL_LINKS', REAL_ORIGINS_SHA))
         route_rows = {item['unit']: item['route'] for item in record['units'] if item['route']['origin'] != 'wolfi'}
         self.assertEqual(sorted(route_rows), ['dotnet10', 'nodejs22'])
         self.assertEqual(route_rows['dotnet10']['evidence']['real_release']['release'], 'r45119998752-a1')
@@ -3267,7 +3441,7 @@ class ApprovedOriginsTests(unittest.TestCase):
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
         self.assertEqual((code, record['trigger']['event'], record['verdict']['decision']), (0, 'schedule', 'STRUCTURAL_ONLY'))
         self.assertEqual(record['origins']['declaration']['sha256'], REAL_ORIGINS_SHA)
-        self.assertEqual(record['origins']['evidence']['state'], 'OK')
+        self.assertEqual(record['origins']['evidence']['state'], 'FORM_AND_LOCAL_LINKS')
 
     def test_the_lock_of_the_schedule_names_the_one_path_and_the_workflow_passes_it(self):
         workflow = (ROOT / '.github/workflows/cycle-schedule.yml').read_text(encoding='utf-8')

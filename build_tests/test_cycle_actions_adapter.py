@@ -1466,10 +1466,34 @@ class ClassifyTests(unittest.TestCase):
     def test_a_failure_before_the_writer_left_the_destination_untouched(self):
         real = [job(130744554966, 'Build and scan the unit', conclusion='failure'),
                 job(130745469165, PUBLISH_JOB, conclusion='skipped', steps=0)]
-        for jobs in (real, real[:1], [real[0], job(3, PUBLISH_JOB, conclusion='cancelled', steps=0)]):
+        for jobs in (real, [real[0], job(3, PUBLISH_JOB, conclusion='cancelled', steps=0)]):
             verdict = self.classify('failure', jobs)
             self.assertEqual((verdict['outcome'], verdict['destination_effect']),
                              ('FAILURE_WITHOUT_WRITER', 'NONE_BY_THIS_ATTEMPT'))
+
+    def test_a_writer_job_that_is_not_in_the_listing_proves_nothing_and_the_effect_is_unknown(self):
+        # #235 review: the absence of the writer job used to read as "it did not run" and the stage was dispatched again
+        real = [job(130744554966, 'Build and scan the unit', conclusion='failure')]
+        verdict = self.classify('failure', real)
+        self.assertEqual((verdict['outcome'], verdict['destination_effect'], verdict['writers']),
+                         ('FAILURE_EFFECT_UNKNOWN', 'UNKNOWN_READ_THE_DESTINATION', {PUBLISH_JOB: 'NOT_LISTED'}))
+        self.assertEqual(self.classify('failure', [])['destination_effect'], 'UNKNOWN_READ_THE_DESTINATION')
+        other = [real[0], job(3, 'Publish the unit by digest to DEV ECR (renamed)', conclusion='skipped', steps=0)]
+        self.assertEqual(self.classify('failure', other)['destination_effect'], 'UNKNOWN_READ_THE_DESTINATION')
+
+    def test_a_writer_job_that_did_not_begin_is_proven_by_skipped_or_by_having_no_start_time(self):
+        build = job(130744554966, 'Build and scan the unit', conclusion='failure')
+        cases = (
+            ('skipped', dict(conclusion='skipped'), 'NONE_BY_THIS_ATTEMPT'),
+            ('no start time, said as null', dict(conclusion='cancelled', started_at=None, steps=2), 'NONE_BY_THIS_ATTEMPT'),
+            ('a start time', dict(conclusion='cancelled', started_at='2026-11-14T21:36:01Z', steps=2), 'UNKNOWN_READ_THE_DESTINATION'),
+            ('start time not said at all', dict(conclusion='failure', steps=2), 'UNKNOWN_READ_THE_DESTINATION'),
+        )
+        for name, over, effect in cases:
+            with self.subTest(case=name):
+                extra = {key: over.pop(key) for key in ('started_at',) if key in over}
+                writer = dict(job(3, PUBLISH_JOB, **over), **extra)
+                self.assertEqual(self.classify('failure', [build, writer])['destination_effect'], effect)
 
     def test_a_red_writer_job_leaves_the_effect_unknown(self):
         for conclusion, steps in (('failure', 22), ('cancelled', 4), ('timed_out', 9), (None, 1)):
