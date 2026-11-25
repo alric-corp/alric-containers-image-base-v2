@@ -314,6 +314,94 @@ class CoverageRetentionTests(unittest.TestCase):
                                      {'ada': '2.9.2'} if inventory is None else inventory,
                                      self.binding(arch) if binding is None else binding)
 
+    def candidate_subjects(self, version='1.2.4'):
+        """The evidence of a candidate version enters before its PINS: one more subject per architecture, for other bytes."""
+        document = copy.deepcopy(self.document)
+        other = {arch: coverage_elf(arch, {'candidate_only_function': b'\x90\x90\x90\x90'}) for arch in ('amd64', 'arm64')}
+        for arch in ('amd64', 'arm64'):
+            subject = copy.deepcopy(next(x for x in document['subjects'] if x['architecture'] == arch))
+            subject.update(node_sha256=gate.sha(other[arch]), version=version)
+            document['subjects'].append(subject)
+        return document, other
+
+    def test_the_subject_is_chosen_by_the_exact_hash_of_the_executable_it_measures(self):
+        document, other = self.candidate_subjects()
+        context = self.load(document)
+        self.assertEqual(len(context['subjects']), 4)
+        for arch in ('amd64', 'arm64'):
+            for binary in (self.binaries[arch], other[arch]):
+                with self.subTest(architecture=arch, node_sha256=gate.sha(binary)):
+                    assessment = self.subject(context, arch, binary=binary)
+                    self.assertEqual(assessment['node_sha256'], gate.sha(binary))
+                    self.assertEqual(assessment['architecture'], arch)
+
+    def test_an_executable_no_subject_names_is_refused_whatever_else_matches(self):
+        document, other = self.candidate_subjects()
+        context = self.load(document)
+        for arch in ('amd64', 'arm64'):
+            stranger = coverage_elf(arch, {'another_function': b'\x90\x90\x90\x90\x90'})
+            with self.subTest(architecture=arch):
+                with self.assertRaisesRegex(ValueError, 'nenhum sujeito'):
+                    self.subject(context, arch, binary=stranger)
+        # the subject of the other architecture, or of the other version, is never a substitute
+        with self.assertRaisesRegex(ValueError, 'nenhum sujeito'):
+            self.subject(context, 'amd64', binary=self.binaries['arm64'])
+        with self.assertRaisesRegex(ValueError, 'nenhum sujeito'):
+            gate.coverage_subject({'subjects': {}}, self.binaries['arm64'], 'arm64', {'ada': '2.9.2'}, self.binding('arm64'))
+
+    def test_the_inventory_of_the_chosen_subject_is_still_checked(self):
+        document, other = self.candidate_subjects()
+        context = self.load(document)
+        with self.assertRaisesRegex(ValueError, 'inventário'):
+            self.subject(context, 'arm64', binary=other['arm64'], inventory={'ada': '9.9.9'})
+
+    def test_an_assessment_needs_a_subject_for_each_architecture_and_a_bounded_list(self):
+        document, _ = self.candidate_subjects()
+        only_amd64 = copy.deepcopy(document)
+        only_amd64['subjects'] = [x for x in document['subjects'] if x['architecture'] == 'amd64']
+        too_few = copy.deepcopy(document)
+        too_few['subjects'] = too_few['subjects'][:1]
+        too_many = copy.deepcopy(document)
+        extra = copy.deepcopy(document['subjects'][0])
+        too_many['subjects'] = document['subjects'] + [dict(copy.deepcopy(extra), node_sha256=gate.sha(bytes([i]))) for i in range(gate.MAX_SUBJECTS)]
+        for name, doc in (('one architecture only', only_amd64), ('one subject', too_few), ('over the limit', too_many)):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    self.load(doc)
+        for bad in (None, {}, 'x'):
+            with self.subTest(subjects=bad):
+                doc = copy.deepcopy(document)
+                doc['subjects'] = bad
+                with self.assertRaises(ValueError):
+                    self.load(doc)
+
+    def test_a_subject_with_a_repeated_architecture_and_executable_is_refused(self):
+        document, _ = self.candidate_subjects()
+        document['subjects'].append(copy.deepcopy(document['subjects'][0]))
+        with self.assertRaisesRegex(ValueError, 'duplicado'):
+            self.load(document)
+
+    def test_a_subject_without_an_exact_hash_or_with_a_malformed_version_is_refused(self):
+        for key, value in (('node_sha256', None), ('node_sha256', 'abc'), ('node_sha256', 'A' * 64), ('node_sha256', 7),
+                           ('version', '1.2'), ('version', 'v1.2.4'), ('version', 124), ('version', '1.2.4-rc1'), ('version', ''),
+                           ('architecture', 'riscv64'), ('elf_machine', 3), ('unknown_key', 1)):
+            with self.subTest(key=key, value=value):
+                document, _ = self.candidate_subjects()
+                document['subjects'][-1][key] = value
+                with self.assertRaises(ValueError):
+                    self.load(document)
+
+    def test_a_subject_without_a_version_is_still_accepted_for_the_current_assessment(self):
+        context = self.load()
+        self.assertEqual(sorted(a for a, _ in context['subjects']), ['amd64', 'arm64'])
+
+    def test_the_assessment_the_gate_used_is_the_one_the_binding_names(self):
+        """Selecting by hash must not detach the verdict from the assessment bytes and the OCI binding it reports."""
+        document, other = self.candidate_subjects()
+        context = self.load(document)
+        assessment = self.subject(context, 'amd64', binary=other['amd64'], binding=self.binding('amd64', marker='e'))
+        self.assertEqual((assessment['assessment_sha256'], assessment['binding']['index_digest']), (context['sha256'], 'sha256:' + 'e' * 64))
+
     def test_primary_source_facts_close_small_fixture_and_bind_four_new_images(self):
         context = self.load()
         images = {}
@@ -330,7 +418,7 @@ class CoverageRetentionTests(unittest.TestCase):
         self.assertEqual(gate.verdict(images, {'result': 'CURRENT'}, decision), 'PASS')
         changed_binding = self.binding('arm64', marker='d')
         self.assertEqual(self.subject(context, binding=changed_binding)['binding'], changed_binding)
-        self.assertEqual(context['subjects']['arm64']['node_sha256'], gate.sha(self.binaries['arm64']))
+        self.assertEqual(context['subjects'][('arm64', gate.sha(self.binaries['arm64']))]['node_sha256'], gate.sha(self.binaries['arm64']))
 
     def test_absent_or_unresolved_coverage_cannot_pass_even_with_zero_matches_current(self):
         images = {'nodejs22': [{'result': 'PASS_ANALYSIS'}]}
@@ -535,7 +623,7 @@ class CoverageRetentionTests(unittest.TestCase):
         for arch in ('amd64', 'arm64'):
             with self.subTest(architecture=arch):
                 assessment = gate.coverage_subject(context, binaries[arch], arch,
-                                                    context['subjects'][arch]['inventory'], self.binding(arch))
+                                                    context['subjects'][(arch, gate.sha(binaries[arch]))]['inventory'], self.binding(arch))
                 self.assertEqual(assessment['result'], 'INCONCLUSIVE', assessment)
                 self.assertEqual(assessment['policy']['result'], 'REJECT')
                 findings = assessment['manual_findings']
@@ -563,7 +651,7 @@ class CoverageRetentionTests(unittest.TestCase):
                 context = self.load(document)
                 for arch in ('amd64', 'arm64'):
                     with self.assertRaises(ValueError):
-                        gate.coverage_subject(context, binaries[arch], arch, context['subjects'][arch]['inventory'], self.binding(arch))
+                        gate.coverage_subject(context, binaries[arch], arch, context['subjects'][(arch, gate.sha(binaries[arch]))]['inventory'], self.binding(arch))
 
     def test_revision_verification_and_parser_use_the_same_captured_bytes(self):
         repository = self.folder / 'snapshot-git'
