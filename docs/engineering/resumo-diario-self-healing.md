@@ -84,6 +84,15 @@ a defesa é o campo de edição do comentário (rejeitado) e a leitura humana do
   unidade; os campos novos da D21-R1 (fonte, instante verificável, estado da janela) são ignorados até existirem, e quando
   existirem com valor desconhecido o tratamento é o mesmo. Estrutura quebrada (o documento não é objeto, instante inválido) é
   recusada e vira `DETECCAO_RECUSADA`, com a contagem retida.
+- **Severidade e regra do gatilho (contrato do `tools/wolfi_monitor/DETECTOR.md`, seção 3).** A `severidade` do achado é a do feed
+  e é informativa: **`null` em todo achado de subpacote que veio do secdb da origem**; a política lê `severidade_politica`
+  (`CRITICAL|HIGH|MEDIUM|LOW` ou `INDETERMINADA`). `null` é "não informada", não desconhecida: **desconhecido é só um valor não nulo fora do
+  vocabulário do seu campo** (`severidade`, `severidade_politica`, `categoria_severidade`: `GRAVE|LEVE|INDETERMINADA`). A ação do achado vem do
+  detector como está; o resumo não lê a severidade para decidir a contagem. O gatilho `imediata` (CRITICAL ou HIGH, e receita removida) **não tem
+  janela de 72 h**: está vencido desde o início (`ACAO_IMEDIATA_VENCIDA`, célula "imediato desde <início>"; sem início ou com o estado
+  indeterminado pelo detector, `ACAO_IMEDIATA_INDETERMINADA`); `72h` segue como era. Tipo errado (`acoes`, `fornecedor`, `receitas`, `regra`,
+  `esquema` booleano) é `InvalidInput`. Os testes usam a forma **real** da saída do detector de 25/11 (fixture aparada, valores reais, SHA-256 da
+  saída inteira no docstring).
 - **Falhas da cadeia.** Os runs de `cycle-dev.yml` com `failure` ou `timed_out` nas últimas 24 h; uma falha por unidade do título
   do run. Listagem que pode não alcançar o início da janela (página cheia toda dentro dela) é `LISTAGEM_INCOMPLETA`, nunca "sem
   falha". Não cobre: gate rodado à mão fora de um ciclo; o estágio dentro do registro do ciclo (só "a cadeia parou" é lido).
