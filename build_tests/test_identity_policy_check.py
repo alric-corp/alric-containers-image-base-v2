@@ -1214,6 +1214,54 @@ class ProtectedGateRules(unittest.TestCase):
         matrix, base, texts = self.tree(text, pinned=text)
         self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])
 
+    # An `on` the line reader cannot read (P2 of the second review of 289): the same pwn request, four valid YAML forms.
+    HIDDEN_ON = {
+        'space before the colon': ('on:\n', 'on :\n'),
+        'flow list on the next line': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'on:\n  [pull_request_target]\n'),
+        'flow map on the next line': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'on:\n  {pull_request_target: {branches: [develop]}}\n'),
+        'alias': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'x-events: &events [pull_request_target]\non: *events\n'),
+    }
+    PWN = ('  contents: read\n', '  contents: write\n')
+
+    def hidden(self, how):
+        old, new = self.HIDDEN_ON[how]
+        text = self.GATE.replace(old, new)
+        self.assertNotEqual(text, self.GATE, how)
+        return text
+
+    def test_the_pin_is_checked_whatever_the_line_reader_saw_of_the_triggers(self):
+        # (a) the digest is checked for every workflow the base names: the pwn request in a hidden `on` is another content
+        for how in self.HIDDEN_ON:
+            text = self.hidden(how).replace(*self.PWN)
+            matrix, base, texts = self.tree(text, pinned=self.GATE)
+            matrix['workflows'][-1]['triggers'] = []
+            self.assertNotIn('pull_request_target', ipc.scan_workflow(text)['triggers'], how)       # the reader does not see it
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the content'), how)
+
+    def test_an_on_with_no_readable_trigger_is_refused_in_every_workflow(self):
+        # (b) fail closed: zero triggers (or an alias) is a violation, even when the matrix declares zero and the
+        # content is the pinned one, and for a workflow that is not the gate
+        for how in self.HIDDEN_ON:
+            text = self.hidden(how)
+            matrix, base, texts = self.tree(text, pinned=text)
+            matrix['workflows'][-1]['triggers'] = []
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the triggers (on) cannot be read'), how)
+            matrix, base, texts = self.tree(pin=False)
+            texts['hidden.yml'] = text
+            matrix['workflows'].append({'file': 'hidden.yml', 'function': 'identity_gate', 'triggers': [], 'id_token': False,
+                                        'assumes_role': False})
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 hidden.yml: the triggers (on) cannot be read'), how)
+
+    def test_the_readable_forms_of_on_are_not_refused_and_the_real_workflows_have_triggers(self):
+        for text, expected in (('on: push\n', ['push']), ('on: [push, pull_request]\n', ['pull_request', 'push']),
+                               ('on:\n  push:\n  workflow_dispatch:\n', ['push', 'workflow_dispatch']),
+                               ('on:\n  - push\n', ['push']), ('"on":\n  schedule:\n', ['schedule'])):
+            scanned = ipc.scan_workflow(f'name: x\n{text}jobs: {{}}\n')
+            self.assertEqual((scanned['triggers'], ipc.on_unreadable(f'name: x\n{text}')), (expected, False), text)
+        for name, body in WORKFLOWS.items():
+            scanned = ipc.scan_workflow(body)
+            self.assertTrue(scanned['triggers'] and not ipc.on_unreadable(body), name)
+
     def test_pull_request_target_without_a_workflow_on_disk_but_in_the_matrix(self):
         matrix, base, texts = self.tree(pin=False)
         del texts['identity-gate.yml']
@@ -1243,6 +1291,26 @@ class BaseMatrixOption(unittest.TestCase):
             self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'missing.json')]), 2)
             base_file.write_text('{', encoding='utf-8')
             self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 2)
+
+    def test_the_cli_prints_the_inert_first_step_and_still_exits_zero(self):
+        # P3 of the reviews of 289: the CI prints one INFO per addition the candidate makes to the pin; nothing tested the print.
+        with tempfile.TemporaryDirectory() as scratch:
+            root, base_file = Path(scratch) / 'pr', Path(scratch) / 'base.json'
+            base_file.write_text(json.dumps(MATRIX), encoding='utf-8')
+            added = mutant()
+            added['rules']['pull_request_target_allowed'] = {'identity-gate.yml': ['a' * 64]}
+            self.tree(root, added)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = ipc.main(['--repo-root', str(root), '--base-matrix', str(base_file)])
+            self.assertEqual(code, 0)
+            self.assertIn('INFO inert first step: rules.pull_request_target_allowed identity-gate.yml', out.getvalue())
+            self.assertIn('inert until the base has it', out.getvalue())
+            clean = io.StringIO()
+            self.tree(root, MATRIX)
+            with contextlib.redirect_stdout(clean), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ipc.main(['--repo-root', str(root), '--base-matrix', str(base_file)]), 0)
+            self.assertNotIn('INFO inert first step', clean.getvalue())
 
     def test_base_ref_and_base_matrix_are_exclusive(self):
         # With a ref that EXISTS: without the exclusivity the check would run and pass (exit 0), so exit 2 proves it.
