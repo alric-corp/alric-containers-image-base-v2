@@ -1176,7 +1176,10 @@ def observe_run(reader, repository, run_id, attempt, expect=None):
                 out['refusals'].append(refusal('mixed_origin', f"job {job['id']} is of another origin"))
             out['jobs'].append({'id': job['id'], 'name': job.get('name'), 'status': job.get('status'),
                                 'conclusion': job.get('conclusion'),
-                                'steps': len(job['steps']) if isinstance(job.get('steps'), list) else 0})
+                                'steps': len(job['steps']) if isinstance(job.get('steps'), list) else 0,
+                                # whether the job began: True with a start time, False when the answer says it has
+                                # none (``started_at`` null), None when the answer does not say (the key is absent)
+                                'started': (job['started_at'] is not None) if 'started_at' in job else None})
 
     state, artifacts = _listing(reader, f'{base}/artifacts', {}, 'artifacts')
     out['read']['artifacts'] = state
@@ -1211,9 +1214,12 @@ def classify(observation, writer_jobs):
     """What an observed attempt allows one to say about the destination. It never says "repeat".
 
     `writer_jobs` are the names of the jobs of the workflow that write to the destination. A red
-    run is not proof that nothing was written: a partial promotion ends with a failed job. Only a
-    writer job that did not run (absent, skipped, or cancelled before its first step) leaves the
-    destination untouched by this attempt.
+    run is not proof that nothing was written: a partial promotion ends with a failed job. The effect
+    is NONE only on positive proof, from a listing of the jobs that was read to its end (an unread
+    one makes the whole observation UNKNOWN) in which every writer job IS listed and did not begin:
+    ``skipped``, cancelled before its first step, or with no start time. A writer job that is not in
+    the listing proves nothing (a name that changed, a job that was never planned), so its effect is
+    UNKNOWN, not NONE.
     """
     if observation['state'] != 'COMPLETED':
         return {'outcome': observation['state'], 'writers': {}, 'destination_effect': 'UNKNOWN'}
@@ -1221,7 +1227,9 @@ def classify(observation, writer_jobs):
     writers = {}
     for name in sorted(writer_jobs):
         job = by_name.get(name)
-        if job is None or job['conclusion'] == 'skipped' \
+        if job is None:
+            writers[name] = 'NOT_LISTED'
+        elif job['conclusion'] == 'skipped' or job.get('started') is False \
                 or (job['conclusion'] == 'cancelled' and job['steps'] == 0):
             writers[name] = 'NOT_RUN'
         elif job['status'] == 'completed' and job['conclusion'] == 'success':

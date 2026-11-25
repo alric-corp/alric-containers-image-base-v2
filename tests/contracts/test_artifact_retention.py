@@ -192,6 +192,7 @@ class PolicyTests(unittest.TestCase):
         # #186: cycle observation adds one RD-09 evidence artifact; OCI handoff stays one day.
         # #218: mechanical-update.yml adds one RD-09 artifact, the decision.
         # #210 (D8): the consumer smoke adds two, the report of each platform and the summary of the run.
+        # #207 (Prova A): the read-only proof adds one, its sanitized report.
         # #219 (D20, D51): the approval by policy adds one, its sanitized reports.
         # #219 (slice 1b-2): the approval given by a person is retired, and its reports with it.
         # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.

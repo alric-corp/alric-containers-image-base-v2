@@ -440,12 +440,17 @@ class S3RecordsNotGranted(unittest.TestCase):
 
     def test_the_lifecycle_read_is_declared_as_a_gap_and_not_granted(self):
         line = function(MATRIX, 's3_records_preflight_read')
-        self.assertEqual(line['not_granted'], ['s3:GetBucketLifecycleConfiguration@P-1'])
-        self.assertNotIn('s3:GetBucketLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+        # The IAM action of the API GetBucketLifecycleConfiguration is s3:GetLifecycleConfiguration (the Service
+        # Authorization Reference maps the operation to it); s3:GetBucketLifecycleConfiguration is not an IAM action.
+        self.assertEqual(line['not_granted'], ['s3:GetLifecycleConfiguration@P-1'])
+        self.assertNotIn('s3:GetLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+        self.assertNotIn('s3:GetBucketLifecycleConfiguration', json.dumps(
+            [item['actions'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']]))
         gaps = {item['id']: item for item in MATRIX['gaps']}
         self.assertEqual(gaps['G-6']['env'], 'DEV')
-        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetBucketLifecycleConfiguration@P-1'])
-        self.assertIn('PENDENTE', gaps['G-6']['adjustment'])
+        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetLifecycleConfiguration@P-1'])
+        self.assertIn('D59', gaps['G-6']['adjustment'])
+        self.assertIn('Owner', gaps['G-6']['adjustment'])
         self.assertEqual(gaps['G-7']['env'], 'HOM')
 
     def test_gap_removed_while_the_line_declares_it(self):
@@ -460,7 +465,7 @@ class S3RecordsNotGranted(unittest.TestCase):
 
     def test_declared_as_not_granted_but_the_class_grants_it(self):
         matrix = mutant()
-        klass(matrix, 'P-1')['actions'].append('s3:GetBucketLifecycleConfiguration')
+        klass(matrix, 'P-1')['actions'].append('s3:GetLifecycleConfiguration')
         self.assertTrue(any(item.startswith('V-9') and 'class grants it' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_a_write_cannot_be_declared_as_not_granted(self):
@@ -517,6 +522,8 @@ class TrustAndRuleMutants(unittest.TestCase):
         matrix = mutant()
         matrix['risks'] = []
         matrix['role']['trust']['distinguishes_workflow'] = True
+        self.assertIn('V-7', ids(ipc.verify(matrix, MATRIX)))  # the HOM role still does not tell them apart
+        matrix['role_hom']['trust']['distinguishes_workflow'] = True
         self.assertNotIn('V-7', ids(ipc.verify(matrix, MATRIX)))
 
     def test_candidate_removes_a_forbidden_action_from_the_rules(self):
@@ -565,6 +572,642 @@ class TrustAndRuleMutants(unittest.TestCase):
             weak['rules']['untrusted_triggers'].remove('push')
             (repo / ipc.MATRIX).write_text(json.dumps(weak), encoding='utf-8')
             self.assertEqual(run(['--repo-root', str(repo), '--base-ref', 'base']), 1)
+
+
+# ---------------------------------------------------------------------------------------------------
+# #234, D59: binding of workflows to the matrix (V-11), the HOM role block of D57 (V-12), the effective
+# permissions (E-1 to E-4) and the rules judged against the base.
+
+def hom(matrix, name):
+    return next(item for item in matrix['role_hom']['classes'] if item['id'] == name)
+
+
+READ_BACK_PROOF = {'issue_comment': 7100000001, 'policy_sha256': 'a' * 64, 'trust_sha256': 'b' * 64}
+
+
+def messages(findings, rule):
+    return [item for item in findings if item.startswith(rule)]
+
+
+class BindingV11(unittest.TestCase):
+    def run_verify(self, matrix=None, texts=None, actions=None):
+        return ipc.verify(matrix or mutant(), MATRIX, dict(WORKFLOWS) if texts is None else texts, actions)
+
+    def test_the_real_tree_is_closed(self):
+        self.assertEqual(messages(self.run_verify(), 'V-11'), [])
+
+    def test_retry_remediate_is_carried_by_promote_dev_which_covers_its_needs(self):
+        line = function(MATRIX, 'retry_remediate')
+        self.assertEqual(line['carried_by'], ['promote-dev.yml'])
+        self.assertEqual(line['workflows'], [])
+
+    def test_function_that_needs_the_role_with_no_workflow_carrier_or_consumer(self):
+        matrix = mutant()
+        del function(matrix, 'retry_remediate')['carried_by']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: needs the role and has no workflow'))
+
+    def test_carrier_that_is_not_a_workflow_of_the_matrix(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['nao-existe.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier nao-existe.yml'))
+
+    def test_carrier_that_does_not_assume_the_role(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['ci.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier ci.yml is not a workflow'))
+
+    def test_carrier_that_does_not_cover_the_needs_of_the_function(self):
+        matrix = mutant()
+        function(matrix, 'retry_remediate')['carried_by'] = ['inspect-dev.yml']  # a reader: no PutImage, no PutObject
+        found = messages(self.run_verify(matrix), 'V-11 retry_remediate: carrier inspect-dev.yml does not cover')
+        self.assertTrue(any('s3:PutObject@P-3' in item for item in found))
+
+    def test_function_whose_workflows_none_assumes_the_role(self):
+        matrix = mutant()
+        entry = next(item for item in matrix['workflows'] if item['file'] == 'sign-dev.yml')
+        entry['assumes_role'] = False
+        found = self.run_verify(matrix)
+        self.assertTrue(messages(found, 'V-11 sign: needs the role but none of its workflows assumes it'))
+
+    def test_carried_by_on_a_function_that_needs_nothing(self):
+        matrix = mutant()
+        function(matrix, 'planning')['carried_by'] = ['promote-dev.yml']
+        self.assertTrue(messages(self.run_verify(matrix), 'V-11 planning: carried_by'))
+
+    def test_the_s3_records_line_is_allowed_without_a_workflow_by_its_consumer(self):
+        matrix = mutant()
+        self.assertEqual(function(matrix, 's3_records_preflight_read')['workflows'], [])
+        self.assertEqual(messages(self.run_verify(matrix), 'V-11 s3_records'), [])
+
+    def test_scan_local_reuse_sees_local_actions_not_reusable_workflows_nor_comments(self):
+        self.assertTrue(ipc.scan_local_reuse('      - uses: ./.github/actions/x\n'))
+        self.assertTrue(ipc.scan_local_reuse("      - uses: './local/action'\n"))
+        self.assertTrue(ipc.scan_local_reuse('  a: { uses: ./.github/actions/x }\n'))
+        self.assertFalse(ipc.scan_local_reuse('      - uses: ./.github/workflows/x.yml\n'))
+        self.assertFalse(ipc.scan_local_reuse('      # uses: ./.github/actions/x\n'))
+        self.assertFalse(ipc.scan_local_reuse('      - uses: actions/checkout@v4\n'))
+
+    def test_local_action_in_a_workflow_declared_without_the_role(self):
+        texts = dict(WORKFLOWS)
+        texts['ci.yml'] += '      - uses: ./.github/actions/deploy\n'
+        self.assertTrue(messages(self.run_verify(texts=texts), 'V-11 ci.yml: uses a local action'))
+
+    def test_local_action_in_a_workflow_declared_with_the_role_is_not_this_rule(self):
+        texts = dict(WORKFLOWS)
+        texts['sign-dev.yml'] += '      - uses: ./.github/actions/deploy\n'
+        self.assertEqual(messages(self.run_verify(texts=texts), 'V-11 sign-dev.yml'), [])
+
+    def test_local_action_file_that_assumes_the_role(self):
+        actions = {'.github/actions/x/action.yml': 'runs:\n  using: composite\n  steps:\n    - uses: aws-actions/configure-aws-credentials@v4\n'}
+        self.assertTrue(messages(self.run_verify(actions=actions), 'V-11 .github/actions/x/action.yml'))
+        self.assertEqual(messages(self.run_verify(actions={'.github/actions/x/action.yml': 'runs:\n  using: composite\n'}), 'V-11'), [])
+
+    def test_cli_reads_local_actions_from_the_tree(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / ipc.MATRIX).parent.mkdir(parents=True)
+            (root / ipc.MATRIX).write_text(json.dumps(MATRIX), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 0)
+            action = root / '.github' / 'actions' / 'x' / 'action.yaml'
+            action.parent.mkdir(parents=True)
+            action.write_text('steps:\n  - run: echo $AWS_WEB_IDENTITY_TOKEN_FILE\n', encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 1)
+
+    def test_workflow_on_disk_and_matrix_agree_both_ways_on_the_real_tree(self):
+        self.assertEqual(sorted(WORKFLOWS), sorted(item['file'] for item in MATRIX['workflows']))
+        self.assertEqual(sorted(name for item in MATRIX['functions'] for name in item['workflows']),
+                         sorted(WORKFLOWS))
+
+
+class HomBlockV12(unittest.TestCase):
+    def test_the_real_block_is_one_external_role_not_provisioned(self):
+        block = MATRIX['role_hom']
+        self.assertEqual((block['count'], block['environment'], block['external_to_iac'], block['status'], block['decision']),
+                         (1, 'HOM', True, 'NAO_PROVISIONADA', 'D57'))
+        self.assertEqual(ipc.check_hom_block(MATRIX, WORKFLOWS), [])
+
+    def test_the_hom_classes_have_no_dev_resource_and_no_destructive_or_iam_action(self):
+        for item in MATRIX['role_hom']['classes']:
+            self.assertEqual(item['env'], 'HOM')
+            for action in item['actions']:
+                self.assertFalse(action.startswith(('iam:', 'kms:', 'sts:')), action)
+                self.assertNotRegex(action, r'Delete|\*|CreateRepository|PutBucket|PutLifecycle')
+
+    def test_block_missing(self):
+        matrix = mutant()
+        del matrix['role_hom']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 the matrix must declare the HOM role block'))
+
+    def test_block_not_external_wrong_environment_or_status(self):
+        for key, value, text in (('external_to_iac', False, 'external to the IaC'), ('environment', 'DEV', 'environment HOM'),
+                                 ('status', 'PROVISIONADA', 'neither NAO_PROVISIONADA')):
+            matrix = mutant()
+            matrix['role_hom'][key] = value
+            self.assertTrue(any(text in item for item in messages(ipc.verify(matrix, MATRIX), 'V-12')), key)
+
+    def test_second_hom_role_per_account(self):
+        matrix = mutant()
+        matrix['role_hom']['count'] = 2
+        self.assertTrue(any('per account (HOM)' in item for item in messages(ipc.verify(matrix, MATRIX), 'V-1')))
+
+    def test_dev_class_inside_the_hom_role_and_the_reverse(self):
+        matrix = mutant()
+        hom(matrix, 'H-1')['env'] = 'DEV'
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 H-1: class of environment DEV in the HOM role'))
+        matrix = mutant()
+        klass(matrix, 'P-1')['env'] = 'HOM'
+        self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
+
+    def test_class_id_declared_in_both_roles(self):
+        matrix = mutant()
+        hom(matrix, 'H-1')['id'] = 'P-1'
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 P-1: class id declared twice'))
+
+    def test_hom_wildcard_forbidden_service_and_destructive_action(self):
+        for action, rule in (('s3:*', 'V-1'), ('iam:PassRole', 'V-1'), ('ecr:BatchDeleteImage', 'V-1'), ('sts:AssumeRole', 'V-1')):
+            matrix = mutant()
+            hom(matrix, 'H-6')['actions'].append(action)
+            self.assertIn(rule, ids(ipc.verify(matrix, MATRIX)), action)
+
+    def test_hom_trust_is_checked_like_the_dev_trust(self):
+        matrix = mutant()
+        matrix['role_hom']['trust']['audience_exact'] = False
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R3 (HOM)'))
+
+    def test_dev_function_needing_a_hom_class(self):
+        matrix = mutant()
+        function(matrix, 'detection')['needs']['H-1'] = ['s3:ListBucket']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: DEV function needs the HOM class H-1'))
+
+    def test_hom_function_that_writes_in_dev(self):
+        matrix = mutant()
+        function(matrix, 'promote_hom')['planned_needs']['P-3'] = ['s3:PutObject']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-12 promote_hom: HOM function writes s3:PutObject@P-3'))
+        self.assertTrue(messages(found, 'V-4 promote_hom: aggregates s3:PutObject@P-3'))
+
+    def test_planned_need_that_the_hom_class_does_not_grant(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['planned_needs']['H-3'].append('s3:DeleteObject')
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-3 approve_hom: s3:DeleteObject is not granted by H-3'))
+
+    def test_dropping_the_owner_of_a_planned_write_is_a_weakening(self):
+        matrix = mutant()
+        del matrix['rules']['exclusive_writes']['ecr:PutImage@H-6']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))  # a dropped owner entry is also a weakening against the base
+
+    def test_planned_write_owned_by_the_other_function(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['planned_needs']['H-6'] = ['ecr:PutImage']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 approve_hom: aggregates ecr:PutImage@H-6'))
+
+    def test_read_only_hom_function_cannot_plan_a_write(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['read_only'] = True
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 approve_hom'))
+
+    def test_planned_workflow_installed_before_the_role_is_read_back(self):
+        texts = dict(WORKFLOWS)
+        texts['promote-hom.yml'] = DISPATCH
+        found = ipc.verify(mutant(), MATRIX, texts)
+        self.assertTrue(messages(found, 'V-12 promote-hom.yml: installed in the workflows folder before the HOM role was read back'))
+        self.assertTrue(messages(found, 'V-5 promote-hom.yml: workflow on disk is not in the matrix'))
+
+    def test_planned_workflow_also_in_the_matrix_or_planned_twice(self):
+        matrix = mutant()
+        matrix['workflows'].append({'file': 'approve-policy-hom.yml', 'function': 'approve_hom', 'triggers': ['workflow_dispatch'],
+                                    'id_token': True, 'assumes_role': True})
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned and also installed'))
+        matrix = mutant()
+        function(matrix, 'promote_hom')['planned_workflows'].append(
+            dict(function(matrix, 'approve_hom')['planned_workflows'][0]))
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned twice'))
+
+    def test_planned_workflow_must_be_marked_not_installed_and_dispatch_only(self):
+        matrix = mutant()
+        entry = function(matrix, 'promote_hom')['planned_workflows'][0]
+        entry['installed'] = True
+        entry['triggers'] = ['workflow_dispatch', 'push']
+        found = messages(ipc.verify(matrix, MATRIX), 'V-12 promote-hom.yml')
+        self.assertEqual(len(found), 2)
+
+    def test_dev_function_cannot_carry_a_plan(self):
+        matrix = mutant()
+        function(matrix, 'detection')['planned_workflows'] = [dict(
+            function(matrix, 'promote_hom')['planned_workflows'][0], file='x.yml')]
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: planned needs or workflows not allowed'))
+
+    def test_hom_function_with_installed_needs_while_not_provisioned_is_v8(self):
+        matrix = mutant()
+        function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
+
+    def test_after_the_read_back_the_plan_moves_into_needs_and_workflows(self):
+        matrix = mutant()
+        matrix['role_hom']['status'] = 'READ_BACK'
+        matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
+        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml')):
+            item = function(matrix, name)
+            item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
+            del item['planned_workflows']
+            item['status'] = 'HOM completo'
+            matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
+                                        'id_token': True, 'assumes_role': True})
+        texts = dict(WORKFLOWS)
+        for file in ('approve-policy-hom.yml', 'promote-hom.yml'):
+            texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
+                           '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
+        self.assertEqual(ipc.verify(matrix, MATRIX, texts), [])
+        # the same tree with the plan left behind is refused
+        function(matrix, 'approve_hom')['planned_needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX, texts), 'V-12 approve_hom: planned needs or workflows not allowed'))
+
+    def installed_tree(self, read_back):
+        matrix = mutant()
+        matrix['role_hom']['status'] = 'READ_BACK'
+        if read_back is not None:
+            matrix['role_hom']['read_back'] = read_back
+        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml')):
+            item = function(matrix, name)
+            item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
+            del item['planned_workflows']
+            item['status'] = 'HOM completo'
+            matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
+                                        'id_token': True, 'assumes_role': True})
+        texts = dict(WORKFLOWS)
+        for file in ('approve-policy-hom.yml', 'promote-hom.yml'):
+            texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
+                           '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
+        return matrix, texts
+
+    def test_read_back_needs_a_verifiable_reference_to_the_record(self):
+        # P3-3 of both reviews of 277: the status is a flag of the change under review, not proof.
+        self.assertTrue(ipc.hom_provisioned(self.installed_tree(dict(READ_BACK_PROOF))[0]))
+        self.assertEqual(ipc.verify(*self.installed_tree(dict(READ_BACK_PROOF))[:1], MATRIX, self.installed_tree(None)[1]), [])
+        matrix, texts = self.installed_tree(None)
+        found = ipc.verify(matrix, MATRIX, texts)
+        self.assertTrue(messages(found, 'V-12 the HOM role is declared READ_BACK without a verifiable reference'))
+        self.assertIn('V-8', ids(found))  # not proved, so the HOM functions stay without needs or workflow
+        self.assertFalse(ipc.hom_provisioned(matrix))
+
+    def test_each_part_of_the_reference_is_required_and_checked(self):
+        bad = ({}, {**READ_BACK_PROOF, 'issue_comment': 0}, {**READ_BACK_PROOF, 'issue_comment': 12}, {**READ_BACK_PROOF, 'issue_comment': '7100000001'},
+               {**READ_BACK_PROOF, 'issue_comment': True}, {**READ_BACK_PROOF, 'policy_sha256': 'a' * 63},
+               {**READ_BACK_PROOF, 'trust_sha256': 'B' * 64}, {**READ_BACK_PROOF, 'trust_sha256': None},
+               {key: value for key, value in READ_BACK_PROOF.items() if key != 'policy_sha256'}, 'x', None)
+        for proof in bad:
+            matrix, texts = self.installed_tree(proof)
+            self.assertFalse(ipc.hom_provisioned(matrix), proof)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX, texts), 'V-12 the HOM role is declared READ_BACK'), proof)
+
+    def test_a_hash_with_a_trailing_newline_or_extra_text_is_refused(self):
+        # P3-1 of both reviews: `$` matched before a final newline.
+        for value in ('a' * 64 + '\n', '\n' + 'a' * 64, 'a' * 64 + ' ', 'a' * 64 + 'a', ' ' + 'a' * 64):
+            for key in ('policy_sha256', 'trust_sha256'):
+                matrix, _ = self.installed_tree({**READ_BACK_PROOF, key: value})
+                self.assertFalse(ipc.hom_provisioned(matrix), (key, value))
+
+    def test_the_reference_does_not_matter_while_the_role_is_not_provisioned(self):
+        matrix = mutant()
+        matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
+        self.assertFalse(ipc.hom_provisioned(matrix))
+        self.assertEqual(ipc.check_hom_block(matrix, WORKFLOWS), [])
+
+    def test_the_hom_functions_read_dev_only(self):
+        for name in ('approve_hom', 'promote_hom'):
+            for class_id, actions in function(MATRIX, name)['planned_needs'].items():
+                if class_id.startswith('P-'):
+                    self.assertFalse([a for a in actions if ipc.is_write(a, MATRIX['rules']['write_action_prefixes'])], class_id)
+
+    def test_excess_reports_hom_functions_only_when_they_have_needs(self):
+        self.assertNotIn('approve_hom', ipc.excess(MATRIX))
+        matrix = mutant()
+        function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
+        self.assertTrue(all(key.endswith(tuple(f'@H-{n}' for n in range(1, 7))) for key in ipc.excess(matrix)['approve_hom']))
+
+
+class RulesAgainstTheBase(unittest.TestCase):
+    def test_a_write_key_declared_only_by_the_change_is_refused(self):
+        # P3-1 of the second review of 277: the owner of a new write is not taken from the change that adds it.
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'P-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        matrix['rules']['exclusive_writes']['s3:PutObject@P-9'] = ['detection']
+        function(matrix, 'detection')['read_only'] = False
+        function(matrix, 'detection')['needs']['P-9'] = ['s3:PutObject']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-4 detection: write s3:PutObject@P-9 has no declared owner'))
+        self.assertEqual(messages(ipc.verify(matrix), 'V-4'), [])  # the matrix alone, with no base, would accept it
+
+    def test_the_key_declared_by_the_base_is_accepted_for_its_owner(self):
+        matrix = mutant()
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-4'), [])
+        function(matrix, 'approve_hom')['planned_needs']['H-6'] = ['ecr:PutImage']  # owned by promote_hom only
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 approve_hom: aggregates ecr:PutImage@H-6'))
+
+    def test_effective_rules_are_the_base_plus_additions_and_never_looser(self):
+        base = mutant()['rules']
+        candidate = mutant()['rules']
+        candidate['forbidden_services'] = [item for item in candidate['forbidden_services'] if item != 'iam'] + ['zz']
+        candidate['exclusive_writes'] = {**candidate['exclusive_writes'], 'x:Put@Z-1': ['detection']}
+        candidate['exclusive_writes']['s3:PutObject@P-3'] = candidate['exclusive_writes']['s3:PutObject@P-3'] + ['detection']
+        effective = ipc.effective_rules(candidate, base)
+        self.assertIn('iam', effective['forbidden_services'])      # removal ignored
+        self.assertIn('zz', effective['forbidden_services'])       # addition applied (restrictive list)
+        self.assertEqual(effective['exclusive_writes'], base['exclusive_writes'])  # owners: the base's only
+        self.assertEqual(ipc.effective_rules(base, base), {**base, **{key: sorted(base[key]) for key in (
+            'write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+            'untrusted_triggers', 'production_classes')}})
+
+    def test_a_candidate_that_weakens_is_judged_by_the_rules_of_the_base(self):
+        matrix = mutant()
+        matrix['rules']['forbidden_services'].remove('iam')
+        klass(matrix, 'P-1')['actions'].append('iam:GetRole')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))
+        self.assertTrue(messages(found, 'V-1 P-1: forbidden service in iam:GetRole'))
+        self.assertEqual(messages(ipc.verify(matrix), 'V-1 P-1'), [])  # without a base the weakening passes
+
+    def test_an_addition_to_the_restrictive_lists_applies_at_once(self):
+        matrix = mutant()
+        matrix['rules']['forbidden_services'].append('ec2')
+        klass(matrix, 'P-1')['actions'].append('ec2:DescribeInstances')
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 P-1: forbidden service in ec2:DescribeInstances'))
+
+
+class DestructiveOnlyInTestClasses(unittest.TestCase):
+    """P3-2 of the second review of 277 and P3-1 of the first: a class outside production_classes was unrestricted."""
+
+    def test_the_test_classes_that_carry_destructive_actions_are_exactly_the_conformance_ones(self):
+        destructive = set(MATRIX['rules']['forbidden_in_production'])
+        carriers = sorted(item['id'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
+                          if destructive & set(item['actions']))
+        self.assertEqual(carriers, ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(MATRIX['rules']['destructive_exempt_classes'], carriers)
+        self.assertEqual(ipc.check_role(MATRIX, MATRIX['rules']), [])
+
+    def test_a_new_class_outside_production_classes_with_a_destructive_action_is_refused(self):
+        for action in ('s3:DeleteObject', 's3:PutBucketPolicy', 'ecr:DeleteRepository', 'ecr:BatchDeleteImage'):
+            matrix = mutant()
+            matrix['role']['classes'].append({'id': 'Z-1', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 Z-1: destructive action'), action)
+
+    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_list_is(self):
+        # P3-2 of the second review: TS-9 by name used to pass. The exempt set is the base's.
+        for name in ('TS-9', 'TE-9', 'TX-1', 'T-1'):
+            matrix = mutant()
+            matrix['role']['classes'].append({'id': name, 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
+            self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {name}'), name)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {name}'), name)
+
+    def test_a_candidate_that_adds_a_class_to_the_exempt_list_is_refused_by_v10(self):
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
+        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_classes: candidate adds ['TS-9']"))
+        self.assertTrue(messages(found, 'V-1 TS-9'))   # and the base list is the one applied
+
+    def test_the_exempt_set_of_a_base_that_predates_the_key_is_derived_from_its_test_classes(self):
+        old_base = mutant()
+        del old_base['rules']['destructive_exempt_classes']
+        self.assertEqual(ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)['destructive_exempt_classes'],
+                         ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(ipc.verify(mutant(), old_base), [])  # the real matrix passes against a base without the key
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
+        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        self.assertTrue(messages(ipc.verify(matrix, old_base), 'V-10 rules.destructive_exempt_classes'))
+
+    def test_only_conformance_tests_may_use_an_exempt_class(self):
+        # P3-2 of both reviews: in two PRs a publishing function could be given a class that deletes repositories.
+        matrix = mutant()
+        function(matrix, 'build_publish')['needs']['TE-3'] = ['ecr:DeleteRepository']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-4 build_publish: uses the destructive test class TE-3'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])  # conformance_tests itself is fine
+
+    def test_the_exempt_list_is_the_base_s_even_when_the_candidate_drops_it(self):
+        matrix = mutant()
+        del matrix['rules']['destructive_exempt_classes']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])  # TS-2 and friends stay exempt by the base
+        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))  # with no base there is no exemption
+
+    def test_production_and_hom_classes_stay_refused(self):
+        for target in ('P-3', 'H-6'):
+            matrix = mutant()
+            (klass(matrix, target) if target.startswith('P') else hom(matrix, target))['actions'].append('s3:DeleteObject')
+            self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {target}: destructive'), target)
+
+    def test_the_matrix_carries_the_write_prefixes_of_start_restore_replicate_and_import(self):
+        prefixes = MATRIX['rules']['write_action_prefixes']
+        for name in ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride'):
+            self.assertIn(name, prefixes)
+            self.assertTrue(ipc.is_write(f's3:{name}Something', prefixes))
+        for action in ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
+                       'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention',
+                       's3:ObjectOwnerOverrideToBucketOwner'):
+            matrix = mutant()
+            function(matrix, 'detection')['needs']['P-4a'] = ['ecr:BatchGetImage']
+            matrix['role']['classes'].append({'id': 'Z-2', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
+            function(matrix, 'detection')['needs']['Z-2'] = [action]
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 detection: read-only function requires write'), action)
+
+    def test_a_candidate_that_drops_a_new_prefix_is_a_weakening(self):
+        matrix = mutant()
+        matrix['rules']['write_action_prefixes'].remove('Restore')
+        self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), 'V-10 rules.write_action_prefixes'))
+
+
+class HomTrustPinned(unittest.TestCase):
+    def test_a_hom_trust_with_a_fixed_ref_is_stricter_and_passes_while_dev_keeps_the_prefix_rule(self):
+        matrix = mutant()
+        matrix['role_hom']['trust']['subject_wildcard_count'] = 0
+        matrix['role_hom']['trust']['subject_wildcards_after'] = None
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-7'), [])
+        matrix['role']['trust']['subject_wildcard_count'] = 0
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R4:'))
+        matrix = mutant()
+        matrix['role_hom']['trust']['subject_wildcard_count'] = 2
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R4 (HOM)'))
+
+    def test_a_boolean_wildcard_count_is_not_a_count(self):
+        # P3-1 of the first review: False == 0 passed the fixed-ref branch and True == 1 the prefix rule.
+        for role, value in (('role_hom', False), ('role_hom', True), ('role', True), ('role', False)):
+            matrix = mutant()
+            matrix[role]['trust']['subject_wildcard_count'] = value
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R4'), (role, value))
+
+
+class EffectiveReconciliation(unittest.TestCase):
+    def doc(self, *rows, environment='DEV', scope=None):
+        return {'schema': 'identity-effective-observations/v1', 'role_environment': environment,
+                'scope': [f'{a}@{c}' for a, c, _ in rows] if scope is None else scope,
+                'observations': [{'action': a, 'class': c, 'result': r} for a, c, r in rows]}
+
+    def full(self, result='ALLOWED', skip=()):
+        """A probe of every read action the role grants and of the action a gap declares absent."""
+        rows = [(action, item['id'], result) for item in MATRIX['role']['classes'] for action in item['actions']
+                if not ipc.is_write(action, MATRIX['rules']['write_action_prefixes'])]
+        rows.append(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED'))
+        return self.doc(*[row for row in rows if f'{row[0]}@{row[1]}' not in skip], scope='full')
+
+    def test_the_gap_confirmed_absent_and_a_granted_read_allowed_are_clean(self):
+        findings, unobserved = ipc.reconcile_effective(MATRIX, self.doc(
+            ('s3:GetLifecycleConfiguration', 'P-1', 'DENIED'), ('s3:ListBucket', 'P-1', 'ALLOWED')))
+        self.assertEqual(findings, [])
+        self.assertIn('s3:GetBucketPolicy@P-1', unobserved)
+        self.assertNotIn('s3:ListBucket@P-1', unobserved)
+
+    def test_e1_the_matrix_grants_what_the_role_denies(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:ListBucket', 'P-1', 'DENIED')))
+        self.assertEqual(findings, ['E-1 s3:ListBucket@P-1: the matrix grants it but the role was DENIED'])
+
+    def test_e2_the_gap_is_closed_in_the_role_but_the_matrix_still_declares_it(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'ALLOWED')))
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].startswith('E-2 s3:GetLifecycleConfiguration@P-1'))
+
+    def test_e3_the_role_allows_what_the_matrix_does_not_grant(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('iam:GetRole', 'P-1', 'ALLOWED'), scope=['s3:ListBucket@P-1']) | {
+            'observations': [{'action': 'iam:GetRole', 'class': 'P-1', 'result': 'ALLOWED'},
+                             {'action': 's3:ListBucket', 'class': 'P-1', 'result': 'ALLOWED'}]})
+        self.assertEqual(findings, ['E-3 iam:GetRole@P-1: observed ALLOWED but the matrix does not grant it'])
+
+    def test_e4_error_is_inconclusive_never_a_pass(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:ListBucket', 'P-1', 'ERROR')))
+        self.assertTrue(findings[0].startswith('E-4 s3:ListBucket@P-1'))
+
+    def test_e4_contradictory_observations_of_one_action_are_inconclusive(self):
+        document = self.doc(('s3:ListBucket', 'P-1', 'ALLOWED'), ('s3:ListBucket', 'P-1', 'DENIED'))
+        findings, _ = ipc.reconcile_effective(MATRIX, document)
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].startswith('E-4 s3:ListBucket@P-1: contradictory'))
+
+    def test_e5_an_action_in_the_claimed_scope_that_was_not_observed(self):
+        document = self.doc(('s3:ListBucket', 'P-1', 'ALLOWED'), scope=['s3:ListBucket@P-1', 's3:GetBucketPolicy@P-1'])
+        findings, _ = ipc.reconcile_effective(MATRIX, document)
+        self.assertEqual(findings, ['E-5 s3:GetBucketPolicy@P-1: in the claimed scope and not observed'])
+
+    def test_a_full_probe_is_clean_and_a_partial_one_is_not(self):
+        self.assertEqual(ipc.reconcile_effective(MATRIX, self.full())[0], [])
+        findings, _ = ipc.reconcile_effective(MATRIX, self.full(skip=('s3:GetObject@P-2', 'ecr:BatchGetImage@P-4a')))
+        self.assertEqual(sorted(findings), ['E-5 ecr:BatchGetImage@P-4a: in the claimed scope and not observed',
+                                            'E-5 s3:GetObject@P-2: in the claimed scope and not observed'])
+        findings, _ = ipc.reconcile_effective(MATRIX, self.full(skip=('s3:GetLifecycleConfiguration@P-1',)))
+        self.assertEqual(len(findings), 1)  # the declared-absent action must be probed too
+        self.assertTrue(findings[0].startswith('E-5 s3:GetLifecycleConfiguration@P-1'))
+
+    def test_a_full_scope_does_not_require_a_write_to_be_probed(self):
+        required = [key for key in ipc.reconcile_effective(MATRIX, self.full(skip=('s3:ListBucket@P-1',)))[0]]
+        self.assertEqual(required, ['E-5 s3:ListBucket@P-1: in the claimed scope and not observed'])
+        self.assertNotIn('E-5 s3:PutObject@P-3', ' '.join(ipc.reconcile_effective(MATRIX, self.full())[0]))
+
+    def test_the_hom_role_has_no_gap_in_the_dev_list(self):
+        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:GetLifecycleConfiguration', 'H-1', 'ALLOWED'), environment='HOM'))
+        self.assertEqual(findings, [])
+
+    def test_bad_documents_are_input_errors(self):
+        good = self.doc(('s3:ListBucket', 'P-1', 'ALLOWED'))
+        bad = [{}, self.doc(environment='PROD'), dict(good, schema='v0'), self.doc(('s3:ListBucket', 'P-1', 'MAYBE')),
+               dict(good, observations=[]), dict(good, observations=None), dict(good, observations=['x']),
+               {key: value for key, value in good.items() if key != 'scope'}, dict(good, scope=[]), dict(good, scope='partial'),
+               dict(good, scope=['s3:Nope@P-1']), dict(good, scope=[3]), dict(good, scope=None)]
+        for document in bad:
+            with self.assertRaises(ipc.InputError, msg=document):
+                ipc.reconcile_effective(MATRIX, document)
+
+    def test_cli_exit_codes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'obs.json'
+            cases = ((self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED')), 0),
+                     (self.full(), 0),
+                     (self.full(skip=('s3:GetObject@P-2',)), 1),        # partial: not a pass
+                     (self.doc(('s3:ListBucket', 'P-1', 'DENIED')), 1),
+                     (dict(self.doc(('s3:ListBucket', 'P-1', 'ALLOWED')), observations=[]), 2),   # empty
+                     ({'schema': 'x'}, 2))
+            for document, expected in cases:
+                path.write_text(json.dumps(document), encoding='utf-8')
+                self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(path)]), expected, document.get('scope'))
+            path.write_text('', encoding='utf-8')                        # an empty file
+            self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(path)]), 2)
+            path.write_text('{"schema": "identity-effective-observations/v1", "role_envi', encoding='utf-8')  # truncated
+            self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(path)]), 2)
+            self.assertEqual(run(['--repo-root', str(ROOT), '--observations', str(Path(scratch) / 'missing.json')]), 2)
+
+
+class RulesV10EveryKey(unittest.TestCase):
+    """P3-3 of the second review of #249: every key V-10 compares has a test that removing it breaks."""
+
+    def test_removing_one_item_of_each_compared_key_is_refused(self):
+        keys = ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                'untrusted_triggers', 'production_classes')
+        for key in keys:
+            for item in MATRIX['rules'][key]:
+                matrix = mutant()
+                matrix['rules'][key].remove(item)
+                found = ipc.compare_rules(matrix['rules'], MATRIX['rules'])
+                self.assertEqual(found, [f'V-10 rules.{key}: candidate removes [{item!r}]'], (key, item))
+                self.assertIn('V-10', ids(ipc.verify(matrix, MATRIX)), (key, item))
+
+    def test_emptying_each_compared_key_or_dropping_it_is_refused(self):
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                    'untrusted_triggers', 'production_classes'):
+            for how in ('empty', 'drop'):
+                matrix = mutant()
+                if how == 'empty':
+                    matrix['rules'][key] = []
+                else:
+                    del matrix['rules'][key]
+                self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), f'V-10 rules.{key}'), (key, how))
+
+    def test_a_weaker_write_prefix_list_lets_a_write_pass_as_a_read_so_the_base_is_applied(self):
+        matrix = mutant()
+        matrix['rules']['write_action_prefixes'].remove('Put')
+        function(matrix, 'detection')['needs']['P-3'] = ['s3:PutObject']
+        matrix['role']['classes'][2]['actions']  # P-3 grants PutObject
+        found = ipc.verify(matrix, MATRIX)
+        self.assertIn('V-10', ids(found))
+        self.assertTrue(messages(found, 'V-2 detection: read-only function requires write s3:PutObject'))
+
+    def test_adding_to_the_compared_keys_is_not_a_weakening(self):
+        matrix = mutant()
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'untrusted_triggers'):
+            matrix['rules'][key].append('Zz' if key == 'write_action_prefixes' else 'zz')
+        self.assertEqual(ipc.compare_rules(matrix['rules'], MATRIX['rules']), [])
+
+
+class CandidateMatrixPath(unittest.TestCase):
+    """P3-2 of the second review of #249: the candidate matrix is read at one path, with no fallback."""
+
+    def test_a_tree_with_the_matrix_only_at_the_old_path_is_an_input_error_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            old = root / 'policies' / 'identity' / 'matriz-identidades-autonomia.json'
+            old.parent.mkdir(parents=True)
+            old.write_text(json.dumps(MATRIX), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 2)
+
+    def test_a_matrix_at_the_old_path_never_overrides_the_one_at_the_current_path(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for relative, document in (('policies/identity/matriz-identidades-autonomia.json', MATRIX), (ipc.MATRIX, {**MATRIX, 'role_hom': None})):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(json.dumps(document), encoding='utf-8')
+            (root / ipc.WORKFLOWS).mkdir(parents=True)
+            for name, body in WORKFLOWS.items():
+                (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+            self.assertEqual(run(['--repo-root', scratch]), 1)  # the current path is the one judged
+
+    def test_the_verifier_names_no_other_matrix_path(self):
+        self.assertEqual(ipc.MATRIX.count('identity/'), 1)
+        self.assertNotIn('policies/identity', _SCRIPT.read_text(encoding='utf-8').replace('# Outside policies/', ''))
 
 
 if __name__ == '__main__':
