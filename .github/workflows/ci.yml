@@ -238,16 +238,17 @@ jobs:
           python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
 
   build:
-    name: build_tests, shard ${{ matrix.shard }} of 2
+    name: build_tests, shard ${{ matrix.shard }} of 3
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     outputs:
       build_1: ${{ steps.shard.outputs.build_1 }}
       build_2: ${{ steps.shard.outputs.build_2 }}
+      build_3: ${{ steps.shard.outputs.build_3 }}
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
@@ -311,7 +312,7 @@ jobs:
           cd "$RUNNER_TEMP"
           receipt="$RUNNER_TEMP/receipt-build-${{ matrix.shard }}.json"
           "$RUNNER_TEMP/build-tests-venv/bin/python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" run \
-            --root "$GITHUB_WORKSPACE" --suite build --shard ${{ matrix.shard }}/2 --result "$receipt"
+            --root "$GITHUB_WORKSPACE" --suite build --shard ${{ matrix.shard }}/3 --result "$receipt"
           python -I "$GITHUB_WORKSPACE/pipeline/scripts/ci_shard.py" emit --result "$receipt" --output "$GITHUB_OUTPUT"
 
   # The required check of `develop` (branch protection, unchanged). It runs even when a shard failed,
