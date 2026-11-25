@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -53,7 +54,10 @@ NEW = 'e' * 40                                          # a head that has the sa
 OLD = 'a' * 40                                          # a baseline commit the tests give contents to
 RUN = '900000001'
 NOW = calendar.timegm(time.strptime('2026-11-24T00:40:00', '%Y-%m-%dT%H:%M:%S'))
-UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
+# The units are the ones of the catalog of the installed package (the same checkout in CI), never a list written here: a new family
+# in the catalog does not edit this file (D60 section 4). What a new unit needs is told by CatalogGrowthTests.
+from distroless_factory.catalog.units import canonical_units
+UNITS = tuple(unit.runtime for unit in canonical_units())
 CATALOG = tuple((unit, (unit, unit + '-dev')) for unit in UNITS)
 WORKFLOWS = ROOT / '.github/workflows'
 CONTEXT = {'event': 'workflow_dispatch', 'repository': R, 'ref': 'refs/heads/develop', 'sha': HEAD,
@@ -63,20 +67,28 @@ ENVIRON = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': R, 'GI
            'GITHUB_RUN_ATTEMPT': '1'}
 # The decision record of the first real run of the evaluator (cycle-schedule.yml, run 45306985734, develop dc0f751d): the
 # decision of each unit and the HOLDs of its verdict, as the artifact of that run has them. The verdict was HOLD (exit 3).
+# What the real service says of each unit (the cycles of cycle-dev.yml are all of python3-13, checked by GET on 2026-11-24): the unit
+# with a baseline, the two route units refused by the gate for want of a declaration, and every other unit without a cycle. A unit
+# of the catalog that is not named here has no cycle: NO_BASELINE.
+REAL_BASELINED = {'python3-13'}
+REAL_ROUTE_REFUSED = {'dotnet10', 'nodejs22'}
+REAL_STATE = {unit: (('NO_CHANGE', 'NO_CHANGE') if unit in REAL_BASELINED else
+                     ('HOLD', 'ROUTE_GATE_REFUSED') if unit in REAL_ROUTE_REFUSED else ('HOLD', 'NO_BASELINE')) for unit in UNITS}
+# The decision of the first real runs of the evaluator (45306985734, 45316504262), for the catalog of the checkout.
 REAL_DECISION = {
-    'units': (('dotnet10', 'HOLD', 'ROUTE_GATE_REFUSED'), ('go1-25', 'HOLD', 'NO_BASELINE'), ('go1-26', 'HOLD', 'NO_BASELINE'),
-              ('java21', 'HOLD', 'NO_BASELINE'), ('java25', 'HOLD', 'NO_BASELINE'), ('nodejs22', 'HOLD', 'ROUTE_GATE_REFUSED'),
-              ('nodejs24', 'HOLD', 'NO_BASELINE'), ('python3-13', 'NO_CHANGE', 'NO_CHANGE'), ('python3-14', 'HOLD', 'NO_BASELINE')),
-    'holds': ({'code': 'ROUTE_GATE_REFUSED', 'unit': 'dotnet10'}, {'code': 'NO_BASELINE', 'unit': 'go1-25'},
-              {'code': 'NO_BASELINE', 'unit': 'go1-26'}, {'code': 'NO_BASELINE', 'unit': 'java21'},
-              {'code': 'NO_BASELINE', 'unit': 'java25'}, {'code': 'ROUTE_GATE_REFUSED', 'unit': 'nodejs22'},
-              {'code': 'NO_BASELINE', 'unit': 'nodejs24'}, {'code': 'NO_BASELINE', 'unit': 'python3-14'}),
-    'counts': {'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 8, 'NO_CHANGE': 1}}
-# The table of the known structural pairs as the repository has it (pipeline/cycle-schedule-structural.json), derived from the real
-# decision of run 45316504262 (develop cee2eee4) and checked by GET (the seven cycle runs of cycle-dev.yml are all of python3-13).
-REAL_PAIRS = (('dotnet10', 'ROUTE_GATE_REFUSED'), ('go1-25', 'NO_BASELINE'), ('go1-26', 'NO_BASELINE'), ('java21', 'NO_BASELINE'),
-              ('java25', 'NO_BASELINE'), ('nodejs22', 'ROUTE_GATE_REFUSED'), ('nodejs24', 'NO_BASELINE'), ('python3-14', 'NO_BASELINE'))
-PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 9, 'max_cycle_runs_per_day': 12,
+    'units': tuple((unit, *REAL_STATE[unit]) for unit in UNITS),
+    'holds': tuple({'code': REAL_STATE[unit][1], 'unit': unit} for unit in UNITS if REAL_STATE[unit][0] == 'HOLD'),
+    'counts': {'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': len([u for u in UNITS if REAL_STATE[u][0] == 'HOLD']),
+               'NO_CHANGE': len([u for u in UNITS if REAL_STATE[u][0] == 'NO_CHANGE'])}}
+# The units the table of known pairs lists before they are in the catalog (the twelve-unit catalog of #211, D11): they have no cycle
+# and are NO_BASELINE the day they enter. The table may name a unit the catalog does not have yet (it is then "not evaluated").
+FUTURE_UNITS = ('go1-27', 'nodejs26', 'python3-15')
+# The table of the known structural pairs as the repository has it (pipeline/cycle-schedule-structural.json): the HOLDs of that real
+# decision, and the pairs of the units that are not in the catalog yet.
+REAL_PAIRS = tuple(sorted({(unit, REAL_STATE[unit][1]) for unit in UNITS if REAL_STATE[unit][0] == 'HOLD'} |
+                          {(unit, 'NO_BASELINE') for unit in FUTURE_UNITS}))
+NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if unit not in UNITS]   # in the table, not in the catalog
+PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 12, 'max_cycle_runs_per_day': 12,
           'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600,
           'max_baseline_age_days': 80, 'max_in_flight_minutes': 680}
 FRAMEWORK = 'pipeline/frameworks/python3-13.yaml'
@@ -90,18 +102,23 @@ MIRROR = {'schema_version': 1, 'units': {
 REAL = json.loads(r'''{"ci":[{"conclusion":"success","created_at":"2026-11-23T23:38:34Z","display_title":"Merge pull request #264 from alric-corp/v2-394/claude-op1-179-corte3b\u2026","event":"push","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45290582452,"path":".github/workflows/ci.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T23:48:02Z"}],"cycle":[{"conclusion":"failure","created_at":"2026-11-24T00:19:39Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993947","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45296244455,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:20:06Z"},{"conclusion":"failure","created_at":"2026-11-24T00:18:58Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993948","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45296153695,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:19:17Z"},{"conclusion":"success","created_at":"2026-11-24T00:16:58Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45293993948","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45295882505,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:18:22Z"},{"conclusion":"failure","created_at":"2026-11-24T00:03:32Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45293993948,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:16:03Z"},{"conclusion":"failure","created_at":"2026-11-24T00:02:20Z","display_title":"cycle DEV python3-13 at d307ee53686dac7b52a50ea2ef980f77bc842f88 resume 45218662124","event":"workflow_dispatch","head_branch":"develop","head_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","id":45293834864,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-24T00:02:44Z"},{"conclusion":"success","created_at":"2026-11-23T16:37:49Z","display_title":"cycle DEV python3-13 at 5a5a75e67564acc274eb12622452f82e916aad3d","event":"workflow_dispatch","head_branch":"develop","head_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","id":45218662124,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T16:50:31Z"},{"conclusion":"failure","created_at":"2026-11-23T15:35:01Z","display_title":"cycle DEV python3-13 at f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","event":"workflow_dispatch","head_branch":"develop","head_sha":"f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","id":45206840659,"path":".github/workflows/cycle-dev.yml","repository":{"full_name":"alric-corp/alric-containers-image-base-v2"},"run_attempt":1,"status":"completed","updated_at":"2026-11-23T15:35:28Z"}],"records":{"45206840659":{"cycle":{"attempt":"1","config_sha256":"1e647118d9e7779ce123390324ff37812f0c657b491280922430f35ab851e2b6","op_id":"op-cycle-r45206840659-a1","run_id":"45206840659","source_sha":"f2b1fba91526f17b2aede6863bb7a6c29f1d7d03","units":["python3-13"],"window":"dev-v2-cycle-r45206840659"},"hold":{"code":"AMBIGUOUS","detail":"the run of the response is not the one that was asked for: display_title is not the expected one","stage":"build","units":["python3-13"]},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":null,"conclusion":null,"dispatch_outcome":"AMBIGUOUS","run_id":null,"stage":"build","step_sha256":"82287c04e31010c2b30662b949ac0b59dad0e0681c7e406c29e0c4d11af5a43d","units":["python3-13"],"url":null,"workflow":"build-scan-publish-dev.yml"}]},"45218662124":{"cycle":{"attempt":"1","config_sha256":"21b78b23183cbf9dc4a934fd7865080bd2c9ec8650d6b18293c0b3c82e98983f","op_id":"op-cycle-r45218662124-a1","run_id":"45218662124","source_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","units":["python3-13"],"window":"dev-v2-cycle-r45218662124"},"hold":null,"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used"],"outcome":"COMPLETE","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45218732526,"stage":"build","step_sha256":"4f439abbd0a1e6ad155b442ee765d2194ce7ef8b15a9435e909eb1f07672f438","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45218732526","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219187420,"stage":"sign","step_sha256":"653c49644baf8109f197c637de313257d61fb3ee1dc6b25449c03e96e9c0b6cd","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219187420","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219536906,"stage":"register","step_sha256":"51a1eb2d723c3286c89291fd5e61c60f12a1e16d21d15c560625c7740dc31813","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219536906","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219696716,"stage":"consumer_smoke","step_sha256":"ac990e0101d2548d3e87a85cc544a8df2e4f83e8aa352583879a3fdda830c5ff","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219696716","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45219950520,"stage":"approve","step_sha256":"5533de6e5ba4aa45c8620bbba5c2effbcffd30cd22800ca70e49d149c6a752e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45219950520","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220417813,"stage":"promote","step_sha256":"b50d8c01471f8471a6bf0bad1c42f0c13cd22b92f7ffdc08cc22e1431b53065f","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220417813","workflow":"promote-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45220862278,"stage":"independent_read","step_sha256":"4a3c06edd6aba7815eb4c2c0f5b9e2c0f26b861ad84689b67356e8aa5eea950a","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45220862278","workflow":"independent-read-dev.yml"}]},"45293834864":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"21b78b23183cbf9dc4a934fd7865080bd2c9ec8650d6b18293c0b3c82e98983f","op_id":"op-cycle-r45293834864-a1","run_id":"45293834864","runner_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","source_sha":"5a5a75e67564acc274eb12622452f82e916aad3d","units":["python3-13"],"window":"dev-v2-cycle-r45218662124"},"hold":{"code":"DEVELOP_MOVED_CONSUMED","detail":"24 changed path(s) are consumed by the chain, for example .github/workflows/cycle-dev.yml","evidence":{"ahead_by":26,"base":"5a5a75e67564acc274eb12622452f82e916aad3d","behind_by":0,"consumed_count":24,"consumed_paths":[".github/workflows/cycle-dev.yml","build_tests/test_cycle_runner.py","build_tests/test_promote_hom.py","build_tests/test_route_select.py","pipeline/hom/approval_runs.py","pipeline/hom/approve-policy-hom.yml","pipeline/hom/hom_approval.py","pipeline/hom/hosted.py","pipeline/hom/identity.py","pipeline/hom/oci.py"],"files":27,"head":"d307ee53686dac7b52a50ea2ef980f77bc842f88","status":"ahead","total_commits":26},"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":1,"chain":[{"attempt":1,"conclusion":"success","hold":null,"hold_stage":null,"op_id":"op-cycle-r45218662124-a1","outcome":"COMPLETE","run_id":45218662124}],"conclusion":"success","hold":null,"input":"45218662124","op_id":"op-cycle-r45218662124-a1","outcome":"COMPLETE","record_sha256":"sha256:c221791f0fb39de3f6f61eed6b19e22e3a10d442b1ed7f139e8ccd2a5af7151a","run_id":45218662124,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]},"45293993948":{"continuity":{"advances":[],"build_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"b7fb5ab57eac46be8904370f6111b1bab78a8da7f8562dc9ab39531b90c667d9","op_id":"op-cycle-r45293993948-a1","run_id":"45293993948","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":"dev-v2-cycle-r45293993948"},"hold":{"code":"DESTINATION_UNKNOWN","detail":"the group of the destination is not free","evidence":null,"expected_title":"independent DEV release r45294038230-a1","observed_title":null,"stage":"independent_read","units":["python3-13"]},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294038230,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"build","step_sha256":"ecbf26289812adc80e1038dfad63948e428b330829a973b1fe186ece5f236dc6","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294038230","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294380224,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"sign","step_sha256":"e772fc4e8a9576345b930dedc4efd1f2bda832169ce60dadd1a15d77d03f4a90","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294380224","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294566744,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"register","step_sha256":"e51204a2d18076c07909ef73575ff037cc1cb6fad2b771f49668bf2bca599234","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294566744","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294685457,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"consumer_smoke","step_sha256":"1cac55b9dea801a3ece6c7e4b667f63094eabbc2cbd4a8d6b6791300180b95b4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294685457","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45294869254,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"approve","step_sha256":"3b352bd727a5d33c4aaf42a61bedc1b9bab5773288e964f1ddca2727d28d45e4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294869254","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","run_id":45295348186,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"promote","step_sha256":"f5b4682511aa535474b0fcfda8a758c8503d42e4f22935ea1fc542516cdfe3e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295348186","workflow":"promote-dev.yml"},{"attempt":null,"conclusion":null,"dispatch_outcome":"DESTINATION_UNKNOWN","run_id":null,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"independent_read","step_sha256":"6603e2686ea96dfc03ac7f389cdcc4759dab5c1e0d4e0974e17622a26c6d4807","units":["python3-13"],"url":null,"workflow":"independent-read-dev.yml"}]},"45295882505":{"continuity":{"advances":[],"build_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":"b7fb5ab57eac46be8904370f6111b1bab78a8da7f8562dc9ab39531b90c667d9","op_id":"op-cycle-r45295882505-a1","run_id":"45295882505","runner_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":"dev-v2-cycle-r45293993948"},"hold":null,"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"COMPLETE","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":1,"chain":[{"attempt":1,"conclusion":"failure","hold":"DESTINATION_UNKNOWN","hold_stage":"independent_read","op_id":"op-cycle-r45293993948-a1","outcome":"HOLD","run_id":45293993948}],"conclusion":"failure","hold":"DESTINATION_UNKNOWN","input":"45293993948","op_id":"op-cycle-r45293993948-a1","outcome":"HOLD","record_sha256":"sha256:ffd597eada2bf6dd1e36187180eeddca28dcdf11c47daa59c5580c16015e8b43","run_id":45293993948,"summary":{"dispatched":1,"inherited":6}},"schema_version":1,"stages":[{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:03:51Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294038230,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"build","step_sha256":"ecbf26289812adc80e1038dfad63948e428b330829a973b1fe186ece5f236dc6","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294038230","workflow":"build-scan-publish-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:06:17Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294380224,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"sign","step_sha256":"e772fc4e8a9576345b930dedc4efd1f2bda832169ce60dadd1a15d77d03f4a90","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294380224","workflow":"sign-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:07:37Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294566744,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"register","step_sha256":"e51204a2d18076c07909ef73575ff037cc1cb6fad2b771f49668bf2bca599234","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294566744","workflow":"release-register-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:08:27Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294685457,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"consumer_smoke","step_sha256":"1cac55b9dea801a3ece6c7e4b667f63094eabbc2cbd4a8d6b6791300180b95b4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294685457","workflow":"consumer-smoke-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:09:46Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45294869254,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"approve","step_sha256":"3b352bd727a5d33c4aaf42a61bedc1b9bab5773288e964f1ddca2727d28d45e4","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45294869254","workflow":"approve-policy-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"INHERITED","proof":{"by":"RECORD","created_at":"2026-11-24T00:13:10Z","read_back":["workflow","branch","sha","event","title","conclusion","window"],"recorded_in":45293993948,"step":"EQUAL"},"run_id":45295348186,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"promote","step_sha256":"f5b4682511aa535474b0fcfda8a758c8503d42e4f22935ea1fc542516cdfe3e9","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295348186","workflow":"promote-dev.yml"},{"attempt":1,"conclusion":"success","dispatch_outcome":"DISPATCHED","origin":"DISPATCHED","run_id":45295962646,"sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","stage":"independent_read","step_sha256":"6603e2686ea96dfc03ac7f389cdcc4759dab5c1e0d4e0974e17622a26c6d4807","units":["python3-13"],"url":"https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/45295962646","workflow":"independent-read-dev.yml"}]},"45296153695":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":null,"op_id":"op-cycle-r45296153695-a1","run_id":"45296153695","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":null},"hold":{"code":"RESUME_EXISTS","detail":"run 45295882505 already resumes run 45293993948: resume the latest cycle run, not the first","evidence":{"resume_run":45295882505,"resumes":45293993948},"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":null,"chain":[],"input":"45293993948","run_id":45293993948,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]},"45296244455":{"continuity":{"advances":[],"build_sha":null,"initial_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","rule":{"consumed_document":"docs/engineering/contrato-composicao-cli-cl-09.md","files_cut_at":300,"inert_directory":"docs/","inert_files":["AGENTS.md","CONTRIBUTING.md","CONTRIBUTORS.md"],"max_advances":6,"max_commits":50}},"cycle":{"attempt":"1","config_sha256":null,"op_id":"op-cycle-r45296244455-a1","run_id":"45296244455","source_sha":"d307ee53686dac7b52a50ea2ef980f77bc842f88","units":["python3-13"],"window":null},"hold":{"code":"RESUME_PRIOR_NOT_READ","detail":"the run to resume was not read","evidence":null,"expected_title":null,"observed_title":null,"stage":"resume","units":null},"not_verified":["what a failed run left in the destination: the independent read and the policy judge the destination","that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own","that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find","TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy","that the adapter real reader and transport work against the real service: only simulated answers were used","what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"],"outcome":"HOLD","record":"cycle-record","repository":"alric-corp/alric-containers-image-base-v2","resumed_from":{"attempt":null,"chain":[],"input":"45293993947","run_id":45293993947,"summary":{"dispatched":0,"inherited":0}},"schema_version":1,"stages":[]}}}''')
 
 
-def ask(arguments):
-    """The catalog CLI as catalog_unit.ask_cli would answer it, for the nine units."""
-    if arguments[0] == 'list':
-        return 0, {'schema_version': 1, 'units': [
-            {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)}
-            for unit, members in CATALOG]}
-    names = set(arguments[1:])
-    chosen = [(unit, members) for unit, members in CATALOG if set(members) <= names]
-    flat = [member for _, members in chosen for member in members]
-    valid = sorted(flat) == sorted(names)
-    return (0 if valid else 1), {'schema_version': 1, 'valid': valid, 'artifacts': flat, 'units': [
-        {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)} for unit, members in chosen]}
+def make_ask(catalog):
+    """The catalog CLI as catalog_unit.ask_cli would answer it, for the catalog given: ((unit, (members...)), ...)."""
+    def asking(arguments):
+        if arguments[0] == 'list':
+            return 0, {'schema_version': 1, 'units': [
+                {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)}
+                for unit, members in catalog]}
+        names = set(arguments[1:])
+        chosen = [(unit, members) for unit, members in catalog if set(members) <= names]
+        flat = [member for _, members in chosen for member in members]
+        valid = sorted(flat) == sorted(names)
+        return (0 if valid else 1), {'schema_version': 1, 'valid': valid, 'artifacts': flat, 'units': [
+            {'unit_id': unit, 'runtime': unit, 'dev': unit + '-dev', 'members': list(members)} for unit, members in chosen]}
+    return asking
+
+
+ask = make_ask(CATALOG)
 
 
 def stamp(epoch):
@@ -266,7 +283,8 @@ def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins=None, 
     context = dict(CONTEXT, sha=sha)
     return schedule.Evaluation(sha=sha, context=context, params=merged, units=list(units),
                                reader=schedule.CountingReader(sim, merged.get('max_requests', limit)), fetcher=sim,
-                               ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins, local=local,
+                               ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins,
+                               local=repository_local() if local is None else local,
                                input_error=input_error)
 
 
@@ -305,6 +323,29 @@ def with_table(pairs=None, raw=None):
         if path == schedule.STRUCTURAL_PATH and (pairs is not None or raw is not None):
             return None if raw is False else raw if raw is not None else table_bytes(pairs)
         return base(path)
+    return read, schedule.facts._lister(ROOT)
+
+
+def repository_local(units=None):
+    """``local`` of an evaluation of a catalog: this checkout, with the structural table completed with a NO_BASELINE pair for every
+    unit of ``units`` that has no cycle (not python3-13) and that the table does not list yet. A new family of the catalog therefore
+    does not change the decision of every test; that the repository table lists it is told by CatalogGrowthTests, once."""
+    base = schedule.facts._reader(ROOT)
+    units = UNITS if units is None else units
+
+    def read(path):
+        data = base(path)
+        if path != schedule.STRUCTURAL_PATH or data is None:
+            return data
+        document = json.loads(data)
+        known = {pair['unit'] for pair in document['pairs']}
+        missing = [unit for unit in units if unit not in known and unit not in REAL_BASELINED]
+        if not missing:
+            return data                      # the repository table already lists every unit: its own bytes, its own hash
+        for unit in missing:
+            document['pairs'].append({'unit': unit, 'code': 'NO_BASELINE', 'reason': 'a unit of the catalog the table does not list yet'})
+        document['pairs'].sort(key=lambda pair: (pair['unit'], pair['code']))
+        return json.dumps(document, indent=2).encode('utf-8')
     return read, schedule.facts._lister(ROOT)
 
 
@@ -1163,12 +1204,12 @@ class ScheduleTriggerTests(unittest.TestCase):
         self.assertEqual(schedule.LATE_START_SECONDS, 1800)
 
     def test_the_limits_of_a_scheduled_evaluation_are_the_ones_the_owner_authorized(self):
-        # D58: up to 12 evaluations a day (two are declared), 9 units, 400 requests, a 24 hour window
+        # D58 (units raised from 9 to 12 by D60 section 4): up to 12 evaluations a day (two are declared), 12 units, 400 requests, a 24 hour window
         self.assertLessEqual(len(schedule.SCHEDULE_CRONS), 12)
         self.assertEqual((schedule.DEFAULT_MAX_UNITS, schedule.DEFAULT_MAX_REQUESTS, schedule.DEFAULT_WINDOW_HOURS,
-                          schedule.DEFAULT_MAX_CYCLE_RUNS), (9, 400, 24, 12))
+                          schedule.DEFAULT_MAX_CYCLE_RUNS), (12, 400, 24, 12))
         self.assertEqual(schedule.SCHEDULE_AUTHORIZED,
-                         {'max_units': 9, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24})
+                         {'max_units': 12, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24})
 
     # -- the slots
     def test_the_previous_slot_is_the_latest_instant_of_the_cron_not_after_the_time(self):
@@ -1244,7 +1285,7 @@ class ScheduleTriggerTests(unittest.TestCase):
             self.assertEqual((record['trigger']['event'], record['mode']), ('schedule', 'evaluate'))
             self.assertEqual(len(record['units']), len(UNITS))        # the whole catalog
         refused = [dict(units='python3-13'), ('--expected-interval-minutes', '1440'), ('--expected-interval-minutes', '5'),
-                   ('--max-units', '10'), ('--max-units', '8'), ('--max-requests', '401'), ('--max-requests', '399'),
+                   ('--max-units', '13'), ('--max-units', '11'), ('--max-units', '9'), ('--max-requests', '401'), ('--max-requests', '399'),
                    ('--max-cycle-runs-per-day', '13'), ('--max-cycle-runs-per-day', '11'), ('--window-hours', '25'), ('--window-hours', '12'),
                    ('--origins', '/nonexistent/origins.json')]
         for item in refused:
@@ -2418,7 +2459,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = '0a5e7af14d8e060a5f5f795af37b71271d7eb747f45cb98012766e29e92d4a69'
+    HASH = 'b9d700b0d006f149c563b8862d2af5d82fed4862182b701e4840187f9dd8bc23'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -2433,14 +2474,14 @@ class StructuralTableTests(unittest.TestCase):
                          ('pipeline/cycle-schedule-structural.json', 1, 'OK'))
         self.assertFalse(schedule.STRUCTURAL_PATH.startswith('policies/'))        # policies/ is a closed snapshot
         real = {(unit, code) for unit, state, code in REAL_DECISION['units'] if state == 'HOLD'}
-        self.assertEqual(real, set(REAL_PAIRS))                 # the real decision of 45316504262 has these HOLDs, no others
+        self.assertEqual(real | {(unit, 'NO_BASELINE') for unit in FUTURE_UNITS}, set(REAL_PAIRS))   # these HOLDs and the units of the future, no others
         self.assertTrue(set(pair[1] for pair in pairs) <= set(schedule.STRUCTURAL_CODES))
 
     def test_the_real_decision_is_structural_only_with_every_pair_known_and_the_table_hash_in_the_record(self):
         record = evaluate(Sim(), UNITS)
         self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
         self.assertEqual((record['verdict']['indeterminate'], record['verdict']['structural_cleared'],
-                          record['verdict']['structural_not_evaluated']), ([], [], []))
+                          record['verdict']['structural_not_evaluated']), ([], [], NOT_EVALUATED))   # a unit the catalog has not yet is not evaluated
         self.assertEqual(record['structural_table']['sha256'], self.HASH)
         self.assertEqual([(pair['unit'], pair['code']) for pair in record['structural_table']['pairs']], sorted(REAL_PAIRS))
 
@@ -2693,6 +2734,119 @@ class EvidenceTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(code, 3)
         self.assertEqual((record['gates']['stop']['code'], record['verdict']['decision']), ('DEVELOP_NOT_READ', 'HOLD'))
+
+
+@contextlib.contextmanager
+def grown_catalog(count, table=True, policy=True):
+    """A catalog of ``count`` units: the first of the real catalog, then synthetic families (``famN``, with the recipes of python3-13),
+    and the ``local`` of an evaluation of it: the policy and the structural table of this checkout, completed for the synthetic units
+    (``policy`` and ``table`` say whether). Yields ``(units, ask, local)``; the recipes the route gate reads are a temporary copy."""
+    real = list(UNITS)[:count]
+    synthetic = [f'fam{number}' for number in range(count - len(real))]
+    units = real + synthetic
+    with tempfile.TemporaryDirectory() as folder:
+        pipeline = Path(folder) / 'pipeline'
+        shutil.copytree(ROOT / 'pipeline/frameworks', pipeline / 'frameworks')
+        shutil.copytree(ROOT / 'pipeline/melange', pipeline / 'melange')
+        for unit in synthetic:
+            for suffix in ('', '-dev'):
+                shutil.copy(ROOT / f'pipeline/frameworks/python3-13{suffix}.yaml', pipeline / f'frameworks/{unit}{suffix}.yaml')
+        base = schedule.facts._reader(ROOT)
+
+        def read(path):
+            data = base(path)
+            if path == POLICY and policy:
+                document = json.loads(data)
+                document['units'] = [item for item in document['units'] if item['unit'] in units] + [
+                    {'unit': unit, 'members': [unit, unit + '-dev']} for unit in synthetic]
+                return json.dumps(document).encode('utf-8')
+            if path == schedule.STRUCTURAL_PATH:
+                document = json.loads(data)
+                if table:
+                    document['pairs'] += [{'unit': unit, 'code': 'NO_BASELINE', 'reason': 'a synthetic family'} for unit in synthetic]
+                    document['pairs'].sort(key=lambda pair: (pair['unit'], pair['code']))
+                return json.dumps(document).encode('utf-8')
+            return data
+        with unittest.mock.patch.object(schedule.route, 'PIPELINE', pipeline):
+            yield units, make_ask(tuple((unit, (unit, unit + '-dev')) for unit in units)), (read, schedule.facts._lister(ROOT))
+
+
+class CatalogGrowthTests(unittest.TestCase):
+    """The catalog grows (D60 section 4: twelve units per evaluation, and a new family later): a new unit must not break the suite,
+    and what it needs (a pair of the structural table, a row of the policy, a recipe) is told here once, by name."""
+
+    def evaluate_grown(self, count, **kwargs):
+        with grown_catalog(count, **{name: kwargs.pop(name) for name in ('table', 'policy') if name in kwargs}) as (units, asking, local):
+            record = evaluation(Sim(), (), ask_=asking, local=local, **kwargs).run()
+        return units, record
+
+    def test_a_catalog_of_ten_eleven_and_twelve_units_is_evaluated_as_usual(self):
+        for count in (10, 11, 12):
+            with self.subTest(units=count):
+                units, record = self.evaluate_grown(count)
+                self.assertEqual([item['unit'] for item in record['units']], units)
+                self.assertEqual(record['budget']['units'], {'requested': count, 'limit': 12})
+                self.assertNotIn('BUDGET_UNITS', {item['code'] for item in record['units']})
+                self.assertEqual(record['verdict']['indeterminate'], [])                  # nothing undetermined
+                self.assertIn(record['verdict']['decision'], ('STRUCTURAL_ONLY', 'NO_CHANGE'))
+                for unit in units[len(UNITS):]:                                         # a synthetic family: no cycle, no baseline
+                    self.assertEqual((unit_of(record, unit)['decision'], unit_of(record, unit)['code']), ('HOLD', 'NO_BASELINE'))
+
+    def test_thirteen_units_are_over_the_limit_and_nothing_is_decided(self):
+        units, record = self.evaluate_grown(13)
+        self.assertEqual(len(units), 13)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual({item['code'] for item in record['units']}, {'BUDGET_UNITS'})
+        self.assertEqual(record['gates']['stop']['code'], 'BUDGET_UNITS')
+        self.assertEqual((record['gates']['stop']['requested'], record['gates']['stop']['limit']), (13, 12))
+        self.assertEqual(record['budget']['requests']['made'], 0)                         # it stops before the first read of the service
+        _, wider = self.evaluate_grown(13, params={'max_units': 13})                     # the limit is a parameter, not a fixture
+        self.assertNotIn('BUDGET_UNITS', {item['code'] for item in wider['units']})
+
+    def test_a_new_unit_the_table_does_not_list_is_the_declared_undetermined_code(self):
+        count = len(UNITS) + 1                       # one family more than the catalog has, whatever the catalog is today
+        units, record = self.evaluate_grown(count, table=False, params={'max_units': 16})
+        new = units[-1]
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual([(item['unit'], item['code'], item['pair_code']) for item in record['verdict']['indeterminate']],
+                         [(new, 'STRUCTURAL_PAIR_UNKNOWN', 'NO_BASELINE')])
+        self.assertEqual(unit_of(record, new)['code'], 'NO_BASELINE')                    # the unit keeps its fact; the pair is what is missing
+
+    def test_a_new_unit_the_policy_does_not_list_is_held_with_its_own_code(self):
+        units, record = self.evaluate_grown(len(UNITS) + 1, policy=False, params={'max_units': 16})
+        self.assertEqual(unit_of(record, units[-1])['code'], 'UNIT_NOT_IN_POLICY')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
+    def test_a_new_family_does_not_change_the_default_helper_of_the_other_tests(self):
+        # The default ``local`` of the tests completes the table for a catalog unit it does not list, so a new family does not turn
+        # every whole-catalog test red; that the repository table must list it is said by the next test, once.
+        with grown_catalog(len(UNITS) + 1, table=False) as (units, asking, local):
+            read = repository_local(units)[0]
+            record = evaluation(Sim(), (), ask_=asking, local=(lambda path: read(path) if path == schedule.STRUCTURAL_PATH
+                                                                else local[0](path), local[1]), params={'max_units': 16}).run()
+        self.assertEqual(record['verdict']['indeterminate'], [])
+        self.assertEqual(unit_of(record, units[-1])['code'], 'NO_BASELINE')
+
+    def test_the_repository_lists_every_unit_of_the_catalog_where_the_evaluator_needs_it(self):
+        base = schedule.facts._reader(ROOT)
+        table = {pair['unit'] for pair in json.loads(base(schedule.STRUCTURAL_PATH))['pairs']}
+        policy = {item['unit'] for item in json.loads(base(POLICY))['units']}
+        missing_pairs = [unit for unit in UNITS if unit not in table and unit not in REAL_BASELINED]
+        self.assertEqual(missing_pairs, [], f'add a NO_BASELINE pair for {missing_pairs} to {schedule.STRUCTURAL_PATH} (the unit has no cycle yet)')
+        self.assertEqual([unit for unit in UNITS if unit not in policy], [],
+                         f'the unit is not in {POLICY}: the evaluator holds it (UNIT_NOT_IN_POLICY)')
+        self.assertLessEqual(len(UNITS), schedule.SCHEDULE_AUTHORIZED['max_units'],
+                             'the catalog has more units than an evaluation may take: the Owner authorizes the limit (D58, D60 section 4)')
+        for unit in UNITS:
+            for member in (unit, unit + '-dev'):
+                self.assertTrue((ROOT / f'pipeline/frameworks/{member}.yaml').is_file(), f'no recipe for {member}: the route gate refuses it')
+
+    def test_the_tests_name_no_unit_of_the_catalog_where_a_unit_is_chosen_from_it(self):
+        self.assertEqual(UNITS, tuple(unit.runtime for unit in canonical_units()))
+        self.assertEqual(tuple(unit for unit, _ in CATALOG), UNITS)
+        self.assertEqual(len(UNITS), len(set(UNITS)))
+        for unit, members in CATALOG:
+            self.assertEqual(members, (unit, unit + '-dev'))
 
 
 if __name__ == '__main__':
