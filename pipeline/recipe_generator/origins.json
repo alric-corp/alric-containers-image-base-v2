@@ -1,0 +1,111 @@
+{
+  "schema_version": 2,
+  "generator_version": "1.2.0",
+  "required_architectures": [
+    "amd64",
+    "arm64"
+  ],
+  "architecture_mapping": {
+    "amd64": {
+      "melange_arch": "x86_64",
+      "elf_machine": 62
+    },
+    "arm64": {
+      "melange_arch": "aarch64",
+      "elf_machine": 183
+    }
+  },
+  "families": {
+    "nodejs": {
+      "vendor": "nodejs",
+      "product": "node.js",
+      "cpe_vendor": "nodejs",
+      "cpe_product": "node.js",
+      "license": "MIT",
+      "allowed_hosts": [
+        "nodejs.org"
+      ],
+      "package_url_template": "https://nodejs.org/dist/v{version}/",
+      "tarball_filename_template": "node-v{version}-linux-{platform}.tar.xz",
+      "tarball_url_template": "https://nodejs.org/dist/v{version}/node-v{version}-linux-{platform}.tar.xz",
+      "melange_fetch_uri_template": "https://nodejs.org/dist/v${{package.version}}/node-v${{package.version}}-linux-{platform}.tar.xz",
+      "manifest_url_template": "https://nodejs.org/dist/v{version}/SHASUMS256.txt",
+      "signature_url_template": "https://nodejs.org/dist/v{version}/SHASUMS256.txt.sig",
+      "redirect_path_prefix": "/dist/v",
+      "platform_by_arch": {
+        "amd64": "x64",
+        "arm64": "arm64"
+      },
+      "signature_required": true,
+      "signature_scheme": "openpgp-detached-shasums256",
+      "coverage_required": true,
+      "coverage_scope": "official-node-embedded",
+      "wolfi_repository": "https://packages.wolfi.dev/os",
+      "wolfi_keyring": "keys/wolfi-signing.rsa.pub",
+      "units": {
+        "nodejs24": {
+          "major": "24",
+          "package_prefix": "image-base-nodejs",
+          "wolfi_package_prefix": "nodejs",
+          "source_commit": "481637f813e912c4aa3622d7964ab426c97b8e8d",
+          "authorized_provides": [
+            "nodejs=${{package.full-version}}"
+          ],
+          "authorized_runtime_dependencies": [
+            "ca-certificates-bundle"
+          ],
+          "authorized_build_packages": [
+            "busybox"
+          ],
+          "authorized_apko_dev_extra_packages": [
+            "npm",
+            "busybox"
+          ],
+          "apko_include": "distroless/runtime.yaml",
+          "route_environment": {
+            "NODE_OPTIONS": "--use-openssl-ca"
+          },
+          "release_dir": "pipeline/release/nodejs24",
+          "trust_anchors": {
+            "keys_dir": "pipeline/release/nodejs24/keys",
+            "pinned_file_sha256": "67856d04a16dff2e9f2b5906214e27a13bd267ac806e91e6b5333b00b70a724f",
+            "fingerprints": [
+              "108F52B48DB57BB0CC439B2997B01419BD92F80A",
+              "5BE8A3F6C8A5C01D106C0AD820B1A390B168D356",
+              "655F3B5C1FB3FA8D1A0CA6BDE4A7D232B936D2FD",
+              "890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4",
+              "A363A499291CBBC940DD62E41F10027AF002F8B0",
+              "C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C",
+              "CC68F5A3106FF448322E48ED27F5E38D5B0A215F",
+              "DD792F5973C6DE52C432CBDAC77ABFA00DDBF2B7"
+            ]
+          },
+          "signature_verifier": {
+            "path": "pipeline/release/nodejs24/verify-release.sh",
+            "sha256": "bb870e7c03f25be7ec8ec668c60a0a5a1fdd4790b8d7c8380862a68033c6accc"
+          },
+          "approved_templates": {
+            "template_id": "nodejs-official-binary",
+            "template_version": "1.0.0",
+            "melange": {
+              "path": "pipeline/recipe_generator/templates/nodejs.melange.yaml.tmpl",
+              "sha256": "f89dd3d5351b283a14bc19b5dc29f820eeee3c890bf6d0160008911d4a42b397"
+            },
+            "apko_run": {
+              "path": "pipeline/recipe_generator/templates/nodejs.apko.yaml.tmpl",
+              "sha256": "b945ffdfce6e630e56f76cb4a61ab77cf0e971ed353f5ac24b370263117557df"
+            },
+            "apko_dev": {
+              "path": "pipeline/recipe_generator/templates/nodejs-dev.apko.yaml.tmpl",
+              "sha256": "31e3da48cf99b9c817ed54a004566c1d0e5a099d3a540e94ed62deba4db3daaf"
+            }
+          },
+          "approved_evidence": {
+            "assessment_path": "pipeline/release/nodejs24/coverage/assessment.json",
+            "non_regression_path": "pipeline/release/nodejs24/coverage/non-regression.json"
+          }
+        }
+      }
+    }
+  }
+}
