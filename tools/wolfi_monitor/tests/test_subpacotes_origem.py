@@ -153,7 +153,8 @@ def apk(nome, versao, origem=None, arq='x86_64'):
 
 
 def indice_de(*registros, arq='x86_64'):
-    texto = '\n\n'.join('\n'.join(f'{k}:{v}' for k, v in {'P': p, 'V': v, 'A': arq, 'o': o}.items())
+    """A register with ``o`` None has no ``o:`` line; with ``''`` it has an empty one."""
+    texto = '\n\n'.join('\n'.join(f'{k}:{v}' for k, v in {'P': p, 'V': v, 'A': arq, 'o': o}.items() if v is not None)
                         for p, v, o in registros) + '\n'
     return subpacotes.indice_do_texto(texto, arq)
 
@@ -171,6 +172,31 @@ class OriginResolutionTest(unittest.TestCase):
                          subpacotes.Origem('src', 'apkindex-nome'))
         self.assertEqual(subpacotes.origem_do_apk(apk('gone', '1-r0', 'decl'), indice),
                          subpacotes.Origem('decl', 'sbom'))
+
+    def test_an_empty_or_absent_origin_is_not_the_package_name(self):
+        for o in ('', None):
+            with self.subTest(repr(o)):
+                indice = indice_de(('lib', '1.0-r0', o))
+                exato = subpacotes.origem_do_apk(apk('lib', '1.0-r0'), indice)           # the exact record
+                self.assertEqual((exato.origem, exato.fonte), (None, None))
+                self.assertIn('campo o vazio ou ausente', exato.motivo)
+                por_nome = subpacotes.origem_do_apk(apk('lib', '0.9-r0'), indice)        # the version left the index
+                self.assertIsNone(por_nome.origem)
+                self.assertIn('nenhum registro do nome', por_nome.motivo)
+                # not even an agreeing declaration settles it: the index is the source
+                self.assertIsNone(subpacotes.origem_do_apk(apk('lib', '1.0-r0', 'lib'), indice).origem)
+                avaliacao = avaliar([apk('lib', '1.0-r0')], indice, {'lib': {'2.0-r0': ['CVE-2026-2']}})
+                self.assertEqual((avaliacao.estado, avaliacao.achados), (subpacotes.INDETERMINADO, []))
+                self.assertEqual(avaliacao.origens, {})
+
+    def test_a_declared_origin_equal_to_the_name_proves_nothing_when_the_index_does_not_know_the_apk(self):
+        resolvida = subpacotes.origem_do_apk(apk('gone', '1-r0', 'gone'), indice_de(('lib', '1-r0', 'src')))
+        self.assertIsNone(resolvida.origem)
+        self.assertIn('origem igual ao próprio nome: sem prova', resolvida.motivo)
+        self.assertEqual(avaliar([apk('gone', '1-r0', 'gone')], indice_de(('lib', '1-r0', 'src')), {}).estado,
+                         subpacotes.INDETERMINADO)
+        # a declared origin that differs from the name is still the label ``sbom``
+        self.assertEqual(subpacotes.origem_do_apk(apk('gone', '1-r0', 'decl'), indice_de()).fonte, 'sbom')
 
     def test_a_name_nobody_can_place_is_a_problem_never_its_own_origin(self):
         resolvida = subpacotes.origem_do_apk(apk('gone', '1-r0'), indice_de(('lib', '1-r0', 'src')))

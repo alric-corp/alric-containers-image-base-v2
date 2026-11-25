@@ -13,8 +13,9 @@ This module closes that gap with two official sources and no guess:
   the exact name and version wins; if the installed version is no longer in the index, the origin all
   versions of the name agree on; only for a name the index no longer knows does the origin the SBOM
   declares (``origin=`` of its purl, which the build tool took from the index at build time) stand, and
-  it is labelled ``sbom``. An origin the SBOM declares that differs from the index is a conflict, never
-  settled by choosing one. A Factory package (``image-base-*``) has no Wolfi origin and is not looked up;
+  it is labelled ``sbom`` (and an origin the SBOM declares equal to the package's own name proves nothing: it is
+  undetermined). An ``o`` field that is empty or absent is never read as "the origin is the name". An origin the SBOM
+  declares that differs from the index is a conflict, never settled by choosing one. A Factory package (``image-base-*``) has no Wolfi origin and is not looked up;
 - **findings**: for an APK whose origin differs from its name, every id the secdb of the origin lists under
   a fixed version above the installed one (compared with the APK comparator of #111, injected). The secdb
   version ``0`` means "origin not affected" and gives nothing. An id listed under several versions with the
@@ -73,7 +74,10 @@ def origem_do_apk(apk, indice):
     declarada = apk.origem
     registro = indice.exact(apk.nome, apk.versao)
     if registro is not None:
-        achada, fonte = registro.get('o') or apk.nome, ORIGEM_APKINDEX_EXATO
+        achada, fonte = registro.get('o'), ORIGEM_APKINDEX_EXATO
+        if not achada:         # an empty or absent o: is not "the origin is the name"; nothing proves it
+            return Origem(None, None, f'{apk.nome} {apk.versao}: o registro do APKINDEX não tem origem (campo o vazio '
+                                      f'ou ausente)')
     else:
         todas = indice.origins_of(apk.nome)
         if len(todas) > 1:
@@ -81,6 +85,13 @@ def origem_do_apk(apk, indice):
                                       f'{", ".join(todas)}')
         if len(todas) == 1:
             achada, fonte = todas[0], ORIGEM_APKINDEX_NOME
+        elif indice.has_name(apk.nome):
+            return Origem(None, None, f'{apk.nome} {apk.versao}: nenhum registro do nome no APKINDEX tem origem (campo '
+                                      f'o vazio ou ausente)')
+        elif declarada == apk.nome:
+            # the index no longer knows the package and the SBOM only says "its own name": nothing can be checked
+            return Origem(None, None, f'{apk.nome} {apk.versao}: o APKINDEX não conhece o pacote e o SBOM declara a '
+                                      f'origem igual ao próprio nome: sem prova')
         elif declarada:
             return Origem(declarada, ORIGEM_SBOM, None)
         else:
