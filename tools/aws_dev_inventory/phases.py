@@ -498,7 +498,7 @@ def evaluate_inventory(round_, extra, options, table, files):
     if read.outcome == OK:
         names = sorted(repo.get('repositoryName') for repo in read.data.get('repositories', []))
         # CL-10 §9.2 I-03, blocking column: any ``image-base-*`` or ``distroless-v2-conformance``, besides
-        # the 17 contracted names. The other names are enumerated and registered, never adopted.
+        # the 25 contracted names. The other names are enumerated and registered, never adopted.
         v2 = set(files.repositories())
         hit = sorted(name for name in names
                      if name in v2 or name.startswith(IMAGE_BASE_PREFIX) or name == CONFORMANCE_REPOSITORY)
@@ -892,7 +892,7 @@ def evaluate_readback(round_, extra, options, table, checks, files, not_proven_s
         denied.append(_denial('R-02:repos', repos))
     else:
         unknowns.append(f'DescribeRepositories (names) {repos.outcome}')
-    result, detail = _combine(fails, unknowns, 'the 17 repositories as in the contract', denied)
+    result, detail = _combine(fails, unknowns, 'the 25 repositories as in the contract', denied)
     results.append(LineResult('R-02', result, detail, observed, reads=['R-02:list', 'R-02:repos'],
                               divergent=bool(fails)))
     results.append(_absent_line('R-02-absent', [('R-02-absent', r['R-02-absent'])], 'the reserved absent name'))
@@ -945,7 +945,7 @@ def evaluate_readback(round_, extra, options, table, checks, files, not_proven_s
             want.update(Purpose='image-base', Artifact=name[len(IMAGE_BASE_PREFIX):])
         if _tags(read.data.get('tags')) != want:
             fails.append(f'{name}: tags differ')
-    result, detail = _combine(fails, unknowns, 'exact tags on the 17 repositories', denied)
+    result, detail = _combine(fails, unknowns, 'exact tags on the 25 repositories', denied)
     results.append(LineResult('R-02-tags', result, detail, reads=[f'R-02-tags:{n}' for n in repositories],
                               divergent=bool(fails)))
 

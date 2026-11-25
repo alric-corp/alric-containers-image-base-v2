@@ -1,0 +1,11 @@
+# Variante "dev": usada só no estágio de build (multi-stage) da aplicação,
+# para rodar `npm install`/`npm ci`. Nunca deve ser a imagem final publicada
+# em produção — para isso use nodejs26.yaml (sem npm/busybox/shell).
+include: distroless/runtime.yaml
+contents:
+  packages:
+    - nodejs-26
+    - npm
+    # npm's scripts start with `#!/usr/bin/env node`; busybox provides
+    # /usr/bin/env, otherwise npm fails with "bad interpreter".
+    - busybox

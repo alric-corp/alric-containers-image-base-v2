@@ -435,8 +435,16 @@ sem autorização do Owner não deve ocorrer.
 
 ## 3.10 `ci.yml`: suíte e arquitetura
 
-Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, um job em Python 3.15,
-`contents: read`, sem OIDC nem segredo, 25 minutos de limite do job (o pior run medido levou 14 min 38 s).
+Ver o capítulo 9. Resumo: `push` e `pull_request` em `develop`, `contents: read`, sem OIDC nem segredo,
+Python 3.15. Desde a D59 §10 não é mais um job único: são três jobs de teste em paralelo (`light`: plano de
+ids, `tests/architecture` e as duas suítes `hosted`; `unit`: `tests/` em 3 shards por módulo; `build`:
+`build_tests/` em 2 shards, na instalação fixada, 20 minutos de limite cada) e o job `tests`, **com o nome
+exato do check obrigatório** `Suite and architecture tests (Python 3.15)`, que roda depois de todos, com
+`if: always()`, e **falha** se qualquer shard não terminou em `success` (falha, cancelamento, pulo ou ausência)
+ou se os ids executados não forem exatamente os ids que a descoberta lista, cada um uma vez (5 minutos de
+limite). O particionamento e a conferência de ids são do script `pipeline/scripts/ci_shard.py`; o contrato está
+em `tests/contracts/test_ci_shards.py` e `tests/contracts/test_ci_timeout.py`. A proteção da `develop` continua
+a mesma: exige só o check do agregador.
 
 ## 3.11 Mapa de leitura e escrita
 
