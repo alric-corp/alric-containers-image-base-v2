@@ -447,6 +447,16 @@ class TheCodeowners(unittest.TestCase):
             self.assertTrue(gate.is_protected(path) or path in gate.MECHANICAL_PATHS or path.startswith(DECLARED_UNPROTECTED),
                             f'{path} is run or read by a privileged workflow and is neither protected nor declared')
 
+    def test_the_declared_unprotected_list_is_exact_and_every_entry_is_really_reached(self):
+        # section 7 of the design document: what the privileged workflows read and the gate does NOT protect. Widening the list
+        # would hide an unprotected file; an entry nothing reaches any more is stale.
+        self.assertEqual(DECLARED_UNPROTECTED, ('src/distroless_factory/', 'docs/engineering/contrato-composicao-cli-cl-09.md'))
+        _names, files = privileged_files()
+        for entry in DECLARED_UNPROTECTED:
+            reached = [item for item in files if item.startswith(entry)]
+            self.assertTrue(reached, entry)
+            self.assertFalse(any(gate.is_protected(item) for item in reached), entry)
+
     def test_the_recompute_resolves_relative_paths_with_the_working_directory_and_follows_imports(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
