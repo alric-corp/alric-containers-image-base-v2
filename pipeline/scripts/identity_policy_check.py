@@ -270,8 +270,35 @@ def scan_workflow(text):
             reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
+    # a reusable workflow whose value is on the line after ``uses:``
+    if re.search(r"""(?m)^[\s-]*['"]?uses['"]?\s*:\s*(#.*)?\r?\n\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", text):
+        reuses = True
     return {'triggers': sorted(set(triggers)), 'id_token': id_token, 'assumes_role': assumes,
             'environment': environment, 'reuses_workflow': reuses}
+
+
+PERMISSIONS_HEADER = re.compile(r"""^(\s*)['"]?permissions['"]?\s*:\s*(#.*)?$""")
+PERMISSION_LINE = re.compile(r'^\s+[A-Za-z][A-Za-z-]*\s*:\s*(read|none)\s*(#.*)?$')
+
+
+def permissions_unread(text):
+    """True when a ``permissions`` block, at the workflow or in a job, has any line that is not a known key in plain
+    form with the value read or none. Such a workflow may hold id-token: write in a form the line scan cannot see
+    (escaped or quoted key, complex key), so the caller treats it as able to use OIDC."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+    for number, line in enumerate(lines):
+        header = PERMISSIONS_HEADER.match(line)
+        if not header:
+            continue
+        indent = len(header.group(1))
+        rest = []
+        for follower in lines[number + 1:]:
+            if len(follower) - len(follower.lstrip()) <= indent:
+                break
+            rest.append(follower)
+        if not rest or not all(PERMISSION_LINE.match(item) for item in rest):
+            return True
+    return False
 
 
 def check_workflows(matrix, rules, workflow_texts):
@@ -324,9 +351,9 @@ def check_workflows(matrix, rules, workflow_texts):
             findings.append(f'V-5 {name}: reuses a local workflow, which may assume the role, and the matrix says it does not')
         # An environment changes the OIDC subject (CL-10 4.6), so it is a violation only where the OIDC subject
         # matters: a workflow able to get a token or assume a role, on disk or in the matrix. Fail closed: a
-        # workflow whose triggers cannot be read is treated as capable.
+        # workflow whose triggers or permissions cannot be read in plain form is treated as capable.
         capable = (privileged or scanned['reuses_workflow'] or entry['id_token'] or entry['assumes_role']
-                   or not scanned['triggers'])
+                   or not scanned['triggers'] or permissions_unread(text))
         if scanned['environment'] and capable:
             findings.append(f'V-5 {name}: declares an environment, which changes the OIDC subject (CL-10 4.6)')
     return findings

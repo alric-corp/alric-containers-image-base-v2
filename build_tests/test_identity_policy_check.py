@@ -330,6 +330,61 @@ class WorkflowMutants(unittest.TestCase):
             text = 'on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
             self.assertTrue(self._env_findings(text, matrix), key)
 
+    HEAD = 'on:\n  workflow_dispatch:\n'
+
+    def _with_block(self, block, level):
+        if level == 'workflow':
+            return self.HEAD + block + 'jobs:\n  m:\n    environment: e\n'
+        indented = ''.join('    ' + line + '\n' for line in block.splitlines())
+        return self.HEAD + 'jobs:\n  m:\n' + indented + '    environment: e\n'
+
+    def test_hidden_id_token_forms_in_the_second_position_are_capable(self):
+        forms = {
+            'escaped key': 'permissions:\n  contents: read\n  "id-\\x74oken": write\n',
+            'quoted key': 'permissions:\n  contents: read\n  "id-token": write\n',
+            'complex key': 'permissions:\n  contents: read\n  ? id-token\n  : write\n',
+            'flow value in the block': 'permissions:\n  contents: read\n  id-token: {x: write}\n',
+        }
+        for level in ('workflow', 'job'):
+            for label, block in forms.items():
+                with self.subTest(level=level, form=label):
+                    self.assertTrue(self._env_findings(self._with_block(block, level)))
+
+    def test_plain_read_or_none_permissions_are_not_capable(self):
+        for level in ('workflow', 'job'):
+            block = 'permissions:\n  contents: read\n  actions: none\n  checks: read\n'
+            with self.subTest(level=level):
+                self.assertEqual([], self._env_findings(self._with_block(block, level)))
+
+    def test_a_value_other_than_read_or_none_is_capable(self):
+        for level in ('workflow', 'job'):
+            with self.subTest(level=level):
+                self.assertTrue(self._env_findings(self._with_block('permissions:\n  contents: write\n', level)))
+
+    def test_an_empty_permissions_block_is_capable(self):
+        text = self.HEAD + 'permissions:\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_permissions_forms_that_already_work(self):
+        forms = ('permissions: write-all\n', 'permissions: {id-token: write}\n', 'permissions :\n  id-token: write\n',
+                 'permissions: *anchor\n', 'permissions:\n  id-token:\n    write\n')
+        for block in forms:
+            with self.subTest(block=block):
+                self.assertTrue(self._env_findings(self._with_block(block, 'workflow')))
+
+    def test_crlf_workflow_with_id_token(self):
+        text = self._with_block('permissions:\n  id-token: write\n', 'workflow').replace('\n', '\r\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_reusable_workflow_with_the_value_on_the_next_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/workflows/o.yml\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_external_reusable_workflow_pinned_by_sha(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: org/repo/.github/workflows/o.yml@' + 'a' * 40 + '\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
     def test_environment_fails_closed_when_triggers_cannot_be_read(self):
         text = 'permissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
         self.assertTrue(self._env_findings(text))
