@@ -248,7 +248,7 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(probe(report, 'bucket-policy')['facts']['sids'], ['DenyInsecureTransport', 'DenyVersioningChange'])
         self.assertEqual(probe(report, 'bucket-lifecycle')['facts'], {'rules': 1, 'enabled_rules': 1, 'enabled_rules_with_expiration': 0})
         self.assertEqual(probe(report, 'config-bucket-history')['reason'], 'NO_RECORDER_RECORDING')
-        self.assertEqual(probe(report, 'registry-repositories')['facts'], {'repositories': 1, 'names': ['image-base-go1-26']})
+        self.assertEqual(probe(report, 'registry-repositories')['facts'], {'repositories': 1, 'names': ['image-base-go1-26'], 'names_refused': 0})
         self.assertEqual(probe(report, 'registry-stable:image-base-go1-26')['facts']['digests'], ['sha256:' + 'a' * 64])
 
     def test_versions_of_the_window(self):
@@ -283,8 +283,11 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(report['summary']['ERROR'], 0)
         entry = probe(report, 'bucket-lifecycle')
         self.assertEqual(entry['outcome'], 'DENIED')
-        self.assertEqual((entry['error']['code'], entry['error']['http_status'], entry['error']['request_id']), ('AccessDenied', 403, 'REQ123'))
-        self.assertIn('is not authorized to perform', entry['error']['message'])
+        # closed fields only: the code and the status; no request id and no text of the AWS message (P1-1, P3-5)
+        self.assertEqual((entry['error']['code'], entry['error']['http_status']), ('AccessDenied', 403))
+        self.assertEqual(sorted(entry['error']), ['code', 'denied_action', 'denied_by', 'exception', 'http_status'])
+        self.assertNotIn('REQ123', json.dumps(report))
+        self.assertNotIn('is not authorized to perform', json.dumps(report))
         self.assertIn('s3:GetBucketLifecycleConfiguration', report['denied'])
         self.assertEqual(probe(report, 'cloudtrail:CreateBucket')['outcome'], 'DENIED')
         self.assertEqual(probe(report, 'config-bucket-history')['reason'], 'THE_RECORDER_READS_WERE_NOT_ALLOWED')
@@ -294,14 +297,20 @@ class ScriptTest(unittest.TestCase):
         self.assertFalse(sanitizer.remains(text))
 
     def test_a_denial_is_recognised_by_the_code_and_by_the_status_each_alone(self):
+        # By the authorization code, whatever the status. A 403 whose code is not an authorization code is an
+        # ERROR, not a denial (it may be a credential, a signature or a clock problem).
         report, _, _ = run(**{'s3.get_bucket_versioning': Denied('AccessDenied', 400), 's3.get_bucket_policy': Denied('SomethingElse', 403)})
-        self.assertEqual((probe(report, 'bucket-versioning')['outcome'], probe(report, 'bucket-policy')['outcome']), ('DENIED', 'DENIED'))
+        self.assertEqual((probe(report, 'bucket-versioning')['outcome'], probe(report, 'bucket-policy')['outcome']), ('DENIED', 'ERROR'))
 
     def test_a_bare_role_name_in_an_error_message_is_replaced(self):
+        # The text of an AWS message is never published, masked or not: only closed fields remain.
         message = f'role {ROLE} may not read the bucket {BUCKET} of account {ACCOUNT}'
         report, _, _ = run(**{'s3.get_bucket_policy': Denied(message=message)})
-        text = probe(report, 'bucket-policy')['error']['message']
-        self.assertEqual(text, 'role <ROLE> may not read the bucket <BUCKET> of account <ACCOUNT>')
+        error = probe(report, 'bucket-policy')['error']
+        self.assertNotIn('message', error)
+        text = json.dumps(report)
+        for literal in (ROLE, BUCKET, ACCOUNT, 'may not read'):
+            self.assertNotIn(literal, text)
 
     def test_the_window_includes_both_of_its_limits(self):
         versions = {'Versions': [{'Key': 'v2/DEV/a', 'VersionId': 'v1', 'LastModified': _dt(WINDOW_START)},
@@ -441,7 +450,9 @@ class MainTest(unittest.TestCase):
         sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
         digest = 'a' * 10 + ACCOUNT + 'b' * 42
         self.assertEqual(sanitizer.clean(digest), digest)
-        self.assertFalse(sanitizer.remains(digest))
+        # The account counts anywhere in a text, even inside a digest: a report with it is refused, not masked
+        # (the chance that a real 64-hex digest holds a given 12 digits is about 2e-13).
+        self.assertTrue(sanitizer.remains(digest))
         self.assertEqual(sanitizer.clean(f'x {ACCOUNT} y'), 'x <ACCOUNT> y')
 
 
@@ -469,6 +480,88 @@ LIFECYCLE_IAM_MESSAGE = (f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/kiro
                          f'allows the s3:GetLifecycleConfiguration action')
 
 
+class WorkflowPinsTest(unittest.TestCase):
+    """P3-3 of the reviews: the lines that keep the proof isolated and honest are fixed by text, so that a mutant
+    that drops one of them is killed here (the script is checked on the real botocore in the other test file)."""
+
+    RUN = 'Run the read-only proof'
+    TRAP = "trap 'rm -f -- \"$base/identity/oidc-token\"' EXIT"
+
+    def test_the_run_step_is_isolated_and_the_interpreter_flags_are_fixed(self):
+        run = _step(self.RUN)['run']
+        self.assertIn('env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true', run)
+        self.assertIn('AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials"', run)
+        self.assertIn('"$python_bin" -P -s "$GITHUB_WORKSPACE/pipeline/scripts/aws_readonly_proof.py"', run)
+        env = run[run.index('env -i'):run.index('"$python_bin"')]
+        self.assertEqual(sorted(re.findall(r'(?:^|\s)([A-Z_0-9]+)=', env)),
+                         ['AWS_CONFIG_FILE', 'AWS_EC2_METADATA_DISABLED', 'AWS_SHARED_CREDENTIALS_FILE', 'FACTORY_V2_DEV_ACCOUNT',
+                          'FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'FACTORY_V2_DEV_RECORDS_BUCKET', 'HOME', 'LANG', 'PATH'])
+
+    def test_the_token_is_removed_by_a_trap_before_it_is_written_and_again_after_the_proof(self):
+        run = _step(self.RUN)['run']
+        trap = run.index(self.TRAP)
+        fetch = run.index('python3 -I "$base/identity/oidc_token.py" "$base/identity/oidc-token"')
+        proof = run.index('"$python_bin" -P -s')
+        after = run.index('rm -f -- "$base/identity/oidc-token"\n', proof)
+        self.assertLess(trap, fetch)
+        self.assertLess(fetch, proof)
+        self.assertLess(proof, after)
+        self.assertLess(after, run.index('echo "$rc" > "$base/run/exit"'))
+
+    def test_the_status_of_the_script_is_kept_and_not_masked(self):
+        run = _step(self.RUN)['run']
+        self.assertIn('--window-end "$DISPATCH_WINDOW_END" > "$base/run/stdout.txt" || rc=$?', run)
+        self.assertIn('echo "$rc" > "$base/run/exit"', run)
+        for forbidden in ('|| true', '|| :', 'set +e'):
+            self.assertNotIn(forbidden, run)
+        self.assertNotIn('continue-on-error', _step(self.RUN))
+        self.assertNotIn('if', _step(self.RUN))
+
+    def test_the_verdict_step_ends_with_the_exit_status_and_hides_nothing(self):
+        step = _step('Verdict')
+        run = step['run']
+        self.assertNotIn('if', step)
+        self.assertNotIn('continue-on-error', step)
+        self.assertIn('rc="$(cat "$RUNNER_TEMP/aws-readonly-proof/run/exit")"', run)
+        self.assertEqual(run.rstrip().splitlines()[-1].strip(), 'exit "$rc"')
+        self.assertEqual(STEPS[-1]['name'], 'Verdict')
+        for forbidden in ('|| true', '|| :', 'exit 0'):
+            self.assertNotIn(forbidden, run)
+        self.assertEqual(sorted(re.findall(r'(?m)^\s+([0-9*])\) ', run)), ['*', '0', '1', '2'])
+
+    def test_the_repository_variables_reach_only_the_configuration_step(self):
+        step = _step('Check the configuration')
+        self.assertEqual(step['env'], {'FACTORY_V2_DEV_ACCOUNT': '${{ vars.FACTORY_V2_DEV_ACCOUNT }}',
+                                       'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': '${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}',
+                                       'FACTORY_V2_DEV_RECORDS_BUCKET': '${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}'})
+        self.assertEqual(TEXT.count('vars.'), 3)
+        self.assertNotIn('vars.', json.dumps(JOB['env']))
+        self.assertNotIn('vars.', json.dumps([item for item in STEPS if item is not step]))
+
+    def test_the_sdk_is_the_hash_locked_one(self):
+        run = _step('Install the pinned AWS SDK')['run']
+        self.assertIn('--require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt', run)
+        self.assertIn('python -m pip check', run)
+
+
+def _denied_message(action, tail):
+    return (f'User: arn:aws:sts::{ACCOUNT}:assumed-role/{ROLE}/kiro-proof is not authorized to perform: {action} '
+            f'on resource: "arn:aws:s3:::{BUCKET}" {tail}')
+
+
+def named(kind, code=None, status=None, message=''):
+    """An exception whose class is called ``kind`` (botocore's ReadTimeoutError and the like), with or without an answer."""
+    error = type(kind, (Exception,), {})('raw text that must never reach the report')
+    if code is not None or status is not None:
+        error.response = {'Error': {'Code': code, 'Message': message}, 'ResponseMetadata': {'HTTPStatusCode': status, 'RequestId': 'REQ123'}}
+    return error
+
+
+def life(**over):
+    report, _, _ = run(**over)
+    return report['lifecycle_read']
+
+
 class LifecycleReadTest(unittest.TestCase):
     """G-6 of #234 (D59 section 2): the lifecycle read of the records bucket is stated unambiguously."""
 
@@ -480,7 +573,8 @@ class LifecycleReadTest(unittest.TestCase):
         report, _, _ = run()
         self.assertEqual(self.lifecycle(report), {
             'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
-            'verdict': 'ALLOWED_WITH_CONFIGURATION', 'error_code': None, 'denied_action': None})
+            'verdict': 'ALLOWED_WITH_CONFIGURATION', 'result_class': 'ALLOWED', 'authorizes': 'CLOSES_G6', 'reason': None,
+            'error_code': None, 'denied_action': None, 'denied_by': None})
 
     def test_an_empty_configuration_is_still_a_configuration(self):
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': {'Rules': []}})
@@ -490,22 +584,30 @@ class LifecycleReadTest(unittest.TestCase):
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('NoSuchLifecycleConfiguration', 404)})
         self.assertEqual(self.lifecycle(report), {
             'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
-            'verdict': 'ALLOWED_NO_CONFIGURATION', 'error_code': 'NoSuchLifecycleConfiguration', 'denied_action': None})
+            'verdict': 'ALLOWED_NO_CONFIGURATION', 'result_class': 'ALLOWED', 'authorizes': 'CLOSES_G6', 'reason': None,
+            'error_code': 'NoSuchLifecycleConfiguration', 'denied_action': None, 'denied_by': None})
 
     def test_denied_names_the_effective_error_and_the_iam_action(self):
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)})
         found = self.lifecycle(report)
-        self.assertEqual((found['verdict'], found['error_code'], found['denied_action']),
-                         ('DENIED', 'AccessDenied', 's3:GetLifecycleConfiguration'))
-        # the message is sanitized, and the named action is the one the matrix has to grant
-        message = probe(report, 'bucket-lifecycle')['error']['message']
-        self.assertIn('no identity-based policy allows the s3:GetLifecycleConfiguration action', message)
+        self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['error_code'], found['denied_action'],
+                          found['denied_by'], found['authorizes']),
+                         ('DENIED', 'DENIAL_OBSERVED', None, 'AccessDenied', 's3:GetLifecycleConfiguration', 'identity_policy',
+                          'IAM_MINIMAL_ADJUSTMENT'))
+        # the named action is the one the matrix has to grant; the text of the message is not published
+        self.assertNotIn('message', probe(report, 'bucket-lifecycle')['error'])
+        self.assertNotIn('no identity-based policy', json.dumps(report))
 
     def test_denied_without_a_named_action_is_still_denied(self):
-        for error in (Denied('AccessDenied', 403, message='Access Denied'), Denied('SomethingElse', 403), Denied('AccessDeniedException', 400)):
-            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': error})
-            found = self.lifecycle(report)
-            self.assertEqual((found['verdict'], found['denied_action']), ('DENIED', None))
+        # An authorization code, the bucket reads allowed and no action named: DENIED, with an unknown cause, which
+        # authorizes no IAM change (only the cause identity_policy does).
+        for error in (Denied('AccessDenied', 403, message='Access Denied'), Denied('AccessDeniedException', 400), Denied('Forbidden', 403)):
+            found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': error})[0])
+            self.assertEqual((found['verdict'], found['denied_action'], found['denied_by'], found['authorizes']),
+                             ('DENIED', None, 'unknown', 'NO_IAM_CHANGE'))
+        # A 403 whose code is not an authorization code is not a denial.
+        found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': Denied('SomethingElse', 403)})[0])
+        self.assertEqual((found['verdict'], found['reason']), ('INVALID_CONFIGURATION', 'FORBIDDEN_OTHER_CODE'))
 
     def test_the_named_action_is_read_only_in_the_closed_form(self):
         for message in ('is not authorized to perform: s3:' + 'A' * 70 + ' on x',
@@ -514,22 +616,25 @@ class LifecycleReadTest(unittest.TestCase):
             self.assertIsNone(self.lifecycle(report)['denied_action'], message)
 
     def test_any_other_error_is_an_error_not_an_absence_nor_a_denial(self):
-        for code, status in (('SlowDown', 503), ('InternalError', 500), ('NoSuchBucket', 404)):
-            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status)})
-            self.assertEqual(self.lifecycle(report)['verdict'], 'ERROR', code)
+        for code, status, verdict, reason in (('SlowDown', 503, 'TRANSIENT_ERROR', 'THROTTLING'), ('InternalError', 500, 'TRANSIENT_ERROR', 'SERVER_ERROR'),
+                                              ('NoSuchBucket', 404, 'INVALID_CONFIGURATION', 'BUCKET_ABSENT')):
+            found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status)})[0])
+            self.assertEqual((found['verdict'], found['reason']), (verdict, reason), code)
 
     def test_another_absence_code_is_not_an_absence_of_the_lifecycle(self):
         # NoSuchBucketPolicy and ImageNotFoundException make a probe ALLOWED and absent, but only
         # NoSuchLifecycleConfiguration is evidence that the lifecycle read was allowed.
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('NoSuchBucketPolicy', 404)})
-        self.assertEqual((probe(report, 'bucket-lifecycle')['outcome'], self.lifecycle(report)['verdict']), ('ALLOWED', 'ERROR'))
+        self.assertEqual((probe(report, 'bucket-lifecycle')['outcome'], self.lifecycle(report)['verdict'], self.lifecycle(report)['reason']),
+                         ('ALLOWED', 'TRANSIENT_ERROR', 'UNCLASSIFIED_ERROR'))
 
     def test_without_a_matching_identity_the_read_was_not_run(self):
         report, _, stand_ins = run(**{'sts.get_caller_identity': {'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/other-role/s'}})
         self.assertFalse(report['identity_matched'])
         self.assertEqual(self.lifecycle(report), {
             'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': 's3:GetLifecycleConfiguration',
-            'verdict': 'NOT_RUN', 'error_code': None, 'denied_action': None})
+            'verdict': 'IDENTITY_MISMATCH', 'result_class': 'IDENTITY_OR_ACCOUNT_MISMATCH', 'authorizes': 'FIX_CONFIGURATION_OR_IDENTITY',
+            'reason': 'IDENTITY_NOT_MATCHED', 'error_code': None, 'denied_action': None, 'denied_by': None})
         self.assertEqual(stand_ins['s3'].calls, [])
 
     def test_the_three_answers_never_share_a_verdict(self):
@@ -572,6 +677,323 @@ class LifecycleReadTest(unittest.TestCase):
         self.assertEqual(PROOF.LIFECYCLE_IAM_ACTION, 's3:GetLifecycleConfiguration')
 
 
+class LifecycleClassesTest(unittest.TestCase):
+    """Owner decision D60 section 6: six closed classes, a 403 is never read as the lack of the IAM action, and only
+    a denial observed with the cause identity_policy authorizes the minimal IAM adjustment."""
+
+    ODD = ('UnrecognizedClientException', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'RequestTimeTooSkewed')
+
+    def test_the_classes_and_what_each_authorizes_are_closed(self):
+        self.assertEqual(PROOF.RESULT_CLASS, {
+            'ALLOWED_WITH_CONFIGURATION': 'ALLOWED', 'ALLOWED_NO_CONFIGURATION': 'ALLOWED', 'DENIED': 'DENIAL_OBSERVED',
+            'IDENTITY_MISMATCH': 'IDENTITY_OR_ACCOUNT_MISMATCH', 'DENIED_CAUSE_UNKNOWN': 'DENIAL_CAUSE_UNDETERMINED',
+            'TRANSIENT_ERROR': 'TRANSIENT_ERROR', 'INVALID_CONFIGURATION': 'INVALID_CONFIGURATION'})
+        self.assertEqual(PROOF.AUTHORIZES, {
+            'ALLOWED': 'CLOSES_G6', 'DENIAL_OBSERVED': 'NO_IAM_CHANGE', 'IDENTITY_OR_ACCOUNT_MISMATCH': 'FIX_CONFIGURATION_OR_IDENTITY',
+            'DENIAL_CAUSE_UNDETERMINED': 'INCONCLUSIVE', 'TRANSIENT_ERROR': 'INCONCLUSIVE', 'INVALID_CONFIGURATION': 'FIX_CONFIGURATION_OR_IDENTITY'})
+        self.assertEqual(len(set(PROOF.RESULT_CLASS.values())), 6)
+
+    # --- class 1: allowed
+    def test_class_1_allowed_closes_g6_and_changes_no_iam(self):
+        for answer, verdict in (({'Rules': [{'Status': 'Enabled'}]}, 'ALLOWED_WITH_CONFIGURATION'),
+                                (Denied('NoSuchLifecycleConfiguration', 404), 'ALLOWED_NO_CONFIGURATION')):
+            found = life(**{'s3.get_bucket_lifecycle_configuration': answer})
+            self.assertEqual((found['verdict'], found['result_class'], found['authorizes'], found['reason'], found['denied_by']),
+                             (verdict, 'ALLOWED', 'CLOSES_G6', None, None))
+
+    # --- class 2: the denial observed, three facts together
+    def test_class_2_needs_an_authorization_code(self):
+        for code, status in (('AccessDenied', 403), ('AccessDeniedException', 400), ('UnauthorizedOperation', 403),
+                             ('Forbidden', 403), ('403', 403), ('AuthorizationError', 403)):
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status)})
+            self.assertEqual((found['verdict'], found['result_class']), ('DENIED', 'DENIAL_OBSERVED'), code)
+        for code in self.ODD:
+            self.assertNotEqual(life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, 403)})['verdict'], 'DENIED', code)
+        self.assertEqual(PROOF.DENIED_CODES, frozenset({'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation',
+                                                        'Forbidden', '403', 'AuthorizationError'}))
+
+    def test_class_2_needs_the_two_bucket_reads_allowed(self):
+        for read, code in (('s3.head_bucket', '403'), ('s3.get_bucket_versioning', 'AccessDenied')):
+            found = life(**{read: Denied(code, 403), 's3.get_bucket_lifecycle_configuration': Denied()})
+            self.assertEqual((found['verdict'], found['reason']), ('DENIED_CAUSE_UNKNOWN', 'BUCKET_READS_NOT_ALLOWED'), read)
+        # an error of either read is not an allowed read either
+        found = life(**{'s3.get_bucket_versioning': Denied('SlowDown', 503), 's3.get_bucket_lifecycle_configuration': Denied()})
+        self.assertEqual((found['verdict'], found['reason']), ('DENIED_CAUSE_UNKNOWN', 'BUCKET_READS_NOT_ALLOWED'))
+
+    def test_class_2_needs_no_other_action_named(self):
+        for action in ('s3:ListBucket', 's3:GetBucketVersioning', 's3:*', 'sts:AssumeRole'):
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(
+                message=_denied_message(action, 'because no identity-based policy allows the action'))})
+            self.assertEqual((found['verdict'], found['reason'], found['denied_action'], found['denied_by'], found['authorizes']),
+                             ('DENIED_CAUSE_UNKNOWN', 'OTHER_ACTION_DENIED', action, None, 'INCONCLUSIVE'), action)
+        for message in (_denied_message('s3:GetLifecycleConfiguration', 'because no identity-based policy allows the action'), 'Access Denied', ''):
+            self.assertEqual(life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})['verdict'], 'DENIED')
+
+    def test_only_a_denial_by_the_identity_policy_authorizes_the_iam_adjustment(self):
+        tails = {'identity_policy': 'because no identity-based policy allows the action', 'resource_policy': 'with an explicit deny in a resource-based policy',
+                 'scp': 'with an explicit deny in a service control policy', 'permissions_boundary': 'because no permissions boundary allows the action',
+                 'session_policy': 'with an explicit deny in a session policy', 'unknown': 'because of something else'}
+        for cause, tail in tails.items():
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
+            self.assertEqual((found['verdict'], found['denied_by']), ('DENIED', cause))
+            self.assertEqual(found['authorizes'], 'IAM_MINIMAL_ADJUSTMENT' if cause == 'identity_policy' else 'NO_IAM_CHANGE', cause)
+
+    # --- class 3: identity or account divergent
+    def test_class_3_a_wrong_expected_owner_denies_every_read_of_the_bucket(self):
+        # S3 answers a wrong ExpectedBucketOwner with 403 to all the reads of the bucket (HeadBucket has no body: code 403).
+        found = life(**{'s3.head_bucket': Denied('403', 403), 's3.get_bucket_versioning': Denied(), 's3.get_bucket_lifecycle_configuration': Denied(),
+                        's3.get_bucket_policy': Denied()})
+        self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['denied_by'], found['authorizes']),
+                         ('IDENTITY_MISMATCH', 'IDENTITY_OR_ACCOUNT_MISMATCH', 'ALL_BUCKET_READS_DENIED', None, 'FIX_CONFIGURATION_OR_IDENTITY'))
+
+    def test_class_3_the_identity_of_the_caller_is_not_the_expected_one(self):
+        for answer in ({'Account': ACCOUNT, 'Arn': f'arn:aws:sts::{ACCOUNT}:assumed-role/other-role/s'},
+                       {'Account': '210987654321', 'Arn': f'arn:aws:sts::210987654321:assumed-role/{ROLE}/s'},
+                       {'Account': ACCOUNT, 'Arn': f'arn:aws:iam::{ACCOUNT}:user/someone'}):
+            found = life(**{'sts.get_caller_identity': answer})
+            self.assertEqual((found['verdict'], found['reason']), ('IDENTITY_MISMATCH', 'IDENTITY_NOT_MATCHED'))
+
+    def test_class_3_an_account_problem_is_not_an_iam_diagnosis(self):
+        for code in ('AccountProblem', 'AllAccessDisabled'):
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, 403)})
+            self.assertEqual((found['verdict'], found['reason'], found['authorizes']), ('IDENTITY_MISMATCH', 'ACCOUNT_STATE', 'FIX_CONFIGURATION_OR_IDENTITY'))
+
+    # --- class 4: cause of the denial undetermined
+    def test_class_4_a_denial_without_the_preconditions_is_inconclusive(self):
+        found = life(**{'s3.head_bucket': Denied('403', 403), 's3.get_bucket_lifecycle_configuration': Denied()})
+        self.assertEqual((found['verdict'], found['result_class'], found['authorizes']), ('DENIED_CAUSE_UNKNOWN', 'DENIAL_CAUSE_UNDETERMINED', 'INCONCLUSIVE'))
+        found = life(**{'sts.get_caller_identity': Denied()})
+        self.assertEqual((found['verdict'], found['reason']), ('DENIED_CAUSE_UNKNOWN', 'IDENTITY_NOT_READ'))
+
+    # --- class 5: transient error
+    def test_class_5_throttling_server_network_and_timeout_are_transient(self):
+        cases = [(Denied(code, status), 'THROTTLING') for code, status in (('SlowDown', 503), ('Throttling', 400), ('ThrottlingException', 400),
+                                                                           ('RequestLimitExceeded', 503), ('TooManyRequestsException', 429))]
+        cases += [(Denied(code, status), 'SERVER_ERROR') for code, status in (('InternalError', 500), ('ServiceUnavailable', 503), ('Whatever', 502))]
+        cases += [(named(kind), 'NETWORK_OR_TIMEOUT') for kind in ('EndpointConnectionError', 'ConnectionClosedError', 'ReadTimeoutError',
+                                                                 'ConnectTimeoutError', 'SSLError', 'TimeoutError', 'OSError')]
+        cases += [(Denied('RequestTimeout', 400), 'NETWORK_OR_TIMEOUT'), (named('SomethingNew'), 'UNCLASSIFIED_ERROR'),
+                  (Denied('WeirdCode', 400), 'UNCLASSIFIED_ERROR')]
+        for error, reason in cases:
+            found = life(**{'s3.get_bucket_lifecycle_configuration': error})
+            self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['authorizes']),
+                             ('TRANSIENT_ERROR', 'TRANSIENT_ERROR', reason, 'INCONCLUSIVE'), repr(getattr(error, 'response', type(error).__name__)))
+
+    # --- class 6: invalid configuration
+    def test_class_6_credential_signature_clock_region_and_configuration(self):
+        cases = [(Denied('UnrecognizedClientException', 403), 'CREDENTIAL'), (Denied('InvalidAccessKeyId', 403), 'CREDENTIAL'),
+                 (Denied('ExpiredToken', 400), 'CREDENTIAL'), (named('NoCredentialsError'), 'CREDENTIAL'), (named('PartialCredentialsError'), 'CREDENTIAL'),
+                 (Denied('SignatureDoesNotMatch', 403), 'SIGNATURE_OR_CLOCK'), (Denied('RequestTimeTooSkewed', 403), 'SIGNATURE_OR_CLOCK'),
+                 (Denied('AuthorizationHeaderMalformed', 400), 'REGION_OR_CONFIGURATION'), (Denied('PermanentRedirect', 301), 'REGION_OR_CONFIGURATION'),
+                 (named('NoRegionError'), 'REGION_OR_CONFIGURATION'), (named('ProfileNotFound'), 'REGION_OR_CONFIGURATION'),
+                 (Denied('NoSuchBucket', 404), 'BUCKET_ABSENT'), (Denied('SomethingElse', 403), 'FORBIDDEN_OTHER_CODE')]
+        for error, reason in cases:
+            found = life(**{'s3.get_bucket_lifecycle_configuration': error})
+            self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['authorizes']),
+                             ('INVALID_CONFIGURATION', 'INVALID_CONFIGURATION', reason, 'FIX_CONFIGURATION_OR_IDENTITY'),
+                             repr(getattr(error, 'response', type(error).__name__)))
+
+    def test_an_odd_403_never_authorizes_an_iam_change(self):
+        # The sweep: whatever the answer, the IAM adjustment is authorized only by a DENIED with the cause identity_policy.
+        errors = [Denied(code, status) for code in ('AccessDenied', 'SlowDown', 'SignatureDoesNotMatch', 'NoSuchBucket', '403', 'Weird', 'AccountProblem')
+                  for status in (400, 403, 404, 500)]
+        errors += [Denied(message=message) for message in ('', 'Access Denied', _denied_message('s3:ListBucket', 'because no identity-based policy allows the action'),
+                                                           _denied_message('s3:GetLifecycleConfiguration', 'with an explicit deny in a service control policy'))]
+        errors += [named(kind) for kind in ('NoCredentialsError', 'EndpointConnectionError', 'ValueError')]
+        seen = set()
+        for error in errors:
+            for extra in ({}, {'s3.head_bucket': Denied('403', 403)}, {'s3.get_bucket_versioning': Denied()}):
+                found = life(**{'s3.get_bucket_lifecycle_configuration': error, **extra})
+                seen.add(found['authorizes'])
+                if found['authorizes'] == 'IAM_MINIMAL_ADJUSTMENT':
+                    self.assertEqual((found['verdict'], found['denied_by'], found['reason']), ('DENIED', 'identity_policy', None))
+        self.assertLessEqual(seen, {'CLOSES_G6', 'IAM_MINIMAL_ADJUSTMENT', 'NO_IAM_CHANGE', 'FIX_CONFIGURATION_OR_IDENTITY', 'INCONCLUSIVE'})
+
+    def test_every_class_is_reachable_and_the_exit_status_follows_the_class(self):
+        reached = {}
+        scenarios = {'ALLOWED': {}, 'DENIAL_OBSERVED': {'s3.get_bucket_lifecycle_configuration': Denied()},
+                     'IDENTITY_OR_ACCOUNT_MISMATCH': {'s3.head_bucket': Denied('403', 403), 's3.get_bucket_versioning': Denied(),
+                                                      's3.get_bucket_lifecycle_configuration': Denied(), 's3.get_bucket_policy': Denied()},
+                     'DENIAL_CAUSE_UNDETERMINED': {'s3.head_bucket': Denied('403', 403), 's3.get_bucket_lifecycle_configuration': Denied()},
+                     'TRANSIENT_ERROR': {'s3.get_bucket_lifecycle_configuration': Denied('SlowDown', 503)},
+                     'INVALID_CONFIGURATION': {'s3.get_bucket_lifecycle_configuration': Denied('SignatureDoesNotMatch', 403)}}
+        for expected, over in scenarios.items():
+            out = tempfile.mkdtemp()
+            with redirect_stdout(io.StringIO()):
+                rc = PROOF.main(['--out', out, '--profile', 'p', '--proof-start', PROOF_START, '--window-start', WINDOW_START,
+                                 '--window-end', WINDOW_END], environ=ENVIRON, clients=clients(**over), now=NOW)
+            written = json.loads((Path(out) / 'report.json').read_text(encoding='utf-8'))
+            reached[expected] = (written['lifecycle_read']['result_class'], rc)
+            self.assertIn(f'bucket lifecycle class: {expected}', (Path(out) / 'summary.md').read_text(encoding='utf-8'))
+        self.assertEqual(reached, {'ALLOWED': ('ALLOWED', 0), 'DENIAL_OBSERVED': ('DENIAL_OBSERVED', 0),
+                                   'IDENTITY_OR_ACCOUNT_MISMATCH': ('IDENTITY_OR_ACCOUNT_MISMATCH', 1),
+                                   'DENIAL_CAUSE_UNDETERMINED': ('DENIAL_CAUSE_UNDETERMINED', 1),
+                                   'TRANSIENT_ERROR': ('TRANSIENT_ERROR', 1), 'INVALID_CONFIGURATION': ('INVALID_CONFIGURATION', 1)})
+
+    def test_the_summary_states_class_reason_cause_and_what_is_authorized(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message(
+            's3:GetLifecycleConfiguration', 'with an explicit deny in a resource-based policy'))})
+        lines = PROOF.summary_text(report).splitlines()
+        for line in ('bucket lifecycle read (s3:GetLifecycleConfiguration): DENIED', 'bucket lifecycle class: DENIAL_OBSERVED',
+                     'bucket lifecycle reason: none', 'bucket lifecycle denied by: resource_policy', 'bucket lifecycle authorizes: NO_IAM_CHANGE'):
+            self.assertIn(line, lines)
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)})
+        self.assertIn('bucket lifecycle authorizes: IAM_MINIMAL_ADJUSTMENT', PROOF.summary_text(report).splitlines())
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('SlowDown', 503)})
+        lines = PROOF.summary_text(report).splitlines()
+        for line in ('bucket lifecycle class: TRANSIENT_ERROR', 'bucket lifecycle reason: THROTTLING', 'bucket lifecycle denied by: none',
+                     'bucket lifecycle authorizes: INCONCLUSIVE'):
+            self.assertIn(line, lines)
+
+
+class DeniedByTest(unittest.TestCase):
+    """P2-2 / P3-1: who denied, from the standard words of the AWS message only, never the message."""
+
+    CASES = (('identity_policy', 'because no identity-based policy allows the s3:GetLifecycleConfiguration action'),
+             ('identity_policy', 'with an explicit deny in an identity-based policy'),
+             ('resource_policy', 'because no resource-based policy allows the s3:GetLifecycleConfiguration action'),
+             ('resource_policy', 'with an explicit deny in a resource-based policy'),
+             ('scp', 'because no service control policy allows the s3:GetLifecycleConfiguration action'),
+             ('scp', 'with an explicit deny in a service control policy'),
+             ('permissions_boundary', 'because no permissions boundary allows the s3:GetLifecycleConfiguration action'),
+             ('permissions_boundary', 'with an explicit deny in a permissions boundary'),
+             ('session_policy', 'because no session policy allows the s3:GetLifecycleConfiguration action'),
+             ('session_policy', 'with an explicit deny in a session policy'))
+
+    def test_each_standard_phrase_names_its_cause(self):
+        for cause, tail in self.CASES:
+            with self.subTest(tail=tail):
+                report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
+                found = report['lifecycle_read']
+                self.assertEqual((found['verdict'], found['denied_by']), ('DENIED', cause))
+                self.assertEqual(probe(report, 'bucket-lifecycle')['error']['denied_by'], cause)
+
+    def test_the_words_are_case_insensitive_and_the_message_is_never_copied(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message(
+            's3:GetLifecycleConfiguration', 'WITH AN EXPLICIT DENY IN A SERVICE CONTROL POLICY'))})
+        self.assertEqual(report['lifecycle_read']['denied_by'], 'scp')
+        self.assertNotIn('EXPLICIT', json.dumps(report).upper().replace('EXPLICIT_DENY', ''))
+
+    def test_no_words_or_several_causes_is_unknown(self):
+        for message in ('Access Denied', '', _denied_message('s3:GetLifecycleConfiguration', 'because something else'),
+                        _denied_message('s3:GetLifecycleConfiguration',
+                                        'because no identity-based policy allows the action; with an explicit deny in a service control policy')):
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})
+            self.assertEqual(report['lifecycle_read']['denied_by'], 'unknown', message)
+
+    def test_the_values_are_closed(self):
+        closed = {'identity_policy', 'resource_policy', 'scp', 'permissions_boundary', 'session_policy', 'unknown'}
+        self.assertEqual({cause for cause, _ in PROOF.DENIED_BY_WORDS} | {'unknown'}, closed)
+        for _, tail in self.CASES:
+            report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
+            self.assertIn(report['lifecycle_read']['denied_by'], closed)
+
+    def test_who_denied_is_only_recorded_for_an_authorization_answer(self):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('SlowDown', 503, message=_denied_message(
+            's3:GetLifecycleConfiguration', 'because no identity-based policy allows the action'))})
+        self.assertIsNone(probe(report, 'bucket-lifecycle')['error']['denied_by'])
+        self.assertIsNone(report['lifecycle_read']['denied_by'])
+
+
+class ClosedReportTest(unittest.TestCase):
+    """P1-1 (the coordination's decision) and P3-5: no request id, no raw message, free names only in closed form,
+    shapes that must not be published are refused, not masked."""
+
+    def test_no_request_id_anywhere_not_even_on_the_happy_path(self):
+        report, _, _ = run()
+        self.assertNotIn('request_id', json.dumps(report))
+        self.assertNotIn('REQ123', json.dumps(report))
+        report, _, _ = run(**{'s3.get_bucket_policy': Denied('NoSuchBucketPolicy', 404), 's3.get_bucket_lifecycle_configuration': Denied()})
+        self.assertNotIn('request_id', json.dumps(report))
+        self.assertNotIn('REQ123', json.dumps(report))
+
+    def test_no_message_key_and_no_raw_text_in_any_error_path(self):
+        message = f'role {ROLE} {ACCOUNT} {BUCKET} AKIAABCDEFGHIJKLMNOP 2001:db8::1 session kiro-proof secret-words'
+        over = {f'{service}.{name}': Denied('AccessDenied', 403, message=message) for service, name in (
+            ('s3', 'head_bucket'), ('s3', 'get_bucket_versioning'), ('s3', 'get_bucket_lifecycle_configuration'), ('s3', 'get_bucket_policy'),
+            ('s3', 'list_object_versions'), ('cloudtrail', 'lookup_events'), ('config', 'describe_configuration_recorders'),
+            ('ecr', 'describe_repositories'))}
+        report, sanitizer, _ = run(**over)
+        text = json.dumps(report) + PROOF.summary_text(report)
+        for item in report['probes']:
+            self.assertNotIn('message', item.get('error') or {})
+        for literal in (ROLE, ACCOUNT, BUCKET, 'AKIA', '2001:db8', 'kiro-proof', 'secret-words'):
+            self.assertNotIn(literal, text)
+        self.assertFalse(sanitizer.remains(text))
+
+    def test_an_exception_text_and_an_odd_type_name_never_reach_the_report(self):
+        class Odd(Exception):
+            pass
+        Odd.__name__ = 'not a name: secret'
+        report, _, _ = run(**{'s3.get_bucket_policy': Odd('secret text')})
+        entry = probe(report, 'bucket-policy')
+        self.assertEqual((entry['outcome'], entry['error']['exception']), ('ERROR', 'Exception'))
+        self.assertNotIn('secret', json.dumps(report))
+
+    def test_a_policy_sid_enters_only_in_a_closed_form_and_the_rest_is_counted(self):
+        policy = {'Statement': [{'Sid': 'DenyVersioningChange', 'Effect': 'Deny'}, {'Sid': f'Allow{ACCOUNT}Read', 'Effect': 'Allow'},
+                                {'Sid': 'AKIAABCDEFGHIJKLMNOP', 'Effect': 'Allow'}, {'Sid': 'has space', 'Effect': 'Allow'},
+                                {'Sid': 'Fine1', 'Effect': 'Allow'}, {'Effect': 'Allow'}]}
+        report, sanitizer, _ = run(**{'s3.get_bucket_policy': {'Policy': json.dumps(policy)}})
+        facts = probe(report, 'bucket-policy')['facts']
+        self.assertEqual((facts['sids'], facts['sids_refused']), (['DenyVersioningChange', 'Fine1'], 3))
+        self.assertFalse(sanitizer.remains(json.dumps(report)))
+
+    def test_a_repository_name_with_an_identifier_is_counted_not_listed(self):
+        repositories = {'repositories': [{'repositoryName': 'image-base-go1-26'}, {'repositoryName': f'image-base-{ACCOUNT}-x'},
+                                         {'repositoryName': 'image-base-AKIAABCDEFGHIJKLMNOP'}, {'repositoryName': 'image-base-Bad Name'},
+                                         {'repositoryName': 'other'}]}
+        report, _, stand_ins = run(**{'ecr.describe_repositories': repositories})
+        facts = probe(report, 'registry-repositories')['facts']
+        self.assertEqual(facts, {'repositories': 4, 'names': ['image-base-go1-26'], 'names_refused': 3})
+        self.assertEqual([call[1]['repositoryName'] for call in stand_ins['ecr'].calls if call[0] == 'describe_images'], ['image-base-go1-26'])
+
+    def test_free_text_of_cloudtrail_and_config_enters_only_in_a_closed_form(self):
+        body = {'eventTime': 'yesterday at noon', 'eventName': 'PutBucketVersioning', 'errorCode': f'Err {ACCOUNT} text',
+                'requestParameters': {'bucketName': BUCKET, 'VersioningConfiguration': {'Status': 'Weird status'}},
+                'userIdentity': {'type': 'Some Odd Type 123456789012'}}
+        report, sanitizer, _ = run(**{'cloudtrail.lookup_events': {'Events': [{'EventName': 'x', 'CloudTrailEvent': json.dumps(body)}]}})
+        row = probe(report, 'cloudtrail:PutBucketVersioning')['facts']['events'][0]
+        self.assertEqual(row, {'event_time': None, 'actor': 'UNKNOWN', 'error_code': None, 'versioning_status': None})
+        self.assertFalse(sanitizer.remains(json.dumps(report)))
+        item = {'configurationItemCaptureTime': _dt('2026-11-07T15:00:00Z'), 'configurationItemStatus': 'free text status',
+                'configuration': json.dumps({'versioningConfiguration': {'status': 'Weird'}})}
+        report, _, _ = run(**{'config.describe_configuration_recorders': {'ConfigurationRecorders': [{'name': 'x'}]},
+                              'config.describe_configuration_recorder_status': {'ConfigurationRecordersStatus': [{'recording': True}]},
+                              'config.get_resource_config_history': {'configurationItems': [item]}})
+        self.assertEqual(probe(report, 'config-bucket-history')['facts']['history'],
+                         [{'capture_time': '2026-11-07T15:00:00Z', 'status': None, 'versioning': None}])
+
+    def test_the_shapes_that_must_not_be_published_are_refused_not_masked(self):
+        sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
+        for label, text in {'AKIA key': 'x AKIAABCDEFGHIJKLMNOP y', 'ASIA key': 'ASIAABCDEFGHIJKLMNOP', 'AIDA id': 'AIDAABCDEFGHIJKLMNOP',
+                            'AROA id': 'AROAABCDEFGHIJKLMNOP', 'IPv6 full': 'a 2001:0db8:85a3:0000:0000:8a2e:0370:7334 b',
+                            'IPv6 short': 'a 2001:db8::1 b', 'IPv6 loopback': 'a ::1 b', 'assumed role': 'assumed-role/x/s',
+                            'account glued to letters': f'Allow{ACCOUNT}Read', 'account in a digest': 'a' * 10 + ACCOUNT + 'b' * 42}.items():
+            with self.subTest(label):
+                self.assertTrue(sanitizer.remains(text))
+                out = tempfile.mkdtemp()
+                report = {'identity_matched': True, 'probes': [], 'summary': {'ALLOWED': 0, 'DENIED': 0, 'ERROR': 0, 'NOT_RUN': 0},
+                          'lifecycle_read': PROOF.lifecycle_read([]), 'leak': text}
+                self.assertFalse(PROOF.write_outputs(report, sanitizer, out))
+                self.assertEqual(list(Path(out).iterdir()), [])
+
+    def test_instants_digests_and_actions_are_not_taken_for_those_shapes(self):
+        sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
+        for text in ('2026-11-21T12:00:00Z', 'sha256:' + 'a1b2' * 16, 's3:GetLifecycleConfiguration', 'sts:AssumeRoleWithWebIdentity',
+                     'cloudtrail:LookupEvents', 'range 2026-11-19T14:00:00Z to 2026-11-19T14:20:00Z', 'ecr:DescribeImages',
+                     'bucket lifecycle read (s3:GetLifecycleConfiguration): DENIED'):
+            self.assertFalse(sanitizer.remains(text), text)
+
+    def test_a_complete_happy_report_is_written(self):
+        # The refusals above must not stop a real, clean report: every probe of the happy path, written whole.
+        out = tempfile.mkdtemp()
+        with redirect_stdout(io.StringIO()):
+            rc = PROOF.main(['--out', out, '--profile', 'p', '--proof-start', PROOF_START, '--window-start', WINDOW_START,
+                             '--window-end', WINDOW_END], environ=ENVIRON, clients=clients(), now=NOW)
+        self.assertEqual((rc, sorted(path.name for path in Path(out).iterdir())), (0, ['report.json', 'summary.md']))
+
+
 class GuardTest(unittest.TestCase):
     def test_every_read_of_the_list_passes_and_everything_else_is_refused(self):
         guard = PROOF.Guard()
@@ -586,6 +1008,20 @@ class GuardTest(unittest.TestCase):
             with self.assertRaises(PROOF.WriteRefused, msg=f'{service} {name}'):
                 guard.check(model=_Model(service, name), params={})
         self.assertEqual(len(guard.refused), 13)
+
+    def test_the_list_of_reads_is_exactly_this_one(self):
+        # Adding an operation to the list, a write above all, must fail a test: the set is fixed here, by value.
+        self.assertEqual(PROOF.READ_OPERATIONS, {
+            'sts': frozenset({'GetCallerIdentity', 'AssumeRoleWithWebIdentity'}),
+            's3': frozenset({'HeadBucket', 'GetBucketVersioning', 'GetBucketLifecycleConfiguration', 'GetBucketPolicy', 'ListObjectVersions'}),
+            'cloudtrail': frozenset({'LookupEvents'}),
+            'config': frozenset({'DescribeConfigurationRecorders', 'DescribeConfigurationRecorderStatus', 'GetResourceConfigHistory'}),
+            'ecr': frozenset({'DescribeRepositories', 'DescribeImages'})})
+        self.assertEqual(sum(len(names) for names in PROOF.READ_OPERATIONS.values()), 13)
+        for names in PROOF.READ_OPERATIONS.values():
+            for name in names:
+                self.assertRegex(name, r'^(Get|Head|List|Describe|Lookup|AssumeRoleWithWebIdentity)')
+        self.assertEqual(PROOF.Guard().allowed, PROOF.READ_OPERATIONS)
 
     def test_list_object_versions_only_under_the_prefix_of_dev(self):
         guard = PROOF.Guard()
