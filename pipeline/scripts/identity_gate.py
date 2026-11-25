@@ -54,7 +54,7 @@ PROTECTED_PREFIXES = ('.github/workflows/', '.github/actions/', 'pipeline/identi
                       'policies/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = (
     '.github/CODEOWNERS', 'pipeline/melange/melange-version.txt', 'pipeline/reports-version.txt',
-    'pipeline/scripts/approval_evidence_dev.py', 'pipeline/scripts/build_provenance.py',
+    'pipeline/scripts/approval_evidence_dev.py', 'pipeline/scripts/aws_readonly_proof.py', 'pipeline/scripts/build_provenance.py',
     'pipeline/scripts/catalog_unit.py', 'pipeline/scripts/consumer_smoke_dev.py', 'pipeline/scripts/cycle_observer.py',
     'pipeline/scripts/dotnet_gate.py', 'pipeline/scripts/health_collect_guard.py',
     'pipeline/scripts/health_collect_sources.py', 'pipeline/scripts/identity_gate.py',
