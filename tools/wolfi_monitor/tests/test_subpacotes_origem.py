@@ -261,6 +261,13 @@ class DerivationTest(unittest.TestCase):
     def test_version_zero_is_not_affected_and_gives_nothing(self):
         self.assertEqual(avaliar([apk('lib', '1.0-r0')], INDICE_SRC, {'src': {'0': ['CVE-2026-1']}}).achados, [])
 
+    def test_an_id_listed_as_not_affected_and_as_fixed_elsewhere_is_not_ambiguous(self):
+        # secdb version 0 means "this origin is not affected" for that stream; it is not a fix an installed version
+        # could already have, so an id under 0 and under a real version is a plain fix (mutant S4 of the first review)
+        avaliacao = avaliar([apk('lib', '1.0-r0')], INDICE_SRC, {'src': {'0': ['CVE-2026-2'], '2.0-r0': ['CVE-2026-2']}})
+        self.assertEqual([(a['id'], a['corrigida'], a['ambigua'], a['versoes_do_secdb']) for a in avaliacao.achados],
+                         [('CVE-2026-2', '2.0-r0', False, ['2.0-r0'])])
+
     def test_a_cve_fixed_in_more_than_one_line_with_one_already_installed_is_marked_ambiguous(self):
         avaliacao = avaliar([apk('lib', '2.5-r0')], INDICE_SRC, SECDB)
         self.assertEqual([(a['id'], a['corrigida'], a['ambigua'], a['versoes_do_secdb']) for a in avaliacao.achados],
