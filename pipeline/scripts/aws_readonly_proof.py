@@ -5,37 +5,56 @@ Usage, run by .github/workflows/aws-readonly-proof.yml with the hash-locked AWS 
     (reads FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET
      from the environment; region us-east-1, the one of the records bucket and of the registry)
 
-What it does. One probe per read, in a fixed order, each recorded as ALLOWED, DENIED (the effective
-AWS error, with the identifiers replaced), ERROR (anything else) or NOT_RUN (with the reason):
+What it does. One probe per read, in a fixed order, each recorded as ALLOWED, DENIED (authorization denied:
+an authorization error code, with the closed fields of the answer), ERROR (anything else) or NOT_RUN (with
+the reason):
   identity       sts GetCallerIdentity: account and role of the assumed session must be the expected ones
   bucket         s3 HeadBucket, GetBucketVersioning, GetBucketLifecycleConfiguration, GetBucketPolicy
   versions       s3 ListObjectVersions, prefix v2/DEV/ only, the VersionId of the objects of the window
   cloudtrail     LookupEvents of CreateBucket, PutBucketVersioning, PutBucketPolicy, DeleteBucketPolicy
   config         AWS Config recorder, its status and, only if one records, the S3 bucket history
   registry       ecr DescribeRepositories and DescribeImages of the stable tag of each image repository
-A DENIED probe is a result, not a failure: it is what the role is allowed to do, observed.
+A DENIED probe is a result, not a failure: authorization was denied for that read, observed. It does not say
+that the role lacks the permission: the same answer comes from an explicit deny, a resource policy, an SCP, a
+permissions boundary or a session policy (``denied_by`` names the cause when the standard words of the AWS
+message say it, and is ``unknown`` otherwise).
 
-The lifecycle read (G-6 of #234, D59 section 2) is also stated on its own, in ``lifecycle_read`` of the report
-and in a line of the summary, as exactly one of: ALLOWED_WITH_CONFIGURATION (the read worked and returned a
-configuration), ALLOWED_NO_CONFIGURATION (the read worked and the bucket has none: NoSuchLifecycleConfiguration),
-DENIED (AccessDenied or its equivalents: the role does not hold s3:GetLifecycleConfiguration, the IAM action of
-the GetBucketLifecycleConfiguration API), or ERROR / NOT_RUN. Only a NoSuchLifecycleConfiguration answer is an
-absence: S3 sends it only to a caller that is allowed to read, so it is evidence of the permission.
+The lifecycle read (G-6 of #234, D59 section 2; owner decision D60 section 6) is also stated on its own, in
+``lifecycle_read`` of the report and in lines of the summary. A 403 is never read, by itself, as the lack of the
+IAM action: the result is one of six closed classes (``result_class``), each with a ``verdict``, a closed
+``reason`` and what it ``authorizes``:
+  ALLOWED                       ALLOWED_WITH_CONFIGURATION, or ALLOWED_NO_CONFIGURATION (only the code
+                                NoSuchLifecycleConfiguration). Closes G-6; no IAM change.
+  DENIAL_OBSERVED               DENIED, with ``denied_by`` (identity_policy, resource_policy, scp,
+                                permissions_boundary, session_policy or unknown). Needs an authorization code, the
+                                reads HeadBucket and GetBucketVersioning allowed, and a denied action that is absent
+                                or s3:GetLifecycleConfiguration (the IAM action of the API). Only with
+                                ``denied_by`` identity_policy does it authorize the minimal IAM adjustment.
+  IDENTITY_OR_ACCOUNT_MISMATCH  IDENTITY_MISMATCH: the identity or the account is not the expected one, a wrong
+                                ExpectedBucketOwner, or every read of the bucket denied. Fix configuration or identity.
+  DENIAL_CAUSE_UNDETERMINED     DENIED_CAUSE_UNKNOWN: an authorization denial without the facts above, or of another
+                                action. Inconclusive: nothing is authorized.
+  TRANSIENT_ERROR               throttling, server error, network, timeout, anything not understood. Inconclusive.
+  INVALID_CONFIGURATION         credential, signature, clock, region, bucket or configuration. Fix the configuration.
 
 Read only, by construction. ``install()`` replaces ``botocore.session.Session.create_client`` so that
-every client of the process, the credential provider included, gets a ``before-call`` handler, first
-among its handlers, that refuses any (service, operation) outside READ_OPERATIONS before the request
+every client of the process, the credential provider included, gets a ``before-call`` handler, registered
+first (two handlers of botocore itself, which do no I/O, still run before it), that refuses any (service, operation) outside READ_OPERATIONS before the request
 is built, signed or sent; ListObjectVersions is also refused for any prefix but v2/DEV/. Nothing here
 tries a write to learn that it is denied: the denied reads are the evidence, a write is never sent.
 The role can write (the owner's single role, D-KI33-5); nothing in IAM makes this read only.
 What it does not cover: a client made outside Session.create_client, a child process, code that
 removes the handler, and what the role is allowed to write.
 
-Output. ``report.json`` and ``summary.md`` in --out: closed values, counts, instants, SHA-256 digests
-and the sanitized AWS error. Never an account, ARN, role, bucket, session, address, key name or the
-text of an exception. The writer refuses to write a file in which one of those literals remains.
-Exit status: 0 every probe has an outcome and the identity matched; 1 a probe ERROR, a refusal of the
-guard, an identity that does not match, or a report that could not be sanitized; 2 a usage error.
+Output. ``report.json`` and ``summary.md`` in --out: closed values, counts, instants, SHA-256 digests and,
+for a failed read, only closed fields of the answer (the error code, the HTTP status, the denied action, who
+denied). Never the text of an AWS message or of an exception, never a request id, and never an account, ARN,
+role, bucket, session, key, address or key name. A free name (a policy Sid, a repository) enters only in a
+closed form and is counted, not listed, when it does not fit. The writer refuses, and does not mask, a file in
+which one of those shapes remains.
+Exit status: 0 every probe has an outcome, the identity matched and the lifecycle read is ALLOWED or DENIAL_OBSERVED;
+1 a probe ERROR, a lifecycle read of any other class, a refusal of the guard, an identity that does not match, or a
+report that could not be sanitized (the report, when written, is uploaded either way); 2 a usage error.
 """
 import argparse
 import hashlib
@@ -115,12 +134,34 @@ def install(guard):
 
 # --- the sanitizer ------------------------------------------------------------------------------
 
+# Shapes that are never published and never masked: the access key and principal ids of AWS, the role session,
+# an IPv6 address. A text with one of them is refused whole.
+FORBIDDEN_SHAPES = (
+    re.compile(r'(?<![A-Za-z0-9])(?:AKIA|ASIA|AIDA|AIPA|AROA|ANPA|ANVA|AGPA|ASCA)[A-Z0-9]{12,}'),
+    re.compile(r'(?<![A-Za-z0-9])ARO[A-Z0-9]{12,}'),
+    re.compile(r'assumed-role/'),
+    re.compile(r'(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}(?![0-9A-Za-z:])'),
+    re.compile(r'(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?(?![0-9A-Za-z:])'),
+)
+_KEY_ID = re.compile(r'(?:AKIA|ASIA|AIDA|AIPA|AROA|ANPA|ANVA|AGPA|ASCA)[A-Z0-9]{12,}')
+_TWELVE = re.compile(r'[0-9]{12}')
+
+
+def closed_name(value, pattern):
+    """A free name from AWS in a closed form, or None: refused (counted by the caller), never masked."""
+    if not (isinstance(value, str) and re.fullmatch(pattern, value)):
+        return None
+    if _TWELVE.search(value) or _KEY_ID.search(value):
+        return None
+    return value
+
 class Sanitizer:
     """Replace the identifiers of the run; refuse to write a text in which one remains."""
 
     def __init__(self, account, role_arn, bucket):
         match = ROLE_ARN.fullmatch(role_arn)
         self.role = match.group(2) if match else ''
+        self.account = account
         self.literals = [(role_arn, '<ARN>'), (bucket, '<BUCKET>'), (self.role, '<ROLE>')]
         # The account only as a whole run of digits: 12 digits inside a 64-hex digest are not an account.
         self.rules = [(re.compile(f'(?<![0-9A-Za-z]){re.escape(account)}(?![0-9A-Za-z])'), '<ACCOUNT>'), (re.compile(r'arn:aws[a-z-]*:[^\s"\',;]*'), '<ARN>'), (re.compile(r'\bARO[A-Z0-9]{12,}'), '<ROLE-ID>'),
@@ -146,8 +187,12 @@ class Sanitizer:
         return value
 
     def remains(self, value):
+        """True when an identifier of the run, or a shape that must never be published, is in the text.
+
+        Not masked: refused. The account counts anywhere in the text, even glued to letters.
+        """
         return any(literal and literal in value for literal, _ in self.literals) or 'arn:aws' in value \
-            or self.rules[0][0].search(value) is not None
+            or bool(self.account and self.account in value) or any(shape.search(value) for shape in FORBIDDEN_SHAPES)
 
 
 # --- the probes ---------------------------------------------------------------------------------
@@ -166,30 +211,54 @@ def _digest(lines):
     return hashlib.sha256('\n'.join(sorted(lines)).encode('utf-8')).hexdigest()
 
 
-def _error(error, sanitizer):
-    """The effective AWS error of a denied or failed read: code, status, request id, sanitized message."""
+def _error(error, sanitizer=None):
+    """The closed fields of the answer to a denied or failed read; never its text, never its request id.
+
+    code, HTTP status, the IAM action the message names (closed form) and who denied (closed values read from
+    the standard words of the AWS message). The message itself is read here and dropped.
+    """
     response = getattr(error, 'response', None)
     response = response if isinstance(response, dict) else {}
     detail = response.get('Error') if isinstance(response.get('Error'), dict) else {}
     meta = response.get('ResponseMetadata') if isinstance(response.get('ResponseMetadata'), dict) else {}
     code, message = detail.get('Code'), detail.get('Message')
-    request_id = meta.get('RequestId')
+    code = code if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', code) else None
     action = DENIED_ACTION.search(message) if isinstance(message, str) else None
+    name = type(error).__name__
     return {
-        'exception': type(error).__name__,
-        'code': code if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', code) else None,
+        'exception': name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', name) else 'Exception',
+        'code': code,
         'http_status': meta.get('HTTPStatusCode') if isinstance(meta.get('HTTPStatusCode'), int) else None,
-        'request_id': request_id if isinstance(request_id, str) and re.fullmatch(r'[A-Za-z0-9=+/_.-]{1,64}', request_id) else None,
-        'message': sanitizer.text(message)[:600] if isinstance(message, str) else None,
         # The IAM action the service says was not allowed, when its message names one in the closed form.
         'denied_action': action.group(1) if action else None,
+        'denied_by': _denied_by(message) if code in DENIED_CODES else None,
     }
+
+
+# The standard words of the AWS access denied message, one pair per cause: "because no <X> allows" and
+# "with an explicit deny in <X>". Exactly one cause found is that cause; none or several is unknown.
+DENIED_BY_WORDS = (
+    ('identity_policy', ('no identity-based policy allows', 'explicit deny in an identity-based policy')),
+    ('resource_policy', ('no resource-based policy allows', 'explicit deny in a resource-based policy')),
+    ('scp', ('no service control policy allows', 'explicit deny in a service control policy')),
+    ('permissions_boundary', ('no permissions boundary allows', 'explicit deny in a permissions boundary')),
+    ('session_policy', ('no session policy allows', 'explicit deny in a session policy')),
+)
+
+
+def _denied_by(message):
+    text = message.lower() if isinstance(message, str) else ''
+    found = [cause for cause, words in DENIED_BY_WORDS if any(word in text for word in words)]
+    return found[0] if len(found) == 1 else 'unknown'
 
 
 DENIED_ACTION = re.compile(r'is not authorized to perform: ([A-Za-z0-9-]{1,32}:[A-Za-z0-9*]{1,64})(?![A-Za-z0-9*])')
 LIFECYCLE_IAM_ACTION = 's3:GetLifecycleConfiguration'   # the IAM action of the GetBucketLifecycleConfiguration API
+# The error codes of an authorization answer. A credential, a signature or a clock code is not one of them
+# (UnrecognizedClientException, InvalidAccessKeyId, SignatureDoesNotMatch, RequestTimeTooSkewed, AccountProblem,
+# AllAccessDisabled): it is an ERROR, never a DENIED.
 DENIED_CODES = frozenset({'AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation', 'Forbidden', '403',
-                          'AuthorizationError', 'UnrecognizedClientException'})
+                          'AuthorizationError'})
 ABSENT_CODES = frozenset({'NoSuchLifecycleConfiguration', 'NoSuchBucketPolicy', 'ImageNotFoundException'})
 
 
@@ -212,7 +281,7 @@ class Probe:
             code = detail['code']
             if code in ABSENT_CODES:
                 entry.update(outcome='ALLOWED', absent=True, error=detail)
-            elif code in DENIED_CODES or detail['http_status'] == 403:
+            elif code in DENIED_CODES:
                 entry.update(outcome='DENIED', error=detail)
             else:
                 entry.update(outcome='ERROR', error=detail)
@@ -280,7 +349,10 @@ def _policy(response):
     wildcard = [item for item in guard if item.get('Principal') == '*' or item.get('Principal') == {'AWS': '*'}]
     canonical = json.dumps(document, sort_keys=True, separators=(',', ':'))
     return {'parsed': True, 'statements': len(statements),
-            'sids': sorted(item['Sid'] for item in statements if isinstance(item, dict) and isinstance(item.get('Sid'), str)),
+            'sids': sorted(sid for sid in (closed_name(item.get('Sid'), r'[A-Za-z][A-Za-z0-9]{0,63}') for item in statements if isinstance(item, dict))
+                           if sid is not None),
+            'sids_refused': sum(isinstance(item, dict) and isinstance(item.get('Sid'), str)
+                                and closed_name(item['Sid'], r'[A-Za-z][A-Za-z0-9]{0,63}') is None for item in statements),
             'deny_put_bucket_versioning': len(guard), 'deny_put_bucket_versioning_wildcard_principal': len(wildcard),
             'policy_sha256': hashlib.sha256(canonical.encode('utf-8')).hexdigest()}
 
@@ -346,11 +418,12 @@ def _lookup(cloudtrail, event_name, bucket, role, start, end):
             if identity.get('type') == 'AssumedRole' and f'assumed-role/{role}/' in arn:
                 actor = 'PIPELINE_ROLE'
             else:
-                actor = str(identity.get('type') or 'UNKNOWN')
+                actor = closed_name(identity.get('type'), r'[A-Za-z]{1,32}') or 'UNKNOWN'
             versioning = (body.get('requestParameters') or {}).get('VersioningConfiguration')
-            row = {'event_time': body.get('eventTime'), 'actor': actor, 'error_code': body.get('errorCode')}
+            row = {'event_time': closed_name(body.get('eventTime'), INSTANT.pattern), 'actor': actor,
+                   'error_code': closed_name(body.get('errorCode'), r'[A-Za-z0-9._:-]{1,64}')}
             if isinstance(versioning, dict):
-                row['versioning_status'] = versioning.get('Status')
+                row['versioning_status'] = closed_name(versioning.get('Status'), r'Enabled|Suspended')
             rows.append(row)
         return {'event_name': event_name, 'range': {'start': start, 'end': end}, 'lookup_complete': complete,
                 'events_seen': len(events), 'events_for_bucket': len(rows), 'events': rows}
@@ -377,8 +450,9 @@ def _recorder(probe, config, bucket, start, end):
             except (TypeError, ValueError):
                 body = {}
             versioning = body.get('versioningConfiguration') if isinstance(body, dict) else None
-            rows.append({'capture_time': _iso(item.get('configurationItemCaptureTime')), 'status': item.get('configurationItemStatus'),
-                         'versioning': versioning.get('status') if isinstance(versioning, dict) else None})
+            rows.append({'capture_time': _iso(item.get('configurationItemCaptureTime')),
+                         'status': closed_name(item.get('configurationItemStatus'), r'[A-Za-z]{1,32}'),
+                         'versioning': closed_name(versioning.get('status'), r'Enabled|Suspended') if isinstance(versioning, dict) else None})
         return {'items': len(rows), 'history': rows}
     return probe.run('config-bucket-history', 'config', 'GetResourceConfigHistory',
                      lambda: _paginate(config.get_resource_config_history, 'nextToken', 'nextToken', 'configurationItems',
@@ -388,40 +462,126 @@ def _recorder(probe, config, bucket, start, end):
 
 def _registry(probe, ecr, account):
     def names(items):
-        found = sorted(item['repositoryName'] for item in items if str(item.get('repositoryName', '')).startswith(REPOSITORY_PREFIX))
-        return {'repositories': len(found), 'names': found}
+        named = [item.get('repositoryName') for item in items if str(item.get('repositoryName', '')).startswith(REPOSITORY_PREFIX)]
+        found = sorted(name for name in (closed_name(name, r'image-base-[a-z0-9][a-z0-9._-]{0,100}') for name in named) if name is not None)
+        return {'repositories': len(named), 'names': found, 'names_refused': len(named) - len(found)}
     entry = probe.run('registry-repositories', 'ecr', 'DescribeRepositories',
                       lambda: _paginate(ecr.describe_repositories, 'nextToken', 'nextToken', 'repositories', registryId=account)[0], names)
     if entry['outcome'] != 'ALLOWED':
         return
     for name in entry['facts']['names'][:MAX_REPOSITORIES]:
         def facts(response):
-            digests = sorted({item.get('imageDigest') for item in response.get('imageDetails') or [] if item.get('imageDigest')})
+            digests = sorted({item.get('imageDigest') for item in response.get('imageDetails') or []
+                              if closed_name(item.get('imageDigest'), r'sha256:[0-9a-f]{64}')})
             return {'digests': digests}
         probe.run(f'registry-stable:{name}', 'ecr', 'DescribeImages',
                   lambda name=name: ecr.describe_images(registryId=account, repositoryName=name, imageIds=[{'imageTag': 'stable'}]), facts)
 
 
-def lifecycle_read(results):
-    """The statement of the lifecycle read: one closed verdict, never inferred from a missing probe.
+# The six closed classes of the lifecycle read (owner decision D60, section 6): a 403 is never read, by itself, as the
+# lack of the IAM action. ``verdict`` is the finer name; ``result_class`` is the class; ``authorizes`` says what
+# the result allows anyone to do about IAM.
+RESULT_CLASS = {
+    'ALLOWED_WITH_CONFIGURATION': 'ALLOWED', 'ALLOWED_NO_CONFIGURATION': 'ALLOWED',
+    'DENIED': 'DENIAL_OBSERVED', 'IDENTITY_MISMATCH': 'IDENTITY_OR_ACCOUNT_MISMATCH',
+    'DENIED_CAUSE_UNKNOWN': 'DENIAL_CAUSE_UNDETERMINED', 'TRANSIENT_ERROR': 'TRANSIENT_ERROR',
+    'INVALID_CONFIGURATION': 'INVALID_CONFIGURATION',
+}
+# What each result authorizes. Only a denial observed with the cause identity_policy leads to the minimal IAM
+# adjustment; every other result leaves IAM as it is.
+AUTHORIZES = {
+    'ALLOWED': 'CLOSES_G6', 'DENIAL_OBSERVED': 'NO_IAM_CHANGE', 'IDENTITY_OR_ACCOUNT_MISMATCH': 'FIX_CONFIGURATION_OR_IDENTITY',
+    'DENIAL_CAUSE_UNDETERMINED': 'INCONCLUSIVE', 'TRANSIENT_ERROR': 'INCONCLUSIVE', 'INVALID_CONFIGURATION': 'FIX_CONFIGURATION_OR_IDENTITY',
+}
+_THROTTLING_CODES = frozenset({'SlowDown', 'Throttling', 'ThrottlingException', 'RequestLimitExceeded', 'TooManyRequestsException'})
+_SERVER_CODES = frozenset({'InternalError', 'ServiceUnavailable'})
+_CREDENTIAL_CODES = frozenset({'UnrecognizedClientException', 'InvalidAccessKeyId', 'InvalidToken', 'ExpiredToken', 'ExpiredTokenException'})
+_SIGNATURE_CODES = frozenset({'SignatureDoesNotMatch', 'RequestTimeTooSkewed'})
+_REGION_CODES = frozenset({'AuthorizationHeaderMalformed', 'IllegalLocationConstraintException', 'PermanentRedirect'})
+_ACCOUNT_CODES = frozenset({'AccountProblem', 'AllAccessDisabled'})
+_CREDENTIAL_TYPES = frozenset({'NoCredentialsError', 'PartialCredentialsError', 'CredentialRetrievalError', 'TokenRetrievalError'})
+_CONFIGURATION_TYPES = frozenset({'ProfileNotFound', 'NoRegionError', 'InvalidRegionError', 'ConfigNotFound', 'InvalidConfigError'})
+_NETWORK_TYPES = frozenset({'EndpointConnectionError', 'ConnectionClosedError', 'ReadTimeoutError', 'ConnectTimeoutError',
+                            'ConnectionError', 'TimeoutError', 'SSLError', 'ProxyConnectionError', 'HTTPClientError', 'OSError'})
 
-    ALLOWED_NO_CONFIGURATION needs the NoSuchLifecycleConfiguration code itself (an absence of another kind,
-    or any other error, is ERROR): S3 answers it only to a caller allowed to read the configuration.
+
+def classify_error(error):
+    """(verdict, reason) of a read that failed without an authorization code, from the closed fields only."""
+    code, status, kind = error.get('code'), error.get('http_status'), error.get('exception')
+    if code in _ACCOUNT_CODES:
+        return 'IDENTITY_MISMATCH', 'ACCOUNT_STATE'
+    if code in _CREDENTIAL_CODES or kind in _CREDENTIAL_TYPES:
+        return 'INVALID_CONFIGURATION', 'CREDENTIAL'
+    if code in _SIGNATURE_CODES:
+        return 'INVALID_CONFIGURATION', 'SIGNATURE_OR_CLOCK'
+    if code in _REGION_CODES or kind in _CONFIGURATION_TYPES or status in (301, 307):
+        return 'INVALID_CONFIGURATION', 'REGION_OR_CONFIGURATION'
+    if code == 'NoSuchBucket':
+        return 'INVALID_CONFIGURATION', 'BUCKET_ABSENT'
+    if code in _THROTTLING_CODES or status == 429:
+        return 'TRANSIENT_ERROR', 'THROTTLING'
+    if code in _SERVER_CODES or (isinstance(status, int) and status >= 500):
+        return 'TRANSIENT_ERROR', 'SERVER_ERROR'
+    if kind in _NETWORK_TYPES or code == 'RequestTimeout':
+        return 'TRANSIENT_ERROR', 'NETWORK_OR_TIMEOUT'
+    if status in (401, 403):
+        return 'INVALID_CONFIGURATION', 'FORBIDDEN_OTHER_CODE'
+    return 'TRANSIENT_ERROR', 'UNCLASSIFIED_ERROR'
+
+
+def lifecycle_read(results):
+    """The statement of the lifecycle read: a verdict, one of six closed classes, a closed reason and what it authorizes.
+
+    ALLOWED_WITH_CONFIGURATION: the read worked. ALLOWED_NO_CONFIGURATION: only the NoSuchLifecycleConfiguration
+    code (S3 sends it only to a caller allowed to read the configuration). DENIED, the denial observed, needs
+    three facts together: an authorization error code, HeadBucket and GetBucketVersioning of the bucket allowed
+    (the identity reaches the bucket and the expected owner is right) and a denied action that is absent or is
+    the IAM action of this read; ``denied_by`` says who denied, from the standard words of the AWS message. Every
+    other answer is another class and nothing is inferred from it: IDENTITY_MISMATCH (the identity or the
+    account is not the expected one, or every read of the bucket is denied), DENIED_CAUSE_UNKNOWN (an
+    authorization denial without the facts above, or of another action), TRANSIENT_ERROR (throttling, server,
+    network, timeout, anything not understood) and INVALID_CONFIGURATION (credential, signature, clock, region,
+    configuration). Only DENIED with denied_by identity_policy authorizes the minimal IAM adjustment.
     """
-    entry = next((item for item in results if item['probe'] == 'bucket-lifecycle'), None)
+    by_name = {item['probe']: item for item in results}
+    entry = by_name.get('bucket-lifecycle')
     error = (entry or {}).get('error') or {}
+    code, action = error.get('code'), error.get('denied_action')
+    outcome = lambda name: (by_name.get(name) or {}).get('outcome')
+    reached = outcome('bucket-head') == 'ALLOWED' and outcome('bucket-versioning') == 'ALLOWED'
+    every_read_denied = all(outcome(name) == 'DENIED' for name in ('bucket-head', 'bucket-versioning', 'bucket-lifecycle', 'bucket-policy'))
+    denied_by = None
     if entry is None:
-        verdict = 'NOT_RUN'
+        identity = by_name.get('identity')
+        if identity is None:
+            verdict, reason = 'INVALID_CONFIGURATION', 'PROBE_NOT_RUN'
+        elif identity['outcome'] == 'ALLOWED':
+            verdict, reason = 'IDENTITY_MISMATCH', 'IDENTITY_NOT_MATCHED'
+        elif identity['outcome'] == 'DENIED':
+            verdict, reason = 'DENIED_CAUSE_UNKNOWN', 'IDENTITY_NOT_READ'
+        else:
+            verdict, reason = classify_error(identity.get('error') or {})
     elif entry['outcome'] == 'ALLOWED' and not entry.get('absent'):
-        verdict = 'ALLOWED_WITH_CONFIGURATION'
-    elif entry['outcome'] == 'ALLOWED' and error.get('code') == 'NoSuchLifecycleConfiguration':
-        verdict = 'ALLOWED_NO_CONFIGURATION'
-    elif entry['outcome'] in ('DENIED', 'NOT_RUN'):
-        verdict = entry['outcome']
+        verdict, reason = 'ALLOWED_WITH_CONFIGURATION', None
+    elif entry['outcome'] == 'ALLOWED':
+        verdict, reason = ('ALLOWED_NO_CONFIGURATION', None) if code == 'NoSuchLifecycleConfiguration' \
+            else ('TRANSIENT_ERROR', 'UNCLASSIFIED_ERROR')
+    elif entry['outcome'] == 'DENIED' and code in DENIED_CODES:
+        if every_read_denied:
+            verdict, reason = 'IDENTITY_MISMATCH', 'ALL_BUCKET_READS_DENIED'
+        elif not reached:
+            verdict, reason = 'DENIED_CAUSE_UNKNOWN', 'BUCKET_READS_NOT_ALLOWED'
+        elif action not in (None, LIFECYCLE_IAM_ACTION):
+            verdict, reason = 'DENIED_CAUSE_UNKNOWN', 'OTHER_ACTION_DENIED'
+        else:
+            verdict, reason, denied_by = 'DENIED', None, error.get('denied_by') or 'unknown'
     else:
-        verdict = 'ERROR'
+        verdict, reason = classify_error(error)
+    result_class = RESULT_CLASS[verdict]
+    authorizes = 'IAM_MINIMAL_ADJUSTMENT' if (verdict, denied_by) == ('DENIED', 'identity_policy') else AUTHORIZES[result_class]
     return {'api_operation': 's3:GetBucketLifecycleConfiguration', 'iam_action': LIFECYCLE_IAM_ACTION, 'verdict': verdict,
-            'error_code': error.get('code'), 'denied_action': error.get('denied_action')}
+            'result_class': result_class, 'authorizes': authorizes, 'reason': reason, 'error_code': code,
+            'denied_action': action, 'denied_by': denied_by}
 
 
 # --- the run ------------------------------------------------------------------------------------
@@ -437,7 +597,9 @@ def build_report(clients, config, guard):
     else:
         s3, owner = clients['s3'], {'ExpectedBucketOwner': account}
         probe.run('bucket-head', 's3', 'HeadBucket', lambda: s3.head_bucket(Bucket=bucket, **owner),
-                  lambda response: {'bucket_region_header': (response.get('BucketRegion') or response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('x-amz-bucket-region'))})
+                  lambda response: {'bucket_region_header': closed_name(
+                      response.get('BucketRegion') or response.get('ResponseMetadata', {}).get('HTTPHeaders', {}).get('x-amz-bucket-region'),
+                      r'[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}')})
         probe.run('bucket-versioning', 's3', 'GetBucketVersioning', lambda: s3.get_bucket_versioning(Bucket=bucket, **owner), _versioning)
         probe.run('bucket-lifecycle', 's3', 'GetBucketLifecycleConfiguration',
                   lambda: s3.get_bucket_lifecycle_configuration(Bucket=bucket, **owner), _lifecycle)
@@ -467,7 +629,11 @@ def summary_text(report):
     lines = ['## AWS read-only proof', '', f"identity matched: {report['identity_matched']}  ",
              f"ALLOWED {report['summary']['ALLOWED']}, DENIED {report['summary']['DENIED']}, "
              f"ERROR {report['summary']['ERROR']}, NOT_RUN {report['summary']['NOT_RUN']}", '',
-             f"bucket lifecycle read ({report['lifecycle_read']['iam_action']}): {report['lifecycle_read']['verdict']}", '',
+             f"bucket lifecycle read ({report['lifecycle_read']['iam_action']}): {report['lifecycle_read']['verdict']}",
+             f"bucket lifecycle class: {report['lifecycle_read']['result_class']}",
+             f"bucket lifecycle reason: {report['lifecycle_read']['reason'] or 'none'}",
+             f"bucket lifecycle denied by: {report['lifecycle_read']['denied_by'] or 'none'}",
+             f"bucket lifecycle authorizes: {report['lifecycle_read']['authorizes']}", '',
              '| probe | operation | outcome | detail |', '|---|---|---|---|']
     for item in report['probes']:
         error = item.get('error') or {}
@@ -545,7 +711,8 @@ def main(argv, environ=os.environ, clients=None, now=None, guard=None):
         print('::error::an identifier remains after sanitizing; nothing is written')
         return 1
     print(summary_text(report))
-    bad = report['summary']['ERROR'] or report['guard']['refused'] or not report['identity_matched']
+    bad = report['summary']['ERROR'] or report['guard']['refused'] or not report['identity_matched'] \
+        or report['lifecycle_read']['result_class'] not in ('ALLOWED', 'DENIAL_OBSERVED')
     if bad:
         print('::error::the proof is not complete: an ERROR, a refusal or an identity that does not match')
     return 1 if bad else 0

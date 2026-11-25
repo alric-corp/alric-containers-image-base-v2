@@ -3,15 +3,18 @@
 # One job assumes the single pipeline role of DEV through GitHub OIDC, with the identity mechanism of
 # the KI-08 workflow (the role ARN from a repository variable, a fresh OIDC token in a private file of
 # the job, a web identity profile), and runs pipeline/scripts/aws_readonly_proof.py. The script reads
-# and records, one probe each, as ALLOWED or DENIED (with the effective AWS error):
+# and records, one probe each, as ALLOWED or DENIED (authorization denied, with the closed fields of the answer):
 #   the identity (sts GetCallerIdentity), the records bucket (HeadBucket, GetBucketVersioning,
 #   GetBucketLifecycleConfiguration, GetBucketPolicy), ListObjectVersions under v2/DEV/ only, the
 #   CloudTrail LookupEvents of CreateBucket, PutBucketVersioning, PutBucketPolicy and
 #   DeleteBucketPolicy, the AWS Config recorder (and the bucket history if one records), and the ECR
 #   repositories and their stable tags.
-# The lifecycle read of the records bucket (G-6 of #234) is also stated on its own, in lifecycle_read of
-# the report and in a line of the step summary, as ALLOWED_WITH_CONFIGURATION, ALLOWED_NO_CONFIGURATION
-# (NoSuchLifecycleConfiguration) or DENIED (AccessDenied: the role lacks s3:GetLifecycleConfiguration).
+# The lifecycle read of the records bucket (G-6 of #234; owner decision D60 section 6) is also stated on its
+# own, in lifecycle_read of the report and in lines of the step summary, as one of six closed classes: ALLOWED
+# (with a configuration, or with none: NoSuchLifecycleConfiguration), DENIAL_OBSERVED (DENIED, with who denied),
+# IDENTITY_OR_ACCOUNT_MISMATCH, DENIAL_CAUSE_UNDETERMINED, TRANSIENT_ERROR and INVALID_CONFIGURATION. A 403 is
+# never read, by itself, as the lack of the IAM action: only a denial observed with the cause identity_policy
+# authorizes the minimal IAM adjustment; every other class changes no IAM.
 #
 # Read only because of its code and its tests, not because of IAM (owner decision D-KI33-5 (a): the
 # single role can write). A botocore before-call guard, installed before any client exists, refuses
@@ -331,7 +334,8 @@ jobs:
         run: |
           # The exit status of the script, never hidden: 0 when every probe has an outcome (ALLOWED,
           # DENIED or NOT_RUN) and the identity matched; 1 for an ERROR, a refusal or an identity that
-          # does not match; 2 for a usage error. A DENIED read is a result, not a failure.
+          # does not match, or for a lifecycle read of a class other than ALLOWED and DENIAL_OBSERVED; 2 for a
+          # usage error. A DENIED read is a result, not a failure.
           rc="$(cat "$RUNNER_TEMP/aws-readonly-proof/run/exit")"
           case "$rc" in
             0) echo "proof: every read has an outcome; the identity matched" ;;
