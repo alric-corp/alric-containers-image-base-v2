@@ -918,9 +918,12 @@ class RulesAgainstTheBase(unittest.TestCase):
         self.assertIn('iam', effective['forbidden_services'])      # removal ignored
         self.assertIn('zz', effective['forbidden_services'])       # addition applied (restrictive list)
         self.assertEqual(effective['exclusive_writes'], base['exclusive_writes'])  # owners: the base's only
-        self.assertEqual(ipc.effective_rules(base, base), {**base, **{key: sorted(base[key]) for key in (
-            'write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
-            'untrusted_triggers', 'production_classes')}})
+        again = ipc.effective_rules(base, base)
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                    'untrusted_triggers', 'production_classes'):
+            self.assertEqual(again[key], sorted(base[key]), key)
+        self.assertEqual(again['exclusive_writes'], base['exclusive_writes'])
+        self.assertEqual(again['pull_request_target_allowed'], base['pull_request_target_allowed'])
 
     def test_a_candidate_that_weakens_is_judged_by_the_rules_of_the_base(self):
         matrix = mutant()
@@ -939,62 +942,87 @@ class RulesAgainstTheBase(unittest.TestCase):
 
 
 class DestructiveOnlyInTestClasses(unittest.TestCase):
-    """P3-2 of the second review of 277 and P3-1 of the first: a class outside production_classes was unrestricted."""
+    """The destructive-action exemption is a map class -> actions from the base (P3-2 of both reviews of 277 and
+    P3-2 of the last review): not a name pattern, not a whole class, and only conformance_tests may use it."""
 
-    def test_the_test_classes_that_carry_destructive_actions_are_exactly_the_conformance_ones(self):
+    def test_the_exemption_is_exactly_the_destructive_actions_of_the_conformance_classes(self):
         destructive = set(MATRIX['rules']['forbidden_in_production'])
-        carriers = sorted(item['id'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
-                          if destructive & set(item['actions']))
-        self.assertEqual(carriers, ['TE-1w', 'TE-3', 'TS-2'])
-        self.assertEqual(MATRIX['rules']['destructive_exempt_classes'], carriers)
+        carried = {item['id']: sorted(destructive & set(item['actions']))
+                   for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
+                   if destructive & set(item['actions'])}
+        self.assertEqual(sorted(carried), ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(MATRIX['rules']['destructive_exempt_actions'], carried)
         self.assertEqual(ipc.check_role(MATRIX, MATRIX['rules']), [])
 
-    def test_a_new_class_outside_production_classes_with_a_destructive_action_is_refused(self):
+    def test_the_exemption_is_per_action_not_per_class(self):
+        # TS-2 may delete objects; it may not put a bucket policy, and neither may TE-3 delete a bucket policy.
+        for class_id, action in (('TS-2', 's3:PutBucketPolicy'), ('TS-2', 'ecr:DeleteRepository'),
+                                 ('TE-3', 's3:PutBucketVersioning'), ('TE-1w', 'ecr:DeleteRepository'),
+                                 ('TE-1w', 's3:DeleteObject')):
+            matrix = mutant()
+            klass(matrix, class_id)['actions'].append(action)
+            self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {class_id}: destructive action {action}'),
+                            (class_id, action))
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {class_id}: destructive action {action}'))
+
+    def test_a_new_class_outside_the_exemption_with_a_destructive_action_is_refused(self):
         for action in ('s3:DeleteObject', 's3:PutBucketPolicy', 'ecr:DeleteRepository', 'ecr:BatchDeleteImage'):
             matrix = mutant()
             matrix['role']['classes'].append({'id': 'Z-1', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 Z-1: destructive action'), action)
 
-    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_list_is(self):
-        # P3-2 of the second review: TS-9 by name used to pass. The exempt set is the base's.
+    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_map_is(self):
         for name in ('TS-9', 'TE-9', 'TX-1', 'T-1'):
             matrix = mutant()
             matrix['role']['classes'].append({'id': name, 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
             self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {name}'), name)
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {name}'), name)
 
-    def test_a_candidate_that_adds_a_class_to_the_exempt_list_is_refused_by_v10(self):
+    def test_a_candidate_that_widens_the_exemption_is_refused_by_v10_and_the_base_map_is_applied(self):
         matrix = mutant()
         matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
-        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        matrix['rules']['destructive_exempt_actions']['TS-9'] = ['s3:DeleteObject']
         found = ipc.verify(matrix, MATRIX)
-        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_classes: candidate adds ['TS-9']"))
-        self.assertTrue(messages(found, 'V-1 TS-9'))   # and the base list is the one applied
-
-    def test_the_exempt_set_of_a_base_that_predates_the_key_is_derived_from_its_test_classes(self):
-        old_base = mutant()
-        del old_base['rules']['destructive_exempt_classes']
-        self.assertEqual(ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)['destructive_exempt_classes'],
-                         ['TE-1w', 'TE-3', 'TS-2'])
-        self.assertEqual(ipc.verify(mutant(), old_base), [])  # the real matrix passes against a base without the key
+        self.assertTrue(messages(found, 'V-10 rules.destructive_exempt_actions: candidate adds the class TS-9'))
+        self.assertTrue(messages(found, 'V-1 TS-9'))
         matrix = mutant()
-        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
-        matrix['rules']['destructive_exempt_classes'].append('TS-9')
-        self.assertTrue(messages(ipc.verify(matrix, old_base), 'V-10 rules.destructive_exempt_classes'))
+        matrix['rules']['destructive_exempt_actions']['TS-2'].append('s3:PutBucketPolicy')
+        klass(matrix, 'TS-2')['actions'].append('s3:PutBucketPolicy')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_actions TS-2: candidate adds ['s3:PutBucketPolicy']"))
+        self.assertTrue(messages(found, 'V-1 TS-2: destructive action s3:PutBucketPolicy'))
+
+    def test_a_base_that_names_only_classes_or_nothing_has_its_exemption_derived(self):
+        only_classes = mutant()
+        del only_classes['rules']['destructive_exempt_actions']
+        only_classes['rules']['destructive_exempt_classes'] = ['TE-1w', 'TE-3', 'TS-2']
+        nothing = mutant()
+        del nothing['rules']['destructive_exempt_actions']
+        for old_base in (only_classes, nothing):
+            effective = ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)
+            self.assertEqual(effective['destructive_exempt_actions'], MATRIX['rules']['destructive_exempt_actions'])
+            self.assertEqual(ipc.verify(mutant(), old_base), [])
+        matrix = mutant()
+        matrix['rules']['destructive_exempt_actions']['TS-2'].append('s3:PutBucketPolicy')
+        self.assertTrue(messages(ipc.verify(matrix, nothing), 'V-10 rules.destructive_exempt_actions TS-2'))
 
     def test_only_conformance_tests_may_use_an_exempt_class(self):
-        # P3-2 of both reviews: in two PRs a publishing function could be given a class that deletes repositories.
         matrix = mutant()
         function(matrix, 'build_publish')['needs']['TE-3'] = ['ecr:DeleteRepository']
-        found = ipc.verify(matrix, MATRIX)
-        self.assertTrue(messages(found, 'V-4 build_publish: uses the destructive test class TE-3'))
-        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])  # conformance_tests itself is fine
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 build_publish: uses the destructive test class TE-3'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])
 
-    def test_the_exempt_list_is_the_base_s_even_when_the_candidate_drops_it(self):
+    def test_conformance_tests_is_excused_from_an_owner_only_on_an_exempt_class(self):
+        # P3-2 of the first last review: in one PR conformance_tests got a new, non-test class with writes and no owner.
         matrix = mutant()
-        del matrix['rules']['destructive_exempt_classes']
-        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])  # TS-2 and friends stay exempt by the base
-        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))  # with no base there is no exemption
+        matrix['role']['classes'].append({'id': 'TS-7', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        function(matrix, 'conformance_tests')['needs']['TS-7'] = ['s3:PutObject']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 conformance_tests: write s3:PutObject@TS-7 has no declared owner'))
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'P-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        function(matrix, 'conformance_tests')['needs']['P-9'] = ['s3:PutObject']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 conformance_tests: write s3:PutObject@P-9 has no declared owner'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])   # the real classes TS-2, TE-1w, TE-3 stay excused
 
     def test_production_and_hom_classes_stay_refused(self):
         for target in ('P-3', 'H-6'):
@@ -1002,24 +1030,154 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
             (klass(matrix, target) if target.startswith('P') else hom(matrix, target))['actions'].append('s3:DeleteObject')
             self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {target}: destructive'), target)
 
-    def test_the_matrix_carries_the_write_prefixes_of_start_restore_replicate_and_import(self):
+    def test_the_matrix_carries_every_write_prefix_that_was_found_to_pass_as_a_read(self):
         prefixes = MATRIX['rules']['write_action_prefixes']
-        for name in ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride'):
+        names = ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride',
+                 'Write', 'Reset', 'Enable', 'Apply', 'Revoke', 'Associate', 'Dissociate', 'Submit', 'Register')
+        for name in names:
             self.assertIn(name, prefixes)
-            self.assertTrue(ipc.is_write(f's3:{name}Something', prefixes))
-        for action in ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
-                       'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention',
-                       's3:ObjectOwnerOverrideToBucketOwner'):
+        actions = ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
+                   'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention', 's3:ObjectOwnerOverrideToBucketOwner',
+                   's3:WriteGetObjectResponse', 's3:ResetSomething', 's3:EnableSomething', 'ecr:ApplySomething',
+                   's3:RevokeSomething', 's3:AssociateAccessGrantsIdentityCenter', 's3:DissociateAccessGrantsIdentityCenter',
+                   's3:SubmitMultiRegionAccessPointRoutes', 'ecr:RegisterPullTimeUpdateExclusion')
+        for action in actions:
+            self.assertTrue(ipc.is_write(action, prefixes), action)
             matrix = mutant()
-            function(matrix, 'detection')['needs']['P-4a'] = ['ecr:BatchGetImage']
             matrix['role']['classes'].append({'id': 'Z-2', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
             function(matrix, 'detection')['needs']['Z-2'] = [action]
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 detection: read-only function requires write'), action)
 
+    def test_no_real_action_of_the_matrix_is_reclassified_as_a_write_by_the_new_prefixes(self):
+        prefixes = MATRIX['rules']['write_action_prefixes']
+        for role in (MATRIX['role'], MATRIX['role_hom']):
+            for item in role['classes']:
+                for action in item['actions']:
+                    if action.split(':', 1)[1].startswith(('Write', 'Reset', 'Enable', 'Apply', 'Revoke', 'Associate',
+                                                          'Dissociate', 'Submit', 'Register', 'Start', 'Restore',
+                                                          'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride')):
+                        self.fail(f'{action} in {item["id"]} would now count as a write')
+        self.assertEqual(ipc.verify(MATRIX), [])
+
     def test_a_candidate_that_drops_a_new_prefix_is_a_weakening(self):
+        for name in ('Restore', 'Write', 'Register'):
+            matrix = mutant()
+            matrix['rules']['write_action_prefixes'].remove(name)
+            self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), 'V-10 rules.write_action_prefixes'), name)
+
+
+class ProtectedGateRules(unittest.TestCase):
+    """V-6 and ``rules.pull_request_target_allowed``: the one named pull_request_target file of the protected gate (D60 5)."""
+
+    GATE = ('name: gate\non:\n  pull_request_target:\n    branches: [develop]\npermissions:\n  contents: read\n'
+            '  pull-requests: read\njobs:\n  gate:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n')
+
+    def tree(self, text=None, allowed=True, file='identity-gate.yml'):
         matrix = mutant()
-        matrix['rules']['write_action_prefixes'].remove('Restore')
-        self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), 'V-10 rules.write_action_prefixes'))
+        matrix['functions'] = [dict(item) for item in matrix['functions']]
+        function(matrix, 'identity_gate')['workflows'] = [file]
+        matrix['workflows'].append({'file': file, 'function': 'identity_gate', 'triggers': ['pull_request_target'],
+                                    'id_token': False, 'assumes_role': False})
+        base = mutant()
+        if not allowed:
+            base['rules']['pull_request_target_allowed'] = []
+            matrix['rules']['pull_request_target_allowed'] = []
+        texts = dict(WORKFLOWS)
+        texts[file] = self.GATE if text is None else text
+        return matrix, base, texts
+
+    def test_the_named_file_passes_when_the_base_names_it(self):
+        matrix, base, texts = self.tree()
+        self.assertEqual(ipc.verify(matrix, base, texts), [])
+
+    def test_without_the_name_in_the_base_it_is_refused(self):
+        matrix, base, texts = self.tree(allowed=False)
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: uses pull_request_target'))
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the matrix declares pull_request_target outside'))
+
+    def test_a_candidate_that_names_its_own_file_is_refused_by_v10_and_the_base_applies(self):
+        matrix, base, texts = self.tree()
+        base['rules']['pull_request_target_allowed'] = []
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, "V-10 rules.pull_request_target_allowed: candidate adds ['identity-gate.yml']"))
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: uses pull_request_target'))
+
+    def test_another_file_with_pull_request_target_is_refused_even_when_the_gate_is_allowed(self):
+        matrix, base, texts = self.tree()
+        texts['other.yml'] = self.GATE
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 other.yml: uses pull_request_target'))
+
+    def test_the_gate_runs_only_by_pull_request_target(self):
+        matrix, base, texts = self.tree(self.GATE.replace('on:\n  pull_request_target:\n    branches: [develop]\n',
+                                                          'on:\n  pull_request_target:\n  pull_request:\n  workflow_dispatch:\n'))
+        matrix['workflows'][-1]['triggers'] = ['pull_request', 'pull_request_target', 'workflow_dispatch']
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate runs only by'))
+
+    def test_the_gate_has_no_token_and_no_role(self):
+        for extra in ('  id-token: write\n', '  contents: read\n  id-token: write\n'):
+            matrix, base, texts = self.tree(self.GATE.replace('  pull-requests: read\n', extra))
+            matrix['workflows'][-1]['id_token'] = True
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate has no id-token'), extra)
+
+    def test_the_gate_may_not_use_a_secret_a_cache_or_the_head_of_the_pr(self):
+        for line, what in (('      - run: echo ${{ secrets.TOKEN }}\n', 'a secret'),
+                           ('      - uses: actions/cache@v4\n', 'a cache'),
+                           ('      - run: echo ${{ github.head_ref }}\n', 'the head ref of the PR'),
+                           ('      - run: echo ${{ github.event.pull_request.head.sha }}\n', 'the head of the PR'),
+                           ('      - run: git fetch origin refs/pull/1/head\n', 'a pull request ref')):
+            matrix, base, texts = self.tree(self.GATE + line)
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), f'V-6 identity-gate.yml: the protected gate may not use {what}'), line)
+
+    def test_a_comment_that_names_the_forbidden_things_is_not_a_use(self):
+        matrix, base, texts = self.tree(self.GATE + '      # secrets.X and actions/cache and github.head_ref\n')
+        self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])
+
+    def test_pull_request_target_without_a_workflow_on_disk_but_in_the_matrix(self):
+        matrix, base, texts = self.tree(allowed=False)
+        del texts['identity-gate.yml']
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the matrix declares pull_request_target'))
+
+
+class BaseMatrixOption(unittest.TestCase):
+    """``--base-matrix FILE``: the protected gate has the PR as plain data, so the base rules come from a file."""
+
+    def tree(self, root, matrix):
+        (root / ipc.MATRIX).parent.mkdir(parents=True, exist_ok=True)
+        (root / ipc.MATRIX).write_text(json.dumps(matrix), encoding='utf-8')
+        (root / ipc.WORKFLOWS).mkdir(parents=True, exist_ok=True)
+        for name, body in WORKFLOWS.items():
+            (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+
+    def test_exit_codes_with_a_base_matrix_file(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root, base_file = Path(scratch) / 'pr', Path(scratch) / 'base.json'
+            base_file.write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.tree(root, MATRIX)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 0)
+            weak = mutant()
+            weak['rules']['untrusted_triggers'].remove('push')
+            self.tree(root, weak)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 1)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'missing.json')]), 2)
+            base_file.write_text('{', encoding='utf-8')
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 2)
+
+    def test_base_ref_and_base_matrix_are_exclusive(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'pr'
+            self.tree(root, MATRIX)
+            (Path(scratch) / 'b.json').write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'x', '--base-matrix', str(Path(scratch) / 'b.json')]), 2)
+
+    def test_the_pr_tree_is_not_a_git_repository_and_the_check_does_not_need_one(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'pr'
+            self.tree(root, MATRIX)
+            (Path(scratch) / 'b.json').write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.assertFalse((root / '.git').exists())
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'b.json')]), 0)
 
 
 class HomTrustPinned(unittest.TestCase):

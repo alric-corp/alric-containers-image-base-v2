@@ -3,17 +3,23 @@
 The Factory has ONE OIDC role. This check proves, from the matrix and the workflow files only
 (no AWS, no network), what that role allows and what each function of the cycle requires:
 
-  V-1  the role grants no wildcard action, no forbidden service or action, and no class but the test
-       classes (TS-*, TE-*) carries a destructive action;
+  V-1  the role grants no wildcard action, no forbidden service or action, and a destructive action
+       (``forbidden_in_production``) appears only in a class that ``rules.destructive_exempt_actions`` names, and
+       only for the actions it names (the conformance test classes of CL-10 4.8); no name pattern exempts a class;
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
-       ``exclusive_writes`` is required only by the functions named there;
+       ``exclusive_writes`` is required only by the functions named there, every other write needs a declared
+       owner (only ``conformance_tests`` is excused, and only on a destructive-exempt test class), and only
+       ``conformance_tests`` may use a destructive-exempt class;
   V-5  every workflow file maps to one function; the workflows on disk are the workflows of the
        matrix; id-token and role assumption match the declaration, and a function without AWS
        needs has no workflow that assumes the role;
   V-6  no workflow that runs on an untrusted trigger (pull request, push, ...) can obtain a
-       token or assume the role: merge never runs untrusted code with a privileged credential;
+       token or assume the role: merge never runs untrusted code with a privileged credential; and
+       ``pull_request_target`` is refused everywhere except in the files ``rules.pull_request_target_allowed``
+       names (the protected identity gate of D60 5, read from the base only), which may use no secret, no cache,
+       no head of the PR and no other trigger;
   V-7  the trust declaration meets CL-10 4.6 (T-R1 to T-R6) and, because it does not tell
        workflows apart, the risk R-ISOL is declared with compensating controls;
   V-8  the HOM functions carry no class and are marked pending (RG-4: no HOM ARN in the DEV role);
@@ -67,7 +73,7 @@ closure of both is the protected gate of D60 5 (a delivery of its own, not imple
 protected base, and the identity tests of the base run against the verifier of the PR.
 
 Use:
-    python identity_policy_check.py --repo-root . [--base-ref develop] [--workflows-dir DIR]
+    python identity_policy_check.py --repo-root . [--base-ref develop | --base-matrix FILE] [--workflows-dir DIR]
                                     [--observations FILE]
 Exit code: 0 with no violation, 1 with at least one, 2 when an input cannot be read.
 """
@@ -89,6 +95,17 @@ HOM = 'HOM'
 # pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
 TEST_CLASS = re.compile(r'^T[SE]-')
 EXEMPT_USER = 'conformance_tests'
+# Context a pull_request_target file may not touch: the head of the PR is data, never a ref to check out or a value to run.
+GATE_FORBIDDEN = (('secrets.', 'a secret'), ('actions/cache', 'a cache'), ('github.head_ref', 'the head ref of the PR'),
+                  ('pull_request.head', 'the head of the PR'), ('refs/pull/', 'a pull request ref'))
+
+
+def exempt_map(rules):
+    """Class id -> the destructive actions allowed in it (a frozenset), or None for a whole class (a base that
+    predates ``destructive_exempt_actions`` and names only ``destructive_exempt_classes``)."""
+    if isinstance(rules.get('destructive_exempt_actions'), dict):
+        return {key: frozenset(value) for key, value in rules['destructive_exempt_actions'].items()}
+    return {key: None for key in rules.get('destructive_exempt_classes') or []}
 
 
 class InputError(Exception):
@@ -151,9 +168,12 @@ def check_role(matrix, rules):
                     findings.append(f"V-1 {item['id']}: forbidden service in {action}")
                 if action in rules['forbidden_actions']:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
-                if action in rules['forbidden_in_production'] and (
-                        item['id'] in production or item['id'] not in set(rules.get('destructive_exempt_classes') or [])):
-                    findings.append(f"V-1 {item['id']}: destructive action {action} in a class that is not an exempt test class")
+                if action in rules['forbidden_in_production']:
+                    allowed = exempt_map(rules).get(item['id'], frozenset())
+                    if item['id'] in production or (item['id'] not in exempt_map(rules)) or (
+                            allowed is not None and action not in allowed):
+                        findings.append(f"V-1 {item['id']}: destructive action {action} in a class "
+                                        f"that does not exempt it (rules.destructive_exempt_actions)")
             if item.get('env', role_env) != role_env:
                 if role_env == 'DEV':
                     findings.append(f"V-8 {item['id']}: HOM class in the DEV role")
@@ -194,15 +214,15 @@ def check_functions(matrix, rules):
                         findings.append(f"V-12 {function['id']}: DEV function needs the HOM class {class_id}")
                     if function['env'] == HOM and class_env[class_id] != HOM and is_write(action, prefixes):
                         findings.append(f"V-12 {function['id']}: HOM function writes {action}@{class_id} in another environment")
-                    if class_id in set(rules.get('destructive_exempt_classes') or []) and function['id'] != EXEMPT_USER:
+                    if class_id in exempt_map(rules) and function['id'] != EXEMPT_USER:
                         findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
                                         f"which only {EXEMPT_USER} may use")
                     key = f'{action}@{class_id}'
                     owners = rules['exclusive_writes'].get(key)
                     if owners is not None and function['id'] not in owners:
                         findings.append(f"V-4 {function['id']}: aggregates {key}, owned by {owners}")
-                    if owners is None and is_write(action, prefixes) and function['id'] not in (
-                            'conformance_tests',):
+                    if owners is None and is_write(action, prefixes) and not (
+                            function['id'] == EXEMPT_USER and class_id in exempt_map(rules)):
                         findings.append(f"V-4 {function['id']}: write {key} has no declared owner")
     return findings
 
@@ -294,6 +314,8 @@ def check_workflows(matrix, rules, workflow_texts):
             if owners != [function['id']]:
                 findings.append(f'V-5 {name}: function {function["id"]} lists it, matrix maps {owners}')
     for entry in matrix['workflows']:
+        if 'pull_request_target' in entry['triggers'] and entry['file'] not in set(rules.get('pull_request_target_allowed') or []):
+            findings.append(f'V-6 {entry["file"]}: the matrix declares pull_request_target outside the protected gate')
         if set(entry['triggers']) & set(rules['untrusted_triggers']) and (
                 entry['id_token'] or entry['assumes_role']):
             findings.append(f'V-6 {entry["file"]}: declares an untrusted trigger with a privileged credential')
@@ -307,8 +329,18 @@ def check_workflows(matrix, rules, workflow_texts):
     for name, text in sorted(workflow_texts.items()):
         scanned = scan_workflow(text)
         privileged = scanned['id_token'] or scanned['assumes_role']
-        if 'pull_request_target' in scanned['triggers']:
+        allowed_target = set(rules.get('pull_request_target_allowed') or [])
+        if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
+        if name in allowed_target and 'pull_request_target' in scanned['triggers']:
+            if scanned['triggers'] != ['pull_request_target']:
+                findings.append(f'V-6 {name}: the protected gate runs only by pull_request_target, has {scanned["triggers"]}')
+            if privileged:
+                findings.append(f'V-6 {name}: the protected gate has no id-token and no role')
+            code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+            for needle, what in GATE_FORBIDDEN:
+                if needle in code:
+                    findings.append(f'V-6 {name}: the protected gate may not use {what} ({needle})')
         if set(scanned['triggers']) & set(rules['untrusted_triggers']) and privileged:
             findings.append(f'V-6 {name}: untrusted trigger {scanned["triggers"]} with id-token or role assumption')
         if privileged and scanned['triggers'] != ['workflow_dispatch']:
@@ -591,20 +623,50 @@ def _derived_exempt(base_matrix):
                   if TEST_CLASS.match(item['id']) and destructive & set(item['actions']))
 
 
+def _base_exempt_map(base, base_matrix):
+    """The exemption of the base as class -> sorted destructive actions, derived from its classes when the base
+    names only classes (or nothing)."""
+    if isinstance(base.get('destructive_exempt_actions'), dict):
+        return {key: sorted(value) for key, value in base['destructive_exempt_actions'].items()}
+    classes = base['destructive_exempt_classes'] if 'destructive_exempt_classes' in base else _derived_exempt(base_matrix)
+    destructive = set(base.get('forbidden_in_production', []))
+    actions = {item['id']: set(item['actions']) for role in _roles(base_matrix) for item in role['classes']} if base_matrix else {}
+    return {key: sorted(actions.get(key, set()) & destructive) for key in classes}
+
+
 def effective_rules(candidate, base, base_matrix=None):
     """The rules the candidate is judged by: the base's, plus what the candidate adds to the restrictive lists.
 
-    ``exclusive_writes`` and ``destructive_exempt_classes`` are the base's only (both widen what is allowed): the
-    owner of a write that the base does not know, or an exemption the base does not give, is not taken from the
-    change that introduces it, so the write is refused (V-4) and the class is refused (V-1) until the key has landed
-    in a change that does not use it. The result is never looser than the base."""
+    ``exclusive_writes``, ``destructive_exempt_actions`` (and its older form ``destructive_exempt_classes``) and
+    ``pull_request_target_allowed`` are the base's only (each widens what is allowed): the owner of a write that the
+    base does not know, an exemption the base does not give, or a pull_request_target file the base does not name is
+    not taken from the change that introduces it, so the write is refused (V-4), the class (V-1) or the file (V-6)
+    until the key has landed in a change that does not use it. The result is never looser than the base."""
     rules = {key: value for key, value in base.items()}
     for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
                 'untrusted_triggers', 'production_classes'):
         rules[key] = sorted(set(base.get(key, [])) | set(candidate.get(key, [])))
-    rules['destructive_exempt_classes'] = sorted(
-        base['destructive_exempt_classes'] if 'destructive_exempt_classes' in base else _derived_exempt(base_matrix))
+    exempt = _base_exempt_map(base, base_matrix)
+    rules['destructive_exempt_actions'] = exempt
+    rules['destructive_exempt_classes'] = sorted(exempt)
+    rules['pull_request_target_allowed'] = sorted(base.get('pull_request_target_allowed', []))
     return rules
+
+
+def exemption_widening(candidate_rules, effective):
+    """V-10 findings for a candidate whose exemption or pull_request_target allowance is wider than the base's."""
+    findings = []
+    base_map = exempt_map(effective)
+    for class_id, actions in sorted(exempt_map(candidate_rules).items()):
+        if class_id not in base_map:
+            findings.append(f'V-10 rules.destructive_exempt_actions: candidate adds the class {class_id}')
+        elif base_map[class_id] is not None and (actions is None or not actions <= base_map[class_id]):
+            extra = sorted(actions - base_map[class_id]) if actions is not None else ['the whole class']
+            findings.append(f'V-10 rules.destructive_exempt_actions {class_id}: candidate adds {extra}')
+    wider = set(candidate_rules.get('pull_request_target_allowed') or []) - set(effective.get('pull_request_target_allowed') or [])
+    if wider:
+        findings.append(f'V-10 rules.pull_request_target_allowed: candidate adds {sorted(wider)}')
+    return findings
 
 
 def verify(matrix, base_matrix=None, workflow_texts=None, local_actions=None):
@@ -617,9 +679,7 @@ def verify(matrix, base_matrix=None, workflow_texts=None, local_actions=None):
     if base_matrix is not None:
         findings += compare_rules(matrix['rules'], base_matrix['rules'])
         rules = effective_rules(matrix['rules'], base_matrix['rules'], base_matrix)
-        widened = set(matrix['rules'].get('destructive_exempt_classes') or []) - set(rules['destructive_exempt_classes'])
-        if widened:
-            findings.append(f'V-10 rules.destructive_exempt_classes: candidate adds {sorted(widened)}')
+        findings += exemption_widening(matrix['rules'], rules)
     findings += check_role(matrix, rules)
     findings += check_functions(matrix, rules)
     findings += check_workflows(matrix, rules, workflow_texts)
@@ -659,6 +719,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     parser.add_argument('--repo-root', default='.')
     parser.add_argument('--base-ref', default=None, help='read the rules from the matrix at this ref')
+    parser.add_argument('--base-matrix', default=None,
+                        help='read the rules of the BASE from this matrix file instead of a git ref (the protected '
+                             'gate has the PR as plain data, not as a git repository)')
     parser.add_argument('--workflows-dir', default=None)
     parser.add_argument('--observations', default=None,
                         help='JSON of a read-only hosted probe, compared with the matrix (E-1 to E-4)')
@@ -666,7 +729,10 @@ def main(argv=None):
     root = Path(args.repo_root)
     try:
         matrix = json.loads((root / MATRIX).read_text(encoding='utf-8'))
-        base = json.loads(_git_show(root, args.base_ref, MATRIX)) if args.base_ref else None
+        if args.base_ref and args.base_matrix:
+            raise InputError('--base-ref and --base-matrix are exclusive')
+        base = json.loads(_git_show(root, args.base_ref, MATRIX)) if args.base_ref else (
+            json.loads(Path(args.base_matrix).read_text(encoding='utf-8')) if args.base_matrix else None)
         texts = _read_workflows(args.workflows_dir or root / WORKFLOWS)
         local_actions = _read_local_actions(root)
         observations = (json.loads(Path(args.observations).read_text(encoding='utf-8'))
