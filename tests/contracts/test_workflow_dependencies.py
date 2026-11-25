@@ -529,7 +529,7 @@ class PythonVersionTests(unittest.TestCase):
                          ['light', 'unit', 'build', 'tests'])
         self.assertEqual(re.findall(r'^    name: (.+)$', text, re.M),
                          ['Shard plan, architecture and hosted suites', 'Tests, shard ${{ matrix.shard }} of 3',
-                          'build_tests, shard ${{ matrix.shard }} of 2', 'Suite and architecture tests (Python 3.15)'])
+                          'build_tests, shard ${{ matrix.shard }} of 3', 'Suite and architecture tests (Python 3.15)'])
 
 
 class ActionPinTests(unittest.TestCase):
