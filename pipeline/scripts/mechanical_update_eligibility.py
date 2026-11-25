@@ -102,13 +102,14 @@ def load_policy(raw):
     if not ok:
         raise Hold('POLICY_INVALID', 'política fora do contrato')
     spec = policy['contract']
-    if (not isinstance(spec, dict) or set(spec) != {'name', 'generator_versions', 'family', 'units', 'recipe', 'release_dir'}
-            or spec['name'] != 'factory-recipe-generator-d19-v2' or not isinstance(spec['generator_versions'], list)
+    if (not isinstance(spec, dict) or set(spec) != {'name', 'generator_versions', 'family', 'units', 'recipe', 'release_dir', 'frameworks_dir'}
+            or spec['name'] != 'factory-recipe-generator-d19-v3' or not isinstance(spec['generator_versions'], list)
             or not spec['generator_versions'] or not all(isinstance(v, str) and VERSION.fullmatch(v) for v in spec['generator_versions'])
             or not isinstance(spec['family'], str) or not isinstance(spec['units'], dict) or not spec['units']
             or not all(isinstance(u, str) and isinstance(m, str) and m.isdigit() for u, m in spec['units'].items())
             or spec['recipe'].count('{major}') != 1 or spec['release_dir'].count('{major}') != 1
             or spec['release_dir'].count('{version}') != 1 or not spec['release_dir'].endswith('/')
+            or not isinstance(spec['frameworks_dir'], str) or not spec['frameworks_dir'].endswith('/')
             or any(spec[k].startswith(p) for k in ('recipe', 'release_dir') for p in policy['forbidden_prefixes'] if p != 'pipeline/release/')):
         raise Hold('POLICY_INVALID', 'contrato do gerador fora do contrato da política')
     expanded = {}
@@ -211,10 +212,18 @@ def release_paths(policy, proposal):
     return {folder + name for name in RELEASE_NAMES}
 
 
-def check_release_file(policy, entry, expected):
+def apko_paths(policy, proposal):
+    """The two apko configurations of the unit the generator emits when its route is active."""
+    spec = policy['contract']
+    return {spec['frameworks_dir'] + proposal['unit'] + suffix for suffix in ('.yaml', '-dev.yaml')}
+
+
+def check_release_file(policy, entry, expected, *, rewritable=False):
     """A file the PR adds to the release folder: its bytes must be the ones the contract pins (a signature has no pin)."""
     path = entry['path']
-    if entry['status'] != 'added' or entry['mode_before'] is not None or entry['mode_after'] != '100644':
+    ok = (entry['status'] == 'added' and entry['mode_before'] is None) or (
+        rewritable and entry['status'] == 'modified' and entry['mode_before'] == '100644')
+    if not ok or entry['mode_after'] != '100644':
         raise Hold('FILE_NOT_ADDED_AS_REGULAR', path)
     try:
         data = base64.b64decode(entry['after_b64'], validate=True) if isinstance(entry['after_b64'], str) else None
@@ -304,7 +313,7 @@ def decide(policy_raw, facts_raw):
     try:
         policy = load_policy(policy_raw)
         facts = strict_json(facts_raw, 'fatos')
-        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence', 'contract_files'}:
+        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence', 'contract_files', 'contract_optional'}:
             raise Hold('FACTS_INVALID', 'fatos fora do contrato')
         pr = facts['pr']
         check_pr(policy, pr)
@@ -321,7 +330,11 @@ def decide(policy_raw, facts_raw):
                 or not all(isinstance(k, str) and (v is None or (isinstance(v, str) and HEX64.fullmatch(v)))
                            for k, v in contract_files.items())):
             raise Hold('FACTS_INVALID', 'contract_files fora do contrato')
-        allowed_release = release_paths(policy, proposal)
+        apko = apko_paths(policy, proposal)
+        optional = facts['contract_optional']
+        if not isinstance(optional, list) or not all(isinstance(p, str) for p in optional) or not set(optional) <= apko:
+            raise Hold('FACTS_INVALID', 'contract_optional só pode nomear as configurações apko da unidade')
+        allowed_release = release_paths(policy, proposal) | apko
         files = facts['files']
         if (not isinstance(files, list) or not files or len(files) > policy['max_files']
                 or not all(isinstance(f, dict) and set(f) in (RECIPE_ENTRY, RELEASE_ENTRY) for f in files)):
@@ -342,12 +355,12 @@ def decide(policy_raw, facts_raw):
                 raise Hold('OUTSIDE_ALLOWLIST', path)
             if policy['paths'][path]['unit'] != proposal['unit']:
                 raise Hold('UNIT_MISMATCH', path)
-        if set(paths) != set(contract_files):
+        if set(paths) - set(contract_files) or not set(contract_files) - set(paths) <= set(optional):
             raise Hold('FILES_NOT_THE_CONTRACT', 'o PR e o contrato do gerador não têm os mesmos arquivos')
         check_evidence(facts['evidence'], proposal)
         for entry in files:
             if entry['path'] in allowed_release:
-                check_release_file(policy, entry, contract_files[entry['path']])
+                check_release_file(policy, entry, contract_files[entry['path']], rewritable=entry['path'] in apko)
                 continue
             if set(entry) != RECIPE_ENTRY:
                 raise Hold('FILES_INVALID', f'{entry["path"]}: a receita não traz texto antes e depois')

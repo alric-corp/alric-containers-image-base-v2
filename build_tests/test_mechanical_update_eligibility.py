@@ -121,6 +121,7 @@ def update(unit='nodejs24', old=OLD, new=NEW):
         'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe_after)]
                  + [release_entry(path, data) for path, data in release.items()],
         'contract_files': contract_files,
+        'contract_optional': [],
         'checks': [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}],
         'proposal': {'unit': unit, 'old_version': old, 'new_version': new, 'change_class': 'version_update'},
         'evidence': {'version': new, 'tarball_sha256': tar, 'binary_sha256': binary,
@@ -399,6 +400,63 @@ class HoldTests(unittest.TestCase):
         facts = update()
         facts['proposal']['unit'] = 'go1-26'
         self.assertEqual(decide(facts)['reasons'][0]['code'], 'UNIT_MISMATCH')
+
+    def apko_pair(self, facts, changed):
+        """The two apko configurations of an active route: in the PR (changed) or left as they are and listed as optional."""
+        names = [f'pipeline/frameworks/{facts["proposal"]["unit"]}.yaml', f'pipeline/frameworks/{facts["proposal"]["unit"]}-dev.yaml']
+        for name in names:
+            data = f'apko {name}\n'.encode()
+            facts['contract_files'][name] = hashlib.sha256(data).hexdigest()
+            if changed:
+                entry = release_entry(name, data)
+                entry.update(status='modified', mode_before='100644')
+                facts['files'].append(entry)
+            else:
+                facts['contract_optional'].append(name)
+        facts['pr']['changed_files'] = len(facts['files'])
+        return names
+
+    def test_the_apko_pair_may_be_changed_by_the_pr_or_left_as_the_contract_says(self):
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                facts = update()
+                self.apko_pair(facts, changed)
+                result = decide(facts)
+                self.assertEqual((result['decision'], result['reasons']), ('ELIGIBLE', []), result)
+
+    def test_an_apko_file_must_be_the_bytes_the_contract_pins_whether_added_or_modified(self):
+        facts = update()
+        names = self.apko_pair(facts, True)
+        entry = next(e for e in facts['files'] if e['path'] == names[0])
+        raw = b'tampered'
+        entry.update(after_b64=base64.b64encode(raw).decode(), after_blob=hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest())
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RELEASE_FILE_NOT_THE_CONTRACT')
+        for change, code in ((lambda e: e.update(status='removed'), 'FILE_NOT_ADDED_AS_REGULAR'), (lambda e: e.update(mode_before='100755'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='120000'), 'FILE_NOT_ADDED_AS_REGULAR')):
+            facts = update()
+            names = self.apko_pair(facts, True)
+            change(next(e for e in facts['files'] if e['path'] == names[1]))
+            self.assertEqual(decide(facts)['reasons'][0]['code'], code)
+
+    def test_a_file_the_contract_names_may_be_missing_from_the_pr_only_if_it_is_a_declared_apko_file(self):
+        facts = update()
+        names = self.apko_pair(facts, False)
+        facts['contract_optional'].remove(names[0])
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_NOT_THE_CONTRACT')
+        facts = update()
+        facts['contract_optional'] = [self.release_path(facts, 'PINS')]  # a release file is never optional
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID')
+        for bad in (['pipeline/melange/x.yaml'], [7], [['x']], [{'a': 1}], 'x', None, {'a': 1}):
+            facts = update()
+            facts['contract_optional'] = bad
+            self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID', bad)
+
+    def test_an_apko_file_of_another_unit_in_the_pr_is_held(self):
+        facts = update()
+        facts['files'].append(release_entry('pipeline/frameworks/nodejs22.yaml', b'x'))
+        facts['contract_files']['pipeline/frameworks/nodejs22.yaml'] = hashlib.sha256(b'x').hexdigest()
+        facts['pr']['changed_files'] = len(facts['files'])
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'OUTSIDE_ALLOWLIST')
 
     def test_a_proposal_for_another_unit_is_held(self):
         self.case(lambda f: f['proposal'].update(unit='nodejs22'), 'UNIT_MISMATCH')

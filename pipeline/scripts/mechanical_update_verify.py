@@ -24,12 +24,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import mechanical_update_contract as contract_mod
-from mechanical_update_eligibility import Hold, decide, load_policy, pins, release_paths, sha256
+from mechanical_update_eligibility import Hold, apko_paths, decide, load_policy, pins, release_paths, sha256
 from mechanical_update_merge import GitHubApi, decision_sha256
 
 PAGE = 100
@@ -103,6 +104,27 @@ def run_generator(trusted_dir, candidate_dir, trust_commit, unit, runner=subproc
     return proc.stdout
 
 
+def candidate_head(candidate_dir, runner=subprocess.run):
+    """The commit the candidate folder holds: the generator verified THIS tree, so it must be the head read on the API."""
+    try:
+        proc = runner(['git', '-C', str(candidate_dir), 'rev-parse', 'HEAD'], capture_output=True, timeout=30, check=False,
+                      env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': os.environ.get('RUNNER_TEMP', '/tmp')})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Hold('CANDIDATE_HEAD_UNREADABLE', type(exc).__name__) from exc
+    head = proc.stdout.decode('utf-8', 'replace').strip() if proc.returncode == 0 else ''
+    if not re.fullmatch('[0-9a-f]{40}', head):
+        raise Hold('CANDIDATE_HEAD_UNREADABLE', 'a pasta candidate não é um checkout')
+    return head
+
+
+def candidate_file(candidate_dir, path):
+    """The bytes of a regular file of the candidate folder, or None; never follows a symlink."""
+    target = Path(candidate_dir) / path
+    if target.is_symlink() or not target.is_file():
+        return None
+    return target.read_bytes()
+
+
 def unit_of(policy, files):
     """The one unit whose recipe the PR changes; no recipe or two different units is not a mechanical update."""
     recipes = {policy['paths'][f['path']]['unit'] for f in files if f['path'] in policy['paths']}
@@ -118,9 +140,11 @@ def text_or_none(data):
         return None
 
 
-def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_generator):
+def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file):
     """The ``facts`` for ``decide``: the PR as the API shows it, the files from git objects, the contract from the generator."""
     start = api.pull_details(number)
+    if head_reader(candidate_dir) != start['head_sha']:
+        raise Hold('CANDIDATE_NOT_THE_HEAD', 'a árvore verificada pelo gerador não é o head lido pela API')
     develop = api.develop_sha()
     files = api.pr_files(number)
     unit = unit_of(policy, files)
@@ -131,7 +155,8 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
     if checked['unit'] != unit:
         raise Hold('UNIT_MISMATCH', 'o contrato é de outra unidade')
     proposal = {'unit': unit, 'old_version': None, 'new_version': checked['version'], 'change_class': 'version_update'}
-    allowed_release = release_paths(policy, proposal)
+    apko = apko_paths(policy, proposal)
+    allowed_release = release_paths(policy, proposal) | apko
     entries = []
     for f in files:
         path, status = f['path'], f['status']
@@ -147,6 +172,8 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
             continue
         after = api.blob(head['sha'])
         if path in allowed_release:
+            if file_reader(candidate_dir, path) != after:
+                raise Hold('CANDIDATE_TREE_DIFFERS', f'{path}: o arquivo da pasta candidate não é o do head')
             entries.append({'path': path, 'status': status, 'mode_before': base and base['mode'], 'mode_after': head['mode'],
                             'after_b64': base64.b64encode(after).decode('ascii'), 'after_blob': head['sha']})
             continue
@@ -157,6 +184,14 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
                         'truncated': max(len(before), len(after)) > policy['max_file_bytes'],
                         'before': before_text, 'after': after_text, 'before_blob': base['sha'] if base else '0' * 40,
                         'after_blob': head['sha']})
+    optional = []
+    for path, wanted in checked['apko'].items():
+        if path in {f['path'] for f in files}:
+            continue
+        found = api.entry(start['head_sha'], path)
+        if found is None or found['type'] != 'blob' or sha256(api.blob(found['sha'])) != wanted:
+            raise Hold('APKO_NOT_THE_CONTRACT', f'{path}: a configuração do head não é a que o contrato gera')
+        optional.append(path)
     recipe_entry = next((e for e in entries if e['path'] == checked['recipe']), None)
     if recipe_entry is None or not isinstance(recipe_entry.get('before'), str):
         raise Hold('RECIPE_NOT_CHANGED', 'o PR não altera a receita do contrato')
@@ -169,14 +204,15 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
           'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'author_id': start['author_id'],
           'changed_files': start['changed_files'], 'commits': start['commits']}
     return {'pr': pr, 'files': entries, 'checks': api.check_runs(start['head_sha']), 'proposal': proposal,
-            'evidence': contract_mod.evidence_from(contract, checked), 'contract_files': checked['files']}
+            'evidence': contract_mod.evidence_from(contract, checked), 'contract_files': checked['files'],
+            'contract_optional': sorted(optional)}
 
 
-def verify(api, number, policy_raw, trusted_dir, candidate_dir, generator=run_generator):
+def verify(api, number, policy_raw, trusted_dir, candidate_dir, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file):
     """The decision for one PR; never raises. A failure while collecting facts is a HOLD with its code."""
     try:
         policy = load_policy(policy_raw)
-        facts = collect(api, number, policy, trusted_dir, candidate_dir, generator)
+        facts = collect(api, number, policy, trusted_dir, candidate_dir, generator, head_reader, file_reader)
         return decide(policy_raw, json.dumps(facts, sort_keys=True).encode('utf-8'))
     except Hold as hold:
         return {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
@@ -185,7 +221,7 @@ def verify(api, number, policy_raw, trusted_dir, candidate_dir, generator=run_ge
                 'policy_sha256': sha256(policy_raw)}
 
 
-def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator):
+def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser()
     parser.add_argument('--repository', required=True)
@@ -202,7 +238,7 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
     policy_raw = args.policy.read_bytes()
     try:
         api = api_factory(args.repository, environ.get('GH_TOKEN'))
-        decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, generator)
+        decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, generator, head_reader, file_reader)
     except Hold as hold:
         decision = {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
     if decision['decision'] == 'ELIGIBLE':

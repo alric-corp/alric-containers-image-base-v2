@@ -21,13 +21,14 @@ import re
 
 from mechanical_update_eligibility import Hold, strict_json
 
-CONTRACT = 'factory-recipe-generator-d19-v2'
+CONTRACT = 'factory-recipe-generator-d19-v3'
 SHA256 = re.compile(r'[0-9a-f]{64}')
 SHA1 = re.compile(r'[0-9a-f]{40}')
 TOP_KEYS = {'schema_version', 'contract', 'generator_version', 'family', 'unit', 'upstream_version',
-            'd21_window_independent', 'trust_commit', 'candidate_tree_checked', 'eligibility', 'template_identity',
+            'd21_window_independent', 'trust_commit', 'trust_binding', 'candidate_tree_checked', 'eligibility', 'template_identity',
             'artifacts', 'release_lock', 'provenance_report', 'pins_verification'}
-ELIGIBILITY_KEYS = {'status', 'eligible', 'reason_code', 'gates', 'gates_verified', 'downstream_gates_required'}
+ELIGIBILITY_KEYS = {'status', 'eligible', 'reason_code', 'gates', 'gates_verified', 'downstream_gates_required', 'detail',
+                    'hold_required', 'refused'}
 ARTIFACT_KEYS = {'path', 'kind', 'sha256', 'bytes', 'content'}
 # The fields of the lock this consumer reads. The lock may carry others (the generator changed its signature
 # fields without changing the contract name or schema), so the lock is a required subset, not a closed set, and
@@ -35,12 +36,18 @@ ARTIFACT_KEYS = {'path', 'kind', 'sha256', 'bytes', 'content'}
 LOCK_REQUIRED = {'architectures', 'family', 'generator_version', 'manifest_sha256', 'melange_yaml_sha256', 'pins_sha256',
                  'template_identity', 'trust_commit', 'unit', 'upstream_version', 'lock_sha256'}
 ARCH_KEYS = {'melange_arch', 'platform', 'tarball_name', 'download_url', 'tarball_sha256', 'binary_sha256'}
-DOWNSTREAM = {'BINARY_HASHES', 'BUILD_FETCH', 'D41_VERDICT', 'SCAN', 'TRUST'}
+# v3 (decision 7158208433): the generator no longer claims to have verified its own trust root or its own code. Those
+# two gates are only DECLARED (checked against the trust commit the caller named, never counted as verified), and
+# TRUST_BINDING is a downstream gate that THIS wrapper satisfies: it authenticates the trust commit as the protected
+# base observed on the API (``trust_commit == base``) before a contract is accepted at all.
+DOWNSTREAM = {'BINARY_HASHES', 'BUILD_FETCH', 'D41_VERDICT', 'SCAN', 'TRUST', 'TRUST_BINDING'}
+DECLARED_GATES = {'TRUST_ROOT', 'GENERATOR_CODE'}
 # The gates the generator itself verifies (docs of #255, section 3.1). All must be PASS for ELIGIBLE.
-PASS_GATES = {'TRUST_ROOT', 'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 'SIGNATURE', 'CHECKSUMS',
-              'TEMPLATES', 'PINS_CHECK', 'D41_EVIDENCE', 'D46_NON_REGRESSION'}
+PASS_GATES = {'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 'SIGNATURE', 'CHECKSUMS', 'TEMPLATES',
+              'PINS_CHECK', 'D41_EVIDENCE', 'D46_NON_REGRESSION'}
+TRUST_BINDING = 'CALLER_ASSERTED'
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
-KINDS_ALLOWED = {'melange_recipe', 'release_pins'}
+KINDS_ALLOWED = {'melange_recipe', 'release_pins', 'apko_config'}
 
 
 def sha256(data):
@@ -56,11 +63,13 @@ def parse(raw):
 
 def check(contract, *, spec, trust_commit):
     """Validate the contract for one unit against the policy ``spec`` and the trust commit observed on the API."""
-    if (contract['contract'] != CONTRACT or contract['schema_version'] != 2
+    if (contract['contract'] != CONTRACT or contract['schema_version'] != 3 or type(contract['schema_version']) is not int
             or contract['generator_version'] not in spec['generator_versions']):
         raise Hold('CONTRACT_VERSION_NOT_ACCEPTED', f'{contract["contract"]} {contract["schema_version"]} {contract["generator_version"]}')
     if not isinstance(trust_commit, str) or not SHA1.fullmatch(trust_commit) or contract['trust_commit'] != trust_commit:
         raise Hold('TRUST_COMMIT_MISMATCH', 'o contrato não foi produzido para a base protegida observada')
+    if contract['trust_binding'] != TRUST_BINDING:
+        raise Hold('CONTRACT_INVALID', 'trust_binding não é CALLER_ASSERTED')
     if contract['candidate_tree_checked'] is not True or contract['d21_window_independent'] is not True:
         raise Hold('CONTRACT_NOT_CHECKED', 'árvore candidata não conferida ou janela D21 não independente')
     unit = contract['unit']
@@ -74,16 +83,19 @@ def check(contract, *, spec, trust_commit):
         raise Hold('CONTRACT_INVALID', 'eligibility fora do esquema')
     if el['status'] != 'ELIGIBLE' or el['eligible'] is not True or el['reason_code'] != 'ELIGIBLE':
         raise Hold('GENERATOR_NOT_ELIGIBLE', f'{el.get("status")} {el.get("reason_code")}')
+    if el['hold_required'] is not False or el['refused'] is not False or not isinstance(el['detail'], str):
+        raise Hold('CONTRACT_INVALID', 'eligibility.hold_required, refused ou detail fora do esquema')
     gates, verified = el['gates'], el['gates_verified']
     if (not isinstance(gates, dict) or not isinstance(verified, dict) or set(gates) != set(verified)
-            or set(gates) != PASS_GATES | DOWNSTREAM
-            or not all(g in ('PASS', 'REQUIRED_DOWNSTREAM') for g in gates.values())
-            or any((gates[g] == 'PASS') is not (verified[g] is True) for g in gates)):
-        raise Hold('GATES_INCOHERENT', 'os gates do gerador não fecham com gates_verified')
+            or set(gates) != PASS_GATES | DECLARED_GATES | DOWNSTREAM):
+        raise Hold('GATES_INCOHERENT', 'os gates do gerador não são o conjunto exato do esquema 3')
+    for gate, state in gates.items():
+        expected = 'PASS' if gate in PASS_GATES else 'DECLARED' if gate in DECLARED_GATES else 'REQUIRED_DOWNSTREAM'
+        if state != expected or verified[gate] is not (gate in PASS_GATES):
+            raise Hold('GATES_INCOHERENT', f'{gate}: {state}, verificado {verified[gate]!r}; esperado {expected}')
     pending = el['downstream_gates_required']
-    if (not isinstance(pending, list) or set(pending) != DOWNSTREAM or len(pending) != len(DOWNSTREAM)
-            or {g for g, v in gates.items() if v == 'REQUIRED_DOWNSTREAM'} != DOWNSTREAM):
-        raise Hold('DOWNSTREAM_GATES_CHANGED', 'os gates a jusante exigidos não são os esperados')
+    if not isinstance(pending, list) or set(pending) != DOWNSTREAM or len(pending) != len(DOWNSTREAM):
+        raise Hold('DOWNSTREAM_GATES_CHANGED', 'os gates a jusante exigidos não são os esperados (inclui TRUST_BINDING)')
     lock = contract['release_lock']
     if not isinstance(lock, dict) or not LOCK_REQUIRED <= set(lock):
         raise Hold('CONTRACT_INVALID', 'release_lock fora do esquema')
@@ -117,6 +129,10 @@ def check(contract, *, spec, trust_commit):
                 or sha256(content.encode('utf-8')) != art['sha256'] or art['bytes'] != len(content.encode('utf-8'))):
             raise Hold('ARTIFACT_HASH_MISMATCH', str(art['path']))
         files[art['path']] = (art['kind'], art['sha256'])
+    apko = {p: sha for p, (kind, sha) in files.items() if kind == 'apko_config'}
+    wanted = {spec['frameworks_dir'] + name for name in (unit + '.yaml', unit + '-dev.yaml')}
+    if apko and set(apko) != wanted:
+        raise Hold('ARTIFACT_PATH_NOT_ALLOWED', 'as configurações apko não são o par exato da unidade')
     recipe_paths = [p for p, (kind, _) in files.items() if kind == 'melange_recipe']
     pins_paths = [p for p, (kind, _) in files.items() if kind == 'release_pins']
     major = spec['units'][unit]
@@ -130,7 +146,7 @@ def check(contract, *, spec, trust_commit):
     # The signature file is candidate data. Its bytes are not pinned by the contract: the generator verified the
     # signature over the manifest in the very tree the verify job gives it, so the file must be exactly there, added.
     expected[release_dir + 'SHASUMS256.txt.sig'] = None
-    return {'unit': unit, 'version': version, 'files': expected, 'lock_sha256': lock['lock_sha256'],
+    return {'unit': unit, 'version': version, 'files': expected, 'apko': apko, 'lock_sha256': lock['lock_sha256'],
             'recipe': recipe_paths[0], 'release_dir': release_dir, 'architectures': archs,
             'coverage_assessment_sha256': lock.get('coverage_assessment_sha256'), 'manifest_sha256': lock['manifest_sha256']}
 

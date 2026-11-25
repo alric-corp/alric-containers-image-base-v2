@@ -33,7 +33,7 @@ def oid(data):
     return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
-def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE):
+def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE, apko=False):
     """A v2 contract that matches the files of the head, built from the same fixtures as the other tests."""
     c = contract_fixture(unit, version)
     tar, binary = hashes(version)
@@ -46,6 +46,12 @@ def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE):
         art['content'] = recipe_text if art['kind'] == 'melange_recipe' else pins_text
         art['sha256'] = hashlib.sha256(art['content'].encode()).hexdigest()
         art['bytes'] = len(art['content'].encode())
+    if apko:
+        for suffix in ('.yaml', '-dev.yaml'):
+            path = f'pipeline/frameworks/{unit}{suffix}'
+            content = head_files[path].decode()
+            c['artifacts'].append({'path': path, 'kind': 'apko_config', 'sha256': hashlib.sha256(content.encode()).hexdigest(),
+                                   'bytes': len(content.encode()), 'content': content})
     lock = c['release_lock']
     lock.update(melange_yaml_sha256=c['artifacts'][0]['sha256'], pins_sha256=c['artifacts'][1]['sha256'], pins_text=pins_text,
                 manifest_sha256=hashlib.sha256(head_files[folder + 'SHASUMS256.txt']).hexdigest(), trust_commit=trust)
@@ -55,7 +61,8 @@ def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE):
 
 class FakeRepo:
     def __init__(self):
-        self.base = {PATH: recipe(OLD, '24').encode(), 'README.md': b'readme\n'}
+        self.base = {PATH: recipe(OLD, '24').encode(), 'README.md': b'readme\n', 'pipeline/frameworks/nodejs24.yaml': b'apko run\n',
+                     'pipeline/frameworks/nodejs24-dev.yaml': b'apko dev\n'}
         self.head = {**self.base, PATH: recipe(NEW, '24').encode(), **release_files(UNIT, NEW)}
         self.modes = {}
         self.head_sha, self.base_sha = HEAD, BASE
@@ -66,6 +73,7 @@ class FakeRepo:
         self.pull_reads, self.moves = 0, {}
         self.calls = []
         self.types, self.statuses = {}, {}
+        self.candidate_head, self.candidate_files = HEAD, None  # the candidate folder: the head, and the bytes of the head tree
 
     def files(self, sha):
         return self.head if sha == self.head_sha else self.base
@@ -119,8 +127,14 @@ def stub_generator(repo, eager=False, **kwargs):
     return run
 
 
+def readers(repo):
+    files = repo.candidate_files if repo.candidate_files is not None else repo.head
+    return (lambda candidate_dir: repo.candidate_head, lambda candidate_dir, path: files.get(path))
+
+
 def verify_it(repo, generator=None):
-    return verify.verify(FakeReadApi(repo), 301, POLICY, '/trusted', '/candidate', generator or stub_generator(repo))
+    head_reader, file_reader = readers(repo)
+    return verify.verify(FakeReadApi(repo), 301, POLICY, '/trusted', '/candidate', generator or stub_generator(repo), head_reader, file_reader)
 
 
 class VerifyTests(unittest.TestCase):
@@ -143,6 +157,69 @@ class VerifyTests(unittest.TestCase):
         out = json.loads(json.dumps(verify_it(FakeRepo())))
         self.assertEqual(out['policy_sha256'], hashlib.sha256(POLICY).hexdigest())
         self.assertNotIn('run', out)  # the run block is added by the entry point, which knows the run
+
+    def test_the_candidate_folder_must_be_the_head_the_api_showed(self):
+        repo = FakeRepo()
+        repo.candidate_head = 'c' * 40
+        self.hold(repo, 'CANDIDATE_NOT_THE_HEAD')
+
+    def test_the_signature_file_of_the_candidate_folder_must_be_the_one_of_the_head(self):
+        """P3-a of 7163371203: the signature is pinned by no hash, so the folder the generator read must equal the head."""
+        sig = 'pipeline/release/nodejs24/v1.2.4/SHASUMS256.txt.sig'
+        for name, files in (('another bytes', {sig: b'a signature that is not the head one'}), ('missing', {sig: None})):
+            with self.subTest(name=name):
+                repo = FakeRepo()
+                repo.candidate_files = {**repo.head, **files}
+                if files[sig] is None:
+                    del repo.candidate_files[sig]
+                self.hold(repo, 'CANDIDATE_TREE_DIFFERS')
+
+    def test_the_other_release_files_of_the_candidate_folder_must_be_those_of_the_head_too(self):
+        for name in ('PINS', 'SHASUMS256.txt'):
+            with self.subTest(name=name):
+                repo = FakeRepo()
+                key = f'pipeline/release/nodejs24/v1.2.4/{name}'
+                repo.candidate_files = {**repo.head, key: repo.head[key] + b'x'}
+                self.hold(repo, 'CANDIDATE_TREE_DIFFERS')
+
+    def test_the_apko_pair_of_an_active_route_is_checked_against_the_head_and_may_stay_unchanged(self):
+        repo = FakeRepo()
+        facts = verify.collect(FakeReadApi(repo), 301, elig.load_policy(POLICY), '/t', '/c', stub_generator(repo, apko=True), *readers(repo))
+        self.assertEqual(facts['contract_optional'], ['pipeline/frameworks/nodejs24-dev.yaml', 'pipeline/frameworks/nodejs24.yaml'])
+        out = verify_it(repo, stub_generator(repo, apko=True))
+        self.assertEqual((out['decision'], out['reasons']), ('ELIGIBLE', []), out)
+        self.assertEqual(len(out['files']), 4)
+
+    def test_an_apko_path_that_is_not_a_regular_file_in_the_head_is_held(self):
+        for kind in ('tree', 'commit'):
+            with self.subTest(kind=kind):
+                repo = FakeRepo()
+                gen = stub_generator(repo, eager=True, apko=True)
+                repo.types['pipeline/frameworks/nodejs24.yaml'] = kind
+                self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
+
+    def test_an_apko_config_that_is_not_what_the_contract_generates_is_held(self):
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True, apko=True)
+        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, changed after the contract\n'
+        repo.base['pipeline/frameworks/nodejs24.yaml'] = repo.head['pipeline/frameworks/nodejs24.yaml']
+        self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True, apko=True)
+        del repo.head['pipeline/frameworks/nodejs24-dev.yaml']
+        del repo.base['pipeline/frameworks/nodejs24-dev.yaml']
+        self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
+
+    def test_an_apko_config_the_pr_changes_must_be_the_one_the_contract_generates(self):
+        repo = FakeRepo()
+        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, new\n'
+        gen = stub_generator(repo, eager=True, apko=True)
+        out = verify_it(repo, gen)
+        self.assertEqual((out['decision'], len(out['files'])), ('ELIGIBLE', 5), out)
+        repo = FakeRepo()
+        gen = stub_generator(repo, eager=True, apko=True)
+        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, changed by the PR only\n'
+        self.hold(repo, 'RELEASE_FILE_NOT_THE_CONTRACT', gen)
 
     def test_an_extra_file_in_the_pr_is_held(self):
         repo = FakeRepo()
@@ -292,8 +369,46 @@ class VerifyTests(unittest.TestCase):
         repo = FakeRepo()
         api = FakeReadApi(repo)
         api.pr_files = lambda number: (_ for _ in ()).throw(RuntimeError())
-        out = verify.verify(api, 301, POLICY, '/t', '/c', stub_generator(repo))
+        out = verify.verify(api, 301, POLICY, '/t', '/c', stub_generator(repo), *readers(repo))
         self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'UNEXPECTED_STATE'))
+
+
+class CandidateFolderTests(unittest.TestCase):
+    """What the verify job reads from the candidate folder: its commit and the bytes of regular files, as data."""
+
+    def runner(self, stdout=b'', returncode=0, error=None):
+        def run(argv, **kwargs):
+            run.argv = argv
+            if error:
+                raise error
+            return type('P', (), {'stdout': stdout, 'returncode': returncode})()
+        return run
+
+    def test_the_head_is_the_full_commit_the_folder_holds(self):
+        run = self.runner(HEAD.encode() + b'\n')
+        self.assertEqual(verify.candidate_head('/c', runner=run), HEAD)
+        self.assertEqual(run.argv, ['git', '-C', '/c', 'rev-parse', 'HEAD'])
+
+    def test_a_folder_that_is_not_a_checkout_or_answers_badly_has_no_head(self):
+        for run in (self.runner(b'', 128), self.runner(HEAD.encode(), 1), self.runner(b'not a sha\n'), self.runner(b'ABCDEF' * 7),
+                    self.runner(HEAD.upper().encode() + b'\n'), self.runner(b'abc\n'), self.runner(error=OSError()),
+                    self.runner(error=subprocess.TimeoutExpired(['git'], 30))):
+            with self.subTest(argv=getattr(run, 'argv', None)):
+                with self.assertRaises(elig.Hold) as caught:
+                    verify.candidate_head('/c', runner=run)
+                self.assertEqual(caught.exception.code, 'CANDIDATE_HEAD_UNREADABLE')
+
+    def test_a_file_is_read_only_if_it_is_a_regular_file_never_through_a_symlink(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'a').mkdir()
+            (root / 'a' / 'real').write_bytes(b'bytes')
+            os.symlink(root / 'a' / 'real', root / 'a' / 'link')
+            self.assertEqual(verify.candidate_file(root, 'a/real'), b'bytes')
+            self.assertIsNone(verify.candidate_file(root, 'a/link'))
+            self.assertIsNone(verify.candidate_file(root, 'a/missing'))
+            self.assertIsNone(verify.candidate_file(root, 'a'))
 
 
 class GeneratorTests(unittest.TestCase):
@@ -432,7 +547,8 @@ class MainTests(unittest.TestCase):
             code = verify.main(['--repository', 'owner/repo', '--pr', '301', '--trusted-dir', '/t', '--candidate-dir', '/c',
                                 '--policy', str(root / 'policy.json'), '--out-dir', str(root / 'out'), '--run-id', '4242',
                                 '--run-attempt', '1', '--workflow-ref', WORKFLOW_REF, '--trusted-sha', trusted],
-                               environ=environ or {'GH_TOKEN': 'read-token'}, api_factory=factory, generator=generator or stub_generator(repo))
+                               environ=environ or {'GH_TOKEN': 'read-token'}, api_factory=factory, generator=generator or stub_generator(repo),
+                               head_reader=readers(repo)[0], file_reader=readers(repo)[1])
         return code, root, seen, json.loads(buffer.getvalue())
 
     def test_the_outputs_are_the_decision_and_the_sha_the_merge_job_checks(self):
