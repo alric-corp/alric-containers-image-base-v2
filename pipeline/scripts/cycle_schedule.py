@@ -44,6 +44,19 @@ Different: ``ELIGIBLE``, with the names that changed (``SOURCE_CHANGED``, ``COMP
 ``REEVALUATION_CHANGED``, ``POLICY_CHANGED``). No cycle in the records, or any value that cannot be read:
 ``HOLD``, never ``NO_CHANGE``.
 
+The second source (cut 3c, #239, D59 section 7; ``cycle_necessity``). A basis that did not change says nothing of what the world
+changed under the same commit, so a unit with a baseline and an unchanged basis is also compared with the officials (official
+sources only, no third party): its Wolfi packages (the versions of the SPDX SBOMs of the baseline build, from the artifact
+``sbom-and-build-inputs`` of that build run) against the signed ``APKINDEX`` of packages.wolfi.dev, and the Factory packages of a
+route against the release data of their vendor (Node: signed ``SHASUMS256.txt``; .NET: two official channels that must agree). A
+newer version is ``ELIGIBLE`` with the reason ``WOLFI_CHANGED`` or ``UPSTREAM_CHANGED`` and the evidence (every read with its
+source, instant and SHA-256, in ``necessity``); an unreadable, unverified, ambiguous or disagreeing source is a HOLD of the
+unit (``WOLFI_INDEX_NOT_READ``, ``WOLFI_SOURCE_AMBIGUOUS``, ``NECESSITY_BASELINE_NOT_READ``, ``UPSTREAM_NOT_READ``,
+``UPSTREAM_SOURCES_DISAGREE``, ``UPSTREAM_UNSUPPORTED``, ``SECOND_SOURCE_NOT_CONFIGURED``), never ``NO_CHANGE`` and never
+``ELIGIBLE``. Each read counts in the budget of requests and is bounded by the deadline. A unit whose basis changed is already
+ELIGIBLE and does not read the officials. For a route, ``UPSTREAM_CHANGED`` says the pin of the recipe is behind the vendor: the
+cycle builds the pin, so the pin moves first (the mechanical update), and the record says which version is pinned and which is available.
+
 Per-unit checks, in this order, each with its own HOLD code: the unit is in the catalog and its name is well formed
 (``UNIT_NOT_IN_CATALOG``, ``INPUT_INVALID``); it is eligible by the promotion policy (``POLICY_DISABLED``,
 ``UNIT_NOT_IN_POLICY``, ``POLICY_NOT_READ``); the route gate of #216 accepts it (``route_select.classify``, called
@@ -93,8 +106,10 @@ The verdict of the evaluation, in the record and in the exit of the process (#23
 kept apart, because a daily run that is red for a reason everybody knows hides the day something real happens. The
 verdict has five values:
 
-* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists them (``eligible``); this
-  is what the mutable path of 3c-3 will act on. Exit 0.
+* ``ELIGIBLE``: at least one unit is ELIGIBLE and nothing is undetermined. The record lists the units that need a cycle
+  (``eligible``) and the requests to move a pin (``pin_updates``, a unit whose row says ``PIN_UPDATE_REQUEST``: the vendor is
+  ahead of the pin of its route; no cycle is needed for it and it takes no active-unit slot); the mutable path of 3c-3 will act
+  on these two lists and on nothing else. With ``eligible`` empty the verdict is a pin request only: no cycle is needed. Exit 0.
 * ``DEFERRED``: no unit is ELIGIBLE, nothing is undetermined and at least one unit waits for a run in flight
   (``deferred``). Exit 0, a green run. It is not ``NO_CHANGE`` and not ``ELIGIBLE``.
 * ``STRUCTURAL_ONLY``: no unit is ELIGIBLE or deferred and every HOLD is a known structural block: a pair (unit, code) of the
@@ -185,6 +200,7 @@ catalog_unit = runner.catalog_unit
 retry = runner.retry
 facts = _sibling('cycle_facts')
 route = _sibling('route_select')
+necessity = _sibling('cycle_necessity')
 links = _sibling('cycle_origin_links')
 plan = _guarded('execution_plan')
 
@@ -268,7 +284,7 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
 BASIS = ('source', 'components', 'reevaluation', 'policy')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
-# ELIGIBLE (a cycle is needed for the units it lists), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
+# ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
 # ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
 # or deferred and the only HOLDs are known structural blocks: a green run that names them) and HOLD (anything not proven:
 # a red run).
@@ -285,18 +301,32 @@ PROVES = ('the files of the build of the unit (recipes, included files, melange 
           'the promotion policy is the same')
 VERDICT_DOES_NOT_PROVE = (
     'STRUCTURAL_ONLY is not NO_CHANGE: a unit listed as structural has no decision, and a green run does not say it is unchanged',
-    'a green run is not "nothing to do": only ELIGIBLE says a cycle is needed, and only for the units it lists',
+    'a green run is not "nothing to do": only ELIGIBLE says that a cycle is needed (the units in eligible) or that a pin is to be moved '
+    '(the units in pin_updates); with eligible empty the verdict is a pin request only and no cycle is needed',
     'a unit listed in eligible under a HOLD verdict is information, not an order: the mutable path of 3c-3 acts only on a verdict '
     'whose decision is ELIGIBLE (eligible_not_actionable lists the units that were ELIGIBLE and are not actionable)',
+    'a unit whose row says action PIN_UPDATE_REQUEST (the vendor is ahead of the pin of its route) is not in eligible and needs no cycle: it '
+    'is listed in pin_updates with a key that has no window, and the request to move the pin is not an authorization to move it (the '
+    'mechanical update and its gates decide); a unit that needs a cycle and also a pin update is in both lists',
     'DEFERRED is not NO_CHANGE and not ELIGIBLE: a deferred unit was not decided and nothing was started for it; the next '
     'evaluation decides it, and a run in flight older than the declared limit is a red HOLD (CYCLE_STUCK, ACTIVE_RUN_STUCK)',
     'that the table of structural pairs is complete for the future: a pair (unit, code) that is not in it is the red HOLD '
     'STRUCTURAL_PAIR_UNKNOWN, and a code outside the closed list is an undetermined HOLD')
+INDEX_WINDOW_DAYS = necessity.INDEX_MAX_AGE_DAYS
+# What the second source (``cycle_necessity``) adds to a NO_CHANGE: the official sources were read and say nothing is newer.
+PROVES_SECOND_SOURCE = (
+    'every Wolfi package of the SBOMs of the last COMPLETE build has no newer version in the signed index of packages.wolfi.dev '
+    '(x86_64 and aarch64), read now, from an index whose newest package is at most ' + str(INDEX_WINDOW_DAYS) + ' days old (the index '
+    'may be that old: a package Wolfi published after it was last built is not seen)',
+    'the Factory packages of a route have no newer version of their pinned line in the official release data of their vendor, read now')
 DOES_NOT_PROVE = (
-    'that upstream (Wolfi) published nothing new: no file here pins the versions the build resolves',
+    'a Wolfi package that is not in the SBOMs of the last COMPLETE build (a new dependency of a package) and an upstream line other than '
+    'the pinned one: only what the baseline resolved is compared with the officials',
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
-    'the support and lifecycle sources')
+    'the support and lifecycle sources',
+    'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
+    'official channels agree on the version, not on signed bytes. Requirement before the mechanical update (#218) acts on .NET')
 NOT_VERIFIED = DOES_NOT_PROVE + (
     'that the evidence of a route origin is true: the evaluator checks its form, its binding to the unit, the sha256 of the trust anchors '
     'and the consistency of what the checkout pins for the route (state FORM_AND_LOCAL_LINKS), not the signature of the vendor manifest, '
@@ -635,6 +665,15 @@ class CountingReader:
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
         self.deadline, self.read_seconds = deadline, read_seconds
 
+    def charge(self, count=1):
+        """Count requests that are not ``get`` (the second source, an artifact download): refused past the limit and the deadline."""
+        if self.deadline is not None and self.deadline.reached():
+            raise DeadlineExceeded('the clock deadline of the evaluation was reached')
+        if self.made + count > self.limit:
+            self.exceeded = True
+            raise BudgetExceeded('the requests of the evaluation reached the limit')
+        self.made += count
+
     def get(self, path, query):
         if self.deadline is not None and self.deadline.reached():
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
@@ -657,6 +696,22 @@ class DeadlineFetcher:
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
         return bounded_by(self._deadline, DOWNLOAD_SECONDS if self._download_seconds is None else self._download_seconds,
                           lambda: self._fetcher.artifact_zip(repository, artifact_id))
+
+
+EXTERNAL_SECONDS = 120   # the total time of one read of an official source (the Wolfi index is 11 MB); never more than the deadline leaves
+
+
+class ExternalReader:
+    """The reads of the second source: ``get(url, limit)`` of an official site, each one counted in the same budget of requests
+    as the reads of the service, bounded in time and never past the deadline. It has no other method."""
+
+    def __init__(self, source, counting, deadline, seconds=None):
+        self._source, self._counting, self._deadline = source, counting, deadline
+        self._seconds = EXTERNAL_SECONDS if seconds is None else seconds
+
+    def get(self, url, limit):
+        self._counting.charge(1)
+        return bounded_by(self._deadline, self._seconds, lambda: self._source.get(url, limit))
 
 
 def deadline_ask(ask, deadline):
@@ -813,6 +868,12 @@ def window_of(now, seconds):
     return _stamp(start), start
 
 
+def pin_update_key(unit, pins):
+    """The key of one request to move the pin of a route: the unit and what the vendor offers over each pin. No window: the same offer
+    is the same request until the pin moves, however many evaluations see it."""
+    return facts.fingerprint({'unit': unit, 'pin_update': sorted((item['package'], item['available']) for item in pins)})
+
+
 def dedup_key(unit, basis, window):
     """The key of one cycle: one unit, one version (the hash of the basis it is built from) and one window."""
     return facts.fingerprint({'unit': unit, 'version': facts.fingerprint(basis), 'window': window})
@@ -897,7 +958,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -907,7 +968,7 @@ class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
-                 origins_sha256=None, input_error=None, local=None, deadline=None):
+                 origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None):
         self.sha, self.context, self.params, self.requested = sha, context, params, units
         self.deadline = deadline         # the clock deadline (Deadline), or None
         self.input_error = input_error   # why the units asked for are not well formed, or None
@@ -918,6 +979,10 @@ class Evaluation:
         self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
         self.evidence = None        # {route unit: evidence} of the units that verified, or None while the evidence is not read
         self.evidence_errors = {}   # {route unit: why its evidence did not verify}
+        self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
+        self.verifiers = verifiers or {}   # the OpenPGP check of the Node manifest, replaceable by a test
+        self.journal = necessity.Journal(external.get, clock or (lambda: self.now)) if external is not None else None
+        self._indexes = {}          # arch -> (the versions of the verified Wolfi index, the facts of it) or the Stop
         self.window, self.window_start = window_of(now, params['window_seconds'])
         self.repository = REPOSITORY
         self._rows = None           # the cycle runs, newest first, or the Stop that stopped the reading
@@ -1255,6 +1320,75 @@ class Evaluation:
             raise Stop('POLICY_NOT_READ', commit=sha, reason=str(error)[:200]) from error
         return plan.fingerprint(policy), policy, allowed
 
+    # -- the second source of the need (official Wolfi index and vendors), cut 3c second source
+    def wolfi_index(self, arch):
+        """The versions of the signed Wolfi index of ``arch`` and the facts of the read; Stop when it is not proven. Read once."""
+        if arch not in self._indexes:
+            try:
+                key = self.local[0](necessity.WOLFI_KEY_PATH)
+                if key is None:
+                    raise necessity.Unread('WOLFI_INDEX_NOT_READ', arch=arch, reason='the pinned Wolfi key is absent from the checkout')
+                raw, read = self.journal.get(necessity.WOLFI_INDEX_URL.format(arch=arch), necessity.INDEX_LIMIT, 'WOLFI_INDEX_NOT_READ')
+                versions, facts_of = necessity.read_index(raw, key.decode('utf-8'), arch, self.now)
+                self._indexes[arch] = (versions, {**facts_of, **read})
+            except necessity.Unread as unread:
+                self._indexes[arch] = Stop(unread.code, **{'arch': arch, **unread.data})
+            except Exception as error:   # a defect is not a source
+                self._indexes[arch] = Stop('WOLFI_INDEX_NOT_READ', arch=arch, reason=type(error).__name__)
+        if isinstance(self._indexes[arch], Stop):
+            raise self._indexes[arch]
+        return self._indexes[arch]
+
+    def baseline_sbom(self, unit, members, read):
+        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read)."""
+        def unread(reason, **data):
+            return Stop('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
+        built = [entry for entry in read['entries'] if entry['stage'] == 'build' and entry.get('run_id') is not None]
+        if len(built) != 1:
+            raise unread('the baseline record does not name exactly one build run')
+        run, attempt = built[0]['run_id'], built[0]['attempt']
+        state, found = adapter._listing(self.reader, f'/repos/{self.repository}/actions/runs/{run}/artifacts', {}, 'artifacts')
+        if state != 'OK':
+            raise unread('the artifacts of the build run were not listed', run=run, detail=str(found)[:120])
+        name = necessity.SBOM_ARTIFACT.format(attempt=attempt)
+        listed = [item for item in found if item.get('name') == name]
+        if len(listed) != 1 or listed[0].get('expired') is not False or not isinstance(listed[0].get('id'), int) \
+                or not isinstance(listed[0].get('digest'), str):
+            raise unread(f'the build run has not exactly one live artifact {name} with a digest', run=run)
+        try:
+            self.reader.charge(2)       # the download is two calls (the address, then the storage)
+            data = self.fetcher.artifact_zip(self.repository, listed[0]['id'])
+        except Exception as error:
+            raise unread('the SBOM artifact was not downloaded', run=run, detail=type(error).__name__) from error
+        try:
+            packages = necessity.baseline_packages(data, listed[0]['digest'], members, route.factory_packages())
+        except necessity.Unread as unread_error:
+            raise Stop(unread_error.code, run=run, **unread_error.data) from unread_error
+        return packages, {'run': run, 'artifact': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data),
+                          'packages': len(packages)}
+
+    def second_source(self, unit, row, read):
+        """What the officials say is new for a unit whose basis did not change: the evidence and the reasons (``WOLFI_CHANGED``,
+        ``UPSTREAM_CHANGED``). Stop when anything is not proven: never a presumed "nothing new"."""
+        if self.external is None:
+            raise Stop('SECOND_SOURCE_NOT_CONFIGURED', reason='the evaluation was given no official source to read')
+        members = dict(self.catalog)[unit]
+        indexes, index_reads = {}, []
+        for arch in necessity.ARCHES:
+            indexes[arch], facts_of = self.wolfi_index(arch)
+            index_reads.append(facts_of)
+        baseline, sbom = self.baseline_sbom(unit, members, read)
+        try:
+            wolfi = necessity.wolfi_check(baseline, indexes, index_reads)
+            upstream = [necessity.upstream_check(self.journal, self.local[0], self.local[1], self.root, package,
+                                                 verifiers=self.verifiers)
+                        for package in row['route']['packages']]
+        except necessity.Unread as unread:
+            raise Stop(unread.code, **unread.data) from unread
+        reasons = wolfi['reasons'] + (['UPSTREAM_CHANGED'] if any(item['newer'] for item in upstream) else [])
+        return {'baseline_sbom': sbom, 'wolfi': wolfi, 'upstream': upstream, 'reasons': reasons,
+                'index_window_days': necessity.INDEX_MAX_AGE_DAYS}
+
     # -- the decision of one unit
     def decide(self, unit):
         """The decision of one unit: a dict with ``decision`` (NO_CHANGE, ELIGIBLE or HOLD) and what backs it."""
@@ -1314,16 +1448,41 @@ class Evaluation:
         row['baseline'] = {'run_id': baseline['id'], 'window': read['cycle']['window'], 'build_sha': read['build_sha'],
                            'basis': before}
         changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
+        second, key_basis = None, current
         if not changed:
-            row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES), does_not_prove=list(DOES_NOT_PROVE))
-            return row
-        version = facts.fingerprint(current)
-        duplicates = self.started_in_window(unit, current)
-        key = dedup_key(unit, current, self.window)
+            # the basis is the same: the second source decides (what the officials say is new under an unchanged commit)
+            second = self.second_source(unit, row, read)
+            row['necessity'] = second
+            if not second['reasons']:
+                row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES) + list(PROVES_SECOND_SOURCE),
+                           does_not_prove=list(DOES_NOT_PROVE))
+                return row
+            changed = second['reasons']
+            key_basis = {**current, 'second_source': facts.fingerprint({
+                'wolfi': [(item['package'], item['arch'], item['available']) for item in second['wolfi']['changed']],
+                'wolfi_count': second['wolfi']['changed_count'],
+                'upstream': [(item['package'], item['available']) for item in second['upstream'] if item['newer']]})}
+        else:
+            row['necessity'] = {'state': 'NOT_CONSULTED', 'reason': 'the basis of the unit already changed'}
+        version = facts.fingerprint(key_basis)
+        # A cycle of the unit started in this window with the same basis is a duplicate of a change of the basis. A change the second
+        # source found is under the baseline: any later cycle of the unit is its newest run (in flight, open or COMPLETE, and then it
+        # is the new baseline), so a cycle of the window that is not the baseline is older than the evidence and no duplicate of it.
+        duplicates = self.started_in_window(unit, current) if second is None else []
+        key = dedup_key(unit, key_basis, self.window)
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
-                   version=version, window=self.window)
+                   version=version, window=self.window, action='CYCLE', pin_update=None)
+        newer = [item for item in (second or {}).get('upstream', []) if item['newer']]
+        if newer:
+            # The vendor is ahead of the pin of the recipe. A cycle does not move a pin (the recipe is not edited by it), so a cycle alone
+            # would rebuild the same pin every window: the request to move the pin has its own key, with no window and no basis, and it is
+            # the same request until the pin moves.
+            pins = [{'package': item['package'], 'pinned': item['pinned'], 'available': item['available']} for item in newer]
+            row['pin_update'] = {'packages': pins, 'dedup_key': pin_update_key(unit, pins)}
+            if changed == ['UPSTREAM_CHANGED']:
+                row.update(action='PIN_UPDATE_REQUEST', dedup_key=row['pin_update']['dedup_key'], window=None)
         return row
 
     # -- the approved origins and their evidence
@@ -1449,6 +1608,8 @@ class Evaluation:
                 continue
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif unit.get('action') == 'PIN_UPDATE_REQUEST':
+                continue          # a request to move a pin starts no cycle: it takes no active-unit slot and waits for no run in flight
             elif deferrals:   # a run is alive in the destination: this unit would start, later; nothing is dispatched now
                 unit.update(decision='DEFERRED', code=deferrals[0], reasons=[], dedup_key=None,
                             data={'deferrals': list(deferrals), 'would_be_eligible_for': list(unit['reasons'])})
@@ -1484,7 +1645,9 @@ class Evaluation:
         counts = {name: len([unit for unit in units if unit['decision'] == name]) for name in DECISIONS}
         failed = [{'unit': unit['unit'], 'code': unit['code']} for unit in units if unit['decision'] == 'HOLD']
         failed += [{'unit': None, 'code': hold['code']} for hold in holds if hold['unit'] is None]
-        eligible = [unit['unit'] for unit in units if unit['decision'] == 'ELIGIBLE']
+        ready = [unit for unit in units if unit['decision'] == 'ELIGIBLE']
+        eligible = [unit['unit'] for unit in ready if unit.get('action', 'CYCLE') == 'CYCLE']
+        pin_updates = [{'unit': unit['unit'], 'action': unit['action'], **unit['pin_update']} for unit in ready if unit.get('pin_update')]
         deferred = [{'unit': unit['unit'], 'code': unit['code'], **{name: unit['data'][name] for name in ('run', 'age_minutes')
                                                                   if name in unit.get('data', {})}}
                     for unit in units if unit['decision'] == 'DEFERRED']
@@ -1509,7 +1672,7 @@ class Evaluation:
             indeterminate.append({'unit': None, 'code': 'NO_UNITS'})
         if indeterminate:
             decision = 'HOLD'
-        elif eligible:
+        elif ready:
             decision = 'ELIGIBLE'
         elif deferred:
             decision = 'DEFERRED'
@@ -1520,7 +1683,8 @@ class Evaluation:
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
                  if unit.get('baseline_aging')]
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
-                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'deferred': deferred,
+                'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
+                'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
                 'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
@@ -1551,7 +1715,11 @@ def _summary(record, environ):
         return
     lines = [f"## Cycle schedule evaluation: {record['verdict']['decision']}", '',
              f"trigger: {record['trigger']['event']}" + (f" ({record['trigger']['cron']})" if record['trigger']['cron'] else ''), '']
-    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" for unit in record['units']]
+    lines += [f"- {unit['unit']}: {unit['decision']} {unit['code']}" + (f" ({unit['action']})" if unit.get('action') else '')
+              for unit in record['units']]
+    for item in record['verdict'].get('pin_updates', []):
+        lines.append(f"- {item['unit']}: {item['action']}, pin update, " + ', '.join(
+            f"{pin['package']} {pin['pinned']} -> {pin['available']}" for pin in item['packages']))
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
         lines += ['', 'Green on purpose: no unit is ELIGIBLE and a run is in flight for the deferred units above. Nothing was '
@@ -1563,7 +1731,7 @@ def _summary(record, environ):
         stream.write('\n'.join(lines) + '\n')
 
 
-def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time):
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -1618,6 +1786,8 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
         evaluation = Evaluation(
             sha=arguments.sha, context=context, params=params, units=names, reader=counted,
+            external=ExternalReader(source if source is not None else necessity.HttpSource(), counted, deadline), clock=clock,
+            verifiers=verifiers,
             fetcher=DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline),
             ask=deadline_ask(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), deadline),
             workflows=arguments.workflows, root=arguments.root, now=now, origins=origins,

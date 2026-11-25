@@ -62,7 +62,10 @@ def _recipe(read, path, package):
         fetches[arch] = (uri, algorithm, value)
     if set(fetches) != {'x86_64', 'aarch64'}:
         raise Unlinked(f'the recipe {path} does not fetch both architectures')
-    binaries = dict(BINARY.findall(text))
+    found = BINARY.findall(text)
+    binaries = dict(found)
+    if len(binaries) != len(found):
+        raise Unlinked(f'the recipe {path} checks the binary of an architecture more than once')
     return versions[0], fetches, binaries
 
 
@@ -104,6 +107,8 @@ def _node(read, origin):
     for line in _text(read, f'{folder}/SHASUMS256.txt', 'the signed manifest').splitlines():
         fields = line.split()
         if len(fields) == 2 and SHA256.fullmatch(fields[0]):
+            if fields[1] in signed:
+                raise Unlinked(f'{folder}/SHASUMS256.txt lists {fields[1]} more than once')
             signed[fields[1]] = fields[0]
     for arch, kind in expected.items():
         name = f'node-v{version}-{kind}.tar.xz'
@@ -133,6 +138,8 @@ def _dotnet(read, origin):
         if found is None or found.group(1) not in hosts:
             raise Unlinked('an anchor of upstream.json is not on an official host')
     by_name = {item.get('package'): item for item in upstream['packages'] if isinstance(item, dict)}
+    if len(by_name) != len(upstream['packages']):
+        raise Unlinked('upstream.json pins a package more than once, or an entry that is not one')
     versions = {}
     for package, path in sorted(origin['recipes'].items()):
         version, fetches, _ = _recipe(read, path, package)
@@ -140,6 +147,8 @@ def _dotnet(read, origin):
         if pinned is None or pinned.get('version') != version or not isinstance(pinned.get('files'), list):
             raise Unlinked(f'upstream.json does not pin {package} at the version {version} of its recipe')
         files = {item.get('arch'): item for item in pinned['files'] if isinstance(item, dict)}
+        if len(files) != len(pinned['files']):
+            raise Unlinked(f'upstream.json lists a file of {package} for an architecture more than once, or an entry that is not one')
         for arch, (uri, algorithm, value) in fetches.items():
             expanded = uri.replace('${{package.version}}', version)
             host = re.fullmatch(r'https://([a-z0-9.-]+)/\S+', expanded)

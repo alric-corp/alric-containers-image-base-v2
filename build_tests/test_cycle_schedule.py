@@ -42,11 +42,16 @@ import unittest.mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+import support_signed_index as signed
 SCRIPT = Path(os.environ.get('CYCLE_SCHEDULE_SOURCE', ROOT / 'pipeline/scripts/cycle_schedule.py'))
 spec = importlib.util.spec_from_file_location('cycle_schedule', SCRIPT)
 schedule = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(schedule)
 runner, adapter, facts, route = schedule.runner, schedule.adapter, schedule.facts, schedule.route
+# The tests sign their Wolfi index with a throwaway key (support_signed_index), so the evaluator reads the public half of it from
+# here; the constant of the real key is pinned by test_cycle_necessity and the real index was verified by the local evaluation.
+REAL_WOLFI_KEY_PATH = schedule.necessity.WOLFI_KEY_PATH
+schedule.necessity.WOLFI_KEY_PATH = 'build_tests/test_keys/wolfi-signing.rsa.pub'
 
 R = schedule.REPOSITORY
 HEAD = 'd307ee53686dac7b52a50ea2ef980f77bc842f88'      # the real head of develop of the proofs
@@ -177,6 +182,51 @@ def derived(record, run_id, unit=None, build_sha=None, window=None, outcome=None
     return document
 
 
+class Source:
+    """The official sources the second source reads, simulated: the signed Wolfi index of the packages of the baseline SBOM (at the
+    versions of the baseline, ``newer`` puts a newer one), the releases of the .NET channel and the manifest of Node at the pins.
+    ``answers`` replaces the answer of an address (bytes or an exception). Every address asked is kept."""
+
+    def __init__(self, newer=None, built=None, dotnet='10.0.15', sdk='10.0.404', node='22.23.5', drop=()):
+        self.calls, self.answers, self.drop = [], {}, set(drop)
+        self.newer, self.built = dict(newer or {}), NOW - 3600 if built is None else built
+        self.dotnet, self.sdk, self.node = dotnet, sdk, node
+
+    def index(self, arch):
+        records = []
+        for name, version in sorted(signed.REAL_RUNTIME.items()):
+            if name in self.drop:
+                continue
+            for item in [version] + ([self.newer[name]] if name in self.newer else []):
+                records.append(signed.record(name, item, arch, self.built))
+        return signed.signed_index(records)
+
+    def get(self, url, limit):
+        self.calls.append(url)
+        if url in self.answers:
+            answer = self.answers[url]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        found = re.fullmatch(r'https://packages\.wolfi\.dev/os/(x86_64|aarch64)/APKINDEX\.tar\.gz', url)
+        if found:
+            return self.index(found[1])
+        if url.startswith('https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt'):
+            if url.endswith('.sig'):
+                return b'signature'
+            return ''.join(f'{"a" * 64}  node-v{self.node}-{name}\n' for name in ('linux-arm64.tar.xz', 'linux-x64.tar.xz')).encode()
+        if url.endswith('/10.0/releases.json'):
+            runtime = self.dotnet
+            return json.dumps({'channel-version': '10.0', 'releases': [{
+                'runtime': {'version': runtime}, 'aspnetcore-runtime': {'version': runtime},
+                'sdk': {'version': self.sdk}, 'sdks': [{'version': self.sdk}]}]}).encode()
+        raise AssertionError(f'a source the simulation does not know: {url}')
+
+    @staticmethod
+    def verify(manifest, signature, release_root):
+        return 'C' * 40
+
+
 class Sim:
     """A simulated GitHub. It answers GET only; every request is kept. Contents are the files of this checkout."""
 
@@ -234,6 +284,15 @@ class Sim:
     def artifact_rows(self, run):
         if run in self.artifacts:
             return self.artifacts[run]
+        for _, record in sorted(self.records.items(), reverse=True):   # the build run of a record has the SBOM its build preserved
+            for entry in record.get('stages', []):
+                if entry['stage'] == 'build' and entry.get('run_id') == run:
+                    members = [member for unit in record['cycle']['units'] for member in (unit, unit + '-dev')]
+                    data = signed.sbom_zip(members=members)
+                    identifier = 15000000000 + run % 1000000
+                    self.zips[identifier] = data
+                    return [{'id': identifier, 'name': f'sbom-and-build-inputs-{entry["attempt"]}', 'expired': False,
+                             'digest': signed.digest(data)}]
         if run not in self.records:
             return []
         data = zip_of(self.records[run])
@@ -282,18 +341,30 @@ class Sim:
 
 
 def evaluation(sim, units=('python3-13',), sha=HEAD, params=None, origins='real', now=NOW, local=None, workflows=WORKFLOWS,
-               limit=100000, ask_=ask, input_error=None, origins_sha256=None):
+               limit=100000, ask_=ask, input_error=None, origins_sha256=None, source='fake'):
     """An evaluation as the workflow runs it: with the approved origins of the repository, unless ``origins`` says otherwise
     (``{}`` is no declaration at all)."""
     if isinstance(origins, str):
         origins, origins_sha256 = REAL_ORIGINS, REAL_ORIGINS_SHA
     merged = dict(PARAMS, **(params or {}))
     context = dict(CONTEXT, sha=sha)
-    return schedule.Evaluation(sha=sha, context=context, params=merged, units=list(units),
-                               reader=schedule.CountingReader(sim, merged.get('max_requests', limit)), fetcher=sim,
-                               ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins,
-                               local=repository_local() if local is None else local,
-                               origins_sha256=origins_sha256, input_error=input_error)
+    counting = schedule.CountingReader(sim, merged.get('max_requests', limit))
+    source = Source() if source == 'fake' else source
+    external = None if source is None else schedule.ExternalReader(source, counting, None)
+    ev = schedule.Evaluation(sha=sha, context=context, params=merged, units=list(units), reader=counting, fetcher=sim,
+                             ask=ask_, workflows=workflows, root=ROOT, now=now, origins=origins,
+                             local=repository_local() if local is None else local,
+                             origins_sha256=origins_sha256, input_error=input_error, external=external,
+                             clock=lambda: now, verifiers={'verify': Source.verify})
+    ev.source = source
+    return ev
+
+
+def main_with_source(*args, **kwargs):
+    """``schedule.main`` with the simulated official sources (the second source reads them for every unit that has a baseline)."""
+    kwargs.setdefault('source', Source())
+    kwargs.setdefault('verifiers', {'verify': Source.verify})
+    return schedule.main(*args, **kwargs)
 
 
 def decide(sim, unit='python3-13', **kwargs):
@@ -388,7 +459,7 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}, 'holds': [],
-            'eligible': [], 'eligible_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
@@ -439,7 +510,7 @@ class DecisionTests(unittest.TestCase):
     def test_no_change_carries_what_it_proves_and_what_it_does_not(self):
         unit = decide(baseline_sim())
         self.assertEqual(unit['decision'], 'NO_CHANGE')
-        self.assertEqual(unit['proves'], list(schedule.PROVES))
+        self.assertEqual(unit['proves'], list(schedule.PROVES) + list(schedule.PROVES_SECOND_SOURCE))
         self.assertEqual(unit['dedup_key'], None)
         self.assertTrue(any('upstream' in text for text in unit['does_not_prove']))
         self.assertTrue(any('stable' in text for text in unit['does_not_prove']))
@@ -1639,7 +1710,7 @@ class FloatClockTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(schedule, 'Evaluation', Spy):
-            code = schedule.main(argv + ['--out-dir', folder], environ=env, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
+            code = main_with_source(argv + ['--out-dir', folder], environ=env, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
         self.assertEqual([type(value) for value in seen], [int])        # the evaluation is dated by whole seconds
         self.assertEqual(seen[0], int(now))
@@ -1666,7 +1737,9 @@ class NoWriteTests(unittest.TestCase):
     def test_the_reader_of_the_evaluation_and_the_real_reader_have_no_method_but_get(self):
         def public(cls):
             return sorted(name for name in dir(cls) if not name.startswith('_') and callable(getattr(cls, name)))
-        self.assertEqual(public(schedule.CountingReader), ['get'])
+        self.assertEqual(public(schedule.CountingReader), ['charge', 'get'])      # charge only counts a request
+        self.assertEqual(public(schedule.ExternalReader), ['get'])
+        self.assertEqual(public(schedule.necessity.HttpSource), ['get'])
         self.assertEqual(public(adapter.HttpReader), ['get'])
         self.assertEqual(public(runner.HttpFetcher), ['artifact_zip'])
 
@@ -1703,7 +1776,7 @@ class NoWriteTests(unittest.TestCase):
     def test_the_command_line_writes_one_file_and_it_is_the_record(self):
         sim = Sim()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            code = schedule.main(self.arguments(folder), environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+            code = main_with_source(self.arguments(folder), environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
             self.assertEqual((code, sorted(os.listdir(folder))), (0, ['cycle-schedule-decision.json']))
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
         self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
@@ -1720,7 +1793,7 @@ class CommandLineTests(unittest.TestCase):
         sim = sim or Sim()
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = schedule.main(arguments, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
+            code = main_with_source(arguments, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
         return code, out.getvalue(), err.getvalue(), sim
 
     def arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units='python3-13'):
@@ -1842,12 +1915,12 @@ class VerdictTests(unittest.TestCase):
     def unit(name, decision, code=None):
         return {'unit': name, 'decision': decision, 'code': code or decision}
 
-    def run_main(self, folder, sim, units, sha=HEAD):
+    def run_main(self, folder, sim, units, sha=HEAD, source=None):
         out, err = io.StringIO(), io.StringIO()
         arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=sha, units=units)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=sha), reader=sim, fetcher=sim, ask=ask,
-                                 clock=lambda: NOW)
+            code = main_with_source(arguments, environ=dict(ENVIRON, GITHUB_SHA=sha), reader=sim, fetcher=sim, ask=ask,
+                                    clock=lambda: NOW, **({} if source is None else {'source': source}))
         return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
 
     def test_the_real_decision_of_run_45306985734_is_structural_only_and_a_green_run(self):
@@ -2047,7 +2120,7 @@ class DeadlineTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         arguments = NoWriteTests.arguments(self, folder, *extra, mode='evaluate', sha=HEAD, units=units)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=clock)
+            code = main_with_source(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=clock)
         return code, out.getvalue(), err.getvalue(), json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
 
     def test_a_slow_api_ends_before_the_deadline_plus_one_read_and_leaves_the_record_with_exit_3(self):
@@ -2113,7 +2186,7 @@ class DeadlineTests(unittest.TestCase):
         sim, asked = Sim(), []
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+            code = main_with_source(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
                                  environ=ENVIRON, reader=sim, fetcher=sim, ask=lambda arguments: asked.append(arguments), clock=late)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
         self.assertEqual((code, sim.calls, asked), (3, [], []))      # no read, no download and no CLI call
@@ -2180,6 +2253,8 @@ class DeadlineTests(unittest.TestCase):
                 self.assertEqual(record['verdict']['decision'], 'HOLD')   # ... and the record says so
                 self.assertEqual(record['verdict']['indeterminate'], [{'unit': None, 'code': 'UNEXPECTED_ERROR'}])
                 self.assertEqual(record['units'], [])
+                self.assertEqual({name: record['verdict'][name] for name in ('eligible', 'eligible_not_actionable', 'pin_updates', 'pin_updates_not_actionable')},
+                                 {'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': []})
                 self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
                 self.assertNotIn('a defect in the evaluation', adapter.canonical(record))   # only the type, never the text
 
@@ -2416,7 +2491,7 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(evaluate(Sim())['verdict']['baselines_aging'], [])
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = schedule.main(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
+            code = main_with_source(NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13'),
                                  environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
         self.assertEqual((code, err.getvalue()), (0, ''))
         self.assertIn('::warning::baseline older than 80 days (the record expires at 90): python3-13 85d', out.getvalue())
@@ -2424,7 +2499,7 @@ class BaselineTests(unittest.TestCase):
     def test_the_maximum_has_bounds_and_is_in_the_parameters_of_the_record(self):
         for value in ('0', '90', '-1'):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as folder:
-                self.assertEqual(schedule.main(NoWriteTests.arguments(self, folder, '--max-baseline-age-days', value, mode='evaluate',
+                self.assertEqual(main_with_source(NoWriteTests.arguments(self, folder, '--max-baseline-age-days', value, mode='evaluate',
                                                                       sha=HEAD, units=''),
                                                environ=ENVIRON, reader=Sim(), fetcher=Sim(), ask=ask, clock=lambda: NOW), 2)
                 self.assertEqual(os.listdir(folder), [])
@@ -2561,7 +2636,7 @@ class StructuralTableTests(unittest.TestCase):
             with unittest.mock.patch.object(schedule, 'load_structural', lambda read: original(local[0])), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 sim = Sim()
-                code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
+                code = main_with_source(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask, clock=lambda: NOW)
             self.assertEqual((code, err.getvalue()), (0, ''))
             self.assertIn('::notice::structural block cleared, remove the pair from pipeline/cycle-schedule-structural.json: '
                           'python3-13 NO_BASELINE -> NO_CHANGE NO_CHANGE', out.getvalue())
@@ -2762,7 +2837,7 @@ class EvidenceTests(unittest.TestCase):
             arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='python3-13')
             started = time.monotonic()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = schedule.main(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask)
+                code = main_with_source(arguments, environ=ENVIRON, reader=sim, fetcher=sim, ask=ask)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text())
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(code, 3)
@@ -2844,7 +2919,8 @@ class ApprovedOriginsTests(unittest.TestCase):
         self.assertEqual(dotnet['deliveries'][0]['integrated_sha'], 'd46c174f369e94559b3a8ba802bab65367d48b64')
         self.assertIsNone(node['real_release'])                                        # told, never invented
         self.assertEqual(node['real_release_absent']['code'], 'NO_REAL_RELEASE')       # a closed code, not a word
-        self.assertEqual({item['kind'] for item in node['deliveries']}, {'ROUTE_DELIVERY'})
+        self.assertEqual([(item['kind'], item['pr'], item['integrated_sha'][:8], item['reviewed_object'][:8]) for item in node['deliveries']],
+                         [('ROUTE_DELIVERY', '#201', '7f077ce5', '02e71325'), ('GATE_DELIVERY', '#201', '7f077ce5', 'd0f0a9ad')])   # the retention delta is the gate
         self.assertEqual({(item['pr'], item['integrated_sha']) for item in node['deliveries']},
                          {('#201', '7f077ce5b7d582b1ffbc398bef5786eca0096eb9')})        # the PR that brought the route and its retention
         for name, unit in units.items():
@@ -2951,6 +3027,8 @@ class ApprovedOriginsTests(unittest.TestCase):
             'an anchor role that is not closed': put('units', 'nodejs22', 'origin', 'anchors', 0, 'role', value='other'),
             'an anchor path outside the folder of the pipeline, with its real hash': lambda d: d['units']['nodejs22']['origin']['anchors'][0].update(
                 path='README.md', sha256=hashlib.sha256((ROOT / 'README.md').read_bytes()).hexdigest()),
+            'an anchor path under another folder than the pipeline, with its real hash': lambda d: d['units']['nodejs22']['origin']['anchors'][0].update(
+                path='docs/technical/03-workflows.md', sha256=hashlib.sha256((ROOT / 'docs/technical/03-workflows.md').read_bytes()).hexdigest()),
             'an anchor path with two dots in a name': put('units', 'nodejs22', 'origin', 'anchors', 0, 'path', value='pipeline/release/a..b/x.yaml'),
             'an anchor repeated whole': put('units', 'nodejs22', 'origin', 'anchors', 1, value=dict(node['origin']['anchors'][0])),
             'an anchor field more': put('units', 'nodejs22', 'origin', 'anchors', 0, 'extra', value=1)}
@@ -2966,7 +3044,7 @@ class ApprovedOriginsTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'ORIGINS_EVIDENCE_NOT_READ')
         self.assertEqual(self.held(real_evidence()), set())                              # the control: the real document reads
     # -- the evidence binds: the file is pinned, the texts are the published ones, the unit is its own, the pinned files are the files
-    EVIDENCE_HASH = '52731a547e87e1d16c8fc315e9ac957ce234f1d85a4cbb1067251fd34fcfd64f'
+    EVIDENCE_HASH = 'bea134670ee3fa5f37303e15ad1ad2236edc12a7460eabf62dd1e91950e08f66'
     DECLARATION_HASH = 'b8105c962a4b837f9c217be890d6ce494e57f5eddac9477de515f26360473fe3'
     # The sha256 of the literal text of each decision, as its registrar published it in the comment (and as the text hashes to).
     PUBLISHED_TEXT_HASHES = {
@@ -3125,6 +3203,75 @@ class ApprovedOriginsTests(unittest.TestCase):
         record = evaluate(Sim(), UNITS, local=self.local_with(self.node_pin(signer='A' * 40)))
         self.assertIn('approved one', unit_of(record, 'nodejs22')['data']['reason'])        # the unit says why it is refused
         self.assertIn('approved one', record['origins']['evidence']['units']['nodejs22']['reason'])
+
+    def test_a_line_that_is_repeated_where_a_value_is_read_is_a_hold_even_if_the_first_is_the_wrong_one(self):
+        """P3-1 of the review of #281: the last (or the first) of two lines must not decide silently."""
+        folder, recipe_path = 'pipeline/release/nodejs22/v22.99.0', 'pipeline/melange/image-base-nodejs-22.yaml'
+        good_x64 = 'a' * 64
+
+        def with_line(path, line, first=False):
+            files = self.node_pin()
+            text = files[path].decode()
+            files[path] = (line + text if first else text + line).encode()
+            return files
+        cases = (
+            ('the signed manifest, the wrong one first', with_line(f'{folder}/SHASUMS256.txt', f"{'f' * 64}  node-v22.99.0-linux-x64.tar.xz\n", True),
+             'more than once'),
+            ('the signed manifest, the wrong one last', with_line(f'{folder}/SHASUMS256.txt', f"{'f' * 64}  node-v22.99.0-linux-x64.tar.xz\n"),
+             'more than once'),
+            ('a tarball line of the pins', with_line(f'{folder}/PINS', f'tarball node-v22.99.0-linux-x64.tar.xz {good_x64}\n'), 'repeated'),
+            ('a binary line of the pins', with_line(f'{folder}/PINS', f"binary x86_64 {'c' * 64}\n"), 'repeated'))
+        for name, files, expected in cases:
+            with self.subTest(name):
+                self.assertIn(expected, self.reason_of(files, 'nodejs22'))
+        files = self.node_pin()
+        files[recipe_path] = re.sub(r'(?m)^(        x86_64\) expected=[0-9a-f]{64} ;;\n)', lambda m: m[1] + m[1], files[recipe_path].decode(), count=1).encode()
+        self.assertIn('more than once', self.reason_of(files, 'nodejs22'))
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['packages'].append(dict(document['packages'][0]))
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('more than once', self.reason_of(files, 'dotnet10'))
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['packages'][0]['files'].append(dict(document['packages'][0]['files'][0], sha512='9' * 128))
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('more than once', self.reason_of(files, 'dotnet10'))
+
+    def test_the_recipe_the_vendor_and_the_origin_hosts_are_each_held_by_their_own_rule(self):
+        recipe_path = 'pipeline/melange/image-base-nodejs-22.yaml'
+
+        def node(change):
+            files = self.node_pin()
+            files[recipe_path] = change(files[recipe_path].decode()).encode()
+            return files
+        extra_name = node(lambda t: t.replace('  name: image-base-nodejs-22', '  name: image-base-nodejs-22\n  name: image-base-nodejs-22', 1))
+        self.assertIn('does not pin exactly', self.reason_of(extra_name, 'nodejs22'))
+        for version in ('22.99', 'v22.99.0', '22.99.0-rc1', '22.099.0'):
+            with self.subTest(version=version):
+                files = node(lambda t: re.sub(r'(?m)^  version: "[^"]+"$', f'  version: "{version}"', t, count=1))
+                self.assertIn('does not pin exactly', self.reason_of(files, 'nodejs22'))
+        upstream = 'pipeline/release/dotnet10/upstream.json'
+        files = self.dotnet_pin()
+        document = json.loads(files[upstream])
+        document['vendor'] = 'Somebody else'
+        files[upstream] = json.dumps(document).encode()
+        self.assertIn('not the pins of the approved vendor', self.reason_of(files, 'dotnet10'))
+        files = self.dotnet_pin()
+        files[upstream] = b'not json'
+        self.assertIn('not JSON', self.reason_of(files, 'dotnet10'))
+        real = real_evidence()
+        for unit, edits in (('nodejs22', (('host', 'Nodejs.org'), ('host', 'nodejs.org/'), ('host', 'a' * 70), ('host', 5), ('host', ''))),
+                            ('dotnet10', (('hosts', 'builds.dotnet.microsoft.com'), ('hosts', ['Builds.dotnet.microsoft.com']),
+                                          ('hosts', ['builds.dotnet.microsoft.com', 5]), ('hosts', ['x' * 70]), ('hosts', {}),
+                                          ('hosts', {'builds.dotnet.microsoft.com': 1, 'raw.githubusercontent.com': 1})))):
+            for key, value in edits:
+                with self.subTest(unit=unit, key=key, value=value):
+                    document = copy.deepcopy(real)
+                    document['units'][unit]['origin'][key] = value
+                    self.assertEqual(self.held(document), {unit})
+                    self.assertIn('identity of the origin', self.read_evidence(document)[0]['units'][unit]['reason'])   # by its shape, not by a later link
 
     def test_each_link_of_upstream_json_is_told_by_its_own_reason(self):
         def edited(files, path, change):
@@ -3346,7 +3493,7 @@ class ApprovedOriginsTests(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             argv = NoWriteTests.arguments(self, folder, units='')
-            schedule.main(argv, environ=ENVIRON, reader=Sim(), fetcher=Sim(), ask=ask, clock=lambda: NOW)
+            main_with_source(argv, environ=ENVIRON, reader=Sim(), fetcher=Sim(), ask=ask, clock=lambda: NOW)
         self.assertNotIn('structural block cleared', out.getvalue())          # with the table of the repository there is nothing to clear
 
     def test_a_pair_is_not_cleared_by_a_failure_that_is_not_a_structural_block(self):
@@ -3364,7 +3511,7 @@ class ApprovedOriginsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             argv = ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
                     '--root', str(ROOT), '--out-dir', folder, '--expected-interval-minutes', '720', *ORIGINS_ARG]
-            code = schedule.main(argv, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: float(NOW) + 0.5)
+            code = main_with_source(argv, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: float(NOW) + 0.5)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
         self.assertEqual((code, record['trigger']['event'], record['verdict']['decision']), (0, 'schedule', 'STRUCTURAL_ONLY'))
         self.assertEqual(record['origins']['declaration']['sha256'], REAL_ORIGINS_SHA)
@@ -3391,6 +3538,370 @@ class ApprovedOriginsTests(unittest.TestCase):
         with self.assertRaises(schedule.Refused):
             schedule.scheduled_arguments(context, arguments, params)               # another file
         self.assertIsNone(schedule.scheduled_arguments({'event': 'workflow_dispatch'}, arguments, params))   # a manual dispatch is not locked
+
+
+class SecondSourceTests(unittest.TestCase):
+    """The second source of the need (#239, D59 section 7): what the officials say is new under an unchanged basis."""
+
+    def unit(self, sim=None, unit='python3-13', **kwargs):
+        ev = evaluation(sim or Sim(), (unit,), **kwargs)
+        ev.catalog = list(CATALOG)
+        ev._origins({}, [])
+        return ev, ev.decide(unit)
+
+    def route_sim(self, unit):
+        sim = Sim()
+        sim.add_run(45299000001, unit, HEAD, record=derived(REAL['records']['45295882505'], 45299000001, unit=unit, build_sha=HEAD),
+                    conclusion='success')
+        sim.cycle = [row for row in sim.cycle if row['id'] == 45299000001]
+        return sim
+
+    def test_with_nothing_newer_the_officials_prove_NO_CHANGE_and_the_record_names_each_read(self):
+        ev, unit = self.unit()
+        self.assertEqual((unit['decision'], unit['code']), ('NO_CHANGE', 'NO_CHANGE'))
+        second = unit['necessity']
+        self.assertEqual((second['reasons'], second['wolfi']['changed_count'], second['wolfi']['checked_packages']),
+                         ([], 0, len(signed.REAL_RUNTIME) * 2))
+        self.assertEqual(second['upstream'], [])
+        self.assertEqual(second['baseline_sbom']['run'], 45294038230)
+        self.assertEqual(second['baseline_sbom']['artifact'], 'sbom-and-build-inputs-1')
+        self.assertEqual(len(second['baseline_sbom']['sha256']), 64)
+        reads = second['wolfi']['reads']
+        self.assertEqual([item['arch'] for item in reads], ['x86_64', 'aarch64'])
+        for item in reads:
+            self.assertEqual((item['signature'], item['key_name'], len(item['sha256']), item['read_at']),
+                             ('VERIFIED', 'wolfi-signing.rsa.pub', 64, stamp(NOW)))
+            self.assertTrue(item['source'].startswith('https://packages.wolfi.dev/os/'))
+        self.assertEqual(unit['proves'][-2:], list(schedule.PROVES_SECOND_SOURCE))
+        self.assertEqual(ev.source.calls, [item['source'] for item in reads])
+
+    def test_the_reads_of_the_second_source_and_the_download_are_counted_in_the_budget_of_requests(self):
+        ev, _ = self.unit()
+        gets = [call for call in ev.reader._reader.calls if not call[1].endswith('/zip')]      # the reads of the service
+        zips = [call for call in ev.reader._reader.calls if call[1].endswith('/zip')]
+        self.assertEqual(len(zips), 4)                                            # three cycle records, the last of them the baseline, and one SBOM
+        # the reads of the service, the two indexes, and the two calls of the SBOM download (the records are not counted, as before)
+        self.assertEqual(ev.reader.made, len(gets) + len(ev.source.calls) + 2)
+
+    def test_a_newer_wolfi_package_is_ELIGIBLE_with_the_reason_the_packages_and_a_key_of_its_own(self):
+        ev, unit = self.unit(source=Source(newer={'python-3.13': '3.13.18_git20261129-r0', 'zlib': '1.4-r1'}))
+        self.assertEqual((unit['decision'], unit['code'], unit['reasons']), ('ELIGIBLE', 'ELIGIBLE', ['WOLFI_CHANGED']))
+        changed = unit['necessity']['wolfi']['changed']
+        self.assertEqual({(item['package'], item['arch'], item['baseline'], item['available']) for item in changed},
+                         {('python-3.13', arch, '3.13.18_git20261122-r0', '3.13.18_git20261129-r0') for arch in signed.ARCHES} |
+                         {('zlib', arch, '1.4-r0', '1.4-r1') for arch in signed.ARCHES})
+        self.assertEqual(unit['necessity']['wolfi']['changed_count'], 4)
+        again = self.unit(source=Source(newer={'python-3.13': '3.13.18_git20261130-r0'}))[1]
+        self.assertNotEqual(unit['dedup_key'], again['dedup_key'])               # another set of versions is another key
+        self.assertNotEqual(unit['version'], facts.fingerprint(ev.basis(HEAD, 'python3-13')))      # the version is of the basis and the evidence
+        same = self.unit(source=Source(newer={'python-3.13': '3.13.18_git20261129-r0', 'zlib': '1.4-r1'}))[1]
+        self.assertEqual(unit['dedup_key'], same['dedup_key'])                   # the same evidence, the same key
+
+    def test_the_verdict_of_a_run_with_a_wolfi_change_is_ELIGIBLE_and_exit_0(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, record = VerdictTests.run_main(self, folder, Sim(), 'python3-13', source=Source(newer={'xz': '5.8.5-r0'}))
+        self.assertEqual((code, record['verdict']['decision'], record['verdict']['eligible']), (0, 'ELIGIBLE', ['python3-13']))
+        self.assertEqual(record['verdict']['indeterminate'], [])
+
+    def hold(self, code, **kwargs):
+        sim = kwargs.pop('sim', None)
+        ev, unit = self.unit(sim, **kwargs)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', code), unit['data'])
+        self.assertNotIn(unit['decision'], ('NO_CHANGE', 'ELIGIBLE'))
+        return unit
+
+    def test_an_index_that_cannot_be_read_or_verified_is_a_hold_never_a_nothing_new(self):
+        url = 'https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz'
+        for name, answer in (('lost', OSError('lost')), ('late', TimeoutError('late')), ('empty', b''), ('garbage', b'not an index'),
+                             ('tampered', signed.signed_index([signed.record('xz', '5.8.2-r0', 'x86_64', NOW - 3600)], tamper=True)),
+                             ('another key name', signed.signed_index([signed.record('xz', '5.8.2-r0', 'x86_64', NOW - 3600)], key_name='x.pub')),
+                             ('another arch', signed.signed_index([signed.record('xz', '5.8.2-r0', 'aarch64', NOW - 3600)]))):
+            source = Source()
+            source.answers[url] = answer
+            with self.subTest(name):
+                unit = self.hold('WOLFI_INDEX_NOT_READ', source=source)
+                self.assertEqual(unit['data']['arch'], 'x86_64')
+
+    def test_a_stale_index_is_not_a_source(self):
+        unit = self.hold('WOLFI_INDEX_NOT_READ', source=Source(built=NOW - 8 * 86400))
+        self.assertIn('too old', unit['data']['reason'])
+        self.assertEqual(unit['data']['max_age_days'], 7)
+
+    def test_a_package_the_index_does_not_know_is_a_hold(self):
+        unit = self.hold('WOLFI_SOURCE_AMBIGUOUS', source=Source(drop=('xz',)))
+        self.assertEqual(unit['data']['package'], 'xz')
+
+    def test_an_index_whose_newest_package_is_older_than_the_baseline_is_a_hold(self):
+        source = Source()
+        source.index = lambda arch: signed.signed_index([signed.record(n, v if n != 'zlib' else '1.3-r1', arch, NOW - 3600)
+                                                         for n, v in signed.REAL_RUNTIME.items()])
+        self.hold('WOLFI_SOURCE_AMBIGUOUS', source=source)
+
+    def test_a_baseline_that_cannot_be_read_is_a_hold(self):
+        run = 45294038230
+        def with_artifacts(rows):
+            sim = Sim()
+            sim.artifacts[run] = rows
+            return sim
+        data = signed.sbom_zip()
+        row = {'id': 15000000001, 'name': 'sbom-and-build-inputs-1', 'expired': False, 'digest': signed.digest(data)}
+        for name, rows in (('none', []), ('expired', [dict(row, expired=True)]), ('two', [row, dict(row, id=15000000002)]),
+                           ('another name', [dict(row, name='sbom-and-build-inputs-2')]), ('no digest', [{k: v for k, v in row.items() if k != 'digest'}]),
+                           ('a wrong digest', [dict(row, digest='sha256:' + '0' * 64)]), ('expired as text', [dict(row, expired='false')])):
+            sim = with_artifacts(rows)
+            sim.zips[15000000001] = data
+            sim.zips[15000000002] = data
+            with self.subTest(name):
+                self.hold('NECESSITY_BASELINE_NOT_READ', sim=sim)
+        sim = with_artifacts([row])      # listed, and the download finds nothing at that address
+        self.hold('NECESSITY_BASELINE_NOT_READ', sim=sim)
+        sim = with_artifacts([row])
+        sim.zips[15000000001] = signed.sbom_zip(members=('python3-13',))
+        sim.artifacts[run] = [dict(row, digest=signed.digest(sim.zips[15000000001]))]
+        self.hold('NECESSITY_BASELINE_NOT_READ', sim=sim)       # the SBOM of the -dev member is missing
+        sim = Sim()
+        for answer in ((500, None), (403, {'message': 'API rate limit exceeded for user ID 1.'})):    # a quota of the API is a failure
+            sim = Sim()
+            sim.answers = [('/actions/runs/45294038230/artifacts', answer)]
+            self.hold('NECESSITY_BASELINE_NOT_READ', sim=sim)   # the listing of the artifacts of the build run was not read
+
+    def test_a_service_that_answers_403_to_everything_gives_a_red_run_and_decides_no_unit(self):
+        sim = Sim()
+        sim.answers = [('/repos/', (403, {'message': 'API rate limit exceeded for user ID 1.'}))]
+        source = Source()
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, record = VerdictTests.run_main(self, folder, sim, '', source=source)
+        self.assertEqual((code, record['verdict']['decision']), (3, 'HOLD'))
+        self.assertEqual({item['decision'] for item in record['units']}, {'HOLD'})
+        self.assertEqual(source.calls, [])                                 # nothing was read from the officials either
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+
+    def test_an_evaluation_with_no_official_source_decides_nothing_for_a_unit_with_a_baseline(self):
+        unit = self.hold('SECOND_SOURCE_NOT_CONFIGURED', source=None)
+        self.assertEqual(unit['route']['origin'], 'wolfi')
+
+    def test_a_unit_whose_basis_changed_does_not_read_the_officials(self):
+        sim = baseline_sim(**{FRAMEWORK: old_recipe_with(lambda text: text + '# older\n')})
+        ev, unit = self.unit(sim, sha=NEW)
+        self.assertEqual((unit['decision'], unit['reasons']), ('ELIGIBLE', ['SOURCE_CHANGED']))
+        self.assertEqual(unit['necessity']['state'], 'NOT_CONSULTED')
+        self.assertEqual(ev.source.calls, [])
+
+    def test_the_budget_of_requests_covers_the_second_source_and_a_run_that_ran_out_decides_nothing(self):
+        full = evaluation(Sim(), ('python3-13',))
+        full.run()
+        made = full.reader.made
+        short = evaluation(Sim(), ('python3-13',), params={'max_requests': made - 1})
+        record = short.run()
+        self.assertTrue(short.reader.exceeded)
+        self.assertEqual((record['verdict']['decision'], unit_of(record)['decision']), ('HOLD', 'HOLD'))
+        self.assertIn({'unit': None, 'code': 'BUDGET_REQUESTS'}, record['verdict']['holds'])
+        self.assertEqual(evaluation(Sim(), ('python3-13',), params={'max_requests': made}).run()['verdict']['decision'], 'NO_CHANGE')
+
+    def test_a_deadline_that_arrives_during_the_second_source_is_a_hold_with_the_deadline_code(self):
+        clock = Clock()
+        deadline = schedule.Deadline(clock, 600)
+        sim = Sim()
+        counting = schedule.CountingReader(sim, 1000, deadline)
+        class Slow(Source):
+            def get(self, url, limit):
+                clock.now += 700
+                return super().get(url, limit)
+        external = schedule.ExternalReader(Slow(), counting, deadline)
+        ev = schedule.Evaluation(sha=HEAD, context=CONTEXT, params=PARAMS, units=['python3-13'], reader=counting, fetcher=sim, ask=ask,
+                                 workflows=WORKFLOWS, root=ROOT, now=NOW, origins=REAL_ORIGINS, origins_sha256=REAL_ORIGINS_SHA,
+                                 deadline=deadline, external=external, clock=clock)
+        record = ev.run()
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertIn('deadline', record['gates'])
+        self.assertNotEqual(unit_of(record)['decision'], 'NO_CHANGE')
+
+    def test_a_dotnet_route_with_a_baseline_compares_each_package_with_its_own_pin(self):
+        ev, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10')
+        self.assertEqual((unit['decision'], unit['necessity']['reasons']), ('NO_CHANGE', []))
+        self.assertEqual([(item['package'], item['pinned'], item['available'], item['newer']) for item in unit['necessity']['upstream']],
+                         [('factory-aspnet-10', '10.0.15', '10.0.15', False), ('factory-dotnet-10-sdk', '10.0.404', '10.0.404', False)])
+        runtime = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.16'))[1]
+        self.assertEqual((runtime['decision'], runtime['reasons']), ('ELIGIBLE', ['UPSTREAM_CHANGED']))
+        self.assertEqual([item['newer'] for item in runtime['necessity']['upstream']], [True, False])
+        sdk = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(sdk='10.0.405'))[1]
+        self.assertEqual([item['newer'] for item in sdk['necessity']['upstream']], [False, True])
+        both = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))[1]
+        self.assertEqual(both['reasons'], ['WOLFI_CHANGED', 'UPSTREAM_CHANGED'])
+
+    def test_a_vendor_ahead_of_the_pin_is_a_pin_update_request_and_not_a_cycle_to_start(self):
+        """3c-3 condition 1 (review of #283): a cycle does not move a pin, so UPSTREAM_CHANGED alone must not be an order to start a cycle."""
+        def decided(source, window_seconds=None, unit_name='dotnet10', origin=None):
+            ev, row = self.unit(self.route_sim(unit_name), unit_name, source=source)
+            return ev, row, schedule.Evaluation._verdict([row], [])
+        runtime = Source(dotnet='10.0.16')
+        ev, row, verdict = decided(runtime)
+        self.assertEqual((row['decision'], row['action'], row['reasons']), ('ELIGIBLE', 'PIN_UPDATE_REQUEST', ['UPSTREAM_CHANGED']))
+        self.assertEqual(row['pin_update']['packages'], [{'package': 'factory-aspnet-10', 'pinned': '10.0.15', 'available': '10.0.16'}])
+        self.assertEqual((row['dedup_key'], row['window']), (row['pin_update']['dedup_key'], None))       # the key of the request has no window
+        self.assertEqual((verdict['decision'], verdict['eligible'], [item['unit'] for item in verdict['pin_updates']]),
+                         ('ELIGIBLE', [], ['dotnet10']))
+        self.assertEqual(verdict['pin_updates'][0]['dedup_key'], row['pin_update']['dedup_key'])
+        self.assertEqual(verdict['pin_updates'][0]['action'], 'PIN_UPDATE_REQUEST')
+        # the same offer is the same request in any window, and another offer is another request
+        later = schedule.Evaluation(sha=ev.sha, context=ev.context, params=ev.params, units=['dotnet10'], reader=ev.reader, fetcher=ev.fetcher,
+                                    ask=ev.ask, workflows=ev.workflows, root=ROOT, now=ev.now + 25 * 3600, origins=REAL_ORIGINS,
+                                    origins_sha256=REAL_ORIGINS_SHA, external=ev.external)
+        self.assertNotEqual(later.window, ev.window)
+        self.assertEqual(schedule.pin_update_key('dotnet10', row['pin_update']['packages']), row['pin_update']['dedup_key'])
+        other = schedule.pin_update_key('dotnet10', [dict(row['pin_update']['packages'][0], available='10.0.17')])
+        self.assertNotEqual(other, row['pin_update']['dedup_key'])
+        self.assertNotEqual(schedule.pin_update_key('nodejs22', row['pin_update']['packages']), row['pin_update']['dedup_key'])
+        # a unit that needs a cycle for Wolfi and has a vendor ahead: a cycle AND a request, in both lists, the cycle key keeps its window
+        both = decided(Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))
+        self.assertEqual((both[1]['action'], both[1]['reasons']), ('CYCLE', ['WOLFI_CHANGED', 'UPSTREAM_CHANGED']))
+        self.assertEqual((both[2]['eligible'], [item['unit'] for item in both[2]['pin_updates']]), (['dotnet10'], ['dotnet10']))
+        self.assertNotEqual(both[1]['dedup_key'], both[1]['pin_update']['dedup_key'])
+        self.assertEqual(both[1]['window'], ev.window)
+        # nothing newer, nothing to request; a Wolfi change alone is a cycle with no request
+        quiet = decided(Source())[1]
+        self.assertEqual(quiet['decision'], 'NO_CHANGE')
+        wolfi = decided(Source(newer={'xz': '5.8.5-r0'}))
+        self.assertEqual((wolfi[1]['action'], wolfi[1]['pin_update'], wolfi[2]['pin_updates']), ('CYCLE', None, []))
+
+    def pin_and_cycle_sim(self):
+        """python3-13 with its baseline (an official Wolfi package newer than its SBOM: it needs a cycle) and nodejs22 with its own baseline
+        and build run (its SBOM already has that package: the Wolfi side is unchanged, only the vendor is ahead of its pin)."""
+        sim = Sim()
+        record = derived(REAL['records']['45295882505'], 45299000001, unit='nodejs22', build_sha=HEAD)
+        for entry in record['stages']:
+            if entry['stage'] == 'build':
+                entry['run_id'] = 45299000099
+                entry['url'] = entry['url'].replace('45294038230', '45299000099')
+        sim.add_run(45299000001, 'nodejs22', HEAD, record=record, conclusion='success')
+        data = signed.sbom_zip(members=['nodejs22', 'nodejs22-dev'], packages=dict(signed.REAL_RUNTIME, xz='5.8.5-r0'))
+        sim.zips[15099000099] = data
+        sim.artifacts[45299000099] = [{'id': 15099000099, 'name': 'sbom-and-build-inputs-1', 'expired': False, 'digest': signed.digest(data)}]
+        return sim
+
+    def test_a_pin_update_request_takes_no_active_unit_slot_and_does_not_starve_the_cycle_of_another_unit(self):
+        """P2-1 of the review of #283: with max_active_units 1, a request to move a pin must not spend the one slot of a cycle, in either order."""
+        for order in (('nodejs22', 'python3-13'), ('python3-13', 'nodejs22')):
+            with self.subTest(order=order):
+                ev = evaluation(self.pin_and_cycle_sim(), order, params={'max_active_units': 1},
+                                source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+                record = ev.run()
+                rows = {row['unit']: row for row in record['units']}
+                self.assertEqual((rows['python3-13']['decision'], rows['python3-13']['action']), ('ELIGIBLE', 'CYCLE'), rows['python3-13'])
+                self.assertEqual((rows['nodejs22']['decision'], rows['nodejs22']['action']), ('ELIGIBLE', 'PIN_UPDATE_REQUEST'), rows['nodejs22'])
+                self.assertEqual((record['verdict']['decision'], record['verdict']['eligible']), ('ELIGIBLE', ['python3-13']))
+                self.assertEqual([item['unit'] for item in record['verdict']['pin_updates']], ['nodejs22'])
+                self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+        # a pin request alone: the verdict is ELIGIBLE with eligible empty, and no active-unit slot is taken
+        ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22',), params={'max_active_units': 1}, source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        record = ev.run()
+        self.assertEqual((record['verdict']['decision'], record['verdict']['eligible'], record['budget']['active_units']['selected']),
+                         ('ELIGIBLE', [], 0))
+        self.assertEqual(len(record['verdict']['pin_updates']), 1)
+
+    def test_a_pin_update_request_is_not_deferred_by_a_run_in_flight_and_a_blocker_of_the_evaluation_still_holds_it(self):
+        for gate, expected in (({'state': 'DEFERRED', 'code': 'ACTIVE_RUN_IN_FLIGHT'}, {'nodejs22': ('ELIGIBLE', 'PIN_UPDATE_REQUEST'),
+                                                                                         'python3-13': ('DEFERRED', 'ACTIVE_RUN_IN_FLIGHT')}),
+                               ({'state': 'HOLD', 'code': 'DEVELOP_CI_RUNNING'}, {'nodejs22': ('HOLD', 'DEVELOP_CI_RUNNING'),
+                                                                                   'python3-13': ('HOLD', 'DEVELOP_CI_RUNNING')})):
+            with self.subTest(gate=gate['code']):
+                ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22', 'python3-13'), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+                ev.active_runs = lambda gate=gate: dict(gate)
+                record = ev.run()
+                self.assertEqual({row['unit']: (row['decision'], row.get('action') if row['decision'] == 'ELIGIBLE' else row['code'])
+                                  for row in record['units']}, {unit: (decision, second if decision == 'ELIGIBLE' else second)
+                                                                for unit, (decision, second) in expected.items()}, record['units'])
+
+    def test_the_summary_of_the_run_shows_the_action_and_the_pin_updates_and_the_verdict_says_no_cycle_for_a_pin_request_only(self):
+        ev = evaluation(self.pin_and_cycle_sim(), ('nodejs22', 'python3-13'), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        record = ev.run()
+        with tempfile.TemporaryDirectory() as folder:
+            summary = Path(folder) / 'summary.md'
+            schedule._summary(record, {'GITHUB_STEP_SUMMARY': str(summary)})
+            text = summary.read_text(encoding='utf-8')
+        self.assertIn('- nodejs22: ELIGIBLE ELIGIBLE (PIN_UPDATE_REQUEST)', text)
+        self.assertIn('- python3-13: ELIGIBLE ELIGIBLE (CYCLE)', text)
+        self.assertIn('- nodejs22: PIN_UPDATE_REQUEST, pin update, image-base-nodejs-22 22.23.5 -> 22.24.0', text)
+        # a pin request only: the verdict says no cycle is needed, in the guide of the run and in what it does not prove
+        only = evaluation(self.pin_and_cycle_sim(), ('nodejs22',), source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0')).run()
+        self.assertEqual((only['verdict']['decision'], only['verdict']['eligible']), ('ELIGIBLE', []))
+        joined = ' '.join(only['verdict']['does_not_prove'])
+        self.assertIn('with eligible empty the verdict is a pin request only and no cycle is needed', joined)
+        self.assertNotIn('only ELIGIBLE says a cycle is needed, and only for the units it lists', joined)
+        self.assertIn('no cycle is needed for it and it takes no active-unit slot', schedule.__doc__)
+
+    def test_under_a_hold_verdict_a_pin_update_is_information_like_an_eligible_unit(self):
+        _, row = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))
+        self.assertEqual(row['action'], 'PIN_UPDATE_REQUEST')
+        hold = dict(unit='python3-13', decision='HOLD', code='NO_CHANGE_X', reasons=[], dedup_key=None, data={})
+        verdict = schedule.Evaluation._verdict([row, hold], [])
+        self.assertEqual((verdict['decision'], verdict['eligible'], verdict['eligible_not_actionable']), ('HOLD', [], []))
+        self.assertEqual(len(verdict['pin_updates']), 1)
+        self.assertEqual(verdict['pin_updates_not_actionable'], verdict['pin_updates'])
+        self.assertTrue(any('PIN_UPDATE_REQUEST' in line for line in verdict['does_not_prove']))
+
+    def test_the_window_of_the_wolfi_index_is_declared_in_the_record_and_in_what_a_no_change_proves(self):
+        ev, row = self.unit()
+        self.assertEqual(row['decision'], 'NO_CHANGE')
+        self.assertEqual(row['necessity']['index_window_days'], schedule.necessity.INDEX_MAX_AGE_DAYS)
+        self.assertEqual({item['max_age_days'] for item in row['necessity']['wolfi']['reads']}, {schedule.necessity.INDEX_MAX_AGE_DAYS})
+        days = str(schedule.necessity.INDEX_MAX_AGE_DAYS)
+        self.assertTrue(any(f'at most {days} days old' in line and 'is not seen' in line for line in row['proves']))
+        self.assertEqual(schedule.INDEX_WINDOW_DAYS, schedule.necessity.INDEX_MAX_AGE_DAYS)
+
+    def test_the_record_registers_that_the_dotnet_signature_is_not_verified_before_the_218_acts_on_it(self):
+        self.assertTrue(any('.p7s' in line and 'DigiCert' in line and '#218' in line for line in schedule.DOES_NOT_PROVE))
+        self.assertTrue(any('.p7s' in line for line in schedule.NOT_VERIFIED))
+        _, row = self.unit()
+        self.assertTrue(any('.p7s' in line for line in row['does_not_prove']))
+
+    def test_two_dotnet_channels_that_disagree_or_a_channel_that_is_lost_are_a_hold(self):
+        source = Source()
+        source.answers[necessity_url('github')] = json.dumps({'channel-version': '10.0', 'releases': [{
+            'runtime': {'version': '10.0.16'}, 'aspnetcore-runtime': {'version': '10.0.16'}, 'sdk': {'version': '10.0.404'}, 'sdks': []}]}).encode()
+        unit = self.hold('UPSTREAM_SOURCES_DISAGREE', sim=self.route_sim('dotnet10'), unit='dotnet10', source=source)
+        self.assertEqual(unit['data']['versions'], ['10.0.15', '10.0.16'])
+        lost = Source()
+        lost.answers[necessity_url('microsoft')] = OSError('lost')
+        self.hold('UPSTREAM_NOT_READ', sim=self.route_sim('dotnet10'), unit='dotnet10', source=lost)
+
+    def test_a_node_route_reads_the_signed_manifest_and_is_a_hold_when_it_is_not_verified(self):
+        ev, unit = self.unit(self.route_sim('nodejs22'), 'nodejs22')
+        self.assertEqual((unit['decision'], [(i['pinned'], i['available'], i['newer'], i['verified_signer']) for i in unit['necessity']['upstream']]),
+                         ('NO_CHANGE', [('22.23.5', '22.23.5', False, 'C' * 40)]))
+        newer = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))[1]
+        self.assertEqual((newer['decision'], newer['reasons']), ('ELIGIBLE', ['UPSTREAM_CHANGED']))
+        ev = evaluation(self.route_sim('nodejs22'), ('nodejs22',))
+        ev.catalog = list(CATALOG)
+        ev._origins({}, [])
+        ev.verifiers = {'verify': lambda manifest, signature, root: (_ for _ in ()).throw(schedule.necessity.Unread('UPSTREAM_NOT_READ', reason='no'))}
+        unit = ev.decide('nodejs22')
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'UPSTREAM_NOT_READ'))
+
+    def test_the_record_of_the_second_source_has_identifiers_and_hashes_only(self):
+        _, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.16'))
+        text = re.sub(r'[0-9a-f]{64}', 'HASH', json.dumps(unit['necessity']))      # a hash may hold twelve digits in a row: not an account
+        self.assertNotRegex(text, r'/Users/|/private/|Bearer|token|alric-corp|[0-9]{12}[^0-9]')
+        self.assertTrue(all(item['source'].startswith('https://') for read in schedule_reads(unit) for item in [read]))
+
+    def test_the_evaluator_names_no_third_party_and_reads_only_the_official_hosts(self):
+        text = (ROOT / 'pipeline/scripts/cycle_necessity.py').read_text(encoding='utf-8') + \
+            (ROOT / 'pipeline/scripts/cycle_schedule.py').read_text(encoding='utf-8')
+        for third_party in ('endoflife.date', 'deps.dev', 'osv.dev', 'snyk', 'libraries.io', 'repology'):
+            self.assertNotIn(third_party, text)
+        self.assertEqual(sorted(schedule.necessity.HOSTS), ['builds.dotnet.microsoft.com', 'nodejs.org', 'packages.wolfi.dev', 'raw.githubusercontent.com'])
+        self.assertEqual(REAL_WOLFI_KEY_PATH, 'pipeline/melange/keys/wolfi-signing.rsa.pub')
+        self.assertTrue((ROOT / REAL_WOLFI_KEY_PATH).is_file())
+
+
+def necessity_url(which):
+    return {'microsoft': 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json',
+            'github': 'https://raw.githubusercontent.com/dotnet/core/main/release-notes/10.0/releases.json'}[which]
+
+
+def schedule_reads(unit):
+    second = unit['necessity']
+    return list(second['wolfi']['reads']) + [read for item in second['upstream'] for read in item['reads']]
 
 
 @contextlib.contextmanager
