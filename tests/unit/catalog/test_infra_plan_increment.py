@@ -160,6 +160,9 @@ class ActionRefusalTests(Base):
         plan['resource_changes'].append(extra)
         self.assertRefused(plan, 'managed_address_set', 'no_iam_resources')
 
+    def test_a_managed_change_that_is_not_in_managed_mode_is_refused(self):
+        self.assertRefused(self.set_actions(EXISTING_REPO, ['no-op'], mode='ephemeral'), f'action {EXISTING_REPO}')
+
     def test_an_import_a_moved_address_and_a_foreign_provider_are_refused(self):
         plan = self.plan()
         change_of(plan, NEW_REPO)['change']['importing'] = {'id': 'x'}
@@ -291,6 +294,11 @@ class OutputRefusalTests(Base):
             'before without an entry the prior state holds': lambda o: o['before']['image_base'].pop('go1-25'),
             'before with an entry the prior state lacks': lambda o: o['before']['image_base'].update(
                 {'go1-27': 'image-base-go1-27'}),
+            'an entry dropped from before and after alike': lambda o: (o['before']['image_base'].pop('go1-25'),
+                                                                       o['after']['image_base'].pop('go1-25')),
+            'an entry renamed in before and after alike': lambda o: (
+                o['before']['image_base'].update({'go1-25': 'image-base-other'}),
+                o['after']['image_base'].update({'go1-25': 'image-base-other'})),
             'unknown part': lambda o: o.update(after_unknown={'image_base': True}),
             'sensitive part': lambda o: o.update(after_sensitive=True),
             'not an update': lambda o: o.update(actions=['no-op']),
@@ -352,6 +360,28 @@ class ListAndCommandLineTests(Base):
                     created.write_text(content, encoding='ascii')
                     code, document = self.run_main('--plan-json', str(FIXTURE), '--created', str(created))
                     self.assertEqual((code, document['result']), (1, 'FAIL'))
+
+    def test_read_created_itself_refuses_a_list_outside_the_contract_or_malformed_or_half_an_artifact(self):
+        outside = ('module.image_base_repository["python3-16"].aws_ecr_repository.this\n'
+                   'module.image_base_repository["python3-16"].aws_ecr_lifecycle_policy.this\n')
+        cases = {
+            'empty': '',
+            'a blank line': NEW_REPO + '\n\n' + NEW_LIFECYCLE + '\n',
+            'a repeated address': NEW_REPO + '\n' + NEW_REPO + '\n' + NEW_LIFECYCLE + '\n',
+            'a complete pair outside the contract': outside,
+            'a repository without its lifecycle': NEW_REPO + '\n',
+            'a lifecycle without its repository': NEW_LIFECYCLE + '\n',
+            'a bucket': BUCKET + '\n',
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            created = Path(folder) / 'created.txt'
+            for label, content in cases.items():
+                with self.subTest(case=label):
+                    created.write_text(content, encoding='ascii')
+                    with self.assertRaises(V.VerificationError):
+                        V.read_created(created)
+            created.write_text(NEW_REPO + '\n' + NEW_LIFECYCLE + '\n', encoding='ascii')
+            self.assertEqual(V.read_created(created), [NEW_REPO, NEW_LIFECYCLE])
 
     def test_a_smaller_list_refuses_the_real_plan_because_it_creates_more_than_the_list(self):
         smaller = [address for address in CREATED if 'python3-15' not in address]
