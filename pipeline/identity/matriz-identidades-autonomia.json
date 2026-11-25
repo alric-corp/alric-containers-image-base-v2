@@ -121,7 +121,8 @@
     {"id": "promote_hom", "env": "HOM", "read_only": false, "status": "PENDENTE (#41): idem; o job de copia le DEV (role DEV) e escreve em HOM (role HOM); o job de read-back usa outra sessao da role HOM", "workflows": [], "needs": {},
      "planned_workflows": [{"file": "promote-hom.yml", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true, "installed": false, "template": "pipeline/hom/promote-hom.yml"}],
      "planned_needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"], "H-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:ListBucketVersions"], "H-2": ["s3:GetObject", "s3:GetObjectVersion"], "H-5": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy"], "H-3": ["s3:PutObject"], "H-4": ["s3:GetObject", "s3:PutObject"], "H-6": ["ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}},
-    {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["independent-read-dev.yml"],
+    {"id": "independent_read", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["aws-readonly-proof.yml", "independent-read-dev.yml"],
+     "workflow_reads": {"aws-readonly-proof.yml": {"status": "leituras da Prova A (#207): as de needs sao concedidas pela inline; as de outside_needs nao fazem parte de needs nem de nenhuma classe da role, sao lidas so para medir o que a role nega, e nao ampliam necessidade nem permissao (a lacuna da leitura de lifecycle e a G-6)", "outside_needs": ["cloudtrail:LookupEvents", "config:DescribeConfigurationRecorderStatus", "config:DescribeConfigurationRecorders", "config:GetResourceConfigHistory", "s3:GetLifecycleConfiguration@P-1"]}},
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
     {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV INCOMPLETO: a leitura de retencao (API GetBucketLifecycleConfiguration) exige a acao IAM s3:GetLifecycleConfiguration, que a role nao concede (lacuna G-6); sem ela o preflight da #237 devolve HOLD; linha unica (dono #234)", "workflows": [],
      "not_granted": ["s3:GetLifecycleConfiguration@P-1"],
@@ -135,6 +136,7 @@
   ],
   "workflows": [
     {"file": "approve-policy-dev.yml", "function": "approve_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "aws-readonly-proof.yml", "function": "independent_read", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "build-scan-publish-dev.yml", "function": "build_publish", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "ci.yml", "function": "independent_verification", "triggers": ["pull_request", "push"], "id_token": false, "assumes_role": false},
     {"file": "consumer-smoke-dev.yml", "function": "consumer_smoke", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
