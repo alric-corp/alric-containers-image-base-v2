@@ -296,7 +296,7 @@ class EvidenceReconciliationTests(EvidenceCase):
         self.assertEqual(self.judged(result), (ReconcileClass.CONFLICT, CONTRADICTORY))
         self.assertEqual({self.judged(result, item.unit) for item in result.units if item.unit != GO},
                          {(ReconcileClass.NOT_STARTED, ABSENT)})
-        self.assertEqual(len(result.units), 9)
+        self.assertEqual(len(result.units), 12)
         self.assertNotIn('TerminalReceipts.create', self.world.names())
 
     def test_started_without_a_receipt_is_neither_corruption_nor_completion(self):
