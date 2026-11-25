@@ -3270,6 +3270,7 @@ class ApprovedOriginsTests(unittest.TestCase):
                     document = copy.deepcopy(real)
                     document['units'][unit]['origin'][key] = value
                     self.assertEqual(self.held(document), {unit})
+                    self.assertIn('identity of the origin', self.read_evidence(document)[0]['units'][unit]['reason'])   # by its shape, not by a later link
 
     def test_each_link_of_upstream_json_is_told_by_its_own_reason(self):
         def edited(files, path, change):
