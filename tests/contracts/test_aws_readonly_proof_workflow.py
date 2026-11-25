@@ -411,7 +411,9 @@ class MainTest(unittest.TestCase):
         self.assertIn('| bucket-lifecycle |', printed)
 
     def test_denied_reads_still_exit_0(self):
-        rc, out, _ = self._main(stand_ins=clients(**{'s3.get_bucket_lifecycle_configuration': Denied(), 'cloudtrail.lookup_events': Denied()}))
+        # A denied read is a result: here a lifecycle denial whose cause the message names, and a denied CloudTrail read.
+        rc, out, _ = self._main(stand_ins=clients(**{'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE),
+                                                     'cloudtrail.lookup_events': Denied()}))
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads((Path(out) / 'report.json').read_text())['summary']['DENIED'], 5)
 
@@ -592,19 +594,24 @@ class LifecycleReadTest(unittest.TestCase):
         found = self.lifecycle(report)
         self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['error_code'], found['denied_action'],
                           found['denied_by'], found['authorizes']),
-                         ('DENIED', 'DENIAL_OBSERVED', None, 'AccessDenied', 's3:GetLifecycleConfiguration', 'identity_policy',
+                         ('DENIED', 'DENIAL_OBSERVED', None, 'AccessDenied', 's3:GetLifecycleConfiguration', 'identity_policy_implicit',
                           'IAM_MINIMAL_ADJUSTMENT'))
         # the named action is the one the matrix has to grant; the text of the message is not published
         self.assertNotIn('message', probe(report, 'bucket-lifecycle')['error'])
         self.assertNotIn('no identity-based policy', json.dumps(report))
 
     def test_denied_without_a_named_action_is_still_denied(self):
-        # An authorization code, the bucket reads allowed and no action named: DENIED, with an unknown cause, which
-        # authorizes no IAM change (only the cause identity_policy does).
+        # An authorization code, the bucket reads allowed and no action named: with a cause the message names it is
+        # DENIED; with a bare Access Denied it is the class "cause of the denial undetermined" (D60 section 6), which
+        # authorizes no IAM change.
+        for error in (Denied('AccessDenied', 403, message=LIFECYCLE_IAM_MESSAGE), Denied('AccessDeniedException', 400, message=LIFECYCLE_IAM_MESSAGE),
+                      Denied('Forbidden', 403, message=LIFECYCLE_IAM_MESSAGE)):
+            found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': error})[0])
+            self.assertEqual((found['verdict'], found['denied_by']), ('DENIED', 'identity_policy_implicit'))
         for error in (Denied('AccessDenied', 403, message='Access Denied'), Denied('AccessDeniedException', 400), Denied('Forbidden', 403)):
             found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': error})[0])
-            self.assertEqual((found['verdict'], found['denied_action'], found['denied_by'], found['authorizes']),
-                             ('DENIED', None, 'unknown', 'NO_IAM_CHANGE'))
+            self.assertEqual((found['verdict'], found['result_class'], found['reason'], found['denied_action'], found['denied_by'], found['authorizes']),
+                             ('DENIED_CAUSE_UNKNOWN', 'DENIAL_CAUSE_UNDETERMINED', 'DENIAL_CAUSE_NOT_IDENTIFIED', None, 'unknown', 'NO_IAM_CHANGE'))
         # A 403 whose code is not an authorization code is not a denial.
         found = self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': Denied('SomethingElse', 403)})[0])
         self.assertEqual((found['verdict'], found['reason']), ('INVALID_CONFIGURATION', 'FORBIDDEN_OTHER_CODE'))
@@ -639,7 +646,7 @@ class LifecycleReadTest(unittest.TestCase):
 
     def test_the_three_answers_never_share_a_verdict(self):
         verdicts = {self.lifecycle(run(**{'s3.get_bucket_lifecycle_configuration': answer})[0])['verdict']
-                    for answer in ({'Rules': [{'Status': 'Enabled'}]}, Denied('NoSuchLifecycleConfiguration', 404), Denied())}
+                    for answer in ({'Rules': [{'Status': 'Enabled'}]}, Denied('NoSuchLifecycleConfiguration', 404), Denied(message=LIFECYCLE_IAM_MESSAGE))}
         self.assertEqual(verdicts, {'ALLOWED_WITH_CONFIGURATION', 'ALLOWED_NO_CONFIGURATION', 'DENIED'})
 
     def test_the_summary_states_the_verdict_on_its_own_line(self):
@@ -705,7 +712,7 @@ class LifecycleClassesTest(unittest.TestCase):
     def test_class_2_needs_an_authorization_code(self):
         for code, status in (('AccessDenied', 403), ('AccessDeniedException', 400), ('UnauthorizedOperation', 403),
                              ('Forbidden', 403), ('403', 403), ('AuthorizationError', 403)):
-            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status)})
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, status, message=LIFECYCLE_IAM_MESSAGE)})
             self.assertEqual((found['verdict'], found['result_class']), ('DENIED', 'DENIAL_OBSERVED'), code)
         for code in self.ODD:
             self.assertNotEqual(life(**{'s3.get_bucket_lifecycle_configuration': Denied(code, 403)})['verdict'], 'DENIED', code)
@@ -714,7 +721,7 @@ class LifecycleClassesTest(unittest.TestCase):
 
     def test_class_2_needs_the_two_bucket_reads_allowed(self):
         for read, code in (('s3.head_bucket', '403'), ('s3.get_bucket_versioning', 'AccessDenied')):
-            found = life(**{read: Denied(code, 403), 's3.get_bucket_lifecycle_configuration': Denied()})
+            found = life(**{read: Denied(code, 403), 's3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)})
             self.assertEqual((found['verdict'], found['reason']), ('DENIED_CAUSE_UNKNOWN', 'BUCKET_READS_NOT_ALLOWED'), read)
         # an error of either read is not an allowed read either
         found = life(**{'s3.get_bucket_versioning': Denied('SlowDown', 503), 's3.get_bucket_lifecycle_configuration': Denied()})
@@ -726,17 +733,27 @@ class LifecycleClassesTest(unittest.TestCase):
                 message=_denied_message(action, 'because no identity-based policy allows the action'))})
             self.assertEqual((found['verdict'], found['reason'], found['denied_action'], found['denied_by'], found['authorizes']),
                              ('DENIED_CAUSE_UNKNOWN', 'OTHER_ACTION_DENIED', action, None, 'INCONCLUSIVE'), action)
-        for message in (_denied_message('s3:GetLifecycleConfiguration', 'because no identity-based policy allows the action'), 'Access Denied', ''):
-            self.assertEqual(life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})['verdict'], 'DENIED')
+        self.assertEqual(life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message(
+            's3:GetLifecycleConfiguration', 'because no identity-based policy allows the action'))})['verdict'], 'DENIED')
+        # no action named and no cause named: the cause is undetermined
+        for message in ('Access Denied', ''):
+            found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})
+            self.assertEqual((found['verdict'], found['reason']), ('DENIED_CAUSE_UNKNOWN', 'DENIAL_CAUSE_NOT_IDENTIFIED'))
 
-    def test_only_a_denial_by_the_identity_policy_authorizes_the_iam_adjustment(self):
-        tails = {'identity_policy': 'because no identity-based policy allows the action', 'resource_policy': 'with an explicit deny in a resource-based policy',
+    def test_only_the_implicit_denial_of_the_identity_policy_authorizes_the_iam_adjustment(self):
+        tails = {'identity_policy_implicit': 'because no identity-based policy allows the action',
+                 'identity_policy_explicit_deny': 'with an explicit deny in an identity-based policy',
+                 'resource_policy': 'with an explicit deny in a resource-based policy',
                  'scp': 'with an explicit deny in a service control policy', 'permissions_boundary': 'because no permissions boundary allows the action',
-                 'session_policy': 'with an explicit deny in a session policy', 'unknown': 'because of something else'}
+                 'session_policy': 'with an explicit deny in a session policy'}
+        expected = {'identity_policy_implicit': 'IAM_MINIMAL_ADJUSTMENT', 'identity_policy_explicit_deny': 'IAM_DENY_REVIEW'}
         for cause, tail in tails.items():
             found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
             self.assertEqual((found['verdict'], found['denied_by']), ('DENIED', cause))
-            self.assertEqual(found['authorizes'], 'IAM_MINIMAL_ADJUSTMENT' if cause == 'identity_policy' else 'NO_IAM_CHANGE', cause)
+            self.assertEqual(found['authorizes'], expected.get(cause, 'NO_IAM_CHANGE'), cause)
+        # a cause that the message does not name is the class "undetermined": nothing is authorized
+        found = life(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', 'because of something else'))})
+        self.assertEqual((found['verdict'], found['denied_by'], found['authorizes']), ('DENIED_CAUSE_UNKNOWN', 'unknown', 'NO_IAM_CHANGE'))
 
     # --- class 3: identity or account divergent
     def test_class_3_a_wrong_expected_owner_denies_every_read_of_the_bucket(self):
@@ -806,15 +823,18 @@ class LifecycleClassesTest(unittest.TestCase):
                 found = life(**{'s3.get_bucket_lifecycle_configuration': error, **extra})
                 seen.add(found['authorizes'])
                 if found['authorizes'] == 'IAM_MINIMAL_ADJUSTMENT':
-                    self.assertEqual((found['verdict'], found['denied_by'], found['reason']), ('DENIED', 'identity_policy', None))
-        self.assertLessEqual(seen, {'CLOSES_G6', 'IAM_MINIMAL_ADJUSTMENT', 'NO_IAM_CHANGE', 'FIX_CONFIGURATION_OR_IDENTITY', 'INCONCLUSIVE'})
+                    self.assertEqual((found['verdict'], found['denied_by'], found['reason']), ('DENIED', 'identity_policy_implicit', None))
+                if found['authorizes'] == 'IAM_DENY_REVIEW':
+                    self.assertEqual((found['verdict'], found['denied_by'], found['reason']), ('DENIED', 'identity_policy_explicit_deny', None))
+        self.assertLessEqual(seen, {'CLOSES_G6', 'IAM_MINIMAL_ADJUSTMENT', 'IAM_DENY_REVIEW', 'NO_IAM_CHANGE', 'FIX_CONFIGURATION_OR_IDENTITY',
+                                    'INCONCLUSIVE'})
 
     def test_every_class_is_reachable_and_the_exit_status_follows_the_class(self):
         reached = {}
-        scenarios = {'ALLOWED': {}, 'DENIAL_OBSERVED': {'s3.get_bucket_lifecycle_configuration': Denied()},
+        scenarios = {'ALLOWED': {}, 'DENIAL_OBSERVED': {'s3.get_bucket_lifecycle_configuration': Denied(message=LIFECYCLE_IAM_MESSAGE)},
                      'IDENTITY_OR_ACCOUNT_MISMATCH': {'s3.head_bucket': Denied('403', 403), 's3.get_bucket_versioning': Denied(),
                                                       's3.get_bucket_lifecycle_configuration': Denied(), 's3.get_bucket_policy': Denied()},
-                     'DENIAL_CAUSE_UNDETERMINED': {'s3.head_bucket': Denied('403', 403), 's3.get_bucket_lifecycle_configuration': Denied()},
+                     'DENIAL_CAUSE_UNDETERMINED': {'s3.get_bucket_lifecycle_configuration': Denied()},
                      'TRANSIENT_ERROR': {'s3.get_bucket_lifecycle_configuration': Denied('SlowDown', 503)},
                      'INVALID_CONFIGURATION': {'s3.get_bucket_lifecycle_configuration': Denied('SignatureDoesNotMatch', 403)}}
         for expected, over in scenarios.items():
@@ -847,10 +867,11 @@ class LifecycleClassesTest(unittest.TestCase):
 
 
 class DeniedByTest(unittest.TestCase):
-    """P2-2 / P3-1: who denied, from the standard words of the AWS message only, never the message."""
+    """P2-2 / P3-1: who denied, from the standard words of the AWS message only, never the message; a cause that the
+    table does not map, or any doubt, is unknown (corrective of the two PASS of PR #248)."""
 
-    CASES = (('identity_policy', 'because no identity-based policy allows the s3:GetLifecycleConfiguration action'),
-             ('identity_policy', 'with an explicit deny in an identity-based policy'),
+    CASES = (('identity_policy_implicit', 'because no identity-based policy allows the s3:GetLifecycleConfiguration action'),
+             ('identity_policy_explicit_deny', 'with an explicit deny in an identity-based policy'),
              ('resource_policy', 'because no resource-based policy allows the s3:GetLifecycleConfiguration action'),
              ('resource_policy', 'with an explicit deny in a resource-based policy'),
              ('scp', 'because no service control policy allows the s3:GetLifecycleConfiguration action'),
@@ -859,20 +880,54 @@ class DeniedByTest(unittest.TestCase):
              ('permissions_boundary', 'with an explicit deny in a permissions boundary'),
              ('session_policy', 'because no session policy allows the s3:GetLifecycleConfiguration action'),
              ('session_policy', 'with an explicit deny in a session policy'))
+    # Messages that the AWS can form for a cause the table does not map, and the forgeries of the second review.
+    UNMAPPED = ('because no VPC endpoint policy allows the s3:GetLifecycleConfiguration action',
+                'with an explicit deny in a VPC endpoint policy', 'with an explicit deny in a resource control policy',
+                'because no resource control policy allows the action', 'because of a trust policy')
+    FORGERIES = ('because no identity-based policy allows the s3:GetLifecycleConfiguration action; and an explicit deny in a VPC endpoint policy',
+                 'because no identity-based policy allows the s3:GetLifecycleConfiguration action with an explicit deny in a resource-based policy',
+                 'because no identity-based policy allows the action and with an explicit deny in a resource control policy',
+                 'because no identity-based policy allows the action, and a VPC endpoint policy that does not allow it',
+                 'BECAUSE NO IDENTITY-BASED POLICY ALLOWS THE ACTION', 'because no  identity-based policy allows the action',
+                 'because no identity-based policy allows the action because no resource-based policy allows the action',
+                 'with an explicit deny in an identity-based policy with an explicit deny in a service control policy',
+                 'because no identity-based policy allows the action. The organizations policy also denies it')
+
+    def by(self, tail):
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
+        return report['lifecycle_read']
 
     def test_each_standard_phrase_names_its_cause(self):
         for cause, tail in self.CASES:
             with self.subTest(tail=tail):
-                report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
-                found = report['lifecycle_read']
+                found = self.by(tail)
                 self.assertEqual((found['verdict'], found['denied_by']), ('DENIED', cause))
-                self.assertEqual(probe(report, 'bucket-lifecycle')['error']['denied_by'], cause)
 
-    def test_the_words_are_case_insensitive_and_the_message_is_never_copied(self):
+    def test_a_cause_outside_the_table_is_unknown_and_the_cause_is_undetermined(self):
+        for tail in self.UNMAPPED + self.FORGERIES:
+            with self.subTest(tail=tail):
+                found = self.by(tail)
+                self.assertEqual((found['verdict'], found['result_class'], found['denied_by'], found['reason'], found['authorizes']),
+                                 ('DENIED_CAUSE_UNKNOWN', 'DENIAL_CAUSE_UNDETERMINED', 'unknown', 'DENIAL_CAUSE_NOT_IDENTIFIED', 'NO_IAM_CHANGE'))
+
+    def test_the_identity_phrase_alone_and_unmodified_is_the_only_one_that_authorizes_the_adjustment(self):
+        for tail in self.UNMAPPED + self.FORGERIES + ('because something else', ''):
+            self.assertNotEqual(self.by(tail)['authorizes'], 'IAM_MINIMAL_ADJUSTMENT', tail)
+        self.assertEqual(self.by('because no identity-based policy allows the s3:GetLifecycleConfiguration action')['authorizes'], 'IAM_MINIMAL_ADJUSTMENT')
+
+    def test_the_arns_of_the_message_do_not_count_as_words(self):
+        # a role or a bucket that is called "policy" or "control" must not turn a clear phrase into unknown
+        message = (f'User: arn:aws:sts::{ACCOUNT}:assumed-role/policy-control-deny/session is not authorized to perform: s3:GetLifecycleConfiguration '
+                   f'on resource: "arn:aws:s3:::policy-endpoint-bucket" because no identity-based policy allows the s3:GetLifecycleConfiguration action')
+        report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=message)})
+        self.assertEqual(report['lifecycle_read']['denied_by'], 'identity_policy_implicit')
+
+    def test_the_words_are_matched_as_written_and_the_message_is_never_copied(self):
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message(
-            's3:GetLifecycleConfiguration', 'WITH AN EXPLICIT DENY IN A SERVICE CONTROL POLICY'))})
+            's3:GetLifecycleConfiguration', 'with an explicit deny in a service control policy'))})
         self.assertEqual(report['lifecycle_read']['denied_by'], 'scp')
-        self.assertNotIn('EXPLICIT', json.dumps(report).upper().replace('EXPLICIT_DENY', ''))
+        self.assertNotIn('explicit deny', json.dumps(report))
+        self.assertEqual(self.by('WITH AN EXPLICIT DENY IN A SERVICE CONTROL POLICY')['denied_by'], 'unknown')
 
     def test_no_words_or_several_causes_is_unknown(self):
         for message in ('Access Denied', '', _denied_message('s3:GetLifecycleConfiguration', 'because something else'),
@@ -882,11 +937,21 @@ class DeniedByTest(unittest.TestCase):
             self.assertEqual(report['lifecycle_read']['denied_by'], 'unknown', message)
 
     def test_the_values_are_closed(self):
-        closed = {'identity_policy', 'resource_policy', 'scp', 'permissions_boundary', 'session_policy', 'unknown'}
-        self.assertEqual({cause for cause, _ in PROOF.DENIED_BY_WORDS} | {'unknown'}, closed)
-        for _, tail in self.CASES:
+        closed = {'identity_policy_implicit', 'identity_policy_explicit_deny', 'resource_policy', 'scp', 'permissions_boundary',
+                  'session_policy', 'unknown'}
+        self.assertEqual(PROOF.DENIED_BY_VALUES, closed)
+        self.assertEqual({cause for cause, _ in PROOF.DENIED_BY_CLAUSES} | {'unknown'}, closed)
+        for _, tail in self.CASES + tuple(('', tail) for tail in self.UNMAPPED + self.FORGERIES):
             report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied(message=_denied_message('s3:GetLifecycleConfiguration', tail))})
             self.assertIn(report['lifecycle_read']['denied_by'], closed)
+
+    def test_the_implicit_denial_and_the_explicit_deny_of_the_identity_policy_are_two_causes(self):
+        implicit = self.by('because no identity-based policy allows the s3:GetLifecycleConfiguration action')
+        explicit = self.by('with an explicit deny in an identity-based policy')
+        self.assertEqual((implicit['denied_by'], implicit['authorizes']), ('identity_policy_implicit', 'IAM_MINIMAL_ADJUSTMENT'))
+        self.assertEqual((explicit['denied_by'], explicit['authorizes']), ('identity_policy_explicit_deny', 'IAM_DENY_REVIEW'))
+        self.assertIn('bucket lifecycle authorizes: IAM_DENY_REVIEW', PROOF.summary_text(run(**{'s3.get_bucket_lifecycle_configuration': Denied(
+            message=_denied_message('s3:GetLifecycleConfiguration', 'with an explicit deny in an identity-based policy'))})[0]).splitlines())
 
     def test_who_denied_is_only_recorded_for_an_authorization_answer(self):
         report, _, _ = run(**{'s3.get_bucket_lifecycle_configuration': Denied('SlowDown', 503, message=_denied_message(
@@ -954,7 +1019,10 @@ class ClosedReportTest(unittest.TestCase):
                 'userIdentity': {'type': 'Some Odd Type 123456789012'}}
         report, sanitizer, _ = run(**{'cloudtrail.lookup_events': {'Events': [{'EventName': 'x', 'CloudTrailEvent': json.dumps(body)}]}})
         row = probe(report, 'cloudtrail:PutBucketVersioning')['facts']['events'][0]
-        self.assertEqual(row, {'event_time': None, 'actor': 'UNKNOWN', 'error_code': None, 'versioning_status': None})
+        # not closed: None; a forbidden form (a twelve-digit run, here): the closed marker, counted
+        self.assertEqual(row, {'event_time': None, 'actor': {'omitted': 'FORBIDDEN_FORM'}, 'error_code': {'omitted': 'FORBIDDEN_FORM'},
+                               'versioning_status': None})
+        self.assertEqual(report['omitted_forbidden_forms'], 8)   # two fields, in each of the four CloudTrail probes
         self.assertFalse(sanitizer.remains(json.dumps(report)))
         item = {'configurationItemCaptureTime': _dt('2026-11-07T15:00:00Z'), 'configurationItemStatus': 'free text status',
                 'configuration': json.dumps({'versioningConfiguration': {'status': 'Weird'}})}
@@ -963,6 +1031,7 @@ class ClosedReportTest(unittest.TestCase):
                               'config.get_resource_config_history': {'configurationItems': [item]}})
         self.assertEqual(probe(report, 'config-bucket-history')['facts']['history'],
                          [{'capture_time': '2026-11-07T15:00:00Z', 'status': None, 'versioning': None}])
+        self.assertEqual(report['omitted_forbidden_forms'], 0)
 
     def test_the_shapes_that_must_not_be_published_are_refused_not_masked(self):
         sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
@@ -992,6 +1061,130 @@ class ClosedReportTest(unittest.TestCase):
             rc = PROOF.main(['--out', out, '--profile', 'p', '--proof-start', PROOF_START, '--window-start', WINDOW_START,
                              '--window-end', WINDOW_END], environ=ENVIRON, clients=clients(), now=NOW)
         self.assertEqual((rc, sorted(path.name for path in Path(out).iterdir())), (0, ['report.json', 'summary.md']))
+
+
+class ForbiddenFormOmissionTest(unittest.TestCase):
+    """A forbidden form in a field of a third party (CloudTrail, Config, ECR, the bucket policy) is omitted, never
+    masked, and does not cost the verdict; only a forbidden form in a field of the report itself refuses the report."""
+
+    MARK = {'omitted': 'FORBIDDEN_FORM'}
+
+    @staticmethod
+    def trail(**fields):
+        body = {'eventTime': '2026-11-07T15:00:00Z', 'eventName': 'PutBucketVersioning', 'requestParameters': {
+            'bucketName': BUCKET, 'VersioningConfiguration': {'Status': 'Enabled'}}, 'userIdentity': {'type': 'IAMUser'},
+            'sourceIPAddress': '2001:db8::1', 'errorCode': None}
+        body.update(fields)
+        return {'Events': [{'EventName': 'x', 'CloudTrailEvent': json.dumps(body)}]}
+
+    def written(self, **over):
+        out = tempfile.mkdtemp()
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            rc = PROOF.main(['--out', out, '--profile', 'p', '--proof-start', PROOF_START, '--window-start', WINDOW_START,
+                             '--window-end', WINDOW_END], environ=ENVIRON, clients=clients(**over), now=NOW)
+        files = {path.name: path.read_text(encoding='utf-8') for path in Path(out).iterdir()}
+        return rc, files, printed.getvalue()
+
+    def row(self, report):
+        return probe(report, 'cloudtrail:PutBucketVersioning')['facts']['events'][0]
+
+    def test_an_ipv6_an_account_glued_to_letters_and_an_assumed_role_in_a_cloudtrail_field_are_omitted_and_the_report_is_written(self):
+        for label, fields, key in (('IPv6 in the error code', {'errorCode': '2001:db8::1'}, 'error_code'),
+                                   ('full IPv6 in the error code', {'errorCode': '2001:0db8:85a3:0000:0000:8a2e:0370:7334'}, 'error_code'),
+                                   ('account glued to letters in the error code', {'errorCode': f'Err{ACCOUNT}Code'}, 'error_code'),
+                                   ('assumed role in the actor type', {'userIdentity': {'type': 'assumed-role/x/s'}}, 'actor'),
+                                   ('IPv6 in the actor type', {'userIdentity': {'type': '2001:db8::1'}}, 'actor'),
+                                   ('assumed role in the status', {'requestParameters': {'bucketName': BUCKET, 'VersioningConfiguration': {'Status': 'assumed-role/x/s'}}},
+                                    'versioning_status'),
+                                   ('an access key in the event time', {'eventTime': 'AKIAABCDEFGHIJKLMNOP'}, 'event_time'),
+                                   ('an ARN in the error code', {'errorCode': 'arn:aws:iam::1:role/x'}, 'error_code')):
+            with self.subTest(label):
+                report, sanitizer, _ = run(**{'cloudtrail.lookup_events': self.trail(**fields)})
+                self.assertEqual(self.row(report)[key], self.MARK)
+                self.assertEqual(report['omitted_forbidden_forms'], 4)   # the same event reaches the four CloudTrail probes
+                self.assertEqual(report['lifecycle_read']['verdict'], 'ALLOWED_WITH_CONFIGURATION')
+                rc, files, printed = self.written(**{'cloudtrail.lookup_events': self.trail(**fields)})
+                self.assertEqual((rc, sorted(files)), (0, ['report.json', 'summary.md']))
+                self.assertEqual(json.loads(files['report.json'])['lifecycle_read']['verdict'], 'ALLOWED_WITH_CONFIGURATION')
+                self.assertIn('fields omitted for a forbidden form: 4', files['summary.md'])
+                text = files['report.json'] + files['summary.md'] + printed
+                for literal in ('2001:', 'AKIA', 'assumed-role', ACCOUNT, 'arn:aws'):
+                    self.assertNotIn(literal, text, label)
+
+    def test_the_source_address_of_an_event_is_never_recorded(self):
+        report, _, _ = run(**{'cloudtrail.lookup_events': self.trail()})
+        self.assertNotIn('2001:db8', json.dumps(report))
+        self.assertNotIn('sourceIPAddress', json.dumps(report))
+        self.assertEqual(report['omitted_forbidden_forms'], 0)
+
+    def test_an_identifier_of_the_run_in_a_third_party_field_is_omitted_too(self):
+        for literal in (BUCKET, ROLE, f'x-{BUCKET}-y'):
+            with self.subTest(literal):
+                report, sanitizer, _ = run(**{'cloudtrail.lookup_events': self.trail(errorCode=literal)})
+                self.assertEqual(self.row(report)['error_code'], self.MARK)
+                self.assertFalse(sanitizer.remains(json.dumps(report)))
+                self.assertEqual(self.written(**{'cloudtrail.lookup_events': self.trail(errorCode=literal)})[0], 0)
+
+    def test_a_clean_report_has_no_omission(self):
+        report, _, _ = run()
+        self.assertEqual(report['omitted_forbidden_forms'], 0)
+        self.assertIn('fields omitted for a forbidden form: 0', PROOF.summary_text(report).splitlines())
+
+    def test_a_hex_digest_with_twelve_decimal_digits_is_kept(self):
+        # Twelve decimal digits in a row happen by chance in about one hex digest in five: never a reason to drop it.
+        digest = 'sha256:' + 'ab' * 5 + '987654321098' + 'cd' * 21
+        self.assertEqual(len(digest), 7 + 64)
+        report, _, _ = run(**{'ecr.describe_images': {'imageDetails': [{'imageDigest': digest}]}})
+        self.assertEqual(probe(report, 'registry-stable:image-base-go1-26')['facts']['digests'], [digest])
+        self.assertEqual(report['omitted_forbidden_forms'], 0)
+        self.assertEqual(self.written(**{'ecr.describe_images': {'imageDetails': [{'imageDigest': digest}]}})[0], 0)
+
+    def test_the_account_inside_a_digest_is_omitted_not_masked_and_does_not_refuse_the_report(self):
+        digest = 'sha256:' + 'a' * 10 + ACCOUNT + 'b' * 42
+        report, _, _ = run(**{'ecr.describe_images': {'imageDetails': [{'imageDigest': digest}]}})
+        self.assertEqual(probe(report, 'registry-stable:image-base-go1-26')['facts']['digests'], [self.MARK])
+        self.assertEqual(report['omitted_forbidden_forms'], 1)
+        rc, files, _ = self.written(**{'ecr.describe_images': {'imageDetails': [{'imageDigest': digest}]}})
+        self.assertEqual(rc, 0)
+        self.assertNotIn(ACCOUNT, files['report.json'])
+
+    def test_a_forbidden_form_in_a_field_of_a_list_or_of_the_policy_is_counted_not_listed(self):
+        policy = {'Statement': [{'Sid': 'AKIAABCDEFGHIJKLMNOP', 'Effect': 'Allow'}, {'Sid': f'Allow{ACCOUNT}Read', 'Effect': 'Allow'},
+                                {'Sid': 'Fine', 'Effect': 'Allow'}]}
+        report, _, _ = run(**{'s3.get_bucket_policy': {'Policy': json.dumps(policy)}})
+        facts = probe(report, 'bucket-policy')['facts']
+        self.assertEqual((facts['sids'], facts['sids_refused']), (['Fine'], 2))
+        self.assertEqual(self.written(**{'s3.get_bucket_policy': {'Policy': json.dumps(policy)}})[0], 0)
+
+    def test_a_forbidden_form_in_the_region_header_is_omitted(self):
+        report, _, _ = run(**{'s3.head_bucket': {'BucketRegion': f'us-east-{ACCOUNT}'}})
+        self.assertEqual(probe(report, 'bucket-head')['facts']['bucket_region_header'], self.MARK)
+        self.assertEqual(report['lifecycle_read']['verdict'], 'ALLOWED_WITH_CONFIGURATION')
+
+    def test_the_omission_never_reaches_the_fields_of_the_report_itself_which_are_still_refused(self):
+        sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
+        base = {'identity_matched': True, 'probes': [], 'summary': {'ALLOWED': 0, 'DENIED': 0, 'ERROR': 0, 'NOT_RUN': 0},
+                'lifecycle_read': PROOF.lifecycle_read([]), 'omitted_forbidden_forms': 0}
+        for label, mutate in (('a top-level field', lambda report: report.update(leak=f'x {ACCOUNT}')),
+                              ('the verdict', lambda report: report['lifecycle_read'].update(verdict=f'DENIED {ACCOUNT}')),
+                              ('the class', lambda report: report['lifecycle_read'].update(result_class='2001:db8::1')),
+                              ('the denied action', lambda report: report['lifecycle_read'].update(denied_action='arn:aws:s3:::x')),
+                              ('a probe name', lambda report: report['probes'].append({'probe': f'p-{BUCKET}', 'service': 's3', 'operation': 'X', 'outcome': 'ALLOWED'}))):
+            with self.subTest(label):
+                report = json.loads(json.dumps(base))
+                mutate(report)
+                out = tempfile.mkdtemp()
+                self.assertFalse(PROOF.write_outputs(report, sanitizer, out))
+                self.assertEqual(list(Path(out).iterdir()), [])
+
+    def test_the_omission_is_a_closed_marker_and_the_counter_counts_each_replacement(self):
+        sanitizer = PROOF.Sanitizer(ACCOUNT, ROLE_ARN, BUCKET)
+        counter = [0]
+        facts = {'a': 'ok', 'b': ['fine', f'x{ACCOUNT}', '198.51.100.7'], 'c': {'d': '2001:db8::1', 'e': 3, 'f': {'omitted': 'FORBIDDEN_FORM'}}}
+        cleaned = PROOF._omit_forbidden(facts, sanitizer, counter)
+        self.assertEqual(cleaned, {'a': 'ok', 'b': ['fine', self.MARK, self.MARK], 'c': {'d': self.MARK, 'e': 3, 'f': self.MARK}})
+        self.assertEqual(counter[0], 4)
 
 
 class GuardTest(unittest.TestCase):
