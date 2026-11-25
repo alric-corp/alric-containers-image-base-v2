@@ -1,0 +1,51 @@
+{
+  "marker": "mechanical-update-d19",
+  "schema_version": 1,
+  "base_ref": "develop",
+  "required_checks": [
+    "Suite and architecture tests (Python 3.15)"
+  ],
+  "required_checks_app": "github-actions",
+  "authors": [],
+  "max_files": 4,
+  "max_commits": 3,
+  "max_file_bytes": 131072,
+  "forbidden_prefixes": [
+    ".github/",
+    "infra/",
+    "policies/",
+    "pipeline/identity/",
+    "pipeline/mechanical-update/",
+    "pipeline/scripts/",
+    "pipeline/hom/",
+    "pipeline/release/",
+    "pipeline/melange/keys/",
+    "pipeline/melange/certificates/",
+    "tools/",
+    "src/",
+    "tests/",
+    "build_tests/",
+    "docs/"
+  ],
+  "paths": {
+    "pipeline/melange/image-base-nodejs-{major}.yaml": {
+      "units": {
+        "nodejs22": "22",
+        "nodejs24": "24"
+      },
+      "parser": "node-melange",
+      "hosts": [
+        "nodejs.org"
+      ],
+      "kinds": [
+        "version",
+        "epoch",
+        "url",
+        "uri",
+        "sha256",
+        "binary",
+        "comment"
+      ]
+    }
+  }
+}
