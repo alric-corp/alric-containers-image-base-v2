@@ -653,7 +653,8 @@ class TheTokenAndTheChildren(unittest.TestCase):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         directory, log = self.shim(world)
-        with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}'}):
+        # In production the token is in the environment of the PROCESS (GATE_TOKEN): no child but the fetch may get it.
+        with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'GATE_TOKEN': TOKEN}):
             world.run()
         header = base64.b64encode(f'x-access-token:{TOKEN}'.encode()).decode()
         calls = self.calls(log)
