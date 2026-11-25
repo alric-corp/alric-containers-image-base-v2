@@ -297,6 +297,18 @@ class ThePullRequestIsData(unittest.TestCase):
         gate.materialize(repo_dir, chosen, world.dir / 'out')
         self.assertEqual((world.dir / 'out/.github/workflows/raw.yml').read_bytes(), data)
 
+    def test_a_path_that_would_leave_the_data_folder_is_refused_on_write_even_if_it_got_that_far(self):
+        # Defense in depth: check_paths already refuses these, materialize refuses them again.
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        repo_dir = world.dir / 'pr.git'
+        gate.fetch_head(repo_dir, f'file://{world.server}', NUMBER, world.head, 'tok')
+        sha = next(item[2] for item in gate.list_tree(repo_dir) if item[3] == 'docs/readme.md')
+        for path in ('../escape.txt', 'a/../../escape.txt', '/tmp/escape.txt'):
+            with self.assertRaises(gate.GateError, msg=path):
+                gate.materialize(repo_dir, [('100644', sha, path)], world.dir / 'out')
+        self.assertFalse((world.dir / 'escape.txt').exists())
+
     def test_a_blob_larger_than_the_limit_is_refused(self):
         world = World(self)
         world.pr({'.github/workflows/big.yml': b'#' * (gate.MAX_BLOB_BYTES + 1)})
