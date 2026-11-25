@@ -664,6 +664,10 @@ class CoverageRetentionTests(unittest.TestCase):
     def test_a_legitimate_update_of_nodejs22_adds_subjects_and_the_gate_still_picks_each_by_its_hash(self):
         """P2-1 of 7163335327: the assessment of the updated unit carries the subjects of two versions per architecture."""
         document, binaries = self.material_zlib_fixture()
+        first = {}
+        for subject in document['subjects']:
+            first.setdefault(subject['architecture'], subject)
+        document['subjects'] = list(first.values())
         current = copy.deepcopy(document['subjects'])
         updated, update_binaries = [], {}
         for index, subject in enumerate(current):
@@ -680,7 +684,7 @@ class CoverageRetentionTests(unittest.TestCase):
         for subject in document['subjects']:
             subject['version'] = '22.23.5'
         document['subjects'] = document['subjects'] + updated
-        self.assertEqual(len({(s['architecture'], s['node_sha256']) for s in document['subjects']}), 4)
+        self.assertEqual(len({(s['architecture'], s['node_sha256']) for s in document['subjects']}), 2 * len(current))
         context = self.load(document)
         for arch in ('amd64', 'arm64'):
             for label, binary in (('22.23.5', binaries[arch]), ('22.23.6', update_binaries[arch])):
