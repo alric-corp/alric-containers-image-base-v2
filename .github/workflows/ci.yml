@@ -50,10 +50,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       # --- #234, D59: identity matrix judged by the BASE commit (begin) -------------------------
-      # The verifier and the rules that judge a PR come from the base commit, never from the PR
-      # tree, so a change to the CONTENT of the verifier or the matrix cannot weaken the check that
-      # reads it (D51 6). It does not stop a PR from removing this step: GitHub runs the ci.yml of
-      # the PR itself (docs/engineering/matriz-identidades-autonomia.md, 8 and 13).
+      # What this step judges: the MATRIX, its rules and the WORKFLOWS of the PR, with the verifier of
+      # the base commit (V-10, V-6, V-11, V-12). What it does NOT judge: the CODE of the verifier in
+      # the PR (a change only in identity_policy_check.py passes with 0 violations; only the review
+      # and the PR's own suite read it, so a chain of two PRs can loosen it and then pass a
+      # weakening), and the step itself (GitHub runs the ci.yml of the PR, so a PR can remove it).
+      # The closure is the protected gate of D60 5, a delivery of its own, not implemented here
+      # (docs/engineering/matriz-identidades-autonomia.md, 8 and 13).
       # Position and interpreter matter: it comes right after setup-python, before any step that
       # runs Python, pip or a script with the checkout as the working directory (a pip.py at the
       # root of the PR would run there and could put a fake python on GITHUB_PATH), it calls the
