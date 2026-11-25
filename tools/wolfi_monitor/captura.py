@@ -164,9 +164,9 @@ class Capturador:
     """
 
     def __init__(self, saida, obter=obter_pela_rede, relogio=fetch.utc_now, pausa=0.0, dormir=time.sleep,
-                 prazo_total=PRAZO_TOTAL):
+                 prazo_total=PRAZO_TOTAL, tempo_por_get=TIMEOUT):
         self.saida, self.obter, self.relogio, self.pausa, self.dormir = saida, obter, relogio, pausa, dormir
-        self.prazo_total, self.inicio = prazo_total, relogio()
+        self.prazo_total, self.inicio, self.tempo_por_get = prazo_total, relogio(), tempo_por_get
         self.registros = []
         os.makedirs(os.path.join(saida, 'files'), exist_ok=True)
 
@@ -193,10 +193,13 @@ class Capturador:
             self.dormir(self.pausa)
         try:
             conferir_url(url)
-            if (self.relogio() - self.inicio).total_seconds() > self.prazo_total:
+            restante = self.prazo_total - (self.relogio() - self.inicio).total_seconds()
+            if restante < 0:
                 # the whole capture has a deadline: a request after it is refused and recorded, like any failure
                 raise PrazoTotal(f'prazo total de {self.prazo_total} s da captura excedido')
-            status, cabecalhos, corpo = self.obter(url)
+            # the request in flight is bounded too: its socket timeout is the smaller of what is left of the deadline
+            # and the limit of one operation (a network that is down no longer costs one full timeout per GET)
+            status, cabecalhos, corpo = self.obter(url, min(restante, self.tempo_por_get))
         except Exception as exc:  # noqa: BLE001 - every failure becomes a classified record
             registro.update(outcome='prazo_total' if isinstance(exc, PrazoTotal) else fetch.classify(exc),
                             status=getattr(exc, 'code', None),

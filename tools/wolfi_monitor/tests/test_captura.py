@@ -56,10 +56,11 @@ class Rede:
 
     def __init__(self, extra=None, falhas=None, status=None):
         self.corpos = {**corpos(), **(extra or {})}
-        self.falhas, self.status, self.pedidos = falhas or {}, status or {}, []
+        self.falhas, self.status, self.pedidos, self.tempos = falhas or {}, status or {}, [], []
 
-    def __call__(self, url):
+    def __call__(self, url, tempo=None):
         self.pedidos.append(url)
+        self.tempos.append(tempo)
         if url in self.falhas:
             raise self.falhas[url]
         if url not in self.corpos:
@@ -418,6 +419,7 @@ class NetworkRulesTest(CapturaBase):
         sob_ligacao.saida, sob_ligacao.obter, sob_ligacao.relogio = ligado, Rede(), Relogio()
         sob_ligacao.registros, sob_ligacao.pausa, sob_ligacao.dormir = [], 0.0, None
         sob_ligacao.prazo_total, sob_ligacao.inicio = captura.PRAZO_TOTAL, AGORA
+        sob_ligacao.tempo_por_get = captura.TIMEOUT
         with self.assertRaisesRegex(captura.CapturaInvalida, 'destino inválido'):
             sob_ligacao.get('secdb', 'wolfi_secdb', captura.URL_SECDB)
 
@@ -447,6 +449,25 @@ class NetworkRulesTest(CapturaBase):
         tempo['agora'] = AGORA + datetime.timedelta(seconds=60)      # exactly on the limit is still inside it
         self.assertEqual(captura.Capturador(os.path.join(self.tmp.name, 'o'), rede, relogio,
                                             prazo_total=60).get('c', 't', captura.URL_SECDB)[0]['outcome'], 'ok')
+
+    def test_the_request_in_flight_is_bounded_by_what_is_left_of_the_deadline(self):
+        rede = Rede()
+        tempo = {'agora': AGORA}
+
+        def relogio():
+            return tempo['agora']
+
+        cap = captura.Capturador(self.saida, rede, relogio, prazo_total=100, tempo_por_get=60)
+        cap.get('a', 't', captura.URL_SECDB)                          # 100 s left: the limit of one operation, 60
+        tempo['agora'] = AGORA + datetime.timedelta(seconds=70)
+        cap.get('b', 't', captura.URL_CHAVE)                          # 30 s left: 30
+        tempo['agora'] = AGORA + datetime.timedelta(seconds=100)
+        cap.get('c', 't', captura.URL_SECDB.replace('security.json', 'x'))   # exactly at the limit: 0 s left, still asked
+        self.assertEqual(rede.tempos, [60, 30, 0])
+        # by default one request is bounded by the module's limit
+        default = Rede()
+        captura.Capturador(os.path.join(self.tmp.name, 'd'), default, relogio).get('a', 't', captura.URL_SECDB)
+        self.assertEqual(default.tempos, [captura.TIMEOUT])
 
     def test_a_capture_that_runs_out_of_time_after_the_essentials_records_the_rest_as_failures(self):
         rede = Rede()

@@ -57,7 +57,7 @@ Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS`
 
 ### Saídas e código de saída
 
-`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s, limita a captura inteira: depois dele cada GET é recusado e registrado como `prazo_total`) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
+`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s: o timeout de socket de cada GET é o menor entre o que resta do prazo e o limite de 60 s por operação, e depois do prazo cada GET é recusado e registrado como `prazo_total`; o prazo não corta uma resposta que chega a conta-gotas dentro do timeout do socket) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
 
 Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE: o detector mostra cada uma como indeterminada); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
 
@@ -87,7 +87,7 @@ Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que
 `unidade`, `release`, `familia`, `linha`, `fornecedor` (estado da linha do fornecedor, suporte, fontes), `acao`, `acoes` (contagem por ação, com precedência `SAIDA`, `ROTA_ALTERNATIVA`, `RELEASE_NOVA`, `INDETERMINADO`, `REGISTRAR`, `NENHUMA`), `achados`, `gatilhos_seletor`, `receitas`, `runtime`, `frescor`, `achados_sem_dono`, `contagem_por_severidade` (do feed), e os campos novos:
 
 - `contagem_por_severidade_oficial`: contagem dos achados pela severidade que a política lê (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INDETERMINADA`);
-- `subpacotes`: `{estado, problemas, plataformas}`; por plataforma `{membro, arquitetura, estado, apks_com_origem_diferente, derivados, problemas, mapa}`, onde `mapa` lista cada subpacote com `{pacote, versao, origem, fonte}` (`apkindex`, `apkindex-nome` ou `sbom`). `estado` `INDETERMINADO` (um APK não mapeado, uma origem em conflito) ou `NAO_AVALIADO` faz a unidade sair `INDETERMINADO`: um `NENHUMA` nunca vale com subpacotes não mapeados.
+- `subpacotes`: `{estado, problemas, plataformas}` (um campo `o` do APKINDEX vazio, só com espaço ou tabulação, ausente ou fora do padrão `[A-Za-z0-9][A-Za-z0-9._+-]*`, no registro exato ou em qualquer registro do nome, deixa a plataforma `INDETERMINADO`); por plataforma `{membro, arquitetura, estado, apks_com_origem_diferente, derivados, problemas, mapa}`, onde `mapa` lista cada subpacote com `{pacote, versao, origem, fonte}` (`apkindex`, `apkindex-nome` ou `sbom`). `estado` `INDETERMINADO` (um APK não mapeado, uma origem em conflito) ou `NAO_AVALIADO` faz a unidade sair `INDETERMINADO`: um `NENHUMA` nunca vale com subpacotes não mapeados.
 
 ### Achado (cada item de `achados`)
 
