@@ -29,6 +29,25 @@ A análise comprova que a estrutura de pipeline, flags de instalação, permiss�
 
 Nenhuma linha de shell arbitrário ou estrutura YAML livre precisa ser gerada dinamicamente fora dos placeholders estritos do template aprovado.
 
+**Regras dos placeholders:**
+- Todo placeholder que carrega versão, hash, URL, dependência, repositório ou chave é obrigatório no template aprovado.
+- Os só descritivos (`unit`, `major` e `wolfi_package`, que aparecem apenas em comentários e na descrição) podem ficar de fora. O template da Node 22 não cita a unidade nem o pacote do Wolfi.
+- `runtime_dependency` só é oferecido quando a unidade autoriza **exatamente uma** dependência de runtime:
+  - sem nenhuma (Node 22), um template que o cite falha fechado (`TEMPLATE_ERROR`, placeholder não declarado);
+  - com mais de uma, falha fechado em vez de renderizar só a primeira.
+
+### 1.3 Família Node 22 (D60 §2)
+
+A unidade `nodejs22`, rota ativa, está registrada no `origins.json`:
+- **Âncoras:** `pipeline/release/nodejs22/keys/PINNED`, as 2 impressões digitais primárias e o `verify-release.sh`, idêntico ao da 24.
+- **Evidências aprovadas:** a avaliação D41 `coverage/assessment.json` e o caminho da evidência D46.
+- **Dependências de runtime autorizadas:** nenhuma, como na receita de produção.
+- **Templates:** o de Melange é próprio (`templates/nodejs22.melange.yaml.tmpl`, identidade `nodejs-official-binary-active` 1.0.0), e os de apko são os mesmos da 24.
+
+Para a 22.23.5, com a rota ativa, o gerador reproduz **byte a byte** `pipeline/melange/image-base-nodejs-22.yaml`, `pipeline/frameworks/nodejs22.yaml` e `nodejs22-dev.yaml` (`tests/contracts/test_recipe_generator_node22.py`).
+
+**Gerar não é autorizar (diretiva §5).** Na árvore real, a receita é gerada, mas o resultado é `HOLD D46_EVIDENCE_ABSENT` e o contrato não leva artefato, até existir evidência D46 aprovada da 22. A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
+
 ---
 
 ## 2. Arquitetura do Gerador Determinístico (`pipeline/recipe_generator/`)
