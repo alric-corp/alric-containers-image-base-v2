@@ -182,8 +182,8 @@ class ParamsTests(unittest.TestCase):
                           loaded.alert_destination, loaded.on_threshold), (False, None, None, None, (), 'log', 'report'))
 
     def test_the_financial_block_is_all_of_it_or_none_of_it(self):
-        full = document()
-        for name in finops.FINANCIAL:
+        full = {key: value for key, value in document().items() if key not in ('consumed', 'observed_at')}
+        for name in finops.FINANCIAL:   # no other key could make a partial block fail by another rule
             broken = {key: value for key, value in full.items() if key != name}
             with self.subTest(missing=name), self.assertRaises(finops.ParamsError):
                 finops.load_params(json.dumps(broken))
