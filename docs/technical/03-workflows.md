@@ -836,7 +836,9 @@ futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineer
   Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
   pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
   executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
-  base decidido. Só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. Ausente, inválida ou expirada,
+  base decidido. O job declara o Environment dedicado `factory-mechanical-update`, com regra de branch só para a `develop`, e
+  só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. O primeiro passo compara a ativação e a ref byte a
+  byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
 **Desligado por padrão.** O `merge` só roda com a variável de repositório `MECHANICAL_UPDATE_ENABLED` igual a `true`, a

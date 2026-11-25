@@ -82,14 +82,14 @@ Uma leitura imediatamente antes do merge **não** elimina a corrida da base: a `
 
 ## Credencial: Fine-grained PAT
 
-Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escrita é uma Fine-grained PAT, no segredo `FACTORY_MECHANICAL_UPDATE_PAT`, criada pelo Owner. O corte 2 a entrega só ao job `merge`; o job `verify` usa o token de leitura do run e nunca a recebe. Ausente, inválida ou expirada, a credencial resulta em HOLD (`CREDENTIAL_ABSENT`, `CREDENTIAL_REJECTED`), sem caminho alternativo. A PAT autentica o merge, então o merge dispara a CI de push e a continuação da Factory (o `GITHUB_TOKEN` não dispara novos workflows).
+Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escrita é uma Fine-grained PAT, no segredo `FACTORY_MECHANICAL_UPDATE_PAT`, criada pelo Owner e guardada **só** no Environment dedicado `factory-mechanical-update` (nunca como segredo de repositório, que qualquer workflow de qualquer branch pode ler). O corte 2 a entrega só ao job `merge`, que declara esse Environment; o job `verify` usa o token de leitura do run e nunca a recebe. Ausente, inválida ou expirada, a credencial resulta em HOLD (`CREDENTIAL_ABSENT`, `CREDENTIAL_REJECTED`), sem caminho alternativo. A PAT autentica o merge, então o merge dispara a CI de push e a continuação da Factory (o `GITHUB_TOKEN` não dispara novos workflows).
 
 ## O que a garantia não cobre
 
 - **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v2`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
 - **D41 e D46 como cálculo.** São campos obrigatórios da evidência, não são calculados aqui: o verificador recusa a ausência e o estado desconhecido, mas não decide se há CVE.
 - **A proteção da `develop`.** O merge respeita a proteção atual (um check obrigatório, branch atualizada, `enforce_admins` desligado). Este corte não a altera; ela é a barreira final, e só vale para uma credencial que não a contorne (seção acima).
-- **O que acontece depois do merge.** A CI de push e a continuação da Factory dependem de a identidade do merge não ser o `GITHUB_TOKEN` (que não dispara novos workflows). Isso é do corte 2 e do GitHub App dedicado, que é do Owner (lacuna 3 da reserva).
+- **O que acontece depois do merge.** A CI de push e a continuação da Factory dependem de a identidade do merge não ser o `GITHUB_TOKEN` (que não dispara novos workflows). O merge usa a Fine-grained PAT (D19-R2); não há GitHub App.
 - **Outras rotas e o diretório de release.** A política v1 cobre só a receita Melange da rota A do Node (nodejs22 e nodejs24). O diretório `pipeline/release/<unidade>/v<versão>/` (`PINS`, manifesto, assinatura), Java, .NET, `upstream.json` e `coverage/` voltam como HOLD até o corte 2, que os admite com padrões exatos.
 - **Classes de mudança.** Só `version_update` (versão dentro da mesma origem). `origin_transition` (troca de origem, D21-R1: CRITICAL ou HIGH imediata, MEDIUM ou LOW só com a janela de até 72 horas provada) e `coverage_evidence` (D41 e D46) são HOLD `CHANGE_CLASS_NOT_SUPPORTED`; entram em cortes próprios, sem alterar o seletor #216 nem duplicar o gerador #255.
 - **Tempo.** Uma decisão antiga nunca vale: o head e a base são conferidos de novo no merge. Não há janela de validade por tempo, porque o SHA é o vínculo.
@@ -102,7 +102,13 @@ Os seis cenários são provados em execução real, depois da revisão e de auto
 ## Configuração que o Owner precisa fazer (nada foi alterado por este corte)
 
 1. Criar uma **Fine-grained PAT** de uma conta que **não** seja administradora do repositório e não esteja em lista de bypass, restrita a este repositório, com o mínimo para mesclar: Contents (escrita), Pull requests (escrita), Checks e Metadata (leitura). Sem permissão de administração.
-2. Guardá-la como segredo de repositório `FACTORY_MECHANICAL_UPDATE_PAT`.
+2. Criar o **Environment** `factory-mechanical-update`, com regra de implantação restrita à branch `develop` ("Selected branches": só `develop`), e guardar a PAT nele como `FACTORY_MECHANICAL_UPDATE_PAT`. **Não** a guarde como segredo de repositório: um workflow de qualquer branch a leria. Sem revisores obrigatórios, para não exigir humano por execução saudável.
 3. **Ou** ligar `enforce_admins` na proteção da `develop`. Sem um dos dois (conta sem bypass, ou `enforce_admins` ligado), a proteção não barra uma credencial que a contorna, e a garantia da base cai para o read-back.
 4. Informar o id numérico da conta da automação para a lista `authors` de `pipeline/mechanical-update/D19.json` (a coordenação o registra por PR revisado).
-5. Só no corte 2: definir a variável `MECHANICAL_UPDATE_ENABLED=true` quando decidir ativar. Este corte não a define.
+5. Só quando decidir ativar: definir a variável `MECHANICAL_UPDATE_ENABLED` com o valor exato `true` (minúsculas: a ativação é conferida byte a byte num passo, e `TRUE` não liga). Este corte não a define.
+
+## Contrato do gerador consumido (v3) e como o PR é conferido contra a pasta candidata
+
+O consumidor aceita só `factory-recipe-generator-d19-v3` (`schema_version` 3, geração `2.0.0` na política). `TRUST_ROOT` e `GENERATOR_CODE` vêm `DECLARED` com `gates_verified` falso (o gerador não atesta o próprio código nem a própria raiz de confiança), e `TRUST_BINDING` é um gate a jusante que **este wrapper** cumpre: ele autentica o commit de confiança como a base protegida lida na API (`trust_commit` igual à base do PR e à `develop`). A v2 é recusada; não há convivência. Uma unidade de rota ativa traz também o par `apko_config`: os dois arquivos podem estar no PR (e então são comparados por SHA-256 com o contrato) ou ficar como estão, e nesse caso o `verify` prova que o do head é o que o contrato gera.
+
+A pasta `candidate/` que o gerador leu é a do head lido pela API, não a de `refs/pull/<n>/head` (que anda). O `verify` confere que a pasta está no mesmo commit e que cada arquivo da pasta de release, inclusive a `.sig` (que nenhum hash do contrato prende), tem os mesmos bytes do head; sem isso uma assinatura trocada entre a leitura do gerador e a do PR passaria.
