@@ -299,6 +299,9 @@ class OutputRefusalTests(Base):
             'an entry renamed in before and after alike': lambda o: (
                 o['before']['image_base'].update({'go1-25': 'image-base-other'}),
                 o['after']['image_base'].update({'go1-25': 'image-base-other'})),
+            'an entry in before and after alike that the prior state does not hold': lambda o: (
+                o['before']['image_base'].update({'java99': 'image-base-java99'}),
+                o['after']['image_base'].update({'java99': 'image-base-java99'})),
             'unknown part': lambda o: o.update(after_unknown={'image_base': True}),
             'sensitive part': lambda o: o.update(after_sensitive=True),
             'not an update': lambda o: o.update(actions=['no-op']),
