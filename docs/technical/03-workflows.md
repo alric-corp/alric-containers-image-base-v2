@@ -603,17 +603,21 @@ futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineer
 - `verify` (`contents`, `pull-requests` e `checks` em leitura; nenhum segredo): lê o SHA da `develop` pela API, faz o
   checkout dele em `trusted/` (o código do gerador, a política e o verificador) e a árvore do PR em `candidate/`, só como
   dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
-  token. O verificador devolve ELIGIBLE ou HOLD e copia dois scripts e a política de `trusted/` para um pacote.
-- `merge` (`needs: verify`; `actions` e `contents` em leitura): **sem checkout**. Baixa o pacote e a decisão do mesmo run,
-  confere o hash do pacote que o `verify` escreveu e roda o executor. Só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no
-  ambiente de um único passo. Ausente, inválida ou expirada, a credencial resulta em HOLD; nenhuma outra é tentada.
+  token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
+  workflow e o SHA do código confiável que a escreveram.
+- `merge` (`needs: verify`; só `contents` em leitura): **não usa nenhuma action, não faz checkout e não executa artefato**.
+  Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
+  pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
+  executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
+  base decidido. Só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. Ausente, inválida ou expirada,
+  a credencial resulta em HOLD; nenhuma outra é tentada.
 
 **Desligado por padrão.** O `merge` só roda com a variável de repositório `MECHANICAL_UPDATE_ENABLED` igual a `true`, a
 partir da `develop`, e com a decisão ELIGIBLE. A coordenação não a define.
 
-**Artifacts.** `factory-v2-mechanical-update-decision-r<run>-a<tentativa>` (90 dias): `decision.json` e `decision.sha256`.
-`factory-v2-mechanical-update-bundle-r<run>-a<tentativa>` (90 dias): os dois scripts, a política e a decisão.
+**Artifact.** `factory-v2-mechanical-update-decision-r<run>-a<tentativa>` (90 dias): `decision.json` e `decision.sha256`,
+como evidência; o `merge` não o lê.
 
 **Contrato.** `tests/contracts/test_mechanical_update_workflow.py` prende os gatilhos, as permissões, a ausência de
-segredo no `verify`, a ausência de checkout no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
+segredo no `verify`, nenhuma action nem checkout nem artefato no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
 só como dado.
