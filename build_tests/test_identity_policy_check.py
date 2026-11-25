@@ -290,6 +290,50 @@ class WorkflowMutants(unittest.TestCase):
         texts['sign-dev.yml'] += '\n    environment: x\n'
         self.assertIn('V-5', ids(ipc.verify(MATRIX, MATRIX, texts)))
 
+    def _env_findings(self, text, matrix=None, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        found = ipc.verify(matrix or MATRIX, matrix or MATRIX, texts)
+        return [item for item in found if f'V-5 {name}: declares an environment' in item]
+
+    def test_environment_in_a_workflow_without_oidc_is_allowed(self):
+        text = 'name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(text))
+
+    def test_environment_with_id_token_at_workflow_level(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  id-token: write\njobs:\n  m:\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_id_token_at_job_level(self):
+        text = ('on:\n  workflow_dispatch:\njobs:\n  m:\n    permissions:\n      id-token: write\n'
+                '    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_write_all(self):
+        text = 'on:\n  workflow_dispatch:\npermissions: write-all\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_a_reusable_workflow(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: ./.github/workflows/other.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_role_assumption(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+                '    steps:\n      - run: echo $AWS_ROLE_ARN\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_matrix_saying_oidc(self):
+        for key in ('id_token', 'assumes_role'):
+            matrix = mutant()
+            next(item for item in matrix['workflows'] if item['file'] == 'cycle-facts.yml')[key] = True
+            text = 'on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+            self.assertTrue(self._env_findings(text, matrix), key)
+
+    def test_environment_fails_closed_when_triggers_cannot_be_read(self):
+        text = 'permissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
     def test_write_all_permissions_with_role_variable_in_ci(self):
         texts = dict(WORKFLOWS)
         texts['ci.yml'] = ('on:\n  pull_request:\npermissions: write-all\njobs:\n  t:\n    env:\n'

@@ -322,7 +322,12 @@ def check_workflows(matrix, rules, workflow_texts):
             findings.append(f'V-5 {name}: triggers on disk {scanned["triggers"]} differ from the matrix')
         if scanned['reuses_workflow'] and not entry['assumes_role']:
             findings.append(f'V-5 {name}: reuses a local workflow, which may assume the role, and the matrix says it does not')
-        if scanned['environment']:
+        # An environment changes the OIDC subject (CL-10 4.6), so it is a violation only where the OIDC subject
+        # matters: a workflow able to get a token or assume a role, on disk or in the matrix. Fail closed: a
+        # workflow whose triggers cannot be read is treated as capable.
+        capable = (privileged or scanned['reuses_workflow'] or entry['id_token'] or entry['assumes_role']
+                   or not scanned['triggers'])
+        if scanned['environment'] and capable:
             findings.append(f'V-5 {name}: declares an environment, which changes the OIDC subject (CL-10 4.6)')
     return findings
 
