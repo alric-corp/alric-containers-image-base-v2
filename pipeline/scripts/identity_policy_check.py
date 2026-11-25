@@ -18,8 +18,9 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
   V-6  no workflow that runs on an untrusted trigger (pull request, push, ...) can obtain a
        token or assume the role: merge never runs untrusted code with a privileged credential; and
        ``pull_request_target`` is refused everywhere except in the files ``rules.pull_request_target_allowed``
-       names (the protected identity gate of D60 5, read from the base only), which may use no secret, no cache,
-       no head of the PR and no other trigger;
+       names (the protected identity gate of D60 5, read from the base only), and only with the exact content
+       whose SHA-256 the base pins for that name (a name alone is no permission); on top of the pin, the file
+       may use no secret, no cache, no head of the PR and no other trigger;
   V-7  the trust declaration meets CL-10 4.6 (T-R1 to T-R6) and, because it does not tell
        workflows apart, the risk R-ISOL is declared with compensating controls;
   V-8  the HOM functions carry no class and are marked pending (RG-4: no HOM ARN in the DEV role);
@@ -78,6 +79,7 @@ Use:
 Exit code: 0 with no violation, 1 with at least one, 2 when an input cannot be read.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -106,6 +108,19 @@ def exempt_map(rules):
     if isinstance(rules.get('destructive_exempt_actions'), dict):
         return {key: frozenset(value) for key, value in rules['destructive_exempt_actions'].items()}
     return {key: None for key in rules.get('destructive_exempt_classes') or []}
+
+
+def allowed_gate_map(rules):
+    """``pull_request_target_allowed``: file name -> the SHA-256 of the exact content the base pins for it.
+
+    A name alone is not a permission: the file is read as bytes and its digest has to be one of the pinned ones,
+    so any other content of the same name is refused (V-6). A base that gives a bare list of names (no pin) pins
+    nothing, and nothing matches (fail closed)."""
+    value = rules.get('pull_request_target_allowed')
+    if isinstance(value, dict):
+        return {name: {item for item in (digests if isinstance(digests, list) else []) if isinstance(item, str)}
+                for name, digests in value.items()}
+    return {name: set() for name in (value or [])}
 
 
 class InputError(Exception):
@@ -314,7 +329,7 @@ def check_workflows(matrix, rules, workflow_texts):
             if owners != [function['id']]:
                 findings.append(f'V-5 {name}: function {function["id"]} lists it, matrix maps {owners}')
     for entry in matrix['workflows']:
-        if 'pull_request_target' in entry['triggers'] and entry['file'] not in set(rules.get('pull_request_target_allowed') or []):
+        if 'pull_request_target' in entry['triggers'] and entry['file'] not in allowed_gate_map(rules):
             findings.append(f'V-6 {entry["file"]}: the matrix declares pull_request_target outside the protected gate')
         if set(entry['triggers']) & set(rules['untrusted_triggers']) and (
                 entry['id_token'] or entry['assumes_role']):
@@ -329,10 +344,13 @@ def check_workflows(matrix, rules, workflow_texts):
     for name, text in sorted(workflow_texts.items()):
         scanned = scan_workflow(text)
         privileged = scanned['id_token'] or scanned['assumes_role']
-        allowed_target = set(rules.get('pull_request_target_allowed') or [])
+        allowed_target = allowed_gate_map(rules)
         if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
         if name in allowed_target and 'pull_request_target' in scanned['triggers']:
+            digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+            if digest not in allowed_target[name]:
+                findings.append(f'V-6 {name}: the content (sha256 {digest[:12]}) is not one the base pins for the protected gate')
             if scanned['triggers'] != ['pull_request_target']:
                 findings.append(f'V-6 {name}: the protected gate runs only by pull_request_target, has {scanned["triggers"]}')
             if privileged:
@@ -649,7 +667,7 @@ def effective_rules(candidate, base, base_matrix=None):
     exempt = _base_exempt_map(base, base_matrix)
     rules['destructive_exempt_actions'] = exempt
     rules['destructive_exempt_classes'] = sorted(exempt)
-    rules['pull_request_target_allowed'] = sorted(base.get('pull_request_target_allowed', []))
+    rules['pull_request_target_allowed'] = {name: sorted(digests) for name, digests in allowed_gate_map(base).items()}
     return rules
 
 
@@ -663,10 +681,19 @@ def exemption_widening(candidate_rules, effective):
         elif base_map[class_id] is not None and (actions is None or not actions <= base_map[class_id]):
             extra = sorted(actions - base_map[class_id]) if actions is not None else ['the whole class']
             findings.append(f'V-10 rules.destructive_exempt_actions {class_id}: candidate adds {extra}')
-    wider = set(candidate_rules.get('pull_request_target_allowed') or []) - set(effective.get('pull_request_target_allowed') or [])
-    if wider:
-        findings.append(f'V-10 rules.pull_request_target_allowed: candidate adds {sorted(wider)}')
     return findings
+
+
+def inert_additions(candidate_rules, effective):
+    """What the candidate adds to ``pull_request_target_allowed`` (a name, or a pinned digest). It has no effect
+    until the base has it, because the rules applied are the base's only, so it is not a violation: it is the
+    inert first step of the two-PR path to change the protected gate, and only the review sees it. Printed as INFO."""
+    base_map, notes = allowed_gate_map(effective), []
+    for name, digests in sorted(allowed_gate_map(candidate_rules).items()):
+        added = sorted(digests - base_map.get(name, set())) if name in base_map else ['the name']
+        if added:
+            notes.append(f'rules.pull_request_target_allowed {name}: candidate adds {added}, inert until the base has it')
+    return notes
 
 
 def verify(matrix, base_matrix=None, workflow_texts=None, local_actions=None):
@@ -702,7 +729,8 @@ def _read_workflows(directory):
     path = Path(directory)
     if not path.is_dir():
         raise InputError(f'workflows directory not found: {directory}')
-    return {item.name: item.read_text(encoding='utf-8') for item in sorted(path.iterdir())
+    # Bytes decoded as they are (no newline translation): the pin of the protected gate is a digest of exact content.
+    return {item.name: item.read_bytes().decode('utf-8') for item in sorted(path.iterdir())
             if item.is_file() and item.suffix.lower() in ('.yml', '.yaml')}
 
 
@@ -741,6 +769,9 @@ def main(argv=None):
         print(f'input error: {error}', file=sys.stderr)
         return 2
     findings = verify(matrix, base, texts, local_actions)
+    if base is not None:
+        for note in inert_additions(matrix['rules'], effective_rules(matrix['rules'], base['rules'], base)):
+            print(f'INFO inert first step: {note}')
     if observations is not None:
         try:
             effective, unobserved = reconcile_effective(matrix, observations)
