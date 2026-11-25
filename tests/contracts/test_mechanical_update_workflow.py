@@ -10,8 +10,10 @@ The contract is closed and offline. It holds the lines that the security of the 
   step runs, imports or installs anything from it; the code that runs is under ``trusted``;
 - every checkout sets persist-credentials: false and no job runs a local action (``uses: ./``);
 - merge runs only when MECHANICAL_UPDATE_ENABLED is exactly ``true`` and from the develop, needs verify, **does not
-  check anything out**, and is the only job with FACTORY_MECHANICAL_UPDATE_PAT, once, in the environment of the
-  single step that runs the executor; the executor comes from the bundle whose hash verify wrote and merge checks;
+  check anything out**, uses **no action at all**, and is the only job with FACTORY_MECHANICAL_UPDATE_PAT, once, in
+  the environment of the single step that runs the executor. It runs no artifact: the decision is an output of the
+  verify job of the same run and the executor and the policy are fetched again from the protected SHA and compared
+  with their git object id; the decision names this run, attempt, workflow and trusted SHA;
 - every action is pinned by a commit SHA and is one the other workflows use.
 
 What it does not cover: what the scripts do (build_tests/test_mechanical_update_*.py) and the real GitHub.
@@ -27,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/mechanical-update.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
 PAT = 'FACTORY_MECHANICAL_UPDATE_PAT'
-ALLOWED_ACTIONS = ('actions/checkout', 'actions/upload-artifact', 'actions/download-artifact')
+ALLOWED_ACTIONS = ('actions/checkout', 'actions/upload-artifact')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
                   'secrets: inherit', 'environment:', 'continue-on-error', 'cron', 'pull_request_target', 'uses: ./',
@@ -58,8 +60,8 @@ def problems(text):
     verify, merge = doc['jobs']['verify'], doc['jobs']['merge']
     if verify.get('permissions') != {'contents': 'read', 'pull-requests': 'read', 'checks': 'read'}:
         out.append('verify must have contents, pull-requests and checks in read, and nothing else')
-    if merge.get('permissions') != {'actions': 'read', 'contents': 'read'}:
-        out.append('merge must have actions and contents in read, and nothing else')
+    if merge.get('permissions') != {'contents': 'read'}:
+        out.append('merge must have contents in read, and nothing else')
     if merge.get('needs') != 'verify':
         out.append('merge must need verify')
     condition = merge.get('if', '')
@@ -72,8 +74,10 @@ def problems(text):
     merge_text = _job_text(text, 'merge', None)
     if 'secrets.' in verify_text or 'secrets:' in verify_text or PAT in verify_text:
         out.append('verify must not see any secret')
-    if any(step.get('uses', '').startswith('actions/checkout') for step in steps(merge)):
-        out.append('merge must not check anything out')
+    if any('uses' in step for step in steps(merge)):
+        out.append('merge must not check anything out nor use any action')
+    if 'artifact' in merge_text.replace('upload-artifact', ''):
+        out.append('merge must not run an artifact')
     if text.count(f'secrets.{PAT}') != 1 or merge_text.count(f'secrets.{PAT}') != 1:
         out.append('the PAT must be used once, in the merge job')
     pat_steps = [s for s in steps(merge) if PAT in str(s.get('env', ''))]
@@ -87,7 +91,7 @@ def problems(text):
             if uses:
                 name, _, ref = uses.partition('@')
                 if name not in ALLOWED_ACTIONS or not re.match(r'[0-9a-f]{40}( |$)', ref):
-                    out.append(f'{job_name}: action {uses!r} must be one of the three, pinned by SHA')
+                    out.append(f'{job_name}: action {uses!r} must be one of the two, pinned by SHA')
                 if name.endswith('checkout') and step.get('with', {}).get('persist-credentials') not in ('false', False):
                     out.append(f'{job_name}: every checkout must set persist-credentials: false')
     checkouts = [s for s in steps(verify) if s.get('uses', '').startswith('actions/checkout')]
@@ -107,12 +111,23 @@ def problems(text):
             out.append(f'merge: {step.get("name")!r} interpolates an expression into a shell')
         if 'run' in step and 'candidate' in step['run']:
             out.append('merge must not touch the candidate')
-    run_step = next((s for s in steps(merge) if 'mechanical_update_merge.py' in s.get('run', '')), None)
-    if run_step is None or '$RUNNER_TEMP/bundle/mechanical_update_merge.py' not in run_step['run'] or 'trusted/' in run_step['run']:
-        out.append('merge must run the executor from the bundle')
-    check = next((s for s in steps(merge) if 'sha256sum' in s.get('run', '')), None)
-    if check is None or 'needs.verify.outputs.bundle_sha256' not in str(check.get('env', '')):
-        out.append('merge must check the bundle hash that verify wrote')
+    run_step = next((s for s in steps(merge) if 'python3 -B' in s.get('run', '') and 'mechanical_update_merge.py' in s.get('run', '')), None)
+    if run_step is None or '$RUNNER_TEMP/exec/mechanical_update_merge.py' not in run_step['run'] or 'trusted/' in run_step['run']:
+        out.append('merge must run the executor it fetched from the protected SHA')
+    elif not all(flag in run_step['run'] for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--decision-sha256')):
+        out.append('merge must pass the run, the attempt, the workflow and the decision hash to the executor')
+    fetch = next((s for s in steps(merge) if 'git hash-object' in s.get('run', '')), None)
+    if (fetch is None or 'contents/${f}?ref=${TRUSTED_SHA}' not in fetch['run'] or '"$got" = "$want"' not in fetch['run']
+            or 'needs.verify.outputs.trusted_sha' not in str(fetch.get('env', ''))):
+        out.append('merge must fetch the executor from the trusted SHA and compare each file with its git object id')
+    write = next((s for s in steps(merge) if 'decision.json' in s.get('run', '') and 'printf' in s.get('run', '')), None)
+    if write is None or 'needs.verify.outputs.decision' not in str(write.get('env', '')):
+        out.append('merge must take the decision from the output of the verify job')
+    if set(verify.get('outputs', {})) != {'result', 'decision', 'decision_sha256', 'trusted_sha'}:
+        out.append('verify must publish exactly result, decision, decision_sha256 and trusted_sha')
+    decide_step = next((s for s in steps(verify) if s.get('id') == 'decide'), None)
+    if decide_step is None or not all(flag in decide_step.get('run', '') for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--trusted-sha')):
+        out.append('verify must write the run, the attempt, the workflow and the trusted SHA into the decision')
     group = doc.get('concurrency', {})
     if group.get('group') != 'factory-v2-mechanical-update' or str(group.get('cancel-in-progress')).lower() != 'false':
         out.append('the concurrency group must be its own and never cancel in progress')
@@ -165,17 +180,33 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('  verify:\n    name: Verify\n', '  verify:\n    name: Verify\n    secrets: inherit\n'), 'verify must not see any secret')
 
     def test_the_pat_is_in_the_merge_job_once_and_in_one_step(self):
-        self.refused(self.mutated('      - name: Check the bundle is the one verify wrote\n        env:\n          EXPECTED: ${{ needs.verify.outputs.bundle_sha256 }}',
-                                  f'      - name: Check the bundle is the one verify wrote\n        env:\n          {PAT}: ${{{{ secrets.{PAT} }}}}\n          EXPECTED: ${{{{ needs.verify.outputs.bundle_sha256 }}}}'), 'PAT')
+        other = '      - name: Write the decision of this run\n        env:\n          DECISION: ${{ needs.verify.outputs.decision }}'
+        self.refused(self.mutated(other, f'      - name: Write the decision of this run\n        env:\n          {PAT}: ${{{{ secrets.{PAT} }}}}\n          DECISION: ${{{{ needs.verify.outputs.decision }}}}'), 'PAT')
         self.refused(self.mutated(f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n', f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n          GH_TOKEN: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
 
-    def test_merge_does_not_check_anything_out_and_runs_only_the_bundle(self):
-        step = '      - name: Download the executor bundle\n'
+    def test_merge_uses_no_action_checks_nothing_out_and_runs_no_artifact(self):
+        step = '      - name: Write the decision of this run\n'
         checkout = ('      - name: Check out\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n'
                     '        with:\n          persist-credentials: false\n')
-        self.refused(self.mutated(step, checkout + step), 'merge must not check anything out')
-        self.refused(self.mutated('"$RUNNER_TEMP/bundle/mechanical_update_merge.py"', 'trusted/pipeline/scripts/mechanical_update_merge.py'), 'from the bundle')
-        self.refused(self.mutated('          [ "$found" = "$EXPECTED" ] ||', '          [ "$found" = "x" ] ||').replace('bundle_sha256', 'other'), 'bundle hash')
+        self.refused(self.mutated(step, checkout + step), 'nor use any action')
+        download = ('      - name: Download\n        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n'
+                    '        with:\n          name: x\n          path: y\n')
+        self.refused(self.mutated(step, download + step), 'nor use any action')
+        self.refused(self.mutated('      - name: Write the decision of this run\n', '      - name: Write the decision of this run from an artifact\n'), 'artifact')
+
+    def test_merge_runs_only_what_it_fetched_from_the_protected_sha_and_checks_it(self):
+        self.refused(self.mutated('"$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision', 'trusted/pipeline/scripts/mechanical_update_merge.py --decision'), 'fetched from the protected SHA')
+        self.refused(self.mutated('[ "$got" = "$want" ]', '[ "$got" = "$got" ]'), 'git object id')
+        self.refused(self.mutated('contents/${f}?ref=${TRUSTED_SHA}', 'contents/${f}?ref=develop'), 'git object id')
+        self.refused(self.mutated('TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}', 'TRUSTED_SHA: develop'), 'git object id')
+        self.refused(self.mutated('git hash-object', 'git cat-file'), 'git object id')
+
+    def test_the_decision_is_an_output_of_the_same_run_and_names_the_run(self):
+        self.refused(self.mutated('DECISION: ${{ needs.verify.outputs.decision }}', 'DECISION: ${{ inputs.pr }}'), 'output of the verify job')
+        self.refused(self.mutated(' --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"', ''), 'verify must write the run')
+        self.refused(self.mutated(' \\\n            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF"\n', '\n'), 'pass the run')
+        self.refused(self.mutated("      trusted_sha: ${{ steps.base.outputs.sha }}\n", ''), 'verify must publish exactly')
+        self.refused(self.mutated("      decision: ${{ steps.decide.outputs.decision }}\n", ''), 'verify must publish exactly')
 
     def test_the_candidate_is_data_and_never_code(self):
         self.refused(self.mutated('          path: candidate\n', '          path: elsewhere\n'), 'exactly trusted and candidate')
@@ -193,13 +224,14 @@ class WorkflowContractTests(unittest.TestCase):
     def test_permissions_are_the_minimum(self):
         self.refused(self.mutated('      checks: read\n', '      checks: read\n      issues: write\n'), 'verify must have')
         self.refused(self.mutated('      checks: read\n', '      checks: write\n'), 'verify must have')
-        self.refused(self.mutated('    permissions:\n      actions: read\n      contents: read\n', '    permissions:\n      actions: read\n      contents: read\n      packages: write\n'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Fetch', '    permissions:\n      contents: read\n      packages: write\n    steps:\n      - name: Fetch'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Fetch', '    permissions:\n      contents: read\n      actions: read\n    steps:\n      - name: Fetch'), 'merge must have')
         for duplicated in ('      contents: write\n',):
             self.refused(self.mutated('      checks: read\n', '      checks: read\n' + duplicated), 'unreadable')
 
     def test_actions_are_pinned_by_sha_and_from_the_known_three(self):
-        self.refused(self.mutated('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2', 'actions/upload-artifact@v7', 2), 'pinned by SHA')
-        self.refused(self.mutated('actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0', 'someone/action@d3f86a106a0bac45b974a628896c90dbdf5c8093'), 'one of the three')
+        self.refused(self.mutated('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2', 'actions/upload-artifact@v7'), 'pinned by SHA')
+        self.refused(self.mutated('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1', 'someone/action@3d3c42e5aac5ba805825da76410c181273ba90b1', 2), 'one of the')
 
     def test_the_dispatch_is_checked_to_come_from_the_develop(self):
         self.assertIn('dispatch only from the develop', TEXT)
@@ -207,7 +239,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_the_decision_and_the_bundle_hash_travel_as_outputs_of_the_same_run(self):
         doc = load(TEXT)
-        self.assertEqual(set(doc['jobs']['verify']['outputs']), {'result', 'decision_sha256', 'bundle_sha256'})
+        self.assertEqual(set(doc['jobs']['verify']['outputs']), {'result', 'decision', 'decision_sha256', 'trusted_sha'})
         self.assertIn('needs.verify.outputs.decision_sha256', TEXT)
 
     def test_the_pins_are_the_ones_the_other_workflows_use(self):

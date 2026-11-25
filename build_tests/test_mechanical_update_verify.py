@@ -26,6 +26,7 @@ from test_mechanical_update_contract import contract as contract_fixture  # noqa
 from test_mechanical_update_eligibility import APP, AUTHOR, BASE, CHECK, HEAD, NEW, OLD, POLICY, hashes, recipe, release_files  # noqa: E402
 
 UNIT, PATH = 'nodejs24', 'pipeline/melange/image-base-nodejs-24.yaml'
+WORKFLOW_REF = 'owner/repo/.github/workflows/mechanical-update.yml@refs/heads/develop'
 
 
 def oid(data):
@@ -138,11 +139,10 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(len(out['files']), 4)
         self.assertEqual(gen.calls, [('/trusted', '/candidate', BASE, UNIT)])  # the trust commit is the observed base
 
-    def test_the_decision_is_what_the_merge_executor_accepts(self):
-        repo = FakeRepo()
-        out = json.loads(json.dumps(verify_it(repo)))
-        merge.validate_decision(out)
+    def test_the_decision_before_the_run_block_carries_the_policy_hash(self):
+        out = json.loads(json.dumps(verify_it(FakeRepo())))
         self.assertEqual(out['policy_sha256'], hashlib.sha256(POLICY).hexdigest())
+        self.assertNotIn('run', out)  # the run block is added by the entry point, which knows the run
 
     def test_an_extra_file_in_the_pr_is_held(self):
         repo = FakeRepo()
@@ -418,7 +418,7 @@ class ReadApiTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, repo, generator=None, environ=None):
+    def run_main(self, repo, generator=None, environ=None, trusted=BASE):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -430,7 +430,8 @@ class MainTests(unittest.TestCase):
         buffer = io.StringIO()
         with redirect_stdout(buffer):
             code = verify.main(['--repository', 'owner/repo', '--pr', '301', '--trusted-dir', '/t', '--candidate-dir', '/c',
-                                '--policy', str(root / 'policy.json'), '--out-dir', str(root / 'out')],
+                                '--policy', str(root / 'policy.json'), '--out-dir', str(root / 'out'), '--run-id', '4242',
+                                '--run-attempt', '1', '--workflow-ref', WORKFLOW_REF, '--trusted-sha', trusted],
                                environ=environ or {'GH_TOKEN': 'read-token'}, api_factory=factory, generator=generator or stub_generator(repo))
         return code, root, seen, json.loads(buffer.getvalue())
 
@@ -441,6 +442,14 @@ class MainTests(unittest.TestCase):
         digest = (root / 'out/decision.sha256').read_text().strip()
         self.assertEqual(digest, merge.decision_sha256(decision))
         self.assertEqual(seen, [('owner/repo', 'read-token')])
+        self.assertEqual(decision['run'], {'repository': 'owner/repo', 'run_id': '4242', 'run_attempt': '1', 'workflow_ref': WORKFLOW_REF,
+                                           'trusted_sha': BASE})
+        merge.validate_decision(decision)  # the shape the merge job accepts
+
+    def test_code_that_is_not_the_decided_base_never_yields_an_eligible_decision(self):
+        code, root, _, printed = self.run_main(FakeRepo(), trusted='c' * 40)
+        self.assertEqual((code, printed['decision'], printed['reasons'][0]['code']), (2, 'HOLD', 'TRUSTED_CODE_IS_NOT_THE_BASE'))
+        self.assertNotIn('run', printed)
 
     def test_a_hold_is_written_too_and_has_a_nonzero_exit(self):
         repo = FakeRepo()
@@ -457,7 +466,8 @@ class MainTests(unittest.TestCase):
             buffer = io.StringIO()
             with redirect_stdout(buffer):
                 code = verify.main(['--repository', 'o/r', '--pr', '1', '--trusted-dir', '/t', '--candidate-dir', '/c',
-                                    '--policy', str(Path(tmp) / 'policy.json'), '--out-dir', str(Path(tmp) / 'o')],
+                                    '--policy', str(Path(tmp) / 'policy.json'), '--out-dir', str(Path(tmp) / 'o'), '--run-id', '1',
+                                    '--run-attempt', '1', '--workflow-ref', 'w', '--trusted-sha', BASE],
                                    environ={}, api_factory=factory)
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(buffer.getvalue())['reasons'][0]['code'], 'CREDENTIAL_ABSENT')

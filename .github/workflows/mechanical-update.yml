@@ -5,11 +5,14 @@
 #   verify  reads only: contents, pull-requests and checks, with the token of this run. It receives no secret. It
 #           checks out the develop at the SHA the API shows (the code of the generator, the policy and the verifier)
 #           and the pull request tree as DATA in another folder; nothing of that tree is imported or executed, and
-#           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD.
-#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It does
-#           not check out anything: it downloads the decision of this same run and the two scripts and the policy
-#           that verify copied from the trusted folder, checks their hashes and runs them. It re-reads the pull
-#           request, the base, the develop and the checks, and merges pinned to the decided head.
+#           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD,
+#           and the decision names this run, this attempt, this workflow and the trusted SHA.
+#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It uses no
+#           action and checks nothing out, and it runs no artifact: it takes the decision from the OUTPUT of the verify
+#           job of the same run (a job output cannot come from another run) and gets the executor and the policy again
+#           from the protected SHA through the contents API, comparing each file with its git object id. It refuses a
+#           decision of another run, attempt or workflow, or whose trusted code is not the decided base, then re-reads
+#           the pull request, the base, the develop and the checks, and merges pinned to the decided head.
 # The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
 # `true`, and only from the develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
 # The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
@@ -43,8 +46,9 @@ jobs:
       checks: read
     outputs:
       result: ${{ steps.decide.outputs.result }}
+      decision: ${{ steps.decide.outputs.decision }}
       decision_sha256: ${{ steps.decide.outputs.decision_sha256 }}
-      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
+      trusted_sha: ${{ steps.base.outputs.sha }}
     steps:
       - name: Check dispatch origin and the pull request number
         env:
@@ -86,25 +90,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ inputs.pr }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          TRUSTED_SHA: ${{ steps.base.outputs.sha }}
         run: |
           set -u
           python3 -B trusted/pipeline/scripts/mechanical_update_verify.py --repository "$REPO" --pr "$PR" \
             --trusted-dir trusted --candidate-dir candidate \
-            --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" || true
+            --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || true
           [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
-          result="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['decision'])" "$RUNNER_TEMP/decision/decision.json")"
-          echo "result=${result}" >> "$GITHUB_OUTPUT"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
+            "$RUNNER_TEMP/decision/decision.json" >> "$GITHUB_OUTPUT"
           echo "decision_sha256=$(cat "$RUNNER_TEMP/decision/decision.sha256")" >> "$GITHUB_OUTPUT"
-
-      - name: Copy the executor from the trusted code
-        id: bundle
-        run: |
-          set -eu
-          mkdir -p "$RUNNER_TEMP/bundle"
-          cp trusted/pipeline/scripts/mechanical_update_eligibility.py trusted/pipeline/scripts/mechanical_update_merge.py \
-            trusted/pipeline/mechanical-update/D19.json "$RUNNER_TEMP/bundle/"
-          cp "$RUNNER_TEMP/decision/decision.json" "$RUNNER_TEMP/bundle/decision.json"
-          echo "bundle_sha256=$(cd "$RUNNER_TEMP/bundle" && sha256sum * | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the decision
         if: ${{ always() }}
@@ -114,13 +113,6 @@ jobs:
           path: ${{ runner.temp }}/decision
           retention-days: 90
 
-      - name: Upload the executor bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: factory-v2-mechanical-update-bundle-r${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bundle
-          retention-days: 90
-
   merge:
     name: Merge
     needs: verify
@@ -128,29 +120,43 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      actions: read
       contents: read
     steps:
-      - name: Download the executor bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: factory-v2-mechanical-update-bundle-r${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bundle
-
-      - name: Check the bundle is the one verify wrote
+      - name: Fetch the executor and the policy from the protected SHA
         env:
-          EXPECTED: ${{ needs.verify.outputs.bundle_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}
         run: |
           set -eu
-          found="$(cd "$RUNNER_TEMP/bundle" && sha256sum * | sha256sum | cut -d' ' -f1)"
-          [ "$found" = "$EXPECTED" ] || { echo "::error::the executor bundle differs from the one verify wrote"; exit 2; }
+          printf '%s' "$TRUSTED_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the trusted SHA is not a commit"; exit 2; }
+          mkdir -p "$RUNNER_TEMP/exec"
+          for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/mechanical-update/D19.json; do
+            name="$(basename "$f")"
+            gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
+            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/exec/${name}"
+            got="$(git hash-object "$RUNNER_TEMP/exec/${name}")"
+            [ "$got" = "$want" ] || { echo "::error::${name} is not the object of the protected SHA"; exit 2; }
+          done
+
+      - name: Write the decision of this run
+        env:
+          DECISION: ${{ needs.verify.outputs.decision }}
+        run: |
+          set -eu
+          printf '%s' "$DECISION" > "$RUNNER_TEMP/exec/decision.json"
 
       - name: Merge the decided pull request
         env:
           FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
           DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -u
-          python3 -B "$RUNNER_TEMP/bundle/mechanical_update_merge.py" --decision "$RUNNER_TEMP/bundle/decision.json" \
-            --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/bundle/D19.json" --repository "$REPO"
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision "$RUNNER_TEMP/exec/decision.json" \
+            --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF"

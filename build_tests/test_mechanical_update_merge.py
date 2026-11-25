@@ -53,8 +53,16 @@ class FakeApi:
         return [c for c in self.calls if c[0] == 'merge']
 
 
+RUN = {'repository': 'owner/repo', 'run_id': '4242', 'run_attempt': '1', 'workflow_ref': 'owner/repo/.github/workflows/mechanical-update.yml@refs/heads/develop',
+       'trusted_sha': BASE}
+CONTEXT = {k: RUN[k] for k in ('repository', 'run_id', 'run_attempt', 'workflow_ref')}
+
+
 def decision(facts=None):
-    return elig.decide(POLICY, json.dumps(facts or update()).encode())
+    out = elig.decide(POLICY, json.dumps(facts or update()).encode())
+    if out['decision'] == 'ELIGIBLE':
+        out['run'] = dict(RUN)
+    return out
 
 
 def run(api, dec=None, policy=POLICY, sha=None):
@@ -273,6 +281,43 @@ class ExecuteTests(unittest.TestCase):
         self.assertLess(max(names.index(n) for n in ('pull', 'develop', 'checks')), names.index('merge'))
 
 
+class RunBindingTests(unittest.TestCase):
+    """The decision names the run, attempt, workflow, repository and trusted code that wrote it."""
+
+    def test_the_decision_of_this_run_is_accepted(self):
+        api = FakeApi()
+        out = merge.execute(decision(), POLICY, api, expected_decision_sha256=merge.decision_sha256(decision()), run_context=CONTEXT)
+        self.assertEqual(out['result'], 'MERGED')
+
+    def test_another_run_attempt_workflow_or_repository_is_refused_before_any_call(self):
+        for key, value in (('run_id', '9'), ('run_attempt', '2'), ('workflow_ref', 'owner/repo/.github/workflows/x.yml@refs/heads/develop'),
+                           ('repository', 'other/repo')):
+            with self.subTest(key=key):
+                api = FakeApi()
+                dec = decision()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context={**CONTEXT, key: value})
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_OF_ANOTHER_RUN'))
+                self.assertEqual(api.calls, [])
+
+    def test_the_trusted_code_must_be_the_decided_base(self):
+        dec = decision()
+        dec['run'] = {**RUN, 'trusted_sha': 'c' * 40}
+        api = FakeApi()
+        out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'TRUSTED_CODE_IS_NOT_THE_BASE'))
+        self.assertEqual(api.calls, [])
+
+    def test_a_decision_without_a_well_formed_run_block_is_invalid(self):
+        for run in (None, {}, {**RUN, 'extra': 1}, {**RUN, 'run_id': 'abc'}, {**RUN, 'run_attempt': 'abc'}, {**RUN, 'run_attempt': ''}, {**RUN, 'trusted_sha': 'short'},
+                    {k: v for k, v in RUN.items() if k != 'workflow_ref'}, {**RUN, 'repository': 7}):
+            with self.subTest(run=run):
+                dec = {**decision(), 'run': run}
+                api = FakeApi()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_INVALID'))
+                self.assertEqual(api.calls, [])
+
+
 class Proc:
     def __init__(self, stdout=b'{}', stderr=b'', returncode=0):
         self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
@@ -444,7 +489,8 @@ class MainTests(unittest.TestCase):
         (root / 'decision.json').write_text(json.dumps(self.decision))
         (root / 'policy.json').write_bytes(POLICY)
         self.args = ['--decision', str(root / 'decision.json'), '--decision-sha256', merge.decision_sha256(self.decision),
-                     '--policy', str(root / 'policy.json'), '--repository', 'owner/repo']
+                     '--policy', str(root / 'policy.json'), '--repository', 'owner/repo', '--run-id', '4242', '--run-attempt', '1',
+                     '--workflow-ref', RUN['workflow_ref']]
         self.root = root
 
     def run_main(self, environ, api=None):
@@ -506,6 +552,24 @@ class MainTests(unittest.TestCase):
             code = merge.main(self.args, environ={'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN}, api_factory=factory)
         out = json.loads(buffer.getvalue())
         self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'UNEXPECTED_STATE'))
+
+    def test_a_decision_written_by_another_run_attempt_or_workflow_is_a_hold(self):
+        for flag, value in (('--run-id', '4243'), ('--run-attempt', '2'), ('--workflow-ref', 'owner/repo/.github/workflows/other.yml@refs/heads/develop'),
+                            ('--repository', 'other/repo')):
+            with self.subTest(flag=flag):
+                args = list(self.args)
+                args[args.index(flag) + 1] = value
+                self.args = args
+                code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
+                self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'DECISION_OF_ANOTHER_RUN'))
+                self.setUp()
+
+    def test_the_run_arguments_are_required(self):
+        for flag in ('--run-id', '--run-attempt', '--workflow-ref'):
+            with self.subTest(flag=flag):
+                args = [a for i, a in enumerate(self.args) if not (a == flag or (i and self.args[i - 1] == flag))]
+                with self.assertRaises(SystemExit):
+                    merge.main(args, environ={}, api_factory=lambda r, t: FakeApi())
 
     def test_a_decision_that_is_not_the_one_the_verify_job_published_is_a_hold(self):
         self.args[3] = '0' * 64

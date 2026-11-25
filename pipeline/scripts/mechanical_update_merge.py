@@ -38,7 +38,8 @@ MAX_PAGES = 20
 SHA1 = re.compile(r'[0-9a-f]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DECISION_KEYS = {'decision', 'reasons', 'policy_sha256', 'facts_sha256', 'pr', 'head_sha', 'base_sha', 'unit',
-                 'old_version', 'new_version', 'files', 'author_id', 'checks'}
+                 'old_version', 'new_version', 'files', 'author_id', 'checks', 'run'}
+RUN_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
 
 
 class GitHubApi:
@@ -133,12 +134,29 @@ def validate_decision(decision):
           and type(decision['pr']) is int and decision['pr'] >= 1 and type(decision['author_id']) is int
           and all(isinstance(decision[k], str) and decision[k] for k in ('unit', 'old_version', 'new_version'))
           and isinstance(decision['files'], list) and decision['files'] and all(isinstance(f, str) for f in decision['files'])
-          and isinstance(decision['checks'], list))
+          and isinstance(decision['checks'], list) and _valid_run(decision['run']))
     if not ok:
         raise Hold('DECISION_INVALID', 'a decisão não tem o formato exato do verificador')
 
 
-def execute(decision, policy_raw, api, *, expected_decision_sha256):
+def _valid_run(run):
+    return (isinstance(run, dict) and set(run) == RUN_KEYS
+            and all(isinstance(run[k], str) and run[k] for k in ('repository', 'run_id', 'run_attempt', 'workflow_ref'))
+            and run['run_id'].isdigit() and run['run_attempt'].isdigit()
+            and isinstance(run['trusted_sha'], str) and SHA1.fullmatch(run['trusted_sha']) is not None)
+
+
+def check_run(decision, *, repository, run_id, run_attempt, workflow_ref):
+    """The decision must be the one THIS run's verify job wrote, for the trusted code this run is about to run."""
+    run = decision['run']
+    mine = {'repository': repository, 'run_id': run_id, 'run_attempt': run_attempt, 'workflow_ref': workflow_ref}
+    if any(run[k] != v for k, v in mine.items()):
+        raise Hold('DECISION_OF_ANOTHER_RUN', 'a decisão não é a do run, da tentativa ou do workflow que a executa')
+    if run['trusted_sha'] != decision['base_sha']:
+        raise Hold('TRUSTED_CODE_IS_NOT_THE_BASE', 'o código confiável não é o commit base decidido')
+
+
+def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context=None):
     """MERGED, ALREADY_MERGED, HOLD (nothing written), MERGED_UNVERIFIED or MERGE_OUTCOME_UNKNOWN; never raises."""
     out = {'result': 'HOLD', 'reasons': []}
     written = False
@@ -149,6 +167,8 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256):
         if out['decision_sha256'] != expected_decision_sha256:
             raise Hold('DECISION_TAMPERED', 'a decisão não é a que o job de verificação publicou')
         validate_decision(decision)
+        if run_context is not None:
+            check_run(decision, **run_context)
         policy = load_policy(policy_raw)
         if decision['policy_sha256'] != sha256(policy_raw):
             raise Hold('POLICY_CHANGED', 'a política vigente não é a da decisão')
@@ -219,13 +239,17 @@ def main(argv=None, *, environ=None, api_factory=GitHubApi):
     parser.add_argument('--decision-sha256', required=True)
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--repository', required=True)
+    parser.add_argument('--run-id', required=True)
+    parser.add_argument('--run-attempt', required=True)
+    parser.add_argument('--workflow-ref', required=True)
     args = parser.parse_args(argv)
     out = {'result': 'HOLD', 'reasons': []}
     try:
         decision = strict_decision(args.decision.read_bytes())
         policy_raw = args.policy.read_bytes()
         api = api_factory(args.repository, environ.get(CREDENTIAL_ENV))
-        out = execute(decision, policy_raw, api, expected_decision_sha256=args.decision_sha256)
+        context = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt, 'workflow_ref': args.workflow_ref}
+        out = execute(decision, policy_raw, api, expected_decision_sha256=args.decision_sha256, run_context=context)
     except Hold as hold:
         out['reasons'].append({'code': hold.code, 'detail': hold.detail})
     except (OSError, ValueError) as exc:

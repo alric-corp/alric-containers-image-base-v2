@@ -194,6 +194,10 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
     parser.add_argument('--candidate-dir', type=Path, required=True)
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--out-dir', type=Path, required=True)
+    parser.add_argument('--run-id', required=True)
+    parser.add_argument('--run-attempt', required=True)
+    parser.add_argument('--workflow-ref', required=True)
+    parser.add_argument('--trusted-sha', required=True)
     args = parser.parse_args(argv)
     policy_raw = args.policy.read_bytes()
     try:
@@ -201,6 +205,14 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
         decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, generator)
     except Hold as hold:
         decision = {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
+    if decision['decision'] == 'ELIGIBLE':
+        if decision.get('base_sha') != args.trusted_sha:
+            decision = {'decision': 'HOLD', 'reasons': [{'code': 'TRUSTED_CODE_IS_NOT_THE_BASE', 'detail': 'o código que rodou não é o commit base'}],
+                        'policy_sha256': sha256(policy_raw)}
+        else:
+            # the decision names the run, the attempt and the workflow that wrote it: the merge job refuses any other
+            decision['run'] = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt,
+                               'workflow_ref': args.workflow_ref, 'trusted_sha': args.trusted_sha}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     body = json.dumps(decision, sort_keys=True)
     (args.out_dir / 'decision.json').write_text(body + '\n', encoding='utf-8')
