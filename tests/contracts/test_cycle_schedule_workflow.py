@@ -246,7 +246,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         # The name is kept from 3c-1 (no test name is lost); since 3c-2 the evaluator alone has the trigger, and it still cannot dispatch.
         scheduled = []
         for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
-            if path.name == 'ci.yml':
+            if path.name in ('ci.yml', 'identity-gate.yml'):   # lists outside the reader; its contract: test_identity_gate_workflow.py
                 continue
             if 'schedule' in load(path.read_text(encoding='utf-8')).get('on', {}):
                 scheduled.append(path.name)
