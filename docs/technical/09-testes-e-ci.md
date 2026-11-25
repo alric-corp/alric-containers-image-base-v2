@@ -199,7 +199,7 @@ vezes e agora rodam uma.
 | --- | --- | --- |
 | 20 runs de 23 e 24/11, árvore da época | parede 560 a 975 s (mediana 809 s, desvio 130 s); 10 a 17 min faturáveis (média 13,2) | |
 | 5 runs na `develop` de 25/11, árvore atual | parede 612 a 918 s (mediana 746 s); 11 a 16 min faturáveis (mediana 13) | |
-| Runs do PR #278, configuração final (`unit` 3, `build` 3, pesos religados) | | parede 153 s e 187 s (mesmo commit, duas tentativas); 19 min faturáveis nas duas |
+| Runs do PR #278, configuração final (`unit` 3, `build` 3, pesos religados) | | parede 153 s e 187 s (mesmo commit, duas tentativas) e 177 s (commit seguinte, com a `develop` de 25/11); 19 min faturáveis nos três |
 | Run do PR #278, `unit` 3 e `build` 2, depois da fusão da `develop` e antes de religar os pesos | | parede 246 s; 21 min faturáveis |
 | Run do PR #278 de 24/11, `unit` 3 e `build` 2, árvore da época | | parede 204 s; 19 min faturáveis |
 
@@ -209,8 +209,8 @@ A parede cai cerca de 77% (mediana 746 s para cerca de 170 s) e os minutos fatur
 parede; com 4 + 3, mais de 22 minutos para menos de 2 minutos e meio. Estimativas, não runs. O tempo de teste somado quase não mudou (cerca de 830 s antes, de 830 a 880 s
 agora); o ganho é só o paralelismo. A cobertura de linhas não é medida (o repositório não tem ferramenta de
 cobertura): a garantia de cobertura é o conjunto de ids, idêntico ao da base mais os testes novos.
-**Estabilidade:** dos seis runs do PR (45399499978, 45400479111, 45401622466, 45685378198 e as duas tentativas
-de 45686710273), cinco passaram e o primeiro ficou vermelho de propósito do código: um teste existente proíbe o
+**Estabilidade:** dos sete runs do PR (45399499978, 45400479111, 45401622466, 45685378198, as duas tentativas
+de 45686710273 e 45688356065), seis passaram e o primeiro ficou vermelho de propósito do código: um teste existente proíbe o
 argumento `--receipt` em qualquer workflow, o shard `unit` 2 falhou e o agregador ficou vermelho com `unit:
 failure`, a prova real do fail-closed. A duração de um mesmo módulo varia até 40% de um run para outro
 (`test_build_identity` de 86 a 123 s), por isso o tempo de cada shard varia de 100 a 170 s.
