@@ -84,9 +84,23 @@ UNITS = {
         ),
         "node_origin": "nodejs-24",
     },
+    "nodejs22": {
+        "release_dir": "pipeline/release/nodejs22",
+        "assessment": "pipeline/release/nodejs22/coverage/assessment.json",
+        "node_line": "22",
+        # The Wolfi packages that leave the image when the unit takes the official binary, measured with the
+        # pinned apko on 2026-11-25 (docs/engineering/evidencia-d46-nodejs22.md §1), x86_64 and aarch64 alike.
+        "closure": (
+            "nodejs-22", "openssl-3.6-libcrypto", "openssl-3.6-libssl", "openssl-4.0-libcrypto",
+            "openssl-4.0-libssl", "openssl-provider-legacy-allowed", "libicu78", "icu78-data-full",
+            "libbrotlicommon1", "libbrotlidec1", "libbrotlienc1", "c-ares", "libnghttp2-14", "libuv", "zlib",
+        ),
+        "node_origin": "nodejs-22",
+    },
 }
 # Wolfi origin -> (CNA product names, process.versions key of the official binary; None = Node itself).
 EMBEDDED = {
+    "openssl": (("OpenSSL",), "openssl"),  # the 3.x line of Wolfi (openssl-3.6-*), in the nodejs22 closure
     "openssl-4.0": (("OpenSSL",), "openssl"),
     "brotli": (("Brotli",), "brotli"),
     "c-ares": (("c-ares",), "ares"),

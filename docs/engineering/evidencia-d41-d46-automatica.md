@@ -57,24 +57,24 @@ Colunas:
 | `ada` | 2.9.2 | 4.0.0 | advisories `ada-url/ada` | `unresolved_v1` | A | fechamento |
 | `amaro` | 1.1.8 | 1.1.11 | advisories `nodejs/amaro` | `unresolved_v1` | A | fechamento |
 | `ares` (c-ares) | 1.34.9 | 1.34.9 | advisories `c-ares/c-ares` | `unresolved_v1` | A | fechamento |
-| `brotli` | 1.1.0 | 1.2.1 | advisories `google/brotli`, blog de vulnerabilidades do Node | `unresolved_v1` | A, com patch do Node | fechamento. Na 22, a faixa da CNA da CVE-2026-111497 (`Google`: 1.1.0 ≤ v < 1.1.1) inclui o rótulo 1.1.0, mas o Node a corrigiu na release de segurança de outubro de 2026 sem mudar o rótulo (a avaliação aprovada leu o commit `0ed4268a` e o blog). Pelo rótulo seria um falso achado: falta a prova de fonte |
+| `brotli` | 1.1.0 | 1.2.1 | advisories `google/brotli`, blog de vulnerabilidades do Node | `unresolved_v1` | A, com patch do Node | fechamento. Na 22, a faixa da CNA da CVE-2026-111497 (`Google`: 1.1.0 ≤ v < 1.1.1) inclui o rótulo 1.1.0, mas o Node a corrigiu na release de segurança de outubro de 2026 sem mudar o rótulo (a avaliação aprovada leu o commit `0ed4268a` e o blog). Pelo rótulo seria um falso achado: falta a prova de fonte. Na D46 da 22 (`evidencia-d46-nodejs22.md`), essa correção do Wolfi conta pelo índice do Node (entrada 204), não pelo rótulo |
 | `cjs_module_lexer` | 2.2.0 | — | advisories `nodejs/cjs-module-lexer` | `unresolved_v1` | A | fechamento |
 | `merve` | — | 1.2.2 | advisories `nodejs/merve` | `unresolved_v1` | A | fechamento |
 | `icu` | 78.3 | 78.3 | advisories `unicode-org/icu` | `unresolved_v1` | A | fechamento |
 | `llhttp` | 9.4.4 | 9.4.4 | advisories `nodejs/llhttp` | `unresolved_v1` | A | fechamento |
 | `nbytes` | 0.1.3 | 0.1.4 | advisories `nodejs/nbytes` | `unresolved_v1` | A | fechamento |
 | `ncrypto` | 0.0.1 | 0.0.1 | advisories `nodejs/ncrypto` | `unresolved_v1` | A | fechamento |
-| `nghttp2` | 1.69.0 | 1.70.0 | advisories `nghttp2/nghttp2`, blog do Node | `unresolved_v1` | A | fechamento |
+| `nghttp2` | 1.69.0 | 1.70.0 | advisories `nghttp2/nghttp2`, blog do Node | `unresolved_v1` | A | fechamento. Na 22, a CVE-2026-58055 é **regressão D46**: uma regra de versão da CNA (VulnCheck) põe a 1.69.0 como afetada, e o Wolfi corrigiu (`evidencia-d46-nodejs22.md`) |
 | `simdjson` | 4.5.0 | 4.6.11 | advisories `simdjson/simdjson` | `unresolved_v1` | A | fechamento |
 | `simdutf` | 6.4.2 | 6.4.0 | advisories `simdutf/simdutf` | `unresolved_v1` | A | fechamento |
 | `undici` | 6.29.1 | 7.30.2 | advisories `nodejs/undici` | `unresolved_v1` | A | fechamento |
 | `uv` (libuv) | 1.51.0 | 1.52.1 | advisories `libuv/libuv` | `unresolved_v1` | A | fechamento |
 | `uvwasi` | 0.0.23 | 0.0.23 | advisories `nodejs/uvwasi` | `unresolved_v1` | A | fechamento |
 | `zstd` | 1.5.7 | 1.5.7 | advisories `facebook/zstd` | `unresolved_v1` | A | fechamento |
-| `openssl` | 3.5.9 | 3.5.9 | `openssl-library.org/news/vulnerabilities-3.5` e CNA `openssl` por CVE | `unresolved_v1`; 8 advisories `unresolved_v1` | B | fechamento pela página; 8 CVEs afetam a 3.5.9 (correção na 3.5.10): **achado** nas duas unidades |
+| `openssl` | 3.5.9 | 3.5.9 | `openssl-library.org/news/vulnerabilities-3.5` e CNA `openssl` por CVE | `unresolved_v1`; 8 advisories `unresolved_v1` | B | fechamento pela página; 8 CVEs afetam a 3.5.9 (correção na 3.5.10): **achado** nas duas unidades. Na D46 da 22, 41 correções da linha 3.6 do Wolfi ficam sem prova: 39 pela trava de ordem por linha maior e 2 por regras da CNA que não se ordenam (`evidencia-d46-nodejs22.md` §2 e §3) |
 | `sqlite` | 3.54.1 | 3.54.1 | `www.sqlite.org/cves.html` | `unresolved_v1` | B | fechamento pela página (HTML, sem JSON assinado) |
 | `v8` | 12.4.254.21-node.57 | 13.6.233.17-node.63 | blog de vulnerabilidades do Node, `SECURITY.md`, `deps/v8/include` da tag | `unresolved_v1` | C | prova de fonte dos backports do Node; não há faixas semver por CVE |
-| `zlib` | 1.3.1-e00f703 | 1.3.2.1-motley-285e94b | CNA (produto `zlib`), `crc32.c` e `gzwrite.c` das duas cópias, correções upstream | `unresolved_v1`; CVE-2026-27171: `zlib_negative_length_signed_shift_v1` (22), `unresolved_v1` (24) | C | prova de fonte por correção e por cópia, no arquivo que a lista de build compila. As listas mudam por arquitetura só nos alvos SIMD (`zlib_adler32_simd` e `zlib_data_chunk_simd` em x64, `zlib_arm_crc32` em arm64); `crc32.c` e `gzwrite.c` estão no alvo comum `zlib` e no `v8_zlib`, nas duas. A prova por corpo de função continua por binário e arquitetura. A CVE-2026-27171 é **achado** (cópia do V8) nas duas unidades, e a CVE-2026-85091 na 24 (D46, `evidencia-d46-nodejs24.md`) |
+| `zlib` | 1.3.1-e00f703 | 1.3.2.1-motley-285e94b | CNA (produto `zlib`), `crc32.c` e `gzwrite.c` das duas cópias, correções upstream | `unresolved_v1`; CVE-2026-27171: `zlib_negative_length_signed_shift_v1` (22), `unresolved_v1` (24) | C | prova de fonte por correção e por cópia, no arquivo que a lista de build compila. As listas mudam por arquitetura só nos alvos SIMD (`zlib_adler32_simd` e `zlib_data_chunk_simd` em x64, `zlib_arm_crc32` em arm64); `crc32.c` e `gzwrite.c` estão no alvo comum `zlib` e no `v8_zlib`, nas duas. A prova por corpo de função continua por binário e arquitetura. A CVE-2026-27171 é **achado** (cópia do V8) nas duas unidades, e a CVE-2026-85091 na 24 (D46, `evidencia-d46-nodejs24.md`). Na D46 da 22, a CVE-2026-27171 é regressão nas **duas** cópias (nenhuma tem o guarda), e a CVE-2026-85091 fica sem prova (`evidencia-d46-nodejs22.md`) |
 
 ### 1.3 Critério conclusivo, por classe
 
