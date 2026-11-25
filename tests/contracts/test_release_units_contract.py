@@ -1,9 +1,11 @@
-"""V2 catalog.units must reproduce the V1 release-unit contract, plus the two Python -dev members.
+"""V2 catalog.units must reproduce the V1 release-unit contract, plus the two Python -dev members and the D11 units.
 
 Oracle fixtures recorded from ``release_units()`` @ 87e59b4 (see
 ``tests/fixtures/v1/release-units/PROVENANCE.json``). Since #122 the fixtures also carry
 python3-13-dev and python3-14-dev, which are not V1 data: they come from the owner's decision of
-2026-11-10 (point 3), and ``v2_divergence`` in PROVENANCE.json says what is still V1. The V2 domain
+2026-11-10 (point 3). Since D11 (#211) catalog.json also carries go1-27, nodejs26 and python3-15 with
+their -dev, from the owner's D11, not from V1. ``v2_divergence`` in PROVENANCE.json says what is still
+V1; test names that say nine or eighteen keep the IDs of the base. The V2 domain
 (``distroless_factory.catalog.units``) is delivered in parallel by CO-01. These
 tests skip ONLY while that module is genuinely absent (not yet integrated); a
 module that exists but fails to import is a defect and propagates as an error,
