@@ -9,6 +9,7 @@ Run from the repository root:
 """
 import contextlib
 import copy
+import hashlib
 import io
 import importlib.util
 import json
@@ -1024,6 +1025,13 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 conformance_tests: write s3:PutObject@P-9 has no declared owner'))
         self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])   # the real classes TS-2, TE-1w, TE-3 stay excused
 
+    def test_the_exempt_map_is_the_base_s_even_when_the_candidate_drops_the_key(self):
+        # The test of the first round that the rewrite by action had dropped (P3-4 of the review of 289).
+        matrix = mutant()
+        del matrix['rules']['destructive_exempt_actions']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])          # TS-2 and friends stay exempt by the base
+        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))   # with no base there is no exemption
+
     def test_production_and_hom_classes_stay_refused(self):
         for target in ('P-3', 'H-6'):
             matrix = mutant()
@@ -1067,12 +1075,18 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
 
 
 class ProtectedGateRules(unittest.TestCase):
-    """V-6 and ``rules.pull_request_target_allowed``: the one named pull_request_target file of the protected gate (D60 5)."""
+    """V-6 and ``rules.pull_request_target_allowed``: the one named pull_request_target file of the protected gate
+    (D60 5) is a name PLUS the SHA-256 of its exact content, both read from the base only."""
 
     GATE = ('name: gate\non:\n  pull_request_target:\n    branches: [develop]\npermissions:\n  contents: read\n'
             '  pull-requests: read\njobs:\n  gate:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n')
 
-    def tree(self, text=None, allowed=True, file='identity-gate.yml'):
+    @staticmethod
+    def digest(text):
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def tree(self, text=None, pinned=None, file='identity-gate.yml', pin=True):
+        """A candidate tree with the gate file ``text`` and a base that pins ``pinned`` (default: the clean GATE)."""
         matrix = mutant()
         matrix['functions'] = [dict(item) for item in matrix['functions']]
         matrix['workflows'] = [item for item in matrix['workflows'] if item['file'] != file]   # the matrix may already install it
@@ -1080,63 +1094,128 @@ class ProtectedGateRules(unittest.TestCase):
         matrix['workflows'].append({'file': file, 'function': 'identity_gate', 'triggers': ['pull_request_target'],
                                     'id_token': False, 'assumes_role': False})
         base = mutant()
-        if not allowed:
-            base['rules']['pull_request_target_allowed'] = []
-            matrix['rules']['pull_request_target_allowed'] = []
+        pins = {file: [self.digest(self.GATE if pinned is None else pinned)]} if pin else {}
+        base['rules']['pull_request_target_allowed'] = pins
+        matrix['rules']['pull_request_target_allowed'] = dict(pins)
         texts = dict(WORKFLOWS)
         texts[file] = self.GATE if text is None else text
         return matrix, base, texts
 
-    def test_the_named_file_passes_when_the_base_names_it(self):
+    def found(self, text, pinned=None):
+        matrix, base, texts = self.tree(text, pinned=pinned)
+        return ipc.verify(matrix, base, texts)
+
+    def test_the_named_file_with_the_pinned_content_passes(self):
         matrix, base, texts = self.tree()
         self.assertEqual(ipc.verify(matrix, base, texts), [])
 
     def test_without_the_name_in_the_base_it_is_refused(self):
-        matrix, base, texts = self.tree(allowed=False)
+        matrix, base, texts = self.tree(pin=False)
         found = ipc.verify(matrix, base, texts)
         self.assertTrue(messages(found, 'V-6 identity-gate.yml: uses pull_request_target'))
         self.assertTrue(messages(found, 'V-6 identity-gate.yml: the matrix declares pull_request_target outside'))
 
-    def test_a_candidate_that_names_its_own_file_is_refused_by_v10_and_the_base_applies(self):
-        matrix, base, texts = self.tree()
-        base['rules']['pull_request_target_allowed'] = []
-        found = ipc.verify(matrix, base, texts)
-        self.assertTrue(messages(found, "V-10 rules.pull_request_target_allowed: candidate adds ['identity-gate.yml']"))
-        self.assertTrue(messages(found, 'V-6 identity-gate.yml: uses pull_request_target'))
+    def test_any_other_content_of_the_pinned_name_is_refused_even_the_forms_a_list_of_texts_missed(self):
+        # P2 of the second review of 289: contents write, the merge commit of the PR, a cache by key, secrets by index,
+        # the head by index, a different case of the owner of an action, and a step that runs a script of the repo.
+        changes = ('  contents: read\n', '  contents: write\n'), \
+                  ('    steps:\n', '    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n'
+                                    '        with:\n          ref: ${{ github.event.pull_request.merge_commit_sha }}\n'), \
+                  ('    steps:\n', '    steps:\n      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n'
+                                    '        with:\n          cache: pip\n'), \
+                  ('      - run: echo ok\n', "      - run: echo ${{ secrets['X'] }}\n"), \
+                  ('      - run: echo ok\n', '      - run: echo ${{ toJSON(secrets) }}\n'), \
+                  ('      - run: echo ok\n', "      - run: echo ${{ github['event']['pull_request']['head']['sha'] }}\n"), \
+                  ('      - run: echo ok\n', '      - uses: Actions/Cache@3d3c42e5aac5ba805825da76410c181273ba90b1\n'), \
+                  ('      - run: echo ok\n', '      - run: python3 pipeline/scripts/anything.py\n'), \
+                  ('      - run: echo ok\n', '      - run: echo ok\n      # a comment is content too\n'), \
+                  ('runs-on: ubuntu-24.04', 'runs-on: self-hosted'), \
+                  ('name: gate\n', 'name: gate\nenv:\n  PYTHONPATH: x\n'), \
+                  ('echo ok\n', 'echo ok\n\n')
+        for old, new in changes:
+            self.assertEqual(self.GATE.count(old), 1, old)
+            found = self.found(self.GATE.replace(old, new))
+            self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'), (old, new))
 
-    def test_another_file_with_pull_request_target_is_refused_even_when_the_gate_is_allowed(self):
+    def test_the_pin_is_of_bytes_not_of_text_a_changed_line_ending_is_another_content(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / 'a.yml').write_bytes(self.GATE.replace('\n', '\r\n').encode())
+            text = ipc._read_workflows(scratch)['a.yml']
+            self.assertIn('\r\n', text)
+            self.assertNotEqual(self.digest(text), self.digest(self.GATE))
+        self.assertTrue(messages(self.found(self.GATE.replace('\n', '\r\n')), 'V-6 identity-gate.yml: the content'))
+
+    def test_a_candidate_that_pins_its_own_content_changes_nothing_the_base_applies(self):
+        # The inert first step: a candidate that adds a name or a digest to the key is not judged by it.
+        evil = self.GATE.replace('  contents: read\n', '  contents: write\n')
+        matrix, base, texts = self.tree(evil, pinned=self.GATE)
+        matrix['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(self.GATE), self.digest(evil)],
+                                                         'other.yml': ['0' * 64]}
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'))
+        self.assertEqual(messages(found, 'V-10 rules.pull_request_target_allowed'), [])       # not a violation: it is inert
+        notes = ipc.inert_additions(matrix['rules'], ipc.effective_rules(matrix['rules'], base['rules'], base))
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any('identity-gate.yml' in item and self.digest(evil) in item for item in notes))
+        self.assertTrue(any('other.yml' in item and 'the name' in item for item in notes))
+
+    def test_changing_the_gate_takes_two_prs_the_first_adds_a_digest_and_changes_no_file(self):
+        new = self.GATE.replace('echo ok', 'echo changed')
+        matrix, base, texts = self.tree()                                  # PR 1: the file is the old one, the key lists both
+        matrix['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(self.GATE), self.digest(new)]}
+        self.assertEqual(ipc.verify(matrix, base, texts), [])
+        base['rules']['pull_request_target_allowed'] = matrix['rules']['pull_request_target_allowed']   # PR 1 landed
+        matrix2, base2, texts2 = self.tree(new)                            # PR 2: the new content, the key drops the old digest
+        matrix2['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(new)]}
+        base2['rules']['pull_request_target_allowed'] = base['rules']['pull_request_target_allowed']
+        self.assertEqual(ipc.verify(matrix2, base2, texts2), [])
+        matrix3, base3, texts3 = self.tree(new)                            # the new content in one PR with the old base
+        self.assertTrue(messages(ipc.verify(matrix3, base3, texts3), 'V-6 identity-gate.yml: the content'))
+
+    def test_a_bare_list_of_names_pins_nothing(self):
+        matrix, base, texts = self.tree()
+        base['rules']['pull_request_target_allowed'] = ['identity-gate.yml']
+        matrix['rules']['pull_request_target_allowed'] = ['identity-gate.yml']
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'))
+        self.assertEqual(ipc.effective_rules(matrix['rules'], base['rules'])['pull_request_target_allowed'], {'identity-gate.yml': []})
+
+    def test_another_file_with_pull_request_target_is_refused_even_when_the_gate_is_pinned(self):
         matrix, base, texts = self.tree()
         texts['other.yml'] = self.GATE
-        found = ipc.verify(matrix, base, texts)
-        self.assertTrue(messages(found, 'V-6 other.yml: uses pull_request_target'))
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 other.yml: uses pull_request_target'))
 
     def test_the_gate_runs_only_by_pull_request_target(self):
-        matrix, base, texts = self.tree(self.GATE.replace('on:\n  pull_request_target:\n    branches: [develop]\n',
-                                                          'on:\n  pull_request_target:\n  pull_request:\n  workflow_dispatch:\n'))
+        text = self.GATE.replace('on:\n  pull_request_target:\n    branches: [develop]\n',
+                                 'on:\n  pull_request_target:\n  pull_request:\n  workflow_dispatch:\n')
+        matrix, base, texts = self.tree(text, pinned=text)
         matrix['workflows'][-1]['triggers'] = ['pull_request', 'pull_request_target', 'workflow_dispatch']
         self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate runs only by'))
 
-    def test_the_gate_has_no_token_and_no_role(self):
+    def test_the_gate_has_no_token_and_no_role_even_when_the_content_is_pinned(self):
         for extra in ('  id-token: write\n', '  contents: read\n  id-token: write\n'):
-            matrix, base, texts = self.tree(self.GATE.replace('  pull-requests: read\n', extra))
+            text = self.GATE.replace('  pull-requests: read\n', extra)
+            matrix, base, texts = self.tree(text, pinned=text)
             matrix['workflows'][-1]['id_token'] = True
             self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate has no id-token'), extra)
 
-    def test_the_gate_may_not_use_a_secret_a_cache_or_the_head_of_the_pr(self):
+    def test_on_top_of_the_pin_the_gate_may_not_use_a_secret_a_cache_or_the_head_of_the_pr(self):
         for line, what in (('      - run: echo ${{ secrets.TOKEN }}\n', 'a secret'),
                            ('      - uses: actions/cache@v4\n', 'a cache'),
                            ('      - run: echo ${{ github.head_ref }}\n', 'the head ref of the PR'),
                            ('      - run: echo ${{ github.event.pull_request.head.sha }}\n', 'the head of the PR'),
                            ('      - run: git fetch origin refs/pull/1/head\n', 'a pull request ref')):
-            matrix, base, texts = self.tree(self.GATE + line)
+            text = self.GATE + line
+            matrix, base, texts = self.tree(text, pinned=text)
             self.assertTrue(messages(ipc.verify(matrix, base, texts), f'V-6 identity-gate.yml: the protected gate may not use {what}'), line)
 
-    def test_a_comment_that_names_the_forbidden_things_is_not_a_use(self):
-        matrix, base, texts = self.tree(self.GATE + '      # secrets.X and actions/cache and github.head_ref\n')
+    def test_a_comment_that_names_the_forbidden_things_is_not_a_use_when_the_content_is_pinned(self):
+        text = self.GATE + '      # secrets.X and actions/cache and github.head_ref\n'
+        matrix, base, texts = self.tree(text, pinned=text)
         self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])
 
     def test_pull_request_target_without_a_workflow_on_disk_but_in_the_matrix(self):
-        matrix, base, texts = self.tree(allowed=False)
+        matrix, base, texts = self.tree(pin=False)
         del texts['identity-gate.yml']
         self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the matrix declares pull_request_target'))
 
@@ -1166,11 +1245,18 @@ class BaseMatrixOption(unittest.TestCase):
             self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 2)
 
     def test_base_ref_and_base_matrix_are_exclusive(self):
+        # With a ref that EXISTS: without the exclusivity the check would run and pass (exit 0), so exit 2 proves it.
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / 'pr'
             self.tree(root, MATRIX)
+            git = ['git', '-C', str(root), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
+            subprocess.run(['git', 'init', '-q', str(root)], check=True, capture_output=True)
+            subprocess.run(git + ['add', '.'], check=True, capture_output=True)
+            subprocess.run(git + ['commit', '-q', '-m', 'base'], check=True, capture_output=True)
             (Path(scratch) / 'b.json').write_text(json.dumps(MATRIX), encoding='utf-8')
-            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'x', '--base-matrix', str(Path(scratch) / 'b.json')]), 2)
+            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'HEAD']), 0)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'b.json')]), 0)
+            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'HEAD', '--base-matrix', str(Path(scratch) / 'b.json')]), 2)
 
     def test_the_pr_tree_is_not_a_git_repository_and_the_check_does_not_need_one(self):
         with tempfile.TemporaryDirectory() as scratch:
