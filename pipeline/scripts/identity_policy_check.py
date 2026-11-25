@@ -3,8 +3,8 @@
 The Factory has ONE OIDC role. This check proves, from the matrix and the workflow files only
 (no AWS, no network), what that role allows and what each function of the cycle requires:
 
-  V-1  the role grants no wildcard action, no forbidden service or action, and the production
-       classes carry none of the destructive actions;
+  V-1  the role grants no wildcard action, no forbidden service or action, and no class but the test
+       classes (TS-*, TE-*) carries a destructive action;
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
@@ -18,15 +18,26 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
        workflows apart, the risk R-ISOL is declared with compensating controls;
   V-8  the HOM functions carry no class and are marked pending (RG-4: no HOM ARN in the DEV role);
   V-9  the S3 records read line exists, is read-only and uses only read actions (consumed by #237);
-       the actions it needs and the role does not grant (``not_granted``) are each named by a gap.
+       the actions it needs and the role does not grant (``not_granted``) are each named by a gap;
+  V-10 the rules of the change are not weaker than the rules of the base (``--base-ref``);
+  V-11 the binding of workflows to the matrix is closed both ways: every function that needs the role
+       has a workflow that assumes it or a declared carrier (``carried_by``) that covers its needs, no
+       function without needs has a workflow that assumes the role, and a local action (``./`` path,
+       ``.github/actions``) cannot assume the role out of sight of the workflow scan;
+  V-12 the HOM role block (D57: one role per account, external to the IaC): its classes belong to HOM, a
+       DEV function never needs a HOM class, a HOM function only reads DEV, planned HOM needs are checked
+       like needs, and while the role is ``NAO_PROVISIONADA`` the planned workflows are not installed.
 
 Isolation by code verification alone is NOT a guarantee while the same role allows the
 operation: the report lists, per function, the actions the role grants beyond what it needs
 (``excess``). That list is information, not a failure; it is the size of R-ISOL.
 
-The rules (forbidden sets, write prefixes, exclusive writes, untrusted triggers) are read from
-the BASE ref (``--base-ref``), never from the change under review: ``compare_rules`` fails when a
-candidate removes a forbidden item or widens an exclusive-write owner list.
+The rules (forbidden sets, write prefixes, exclusive writes, untrusted triggers) are judged against the
+BASE ref (``--base-ref``), never trusted from the change under review: ``compare_rules`` (V-10) fails when a
+candidate removes a forbidden item or widens an exclusive-write owner list. The rules applied are the base's
+rules plus what the candidate ADDS to the restrictive lists; the owners of the writes (``exclusive_writes``)
+are the base's only, so a write key declared only by the change is refused (V-4) until a change that adds the
+key and no use of it has landed. The result is never looser than the verifier of the base.
 
 Guarantee limits: the check reads text. It does not read the live IAM inline policy, does not
 exercise an assumption and does not parse YAML (a line scan finds triggers, ``id-token`` and the
@@ -38,8 +49,26 @@ assumption; ``uses: ./.github/workflows/...`` in a workflow declared without the
 but what a reused workflow does in a workflow declared WITH the role is not followed.
 Run it from the BASE checkout against the candidate tree for the stronger reading.
 
+Reconciliation with the effective permissions (``--observations FILE``): the role policy is external to the
+IaC and the verifier never reads it. A read-only hosted workflow that calls each read action with the role
+records ALLOWED, DENIED or ERROR per action and class; ``reconcile_effective`` compares that file with the
+matrix (E-1 to E-4). Write actions are not probed: their proof is a real run of the owning workflow.
+
+In CI the verifier that judges a PR is the one of the BASE commit, run on the PR tree with ``--base-ref``
+(a step of ci.yml; tests in build_tests/test_identity_ci_trusted_step.py). What that step judges is the
+MATRIX, its rules and the WORKFLOWS of the PR. It does NOT judge the CODE of this verifier: a change only in
+this file passes the step with 0 violations, and nothing but the review and the suite of the PR itself reads it.
+Three consequences, all by design of this cut: (1) a PR that only loosens this code is not refused, and the next
+PR, judged by the loosened code on the new base, can then pass a weakening (a chain of two PRs); (2) the first
+step of the two-PR path to a new write key (the key and its owners, with no use) is inert for the verifier and only
+the review sees it; (3) widening the owner of an EXISTING key has no path without editing this file (V-10 refuses
+it in the matrix). It also does not stop a PR from removing the step (GitHub runs the ci.yml of the PR). The
+closure of both is the protected gate of D60 5 (a delivery of its own, not implemented here): code run only from the
+protected base, and the identity tests of the base run against the verifier of the PR.
+
 Use:
     python identity_policy_check.py --repo-root . [--base-ref develop] [--workflows-dir DIR]
+                                    [--observations FILE]
 Exit code: 0 with no violation, 1 with at least one, 2 when an input cannot be read.
 """
 import argparse
@@ -55,6 +84,11 @@ import sys
 MATRIX = 'pipeline/identity/matriz-identidades-autonomia.json'
 WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
+# The only classes that may carry a destructive action (forbidden_in_production) are the conformance test classes
+# of CL-10 4.8 that ``rules.destructive_exempt_classes`` names, and only ``conformance_tests`` may use them. The name
+# pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
+TEST_CLASS = re.compile(r'^T[SE]-')
+EXEMPT_USER = 'conformance_tests'
 
 
 class InputError(Exception):
@@ -66,56 +100,115 @@ def is_write(action, prefixes):
     return any(name.startswith(prefix) for prefix in prefixes)
 
 
+_HEX64 = re.compile(r'[0-9a-f]{64}')
+
+
+def hom_provisioned(matrix):
+    """True only when the HOM role is READ_BACK **and** the block carries a verifiable reference to the record of
+    that read-back (a comment id and the SHA-256 of the canonical trust and inline, CL-10 4.10). The status alone
+    is a declaration of the change under review, not proof."""
+    block = matrix.get('role_hom')
+    if not isinstance(block, dict) or block.get('status') != 'READ_BACK':
+        return False
+    proof = block.get('read_back')
+    return (isinstance(proof, dict) and type(proof.get('issue_comment')) is int and proof['issue_comment'] >= 1_000_000
+            and all(isinstance(proof.get(key), str) and _HEX64.fullmatch(proof[key])
+                    for key in ('policy_sha256', 'trust_sha256')))
+
+
+def _roles(matrix):
+    """The roles of the matrix: the DEV role and, since D57, the HOM block (one role per account)."""
+    roles = [matrix['role']]
+    if isinstance(matrix.get('role_hom'), dict):
+        roles.append(matrix['role_hom'])
+    return roles
+
+
 def _classes(matrix):
-    return {item['id']: item for item in matrix['role']['classes']}
+    return {item['id']: item for role in _roles(matrix) for item in role['classes']}
+
+
+def _class_env(matrix):
+    """Class id -> the environment of the role that holds it (the class ``env`` is checked against it)."""
+    return {item['id']: role.get('environment', 'DEV') for role in _roles(matrix) for item in role['classes']}
 
 
 def check_role(matrix, rules):
-    """V-1."""
+    """V-1 for every role of the matrix; V-8 and V-12: a class belongs to the environment of its role."""
     findings = []
     production = set(rules['production_classes'])
-    for item in matrix['role']['classes']:
-        for action in item['actions']:
-            if '*' in action or ':' not in action:
-                findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
-            elif action.split(':', 1)[0] in rules['forbidden_services']:
-                findings.append(f"V-1 {item['id']}: forbidden service in {action}")
-            if action in rules['forbidden_actions']:
-                findings.append(f"V-1 {item['id']}: forbidden action {action}")
-            if item['id'] in production and action in rules['forbidden_in_production']:
-                findings.append(f"V-1 {item['id']}: destructive action {action} in a production class")
-    for item in matrix['role']['classes']:
-        if item['id'] in production and item.get('env', 'DEV') == HOM:
-            findings.append(f"V-8 {item['id']}: HOM class in the DEV role")
-    if matrix['role'].get('count') != 1:
-        findings.append('V-1 the matrix must declare exactly one role')
+    seen = set()
+    for role in _roles(matrix):
+        role_env = role.get('environment', 'DEV')
+        for item in role['classes']:
+            if item['id'] in seen:
+                findings.append(f"V-12 {item['id']}: class id declared twice")
+            seen.add(item['id'])
+            for action in item['actions']:
+                if '*' in action or ':' not in action:
+                    findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
+                elif action.split(':', 1)[0] in rules['forbidden_services']:
+                    findings.append(f"V-1 {item['id']}: forbidden service in {action}")
+                if action in rules['forbidden_actions']:
+                    findings.append(f"V-1 {item['id']}: forbidden action {action}")
+                if action in rules['forbidden_in_production'] and (
+                        item['id'] in production or item['id'] not in set(rules.get('destructive_exempt_classes') or [])):
+                    findings.append(f"V-1 {item['id']}: destructive action {action} in a class that is not an exempt test class")
+            if item.get('env', role_env) != role_env:
+                if role_env == 'DEV':
+                    findings.append(f"V-8 {item['id']}: HOM class in the DEV role")
+                else:
+                    findings.append(f"V-12 {item['id']}: class of environment {item.get('env')} in the {role_env} role")
+        if role.get('count') != 1:
+            findings.append('V-1 the matrix must declare exactly one role'
+                            + ('' if role_env == 'DEV' else f' per account ({role_env})'))
     return findings
+
+
+def _needs_declared(function):
+    """The needs of a function and, for a HOM function whose workflow is not installed, its planned needs."""
+    yield function['needs']
+    if function.get('planned_needs'):
+        yield function['planned_needs']
 
 
 def check_functions(matrix, rules):
-    """V-2, V-3, V-4."""
+    """V-2, V-3, V-4; V-12 for the isolation between environments."""
     findings = []
     classes = _classes(matrix)
+    class_env = _class_env(matrix)
     prefixes = rules['write_action_prefixes']
     for function in matrix['functions']:
-        for class_id, actions in function['needs'].items():
-            granted = classes.get(class_id)
-            if granted is None:
-                findings.append(f"V-3 {function['id']}: unknown class {class_id}")
-                continue
-            for action in actions:
-                if action not in granted['actions']:
-                    findings.append(f"V-3 {function['id']}: {action} is not granted by {class_id}")
-                if function['read_only'] and is_write(action, prefixes):
-                    findings.append(f"V-2 {function['id']}: read-only function requires write {action}")
-                key = f'{action}@{class_id}'
-                owners = rules['exclusive_writes'].get(key)
-                if owners is not None and function['id'] not in owners:
-                    findings.append(f"V-4 {function['id']}: aggregates {key}, owned by {owners}")
-                if owners is None and is_write(action, prefixes) and function['id'] not in (
-                        'conformance_tests',):
-                    findings.append(f"V-4 {function['id']}: write {key} has no declared owner")
+        for needs in _needs_declared(function):
+            for class_id, actions in needs.items():
+                granted = classes.get(class_id)
+                if granted is None:
+                    findings.append(f"V-3 {function['id']}: unknown class {class_id}")
+                    continue
+                for action in actions:
+                    if action not in granted['actions']:
+                        findings.append(f"V-3 {function['id']}: {action} is not granted by {class_id}")
+                    if function['read_only'] and is_write(action, prefixes):
+                        findings.append(f"V-2 {function['id']}: read-only function requires write {action}")
+                    if function['env'] == 'DEV' and class_env[class_id] == HOM:
+                        findings.append(f"V-12 {function['id']}: DEV function needs the HOM class {class_id}")
+                    if function['env'] == HOM and class_env[class_id] != HOM and is_write(action, prefixes):
+                        findings.append(f"V-12 {function['id']}: HOM function writes {action}@{class_id} in another environment")
+                    if class_id in set(rules.get('destructive_exempt_classes') or []) and function['id'] != EXEMPT_USER:
+                        findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
+                                        f"which only {EXEMPT_USER} may use")
+                    key = f'{action}@{class_id}'
+                    owners = rules['exclusive_writes'].get(key)
+                    if owners is not None and function['id'] not in owners:
+                        findings.append(f"V-4 {function['id']}: aggregates {key}, owned by {owners}")
+                    if owners is None and is_write(action, prefixes) and function['id'] not in (
+                            'conformance_tests',):
+                        findings.append(f"V-4 {function['id']}: write {key} has no declared owner")
     return findings
+
+
+ROLE_ASSUMPTION = re.compile(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS_WEB_IDENTITY_TOKEN_FILE'
+                             r'|configure-aws-credentials|assume-role-with-web-identity', re.I)
 
 
 def scan_workflow(text):
@@ -171,8 +264,7 @@ def scan_workflow(text):
             id_token = True
         elif re.match(r"""^\s*['"]?permissions['"]?\s*:\s*(#.*)?$""", line):
             pending = ('permissions', indent)
-        if re.search(r'role-to-assume|OPERATOR_ROLE_ARN|AWS_ROLE_ARN|AWS_WEB_IDENTITY_TOKEN_FILE'
-                     r'|configure-aws-credentials|assume-role-with-web-identity', line, re.I):
+        if ROLE_ASSUMPTION.search(line):
             assumes = True
         if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
             reuses = True
@@ -236,24 +328,30 @@ def check_workflows(matrix, rules, workflow_texts):
 
 
 def check_trust(matrix):
-    """V-7."""
+    """V-7, for every role of the matrix."""
     findings = []
-    trust = matrix['role']['trust']
-    if trust.get('actions') != ['sts:AssumeRoleWithWebIdentity']:
-        findings.append('V-7 T-R1: only sts:AssumeRoleWithWebIdentity is allowed')
-    if trust.get('federated_providers') != 1:
-        findings.append('V-7 T-R2: exactly one federated provider')
-    if trust.get('audience_exact') is not True:
-        findings.append('V-7 T-R3: audience must be exact')
-    if trust.get('subject_immutable_ids') is not True:
-        findings.append('V-7 T-R4: subject must carry the immutable owner and repository IDs')
-    if trust.get('subject_wildcard_count') != 1 or trust.get('subject_wildcards_after') != 'refs/heads/':
-        findings.append('V-7 T-R4: one wildcard, only after refs/heads/')
-    if trust.get('session_name_is_control') is not False:
-        findings.append('V-7 T-R5: the session name is not a control')
-    tells_apart = trust.get('distinguishes_workflow') or trust.get('distinguishes_environment')
     risks = {item['id']: item for item in matrix.get('risks', [])}
     controls = {item['id'] for item in matrix.get('controls', [])}
+    for role in _roles(matrix):
+        role_env = role.get('environment', 'DEV')
+        label = '' if role_env == 'DEV' else f' ({role_env})'
+        trust = role['trust']
+        if trust.get('actions') != ['sts:AssumeRoleWithWebIdentity']:
+            findings.append(f'V-7 T-R1{label}: only sts:AssumeRoleWithWebIdentity is allowed')
+        if trust.get('federated_providers') != 1:
+            findings.append(f'V-7 T-R2{label}: exactly one federated provider')
+        if trust.get('audience_exact') is not True:
+            findings.append(f'V-7 T-R3{label}: audience must be exact')
+        if trust.get('subject_immutable_ids') is not True:
+            findings.append(f'V-7 T-R4{label}: subject must carry the immutable owner and repository IDs')
+        count = trust.get('subject_wildcard_count')
+        pinned = role_env != 'DEV' and type(count) is int and count == 0  # a fixed ref is stricter than the prefix
+        if not pinned and (type(count) is not int or count != 1 or trust.get('subject_wildcards_after') != 'refs/heads/'):
+            findings.append(f'V-7 T-R4{label}: one wildcard, only after refs/heads/')
+        if trust.get('session_name_is_control') is not False:
+            findings.append(f'V-7 T-R5{label}: the session name is not a control')
+    tells_apart = all(role['trust'].get('distinguishes_workflow') or role['trust'].get('distinguishes_environment')
+                      for role in _roles(matrix))
     if not tells_apart:
         risk = risks.get('R-ISOL')
         if risk is None:
@@ -266,8 +364,9 @@ def check_trust(matrix):
 def check_hom_and_s3(matrix, rules):
     """V-8 and V-9."""
     findings = []
+    provisioned = hom_provisioned(matrix)
     for function in matrix['functions']:
-        if function['env'] == HOM:
+        if function['env'] == HOM and not provisioned:
             if function['needs'] or function['workflows']:
                 findings.append(f'V-8 {function["id"]}: HOM function with needs or workflow')
             if 'PENDENTE' not in function['status']:
@@ -301,17 +400,168 @@ def check_hom_and_s3(matrix, rules):
     return findings
 
 
+def check_hom_block(matrix, workflow_texts):
+    """V-12: the HOM role block of D57 and the HOM functions that plan a workflow not yet installed."""
+    block = matrix.get('role_hom')
+    if not isinstance(block, dict):
+        return ['V-12 the matrix must declare the HOM role block (D57: one role per account)']
+    findings = []
+    if block.get('environment') != HOM:
+        findings.append('V-12 the HOM role block must declare environment HOM')
+    if block.get('external_to_iac') is not True:
+        findings.append('V-12 the HOM role is external to the IaC (D57) and the block must say so')
+    status = block.get('status')
+    if status not in ('NAO_PROVISIONADA', 'READ_BACK'):
+        findings.append(f'V-12 the HOM role status {status!r} is neither NAO_PROVISIONADA nor READ_BACK')
+    if status == 'READ_BACK' and not hom_provisioned(matrix):
+        findings.append('V-12 the HOM role is declared READ_BACK without a verifiable reference to the record of the '
+                        'read-back (read_back.issue_comment, policy_sha256, trust_sha256): declared, not proved')
+    provisioned = hom_provisioned(matrix)
+    installed = {item['file'] for item in matrix['workflows']}
+    on_disk = set(workflow_texts or ())
+    seen = set()
+    for function in matrix['functions']:
+        planned = function.get('planned_workflows', [])
+        if (planned or function.get('planned_needs')) and (function['env'] != HOM or provisioned):
+            reason = 'only HOM functions plan' if function['env'] != HOM else 'a provisioned role moves the plan into needs and workflows'
+            findings.append(f'V-12 {function["id"]}: planned needs or workflows not allowed ({reason})')
+        for entry in planned:
+            name = entry['file']
+            if name in seen:
+                findings.append(f'V-12 {name}: planned twice')
+            seen.add(name)
+            if name in installed:
+                findings.append(f'V-12 {name}: planned and also installed in the matrix')
+            if not provisioned and name in on_disk:
+                findings.append(f'V-12 {name}: installed in the workflows folder before the HOM role was read back')
+            if entry.get('installed') is not False:
+                findings.append(f'V-12 {name}: a planned workflow must be marked installed false')
+            if sorted(entry.get('triggers', [])) != ['workflow_dispatch']:
+                findings.append(f'V-12 {name}: a planned privileged workflow runs only by workflow_dispatch')
+    return findings
+
+
+def scan_local_reuse(text):
+    """True when a workflow uses a local action (a ``./`` path other than a reusable workflow)."""
+    for line in text.splitlines():
+        if line.lstrip().startswith('#'):
+            continue
+        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?\./(?!\.github/workflows/)""", line):
+            return True
+    return False
+
+
+def check_binding(matrix, workflow_texts, local_actions):
+    """V-11: the binding between functions, workflows and the role is closed in both directions."""
+    findings = []
+    declared = {item['file']: item for item in matrix['workflows']}
+    functions = {item['id']: item for item in matrix['functions']}
+    for function in matrix['functions']:
+        needs = function['needs']
+        carried = function.get('carried_by', [])
+        own = [declared[name] for name in function['workflows'] if name in declared]
+        if needs:
+            if not function['workflows'] and not carried and not function.get('consumed_by'):
+                findings.append(f'V-11 {function["id"]}: needs the role and has no workflow, carrier or consumer')
+            if function['workflows'] and not any(item['assumes_role'] for item in own):
+                findings.append(f'V-11 {function["id"]}: needs the role but none of its workflows assumes it')
+            for name in carried:
+                carrier = declared.get(name)
+                if carrier is None or not carrier['assumes_role']:
+                    findings.append(f'V-11 {function["id"]}: carrier {name} is not a workflow that assumes the role')
+                    continue
+                covered = functions[carrier['function']]['needs'] if carrier['function'] in functions else {}
+                for class_id, actions in needs.items():
+                    for action in sorted(set(actions) - set(covered.get(class_id, []))):
+                        findings.append(f'V-11 {function["id"]}: carrier {name} does not cover {action}@{class_id}')
+        elif carried:
+            findings.append(f'V-11 {function["id"]}: carried_by on a function that needs nothing')
+    for name, text in sorted((workflow_texts or {}).items()):
+        entry = declared.get(name)
+        if scan_local_reuse(text) and not (entry and entry['assumes_role']):
+            findings.append(f'V-11 {name}: uses a local action, which may assume the role, and the matrix says it does not')
+    for name, text in sorted((local_actions or {}).items()):
+        if ROLE_ASSUMPTION.search(text):
+            findings.append(f'V-11 {name}: a local action assumes the role out of sight of the workflow scan')
+    return findings
+
+
 def excess(matrix):
     """What the role grants beyond what each function needs: the size of R-ISOL (information)."""
     classes = _classes(matrix)
-    granted = {f'{action}@{item["id"]}' for item in classes.values() for action in item['actions']}
+    class_env = _class_env(matrix)
     out = {}
     for function in matrix['functions']:
         if not function['needs']:
             continue
+        used = {class_env[class_id] for class_id in function['needs'] if class_id in class_env}
+        granted = {f'{action}@{item["id"]}' for item in classes.values() if class_env[item['id']] in used
+                   for action in item['actions']}
         needed = {f'{action}@{class_id}' for class_id, actions in function['needs'].items() for action in actions}
         out[function['id']] = sorted(granted - needed)
     return out
+
+
+def reconcile_effective(matrix, document):
+    """E-1 to E-5: compare the matrix with what a read-only hosted probe observed with the role.
+
+    ``document`` is ``{"schema": "identity-effective-observations/v1", "role_environment": "DEV",
+    "scope": "full" | ["action@class", ...], "observations": [{"action": ..., "class": ..., "result":
+    "ALLOWED" | "DENIED" | "ERROR"}]}``. An empty document, a document without scope, an unknown scope key or
+    a result that is none of the three is an input error. ERROR is inconclusive and never counts as a pass;
+    contradictory observations of one action are inconclusive; an action in scope that was not observed is E-5
+    (scope "full" is every read action the role grants and every action a gap declares absent). Write actions are
+    not probed. Exit 0 therefore means: the claimed scope was observed and agrees with the matrix."""
+    if not isinstance(document, dict) or document.get('schema') != 'identity-effective-observations/v1':
+        raise InputError('observations: schema must be identity-effective-observations/v1')
+    environment = document.get('role_environment')
+    roles = {role.get('environment', 'DEV'): role for role in _roles(matrix)}
+    if environment not in roles:
+        raise InputError(f'observations: no role for environment {environment!r}')
+    rows = document.get('observations')
+    if not isinstance(rows, list) or not rows or not all(isinstance(item, dict) for item in rows):
+        raise InputError('observations: the list of observations is missing or empty')
+    classes = {item['id']: item for item in roles[environment]['classes']}
+    absent = {key for gap in matrix.get('gaps', []) if gap.get('env', 'DEV') == environment
+              for key in gap.get('missing_actions', [])}
+    prefixes = matrix['rules']['write_action_prefixes']
+    known = {f'{action}@{item["id"]}' for item in classes.values() for action in item['actions']} | absent
+    scope = document.get('scope')
+    if scope == 'full':
+        required = {key for key in known if not is_write(key.split('@', 1)[0], prefixes)}
+    elif isinstance(scope, list) and scope and all(isinstance(key, str) for key in scope):
+        required = set(scope)
+        if required - known:
+            raise InputError(f'observations: scope names keys the matrix does not know: {sorted(required - known)}')
+    else:
+        raise InputError('observations: scope must be "full" or a non-empty list of action@class keys')
+    results = {}
+    for item in rows:
+        action, class_id, result = item.get('action'), item.get('class'), item.get('result')
+        if result not in ('ALLOWED', 'DENIED', 'ERROR'):
+            raise InputError(f'observations: result of {action}@{class_id} is {result!r}')
+        results.setdefault(f'{action}@{class_id}', set()).add(result)
+    findings = []
+    for key in sorted(results):
+        action, _, class_id = key.partition('@')
+        seen = results[key]
+        if len(seen) > 1:
+            findings.append(f'E-4 {key}: contradictory observations {sorted(seen)}, inconclusive')
+            continue
+        result = next(iter(seen))
+        if result == 'ERROR':
+            findings.append(f'E-4 {key}: inconclusive observation (ERROR is never a pass)')
+        elif key in absent and result == 'ALLOWED':
+            findings.append(f'E-2 {key}: declared absent by a gap but observed ALLOWED; update the matrix')
+        elif key in absent:
+            continue  # absence confirmed
+        elif action in classes.get(class_id, {}).get('actions', []):
+            if result == 'DENIED':
+                findings.append(f'E-1 {key}: the matrix grants it but the role was DENIED')
+        elif result == 'ALLOWED':
+            findings.append(f'E-3 {key}: observed ALLOWED but the matrix does not grant it')
+    findings += [f'E-5 {key}: in the claimed scope and not observed' for key in sorted(required - set(results))]
+    return findings, sorted(known - set(results))
 
 
 def compare_rules(candidate, base):
@@ -331,17 +581,52 @@ def compare_rules(candidate, base):
     return findings
 
 
-def verify(matrix, base_matrix=None, workflow_texts=None):
-    """Run every check. Rules come from ``base_matrix`` when given, else from the matrix itself."""
-    rules = (base_matrix or matrix)['rules']
+def _derived_exempt(base_matrix):
+    """The exempt classes of a base that predates ``destructive_exempt_classes``: its test classes that carry a
+    destructive action, by the name pattern. Used only to read the base; a change never chooses its own."""
+    if base_matrix is None:
+        return []
+    destructive = set(base_matrix['rules'].get('forbidden_in_production', []))
+    return sorted(item['id'] for role in _roles(base_matrix) for item in role['classes']
+                  if TEST_CLASS.match(item['id']) and destructive & set(item['actions']))
+
+
+def effective_rules(candidate, base, base_matrix=None):
+    """The rules the candidate is judged by: the base's, plus what the candidate adds to the restrictive lists.
+
+    ``exclusive_writes`` and ``destructive_exempt_classes`` are the base's only (both widen what is allowed): the
+    owner of a write that the base does not know, or an exemption the base does not give, is not taken from the
+    change that introduces it, so the write is refused (V-4) and the class is refused (V-1) until the key has landed
+    in a change that does not use it. The result is never looser than the base."""
+    rules = {key: value for key, value in base.items()}
+    for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                'untrusted_triggers', 'production_classes'):
+        rules[key] = sorted(set(base.get(key, [])) | set(candidate.get(key, [])))
+    rules['destructive_exempt_classes'] = sorted(
+        base['destructive_exempt_classes'] if 'destructive_exempt_classes' in base else _derived_exempt(base_matrix))
+    return rules
+
+
+def verify(matrix, base_matrix=None, workflow_texts=None, local_actions=None):
+    """Run every check.
+
+    Without ``base_matrix`` the rules are the matrix's own (development only). With it, the candidate's rules are
+    compared with the base (V-10) and the rules applied are ``effective_rules``: never looser than the base's."""
     findings = []
+    rules = matrix['rules']
     if base_matrix is not None:
         findings += compare_rules(matrix['rules'], base_matrix['rules'])
+        rules = effective_rules(matrix['rules'], base_matrix['rules'], base_matrix)
+        widened = set(matrix['rules'].get('destructive_exempt_classes') or []) - set(rules['destructive_exempt_classes'])
+        if widened:
+            findings.append(f'V-10 rules.destructive_exempt_classes: candidate adds {sorted(widened)}')
     findings += check_role(matrix, rules)
     findings += check_functions(matrix, rules)
     findings += check_workflows(matrix, rules, workflow_texts)
     findings += check_trust(matrix)
     findings += check_hom_and_s3(matrix, rules)
+    findings += check_binding(matrix, workflow_texts, local_actions)
+    findings += check_hom_block(matrix, workflow_texts)
     return findings
 
 
@@ -361,21 +646,44 @@ def _read_workflows(directory):
             if item.is_file() and item.suffix.lower() in ('.yml', '.yaml')}
 
 
+def _read_local_actions(root):
+    """Files of ``.github/actions`` (composite actions): they can assume the role out of sight of the scan."""
+    base = Path(root) / '.github' / 'actions'
+    if not base.is_dir():
+        return {}
+    return {str(item.relative_to(root)): item.read_text(encoding='utf-8') for item in sorted(base.rglob('*'))
+            if item.is_file() and item.suffix.lower() in ('.yml', '.yaml')}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     parser.add_argument('--repo-root', default='.')
     parser.add_argument('--base-ref', default=None, help='read the rules from the matrix at this ref')
     parser.add_argument('--workflows-dir', default=None)
+    parser.add_argument('--observations', default=None,
+                        help='JSON of a read-only hosted probe, compared with the matrix (E-1 to E-4)')
     args = parser.parse_args(argv)
     root = Path(args.repo_root)
     try:
         matrix = json.loads((root / MATRIX).read_text(encoding='utf-8'))
         base = json.loads(_git_show(root, args.base_ref, MATRIX)) if args.base_ref else None
         texts = _read_workflows(args.workflows_dir or root / WORKFLOWS)
+        local_actions = _read_local_actions(root)
+        observations = (json.loads(Path(args.observations).read_text(encoding='utf-8'))
+                        if args.observations else None)
     except (OSError, ValueError, InputError) as error:
         print(f'input error: {error}', file=sys.stderr)
         return 2
-    findings = verify(matrix, base, texts)
+    findings = verify(matrix, base, texts, local_actions)
+    if observations is not None:
+        try:
+            effective, unobserved = reconcile_effective(matrix, observations)
+        except InputError as error:
+            print(f'input error: {error}', file=sys.stderr)
+            return 2
+        findings += effective
+        print(f'INFO effective: scope {observations.get("scope")!r}; {len(unobserved)} known action(s) not observed '
+              f'(writes are proven by runs)')
     for finding in findings:
         print(f'VIOLATION {finding}')
     for function, extra in excess(matrix).items():
