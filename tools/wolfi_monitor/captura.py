@@ -367,8 +367,9 @@ def _historico(caminho):
 
 
 def _ids_da_deteccao(manifesto, saida, agora_fn):
-    """The CVE ids whose record the detector will read: the findings that can matter to the policy, from the very
-    platforms the detector builds (the feed's and the subpackages' derived ones), so the two never disagree."""
+    """The CVE ids whose record the detector will read: every finding of the very platforms the detector builds (the
+    feed's and the subpackages' derived ones), so the two never disagree. The feed's severity does not choose: only the
+    official record can say that a finding the feed rates LOW is CRITICAL."""
     caminho = os.path.join(saida, '.manifesto-parcial.json')
     fetch.write_file(caminho, (json.dumps({**manifesto, 'registros_cve': {}}) + '\n').encode('utf-8'))
     try:
@@ -382,8 +383,7 @@ def _ids_da_deteccao(manifesto, saida, agora_fn):
     ids = set()
     for _, plataformas in entradas['unidades'].values():
         for plataforma in plataformas:
-            ids |= {a['id'] for a in plataforma.achados if detecta_diaria.achado_relevante(a)
-                    and severidade.eh_cve(a['id'])}
+            ids |= {a['id'] for a in plataforma.achados if severidade.eh_cve(a['id'])}
     return sorted(ids)
 
 

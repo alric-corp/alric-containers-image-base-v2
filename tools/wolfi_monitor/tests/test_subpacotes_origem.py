@@ -12,7 +12,7 @@ import hashlib
 import json
 import unittest
 
-from tools.wolfi_monitor import apkindex, sbom_dono, subpacotes
+from tools.wolfi_monitor import apkindex, sbom_dono, severidade as sv, subpacotes
 from tools.wolfi_monitor import detecta_diaria as dd
 from tools.wolfi_monitor.tests import read_fixture
 from tools.wolfi_monitor.tests.test_detecta_diaria import FEED, JAVA_MONITOR, OFICIAIS, TodasAltas
@@ -460,6 +460,100 @@ class WolfiBuildInstantTest(unittest.TestCase):
                 indice = self.registros('2.0-r0', t=None if t is None else [t])
                 self.assertEqual(subpacotes.correcao_wolfi(indice, 'lib', '1.0-r0', *COMPARADOR),
                                  {'pacote': 'lib', 'versao': '2.0-r0', 'construido_em': None})
+
+
+PYTHON_LINHA = {'estado': 'LIDA', 'familia': 'python', 'linha': '3.13', 'suportada': True, 'fim_suporte': '2029-10',
+                'base_suporte': 'test', 'releases': [{'versao': '3.13.9', 'data': '2026-10-01', 'seguranca': None}]}
+PYTHON_MONITOR = {'generated_at': '2026-11-19T10:39:10Z', 'mapping': {'rows': [
+    {'name': 'python-3.13-base', 'version': 'x', 'architecture': 'x86_64', 'origin': 'python-3.13',
+     'recipe_state': 'present'}]}}
+
+
+def severidade_falha(texto):
+    return {i: sv.sem_registro(i, f'a captura do registro falhou: {texto}') for i in OFICIAIS}
+
+
+def severidade_invalida():
+    return {i: dict(sv.nao_capturada(i), estado=sv.INVALIDA, motivo='registro ilegível') for i in OFICIAIS}
+
+
+class Instalavel(dd.Classificador):
+    """Every announced fix is installable from Wolfi (the case of the reviewers: it used to read ``NENHUMA``)."""
+
+    def classificar(self, membro, arquitetura, itens, sistema=None):
+        return tuple(('ANUNCIADA_INSTALAVEL', None) for _ in itens)
+
+
+def plataforma_do_dia(unidade, membro, arq, secdb):
+    """The platform of the real fixtures read against ``secdb`` (the day of the defect or the day of the reviews)."""
+    sbom = sbom_dono.IndiceSbom(REAL['sbom'][f'{membro}-{arq}'])
+    relatorio = REAL['trivy'][f'{membro}-{arq}']
+    return dd.com_subpacotes({'membro': membro, 'digest': 'sha256:' + '0' * 64, 'tag': '201126-0800-r1-a1'}, arq, sbom,
+                             tuple(dd.achados(relatorio, '0.76.2')), dd.sistema(relatorio), INDICE[arq], secdb,
+                             COMPARADOR)
+
+
+class UnknownSeverityNeverClearsTest(unittest.TestCase):
+    """P1 of the reviews of PR #284: a CVE Record that cannot be read must not turn a unit into "nothing pending".
+
+    Real data: the stable runtime members of java21 (the defect of #215, secdb of 2026-11-20) and of python3-13 (SBOM and
+    Trivy of the #209 run, read against the secdb of 2026-11-25, the day of the reviews, where its libexpat1 has fixes
+    above the installed version), with the real subpackage findings and an installable fix. Each case drops what the
+    capture reads (nothing captured, a failed capture, an unreadable record) and the unit must stay undetermined, never
+    ``NENHUMA`` and never a clean exit.
+    """
+
+    def avaliar(self, unidade, severidades):
+        if unidade == 'java21':
+            plataformas = com_tag_real(tuple(plataforma_do_dia(unidade, unidade, arq, REAL['secdb'])
+                                             for arq in ARQUITETURAS))
+            return dd.avaliar_unidade(unidade, 'r1-a1', plataformas, real_classifier(), REAL['secdb'],
+                                      linha_do_java(unidade), MONITOR, None, AGORA, severidades)
+        plataformas = tuple(plataforma_do_dia(unidade, unidade, arq, REAL['secdb_vivo']) for arq in ARQUITETURAS)
+        return dd.avaliar_unidade(unidade, 'r1-a1', plataformas, Instalavel(), REAL['secdb_vivo'], PYTHON_LINHA,
+                                  PYTHON_MONITOR, None, AGORA, severidades)
+
+    def test_control_with_the_real_records(self):
+        java = self.avaliar('java21', OFICIAIS)
+        self.assertEqual(java['acao'], dd.RELEASE_NOVA)
+        lidas = {a['severidade_politica'] for a in java['achados'] if a['id'].startswith('CVE-')}
+        self.assertNotIn(sv.INDETERMINADA, lidas)
+        self.assertIn('HIGH', lidas)
+        # the GHSA twins have no CVE Record: undetermined, and still inside a stronger action
+        self.assertEqual({a['acao'] for a in java['achados'] if a['id'].startswith('GHSA-')}, {dd.INDETERMINADO})
+        python = self.avaliar('python3-13', OFICIAIS)
+        self.assertEqual({a['id'].split('-')[0] for a in python['achados']}, {'CVE', 'GHSA'})
+        self.assertEqual({a['pacote'] for a in python['achados']}, {'libexpat1'})
+        self.assertNotEqual(python['acao'], dd.NENHUMA)           # the GHSA ids keep it undetermined
+        self.assertIn(dd.INDETERMINADO, python['acoes'])
+
+    def test_no_record_failed_capture_or_unreadable_record_leaves_the_unit_undetermined(self):
+        casos = {'nada capturado': {}, 'captura falhou': severidade_falha('http_503'),
+                 'registro ilegível': severidade_invalida(), 'sem a tabela': None}
+        for unidade in ('java21', 'python3-13'):
+            for nome, severidades in casos.items():
+                with self.subTest(unidade=unidade, caso=nome):
+                    u = self.avaliar(unidade, severidades)
+                    self.assertGreater(len(u['achados']), 0)
+                    self.assertEqual({a['severidade_politica'] for a in u['achados']}, {sv.INDETERMINADA})
+                    self.assertEqual({a['wolfi'] for a in u['achados']}, {dd.INSTALAVEL})
+                    self.assertNotIn(dd.NENHUMA, {a['acao'] for a in u['achados']})
+                    self.assertEqual({a['acao'] for a in u['achados']}, {dd.INDETERMINADO})
+                    self.assertEqual(u['acao'], dd.INDETERMINADO)
+                    self.assertIn(dd.INDETERMINADO, u['acoes'])      # the process exits 11, never 0
+
+    def test_the_feed_keeps_a_release_only_when_it_rates_the_finding_critical_or_high(self):
+        # a finding the feed rates HIGH keeps its release; one the feed does not rate stays undetermined
+        v = {'VulnerabilityID': 'CVE-2026-999010', 'PkgName': 'libexpat1', 'InstalledVersion': '2.10.0-r1',
+             'FixedVersion': '2.11.0-r0', 'Status': 'fixed', 'Severity': 'HIGH', 'PkgIdentifier': {'PURL': ''}}
+        p = plataforma_do_dia('python3-13', 'python3-13', 'x86_64', REAL['secdb'])
+        com_feed = dd.Plataforma(p.membro, p.arquitetura, p.sbom, tuple(p.achados) + (dd.achados(
+            {**REAL['trivy']['python3-13-x86_64'], 'Results': [{'Class': 'os-pkgs', 'Type': 'wolfi',
+                                                                 'Vulnerabilities': [v]}]}, '0.76.2')[0],),
+                                 p.sistema, p.subpacotes)
+        u = dd.avaliar_unidade('python3-13', 'r1-a1', (com_feed,), Instalavel(), {}, PYTHON_LINHA, PYTHON_MONITOR,
+                               None, AGORA, {})
+        self.assertEqual({a['id']: a['acao'] for a in u['achados']}, {'CVE-2026-999010': dd.RELEASE_NOVA})
 
 
 class LoaderTest(unittest.TestCase):

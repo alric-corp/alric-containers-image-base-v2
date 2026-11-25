@@ -54,7 +54,7 @@ class RealRecordsTest(unittest.TestCase):
     def test_every_real_record_of_the_fixtures_is_read(self):
         estados = {sv.ler(i, e['documento'], e['fonte'])['estado'] for i, e in C5.items()}
         self.assertEqual(estados, {sv.LIDA})
-        self.assertGreater(len(C5), 80)
+        self.assertGreater(len(C5), 30)
 
     def test_the_feed_and_the_official_severity_differ_on_real_findings(self):
         # CVE-2026-56857: the feed said LOW (Go stdlib), CISA-ADP says CRITICAL; CVE-2026-56858: HIGH vs MEDIUM

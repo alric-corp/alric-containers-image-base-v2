@@ -173,16 +173,16 @@ class HappyPathTest(CapturaBase):
         self.assertIn('CVE-2026-118747', manifesto['registros_cve'])
         self.assertEqual(len(pedidos), len(manifesto['registros_cve']))
 
-    def test_a_finding_with_no_fix_that_the_feed_rates_below_high_is_not_asked(self):
+    def test_every_cve_id_is_asked_whatever_the_feed_rates_it(self):
         leve = {'VulnerabilityID': 'CVE-2026-999001', 'PkgName': 'stdlib', 'InstalledVersion': '1.25.12',
                 'FixedVersion': '', 'Status': 'affected', 'Severity': 'MEDIUM', 'PkgIdentifier': {'PURL': ''}}
         grave = dict(leve, VulnerabilityID='CVE-2026-999002', Severity='HIGH')
         com_fix = dict(leve, VulnerabilityID='CVE-2026-999003', FixedVersion='1.25.99')
         _, rede = self.capturar(extra={'go1-25-dev-x86_64': [leve, grave, com_fix]})
         pedidos = {u.rsplit('/', 1)[1] for u in rede.pedidos if u.startswith('https://cveawg.mitre.org/')}
-        self.assertNotIn('CVE-2026-999001', pedidos)                 # nothing to decide: no fix, not CRITICAL/HIGH
-        self.assertIn('CVE-2026-999002', pedidos)                    # the feed says HIGH
-        self.assertIn('CVE-2026-999003', pedidos)                    # a fix was announced
+        # the feed's severity does not choose: only the official record can say that a feed MEDIUM with no fix is CRITICAL
+        for identificador in ('CVE-2026-999001', 'CVE-2026-999002', 'CVE-2026-999003'):
+            self.assertIn(identificador, pedidos)
 
     def test_only_the_families_of_the_units_are_read(self):
         _, rede = self.capturar()

@@ -477,12 +477,6 @@ def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
     return correcao_no_fornecedor(linha_lida, necessaria, achado['id'])
 
 
-def achado_relevante(achado):
-    """Whether a finding can matter to the policy: the feed rates it CRITICAL/HIGH, a subpackage got it from the secdb
-    of its origin, or a fix was announced (the capture reads the CVE Record of exactly these)."""
-    return achado['severidade'] in SEVERIDADES or bool(achado.get('via')) or bool(achado['corrigida'])
-
-
 def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora,
                     severidades=None, wolfi=None):
     """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
@@ -511,15 +505,14 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
         for a in p.achados:
             if a['severidade']:
                 contagem_sev[a['severidade']] = contagem_sev.get(a['severidade'], 0) + 1
-        # what can matter to the policy: a finding the feed rates CRITICAL/HIGH, one a subpackage got from the secdb
-        # of its origin, or any with an announced fix (the official severity, not the feed's, decides its class)
-        relevantes = tuple(a for a in p.achados if achado_relevante(a))
-        if not relevantes:
+        # every finding is evaluated: the official severity, not the feed's, decides its class, so the feed cannot
+        # hide a finding (feed LOW, official CRITICAL, no fix still registers the pending item)
+        if not p.achados:
             continue
-        diretas = classificador.classificar(p.membro, p.arquitetura, relevantes, sistema=p.sistema)
-        if len(diretas) != len(relevantes):
+        diretas = classificador.classificar(p.membro, p.arquitetura, p.achados, sistema=p.sistema)
+        if len(diretas) != len(p.achados):
             raise EntradaInvalida('o classificador não devolveu uma classe por achado')
-        for achado, (classe, lacuna) in zip(relevantes, diretas):
+        for achado, (classe, lacuna) in zip(p.achados, diretas):
             item = _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime,
                                    severidades, (wolfi or {}).get(p.arquitetura))
             if item['acao'] == ROTA_ALTERNATIVA and item['fornecedor'].get('estado') == CORRIGIDO \
@@ -591,17 +584,19 @@ def _acao_por_severidade(base, categoria, feed_grave):
     """The action of one finding once its class by official severity is known (D21-R1).
 
     A swap of source (ROTA_ALTERNATIVA) is only ever recommended from an official severity: CRITICAL/HIGH as the
-    action says, MEDIUM/LOW with its window. A MEDIUM/LOW finding is acted on only when it could end in a swap; a new
-    release or a record for it is not asked for. An undetermined severity can still recommend the harmless actions
-    (a new release, a record) when the feed rates it CRITICAL/HIGH, and never a swap.
+    action says, MEDIUM/LOW with its window. A MEDIUM/LOW finding asks for no new release (the normal cadence
+    carries it) but keeps what D21-R1 asks of it: a swap after the window, or, with no fix anywhere, the record of the
+    pending item (REGISTRAR). An **undetermined severity never clears a finding**: it keeps a new release or a record
+    only when the feed rates the finding CRITICAL/HIGH (harmless actions, never a swap), and is INDETERMINADO in every
+    other case, so a failed or unreadable CVE Record can never read as "nothing pending".
     """
     if categoria == GRAVE:
         return base
     if categoria == LEVE:
-        return base if base in (ROTA_ALTERNATIVA, INDETERMINADO) else NENHUMA
-    if base in (ROTA_ALTERNATIVA, INDETERMINADO):
-        return INDETERMINADO
-    return base if base in (RELEASE_NOVA, REGISTRAR) and feed_grave else NENHUMA
+        return NENHUMA if base == RELEASE_NOVA else base
+    if base in (RELEASE_NOVA, REGISTRAR) and feed_grave:
+        return base
+    return INDETERMINADO
 
 
 def _correcao_wolfi(wolfi_arq, alvos):

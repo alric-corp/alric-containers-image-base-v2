@@ -394,7 +394,7 @@ class RealCasesTest(unittest.TestCase):
         # for its CNA, Microsoft, though the feed says MEDIUM; the GHSA id has no CVE Record
         self.assertEqual((u['acao'], u['acoes'], u['frescor']['resultado'], u['contagem_por_severidade'],
                           u['contagem_por_severidade_oficial']),
-                         (dd.ROTA_ALTERNATIVA, {dd.ROTA_ALTERNATIVA: 13, dd.NENHUMA: 4}, 'NEWER_SECURITY_RELEASE',
+                         (dd.ROTA_ALTERNATIVA, {dd.ROTA_ALTERNATIVA: 13, dd.INDETERMINADO: 4}, 'NEWER_SECURITY_RELEASE',
                           {'HIGH': 6, 'LOW': 4, 'MEDIUM': 6}, {'HIGH': 12, 'INDETERMINADA': 4}))
 
     def test_without_the_removal_commit_the_monitor_only_bounds_the_start(self):
@@ -407,10 +407,10 @@ class RealCasesTest(unittest.TestCase):
         u = unidade(reais(classificador=classificador), 'go1-25')
         self.assertEqual((u['acao'], u['fornecedor']['suportada'], u['fornecedor']['fim_suporte']),
                          (dd.SAIDA, False, '2026-08-19'))
-        # with the official severities: the 14 in-line findings and the removed recipe stay ROTA_ALTERNATIVA; of the 30
-        # others (fix only in another line) the ones official CRITICAL/HIGH are REGISTRAR and the MEDIUM/LOW ones need
-        # nothing (the 8 here: the feed said HIGH for CVE-2026-111943 and 97054, whose CNA data says MEDIUM)
-        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 15, dd.REGISTRAR: 22, dd.NENHUMA: 8})
+        # with the official severities: the 14 in-line findings and the removed recipe stay ROTA_ALTERNATIVA; the 30
+        # others (fix only in another line) are all REGISTRAR, the official CRITICAL/HIGH ones and the MEDIUM/LOW ones
+        # alike (D21-R1: with no fix anywhere, keep watching and record the pending item)
+        self.assertEqual(u['acoes'], {dd.SAIDA: 1, dd.ROTA_ALTERNATIVA: 15, dd.REGISTRAR: 30})
         self.assertEqual({(a['membro'], a['arquitetura']) for a in u['achados']},
                          {('go1-25-dev', 'x86_64'), ('go1-25-dev', 'aarch64')})   # the runtime image has no Go
         for a in u['achados']:
@@ -422,7 +422,7 @@ class RealCasesTest(unittest.TestCase):
                                  (dd.NAO_INSTALAVEL, '1.25.13', dd.ROTA_ALTERNATIVA))
             else:
                 self.assertEqual((a['wolfi'], a['fornecedor']['estado']), (dd.NAO_AFETADO, dd.SO_EM_OUTRA_LINHA))
-                self.assertEqual(a['acao'], dd.REGISTRAR if a['categoria_severidade'] == dd.GRAVE else dd.NENHUMA)
+                self.assertEqual(a['acao'], dd.REGISTRAR)
                 if a['id'] in NAO_AFETADOS:
                     self.assertIn(a['id'], NAO_AFETADOS)
         self.assertEqual(sum(1 for g in u['gatilhos_seletor'] if g['tipo'] == 'CORRECAO_SO_NO_FORNECEDOR'), 14)
@@ -668,7 +668,8 @@ class OfficialSeverityTest(unittest.TestCase):
                           u['achados'][0]['acao']), ('LOW', 'CRITICAL', dd.ROTA_ALTERNATIVA))
 
     def test_a_medium_or_low_finding_is_acted_on_only_when_it_could_end_in_a_swap(self):
-        for classe, esperado in (('ANUNCIADA_INSTALAVEL', dd.NENHUMA), ('SEM_CORRECAO', dd.NENHUMA),
+        # an installable fix asks for nothing (the normal cadence carries it); no fix anywhere is recorded (D21-R1)
+        for classe, esperado in (('ANUNCIADA_INSTALAVEL', dd.NENHUMA), ('SEM_CORRECAO', dd.REGISTRAR),
                                  ('ANUNCIADA_SEM_PROVA', dd.INDETERMINADO), ('ANUNCIADA_NAO_INSTALAVEL', dd.ROTA_ALTERNATIVA)):
             with self.subTest(classe):
                 u = rota({'CVE-1': oficial('LOW')}, classe=classe)
@@ -677,12 +678,24 @@ class OfficialSeverityTest(unittest.TestCase):
         self.assertEqual(rota({'CVE-1': oficial('HIGH')}, classe='ANUNCIADA_INSTALAVEL')['achados'][0]['acao'],
                          dd.RELEASE_NOVA)
 
-    def test_an_unknown_severity_keeps_the_harmless_actions_only_when_the_feed_says_critical_or_high(self):
+    def test_an_unknown_severity_keeps_a_release_or_a_record_only_when_the_feed_says_critical_or_high(self):
         grave = vuln('CVE-1', 'openjdk-21-jre', '21.0.12-r0', '21.0.13.1-r1', 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0')
         leve = vuln('CVE-2', 'openjdk-21-jre', '21.0.12-r0', '21.0.13.1-r1', 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0',
                     severidade='MEDIUM')
         u = java(grave, leve, classificador=Tabela({}, ('ANUNCIADA_INSTALAVEL', None)), severidades={})
-        self.assertEqual({a['id']: a['acao'] for a in u['achados']}, {'CVE-1': dd.RELEASE_NOVA, 'CVE-2': dd.NENHUMA})
+        # the feed rating MEDIUM does not clear it: an unknown severity is never "below HIGH"
+        self.assertEqual({a['id']: a['acao'] for a in u['achados']}, {'CVE-1': dd.RELEASE_NOVA, 'CVE-2': dd.INDETERMINADO})
+
+    def test_the_feed_cannot_hide_a_finding_with_no_fix_anywhere(self):
+        # the feed rates it LOW and no fix exists: the official record says CRITICAL, so the pending item is recorded
+        purl = 'pkg:apk/wolfi/openjdk-21-jre@21.0.13.1-r0'
+        v = vuln('CVE-1', 'openjdk-21-jre', '21.0.13.1-r0', '', purl, severidade='LOW')
+        for oficial_, esperado in ((oficial('CRITICAL'), dd.REGISTRAR), (oficial('MEDIUM'), dd.REGISTRAR),
+                                   (sv.nao_capturada('CVE-1'), dd.INDETERMINADO)):
+            with self.subTest(oficial_['valor']):
+                u = java(v, severidades={'CVE-1': oficial_})
+                self.assertEqual([a['acao'] for a in u['achados']], [esperado])
+                self.assertEqual(u['acao'], esperado)
 
     def test_every_trigger_stays_inside_the_vocabulary_the_summary_validates(self):
         # pipeline/scripts/resumo_diario.py (#220) accepts these and refuses anything else
@@ -729,7 +742,7 @@ class OfficialSeverityTest(unittest.TestCase):
         self.assertEqual(len(ghsa), 4)
         for a in ghsa:
             self.assertEqual((a['severidade_oficial']['estado'], a['severidade_politica'], a['acao']),
-                             (sv.NAO_CVE, sv.INDETERMINADA, dd.NENHUMA))     # installable: nothing to swap
+                             (sv.NAO_CVE, sv.INDETERMINADA, dd.INDETERMINADO))   # installable, yet never "nothing pending"
 
 
 class NoWriteTest(unittest.TestCase):
