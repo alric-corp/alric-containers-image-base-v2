@@ -652,6 +652,7 @@ class TheTokenAndTheChildren(unittest.TestCase):
     def test_the_token_is_on_no_command_line_and_only_the_fetch_has_it_in_its_environment(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
+        world.api.files_override = [{'filename': 'docs/readme.md'}]    # the helper of the test must not run git inside the shim
         directory, log = self.shim(world)
         # In production the token is in the environment of the PROCESS (GATE_TOKEN): no child but the fetch may get it.
         with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'GATE_TOKEN': TOKEN}):
