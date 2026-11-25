@@ -683,8 +683,19 @@ ambígua, que discorda da gêmea, ou pacote que o índice não conhece é `HOLD`
 `NECESSITY_BASELINE_NOT_READ`, `UPSTREAM_NOT_READ`, `UPSTREAM_SOURCES_DISAGREE`, `UPSTREAM_UNSUPPORTED`), nunca `NO_CHANGE` nem `ELIGIBLE`. Cada
 leitura conta no orçamento de 400 requisições e respeita o prazo de 600 s. Uma unidade cuja base mudou já é `ELIGIBLE` e não lê as
 oficiais. **Para uma rota**, `UPSTREAM_CHANGED` diz que o pino está atrás do fornecedor: o ciclo constrói o pino, então o pino anda primeiro (a
-atualização mecânica); o registro traz o pinado e o disponível. O que não cobre: dependência nova que não está no SBOM da linha de base,
-linha do fornecedor diferente da pinada, vulnerabilidades (é o scan) e a assinatura do arquivo .NET.
+atualização mecânica); o registro traz o pinado e o disponível. Por isso a linha da unidade traz `action`: `CYCLE` (um ciclo é necessário) ou
+`PIN_UPDATE_REQUEST` (só o fornecedor está à frente do pino: nenhum ciclo adianta, ele reconstruiria o mesmo pino a cada janela). Um pedido de
+pino **não está em `eligible`**: está em `pin_updates` (unidade, pacotes com pinado e disponível, `dedup_key`), com chave **sem a janela** (a
+mesma oferta é o mesmo pedido até o pino andar; outra versão oferecida é outro pedido); uma unidade que precisa de ciclo e também de pino está
+nas duas listas. Sob um veredito `HOLD`, `pin_updates` é informação (`pin_updates_not_actionable`), como `eligible`. O pedido não autoriza
+a troca de pino: a atualização mecânica e os gates dela decidem. **A janela do índice**: o índice do Wolfi aceito tem o pacote mais novo com
+até 7 dias (`index_window_days` na linha e `max_age_days` em cada leitura); o `NO_CHANGE` diz "lido agora" **dentro dessa janela**, e um pacote
+que o Wolfi publicou depois do último build do índice não é visto. O que não cobre: dependência nova que não está no SBOM da linha de base,
+linha do fornecedor diferente da pinada, vulnerabilidades (é o scan) e a assinatura do arquivo .NET. **Requisito registrado, não implementado
+aqui:** o `.p7s` da Microsoft é verificável (CMS com a raiz DigiCert Trusted Root G4, assinante Microsoft Corporation, `OU=.NET Release`, medido
+com `openssl` na revisão do #283); o arquivo do repositório `dotnet/core` não leva o campo de assinatura e lê o ramo `main`, então os dois
+canais concordam na versão, não nos bytes assinados. Isso basta para o sinal de necessidade; **antes de a #218 agir sobre o .NET** a assinatura
+deve ser verificada com a raiz fixada, e uma divergência passageira entre os canais, que hoje dá `HOLD` vermelho, deve ser tratada.
 
 **As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
 do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
