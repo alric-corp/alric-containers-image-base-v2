@@ -192,7 +192,7 @@ class StepShape(unittest.TestCase):
         steps = job_steps()
         names = [step_name(step) for step in steps]
         gate = names.index(STEP)
-        self.assertEqual(names[:gate], ['Check out the repository', 'Set up Python ${{ matrix.python-version }}'])
+        self.assertEqual(names[:gate], ['Check out the repository', 'Set up Python 3.15'])
         for step in steps[:gate]:
             text = '\n'.join(step)
             self.assertRegex(text, r'(?m)^        uses: [\w./-]+@[0-9a-f]{40}')
