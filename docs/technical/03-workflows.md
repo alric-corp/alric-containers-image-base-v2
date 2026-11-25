@@ -687,7 +687,7 @@ atualização mecânica); o registro traz o pinado e o disponível. Por isso a l
 `PIN_UPDATE_REQUEST` (só o fornecedor está à frente do pino: nenhum ciclo adianta, ele reconstruiria o mesmo pino a cada janela). Um pedido de
 pino **não está em `eligible`**: está em `pin_updates` (unidade, pacotes com pinado e disponível, `dedup_key`), com chave **sem a janela** (a
 mesma oferta é o mesmo pedido até o pino andar; outra versão oferecida é outro pedido); uma unidade que precisa de ciclo e também de pino está
-nas duas listas. Sob um veredito `HOLD`, `pin_updates` é informação (`pin_updates_not_actionable`), como `eligible`. O pedido não autoriza
+nas duas listas. Sob um veredito `HOLD`, `pin_updates` é informação (`pin_updates_not_actionable`), como `eligible`. Um pedido de pino **não gasta o slot de unidade ativa** (`max_active_units`), não vira `BUDGET_ACTIVE_UNITS` e não é `DEFERRED` por um ciclo vivo, para não esfomear o ciclo de outra unidade; os bloqueios da avaliação continuam valendo para ele. Com só pedidos de pino o veredito é `ELIGIBLE` com `eligible` vazio: **nenhum ciclo é necessário** (o texto do veredito e o resumo do run dizem; um valor de veredito próprio fica para o corte 3c-3, que lê as duas listas). O resumo do run mostra a `action` de cada unidade e os pedidos de pino. O pedido não autoriza
 a troca de pino: a atualização mecânica e os gates dela decidem. **A janela do índice**: o índice do Wolfi aceito tem o pacote mais novo com
 até 7 dias (`index_window_days` na linha e `max_age_days` em cada leitura); o `NO_CHANGE` diz "lido agora" **dentro dessa janela**, e um pacote
 que o Wolfi publicou depois do último build do índice não é visto. O que não cobre: dependência nova que não está no SBOM da linha de base,
@@ -709,7 +709,7 @@ bytes em outro caminho, um link ou a ausência da opção); o arquivo é lido um
 (esquema 3, ligado à declaração pelo SHA-256 e com o próprio SHA-256 fixado por teste) guarda, por unidade em rota, **só o que não muda com
 uma versão**: (a) as **decisões do Owner** que a aprovam, cada uma com o trecho literal (que nomeia a unidade, ou é a D42) e, quando o
 registrador publicou, o SHA-256 do texto literal; (b) as **entregas**, com `kind` fechado e ao menos uma `ROUTE_DELIVERY` (dotnet10, a #221 no
-`d46c174f`; nodejs22, o PR #201, `7f077ce5`, que trouxe os cinco commits da rota e a retenção); (c) a release real que a rota construiu (os
+`d46c174f`; nodejs22, o PR #201, `7f077ce5`: a `ROUTE_DELIVERY` é o objeto revisado `02e71325` com os cinco commits da rota e o delta da retenção, `d0f0a9ad`, é a `GATE_DELIVERY`); (c) a release real que a rota construiu (os
 membros são exatamente `{unidade, unidade-dev}` e a release é do run de build dela) ou o código fechado da ausência (`NO_REAL_RELEASE`, com a
 referência do registro; texto livre não vale); (d) a **identidade da origem**: o tipo (`node-signed-manifest` ou `dotnet-official-hashes`),
 o fornecedor, os hosts oficiais, os assinantes aprovados, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
@@ -719,7 +719,7 @@ O que uma versão move (a receita, o `PINS`, o `SHASUMS256.txt` e a `.sig` da ve
 e não tem hash em teste**: o avaliador o lê do checkout e confere a **consistência** (`cycle_origin_links.py`). Node: a versão da receita é a do
 diretório do `PINS`; o assinante do `PINS` é um dos aprovados e está nas chaves fixadas (e os aprovados são exatamente as chaves fixadas); os dois
 hashes de tarball da receita são os do `PINS` e os do `SHASUMS256.txt`; os hashes de `bin/node` que a receita confere são os do `PINS`; a
-`.sig` existe. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
+`.sig` existe; **uma linha repetida** (no manifesto assinado, no `PINS`, nos hashes de binário da receita, nos pacotes ou nos arquivos do `upstream.json`) é `HOLD` da unidade, não vale a primeira nem a última. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
 pacote no `upstream.json`, de mesma versão, com as âncoras dele em hosts oficiais, e o framework apko fixa essa versão. **Uma troca de pino
 coerente passa** (a atualização mecânica da #218 edita só a receita e os arquivos da versão nova, e a evidência não entra na allowlist dela); uma
 incoerente, ou adulterada, é `HOLD` só daquela unidade (`ROUTE_ORIGIN_NO_EVIDENCE`, com o motivo), e a outra rota segue aprovada. O estado é
