@@ -6,7 +6,7 @@ workflow gives it)::
 
     python pipeline/scripts/cycle_runner.py run --sha <40 hex> --units "<unit> [<unit>...]" \
         --cli <distroless-factory> --workflows .github/workflows --out-dir DIR --journal-dir DIR \
-        [--from-run <run id>[-a<attempt>]]
+        [--from-run <run id>[-a<attempt>]] [--finops-params FILE]
 
 The runner dispatches, one after the other and each one at most once, the workflows that already exist:
 build-scan-publish, sign (one run per unit), release-register, consumer smoke (one run per unit),
@@ -68,7 +68,8 @@ Rules, each with the mechanism that holds it and what it does not cover:
   the adapter refuses is a HOLD, never a dispatch with something left out.
 * A failure stops the cycle. Any run that is not completed with ``success``, a dispatch the adapter could not
   settle (rejected, ambiguous, a run with that title that already exists, a destination in use) and a value that
-  cannot be read back are HOLD: no later stage is dispatched, nothing is skipped, nothing is retried. The one
+  cannot be read back are HOLD: no later stage is dispatched, nothing is skipped, nothing is retried by this run
+  (a resume decides whether a failed stage is dispatched again: see RETRY and REMEDIATE). The one
   read that is repeated is the read-back of a run whose only difference is its title (not rendered yet): the
   adapter reads it again within the polls of the step and never accepts a title that is not the expected one.
   The other is the group of the destination that is not free right before a dispatch (``DESTINATION_UNKNOWN`` or
@@ -115,17 +116,48 @@ Rules, each with the mechanism that holds it and what it does not cover:
   recorded as success that reads otherwise is a HOLD. The record is never the proof: the API is.
   A stage with no run is dispatched, once, by the same path as in a fresh cycle (same guards, same adapter, which
   refuses a title that already has a run). A run in flight or not read is a HOLD, never a dispatch on top of it. A
-  failed run is re-executed only when the policy of #243 (``cycle_retry_policy``) authorizes it: the failure is
-  classified from the effect the adapter reads (``classify``) and the cause the runner can name; no cause is named
-  today, so the decision is HOLD (``RETRY_NOT_AUTHORIZED``, with the class and the effect) and nothing is re-run.
-  Never twice: ``promote`` is not dispatched when any run with the title of its release exists (or a promotion of
+  failed run is dispatched again only when the policy of #243 (``cycle_retry_policy``) authorizes it and the table
+  of stages lets the runner act (RETRY and REMEDIATE below); every other failed run is HOLD (``RETRY_NOT_AUTHORIZED``,
+  with the class, the effect and the cause, or the code of the table). Never twice: ``promote`` is not dispatched when
+  any run with the title of its release exists (or a promotion of
   that release by another title), or when an earlier attempt to dispatch it was not settled; a dispatch whose answer
   was lost is adopted only when the listing shows exactly one run that agrees with every identifier, otherwise
   HOLD. A second resume of the same run finds the first (a title ``... resume <run>``) and stops with
   ``RESUME_EXISTS``; at most ``max_attempts`` of #243 cycle runs (the original included) per window.
   Not covered: the destination (the runner reads runs and their evidence, never the destination: the independent
-  read is the stage that does), a cause of failure (the runner reads conclusions and jobs, not logs), and a
-  lost run that the listing no longer shows.
+  read is the stage that does), a cause of failure that the API does not give as a structured field (the runner
+  reads conclusions, jobs and steps, never logs, annotations or the text of a step), and a lost run that the
+  listing no longer shows.
+* RETRY and REMEDIATE (#235). In a resume, a stage whose run ended without success is decided by the policy from the
+  CAUSE (``failure_code``: the conclusion of the run, of its jobs and of their steps; ``cycle_failure_evidence``), the
+  EFFECT (the adapter: ``NONE`` only when no writer job of the run ran) and the ATTEMPTS (the failed runs of the
+  stage: the earlier ones are in ``retried_runs`` of the stage entry, the one in hand counts too). A cause the API
+  does not prove has no code, and no code is HOLD; a gate that refuses (TRUST, SCAN, coverage, smoke, policy) is a
+  ``failure``, so it is never dispatched again. The table of stages (``NEVER_REDISPATCHED``, ``RECONCILE_BY_RERUN``)
+  says what the runner then does: RETRY (a transient cause, effect NONE) is a new dispatch of the same step; REMEDIATE
+  with RECONCILE is a new dispatch only of ``register`` and ``approve``, which are create-once and whose own run reads
+  what exists before it writes (the run is the reconciliation, and the runner judges its result like any stage);
+  ``promote`` is never dispatched again; every other REMEDIATE is a HOLD (``RECONCILE_NOT_AVAILABLE``). The effect is
+  NONE only with the writer job listed and not begun (``skipped``, or with no start time): a writer job that is not in the
+  listing is UNKNOWN. ``max_duration_seconds`` counts from the start of the run that decides (the bound of one execution,
+  as the contract of #235 defines it), ``max_attempts`` across the runs. The new
+  dispatch goes through the same path as any stage (the same guards, the adapter, the destination group, the budget
+  check), after the backoff of the policy, and the adapter is told which earlier runs may carry the title; nothing
+  else may. One new dispatch per stage per resume run; the cycle runs of a window are bounded by ``max_attempts``.
+  Every decision, executed or not, is in ``decisions`` of the record with the cause, its basis, the effect, the class,
+  the policy answer and what was requested. A failure in a run that is not a resume stays a HOLD (a resume decides).
+* FinOps (#238, D60 section 8). The consumption of the cycle (every run of its stages, the failed attempts and the earlier
+  cycle runs; seconds measured, minutes estimated, no money) is measured by GET at the end of every run and kept in
+  ``finops.measurement``; the run that measures is in progress, so it is named and left out and the report says it is partial;
+  a measurement that cannot be made never changes the outcome. With ``--finops-params`` the dispatch is checked first
+  (``cycle_finops.check``, the modules of #244 and #247): the technical limits of #235 and invalid input stop it (HOLD
+  ``BUDGET_HOLD``, no gate is touched) and so does a cap read from a real billing; with no financial block in the parameters
+  nothing can be held for money, and the estimate of the threshold, a reading that is missing or old and a cap read from an
+  estimate are reported and never stop a necessary update, unless the parameters say ``on_threshold: hold``. The alert (50,
+  75, 90 by default) is in ``finops.alert`` of the record (a stable shape, ``schema`` 1, for the daily summary of #220) and,
+  with the destination ``log`` (the default), an annotation of the run; a level is said once per CYCLE: the levels the earlier
+  runs emitted come from their record. The consumption of the month is an input of the parameters: reading it needs a
+  permission of the organisation and Billing is not changed.
 * The record. ``cycle-record.json`` is written after each stage and holds only identifiers: run ids, urls of
   runs, units, the window, the hash of the configuration, the chain of shas (``continuity``: the sha the cycle
   started at, the build sha, and each accepted advance with its base, head, number of commits and files, the
@@ -136,8 +168,10 @@ Rules, each with the mechanism that holds it and what it does not cover:
 
 What it does not do: it does not choose units (the units are the input; the selector is #216), it does not
 read the cycle resolver, the cycle core, the composition or the observer, it does not enable a schedule, it does
-not follow ``develop`` past an advance it cannot prove, it does not cancel or re-run anything (a resume dispatches
-only a stage that has no run), and it does not read the destination. The adapter's real reader and transport have been exercised only against simulated answers.
+not follow ``develop`` past an advance it cannot prove, it does not cancel anything (a resume dispatches only a
+stage that has no run, or a failed one that RETRY and REMEDIATE allow), it does not hold a lease of its own (the group
+of the destination, the adapter's read of it and the create-once records are what serialize the writers: see the
+contract of #235), and it does not read the destination. The adapter's real reader and transport have been exercised only against simulated answers.
 
 Exit 0: every stage of the chain ended with success. Exit 3: HOLD (the record says where and why). Exit 2: wrong
 usage, or the context of the run is not the one the cycle is authorized in.
@@ -172,19 +206,21 @@ def _sibling(name):
     return module
 
 
-def _policy():
-    """The retry policy of #235 (``cycle_retry_policy``), loaded by file like the others. It puts its own folder
-    on ``sys.path`` to import the limits contract; the path is restored, so the runner stays isolated."""
+def _isolated(name):
+    """A component that puts its own folder on ``sys.path`` to import its neighbours (the retry policy, the FinOps
+    modules), loaded by file like the others. The path is restored, so the runner stays isolated."""
     saved = list(sys.path)
     try:
-        return _sibling('cycle_retry_policy')
+        return _sibling(name)
     finally:
         sys.path[:] = saved
 
 
 adapter = _sibling('cycle_actions_adapter')
 catalog_unit = _sibling('catalog_unit')
-retry = _policy()
+retry = _isolated('cycle_retry_policy')
+evidence_of = _sibling('cycle_failure_evidence')
+cycle_finops = _isolated('cycle_finops')
 
 SCHEMA = 1
 RECORD = 'cycle-record'
@@ -248,6 +284,22 @@ NOT_SENT = ('DRY_RUN', 'REFUSED', 'NOT_AUTHORIZED', 'PRIOR_ATTEMPT_EXISTS', 'PRI
 QUIET_SECONDS = 300        # a dispatch that was not settled and left no run is read again only this long after the earlier run ended
 ORIGINS = ('DISPATCHED', 'INHERITED', 'CARRIED', 'OBSERVED')
 LINK_FIELDS = ('run_id', 'attempt', 'op_id', 'outcome', 'conclusion', 'hold', 'hold_stage')   # one cycle run of the chain
+
+# What the runner may do with a stage after a run of it failed (#235). The policy of #243 decides RETRY, REMEDIATE or
+# HOLD from the cause and the effect; this table says which stages the runner may then dispatch again, and why:
+# * RETRY (a transient cause and an effect that is provably NONE: no writer job of the run ran) is a new dispatch of the
+#   same step for every stage but the promotion;
+# * REMEDIATE with the action RECONCILE is a new dispatch only of a stage whose own run reads what exists before it
+#   writes and writes create-once: ``register`` (the release record is create-once, an identical record is answered
+#   ALREADY_PRESENT and a different one is refused) and ``approve`` (an approval that exists ends the run with
+#   ALREADY_APPROVED, without judging and without writing). The stage's run is the read; the runner judges its result.
+#   The signature, the build with a publish job that ran and every other action (REPLAN, REPRODUCE_EVIDENCE) have no
+#   such read, so they stay HOLD;
+# * the promotion is never dispatched again by the runner: only the independent read of the destination decides what a
+#   promotion did, and no read of a failed promotion exists in the chain.
+NEVER_REDISPATCHED = ('promote',)
+RECONCILE_BY_RERUN = ('register', 'approve')
+MAX_DECISIONS = 40
 
 STAGES = ('build', 'sign', 'register', 'consumer_smoke', 'approve', 'promote', 'independent_read')
 STAGE_WORKFLOW = {'build': adapter.BUILD_WORKFLOW, 'sign': 'sign-dev.yml', 'register': 'release-register-dev.yml',
@@ -680,6 +732,14 @@ def _entry_of(item):
             or not (item.get('sha') is None or _full(adapter.SHA, item.get('sha'))) \
             or not (item.get('origin') is None or item.get('origin') in ORIGINS):
         _invalid(f'the conclusion, outcome, sha or origin of {stage}')
+    retried = item.get('retried_runs')
+    if retried is not None and not (
+            isinstance(retried, list) and all(
+                isinstance(run, dict) and _whole(run.get('run_id')) and _whole(run.get('attempt'))
+                and isinstance(run.get('conclusion'), str) for run in retried)
+            and len({run['run_id'] for run in retried}) == len(retried)
+            and run_id not in {run['run_id'] for run in retried}):
+        _invalid(f'the runs of the earlier attempts of {stage}')
     return item
 
 
@@ -731,9 +791,14 @@ def check_record(document):
             _invalid('resumed_from')
         links = [{name: link.get(name) for name in LINK_FIELDS
                   if isinstance(link.get(name), (int, str)) and not isinstance(link.get(name), bool)} for link in chain]
+    finops_part = document.get('finops')
+    alert = finops_part.get('alert') if isinstance(finops_part, dict) else None
+    levels = alert.get('emitted_levels') if isinstance(alert, dict) else None
     return {'cycle': cycle, 'advances': advances, 'build_sha': build_sha, 'entries': entries,
             'outcome': document['outcome'], 'hold': hold, 'links': links,
-            'input': origin.get('input') if origin else None}
+            'input': origin.get('input') if origin else None,
+            'alert_levels': [level for level in levels if isinstance(level, int) and not isinstance(level, bool)]
+            if isinstance(levels, list) else []}
 
 
 # ---- the cycle ---------------------------------------------------------------------------------
@@ -796,8 +861,11 @@ class Cycle:
     def __init__(self, *, sha, window, config, op_id, units, workflows, reader, transport, fetcher, journal,
                  authorize, run_id, attempt, clock=time.time, sleep=time.sleep, monotonic=time.monotonic,
                  poll_seconds=POLL_SECONDS, deadline_minutes=DEADLINE_MINUTES, repository=REPOSITORY, out=None,
-                 resume=None, config_of=None):
+                 resume=None, config_of=None, limits=None, finops_params=None):
         self.sha, self.window, self.config, self.op_id = sha, window, config, op_id
+        self.limits = retry.DEFAULT_LIMITS if limits is None else limits   # the limits of #235: attempts, duration
+        self.finops = finops_params                                        # the parameters of #238, or None
+        self.alerts = cycle_finops.Alerts(finops_params, self._log) if finops_params is not None else None
         self.run_id, self.attempt = run_id, attempt
         self.resume, self.config_of = resume, config_of  # resume: the text of --from-run; config_of(window): its hash
         self.units = [(unit, list(members)) for unit, members in units]
@@ -814,6 +882,8 @@ class Cycle:
         self.dispatched = 0       # dispatches this run sent
         self.prior = None         # what a resume read of the earlier cycle
         self.prior_entries, self._position, self._last, self._step = [], 0, None, None
+        self._evidence, self._writers = {}, []   # the jobs of failed runs, judged once; the writer jobs of the stage
+        self.started = clock()                   # the start of this run: the anchor of max_duration_seconds
         self.record = {
             'record': RECORD, 'schema_version': SCHEMA, 'repository': repository, 'outcome': 'RUNNING',
             'cycle': {'window': window, 'op_id': op_id, 'source_sha': sha, 'units': self.names,
@@ -822,7 +892,12 @@ class Cycle:
                 'inert_directory': INERT_DIRECTORY, 'inert_files': list(INERT_FILES),
                 'consumed_document': CONSUMED_DOCUMENT, 'max_commits': MAX_ADVANCE_COMMITS,
                 'files_cut_at': COMPARE_FILES_SHOWN, 'max_advances': MAX_ADVANCES}},
-            'stages': [], 'hold': None, 'not_verified': list(NOT_VERIFIED)}
+            'stages': [], 'hold': None, 'not_verified': list(NOT_VERIFIED),
+            'decisions': [],   # every decision about a failed run: the policy, the cause and what was done
+            'finops': {'configured': finops_params is not None,
+                       'financial': bool(finops_params is not None and finops_params.financial), 'limits': {
+                'max_attempts': self.limits.max_attempts, 'max_duration_seconds': self.limits.max_duration_seconds},
+                'preflights': [], 'alert': None, 'measurement': None}}
         if resume is not None:  # the link to the earlier cycle; its fields are filled as the earlier record is read
             self.record['resumed_from'] = {'input': resume, 'run_id': None, 'attempt': None, 'chain': [], 'summary': None}
 
@@ -918,14 +993,17 @@ class Cycle:
                        stage, units)
         return report['steps'][0]['dispatch']
 
-    def _dispatch(self, stage, units, inputs):
+    def _dispatch(self, stage, units, inputs, acknowledged=(), retried=(), attempt_number=1):
+        """Dispatch one step. ``retried`` are the failed runs of the earlier attempts of this stage (#235): the adapter
+        is told it may see them (``acknowledged``, the only runs that may have the title), and the entry keeps them."""
         workflow = STAGE_WORKFLOW[stage]
         if self.monotonic() >= self.deadline:  # the budget is checked before a dispatch too, not only while waiting
             raise Hold('CYCLE_DEADLINE', 'the time budget of the cycle ended before the dispatch', stage, units)
+        self._budget(stage, units, attempt_number)
         head = self._proven_head(stage, units)
         dispatch = self._prepared(stage, units, inputs, head)
         context = {'execute': True, 'workflows': str(self.workflows), 'holding_groups': [OWN_GROUP],
-                   'acknowledged_prior_runs': [], 'polls': SETTLE_POLLS}
+                   'acknowledged_prior_runs': sorted(acknowledged), 'polls': SETTLE_POLLS}
         notes = ListingNotes(self.reader, self.repository, self.clock)
 
         def execute():
@@ -949,6 +1027,8 @@ class Cycle:
                  'conclusion': None}
         if self.resume is not None:
             entry['origin'] = 'DISPATCHED'
+        if retried:
+            entry['retried_runs'] = [dict(item) for item in retried]
         self.dispatched += 1
         self.record['stages'].append(entry)
         self.flush()
@@ -1095,6 +1175,8 @@ class Cycle:
         self._no_other_resume(run_id)
         prior = self._read_prior(run_id, attempt)
         self.prior = prior
+        if self.alerts is not None:   # the levels the earlier runs of this cycle already emitted are not said again
+            self.alerts.seed(prior['alert_levels'])
         cycle, run = prior['cycle'], prior['run']
         self.record['resumed_from'].update(attempt=prior['attempt'])
         # the same cycle: the record is of this repository, workflow and units, and of the run that was read
@@ -1126,9 +1208,9 @@ class Cycle:
                                          'outcome': prior['outcome'], 'conclusion': prior['conclusion'],
                                          'hold': (prior['hold'] or {}).get('code'),
                                          'hold_stage': (prior['hold'] or {}).get('stage')}]
-        limit = retry.DEFAULT_LIMITS.max_attempts
+        limit = self.limits.max_attempts
         if len(links) + 1 > limit:
-            hold('RESUME_LIMIT', f'{len(links)} cycle runs of this window already ran: at most {limit} (max_attempts of #243)',
+            hold('RESUME_LIMIT', f'{len(links)} cycle runs of this window already ran: at most {limit} (max_attempts of #235)',
                  attempts=len(links) + 1, max_attempts=limit)
         self.record['resumed_from'].update(
             chain=links, op_id=cycle['op_id'], outcome=prior['outcome'], conclusion=prior['conclusion'],
@@ -1189,17 +1271,29 @@ class Cycle:
         if missing:
             raise Hold('PROMOTE_DEPENDENCY_MISSING', f'the promotion needs {missing[0]} proven first', 'promote', self.names)
 
+    def failure_evidence(self, observation):
+        """The jobs of the failed attempt, judged by ``cycle_failure_evidence`` (read once, by GET): the code the API
+        proves or None, its basis, and what the record keeps of the jobs and the steps. Nothing is read from a log."""
+        run = observation['run']
+        key = (run['id'], run['run_attempt'])
+        if key not in self._evidence:
+            state, rows = self._listing(
+                f"/repos/{self.repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", {}, 'jobs')
+            jobs = evidence_of.read_jobs(rows) if state == 'OK' else None
+            self._evidence[key] = evidence_of.judge(observation['conclusion'], jobs, self._writers)
+        return self._evidence[key]
+
     def failure_code(self, stage, observation):
         """The cause of a failed run, in the vocabulary of ``cycle_retry_policy``, or None.
 
-        The runner reads the conclusion and the jobs of a run, not its log, so it can name no cause today: every
-        failure is a code the policy does not know, and the policy says HOLD. A cause is added here when a run can
-        prove it, and then it is the policy that decides RETRY or REMEDIATE.
+        Only what the API proves (``cycle_failure_evidence``): the conclusion of the run, of its jobs and of their steps.
+        A failure whose cause is not proven has no code, the policy reads it as an unknown cause and the decision is
+        HOLD. The policy then decides RETRY, REMEDIATE or HOLD from the code and from the effect.
         """
-        return None
+        return self.failure_evidence(observation)['code']
 
-    def _stop_at(self, stage, units, entry, run, observation, code, detail, **evidence):
-        """Keep what was found in the record, so the next resume sees it, and stop."""
+    def _keep(self, stage, units, entry, run, observation):
+        """Keep the run found in the record, so the next resume sees it."""
         if entry is not None:
             kept = dict(entry, origin='CARRIED')
             if observation is not None and observation.get('state') == 'COMPLETED':
@@ -1218,6 +1312,10 @@ class Cycle:
         if kept is not None:
             self.record['stages'].append(kept)
             self.flush()
+
+    def _stop_at(self, stage, units, entry, run, observation, code, detail, **evidence):
+        """Keep what was found in the record, so the next resume sees it, and stop."""
+        self._keep(stage, units, entry, run, observation)
         raise Hold(code, detail, stage, units, evidence=evidence or None)
 
     def _single_promotion(self, release, titled):
@@ -1258,6 +1356,14 @@ class Cycle:
         state, titled = adapter.runs_like(self.reader, probe)
         if state != 'OK':
             raise Hold('STAGE_RUNS_NOT_READ', f'the runs of {stage} were not read: {titled}', stage, units)
+        # the failed runs of the earlier attempts (#235): the record names them, the listing must still show every one,
+        # and they are not the run of the attempt that counts
+        retried = list(entry.get('retried_runs') or ()) if entry else []
+        earlier = {item['run_id'] for item in retried}
+        if earlier - {run['id'] for run in titled}:
+            self._stop_at(stage, units, entry, None, None, 'RESUME_STAGE_DIVERGED',
+                          f'a run of an earlier attempt of {stage} that the record names is not listed any more')
+        titled = [run for run in titled if run['id'] not in earlier]
         if stage == 'promote':
             self._single_promotion(inputs['release'], titled)
         recorded = entry is not None and entry['run_id'] is not None
@@ -1294,7 +1400,8 @@ class Cycle:
                     self._stop_at(stage, units, entry, None, None, 'RESUME_DISPATCH_UNSETTLED',
                                   f'an earlier dispatch of {stage} was not settled and the earlier run ended less than '
                                   f'{QUIET_SECONDS} s ago')
-            return self._dispatch(stage, units, inputs)
+            return self._dispatch(stage, units, inputs, acknowledged=earlier, retried=retried,
+                                  attempt_number=len(retried) + 1)
         return self._confirm(stage, units, inputs, entry, run, probe)
 
     def _confirm(self, stage, units, inputs, entry, run, probe):
@@ -1334,7 +1441,7 @@ class Cycle:
             self._stop_at(stage, units, entry, run, observation, 'RESUME_STAGE_DIVERGED',
                           f'the run of {stage} is not in the order and the window of the cycle')
         if conclusion != 'success':
-            self._failed(stage, units, entry, run, observation, probe)
+            return self._failed(stage, units, inputs, entry, run, observation, probe)
         self._last = {'id': run['id'], 'created': created, 'head': position}
         proof = {'by': 'RECORD' if entry is not None and entry['run_id'] is not None else 'LISTING',
                  'recorded_in': self.prior['run_id'] if entry is not None and entry['run_id'] is not None else None,
@@ -1344,28 +1451,127 @@ class Cycle:
                      'step_sha256': again['key'], 'dispatch_outcome': entry['dispatch_outcome'] if entry else 'FOUND_BY_LISTING',
                      'run_id': run['id'], 'attempt': 1, 'url': run_url(self.repository, run['id']),
                      'conclusion': 'success', 'origin': 'INHERITED', 'proof': proof}
+        if entry is not None and entry.get('retried_runs'):   # the failed attempts of this stage stay named for the next resume
+            inherited['retried_runs'] = [dict(item) for item in entry['retried_runs']]
         self.record['stages'].append(inherited)
         self.flush()
         self.proven.add((stage, tuple(units)))
         self._log(f"{stage} {' '.join(units)}: run {run['id']} proven again, not dispatched")
         return observation
 
-    def _failed(self, stage, units, entry, run, observation, probe):
-        """A run that ended without success: the policy of #243 decides, with the effect the adapter reads."""
+    def _failed(self, stage, units, inputs, entry, run, observation, probe):
+        """A run that ended without success: decide with the policy of #235, record the decision, and act only where the
+        table of stages allows it.
+
+        The cause is what the API proves (``failure_code``), the effect is what the adapter reads from the writer jobs
+        (``NONE_BY_THIS_ATTEMPT`` only when no writer job ran), and the attempts are the failed runs of this stage so far.
+        RETRY and REMEDIATE are acted on only for the stages ``may_redispatch`` lets through, by the same dispatch a
+        stage with no run gets; every other decision, and every unknown, is a HOLD that keeps the run in the record.
+        """
         writers = adapter.writer_jobs({'jobs': probe['workflow_declares']['jobs']})
+        self._writers = writers
         effect = retry.EFFECT_NONE if adapter.classify(observation, writers)['destination_effect'] == \
             'NONE_BY_THIS_ATTEMPT' else retry.EFFECT_UNKNOWN
+        code = self.failure_code(stage, observation)
+        judged = self.failure_evidence(observation)
+        retried = list(entry.get('retried_runs') or ()) if entry else []
+        attempts = len(retried) + 1   # the failed runs of this stage, this one included
         now = self.clock()
-        failure = retry.Failure(self.failure_code(stage, observation) or 'UNSPECIFIED', effect)
-        decision = retry.decide(retry.Outcome(False, False, failure), retry.AttemptState(1, now), retry.DEFAULT_LIMITS, now)
+        failure = retry.Failure(code or 'UNSPECIFIED', effect)
+        decision = retry.decide(retry.Outcome(False, False, failure), retry.AttemptState(attempts, self.started),
+                                self.limits, now)
         facts = {'run_id': run['id'], 'conclusion': observation['conclusion'], 'effect': effect, 'policy': decision.outcome,
-                 'reason': decision.reason, 'failure_class': decision.failure_class, 'action': decision.action}
-        if decision.outcome in (retry.RETRY, retry.REMEDIATE):
-            self._stop_at(stage, units, entry, run, observation, 'RETRY_NOT_IMPLEMENTED',
-                          f'the policy says {decision.outcome} for {stage}; the runner does not re-run a stage', **facts)
+                 'reason': decision.reason, 'failure_class': decision.failure_class, 'action': decision.action,
+                 'attempt': attempts, 'cause': code, 'cause_basis': judged['basis'], 'jobs': judged['jobs']}
+        refusal = self.may_redispatch(stage, decision) if decision.outcome in (retry.RETRY, retry.REMEDIATE) else None
+        row = {'stage': stage, 'units': list(units), 'run_id': run['id'], 'attempt': attempts, 'conclusion':
+               observation['conclusion'], 'code': code, 'basis': judged['basis'], 'effect': effect,
+               'failure_class': decision.failure_class, 'policy': decision.outcome, 'reason': decision.reason,
+               'action': decision.action, 'delay_seconds': decision.delay_seconds, 'executed': None, 'hold': None}
+        if decision.outcome in (retry.RETRY, retry.REMEDIATE) and refusal is None:
+            row['executed'] = 'REDISPATCH_REQUESTED'
+            self._decided(row)
+            retried.append({'run_id': run['id'], 'attempt': run['run_attempt'], 'conclusion': observation['conclusion'],
+                            'code': code, 'effect': effect, 'policy': decision.outcome, 'action': decision.action})
+            self._log(f"{stage} {' '.join(units)}: run {run['id']} ended {observation['conclusion']}, the policy says "
+                      f'{decision.outcome} ({decision.reason}), dispatching it again as attempt {attempts + 1}')
+            if decision.delay_seconds:   # the backoff of the policy; ``_dispatch`` checks the budget of the cycle after it
+                self.sleep(decision.delay_seconds)
+            before = len(self.record['stages'])
+            try:
+                return self._dispatch(stage, units, inputs, acknowledged={item['run_id'] for item in retried},
+                                      retried=retried, attempt_number=attempts + 1)
+            except Hold:
+                if len(self.record['stages']) == before:   # the dispatch stopped before it left its own entry
+                    self._keep(stage, units, entry, run, observation)
+                raise
+        if refusal is not None:
+            row['hold'] = refusal[0]
+            self._decided(row)
+            self._stop_at(stage, units, entry, run, observation, refusal[0], refusal[1], **facts)
+        row['hold'] = 'RETRY_NOT_AUTHORIZED'
+        self._decided(row)
         self._stop_at(stage, units, entry, run, observation, 'RETRY_NOT_AUTHORIZED',
                       f"the run of {stage} ended {observation['conclusion']} and the policy says {decision.outcome} "
                       f'({decision.reason})', **facts)
+
+    def may_redispatch(self, stage, decision):
+        """None when the table lets the runner dispatch the stage again; else (the code of the HOLD, why)."""
+        if stage in NEVER_REDISPATCHED:
+            return ('PROMOTE_NOT_REDISPATCHED', f'the policy says {decision.outcome} for {stage}; a promotion is never '
+                    'dispatched again: only the independent read of the destination decides what it did')
+        if decision.outcome == retry.RETRY:
+            return None   # a transient cause and an effect that is NONE: the failed run wrote nothing
+        if decision.action == 'RECONCILE' and stage in RECONCILE_BY_RERUN:
+            return None   # a create-once stage whose own run reads first
+        return ('RECONCILE_NOT_AVAILABLE', f'the policy says REMEDIATE ({decision.action}) for {stage}; the runner has no '
+                'read that reconciles it, so nothing is dispatched again')
+
+    def _decided(self, row):
+        decisions = self.record['decisions']
+        if len(decisions) < MAX_DECISIONS:
+            decisions.append(row)
+        self.flush()
+
+    # -- FinOps (#238): the budget before a dispatch, the alert, the consumption of the cycle
+    def _budget(self, stage, units, attempt_number):
+        """The budget check before a dispatch. A HOLD is the end of the dispatch, never a bypass of another gate."""
+        if self.finops is None:
+            return
+        result = cycle_finops.check(self.finops, attempts=attempt_number, now=self.clock())
+        kept = self.record['finops']['preflights']
+        if len(kept) < cycle_finops.MAX_PREFLIGHTS_KEPT:
+            kept.append(dict(result, stage=stage, units=list(units)))
+        if result['decision'] == cycle_finops.HOLD:
+            raise Hold('BUDGET_HOLD', f"the budget check stops the dispatch of {stage}: {', '.join(result['blocking'])}",
+                       stage, units, evidence={'finops': result})
+        if result['reported']:
+            self._log(f"{stage}: the budget check reports {', '.join(result['reported'])} and does not stop the dispatch")
+
+    def _alert(self):
+        """The alert of the consumption read: emitted once per level to the destination of the parameters."""
+        if self.alerts is not None:
+            if self.resume is None or self.prior is not None:   # a resume that did not read its earlier record cannot know
+                self.alerts.consider()                           # the levels already said, so it says nothing
+            self.record['finops']['alert'] = self.alerts.level()
+
+    def _measure(self):
+        """The consumption of the runs of this cycle, by the API. It never changes the outcome of the cycle."""
+        runs = []
+        for entry in self.record['stages']:
+            for item in [entry] + list(entry.get('retried_runs') or ()):
+                if item.get('run_id') is not None:
+                    runs.append({'run_id': item['run_id'], 'workflow': entry['workflow'], 'cycle': self.window,
+                                 'unit': '+'.join(entry['units'])})
+        # the earlier cycle runs of the window; this run is not among them (it is in progress: its job has not ended)
+        for link in (self.record.get('resumed_from') or {}).get('chain') or ():
+            runs.append({'run_id': link['run_id'], 'workflow': WORKFLOW_FILE, 'cycle': self.window,
+                         'unit': '+'.join(self.names)})
+        try:
+            measurement = cycle_finops.measure(self._listing, self.repository, runs, in_progress=[self.run_id])
+        except Exception as error:   # a report of consumption must never stop or change a cycle
+            measurement = {'complete': False, 'problems': [f'NOT_MEASURED {type(error).__name__}']}
+        self.record['finops']['measurement'] = measurement
 
     # -- the seven stages
     def _members(self, units):
@@ -1379,6 +1585,7 @@ class Cycle:
         try:
             if self.resume is not None:
                 self._prepare_resume()
+            self._alert()
             self._chain()
             self.record['outcome'] = 'COMPLETE'
         except Hold as hold:
@@ -1387,10 +1594,12 @@ class Cycle:
                                    'units': list(hold.units) if hold.units else None,
                                    'expected_title': hold.expected_title, 'observed_title': hold.observed_title,
                                    'evidence': hold.evidence}
+        self._alert()   # idempotent: a level is emitted once, also when the cycle held before it could say it
         if self.resume is not None:
             kinds = [entry.get('origin') for entry in self.record['stages']]
             self.record['resumed_from']['summary'] = {
                 'inherited': kinds.count('INHERITED'), 'dispatched': self.dispatched}
+        self._measure()
         self.flush()
         return self.record
 
@@ -1494,8 +1703,18 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
     run.add_argument('--poll-seconds', type=int, default=POLL_SECONDS)
     run.add_argument('--deadline-minutes', type=int, default=DEADLINE_MINUTES)
     run.add_argument('--from-run', dest='resume_run', default=None, help='the cycle run to resume, <run id> or <run id>-a<attempt>')
+    run.add_argument('--finops-params', default=None, help='JSON file with the FinOps parameters of #238 (budget check and '
+                     'alert); without it the consumption of the cycle is measured and reported, nothing is checked')
     arguments = parser.parse_args(argv)
+    limits = finops_params = None
     try:
+        if arguments.finops_params is not None:
+            try:
+                finops_params = cycle_finops.load_params(Path(arguments.finops_params).read_text(encoding='utf-8'))
+                limits = retry.RetryLimits(max_attempts=finops_params.limits['max_attempts'],
+                                           max_duration_seconds=finops_params.limits['max_duration_seconds'])
+            except (OSError, UnicodeError, cycle_finops.ParamsError, ValueError) as error:
+                raise Refused(f'the FinOps parameters are not usable: {error}') from error
         context = read_context(environ, arguments.sha)
         values, masked = read_variables(environ)
         _mask(masked)
@@ -1524,7 +1743,8 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
         authorize=authorizer, run_id=context['run_id'], attempt=context['attempt'], clock=clock,
         sleep=sleep, monotonic=monotonic, poll_seconds=arguments.poll_seconds,
         deadline_minutes=arguments.deadline_minutes, out=out_dir, resume=arguments.resume_run,
-        config_of=lambda cycle_window_: config_sha256(promote_text, cycle_window_, values))
+        config_of=lambda cycle_window_: config_sha256(promote_text, cycle_window_, values),
+        limits=limits, finops_params=finops_params)
     record = cycle.run()
     _summary(record, environ)
     if record['outcome'] == 'HOLD':

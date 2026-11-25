@@ -408,7 +408,8 @@ class Node24EquivalenceAndDeterminismTests(TrustFixtureCase):
         real = generate_recipe(self.def_real, trust=self.trust_real, candidate_root=ROOT)
         self.assertEqual(real.melange_recipe_bytes, self.original_recipe_bytes)
         self.assertEqual(real.eligibility.status, "HOLD")
-        self.assertEqual(real.eligibility.reason_code, "D46_EVIDENCE_ABSENT")
+        # The real D46 evidence of nodejs24 (#271) holds the Wolfi fixes the official 24.22.3 does not prove.
+        self.assertEqual(real.eligibility.reason_code, "CVE_REGRESSION_D46_HOLD")
         self.assertEqual(real.eligibility.gates["D41_EVIDENCE"], "PASS")
         self.assertEqual(real.eligibility.gates["CANDIDATE_TREE"], "PASS")
 
@@ -929,8 +930,8 @@ class AdversarialAndSecurityGateTests(TrustFixtureCase):
         hold(generate_recipe(definition, trust=trust, candidate_root=root), "D41_SUBJECT_MISMATCH", "D41_EVIDENCE")
 
         # D46: absent, not approved, bound elsewhere, regression.
-        hold(generate_recipe(self.def_real, trust=self.trust_real, candidate_root=ROOT),
-             "D46_EVIDENCE_ABSENT", "D46_NON_REGRESSION")
+        trust, definition, root = self.scenario({k: v for k, v in self.files.items() if k != NON_REGRESSION})
+        hold(generate_recipe(definition, trust=trust, candidate_root=root), "D46_EVIDENCE_ABSENT", "D46_NON_REGRESSION")
         hold(self.evaluate(replace(self.def_ok, coverage_metadata=replace(cov, non_regression_sha256="1" * 64))),
              "D46_EVIDENCE_NOT_APPROVED", "D46_NON_REGRESSION")
         for name, content, code in (
@@ -1182,7 +1183,7 @@ class MechanicalPrContractAndCliTests(TrustFixtureCase):
         hold_contract = prepare_mechanical_pr_contract(self.def_real, trust=self.trust_real, candidate_root=ROOT)
         self.assertFalse(hold_contract["eligibility"]["eligible"])
         self.assertEqual(hold_contract["eligibility"]["status"], "HOLD")
-        self.assertEqual(hold_contract["eligibility"]["reason_code"], "D46_EVIDENCE_ABSENT")
+        self.assertEqual(hold_contract["eligibility"]["reason_code"], "CVE_REGRESSION_D46_HOLD")
         self.assertEqual(hold_contract["artifacts"], [])
         self.assertIsNone(hold_contract["release_lock"])
 
