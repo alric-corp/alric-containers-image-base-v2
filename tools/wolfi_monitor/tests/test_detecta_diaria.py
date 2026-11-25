@@ -592,13 +592,27 @@ def rota(severidades, forn=None, corrigida='21.0.13.1-r0', classe='ANUNCIADA_NAO
     return java(v, classificador=Tabela({}, (classe, None)), severidades=severidades, forn=forn)
 
 
+def rota_dotnet(severidades, forn=None, corrigida='10.0.115-r0', classe='ANUNCIADA_NAO_INSTALAVEL'):
+    """One runtime finding of dotnet10 whose fix the vendor shipped (release 10.0.15, dated 2026-11-10) and Wolfi cannot
+    install (or can, by ``classe``): the family whose release data carries a date the window can start from."""
+    runtime = sbom(apk('D', 'dotnet-10', '10.0.114-r1', 'dotnet-10'))
+    v = vuln('CVE-1', 'dotnet-10', '10.0.114-r1', corrigida, 'pkg:apk/wolfi/dotnet-10@10.0.114-r1')
+    p = plataforma(None, 'dotnet10', sbom=runtime, trivy=trivy(v))
+    linha_lida = dd.linha_do_fornecedor('dotnet', '10.0', (forn or FEED['fornecedores'])['dotnet'], AGORA)
+    monitor = {'generated_at': '2026-11-19T10:39:10Z', 'mapping': {'rows': [
+        {'name': 'dotnet-10', 'version': '10.0.114-r1', 'architecture': 'x86_64', 'origin': 'dotnet-10',
+         'recipe_state': 'present'}]}}
+    return dd.avaliar_unidade('dotnet10', 'r1-a1', (p,), Tabela({}, (classe, None)), FEED['secdb'], linha_lida, monitor,
+                              None, AGORA, severidades)
+
+
 class OfficialSeverityTest(unittest.TestCase):
     """D21-R1: the policy class of a finding comes from the official severity, never from the feed's."""
 
     def test_critical_or_high_is_immediate_and_needs_no_window(self):
         for valor in ('CRITICAL', 'HIGH'):
             with self.subTest(valor):
-                u = rota({'CVE-1': oficial(valor)})
+                u = rota_dotnet({'CVE-1': oficial(valor)})
                 a = u['achados'][0]
                 self.assertEqual((a['acao'], a['categoria_severidade'], a['severidade_politica']),
                                  (dd.ROTA_ALTERNATIVA, dd.GRAVE, valor))
@@ -609,31 +623,50 @@ class OfficialSeverityTest(unittest.TestCase):
     def test_medium_or_low_keeps_the_window_counted_from_the_proven_instant(self):
         for valor in ('MEDIUM', 'LOW'):
             with self.subTest(valor):
-                u = rota({'CVE-1': oficial(valor)})
+                u = rota_dotnet({'CVE-1': oficial(valor)})
                 a = u['achados'][0]
                 self.assertEqual((a['acao'], a['categoria_severidade']), (dd.ROTA_ALTERNATIVA, dd.LEVE))
                 g = u['gatilhos_seletor'][0]
-                publicada = a['fornecedor']['publicada']
+                # release 10.0.15 of .NET, published on 2026-11-10 (a date without a time is the whole UTC day)
                 self.assertEqual((g['regra'], g['janela'], g['inicio_mais_cedo'], g['inicio_mais_tarde'],
-                                  g['severidade_oficial']), ('72h', 'INICIADA', publicada, publicada, valor))
-                self.assertIn(g['prazo_72h'], ('VENCIDO', 'NAO_VENCIDO'))     # an exact instant is never undetermined
+                                  g['severidade_oficial'], g['prazo_72h']),
+                                 ('72h', 'INICIADA', '2026-11-10T00:00:00Z', '2026-11-11T00:00:00Z', valor, 'VENCIDO'))
 
     def test_the_instant_names_its_source_and_hash(self):
-        g = rota({'CVE-1': oficial('LOW')})['gatilhos_seletor'][0]
-        doc = FEED['fornecedores']['java']['latest']
-        self.assertEqual(g['fonte_do_instante'], {'documento': 'latest', 'url': doc['url'],
+        g = rota_dotnet({'CVE-1': oficial('LOW')})['gatilhos_seletor'][0]
+        doc = FEED['fornecedores']['dotnet']['releases']
+        self.assertEqual(g['fonte_do_instante'], {'documento': 'releases', 'url': doc['url'],
                                                    'sha256': doc['sha256'], 'obtido_em': doc['obtido_em']})
-        f = rota({'CVE-1': oficial('LOW')})['achados'][0]['fornecedor']['instante']
-        self.assertEqual((f['estado'], f['fonte']['documento']), ('PROVADO', 'latest'))
-        self.assertEqual(f['publicada'], FEED['fornecedores']['java']['latest']['documento'][0]['binary']['updated_at'])
-        self.assertIn('data de publicação da release 21.0.13.1', f['base'])
+        f = rota_dotnet({'CVE-1': oficial('LOW')})['achados'][0]['fornecedor']['instante']
+        self.assertEqual((f['estado'], f['publicada'], f['fonte']['documento']), ('PROVADO', '2026-11-10', 'releases'))
+        self.assertIn('data de publicação da release 10.0.15', f['base'])
+
+    def test_the_temurin_update_time_is_not_proof_of_when_the_fix_was_available(self):
+        # review 2, P2-2 of PR #284: updated_at is the newest GA binary's time, not the date of the release with the fix
+        for valor, regra, janela in (('MEDIUM', '72h', 'NAO_INICIADA'), ('HIGH', 'imediata', 'NAO_SE_APLICA')):
+            with self.subTest(valor):
+                u = rota({'CVE-1': oficial(valor)})
+                a = u['achados'][0]
+                self.assertEqual((a['acao'], a['fornecedor']['estado'], a['fornecedor']['publicada']),
+                                 (dd.ROTA_ALTERNATIVA, dd.CORRIGIDO, None))
+                instante = a['fornecedor']['instante']
+                self.assertEqual((instante['estado'], instante['fonte']['documento']), ('SEM_PROVA', 'latest'))
+                self.assertEqual(instante['referencia_nao_provada'],
+                                 FEED['fornecedores']['java']['latest']['documento'][0]['binary']['updated_at'])
+                self.assertIn('não prova', instante['motivo'])
+                g = u['gatilhos_seletor'][0]
+                self.assertEqual((g['regra'], g['janela'], g['inicio_mais_cedo'], g['inicio_mais_tarde'],
+                                  g['prazo_72h'], g['instante_estado']),
+                                 (regra, janela, None, None, 'INDETERMINADO', 'SEM_PROVA'))
 
     def test_without_proof_of_when_the_fix_was_available_the_window_is_not_started(self):
         forn = copy.deepcopy(FEED['fornecedores'])
-        forn['java']['latest']['documento'][0]['binary']['updated_at'] = None
+        for release in forn['dotnet']['releases']['documento']['releases']:
+            if release['release-version'] == '10.0.15':
+                release['release-date'] = None
         for valor, regra, janela in (('MEDIUM', '72h', 'NAO_INICIADA'), ('HIGH', 'imediata', 'NAO_SE_APLICA')):
             with self.subTest(valor):
-                u = rota({'CVE-1': oficial(valor)}, forn=forn)
+                u = rota_dotnet({'CVE-1': oficial(valor)}, forn=forn)
                 a = u['achados'][0]
                 self.assertEqual((a['acao'], a['fornecedor']['estado'], a['fornecedor']['publicada'],
                                   a['fornecedor']['instante']['estado']),
@@ -643,6 +676,15 @@ class OfficialSeverityTest(unittest.TestCase):
                                   g['horas_min'], g['horas_max'], g['prazo_72h'], g['instante_estado']),
                                  (regra, janela, None, None, None, None, 'INDETERMINADO', 'SEM_PROVA'))
                 self.assertIn('sem data na fonte', g['base'])
+
+    def test_the_level_and_the_provider_of_the_severity_travel_with_the_trigger(self):
+        casos = {'CNA': oficial('HIGH', 'CNA'), 'ADP': oficial('HIGH', 'ADP'),
+                 'CNA_TERCEIRA': oficial('HIGH', 'CNA_TERCEIRA')}
+        for nivel, o in casos.items():
+            with self.subTest(nivel):
+                g = rota_dotnet({'CVE-1': dict(o, provedor='quem-leu')})['gatilhos_seletor'][0]
+                self.assertEqual((g['severidade_nivel'], g['severidade_provedor'], g['severidade_oficial']),
+                                 (nivel, 'quem-leu', 'HIGH'))
 
     def test_an_unknown_severity_is_never_a_swap_and_never_below_high(self):
         for severidades in ({}, {'CVE-1': dict(oficial('HIGH'), estado=sv.SEM_METRICA, valor=None)},

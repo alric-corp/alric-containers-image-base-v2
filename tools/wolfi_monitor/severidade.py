@@ -16,6 +16,8 @@ its URL, instant and SHA-256 (``captura``). Reading rules, none of them a guess:
   ``baseSeverity`` and ``baseScore``. A metric whose ``baseSeverity`` does not match the CVSS qualitative band
   of its ``baseScore`` (0.1-3.9 LOW, 4.0-6.9 MEDIUM, 7.0-8.9 HIGH, 9.0-10.0 CRITICAL) makes the record ``INVALIDA``:
   nothing is read from a record that contradicts itself;
+- a CNA that is a third party (``CNAS_TERCEIRAS``: VulnCheck) is read like any CNA but labelled ``CNA_TERCEIRA`` and
+  never ``CNA``: its score is not the vendor's own assessment, and the consumer decides whether a swap may rest on it;
 - only when the CNA gives no metric, the ``adp`` container of **CISA-ADP** (an Authorized Data Publisher of the same
   record, run by CISA) is read, labelled ``nivel`` ``ADP``. Any other ADP is not read. The consumer may refuse the
   ``ADP`` level; it is never mixed into a ``CNA`` answer;
@@ -37,10 +39,14 @@ GRAVES = (HIGH, CRITICAL)
 INDETERMINADA = 'INDETERMINADA'
 LIDA, SEM_METRICA, SEM_REGISTRO, REJEITADA, INVALIDA, DIVERGENTE, NAO_CVE, NAO_CAPTURADA = (
     'LIDA', 'SEM_METRICA', 'SEM_REGISTRO', 'REJEITADA', 'INVALIDA', 'DIVERGENTE', 'NAO_CVE', 'NAO_CAPTURADA')
-CNA, ADP = 'CNA', 'ADP'
+CNA, CNA_TERCEIRA, ADP = 'CNA', 'CNA_TERCEIRA', 'ADP'
 ADP_CONFIAVEIS = frozenset({'CISA-ADP'})
+# A CNA that is a vulnerability-intelligence company, not the vendor or the project of the product: its CVSS is read and
+# labelled (``nivel`` ``CNA_TERCEIRA``) but is not the vendor's own assessment; the consumer decides whether a swap may
+# rest on it (open question to the Owner). A closed list, extended only by review.
+CNAS_TERCEIRAS = frozenset({'VulnCheck'})
 METRICAS = ('cvssV3_1', 'cvssV3_0', 'cvssV4_0')
-CVE_ID = re.compile(r'CVE-\d{4}-\d{4,}')
+CVE_ID = re.compile(r'CVE-[0-9]{4}-[0-9]{4,}')
 
 
 def eh_cve(identificador):
@@ -153,6 +159,8 @@ def ler(identificador, documento, fonte):
             continue
         registro = {'nivel': nivel, 'provedor': provedor, 'metrica': unica[0], 'pontuacao': unica[1],
                     'severidade': unica[2], 'vetor': unica[3]}
+        if nivel == CNA and provedor in CNAS_TERCEIRAS:
+            registro['nivel'] = CNA_TERCEIRA
         if escolhida is None:
             escolhida = registro
         else:

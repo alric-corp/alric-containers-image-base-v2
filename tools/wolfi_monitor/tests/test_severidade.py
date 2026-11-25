@@ -51,6 +51,34 @@ class RealRecordsTest(unittest.TestCase):
         r = ler('CVE-2026-33818', documento)
         self.assertEqual((r['estado'], r['valor'], r['nivel'], r['provedor']), (sv.LIDA, 'HIGH', sv.ADP, 'CISA-ADP'))
 
+    def test_a_third_party_cna_is_read_but_labelled_never_as_the_vendors(self):
+        # VulnCheck, a vulnerability-intelligence company, is the CNA of the two libexpat records of the real fixtures
+        terceiras = {i for i, e in C5.items() if e['documento']['containers']['cna']['providerMetadata']['shortName']
+                     == 'VulnCheck'}
+        self.assertEqual(len(terceiras), 2)
+        for identificador in terceiras:
+            documento, fonte = real(identificador)
+            r = ler(identificador, documento, fonte)
+            self.assertEqual((r['estado'], r['nivel'], r['provedor']), (sv.LIDA, sv.CNA_TERCEIRA, 'VulnCheck'))
+            self.assertIn(r['valor'], sv.NIVEIS)                  # still read: the consumer decides what rests on it
+            self.assertNotEqual(r['nivel'], sv.CNA)
+        # the vendor's own CNAs stay CNA
+        for identificador, provedor in (('CVE-2026-114938', 'oracle'), ('CVE-2026-114149', 'microsoft')):
+            documento, _ = real(identificador)
+            self.assertEqual((ler(identificador, documento)['nivel'], ler(identificador, documento)['provedor']),
+                             (sv.CNA, provedor))
+        # and the label is by the provider, not by the id
+        documento, _ = real('CVE-2026-114938')
+        documento['containers']['cna']['providerMetadata']['shortName'] = 'VulnCheck'
+        self.assertEqual(ler('CVE-2026-114938', documento)['nivel'], sv.CNA_TERCEIRA)
+
+    def test_digits_are_ascii_only(self):
+        for identificador in ('CVE-٢٠٢٦-١١٤٩٣٨', 'CVE-２０２６-１１４９３８', 'CVE-2026-１１４９３８'):
+            with self.subTest(identificador):
+                self.assertFalse(sv.eh_cve(identificador))
+                self.assertEqual(sv.nao_capturada(identificador)['estado'], sv.NAO_CVE)
+        self.assertTrue(sv.eh_cve('CVE-2026-114938'))
+
     def test_every_real_record_of_the_fixtures_is_read(self):
         estados = {sv.ler(i, e['documento'], e['fonte'])['estado'] for i, e in C5.items()}
         self.assertEqual(estados, {sv.LIDA})

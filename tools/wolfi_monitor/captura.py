@@ -274,7 +274,7 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
         manifesto['indice'][arq] = _entrada(indice)
     manifesto['fonte_indice'] = BASE_WOLFI
     # vendor documents of the families of the units
-    fornecedores, falhas_fornecedor = {}, []
+    fornecedores, falhas_fornecedor, tentados = {}, [], set()
     familias = {}
     for u in unidades:
         fam = detecta_diaria.familia(u['unidade'])
@@ -284,8 +284,9 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
     for nome in sorted(familias):
         for linha in sorted(familias[nome]):
             for chave_doc, rotulo, url, texto in fornecedor_fontes(nome, linha):
-                if chave_doc in fornecedores.get(nome, {}):
+                if (nome, chave_doc) in tentados:     # a document two lines share is asked once, ok or failed
                     continue
+                tentados.add((nome, chave_doc))
                 registro, corpo = cap.get(rotulo, f'vendor_{nome}', url, meta={'familia': nome, 'linha': linha})
                 if corpo is None:
                     falhas_fornecedor.append(rotulo)

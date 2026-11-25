@@ -244,7 +244,13 @@ def _java(linha, d, agora):
     disponiveis = d['disponiveis']
     suportada = (int(linha) in disponiveis['available_lts_releases']
                  or int(linha) == disponiveis['most_recent_feature_release'])
-    return [{'versao': versao, 'data': ultimo['binary']['updated_at'], 'seguranca': None}], {
+    # ``updated_at`` is when the binary of the newest GA was last updated, not when the release that carries a fix was
+    # published (a fix shipped in an older release is dated later by it): it is kept as a reference and never as proof
+    # of the start of a window (review 2, P2-2 of PR #284)
+    return [{'versao': versao, 'data': None, 'seguranca': None,
+             'data_referencia': ultimo['binary']['updated_at'],
+             'nota_data': 'a API do Adoptium só dá o updated_at do binário da GA mais nova, que não prova quando a '
+                          'correção ficou disponível'}], {
         'suportada': suportada, 'fim_suporte': None,
         'base_suporte': 'Adoptium: LTS disponível ou a feature release mais recente (sem data de fim na API)'}
 
@@ -276,8 +282,10 @@ def correcao_no_fornecedor(linha_lida, necessaria, vulnerabilidade):
                                          for k in ('url', 'sha256', 'obtido_em')}}
     if primeira['data'] is None:
         # the fix exists in the vendor's line, but the source does not date its release: no proof of the start
-        instante = {'estado': 'SEM_PROVA', 'motivo': f'a fonte do fornecedor não data a release {primeira["versao"]}',
-                    'fonte': fonte}
+        instante = {'estado': 'SEM_PROVA', 'fonte': fonte,
+                    'motivo': primeira.get('nota_data') or f'a fonte do fornecedor não data a release {primeira["versao"]}'}
+        if primeira.get('data_referencia'):
+            instante['referencia_nao_provada'] = primeira['data_referencia']
     else:
         instante = {'estado': 'PROVADO', 'publicada': primeira['data'], 'fonte': fonte,
                     'base': f'data de publicação da release {primeira["versao"]} na fonte oficial do fornecedor'}
@@ -572,7 +580,11 @@ def _gatilho_da_correcao(item, agora):
     else:
         inicio = dado_seletor.inicio_do_fornecedor(f['publicada'], f'release {f["versao"]} do fornecedor')
         dados = dado_seletor.contagem(tipo, inicio, agora, regra)
-    return {**dados, 'severidade_oficial': item['severidade_politica'], 'fonte_do_instante': f['instante']['fonte'],
+    oficial = item['severidade_oficial']
+    # nivel (CNA, CNA_TERCEIRA or ADP) and provedor travel with the trigger, so the selector (#216) can refuse a swap
+    # that rests on a level the Owner has not accepted
+    return {**dados, 'severidade_oficial': item['severidade_politica'], 'severidade_nivel': oficial['nivel'],
+            'severidade_provedor': oficial['provedor'], 'fonte_do_instante': f['instante']['fonte'],
             'instante_estado': f['instante']['estado']}
 
 

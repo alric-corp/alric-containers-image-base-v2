@@ -255,6 +255,30 @@ class FailureTest(CapturaBase):
         self.assertNotIn('historico', self.manifesto()['fornecedores']['go'])
         self.assertEqual(self.registros()['resumo']['falhas_de_fornecedor'], ['go-release-history.html'])
 
+    def test_a_document_that_two_lines_share_fails_once_and_the_capture_goes_on(self):
+        # review 2, P2-1 of PR #284: the history of Go is shared by go1-25 and go1-26; its failure was asked again by the
+        # second line and the duplicate label escaped as a ValueError (status 3, no manifest)
+        estavel = self.estavel()
+        go = json.loads(json.dumps(next(u for u in estavel['unidades'] if u['unidade'] == 'go1-25')))
+        go['unidade'] = 'go1-26'
+        for membro in go['membros']:
+            membro['membro'] = membro['membro'].replace('go1-25', 'go1-26')
+        estavel['unidades'].append(go)
+        alvo = 'https://go.dev/doc/devel/release'
+        rede = Rede(falhas={alvo: http(alvo, 503)})
+        codigo = captura.capturar(estavel, self.saida, self.raiz, Relogio(), rede, chave=CHAVE)
+        self.assertEqual(codigo, 11)
+        self.assertEqual(rede.pedidos.count(alvo), 1)
+        self.assertEqual(self.registros()['resumo']['falhas_de_fornecedor'], ['go-release-history.html'])
+        self.assertNotIn('historico', self.manifesto()['fornecedores']['go'])
+        self.assertIn('dl', self.manifesto()['fornecedores']['go'])
+        # ... and when it succeeds, each shared document is also asked once
+        saida = os.path.join(self.tmp.name, 'ok')
+        rede = Rede()
+        self.assertEqual(captura.capturar(estavel, saida, self.raiz, Relogio(), rede, chave=CHAVE), 0)
+        for url in ('https://go.dev/doc/devel/release', 'https://go.dev/dl/?mode=json&include=all'):
+            self.assertEqual(rede.pedidos.count(url), 1)
+
     def test_an_essential_source_that_fails_stops_everything_and_leaves_the_evidence(self):
         for rotulo, alvo in (('secdb', captura.URL_SECDB), ('indice', captura.URL_INDICE.format(arq='aarch64'))):
             with self.subTest(rotulo):
