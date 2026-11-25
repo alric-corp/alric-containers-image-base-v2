@@ -1,18 +1,38 @@
 # Code owners of the files that define what the Factory trusts (#234, D60 5).
 #
 # THIS FILE HAS NO EFFECT BY ITSELF. It only takes effect when the Owner turns on "Require review from Code
-# Owners" in the protection of the develop branch and creates the team below with the accounts that may approve
-# (docs/engineering/gate-protegido-identidade-d60.md, section 6, S2 and S4). The CODEOWNERS file that counts is the
-# one on the BASE branch of the pull request. pipeline/scripts/identity_gate.py holds the same list of paths
-# (PROTECTED_PREFIXES and PROTECTED_FILES) and a contract test equates the two.
+# Owners" in the protection of the develop branch and creates the team below, VISIBLE and with write permission,
+# with the accounts that may approve (docs/engineering/gate-protegido-identidade-d60.md, section 6, S2 and S4).
+# A team that does not exist, or has no write access, is IGNORED IN SILENCE by GitHub: read the CODEOWNERS errors
+# (activation reading 7). The CODEOWNERS file that counts is the one on the BASE branch of the pull request.
+# pipeline/scripts/identity_gate.py holds the same list of paths (PROTECTED_PREFIXES and PROTECTED_FILES) and a
+# contract test equates the two and recomputes the scripts the privileged workflows call.
 #
-# Order matters: the last matching pattern takes precedence.
+# Order matters: the last matching pattern takes precedence. Every owner is a team, never an individual login.
 
-/.github/workflows/                       @alric-corp/factory-code-owners
-/.github/CODEOWNERS                       @alric-corp/factory-code-owners
-/pipeline/identity/                       @alric-corp/factory-code-owners
-/pipeline/scripts/identity_policy_check.py @alric-corp/factory-code-owners
-/pipeline/scripts/identity_gate.py        @alric-corp/factory-code-owners
-/policies/                                @alric-corp/factory-code-owners
-/build_tests/test_identity_*              @alric-corp/factory-code-owners
-/tests/contracts/test_identity_*          @alric-corp/factory-code-owners
+/.github/workflows/                          @alric-corp/factory-code-owners
+/.github/actions/                            @alric-corp/factory-code-owners
+/pipeline/identity/                          @alric-corp/factory-code-owners
+/pipeline/requirements/                      @alric-corp/factory-code-owners
+/policies/                                   @alric-corp/factory-code-owners
+/build_tests/test_identity_*                 @alric-corp/factory-code-owners
+/tests/contracts/test_identity_*             @alric-corp/factory-code-owners
+/.github/CODEOWNERS                          @alric-corp/factory-code-owners
+/pipeline/melange/melange-version.txt        @alric-corp/factory-code-owners
+/pipeline/reports-version.txt                @alric-corp/factory-code-owners
+/pipeline/scripts/approval_evidence_dev.py   @alric-corp/factory-code-owners
+/pipeline/scripts/build_provenance.py        @alric-corp/factory-code-owners
+/pipeline/scripts/catalog_unit.py            @alric-corp/factory-code-owners
+/pipeline/scripts/consumer_smoke_dev.py      @alric-corp/factory-code-owners
+/pipeline/scripts/cycle_observer.py          @alric-corp/factory-code-owners
+/pipeline/scripts/dotnet_gate.py             @alric-corp/factory-code-owners
+/pipeline/scripts/health_collect_guard.py    @alric-corp/factory-code-owners
+/pipeline/scripts/health_collect_sources.py  @alric-corp/factory-code-owners
+/pipeline/scripts/identity_gate.py           @alric-corp/factory-code-owners
+/pipeline/scripts/identity_policy_check.py   @alric-corp/factory-code-owners
+/pipeline/scripts/independent_read_dev.py    @alric-corp/factory-code-owners
+/pipeline/scripts/inspect_dev_checks.py      @alric-corp/factory-code-owners
+/pipeline/scripts/node_gate.py               @alric-corp/factory-code-owners
+/pipeline/scripts/prefetch_candidate.py      @alric-corp/factory-code-owners
+/pipeline/scripts/sign_selection.py          @alric-corp/factory-code-owners
+/pipeline/scripts/window_attestation.py      @alric-corp/factory-code-owners
