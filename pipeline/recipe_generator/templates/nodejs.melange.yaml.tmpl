@@ -1,0 +1,79 @@
+# Alternative route of {{unit}} (D21, #217): the official Node.js {{major}} release binary from nodejs.org,
+# unmodified, in a Factory APK. The pattern of image-base-nodejs-22.yaml.
+#
+# This is not a Wolfi package, and no image uses it: pipeline/frameworks/{{unit}}.yaml and
+# {{unit}}-dev.yaml still list Wolfi's {{wolfi_package}}. The recipe stays built and tested so the unit can
+# switch when D21 calls for it.
+#
+# Where the hashes come from: release/{{unit}}/v{{version}}/SHASUMS256.txt, whose OpenPGP signature
+# release/{{unit}}/verify-release.sh checks against the pinned release keys. The same directory pins
+# the hash of bin/node inside each tarball (PINS), and release/{{unit}}/check-recipe-pins.sh fails
+# when this recipe and PINS disagree. release/{{unit}}/README.md lists what differs from Wolfi's
+# {{wolfi_package}}.
+package:
+  name: {{package_name}}
+  version: "{{version}}"
+  epoch: {{epoch}}
+  description: Official Node.js {{major}} release binary from nodejs.org, repackaged unmodified by the Factory. Not a Wolfi package.
+  url: {{package_url}}
+  copyright:
+    # The LICENSE file installed below also carries the terms of the bundled dependencies.
+    - license: {{license}}
+  # The CPE of Node.js in the NVD dictionary; melange adds the version of this package.
+  cpe:
+    vendor: {{cpe_vendor}}
+    product: {{cpe_product}}
+  dependencies:
+    provides:
+      # Wolfi's node-gyp, and npm through it, depend on the virtual name "nodejs". A
+      # versioned provide also makes this package exclusive with every Wolfi nodejs-NN.
+      - {{provides_entry}}
+    runtime:
+      # The one runtime dependency of Wolfi's {{wolfi_package}} that is not a shared library. The
+      # shared libraries of the binary (glibc, libstdc++, libgcc) are found by melange.
+      - {{runtime_dependency}}
+
+environment:
+  contents:
+    repositories:
+      - {{wolfi_repository}}
+    keyring:
+      - {{wolfi_keyring}}
+    packages:
+      - {{build_package}}
+
+pipeline:
+  # One tarball per architecture: the official glibc builds (linux-x64 and linux-arm64).
+  # The unofficial musl builds are never used.
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: {{x86_64_fetch_uri}}
+      expected-sha256: {{x86_64_tarball_sha256}}
+      purl-name: node
+      purl-version: ${{package.version}}
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: {{aarch64_fetch_uri}}
+      expected-sha256: {{aarch64_tarball_sha256}}
+      purl-name: node
+      purl-version: ${{package.version}}
+
+  - name: Install only the runtime binary and its license
+    runs: |
+      set -eu
+      # The installed binary must be, byte for byte, bin/node of the signed tarball.
+      case "${{build.arch}}" in
+        x86_64) expected={{x86_64_binary_sha256}} ;;
+        aarch64) expected={{aarch64_binary_sha256}} ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      found="$(sha256sum bin/node | awk '{print $1}')"
+      [ "$found" = "$expected" ] || { echo "bin/node is not the pinned upstream binary: ${found}" >&2; exit 1; }
+      install -D -m 0755 bin/node "${{targets.destdir}}/usr/bin/node"
+      install -D -m 0644 LICENSE "${{targets.destdir}}/usr/share/licenses/${{package.name}}/LICENSE"
+      # Left out on purpose, as in the nodejs22 route: the bundled npm and corepack (the -dev
+      # image takes Wolfi's npm, which has its own advisories), the headers (include/node) and
+      # the docs. No strip step: the binary stays identical to the file upstream signed.
