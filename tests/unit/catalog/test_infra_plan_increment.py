@@ -1,4 +1,4 @@
-"""The verifier of the plan that adds the six ECR repositories of the D11 catalog (infra/tools/verify_plan_increment.py).
+"""The verifier of the plan that adds the six ECR repositories of the D11 catalog (tools/infra_plan/verify_plan_increment.py).
 
 The accepted input is a real plan: tests/fixtures/infra/plan-increment-d11.json is the output of ``terraform show -json``
 (Terraform 1.15.8, hashicorp/aws 6.70.0) of ``infra/dev`` after D11, planned against a prior state holding the eighteen
@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 INFRA = ROOT / 'infra'
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'infra' / 'plan-increment-d11.json'
-CREATED_FILE = INFRA / 'dev' / 'tests' / 'expected' / 'plan-increment-d11.txt'
+CREATED_FILE = ROOT / 'tools' / 'infra_plan' / 'plan-increment-d11.txt'
 NEW_UNITS = ('go1-27', 'nodejs26', 'python3-15')
 NEW = tuple(f'{unit}{suffix}' for unit in NEW_UNITS for suffix in ('', '-dev'))
 EXISTING_REPO = 'module.image_base_repository["go1-26"].aws_ecr_repository.this'
@@ -31,7 +31,7 @@ BUCKET = 'module.records_bucket.aws_s3_bucket.this'
 
 def _load_module():
     spec = importlib.util.spec_from_file_location('infra_tools_verify_plan_increment',
-                                                  INFRA / 'tools' / 'verify_plan_increment.py')
+                                                  ROOT / 'tools' / 'infra_plan' / 'verify_plan_increment.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

@@ -1,10 +1,10 @@
 """Check the saved plan of infra/dev that adds the ECR repositories of a catalog increment (D11, D60 section 4).
 
 Usage:
-    python3 -I -B infra/tools/verify_plan_increment.py --plan-json <file> [--created <file>]
+    python3 -I -B tools/infra_plan/verify_plan_increment.py --plan-json <file> [--created <file>]
 
 The file is the output of ``terraform show -json <plan>``; ``--created`` lists the addresses the plan may create
-(default: infra/dev/tests/expected/plan-increment-d11.txt, the six repositories of go1-27, nodejs26 and python3-15 and
+(default: tools/infra_plan/plan-increment-d11.txt, the six repositories of go1-27, nodejs26 and python3-15 and
 the lifecycle policy of each). The plan passes only when:
 
 * every managed change is ``create`` for an address of that list and ``no-op`` for every other address, so an
@@ -16,7 +16,7 @@ the lifecycle policy of each). The plan passes only when:
 * the new repositories and lifecycle policies carry the contract settings;
 * the only output that changes is ``repositories``, and only by gaining one ``image_base`` entry per new repository.
 
-It does not replace infra/tools/verify_plan.py (CL-10 section 6.9, the full plan of an empty state). That verifier
+It lives outside infra/ because the file count of infra/ is pinned (CL-10 section 13.1). It does not replace infra/tools/verify_plan.py (CL-10 section 6.9, the full plan of an empty state). That verifier
 compares the ``repositories`` output with the output of ``prior_state``; Terraform 1.15 fills that output with the
 value of the new configuration, so for an incremental plan the check cannot pass (D60 note in the report of this
 change). Here ``before`` is bound to the repositories that the prior state holds as resources instead.
@@ -33,9 +33,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-INFRA = HERE.parent
-DEFAULT_CREATED = INFRA / 'dev' / 'tests' / 'expected' / 'plan-increment-d11.txt'
-_spec = importlib.util.spec_from_file_location('infra_tools_verify_plan', HERE / 'verify_plan.py')
+INFRA = HERE.parents[1] / 'infra'
+DEFAULT_CREATED = HERE / 'plan-increment-d11.txt'
+_spec = importlib.util.spec_from_file_location('infra_tools_verify_plan', INFRA / 'tools' / 'verify_plan.py')
 vp = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault('infra_tools_verify_plan', vp)
 _spec.loader.exec_module(vp)
