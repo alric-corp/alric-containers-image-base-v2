@@ -88,9 +88,8 @@ class TimeoutTests(unittest.TestCase):
                 result = judged(run, [job('build', 'timed_out', ['success', 'cancelled']), job('scan', 'failure', ['failure'])])
                 self.assertEqual((result['code'], result['basis']), (None, evidence.BASIS_A_JOB_FAILED))
 
-    def test_a_timed_out_run_whose_jobs_were_not_read_is_still_a_timeout_and_anything_else_is_not(self):
-        self.assertEqual(evidence.judge('timed_out', None, ())['code'], evidence.TIMEOUT)
-        for conclusion in ('failure', 'cancelled', 'success', None):
+    def test_a_run_whose_jobs_were_not_read_has_no_code_not_even_when_it_ended_timed_out(self):
+        for conclusion in ('timed_out', 'failure', 'cancelled', 'success', None):
             with self.subTest(conclusion=conclusion):
                 result = evidence.judge(conclusion, None, ('writer',))
                 self.assertEqual((result['code'], result['basis']), (None, evidence.BASIS_JOBS_NOT_READ))
@@ -123,6 +122,10 @@ class InterruptionTests(unittest.TestCase):
             ('a job that is not a writer was cancelled mid-step', 'cancelled',
              [job('reader', 'cancelled', ['success', 'cancelled'])], ('writer',), None),
             ('writer succeeded, run cancelled', 'cancelled', [job('writer', 'success', ['success'])], ('writer',), None),
+            ('a step failed before the cancelled one', 'cancelled',
+             [job('writer', 'cancelled', ['success', 'failure', 'cancelled'])], ('writer',), None),
+            ('a step timed out in the cancelled writer', 'cancelled',
+             [job('writer', 'cancelled', ['timed_out', 'cancelled'])], ('writer',), None),
             ('a failed job beside the cancelled writer', 'cancelled',
              [job('writer', 'cancelled', ['cancelled']), job('other', 'failure', ['failure'])], ('writer',), None),
             ('run failed, writer cancelled mid-step', 'failure', [job('writer', 'cancelled', ['cancelled'])],

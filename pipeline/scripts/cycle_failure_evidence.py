@@ -10,10 +10,12 @@ What counts as a proof, and what does not:
   conclusion of each step are structured fields of the API. They are the only inputs. The text of a log, an
   annotation message or the name of a step is never read to decide a cause: a step name is copied into the
   evidence (an identifier for the operator), and nothing is decided by it.
-* ``TIMEOUT`` is named only when the run or a job ends ``timed_out`` and no job ended ``failure``. A job that
-  failed is a gate that refused or a defect, never presumed to be the time limit.
+* ``TIMEOUT`` is named only when the run or a job ends ``timed_out`` and no job ended ``failure``, which needs the
+  jobs to have been read: without them nothing is proven and there is no code. A job that failed is a gate that
+  refused or a defect, never presumed to be the time limit.
 * ``INTERRUPTED_OPERATION`` is named only for a run that ended ``cancelled`` in which a writer job (a job of the
-  destination group) was cancelled while one of its steps was running: the operation began and did not end.
+  destination group) was cancelled while one of its steps was running and none of its steps failed: the operation
+  began and did not end (a step that failed first is a refusal or a defect, not an interruption).
   A run cancelled before any step ran is not named: somebody may have cancelled it on purpose, and the policy
   does not know that cause (it is HOLD). A cancelled run does not say who cancelled it; ``INTERRUPTED_OPERATION``
   only authorizes a reconciliation (a read), never a blind repetition of a write.
@@ -98,10 +100,7 @@ def judge(run_conclusion, jobs, writers):
     the workflow that write to the destination.
     """
     if jobs is None:
-        # the conclusion of the run is a structured field too, but the step data is missing: a timeout is still a
-        # timeout, an interruption cannot be told from a cancellation made on purpose
-        if run_conclusion == TIMED_OUT:
-            return {'code': TIMEOUT, 'basis': BASIS_RUN_TIMED_OUT, 'jobs': []}
+        # without the jobs it is not proven that no job failed, so even a run that ended ``timed_out`` has no code
         return {'code': None, 'basis': BASIS_JOBS_NOT_READ, 'jobs': []}
     summary = describe(jobs)
     if any(job['conclusion'] == FAILURE for job in jobs):
@@ -114,6 +113,7 @@ def judge(run_conclusion, jobs, writers):
         names = set(writers or ())
         for job in jobs:
             if job['name'] in names and job['conclusion'] == CANCELLED \
-                    and any(step['conclusion'] == CANCELLED for step in job['steps']):
+                    and any(step['conclusion'] == CANCELLED for step in job['steps']) \
+                    and not any(step['conclusion'] in (FAILURE, TIMED_OUT) for step in job['steps']):
                 return {'code': INTERRUPTED_OPERATION, 'basis': BASIS_WRITER_CANCELLED_MID_STEP, 'jobs': summary}
     return {'code': None, 'basis': BASIS_NONE, 'jobs': summary}
