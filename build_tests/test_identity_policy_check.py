@@ -1075,6 +1075,7 @@ class ProtectedGateRules(unittest.TestCase):
     def tree(self, text=None, allowed=True, file='identity-gate.yml'):
         matrix = mutant()
         matrix['functions'] = [dict(item) for item in matrix['functions']]
+        matrix['workflows'] = [item for item in matrix['workflows'] if item['file'] != file]   # the matrix may already install it
         function(matrix, 'identity_gate')['workflows'] = [file]
         matrix['workflows'].append({'file': file, 'function': 'identity_gate', 'triggers': ['pull_request_target'],
                                     'id_token': False, 'assumes_role': False})
