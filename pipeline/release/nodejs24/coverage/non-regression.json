@@ -1,7 +1,7 @@
 {
   "algorithm": {
     "name": "d46_non_regression",
-    "version": "1"
+    "version": "2"
   },
   "baseline": {
     "empty_reason": null,
@@ -85,11 +85,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1NnlzIJLs06VDCFKT3tBNV1Rj/tA=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1iU6JcZjHyQtwiwUmZSWvVUhXmeY=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "nodejs-24",
@@ -100,11 +100,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1xsqc7PMrIo4Ax/LEKUWoPaHKkzk=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1W9piTcgyubhrducJCMM7+qErDxo=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "openssl-4.0-libcrypto",
@@ -115,11 +115,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1rI2Y8AG/AEGS8TEy4/LCN6qfsb4=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1arwi4n4L3VZ3S8YJ6P4WwY/7JjY=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "openssl-4.0-libssl",
@@ -130,11 +130,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1RGmfAK6VCICNjSxFpc2v7loP5G8=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1MJbi7jyRBoS1VddlE1o/2DO4hEg=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "openssl-provider-legacy-allowed",
@@ -145,11 +145,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1vZOVNEPAIYMZKIPdwZyPS/iCnVQ=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1O/RbRibJa3fV//6UGPrbxMFZKc0=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libicu79",
@@ -160,11 +160,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1hEbRvon0wG2uq16ARZIom1NbJwU=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1+eppVg4k8eqeQMCEF1kz+BYPb+E=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "icu79-data-full",
@@ -175,11 +175,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q11xQxk9sKFQ5dbHLwKw2lOJzCDOs=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1COZSrx/FvfYz7P8A5i8Efk+Te4Y=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libbrotlicommon1",
@@ -190,11 +190,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1SQX7DYFOD83HLzK2npGUWIvAook=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1ytpxBJMhBm3PQEnszbJfHgljQDg=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libbrotlidec1",
@@ -205,11 +205,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1nACWHzZ/7LFTAoLPtvenAMoG7bw=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1WvMjqhPxtupIzptfF5isxhh/qs8=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libbrotlienc1",
@@ -220,11 +220,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1wlegovzrCwKayi/LjEeCO+UmLqc=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1JA8EwXvUvFlQvKtv15GQRf3Q6g4=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "c-ares",
@@ -235,11 +235,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1art4MPRDt9ckOqmKqqG5WHDCws8=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q14CXaoIv17RGgwgI5duq7zrvtGVo=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libnghttp2-14",
@@ -250,11 +250,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1Lo8Qvw4+MO8P9ueg57a4Y8/Cx3c=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1uFC1+FQX+MCUsuYCxpe6HgJRWHw=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "libuv",
@@ -265,11 +265,11 @@
         "apkindex": {
           "aarch64": {
             "checksum": "Q1WpQ7drOHLheIjK3ZkGHXioNlrKg=",
-            "index_sha256": "b015a30d9352f7c7e762412b9c76e2cbb60ffaa058db9760603703e90a4cd3b8"
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
           },
           "x86_64": {
             "checksum": "Q1qVwTiCkkizmeQd8KP04a2CqR+38=",
-            "index_sha256": "c14872f17ea5e503352875d53be7a3d7571e61eadc10399b69732ec3ff6cfea9"
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
           }
         },
         "name": "zlib",
@@ -286,7 +286,6 @@
     "CVE-2023-31147",
     "CVE-2023-32067",
     "CVE-2023-44487",
-    "CVE-2023-45853",
     "CVE-2024-24806",
     "CVE-2024-25629",
     "CVE-2024-28182",
@@ -333,7 +332,6 @@
     "CVE-2026-54875",
     "CVE-2026-54876",
     "CVE-2026-56850",
-    "CVE-2026-58055",
     "CVE-2026-63072",
     "CVE-2026-63073",
     "CVE-2026-63074",
@@ -352,13 +350,15 @@
     "CVE-2026-9076"
   ],
   "schema_version": 2,
-  "sources_manifest_sha256": "eb4a2ea65de292c12ced2b256f241401c58dc5af19e40d2ba9104b68a3354452",
+  "sources_manifest_sha256": "98338460f9c395bb56b31e4842b43e0ba2b74dad11f3147d84f5fd085a45ed3e",
   "subjects": {
     "amd64": "a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01",
     "arm64": "8f9c2a55879e9705cb285b6cdd649d95df642c6720f052cb30f300d2677da99f"
   },
   "unfixed_known_cves": [
+    "CVE-2023-45853",
     "CVE-2026-27171",
+    "CVE-2026-58055",
     "CVE-2026-85091"
   ],
   "unit": "nodejs24",

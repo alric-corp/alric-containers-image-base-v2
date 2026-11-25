@@ -1,8 +1,9 @@
-"""Tests of the D46 non-regression evidence of nodejs24 and of its recalculator (#255).
+"""Tests of the D46 non-regression evidence of nodejs24 and of its recalculator (#255, #271).
 
-Offline: no network, no AWS, no GnuPG. The evidence must be the byte-exact recalculation of the cut
-sources in pipeline/release/nodejs24/coverage/d46-sources, every source must match MANIFEST, and each
-decision keeps its mechanism: CNA range, upstream release, or the pre-fix / post-fix code of the zlib copies.
+Offline: no network, no AWS, no GnuPG. The evidence must be the byte-exact recalculation of the cut sources in
+pipeline/release/nodejs24/coverage/d46-sources; every source must match MANIFEST and ORIGENS.json; each decision
+keeps its mechanism: CVE 5 states, the Node advisory, the upstream release of the Wolfi fix, or the pre-fix /
+post-fix code of the compiled zlib copies, read from the build lists.
 """
 from contextlib import redirect_stdout
 import hashlib
@@ -15,16 +16,21 @@ import re
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("d46_non_regression", ROOT / "pipeline/scripts/d46_non_regression.py")
 d46 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d46)
 
+UNIT = "nodejs24"
 COVERAGE = ROOT / "pipeline/release/nodejs24/coverage"
 SOURCES = COVERAGE / "d46-sources"
 EVIDENCE = COVERAGE / "non-regression.json"
+V = "node-v24.22.3"
 REGRESSIONS = ["CVE-2026-27171", "CVE-2026-85091"]
+UNDETERMINED = ["CVE-2023-45853", "CVE-2026-58055"]
+HELD = sorted(REGRESSIONS + UNDETERMINED)
 
 
 def copy_sources() -> tuple[tempfile.TemporaryDirectory, Path]:
@@ -34,6 +40,16 @@ def copy_sources() -> tuple[tempfile.TemporaryDirectory, Path]:
     return tmp, target
 
 
+def seal(root: Path) -> None:
+    """MANIFEST and the SHA-256 of each full original rewritten, as a capture that said this would be."""
+    origins = json.loads((root / "ORIGENS.json").read_text())
+    for rel, origin in origins["files"].items():
+        if origin["cut"].startswith("full"):
+            origin["original_sha256"] = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    (root / "ORIGENS.json").write_bytes(d46.dump(origins))
+    d46.write_manifest(root)
+
+
 def run(*args: str) -> tuple[int, str]:
     out = io.StringIO()
     with redirect_stdout(out):
@@ -41,16 +57,46 @@ def run(*args: str) -> tuple[int, str]:
     return code, out.getvalue()
 
 
+def rows_after(change) -> dict:
+    tmp, root = copy_sources()
+    with tmp:
+        change(root)
+        seal(root)
+        return {r["id"]: r for r in d46.decide(d46.Sources(root), ROOT, UNIT)["rows"]}
+
+
+def replace_in(rel: str, old: str, new: str):
+    def change(root: Path) -> None:
+        text = (root / rel).read_text()
+        if old not in text:
+            raise AssertionError(f"{old!r} not in {rel}")
+        (root / rel).write_text(text.replace(old, new, 1))
+    return change
+
+
+def edit_json(rel: str, change):
+    def apply(root: Path) -> None:
+        doc = json.loads((root / rel).read_text())
+        change(doc)
+        (root / rel).write_text(json.dumps(doc))
+    return apply
+
+
+def states(row: dict) -> dict:
+    return {c["copy"]: c["state"] for c in row["copies"]}
+
+
 class EvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.src = d46.Sources(SOURCES)
-        cls.decided = d46.decide(cls.src, ROOT)
-        cls.evidence = json.loads(EVIDENCE.read_text())
+        cls.decided = d46.decide(cls.src, ROOT, UNIT)
+        # What the algorithm produces now; the first test pins it to the committed bytes.
+        cls.evidence = json.loads(d46.recalcular(cls.src, ROOT, UNIT))
         cls.rows = {row["id"]: row for row in cls.decided["rows"]}
 
     def test_the_evidence_is_the_recalculation_of_the_sources(self) -> None:
-        self.assertEqual(d46.recalcular(self.src, ROOT), EVIDENCE.read_bytes())
+        self.assertEqual(d46.recalcular(self.src, ROOT, UNIT), EVIDENCE.read_bytes())
         code, out = run("verificar", str(SOURCES), str(ROOT), str(EVIDENCE))
         self.assertEqual(code, 0, out)
         self.assertTrue(out.startswith("RESULT PASS sha256=" + hashlib.sha256(EVIDENCE.read_bytes()).hexdigest()))
@@ -61,8 +107,8 @@ class EvidenceTests(unittest.TestCase):
                                    "sources_manifest_sha256", "baseline", "candidate_fixed_cves",
                                    "unfixed_known_cves"})
         self.assertEqual(ev["schema_version"], 2)
-        self.assertEqual((ev["unit"], ev["upstream_version"]), ("nodejs24", "24.22.3"))
-        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "1"})
+        self.assertEqual((ev["unit"], ev["upstream_version"]), (UNIT, "24.22.3"))
+        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "2"})
         self.assertEqual(ev["sources_manifest_sha256"], hashlib.sha256((SOURCES / "MANIFEST").read_bytes()).hexdigest())
         pins = (ROOT / "pipeline/release/nodejs24/v24.22.3/PINS").read_text()
         binaries = dict(re.findall(r"^binary (\S+) (\S+)$", pins, re.M))
@@ -70,17 +116,35 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(ev["baseline"]), {"packages", "fixed_cves", "empty_reason"})
         self.assertIsNone(ev["baseline"]["empty_reason"])
 
+    def test_the_release_comes_from_pins_never_from_the_code(self) -> None:
+        self.assertFalse(hasattr(d46, "RELEASE"))
+        self.assertEqual(d46.release_version(ROOT, UNIT, None), "24.22.3")
+        with tempfile.TemporaryDirectory() as name:
+            repo = Path(name)
+            pins = repo / "pipeline/release/nodejs24/v24.22.3/PINS"
+            pins.parent.mkdir(parents=True)
+            pins.write_text((ROOT / "pipeline/release/nodejs24/v24.22.3/PINS").read_text().replace(
+                "version 24.22.3", "version 24.22.4"))
+            with self.assertRaisesRegex(d46.EvidenceError, "PINS of v24.22.3 declares"):
+                d46.release_version(repo, UNIT, None)
+        with self.assertRaisesRegex(d46.EvidenceError, "no D46 policy"):
+            d46.release_version(ROOT, "nodejs22", None)
+
     def test_the_baseline_is_the_wolfi_closure_in_use_pinned_to_the_signed_index(self) -> None:
         packages = self.evidence["baseline"]["packages"]
-        self.assertEqual([p["name"] for p in packages], list(d46.CLOSURE))
+        self.assertEqual([p["name"] for p in packages], list(d46.UNITS[UNIT]["closure"]))
         self.assertEqual(packages[0], {**packages[0], "name": "nodejs-24", "origin": "nodejs-24", "version": "24.22.3-r2"})
-        origins = json.loads((SOURCES / "ORIGENS.json").read_text())
+        origins = json.loads((SOURCES / "ORIGENS.json").read_text())["files"]
+        key_record = json.loads((ROOT / "pipeline/melange/keys/wolfi-signing-key.json").read_text())
         for arch in ("x86_64", "aarch64"):
             record = origins[f"wolfi/apkindex-{arch}.txt"]
-            self.assertTrue(record["signature"]["verified"])
-            self.assertEqual(record["signature"]["key"], "pipeline/melange/keys/wolfi-signing.rsa.pub")
-            self.assertEqual(record["signature"]["key_sha256"], json.loads(
-                (ROOT / "pipeline/melange/keys/wolfi-signing-key.json").read_text())["expected_sha256"])
+            self.assertEqual(record["url"], f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz")
+            signature = record["signature"]
+            self.assertTrue(signature["verified"])
+            self.assertEqual((signature["key"], signature["key_sha256"]),
+                             ("pipeline/melange/keys/wolfi-signing.rsa.pub", key_record["expected_sha256"]))
+            self.assertRegex(signature["signed_part_sha256"], r"\A[0-9a-f]{64}\Z")
+            self.assertGreater(len(signature["signature_b64"]), 300)
             for pkg in packages:
                 entry = pkg["apkindex"][arch]
                 self.assertRegex(entry["checksum"], r"\AQ1[A-Za-z0-9+/]{27}=\Z")
@@ -90,154 +154,457 @@ class EvidenceTests(unittest.TestCase):
                 self.assertIn(f"C:{entry['checksum']}", block)
                 self.assertIn(f"V:{pkg['version']}", block)
 
-    def test_two_zlib_fixes_of_the_wolfi_are_missing_in_the_official_binary(self) -> None:
-        self.assertEqual(self.evidence["unfixed_known_cves"], REGRESSIONS)
-        gz = {c["copy"]: c["state"] for c in self.rows["CVE-2026-85091"]["copies"]}
-        self.assertEqual(gz, {"deps/zlib": "UNFIXED", "deps/v8/third_party/zlib": "UNDETERMINED"})
-        crc = {c["copy"]: c["state"] for c in self.rows["CVE-2026-27171"]["copies"]}
-        self.assertEqual(crc, {"deps/zlib": "FIXED", "deps/v8/third_party/zlib": "UNFIXED"})
+    def test_two_zlib_fixes_are_missing_and_two_fixes_are_not_proven(self) -> None:
+        self.assertEqual(self.evidence["unfixed_known_cves"], HELD)
+        self.assertEqual(states(self.rows["CVE-2026-85091"]),
+                         {"deps/zlib": "UNFIXED", "deps/v8/third_party/zlib": "UNDETERMINED"})
+        self.assertEqual(states(self.rows["CVE-2026-27171"]),
+                         {"deps/zlib": "FIXED", "deps/v8/third_party/zlib": "UNFIXED"})
         for cve in REGRESSIONS:
             self.assertEqual(self.rows[cve]["decision"], "REGRESSION")
+        # VulnCheck puts every version not listed as affected (defaultStatus) while Wolfi took the fix with the
+        # upstream 1.70.0: the sources disagree, so it is held, never fixed and never a confirmed regression.
+        self.assertEqual(self.rows["CVE-2026-58055"]["decision"], "UNDETERMINED")
+        self.assertIn("affected (defaultStatus)", self.rows["CVE-2026-58055"]["basis"])
+        # minizip: not in zlib.gyp; v8.gyp has entries this tool does not expand, so absence is not proven there.
+        self.assertEqual(states(self.rows["CVE-2023-45853"]),
+                         {"deps/zlib": "NOT_COMPILED", "deps/v8/third_party/zlib": "UNDETERMINED"})
+        for cve in HELD:
             self.assertIn(cve, self.evidence["baseline"]["fixed_cves"])
             self.assertNotIn(cve, self.evidence["candidate_fixed_cves"])
 
     def test_every_other_wolfi_fix_is_carried_by_the_official_release(self) -> None:
         fixed = set(self.evidence["baseline"]["fixed_cves"])
         self.assertEqual(len(fixed), 73)
-        self.assertEqual(set(self.evidence["candidate_fixed_cves"]), fixed - set(REGRESSIONS))
-        for cve in fixed - set(REGRESSIONS):
+        self.assertEqual(set(self.evidence["candidate_fixed_cves"]), fixed - set(HELD))
+        for cve in fixed - set(HELD):
             with self.subTest(cve=cve):
                 row = self.rows[cve]
                 self.assertEqual(row["decision"], "FIXED_IN_OFFICIAL", row)
-                if row["origin"] == "nodejs-24":
-                    self.assertIn("CNA openjs" if cve == "CVE-2026-123863" else "CNA", row["basis"])
-        # The narrow reading (only the nodejs-24 entry of the secdb) would see no regression: 15 of 15.
+                if row["origin"] == "nodejs-24":  # cross-checked: the CNA record and the Node advisory
+                    self.assertRegex(row["basis"], r"\ACNA \S+: 24\.22\.3 unaffected .*; "
+                                                   r"(Node advisory \d+: (in patched|24\.22\.3 outside)|not in the Node advisories)")
+        self.assertIn("not in the Node advisories", self.rows["CVE-2026-123863"]["basis"])
         narrow = [r for r in self.decided["rows"] if r["origin"] == "nodejs-24"]
         self.assertEqual((len(narrow), {r["decision"] for r in narrow}), (15, {"FIXED_IN_OFFICIAL"}))
+        brotli = self.rows["CVE-2026-111497"]
+        self.assertEqual((brotli["origin"], brotli["decision"]), ("brotli", "FIXED_IN_OFFICIAL"))
+        self.assertIn("patched by a Node security release: Node advisory 204", brotli["basis"])
 
     def test_wolfi_entries_declared_not_affected_are_not_fixes(self) -> None:
         declared = {r["id"] for r in self.decided["wolfi_declared_not_affected"]}
         self.assertTrue({"CVE-2025-59466", "CVE-2026-21636", "CVE-2026-22184"} <= declared)
         self.assertEqual([r for r in self.decided["rows"] if r["wolfi_fixed_in"] == "0"], [])
-        recalculated = json.loads(d46.recalcular(self.src, ROOT))
         # CVE-2026-111497 is both: declared not affected for nodejs-24 and fixed in the brotli of the Wolfi.
-        self.assertEqual(declared & set(recalculated["baseline"]["fixed_cves"]), {"CVE-2026-111497"})
+        self.assertEqual(declared & set(self.evidence["baseline"]["fixed_cves"]), {"CVE-2026-111497"})
+
+    def test_cna_and_alias_records_are_full_copies_of_their_originals(self) -> None:
+        origins = json.loads((SOURCES / "ORIGENS.json").read_text())["files"]
+        for rel, origin in origins.items():
+            if rel.startswith(("cna/", "osv/", "ghsa/", f"{V}/", "zlib/")):
+                with self.subTest(rel=rel):
+                    self.assertTrue(origin["cut"].startswith("full"))
+                    self.assertEqual(hashlib.sha256((SOURCES / rel).read_bytes()).hexdigest(), origin["original_sha256"])
+            if rel.startswith("cna/"):
+                self.assertEqual(json.loads((SOURCES / rel).read_text())["cveMetadata"]["cveId"], rel[4:-5])
+                self.assertEqual(origin["url"], f"https://cveawg.mitre.org/api/cve/{rel[4:-5]}")
 
 
 class SourcesIntegrityTests(unittest.TestCase):
+    def refused(self, change, pattern: str, sealed: bool = False) -> None:
+        tmp, root = copy_sources()
+        with tmp:
+            change(root)
+            if sealed:
+                d46.write_manifest(root)
+            with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                d46.Sources(root)
+            code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE))
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("RESULT FAIL sources:"), out)
+
     def test_every_source_file_must_match_the_manifest(self) -> None:
-        cases = {
-            "altered": lambda root: (root / "cna/CVE-2026-85091.json").write_bytes(
-                (root / "cna/CVE-2026-85091.json").read_bytes().replace(b"1.3.2", b"1.3.3", 1)),
-            "added": lambda root: (root / "cna/extra.json").write_text("{}"),
-            "removed": lambda root: (root / "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch").unlink(),
-            "link": lambda root: (root / "nodejs/security-wg-core.json").unlink() or os.symlink(
-                SOURCES / "nodejs/security-wg-core.json", root / "nodejs/security-wg-core.json"),
-        }
-        for name, change in cases.items():
-            with self.subTest(case=name):
-                tmp, root = copy_sources()
-                with tmp:
-                    change(root)
-                    with self.assertRaises(d46.EvidenceError):
-                        d46.Sources(root)
-                    code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE))
-                    self.assertEqual(code, 1)
-                    self.assertTrue(out.startswith("RESULT FAIL sources:"), out)
+        cna = "cna/CVE-2026-85091.json"
+        self.refused(lambda root: (root / cna).write_bytes((root / cna).read_bytes() + b" "), "differs from MANIFEST")
+        self.refused(lambda root: (root / "cna/extra.json").write_text("{}"), "files and MANIFEST differ")
+        self.refused(lambda root: (root / "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch").unlink(),
+                     "files and MANIFEST differ")
+
+    def test_links_are_refused_anywhere(self) -> None:
+        core = "nodejs/security-wg-core.json"
+        self.refused(lambda root: (root / core).unlink() or os.symlink(SOURCES / core, root / core), "symbolic link")
+        self.refused(lambda root: shutil.rmtree(root / "zlib") or os.symlink(SOURCES / "zlib", root / "zlib"),
+                     "symbolic link")
+
+        def manifest_link(root: Path) -> None:
+            shutil.move(root / "MANIFEST", root.parent / "MANIFEST.out")
+            os.symlink(root.parent / "MANIFEST.out", root / "MANIFEST")
+        self.refused(manifest_link, "MANIFEST is not a regular file")
+        with tempfile.TemporaryDirectory() as name:
+            link = Path(name) / "sources"
+            os.symlink(SOURCES, link)
+            with self.assertRaisesRegex(d46.EvidenceError, "not a real directory"):
+                d46.Sources(link)
+
+    def test_manifest_lines_cannot_leave_the_sources(self) -> None:
+        def traversal(root: Path) -> None:
+            with (root / "MANIFEST").open("a") as f:
+                f.write(f"{'0' * 64}  ../outside.json\n")
+        self.refused(traversal, "malformed MANIFEST line")
+
+    def test_origins_are_official_dated_and_full_copies(self) -> None:
+        rel = "cna/CVE-2026-35189.json"
+
+        def origin(key, value):
+            return edit_json("ORIGENS.json", lambda d: d["files"][rel].update({key: value}))
+        self.refused(origin("captured_at", "2099-01-01T00:00:00Z"), "is in the future", sealed=True)
+        self.refused(origin("captured_at", "2026-11-25"), "is not a UTC instant", sealed=True)
+        self.refused(edit_json("ORIGENS.json", lambda d: d["files"][rel].update(
+            started_at="2026-11-25T03:00:02Z", captured_at="2026-11-25T03:00:01Z")),
+            "captured before the request started", sealed=True)
+        self.refused(origin("url", "https://mirror.example/cve.json"), "not an official https source", sealed=True)
+        self.refused(origin("url", "http://cveawg.mitre.org/api/cve/CVE-2026-35189"), "not an official https source",
+                     sealed=True)
+        self.refused(lambda root: (root / rel).write_bytes((root / rel).read_bytes() + b" "),
+                     "a full copy that differs from its original", sealed=True)
+        self.refused(edit_json("ORIGENS.json", lambda d: d["files"].pop(rel)), "sources without an origin", sealed=True)
+
+    def test_a_cna_record_dated_after_its_capture_is_refused(self) -> None:
+        def late(root: Path) -> None:
+            edit_json("cna/CVE-2026-35189.json", lambda d: d["cveMetadata"].update(
+                dateUpdated="2026-11-25T03:00:05.000Z"))(root)
+            edit_json("ORIGENS.json", lambda d: d["files"]["cna/CVE-2026-35189.json"].update(
+                started_at="2026-11-25T03:00:00Z", captured_at="2026-11-25T03:00:01Z"))(root)
+            seal(root)
+        tmp, root = copy_sources()
+        with tmp:
+            late(root)
+            with self.assertRaisesRegex(d46.EvidenceError, "dateUpdated .* is after its capture"):
+                d46.decide(d46.Sources(root), ROOT, UNIT)
+
+    def test_the_apkindex_cut_is_exactly_the_closure(self) -> None:
+        def stray(root: Path) -> None:
+            path = root / "wolfi/apkindex-x86_64.txt"
+            path.write_text(path.read_text() + "\nP:stray\nV:1.0-r0\no:stray\nC:Q1AAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")
+            seal(root)
+
+        def other_version(root: Path) -> None:
+            path = root / "wolfi/apkindex-aarch64.txt"
+            path.write_text(path.read_text().replace("V:24.22.3-r2", "V:24.22.3-r1", 1))
+            seal(root)
+        for change, pattern in ((stray, "not exactly the closure"), (other_version, "version differs between")):
+            tmp, root = copy_sources()
+            with tmp:
+                change(root)
+                with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                    d46.recalcular(d46.Sources(root), ROOT, UNIT)
 
     def test_a_changed_evidence_file_fails_verification(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        with tmp:
+        with tempfile.TemporaryDirectory() as name:
             doc = json.loads(EVIDENCE.read_text())
             doc["unfixed_known_cves"] = []
             doc["candidate_fixed_cves"] = sorted(doc["baseline"]["fixed_cves"])
-            forged = Path(tmp.name) / "non-regression.json"
+            forged = Path(name) / "non-regression.json"
             forged.write_bytes(d46.dump(doc))
             code, out = run("verificar", str(SOURCES), str(ROOT), str(forged))
             self.assertEqual(code, 1)
             self.assertIn("evidence-differs", out)
 
+    def test_every_failure_ends_in_one_result_line(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            code, out = run("verificar", str(SOURCES), str(ROOT), str(Path(name) / "absent.json"))
+        self.assertEqual((code, out.count("\n"), out.startswith("RESULT FAIL internal: FileNotFoundError")),
+                         (1, 1, True), out)
+        code, out = run("recalcular", str(SOURCES), str(ROOT), "--unit", "nodejs22")
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: no D46 policy for unit 'nodejs22'\n"))
+
+
+class CveRecordTests(unittest.TestCase):
+    @staticmethod
+    def record(*entries, state="PUBLISHED"):
+        return {"cveMetadata": {"state": state, "assignerShortName": "t"},
+                "containers": {"cna": {"affected": list(entries)}}}
+
+    @staticmethod
+    def rule(status, version, **bound):
+        return {"status": status, "version": version, "versionType": "semver", **bound}
+
+    def state(self, record, version="3.5.9", products=("OpenSSL",)):
+        result = d46.cna_state(record, products, version)
+        return result[0], result[2]
+
+    def test_matched_rules_and_default_follow_cve5(self) -> None:
+        entry = {"product": "OpenSSL", "versions": [self.rule("affected", "3.5.0", lessThan="3.5.9")]}
+        self.assertEqual(self.state(self.record(entry)), (None, "silent"))
+        self.assertEqual(self.state(self.record(entry), "3.5.8"), (True, "rule"))
+        self.assertEqual(self.state(self.record({**entry, "defaultStatus": "unaffected"})), (False, "default"))
+        self.assertEqual(self.state(self.record({**entry, "defaultStatus": "affected"})), (True, "default"))
+        self.assertEqual(self.state(self.record({**entry, "defaultStatus": "unknown"})), (None, "ambiguous"))
+        unaffected = {"product": "OpenSSL", "defaultStatus": "affected",
+                      "versions": [self.rule("unaffected", "3.5.9", lessThan="3.6.0")]}
+        self.assertEqual(self.state(self.record(unaffected)), (False, "rule"))
+
+    def test_ambiguous_records_never_decide_fixed(self) -> None:
+        base = {"product": "OpenSSL", "defaultStatus": "unaffected"}
+        cases = {
+            "unknown rule": self.record({**base, "versions": [self.rule("unknown", "3.5.0", lessThan="3.6.0")]}),
+            "versions []": self.record({**base, "versions": []}),
+            "no versions": self.record(dict(base)),
+            "mixed": self.record({**base, "versions": [self.rule("affected", "3.5.0", lessThan="3.6.0"),
+                                                       self.rule("unaffected", "3.5.9", lessThan="3.6.0")]}),
+            "two entries disagree": self.record(
+                {**base, "versions": [self.rule("unaffected", "3.5.0", lessThan="3.6.0")]},
+                {**base, "versions": [self.rule("affected", "3.5.0", lessThan="3.6.0")]}),
+            "platforms": self.record({**base, "platforms": ["Windows"],
+                                      "versions": [self.rule("unaffected", "3.5.0", lessThan="3.6.0")]}),
+            "status other": self.record({**base, "versions": [self.rule("fixed", "3.5.0", lessThan="3.6.0")]}),
+            "two bounds": self.record({**base, "versions": [self.rule("unaffected", "3.5.0", lessThan="3.6.0",
+                                                                      lessThanOrEqual="3.6.0")]}),
+            "unordered bound": self.record({**base, "versions": [self.rule("unaffected", "3.5.0", lessThan="3.x")]}),
+            "letter at the same prefix": self.record({**base, "versions": [self.rule("unaffected", "3.5.9a")]}),
+            "rejected": self.record({**base, "versions": [self.rule("unaffected", "3.5.9")]}, state="REJECTED"),
+        }
+        for name, record in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.state(record), (None, "ambiguous"))
+        self.assertEqual(self.state(self.record({**base, "versions": [self.rule("unaffected", "3.5.9")]}), "3.5.9-DEV"),
+                         (None, "ambiguous"))
+
+    def test_version_bounds(self) -> None:
+        entry = lambda *rules: self.record({"product": "c-ares", "versions": list(rules)})  # noqa: E731
+        github = entry({"status": "affected", "version": ">= 1.45.0, < 1.48.0"})
+        self.assertEqual(self.state(github, "1.47.9", ("c-ares",)), (True, "rule"))
+        self.assertEqual(self.state(github, "1.48.0", ("c-ares",)), (None, "silent"))
+        letters = entry(self.rule("affected", "1.1.1", lessThan="1.1.1zh"))
+        self.assertEqual(self.state(letters, "3.5.9", ("c-ares",)), (None, "silent"))
+        self.assertEqual(self.state(letters, "1.1.1", ("c-ares",)), (None, "ambiguous"))
+        line = entry(self.rule("affected", "4.0", lessThan="4.*"))
+        self.assertEqual(self.state(line, "4.9.1", ("c-ares",)), (True, "rule"))
+        self.assertEqual(self.state(line, "5.0.0", ("c-ares",)), (None, "silent"))
+        self.assertEqual(d46.compare((1, 2), "1.2.0"), 0)
+        self.assertIsNone(d46.compare((1, 1, 1), "1.1.1zh"))
+
+    def test_node_advisory_ranges(self) -> None:
+        entry = {"_id": "1", "vulnerable": "20.x || 22.x || 24.x", "patched": "^22.23.4 || ^24.22.1 || ^26.12.1"}
+        self.assertEqual(d46.node_patched(entry, "24.22.3")[0], True)
+        self.assertEqual(d46.node_patched(entry, "24.22.0")[0], False)
+        self.assertEqual(d46.node_patched({**entry, "vulnerable": "18.x || 20.x"}, "24.22.0")[0], True)
+        self.assertIsNone(d46.node_patched({**entry, "patched": "see advisory"}, "24.22.3")[0])
+        self.assertIsNone(d46.node_patched({**entry, "vulnerable": None}, "24.22.3")[0])
+        self.assertIsNone(d46.node_patched(None, "24.22.3")[0])
+
+    def test_aliases_resolve_to_one_cve_only(self) -> None:
+        osv = {"id": "GHSA-aaaa-bbbb-cccc", "aliases": ["CVE-2026-1111"]}
+        github = {"ghsa_id": "GHSA-dddd-eeee-ffff", "cve_id": "CVE-2026-2222",
+                  "identifiers": [{"type": "GHSA", "value": "GHSA-dddd-eeee-ffff"}]}
+        two = {"id": "GHSA-gggg-hhhh-iiii", "aliases": ["CVE-2026-3333", "CVE-2026-4444"]}
+        self.assertEqual(d46.alias_map([osv, github, two]),
+                         {"GHSA-aaaa-bbbb-cccc": "CVE-2026-1111", "GHSA-dddd-eeee-ffff": "CVE-2026-2222"})
+        disagree = {"id": "GHSA-aaaa-bbbb-cccc", "aliases": ["CVE-2026-5555"]}
+        self.assertEqual(d46.alias_map([osv, disagree]), {})
+
 
 class DecisionMechanismTests(unittest.TestCase):
-    def recalculated(self, change) -> dict:
-        tmp, root = copy_sources()
-        with tmp:
-            change(root)
-            d46.write_manifest(root)
-            return json.loads(d46.recalcular(d46.Sources(root), ROOT))
+    def test_the_upstream_release_rule_needs_an_orderable_version_on_the_same_line(self) -> None:
+        silent = None
+        self.assertEqual(d46._decide_embedded(silent, None, "24.22.3", "1.19.1-r0", ("c-ares",), "1.34.9")["decision"],
+                         "FIXED_IN_OFFICIAL")
+        for wolfi, embedded in (("1.19.1-r1", "1.34.9"), ("2.0.0-r0", "1.34.9"), ("0.9.0-r0", "1.34.9"),
+                                ("1.19.1-r0", "1.34.9-DEV"), ("1.19.1_rc1-r0", "1.34.9")):
+            with self.subTest(wolfi=wolfi, embedded=embedded):
+                self.assertEqual(d46._decide_embedded(silent, None, "24.22.3", wolfi, ("c-ares",), embedded)["decision"],
+                                 "UNDETERMINED")
 
-    def test_unknown_never_counts_as_fixed(self) -> None:
-        # Without the CNA record of an OpenSSL fix, nothing decides it: it is held, never fixed.
-        ev = self.recalculated(lambda root: (root / "cna/CVE-2026-35189.json").unlink())
-        self.assertIn("CVE-2026-35189", ev["unfixed_known_cves"])
-        self.assertNotIn("CVE-2026-35189", ev["candidate_fixed_cves"])
+    def test_an_ambiguous_or_default_affected_cna_blocks_the_upstream_release_rule(self) -> None:
+        rule = {"status": "unknown", "version": "1.0.0", "lessThan": "2.0.0", "versionType": "semver"}
+        ambiguous = {"cveMetadata": {"state": "PUBLISHED", "assignerShortName": "t"},
+                     "containers": {"cna": {"affected": [{"product": "c-ares", "versions": [rule]}]}}}
+        default_affected = json.loads(json.dumps(ambiguous))
+        default_affected["containers"]["cna"]["affected"][0].update(
+            defaultStatus="affected", versions=[{**rule, "status": "affected", "lessThan": "1.19.1"}])
+        for name, record in (("ambiguous", ambiguous), ("default affected", default_affected)):
+            with self.subTest(record=name):
+                decided = d46._decide_embedded(record, None, "24.22.3", "1.19.1-r0", ("c-ares",), "1.34.9")
+                self.assertEqual(decided["decision"], "UNDETERMINED")
+        confirmed = json.loads(json.dumps(default_affected))
+        confirmed["containers"]["cna"]["affected"][0]["versions"][0]["lessThan"] = "1.35.0"
+        self.assertEqual(d46._decide_embedded(confirmed, None, "24.22.3", "1.19.1-r0", ("c-ares",), "1.34.9")["decision"],
+                         "REGRESSION")
+
+    def test_every_definition_of_the_guarded_function_needs_the_guard(self) -> None:
+        crc = f"{V}/deps/v8/third_party/zlib/crc32.c"
+        second = ("\n#ifdef OTHER\nuLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {\n    if (len2 < 0)\n"
+                  "        return 0;\n    return 1;\n}\n#endif\n")
+        rows = rows_after(lambda root: (root / crc).write_text((root / crc).read_text() + second))
+        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+
+    def test_a_wolfi_fix_newer_than_the_route_is_never_fixed(self) -> None:
+        rows = rows_after(edit_json("wolfi/secdb-closure.json", lambda d: (
+            [ids.remove("CVE-2026-21637") for ids in d["nodejs-24"].values() if "CVE-2026-21637" in ids],
+            d["nodejs-24"].setdefault("24.23.0-r0", []).append("CVE-2026-21637"))))
+        self.assertEqual(rows["CVE-2026-21637"]["decision"], "UNDETERMINED")
+        self.assertIn("newer than the route's 24.22.3", rows["CVE-2026-21637"]["basis"])
+
+    def test_node_cna_and_node_advisory_are_cross_checked(self) -> None:
+        def advisory(cve, **values):
+            return edit_json("nodejs/security-wg-core.json",
+                             lambda d: [e.update(values) for e in d.values() if cve in e.get("cve", [])])
+        rows = rows_after(advisory("CVE-2026-21637", patched="^20.20.0 || ^22.22.0 || ^24.23.0"))
+        self.assertEqual(rows["CVE-2026-21637"]["decision"], "UNDETERMINED")
+        rows = rows_after(advisory("CVE-2026-111497", patched="^22.23.4 || ^24.22.4 || ^26.12.1"))
+        self.assertEqual(rows["CVE-2026-111497"]["decision"], "REGRESSION")
+        rows = rows_after(advisory("CVE-2026-111497", patched="later"))
+        self.assertEqual(rows["CVE-2026-111497"]["decision"], "UNDETERMINED")
 
     def test_the_post_fix_code_in_the_v8_copy_clears_its_regression(self) -> None:
-        path = "node-v24.22.3/deps/v8/third_party/zlib/crc32.c"
-
-        def patch(root: Path) -> None:
-            text = (root / path).read_text()
-            fixed = text.replace("uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {",
-                                 "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {\n    if (len2 < 0)\n        return 0;", 1)
-            self.assertNotEqual(fixed, text)
-            (root / path).write_text(fixed)
-
-        ev = self.recalculated(patch)
-        self.assertEqual(ev["unfixed_known_cves"], ["CVE-2026-85091"])
-
-    def test_the_post_fix_gzwrite_in_the_main_copy_clears_its_regression(self) -> None:
-        path = "node-v24.22.3/deps/zlib/gzwrite.c"
-
-        def patch(root: Path) -> None:
-            text = (root / path).read_text()
-            fixed = text.replace(
-                "            if (ret == -1)\n                return state->again ? put - len : 0;",
-                "            if (ret == -1) {\n                state->strm.avail_in = 0;\n"
-                "                state->strm.next_in = state->in;\n"
-                "                return state->again ? put - len : 0;\n            }", 1)
-            self.assertNotEqual(fixed, text)
-            (root / path).write_text(fixed)
-
-        # The V8 copy has neither the pre-fix nor the post-fix code: it stays UNDETERMINED, so still held.
-        ev = self.recalculated(patch)
-        self.assertEqual(ev["unfixed_known_cves"], ["CVE-2026-27171", "CVE-2026-85091"])
-        decided = None
-        tmp, root = copy_sources()
-        with tmp:
-            patch(root)
-            d46.write_manifest(root)
-            decided = {r["id"]: r for r in d46.decide(d46.Sources(root), ROOT)["rows"]}
-        self.assertEqual(decided["CVE-2026-85091"]["decision"], "UNDETERMINED")
-        copies = {c["copy"]: c["state"] for c in decided["CVE-2026-85091"]["copies"]}
-        self.assertEqual(copies, {"deps/zlib": "FIXED", "deps/v8/third_party/zlib": "UNDETERMINED"})
-
-    def test_a_file_removed_from_the_build_is_not_compiled(self) -> None:
-        def unbuild(root: Path) -> None:
-            path = root / "node-v24.22.3/tools/v8_gypfiles/v8.gyp"
-            path.write_text(path.read_text().replace("'<(V8_ROOT)/third_party/zlib/crc32.c',\n", ""))
-
-        tmp, root = copy_sources()
-        with tmp:
-            unbuild(root)
-            d46.write_manifest(root)
-            rows = {r["id"]: r for r in d46.decide(d46.Sources(root), ROOT)["rows"]}
-        copies = {c["copy"]: c["state"] for c in rows["CVE-2026-27171"]["copies"]}
-        self.assertEqual(copies["deps/v8/third_party/zlib"], "NOT_COMPILED")
+        rows = rows_after(replace_in(f"{V}/deps/v8/third_party/zlib/crc32.c",
+                                     "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {",
+                                     "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {\n    if (len2 < 0)\n        return 0;"))
         self.assertEqual(rows["CVE-2026-27171"]["decision"], "FIXED_IN_OFFICIAL")
 
-    def test_cna_ranges(self) -> None:
-        record = {"cveMetadata": {"assignerShortName": "t"}, "affected": [{"product": "node", "versions": [
-            {"version": "24.0.0", "lessThan": "24.22.3", "status": "affected", "versionType": "semver"},
-            {"version": "4.0", "lessThan": "4.*", "status": "affected", "versionType": "semver"},
-            {"version": "25.2.1", "lessThanOrEqual": "25.2.1", "status": "affected", "versionType": "semver"},
-        ]}]}
-        cases = {"24.22.3": False, "24.22.2": True, "4.9.1": True, "25.2.1": True, "25.2.2": False}
-        for version, expected in cases.items():
-            with self.subTest(version=version):
-                self.assertIs(d46._cna_affected(record, ("node",), version)[0], expected)
-        self.assertIsNone(d46._cna_affected(record, ("OpenSSL",), "3.5.9")[0])
-        self.assertIsNone(d46._cna_affected(None, ("node",), "24.22.3")[0])
-        self.assertIsNone(d46._cna_affected(record, ("node",), "1.3.2.1-motley")[0])
+    def test_code_in_comments_or_disabled_blocks_is_not_the_fix(self) -> None:
+        crc = f"{V}/deps/v8/third_party/zlib/crc32.c"
+        head = "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {"
+        for body in ("/* if (len2 < 0) return 0; */", "// if (len2 < 0) return 0;",
+                     "#if 0\n    if (len2 < 0)\n        return 0;\n#endif"):
+            with self.subTest(body=body):
+                rows = rows_after(replace_in(crc, head, f"{head}\n    {body}"))
+                self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+        fixed = ("            if (ret == -1) {\n                state->strm.avail_in = 0;\n"
+                 "                state->strm.next_in = state->in;\n"
+                 "                return state->again ? put - len : 0;\n            }")
+        gz = f"{V}/deps/zlib/gzwrite.c"
+        pre = "            if (ret == -1)\n                return state->again ? put - len : 0;"
+        rows = rows_after(replace_in(gz, pre, f"/*\n{fixed}\n*/\n{pre}"))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "UNFIXED")
+        rows = rows_after(replace_in(gz, pre, fixed))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "FIXED")
+        self.assertEqual(rows["CVE-2026-85091"]["decision"], "UNDETERMINED")  # the V8 copy still has neither
+
+    def test_build_lists_are_parsed_not_searched(self) -> None:
+        gyp = f"{V}/tools/v8_gypfiles/v8.gyp"
+        rows = rows_after(replace_in(gyp, "'<(V8_ROOT)/third_party/zlib/crc32.c',", '"<(V8_ROOT)/third_party/zlib/crc32.c",'))
+        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+        # Out of the v8_zlib target, but v8.gyp has entries this tool does not expand: absence is not proven.
+        rows = rows_after(replace_in(gyp, "'<(V8_ROOT)/third_party/zlib/crc32.c',\n", "# '<(V8_ROOT)/third_party/zlib/crc32.c',\n"))
+        v8 = next(c for c in rows["CVE-2026-27171"]["copies"] if c["copy"] == "deps/v8/third_party/zlib")
+        self.assertEqual(v8["state"], "UNDETERMINED")
+        self.assertIn("does not expand", v8["basis"])
+        # deps/zlib: out of the GN list the scraper reads and of every list of zlib.gyp: not compiled.
+        rows = rows_after(replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n'))
+        self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "NOT_COMPILED")
+        self.assertEqual(rows["CVE-2026-85091"]["decision"], "UNDETERMINED")
+
+    def test_the_gn_scraper_emulation_is_pinned_to_its_source(self) -> None:
+        rows = rows_after(replace_in(f"{V}/tools/v8_gypfiles/GN-scraper.py", "re.DOTALL)", "re.DOTALL | re.I)"))
+        zlib = next(c for c in rows["CVE-2026-27171"]["copies"] if c["copy"] == "deps/zlib")
+        self.assertEqual((zlib["state"], zlib["basis"]), ("UNDETERMINED", "the build list of the copy cannot be read"))
+
+    def test_gyp_conditions_take_every_branch_a_build_may_take(self) -> None:
+        variables = {"use_system_zlib": 0}
+        cond = ["use_system_zlib==0", {"a": 1}, {"b": 2}]
+        self.assertEqual(d46._gyp_branches(cond, variables), [{"a": 1}])
+        self.assertEqual(d46._gyp_branches(["OS=='linux'", {"a": 1}, {"b": 2}], variables), [{"a": 1}, {"b": 2}])
+        self.assertEqual(d46._gyp_branches(["x in ['a', 'b'] or use_system_zlib==0", {"a": 1}], variables), [{"a": 1}])
+        with self.assertRaises(d46._GypUnreadable):
+            d46._gyp_eval("__import__('os')", variables)
+        self.assertIsNone(d46._gyp_sources("{'targets': [", "zlib"))
+
+    def test_the_linked_copy_must_be_the_one_the_binary_reports(self) -> None:
+        rows = rows_after(replace_in(f"{V}/deps/zlib/zlib.h", '#define ZLIB_VERSION "1.3.2.1-motley"',
+                                     '#define ZLIB_VERSION "1.3.3"'))
+        zlib = next(c for c in rows["CVE-2018-25032"]["copies"] if c["copy"] == "deps/zlib")
+        self.assertEqual(zlib["state"], "UNDETERMINED")
+        self.assertIn("does not name this copy", zlib["basis"])
+        rows = rows_after(replace_in(f"{V}/deps/v8/third_party/zlib/zlib.h", '#define ZLIB_VERSION "1.3.0.1-motley"',
+                                     '#define ZLIB_VERSION "banana"'))
+        self.assertEqual(rows["CVE-2018-25032"]["decision"], "UNDETERMINED")
+
+
+class CaptureTests(unittest.TestCase):
+    """recortar and frescor on a capture built from the sources (the APKINDEX selection is mocked: its signature
+    check is the one of tools/wolfi_monitor/apkindex, tested in #215)."""
+
+    def capture(self, into: Path, secdb_change=None) -> Path:
+        src = d46.Sources(SOURCES)
+        origins = src.origins["files"]
+        records = []
+        files = into / "files"
+        files.mkdir(parents=True)
+
+        def add(label, kind, url, body, finished="2026-11-25T03:15:00.000000Z"):
+            (files / label).write_bytes(body)
+            records.append({"label": label, "kind": kind, "url": url, "final_url": url, "redirects": [],
+                            "started_at": "2026-11-25T03:14:00.000000Z", "finished_at": finished, "outcome": "ok",
+                            "status": 200, "sha256": hashlib.sha256(body).hexdigest(), "file": f"files/{label}"})
+        for arch in ("x86_64", "aarch64"):
+            add(f"apkindex-{arch}", "apkindex", origins[f"wolfi/apkindex-{arch}.txt"]["url"], b"mocked")
+        secdb = src.json("wolfi/secdb-closure.json")
+        if secdb_change:
+            secdb_change(secdb)
+        add("secdb", "secdb", origins["wolfi/secdb-closure.json"]["url"],
+            json.dumps({"packages": [{"pkg": {"name": k, "secfixes": v}} for k, v in secdb.items()]}).encode())
+        for rel, origin in origins.items():
+            name = rel.split("/", 1)[1].removesuffix(".json")
+            if rel.startswith("cna/"):
+                add(f"cve-{name.lower()}", "cna", origin["url"], src.bytes(rel))
+            elif rel.startswith(("osv/", "ghsa/")):
+                add(f"{rel.split('/')[0]}-{name.lower()}", "alias", origin["url"], src.bytes(rel))
+            elif rel.startswith(f"{V}/"):
+                add("node-src-" + rel[len(V) + 1:].replace("/", "_").lower(), "node-source", origin["url"], src.bytes(rel))
+            elif rel.startswith("zlib/"):
+                add("zlib-" + name.removesuffix(".patch"), "fix-commit", origin["url"], src.bytes(rel))
+        add("node-security-wg-core", "node-advisories", origins["nodejs/security-wg-core.json"]["url"],
+            src.bytes("nodejs/security-wg-core.json"))
+        (into / "coleta.json").write_text(json.dumps({"unit": UNIT, "release": "24.22.3", "records": records}))
+        return into
+
+    def selection(self):
+        src = d46.Sources(SOURCES)
+        signatures = {a: src.origins["files"][f"wolfi/apkindex-{a}.txt"]["signature"] for a in ("x86_64", "aarch64")}
+        selected = {a: [b + "\n" for b in src.text(f"wolfi/apkindex-{a}.txt").rstrip("\n").split("\n\n")]
+                    for a in ("x86_64", "aarch64")}
+        return mock.patch.object(d46, "_wolfi_selection", return_value=(signatures, selected))
+
+    def test_recortar_reproduces_the_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = self.capture(Path(name) / "capture")
+            out = Path(name) / "sources"
+            d46.recortar(capture, ROOT, out, UNIT)
+            cut = d46.Sources(out)
+            self.assertEqual(cut.origins["files"]["cna/CVE-2026-35189.json"]["captured_at"], "2026-11-25T03:15:00.000000Z")
+            again = json.loads(d46.recalcular(cut, ROOT, UNIT))
+            base = json.loads(EVIDENCE.read_text())
+            mocked = hashlib.sha256(b"mocked").hexdigest()  # the synthetic capture has no original APKINDEX
+            for pkg in base["baseline"]["packages"]:
+                for entry in pkg["apkindex"].values():
+                    entry["index_sha256"] = mocked
+            self.assertEqual({k: v for k, v in again.items() if k != "sources_manifest_sha256"},
+                             {k: v for k, v in base.items() if k != "sources_manifest_sha256"})
+            self.assertEqual(d46.frescor(cut, capture, ROOT, UNIT), [])
+
+    def test_a_newer_secdb_makes_the_evidence_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = self.capture(Path(name) / "capture",
+                                   lambda d: d["zlib"].setdefault("1.4-r1", []).append("CVE-2026-99999"))
+            self.assertEqual(d46.frescor(d46.Sources(SOURCES), capture, ROOT, UNIT),
+                             ["secdb fixes of the closure changed"])
+            code, out = run("frescor", str(SOURCES), str(capture), str(ROOT))
+            self.assertEqual((code, out), (1, "RESULT STALE secdb fixes of the closure changed\n"))
+
+    def test_a_capture_is_checked_before_any_cut(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = self.capture(Path(name) / "capture")
+            (capture / "files/secdb").write_bytes(b"{}")
+            with self.assertRaisesRegex(d46.EvidenceError, "secdb: body differs from coleta.json"):
+                d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = self.capture(Path(name) / "capture")
+            doc = json.loads((capture / "coleta.json").read_text())
+            doc["records"][0]["finished_at"] = "2099-01-01T00:00:00Z"
+            (capture / "coleta.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(d46.EvidenceError, "is in the future"):
+                d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
 
 
 if __name__ == "__main__":
