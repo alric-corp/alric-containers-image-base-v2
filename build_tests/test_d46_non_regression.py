@@ -483,8 +483,10 @@ class DecisionMechanismTests(unittest.TestCase):
 
     def test_build_lists_are_parsed_not_searched(self) -> None:
         gyp = f"{V}/tools/v8_gypfiles/v8.gyp"
-        rows = rows_after(replace_in(gyp, "'<(V8_ROOT)/third_party/zlib/crc32.c',", '"<(V8_ROOT)/third_party/zlib/crc32.c",'))
-        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
+        for entry in ('"<(V8_ROOT)/third_party/zlib/crc32.c",', "'<(V8_ROOT)/third_party/zlib/./crc32.c',"):
+            with self.subTest(entry=entry):
+                rows = rows_after(replace_in(gyp, "'<(V8_ROOT)/third_party/zlib/crc32.c',", entry))
+                self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNFIXED")
         # Out of the v8_zlib target, but v8.gyp has entries this tool does not expand: absence is not proven.
         rows = rows_after(replace_in(gyp, "'<(V8_ROOT)/third_party/zlib/crc32.c',\n", "# '<(V8_ROOT)/third_party/zlib/crc32.c',\n"))
         v8 = next(c for c in rows["CVE-2026-27171"]["copies"] if c["copy"] == "deps/v8/third_party/zlib")
