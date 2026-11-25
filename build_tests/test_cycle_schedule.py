@@ -3270,7 +3270,7 @@ class SecondSourceTests(unittest.TestCase):
 
     def test_the_record_of_the_second_source_has_identifiers_and_hashes_only(self):
         _, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.16'))
-        text = json.dumps(unit['necessity'])
+        text = re.sub(r'[0-9a-f]{64}', 'HASH', json.dumps(unit['necessity']))      # a hash may hold twelve digits in a row: not an account
         self.assertNotRegex(text, r'/Users/|/private/|Bearer|token|alric-corp|[0-9]{12}[^0-9]')
         self.assertTrue(all(item['source'].startswith('https://') for read in schedule_reads(unit) for item in [read]))
 
