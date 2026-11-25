@@ -262,16 +262,18 @@ class WorkflowMutantTests(unittest.TestCase):
         self.assertRejects(text, 'aggregator')
 
     def test_a_matrix_that_loses_a_shard_is_rejected(self):
-        self.assertRejects(self.mutate('        shard: [1, 2, 3]\n', '        shard: [1, 2]\n'), 'matrix of exactly the 3 shards')
-        self.assertRejects(self.mutate('        shard: [1, 2]\n', '        shard: [1]\n'), 'matrix of exactly the 2 shards')
-        self.assertRejects(self.mutate('        shard: [1, 2, 3]\n', '        shard: [1, 2, 3, 4]\n'), 'matrix of exactly the 3 shards')
+        unit, build = '        shard: [1, 2, 3]\n    # Each leg', '        shard: [1, 2, 3]\n    outputs:\n      build_1'
+        self.assertRejects(self.mutate(unit, '        shard: [1, 2]\n    # Each leg'), 'job unit has a matrix of exactly the 3 shards')
+        self.assertRejects(self.mutate(build, '        shard: [1, 2]\n    outputs:\n      build_1'), 'job build has a matrix of exactly the 3 shards')
+        self.assertRejects(self.mutate(build, '        shard: [1]\n    outputs:\n      build_1'), 'job build has a matrix of exactly the 3 shards')
+        self.assertRejects(self.mutate(unit, '        shard: [1, 2, 3, 4]\n    # Each leg'), 'job unit has a matrix of exactly the 3 shards')
         self.assertRejects(self.mutate('      fail-fast: false\n', '      fail-fast: true\n', 2), 'fail-fast off')
 
     def test_an_argument_or_an_output_out_of_step_with_the_table_is_rejected(self):
         self.assertRejects(self.mutate('--suite unit --shard ${{ matrix.shard }}/3', '--suite unit --shard ${{ matrix.shard }}/2'), 'suite unit runs once')
-        self.assertRejects(self.mutate('--suite build --shard ${{ matrix.shard }}/2', '--suite build --shard 1/2'), 'suite build runs once')
+        self.assertRejects(self.mutate('--suite build --shard ${{ matrix.shard }}/3', '--suite build --shard 1/3'), 'suite build runs once')
         self.assertRejects(self.mutate('      unit_3: ${{ steps.shard.outputs.unit_3 }}\n', ''), 'output unit_3')
-        self.assertRejects(self.mutate('      build_2: ${{ steps.shard.outputs.build_2 }}\n', ''), 'output build_2')
+        self.assertRejects(self.mutate('      build_3: ${{ steps.shard.outputs.build_3 }}\n', ''), 'output build_3')
         self.assertRejects(self.mutate('      unit_3: ${{ steps.shard.outputs.unit_3 }}\n', '      unit_3: ${{ steps.shard.outputs.unit_2 }}\n'), 'output unit_3')
         self.assertRejects(self.mutate('    name: Tests, shard ${{ matrix.shard }} of 3\n', '    name: Tests, shard ${{ matrix.shard }} of 4\n'), 'says "of 3"')
         self.assertRejects(self.mutate('      architecture_1: ${{ steps.architecture.outputs.architecture_1 }}\n', ''), 'architecture_1')
@@ -490,7 +492,7 @@ class AggregatorTests(unittest.TestCase):
         plan, receipts = synthetic_plan()
         for name, broken in {
             'extra key': dict(plan, extra=1),
-            'a shard dropped': dict(plan, shards={k: v for k, v in plan['shards'].items() if k != 'build_2'}),
+            'a shard dropped': dict(plan, shards={k: v for k, v in plan['shards'].items() if k != 'build_3'}),
             'a universe dropped': dict(plan, universes={k: v for k, v in plan['universes'].items() if k != 'tests'}),
             'a count that does not add up': dict(plan, universes=dict(plan['universes'], tests=dict(plan['universes']['tests'], count=1))),
             'an empty shard': dict(plan, shards=dict(plan['shards'], unit_1=dict(plan['shards']['unit_1'], count=0))),
@@ -514,6 +516,7 @@ SYNTHETIC = {
     'tests/test_m3.py': 'import unittest\nclass M(unittest.TestCase):\n    def test_1(self):\n        pass\n',
     'build_tests/test_b1.py': 'import unittest\nclass B(unittest.TestCase):\n    def test_1(self):\n        pass\n    def test_2(self):\n        pass\n',
     'build_tests/test_b2.py': 'import unittest\nclass B(unittest.TestCase):\n    def test_1(self):\n        pass\n',
+    'build_tests/test_b3.py': 'import unittest\nclass B(unittest.TestCase):\n    def test_1(self):\n        pass\n',
     'hosted/__init__.py': '',
     'hosted/ecr_conformance/__init__.py': '',
     'hosted/ecr_conformance/tests/__init__.py': '',
@@ -587,7 +590,7 @@ class EndToEndTests(unittest.TestCase):
             planned = self.plan['shards'][key]
             self.assertEqual((receipt['count'], receipt['sha256']), (planned['count'], planned['sha256']), key)
         self.assertEqual({name: spec['count'] for name, spec in self.plan['universes'].items()},
-                         {'tests': 7, 'build_tests': 3, 'hosted_ecr': 1, 'hosted_model': 1})
+                         {'tests': 7, 'build_tests': 4, 'hosted_ecr': 1, 'hosted_model': 1})
 
     def test_the_aggregator_accepts_the_shards_that_ran_what_the_plan_assigned(self):
         done = self.aggregate(self.needs())
