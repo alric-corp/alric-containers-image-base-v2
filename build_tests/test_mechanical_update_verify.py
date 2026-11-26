@@ -40,13 +40,14 @@ def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE, apko=Fals
     for key, name in (('amd64', 'x86_64'), ('arm64', 'aarch64')):
         c['release_lock']['architectures'][key].update(tarball_sha256=tar[name], binary_sha256=binary[name])
     folder = f'pipeline/release/nodejs{unit[-2:]}/v{version}/'
-    recipe_text = head_files[PATH].decode()
+    recipe_text = head_files[f'pipeline/melange/image-base-nodejs-{unit[-2:]}.yaml'].decode()
     pins_text = head_files[folder + 'PINS'].decode()
     for art in c['artifacts']:
         art['content'] = recipe_text if art['kind'] == 'melange_recipe' else pins_text
         art['sha256'] = hashlib.sha256(art['content'].encode()).hexdigest()
         art['bytes'] = len(art['content'].encode())
-    if apko:
+    c['artifacts'] = [a for a in c['artifacts'] if a['kind'] != 'apko_config']
+    if apko or unit in elig.load_policy(POLICY)['contract']['route_active_units']:
         for suffix in ('.yaml', '-dev.yaml'):
             path = f'pipeline/frameworks/{unit}{suffix}'
             content = head_files[path].decode()
@@ -60,10 +61,12 @@ def generator_contract(head_files, version=NEW, unit=UNIT, trust=BASE, apko=Fals
 
 
 class FakeRepo:
-    def __init__(self):
-        self.base = {PATH: recipe(OLD, '24').encode(), 'README.md': b'readme\n', 'pipeline/frameworks/nodejs24.yaml': b'apko run\n',
-                     'pipeline/frameworks/nodejs24-dev.yaml': b'apko dev\n'}
-        self.head = {**self.base, PATH: recipe(NEW, '24').encode(), **release_files(UNIT, NEW)}
+    def __init__(self, unit=UNIT):
+        self.unit, major = unit, unit[-2:]
+        path = f'pipeline/melange/image-base-nodejs-{major}.yaml'
+        self.base = {path: recipe(OLD, major).encode(), 'README.md': b'readme\n', f'pipeline/frameworks/{unit}.yaml': b'apko run\n',
+                     f'pipeline/frameworks/{unit}-dev.yaml': b'apko dev\n'}
+        self.head = {**self.base, path: recipe(NEW, major).encode(), **release_files(unit, NEW)}
         self.modes = {}
         self.head_sha, self.base_sha = HEAD, BASE
         self.develop = BASE
@@ -73,6 +76,7 @@ class FakeRepo:
         self.pull_reads, self.moves = 0, {}
         self.calls = []
         self.types, self.statuses = {}, {}
+        self.commit_details = None
         self.candidate_head, self.candidate_files = HEAD, None  # the candidate folder: the head, and the bytes of the head tree
 
     def files(self, sha):
@@ -116,12 +120,18 @@ class FakeReadApi:
     def check_runs(self, sha):
         return copy.deepcopy(self.repo.checks)
 
+    def pr_commits(self, number, expected):
+        r = self.repo
+        paths = sorted(p for p in r.head if r.base.get(p) != r.head[p])
+        return [{'sha': 'c' * 40, 'author_id': r.pr['author_id'], 'committer_id': r.pr['author_id'], 'message': 'chore: update\n',
+                 'parents': 1, 'files': paths}][:expected] if r.commit_details is None else copy.deepcopy(r.commit_details)
+
 
 def stub_generator(repo, eager=False, **kwargs):
     """The generator output for the head files: computed when it runs, or now (the contract of files before a change)."""
     now = json.dumps(generator_contract(repo.head, **kwargs)).encode() if eager else None
-    def run(trusted, candidate, trust_commit, unit):
-        run.calls.append((trusted, candidate, trust_commit, unit))
+    def run(trusted, candidate, trust_commit, unit, active=False):
+        run.calls.append((trusted, candidate, trust_commit, unit, active))
         return now if eager else json.dumps(generator_contract(repo.head, trust=trust_commit, **kwargs)).encode()
     run.calls = []
     return run
@@ -151,7 +161,7 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual((out['pr'], out['head_sha'], out['base_sha'], out['unit']), (301, HEAD, BASE, UNIT))
         self.assertEqual((out['old_version'], out['new_version']), (OLD, NEW))
         self.assertEqual(len(out['files']), 4)
-        self.assertEqual(gen.calls, [('/trusted', '/candidate', BASE, UNIT)])  # the trust commit is the observed base
+        self.assertEqual(gen.calls, [('/trusted', '/candidate', BASE, UNIT, False)])  # the trust commit is the observed base; nodejs24 is not route-active
 
     def test_the_decision_before_the_run_block_carries_the_policy_hash(self):
         out = json.loads(json.dumps(verify_it(FakeRepo())))
@@ -183,43 +193,79 @@ class VerifyTests(unittest.TestCase):
                 self.hold(repo, 'CANDIDATE_TREE_DIFFERS')
 
     def test_the_apko_pair_of_an_active_route_is_checked_against_the_head_and_may_stay_unchanged(self):
-        repo = FakeRepo()
-        facts = verify.collect(FakeReadApi(repo), 301, elig.load_policy(POLICY), '/t', '/c', stub_generator(repo, apko=True), *readers(repo))
-        self.assertEqual(facts['contract_optional'], ['pipeline/frameworks/nodejs24-dev.yaml', 'pipeline/frameworks/nodejs24.yaml'])
-        out = verify_it(repo, stub_generator(repo, apko=True))
+        repo = FakeRepo('nodejs22')
+        facts = verify.collect(FakeReadApi(repo), 301, elig.load_policy(POLICY), '/t', '/c', stub_generator(repo, apko=True, unit='nodejs22'), *readers(repo))
+        self.assertEqual(facts['contract_optional'], ['pipeline/frameworks/nodejs22-dev.yaml', 'pipeline/frameworks/nodejs22.yaml'])
+        out = verify_it(repo, stub_generator(repo, apko=True, unit='nodejs22'))
         self.assertEqual((out['decision'], out['reasons']), ('ELIGIBLE', []), out)
         self.assertEqual(len(out['files']), 4)
 
     def test_an_apko_path_that_is_not_a_regular_file_in_the_head_is_held(self):
         for kind in ('tree', 'commit'):
             with self.subTest(kind=kind):
-                repo = FakeRepo()
-                gen = stub_generator(repo, eager=True, apko=True)
-                repo.types['pipeline/frameworks/nodejs24.yaml'] = kind
+                repo = FakeRepo('nodejs22')
+                gen = stub_generator(repo, eager=True, apko=True, unit='nodejs22')
+                repo.types['pipeline/frameworks/nodejs22.yaml'] = kind
                 self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
 
     def test_an_apko_config_that_is_not_what_the_contract_generates_is_held(self):
-        repo = FakeRepo()
-        gen = stub_generator(repo, eager=True, apko=True)
-        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, changed after the contract\n'
-        repo.base['pipeline/frameworks/nodejs24.yaml'] = repo.head['pipeline/frameworks/nodejs24.yaml']
+        repo = FakeRepo('nodejs22')
+        gen = stub_generator(repo, eager=True, apko=True, unit='nodejs22')
+        repo.head['pipeline/frameworks/nodejs22.yaml'] = b'apko run, changed after the contract\n'
+        repo.base['pipeline/frameworks/nodejs22.yaml'] = repo.head['pipeline/frameworks/nodejs22.yaml']
         self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
-        repo = FakeRepo()
-        gen = stub_generator(repo, eager=True, apko=True)
-        del repo.head['pipeline/frameworks/nodejs24-dev.yaml']
-        del repo.base['pipeline/frameworks/nodejs24-dev.yaml']
+        repo = FakeRepo('nodejs22')
+        gen = stub_generator(repo, eager=True, apko=True, unit='nodejs22')
+        del repo.head['pipeline/frameworks/nodejs22-dev.yaml']
+        del repo.base['pipeline/frameworks/nodejs22-dev.yaml']
         self.hold(repo, 'APKO_NOT_THE_CONTRACT', gen)
 
     def test_an_apko_config_the_pr_changes_must_be_the_one_the_contract_generates(self):
-        repo = FakeRepo()
-        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, new\n'
-        gen = stub_generator(repo, eager=True, apko=True)
+        repo = FakeRepo('nodejs22')
+        repo.head['pipeline/frameworks/nodejs22.yaml'] = b'apko run, new\n'
+        gen = stub_generator(repo, eager=True, apko=True, unit='nodejs22')
         out = verify_it(repo, gen)
         self.assertEqual((out['decision'], len(out['files'])), ('ELIGIBLE', 5), out)
-        repo = FakeRepo()
-        gen = stub_generator(repo, eager=True, apko=True)
-        repo.head['pipeline/frameworks/nodejs24.yaml'] = b'apko run, changed by the PR only\n'
+        repo = FakeRepo('nodejs22')
+        gen = stub_generator(repo, eager=True, apko=True, unit='nodejs22')
+        repo.head['pipeline/frameworks/nodejs22.yaml'] = b'apko run, changed by the PR only\n'
         self.hold(repo, 'RELEASE_FILE_NOT_THE_CONTRACT', gen)
+
+    def test_the_generator_is_told_the_route_is_active_only_for_a_unit_the_policy_lists(self):
+        repo = FakeRepo('nodejs22')
+        gen = stub_generator(repo, unit='nodejs22')
+        self.assertEqual(verify_it(repo, gen)['decision'], 'ELIGIBLE')
+        self.assertEqual(gen.calls, [('/trusted', '/candidate', BASE, 'nodejs22', True)])
+        repo = FakeRepo()
+        gen = stub_generator(repo)
+        verify_it(repo, gen)
+        self.assertEqual(gen.calls[0][4], False)
+
+    def test_every_commit_of_the_pr_is_read_and_judged_not_only_the_final_diff(self):
+        """A commit added and reverted, a co-author or a merge commit does not show in the net diff."""
+        repo = FakeRepo()
+        repo.pr['commits'] = 2
+        good = {'sha': 'c' * 40, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': 'chore: update\n', 'parents': 1,
+                'files': [PATH, 'pipeline/release/nodejs24/v1.2.4/PINS']}
+        repo.commit_details = [good, {**good, 'sha': 'd' * 40, 'files': ['.github/workflows/ci.yml']}]
+        self.hold(repo, 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE')
+        for change, code in (({'message': 'x\n\nCo-authored-by: Y <y@example.invalid>'}, 'COMMIT_HAS_CO_AUTHOR'),
+                             ({'author_id': AUTHOR + 1}, 'COMMIT_AUTHOR_NOT_ALLOWED'), ({'parents': 2}, 'COMMIT_NOT_LINEAR')):
+            with self.subTest(change=change):
+                repo = FakeRepo()
+                repo.commit_details = [{**good, **change}]
+                self.hold(repo, code)
+
+    def test_the_commits_come_from_the_api_with_the_count_of_the_pr(self):
+        repo = FakeRepo()
+        seen = []
+        original = FakeReadApi.pr_commits
+        FakeReadApi.pr_commits = lambda self, number, expected: (seen.append((number, expected)), original(self, number, expected))[1]
+        try:
+            self.assertEqual(verify_it(repo)['decision'], 'ELIGIBLE')
+        finally:
+            FakeReadApi.pr_commits = original
+        self.assertEqual(seen, [(301, 1)])
 
     def test_an_extra_file_in_the_pr_is_held(self):
         repo = FakeRepo()
@@ -270,15 +316,15 @@ class VerifyTests(unittest.TestCase):
 
     def test_a_contract_for_another_base_unit_or_that_is_not_eligible_is_held(self):
         repo = FakeRepo()
-        def other_base(trusted, candidate, trust_commit, unit):
+        def other_base(trusted, candidate, trust_commit, unit, active=False):
             return json.dumps(generator_contract(repo.head, trust='c' * 40)).encode()
         self.hold(repo, 'TRUST_COMMIT_MISMATCH', other_base)
-        def not_eligible(trusted, candidate, trust_commit, unit):
+        def not_eligible(trusted, candidate, trust_commit, unit, active=False):
             c = generator_contract(repo.head, trust=trust_commit)
             c['eligibility'].update(status='HOLD', eligible=False, reason_code='D46_EVIDENCE_ABSENT')
             return json.dumps(c).encode()
         self.hold(repo, 'GENERATOR_NOT_ELIGIBLE', not_eligible)
-        def other_unit(trusted, candidate, trust_commit, unit):
+        def other_unit(trusted, candidate, trust_commit, unit, active=False):
             return json.dumps(generator_contract({**repo.head}, unit='nodejs22', trust=trust_commit)).encode() if False else b'{}'
         self.hold(repo, 'CONTRACT_INVALID', other_unit)
 
@@ -440,6 +486,19 @@ class GeneratorTests(unittest.TestCase):
         self.assertFalse(any(k in kwargs['env'] for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FACTORY_MECHANICAL_UPDATE_PAT')))
         self.assertEqual((kwargs['timeout'], kwargs['check']), (300, False))
 
+    def test_the_route_flag_is_passed_to_the_generator_only_when_active(self):
+        seen = []
+        class Proc:
+            stdout, returncode = b'{}', 0
+        def runner(argv, **kwargs):
+            seen.append(argv)
+            return Proc()
+        verify.run_generator('/t', '/c', BASE, 'nodejs22', True, runner=runner)
+        verify.run_generator('/t', '/c', BASE, 'nodejs24', False, runner=runner)
+        verify.run_generator('/t', '/c', BASE, 'nodejs24', runner=runner)
+        self.assertEqual(['--route-active' in argv for argv in seen], [True, False, False])
+        self.assertEqual(seen[0][-1], '--route-active')
+
     def test_a_generator_timeout_is_a_hold(self):
         def runner(*a, **k):
             raise subprocess.TimeoutExpired(['x'], 300)
@@ -486,6 +545,27 @@ class ReadApiTests(unittest.TestCase):
         api, _ = self.api(data)
         got = api.pull_details(301)
         self.assertEqual((got['draft'], got['head_repo_id'], got['author_id']), (True, None, None))
+
+    def test_the_commits_of_a_pr_are_read_one_by_one_with_their_files(self):
+        listed = [{'sha': 'c' * 40}, {'sha': 'd' * 40}]
+        one = {'sha': 'c' * 40, 'author': {'id': 4242}, 'committer': {'id': 4242}, 'commit': {'message': 'chore\n'},
+               'parents': [{'sha': BASE}], 'files': [{'filename': 'a'}, {'filename': 'b'}]}
+        two = {'sha': 'd' * 40, 'author': None, 'committer': {'id': 19864447}, 'commit': {'message': 'x\n\nCo-authored-by: Y <y@x>'},
+               'parents': [{'sha': BASE}, {'sha': 'e' * 40}], 'files': []}
+        api, runner = self.api(listed, one, two)
+        got = api.pr_commits(301, 2)
+        self.assertEqual(got[0], {'sha': 'c' * 40, 'author_id': 4242, 'committer_id': 4242, 'message': 'chore\n', 'parents': 1, 'files': ['a', 'b']})
+        self.assertEqual((got[1]['author_id'], got[1]['committer_id'], got[1]['parents']), (None, 19864447, 2))
+        self.assertEqual([c[0][6] for c in runner.calls], ['repos/owner/repo/pulls/301/commits?per_page=100&page=1',
+                                                            f'repos/owner/repo/commits/{"c" * 40}', f'repos/owner/repo/commits/{"d" * 40}'])
+        api, _ = self.api(listed)
+        with self.assertRaises(elig.Hold) as caught:
+            api.pr_commits(301, 3)  # the PR says three commits, the API lists two
+        self.assertEqual(caught.exception.code, 'COMMITS_INCOMPLETE')
+        api, _ = self.api([{'sha': 'c' * 40}], {**one, 'files': [{'filename': f'f{i}'} for i in range(300)]})
+        with self.assertRaises(elig.Hold) as caught:
+            api.pr_commits(301, 1)  # a commit that may have more files than the API returns is not read whole
+        self.assertEqual(caught.exception.code, 'COMMITS_INCOMPLETE')
 
     def test_the_files_of_a_pr_are_paged_and_bounded(self):
         page = [{'filename': f'f{i}', 'status': 'modified'} for i in range(100)]
@@ -560,11 +640,20 @@ class MainTests(unittest.TestCase):
         self.assertEqual(seen, [('owner/repo', 'read-token')])
         self.assertEqual(decision['run'], {'repository': 'owner/repo', 'run_id': '4242', 'run_attempt': '1', 'workflow_ref': WORKFLOW_REF,
                                            'trusted_sha': BASE})
+        self.assertEqual(decision['trust_binding'], {'gate': 'TRUST_BINDING', 'satisfied_by': 'mechanical-update-verify',
+                                                     'trust_commit': BASE, 'base_sha': BASE})
         merge.validate_decision(decision)  # the shape the merge job accepts
 
     def test_code_that_is_not_the_decided_base_never_yields_an_eligible_decision(self):
         code, root, _, printed = self.run_main(FakeRepo(), trusted='c' * 40)
         self.assertEqual((code, printed['decision'], printed['reasons'][0]['code']), (2, 'HOLD', 'TRUSTED_CODE_IS_NOT_THE_BASE'))
+        self.assertNotIn('run', printed)
+
+    def test_a_hold_decision_records_no_trust_binding_and_no_run(self):
+        repo = FakeRepo()
+        repo.head['README.md'] = b'changed\n'
+        code, root, _, printed = self.run_main(repo)
+        self.assertNotIn('trust_binding', printed)
         self.assertNotIn('run', printed)
 
     def test_a_hold_is_written_too_and_has_a_nonzero_exit(self):

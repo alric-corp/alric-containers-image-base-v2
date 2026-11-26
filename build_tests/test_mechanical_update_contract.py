@@ -45,6 +45,15 @@ def contract(unit='nodejs24', version=VERSION):
             'lock_sha256': h('lock'), 'pins_text': pins}
     gates = {**{g: 'PASS' for g in contract_mod.PASS_GATES}, **{g: 'DECLARED' for g in contract_mod.DECLARED_GATES},
              **{g: 'REQUIRED_DOWNSTREAM' for g in contract_mod.DOWNSTREAM}, **contract_mod.INFORMATIONAL}
+    artifacts = [{'path': SPEC['recipe'].replace('{major}', major), 'kind': 'melange_recipe', 'sha256': h(recipe),
+                  'bytes': len(recipe), 'content': recipe},
+                 {'path': release_dir + 'PINS', 'kind': 'release_pins', 'sha256': h(pins), 'bytes': len(pins), 'content': pins}]
+    if unit in SPEC['route_active_units']:  # the generator emits the apko pair of a route-active unit
+        for name in (unit + '.yaml', unit + '-dev.yaml'):
+            content = f'apko {name}\n'
+            artifacts.append({'path': SPEC['frameworks_dir'] + name, 'kind': 'apko_config', 'sha256': h(content),
+                              'bytes': len(content), 'content': content})
+            lock['apko_yaml_sha256'][name] = h(content)
     return {'schema_version': 3, 'contract': 'factory-recipe-generator-d19-v3', 'generator_version': '2.0.0', 'family': 'nodejs',
             'unit': unit, 'upstream_version': version, 'd21_window_independent': True, 'trust_commit': TRUST,
             'trust_binding': 'CALLER_ASSERTED', 'candidate_tree_checked': True,
@@ -53,9 +62,7 @@ def contract(unit='nodejs24', version=VERSION):
                             'gates_verified': {g: v == 'PASS' for g, v in gates.items()},
                             'downstream_gates_required': sorted(g for g, v in gates.items() if v == 'REQUIRED_DOWNSTREAM')},
             'template_identity': 'templates-1',
-            'artifacts': [{'path': SPEC['recipe'].replace('{major}', major), 'kind': 'melange_recipe', 'sha256': h(recipe),
-                           'bytes': len(recipe), 'content': recipe},
-                          {'path': release_dir + 'PINS', 'kind': 'release_pins', 'sha256': h(pins), 'bytes': len(pins), 'content': pins}],
+            'artifacts': artifacts,
             'release_lock': lock, 'provenance_report': {'provenance_sha256': h('environment-dependent')},
             'pins_verification': {'passed': True, 'code': 'PASS', 'output': 'RESULT PASS'}}
 
@@ -80,8 +87,9 @@ class ContractTests(unittest.TestCase):
             with self.subTest(unit=unit):
                 checked = check(contract(unit))
                 d = f'pipeline/release/nodejs{major}/v{VERSION}/'
+                pair = [f'pipeline/frameworks/{unit}.yaml', f'pipeline/frameworks/{unit}-dev.yaml'] if unit in SPEC['route_active_units'] else []
                 self.assertEqual(sorted(checked['files']), sorted([f'pipeline/melange/image-base-nodejs-{major}.yaml', d + 'PINS',
-                                                                  d + 'SHASUMS256.txt', d + 'SHASUMS256.txt.sig']))
+                                                                  d + 'SHASUMS256.txt', d + 'SHASUMS256.txt.sig'] + pair))
                 self.assertEqual(checked['files'][d + 'SHASUMS256.txt'], h('manifest'))
                 self.assertIsNone(checked['files'][d + 'SHASUMS256.txt.sig'])  # candidate data, no hash in the contract
                 self.assertEqual((checked['unit'], checked['version'], checked['lock_sha256']), (unit, VERSION, h('lock')))
@@ -96,6 +104,32 @@ class ContractTests(unittest.TestCase):
         for verified in (True, 1, None):
             with self.subTest(verified=verified):
                 self.case(lambda c, v=verified: c['eligibility']['gates_verified'].update(ACQUISITION_PATH=v), 'GATES_INCOHERENT')
+
+    def test_the_downstream_gates_are_the_exact_list_without_a_repeat_or_a_stranger(self):
+        """A gap of the first review: a list with a gate twice has the right set and the wrong length."""
+        names = sorted(contract_mod.DOWNSTREAM)
+        for label, listed in (('a gate twice', names + [names[0]]), ('a gate twice and one missing', [names[0]] * len(names)),
+                              ('a gate missing', names[1:]), ('a stranger and all of them', names + ['EXTRA']),
+                              ('a stranger instead of one', names[1:] + ['EXTRA']), ('empty', []), ('a mapping', {n: 1 for n in names}),
+                              ('a string', 'SCAN'), ('None', None)):
+            with self.subTest(case=label):
+                self.case(lambda c, l=listed: c['eligibility'].update(downstream_gates_required=l), 'DOWNSTREAM_GATES_CHANGED')
+        checked = check(contract())
+        self.assertEqual(checked['unit'], 'nodejs24')
+
+    def test_a_gate_the_schema_does_not_know_is_refused_alone_and_among_valid_ones(self):
+        """The superset: every known gate in its right state, plus one more."""
+        for name, state in (('EXTRA', 'PASS'), ('EXTRA', 'REQUIRED_DOWNSTREAM'), ('EXTRA', 'DECLARED'), ('EXTRA', 'NOT_OBSERVED'),
+                            ('ACQUISITION_PATH2', 'NOT_OBSERVED'), ('', 'PASS'), ('trust_binding', 'REQUIRED_DOWNSTREAM')):
+            for verified in (True, False):
+                with self.subTest(gate=name, state=state, verified=verified):
+                    def add(c, n=name, st=state, v=verified):
+                        c['eligibility']['gates'][n] = st
+                        c['eligibility']['gates_verified'][n] = v
+                    self.case(add, 'GATES_INCOHERENT')
+        for known in sorted(contract_mod.PASS_GATES | contract_mod.DECLARED_GATES | contract_mod.DOWNSTREAM):
+            with self.subTest(gate_only_in_gates=known):  # present in one of the two mappings and absent from the other
+                self.case(lambda c, k=known: c['eligibility']['gates_verified'].pop(k), 'GATES_INCOHERENT')
 
     def test_the_informational_gate_never_satisfies_another_gate(self):
         for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM):
@@ -218,21 +252,25 @@ class ContractTests(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 self.case(lambda c, k=key, v=value: c['eligibility'].update({k: v}), 'CONTRACT_INVALID')
 
-    def test_the_apko_pair_of_an_active_route_is_accepted_and_nothing_else_of_that_kind(self):
-        def with_apko(c, names=('nodejs24.yaml', 'nodejs24-dev.yaml')):
+    def test_the_apko_pair_belongs_to_a_route_active_unit_exactly(self):
+        """nodejs22 is route-active in the policy: its contract carries its pair and nothing else; nodejs24 carries none."""
+        def with_apko(c, names, unit='nodejs22'):
+            c['artifacts'] = [a for a in c['artifacts'] if a['kind'] != 'apko_config']
             for name in names:
                 content = f'apko {name}\n'
                 c['artifacts'].append({'path': SPEC['frameworks_dir'] + name, 'kind': 'apko_config', 'sha256': h(content),
                                        'bytes': len(content), 'content': content})
-        c = contract()
-        with_apko(c)
-        checked = check(c)
-        self.assertEqual(sorted(checked['apko']), [SPEC['frameworks_dir'] + 'nodejs24-dev.yaml', SPEC['frameworks_dir'] + 'nodejs24.yaml'])
+        checked = check(contract('nodejs22'))
+        self.assertEqual(sorted(checked['apko']), [SPEC['frameworks_dir'] + 'nodejs22-dev.yaml', SPEC['frameworks_dir'] + 'nodejs22.yaml'])
         self.assertTrue(set(checked['apko']) <= set(checked['files']))
-        self.case(lambda c: with_apko(c, ('nodejs24.yaml',)), 'ARTIFACT_PATH_NOT_ALLOWED')
-        self.case(lambda c: with_apko(c, ('nodejs24.yaml', 'nodejs22.yaml')), 'ARTIFACT_PATH_NOT_ALLOWED')
-        self.case(lambda c: with_apko(c, ('other.yaml', 'other-dev.yaml')), 'ARTIFACT_PATH_NOT_ALLOWED')
-        self.assertEqual(check(contract())['apko'], {})
+        self.assertEqual(check(contract('nodejs24'))['apko'], {})
+        for label, names in (('one of the pair', ('nodejs22.yaml',)), ('the pair of another unit', ('nodejs22.yaml', 'nodejs24.yaml')),
+                             ('another name', ('other.yaml', 'other-dev.yaml')), ('none', ())):
+            with self.subTest(case=label):
+                self.case(lambda c, n=names: with_apko(c, n), 'ARTIFACT_PATH_NOT_ALLOWED', unit='nodejs22')
+        for label, names in (('its own pair', ('nodejs24.yaml', 'nodejs24-dev.yaml')), ('one file', ('nodejs24.yaml',))):
+            with self.subTest(case='nodejs24 with ' + label):
+                self.case(lambda c, n=names: with_apko(c, n), 'ARTIFACT_PATH_NOT_ALLOWED', unit='nodejs24')
 
     def test_the_gates_must_close_and_the_downstream_ones_stay_pending(self):
         self.case(lambda c: c['eligibility']['gates'].update(SIGNATURE='HOLD'), 'GATES_INCOHERENT')

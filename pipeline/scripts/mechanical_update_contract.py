@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Consome o contrato ``factory-recipe-generator-d19-v2`` do gerador (#255) para o PR mecânico (#218, corte 2).
+"""Consome o contrato ``factory-recipe-generator-d19-v3`` do gerador (#255) para o PR mecânico (#218, corte 2).
 
 O gerador (``pipeline/recipe_generator``, da OP 3) produz, a partir de um commit de confiança e da árvore
 candidata, os arquivos exatos de uma atualização. Este módulo não o executa nem o reimplementa: lê o JSON que
 ele imprime, confere o formato fechado e devolve o que o verificador precisa, sem importar nada do gerador.
 
-O que este módulo garante: o contrato é do esquema 2, de uma versão do gerador que a política aceita, diz
+O que este módulo garante: o contrato é do esquema 3, de uma versão do gerador que a política aceita, diz
 ``ELIGIBLE`` com todos os gates do gerador em ``PASS``, foi produzido para o commit de confiança que o chamador
 observou na API (a base protegida), e cada ``artifacts[].sha256`` é o SHA-256 do próprio ``content``. Devolve o
 conjunto exato de caminhos e SHA-256 que o PR deve ter: os artefatos e o manifesto (``release_lock``). A assinatura
@@ -62,7 +62,7 @@ def sha256(data):
 def parse(raw):
     contract = strict_json(raw, 'contrato')
     if not isinstance(contract, dict) or set(contract) != TOP_KEYS:
-        raise Hold('CONTRACT_INVALID', 'o contrato não tem os campos exatos do esquema 2')
+        raise Hold('CONTRACT_INVALID', 'o contrato não tem os campos exatos do esquema 3')
     return contract
 
 
@@ -137,8 +137,10 @@ def check(contract, *, spec, trust_commit):
         files[art['path']] = (art['kind'], art['sha256'])
     apko = {p: sha for p, (kind, sha) in files.items() if kind == 'apko_config'}
     wanted = {spec['frameworks_dir'] + name for name in (unit + '.yaml', unit + '-dev.yaml')}
-    if apko and set(apko) != wanted:
-        raise Hold('ARTIFACT_PATH_NOT_ALLOWED', 'as configurações apko não são o par exato da unidade')
+    active = unit in spec['route_active_units']
+    # the pair of a route-active unit is exactly the two files of the unit; any other unit has none
+    if set(apko) != (wanted if active else set()):
+        raise Hold('ARTIFACT_PATH_NOT_ALLOWED', 'as configurações apko não são o par exato de uma unidade de rota ativa')
     recipe_paths = [p for p, (kind, _) in files.items() if kind == 'melange_recipe']
     pins_paths = [p for p, (kind, _) in files.items() if kind == 'release_pins']
     major = spec['units'][unit]
