@@ -108,7 +108,7 @@ class EvidenceTests(unittest.TestCase):
                                    "unfixed_known_cves"})
         self.assertEqual(ev["schema_version"], 2)
         self.assertEqual((ev["unit"], ev["upstream_version"]), (UNIT, "24.22.3"))
-        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "2"})
+        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "3"})
         self.assertEqual(ev["sources_manifest_sha256"], hashlib.sha256((SOURCES / "MANIFEST").read_bytes()).hexdigest())
         pins = (ROOT / "pipeline/release/nodejs24/v24.22.3/PINS").read_text()
         binaries = dict(re.findall(r"^binary (\S+) (\S+)$", pins, re.M))
@@ -223,6 +223,8 @@ REGRESSIONS_22 = ["CVE-2026-27171", "CVE-2026-58055"]
 OPENSSL_UNORDERABLE_22 = ["CVE-2022-3358", "CVE-2022-3602"]
 NODE_UNPROVEN_22 = ["CVE-2024-6923", "CVE-2024-7592", "CVE-2025-23090"]
 ZLIB_UNPROVEN_22 = ["CVE-2023-45853", "CVE-2026-85091"]
+# OpenSSL fixes of the Wolfi 3.6 line whose CNA record says nothing explicit about the 3.5 line embedded.
+OPENSSL_SILENT_22 = ["CVE-2026-28386", "CVE-2026-35188", "CVE-2026-42765", "CVE-2026-54876"]
 
 
 class Node22EvidenceTests(unittest.TestCase):
@@ -254,7 +256,7 @@ class Node22EvidenceTests(unittest.TestCase):
         ev = self.evidence
         self.assertEqual((ev["schema_version"], ev["unit"], ev["upstream_version"]), (2, UNIT_22, "22.23.5"))
         self.assertEqual(d46.release_version(ROOT, UNIT_22, None), "22.23.5")
-        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "2"})
+        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "3"})
         self.assertEqual(ev["sources_manifest_sha256"], hashlib.sha256((SOURCES_22 / "MANIFEST").read_bytes()).hexdigest())
         pins = (ROOT / "pipeline/release/nodejs22/v22.23.5/PINS").read_text()
         binaries = dict(re.findall(r"^binary (\S+) (\S+)$", pins, re.M))
@@ -280,7 +282,11 @@ class Node22EvidenceTests(unittest.TestCase):
                 self.assertEqual(pkg["apkindex"][arch]["index_sha256"], record["original_sha256"])
 
     def test_the_new_embedded_origin_is_the_3x_openssl_of_the_wolfi(self) -> None:
-        self.assertEqual(d46.EMBEDDED["openssl"], d46.EMBEDDED["openssl-4.0"])
+        embedded = d46.UNITS[UNIT_22]["embedded"]
+        self.assertEqual(embedded["openssl"], embedded["openssl-4.0"])
+        self.assertEqual((embedded["openssl"]["component"], embedded["openssl"]["line"]), ("openssl", 2))
+        self.assertNotIn("openssl", d46.UNITS[UNIT]["embedded"])  # the 24 embeds only the 4.0 origin
+        self.assertFalse(hasattr(d46, "EMBEDDED"))  # no global table: each unit names its own components
         self.assertNotIn("openssl", {p["origin"] for p in json.loads(EVIDENCE.read_text())["baseline"]["packages"]})
         lines = {p["origin"]: p["version"] for p in self.evidence["baseline"]["packages"]}
         self.assertTrue(lines["openssl"].startswith("3.6.") and lines["openssl-4.0"].startswith("4.0."))
@@ -296,13 +302,12 @@ class Node22EvidenceTests(unittest.TestCase):
 
     def test_unproven_fixes_never_count_as_fixed(self) -> None:
         unfixed = set(self.evidence["unfixed_known_cves"])
-        openssl_lock = sorted(c for c, rows in self.rows.items() for r in rows
-                              if r["origin"] == "openssl" and "is newer than the route's 3.5.9" in r["basis"])
-        self.assertEqual(len(openssl_lock), 39)
-        for cve in openssl_lock:  # the CNA says unaffected only by defaultStatus; the order lock holds it
+        for cve in OPENSSL_SILENT_22:  # the CNA lists the 3.6 (and 4.0) lines only: silence never counts as fixed
             row = next(r for r in self.rows[cve] if r["origin"] == "openssl")
             self.assertEqual(row["decision"], "UNDETERMINED")
-            self.assertIn("CNA openssl: 3.5.9 unaffected (defaultStatus)", row["basis"])
+            self.assertTrue(row["basis"].startswith("CNA openssl: 3.5.9 unaffected (defaultStatus); the Wolfi fix (3.6."))
+            self.assertTrue(row["basis"].endswith("is on another release line and the CNA states nothing explicit "
+                                                  "for the 3.5 line"))
         for cve in OPENSSL_UNORDERABLE_22:
             self.assertIn("cannot be ordered against 3.5.9", self.only(cve)["basis"])
         self.assertIn("CNA record state REJECTED", self.only("CVE-2025-23090")["basis"])
@@ -313,26 +318,42 @@ class Node22EvidenceTests(unittest.TestCase):
                          {"deps/zlib": "UNDETERMINED", "deps/v8/third_party/zlib": "UNDETERMINED"})
         self.assertEqual(states(self.only("CVE-2023-45853")),
                          {"deps/zlib": "NOT_COMPILED", "deps/v8/third_party/zlib": "UNDETERMINED"})
-        expected = set(REGRESSIONS_22 + OPENSSL_UNORDERABLE_22 + NODE_UNPROVEN_22 + ZLIB_UNPROVEN_22 + openssl_lock)
+        expected = set(REGRESSIONS_22 + OPENSSL_UNORDERABLE_22 + NODE_UNPROVEN_22 + ZLIB_UNPROVEN_22 + OPENSSL_SILENT_22)
         self.assertEqual(unfixed, expected)
-        self.assertEqual(len(unfixed), 48)
+        self.assertEqual(len(unfixed), 13)
         for cve in unfixed:
             self.assertTrue(any(r["decision"] in ("REGRESSION", "UNDETERMINED") for r in self.rows[cve]))
 
     def test_a_cve_is_carried_only_when_every_origin_that_fixed_it_is_proven(self) -> None:
         fixed, carried = set(self.evidence["baseline"]["fixed_cves"]), set(self.evidence["candidate_fixed_cves"])
         unfixed = set(self.evidence["unfixed_known_cves"])
-        self.assertEqual((len(fixed), len(carried)), (141, 112))
+        self.assertEqual((len(fixed), len(carried)), (141, 131))
         self.assertEqual(carried | unfixed, fixed)
-        # 19 CVEs were fixed in both OpenSSL lines: the 4.0 row is proven, the 3.6 row is held by the order lock.
+        # Fixed in both OpenSSL lines of the Wolfi: the 4.0 row is proven, the 3.6 row is silent about the 3.5 line.
         both = carried & unfixed
-        self.assertEqual(len(both), 19)
+        self.assertEqual(sorted(both), ["CVE-2026-35188", "CVE-2026-42765", "CVE-2026-54876"])
         for cve in both:
             self.assertEqual({(r["origin"], r["decision"]) for r in self.rows[cve]},
                              {("openssl-4.0", "FIXED_IN_OFFICIAL"), ("openssl", "UNDETERMINED")})
         for cve in carried - unfixed:
             for row in self.rows[cve]:
                 self.assertEqual(row["decision"], "FIXED_IN_OFFICIAL", row)
+
+    def test_openssl_fixes_of_another_line_count_only_by_a_cna_range_of_the_embedded_line(self) -> None:
+        other = [r for r in self.decided["rows"] if r["origin"] == "openssl" and "another release line" in r["basis"]]
+        self.assertEqual(len(other), 39)  # the Wolfi fixed them on the 3.6 line; the route embeds 3.5.9
+        fixed = [r for r in other if r["decision"] == "FIXED_IN_OFFICIAL"]
+        self.assertEqual(sorted({r["id"] for r in other} - {r["id"] for r in fixed}), OPENSSL_SILENT_22)
+        ends = {}
+        for row in fixed:  # every one by an affected range of the 3.5 line that ends before 3.5.9
+            match = re.search(r"the 3\.5 line: affected 3\.5\.0 to < (3\.5\.[0-9]+)\Z", row["basis"])
+            self.assertIsNotNone(match, row["basis"])
+            ends[match.group(1)] = ends.get(match.group(1), 0) + 1
+        self.assertEqual(ends, {"3.5.5": 12, "3.5.6": 7, "3.5.7": 15, "3.5.8": 1})
+        # Fixes of the 3.x line older than 3.5.9 and of the 4.0 line keep the rules of algorithm 2.
+        for row in self.decided["rows"]:
+            if row["origin"].startswith("openssl") and row not in other:
+                self.assertNotIn("release line", row["basis"])
 
     def test_node_fixes_are_cross_checked_and_brotli_is_decided_by_the_node_advisory(self) -> None:
         node = [r for r in self.decided["rows"] if r["origin"] == "nodejs-22"]
@@ -349,6 +370,185 @@ class Node22EvidenceTests(unittest.TestCase):
         declared = {r["id"] for r in self.decided["wolfi_declared_not_affected"]}
         self.assertTrue({"CVE-2025-59466", "CVE-2026-21636", "CVE-2026-22184", "CVE-2023-0466"} <= declared)
         self.assertEqual([r for r in self.decided["rows"] if r["wolfi_fixed_in"] == "0"], [])
+
+
+def openssl_record(*rules, default="unaffected"):
+    return {"cveMetadata": {"state": "PUBLISHED", "assignerShortName": "openssl"},
+            "containers": {"cna": {"affected": [{"product": "OpenSSL", "defaultStatus": default,
+                                                 "versions": [dict(r, versionType="semver") for r in rules]}]}}}
+
+
+class ReleaseLineTests(unittest.TestCase):
+    """Algorithm 3 (reservation 7178406469): OpenSSL lines are major.minor; across lines of one major only an explicit
+    CNA rule for the embedded line decides "fixed"; the other components and the other majors keep algorithm 2."""
+
+    def decide(self, record, wolfi, embedded="3.5.9", width=2, products=("OpenSSL",)):
+        return d46._decide_embedded(record, None, "22.23.5", wolfi, products, embedded, width)
+
+    def test_another_line_needs_an_explicit_range_of_the_embedded_line(self) -> None:
+        line_36 = {"status": "affected", "version": "3.6.0", "lessThan": "3.6.1"}
+        cases = {
+            "range of 3.5 ending before": ([line_36, {"status": "affected", "version": "3.5.0", "lessThan": "3.5.5"}],
+                                           "FIXED_IN_OFFICIAL"),
+            "range of 3.5 ending at the embedded": ([line_36, {"status": "affected", "version": "3.5.0", "lessThan": "3.5.9"}],
+                                                    "FIXED_IN_OFFICIAL"),
+            "silent about 3.5": ([line_36], "UNDETERMINED"),
+            "only a range of 3.4": ([line_36, {"status": "affected", "version": "3.4.0", "lessThan": "3.4.4"}],
+                                    "UNDETERMINED"),
+            "range of 3.5 holding the embedded": ([line_36, {"status": "affected", "version": "3.5.0", "lessThan": "3.5.10"}],
+                                                  "REGRESSION"),
+            "inclusive bound at the embedded": ([line_36, {"status": "affected", "version": "3.5.0",
+                                                           "lessThanOrEqual": "3.5.9"}], "REGRESSION"),
+        }
+        for name, (rules, decision) in cases.items():
+            with self.subTest(case=name):
+                decided = self.decide(openssl_record(*rules), "3.6.1-r0")
+                self.assertEqual(decided["decision"], decision, decided["basis"])
+        explicit = openssl_record({"status": "unaffected", "version": "3.5.9", "lessThan": "3.6.0"}, line_36,
+                                  default="affected")
+        decided = self.decide(explicit, "3.6.1-r0")
+        self.assertEqual(decided["decision"], "FIXED_IN_OFFICIAL")
+        self.assertTrue(decided["basis"].endswith("the 3.5 line: 3.5.9 unaffected by a version rule"))
+        silent = self.decide(openssl_record(line_36), "3.6.1-r0")
+        self.assertIn("states nothing explicit for the 3.5 line", silent["basis"])
+
+    def test_the_order_lock_still_holds_inside_the_embedded_line(self) -> None:
+        stated = openssl_record({"status": "affected", "version": "3.5.0", "lessThan": "3.5.5"})
+        decided = self.decide(stated, "3.5.12-r0")  # newer than the route on its own line
+        self.assertEqual(decided["decision"], "UNDETERMINED")
+        self.assertIn("is newer than the route's 3.5.9", decided["basis"])
+        self.assertIsNotNone(d46._order_lock("3.5.12-r0", "3.5.9", 2))
+        self.assertIsNone(d46._order_lock("3.6.1-r0", "3.5.9", 2))
+        self.assertIsNotNone(d46._order_lock("3.6.1-r0", "3.5.9", 1))  # algorithm 2, still the rule of the others
+
+    def test_other_majors_and_other_components_keep_algorithm_2(self) -> None:
+        only_40 = openssl_record({"status": "affected", "version": "4.0.0", "lessThan": "4.0.2"})
+        self.assertEqual(self.decide(only_40, "4.0.2-r0")["decision"], "FIXED_IN_OFFICIAL")  # never under the lock
+        self.assertIsNone(d46._other_line("4.0.2-r0", "3.5.9", 2))
+        nghttp2 = {"cveMetadata": {"state": "PUBLISHED", "assignerShortName": "t"},
+                   "containers": {"cna": {"affected": [{"product": "nghttp2", "defaultStatus": "unaffected",
+                                                        "versions": [{"status": "affected", "version": "1.70.0",
+                                                                      "lessThan": "1.71.0", "versionType": "semver"}]}]}}}
+        decided = self.decide(nghttp2, "1.71.0-r0", embedded="1.69.0", width=1, products=("nghttp2",))
+        self.assertEqual(decided["decision"], "UNDETERMINED")
+        self.assertIn("newer than the route's 1.69.0", decided["basis"])
+        self.assertEqual({u: {o: c["line"] for o, c in d46.UNITS[u]["embedded"].items()} for u in d46.UNITS},
+                         {"nodejs24": {"openssl-4.0": 2, "brotli": 1, "c-ares": 1, "libuv": 1, "nghttp2": 1, "icu": 1,
+                                       "zlib": 1},
+                          "nodejs22": {"openssl": 2, "openssl-4.0": 2, "brotli": 1, "c-ares": 1, "libuv": 1,
+                                       "nghttp2": 1, "icu": 1, "zlib": 1}})
+
+    def test_a_cve_named_by_two_node_advisories_is_never_decided(self) -> None:
+        def twice(cve):
+            def change(d):
+                first = next(e for e in d.values() if cve in e.get("cve", []))
+                d["9999"] = {**first, "patched": "^0.0.1"}
+            return edit_json("nodejs/security-wg-core.json", change)
+        rows = rows_after(twice("CVE-2026-111497"))  # brotli, fixed by a Node security release
+        self.assertEqual(rows["CVE-2026-111497"]["decision"], "UNDETERMINED")
+        self.assertIn("two Node advisories name this CVE (204, 9999)", rows["CVE-2026-111497"]["basis"])
+        rows = rows_after(twice("CVE-2026-21637"))  # Node itself
+        self.assertEqual(rows["CVE-2026-21637"]["decision"], "UNDETERMINED")
+        self.assertIn("two Node advisories name this CVE", rows["CVE-2026-21637"]["basis"])
+
+
+def copy_sources_22() -> tuple[tempfile.TemporaryDirectory, Path]:
+    tmp = tempfile.TemporaryDirectory(prefix="d46-sources-22-")
+    target = Path(tmp.name) / "d46-sources"
+    shutil.copytree(SOURCES_22, target)
+    return tmp, target
+
+
+class ExceptionTests(unittest.TestCase):
+    """EXCECOES.json (resposta da coordenação por mensagem, 26/11): two reasons, checked against the captured record;
+    never a REGRESSION or a decided row; anything that does not hold is RESULT FAIL."""
+
+    REJECTED = {"id": "CVE-2025-23090", "origin": "nodejs-22", "wolfi_fixed_in": "22.13.1-r0", "reason": "cna-rejected",
+                "note": "test"}
+    CPYTHON = {"id": "CVE-2024-6923", "origin": "nodejs-22", "wolfi_fixed_in": "22.21.1-r1",
+               "reason": "foreign-product", "note": "test"}
+
+    def evidence_with(self, exceptions, change=None):
+        tmp, root = copy_sources_22()
+        with tmp:
+            (root / d46.EXCEPTIONS).write_text(json.dumps({"schema": 1, "exceptions": exceptions}))
+            if change:
+                change(root)
+            d46.write_manifest(root)
+            src = d46.Sources(root)
+            rows = d46.decide(src, ROOT, UNIT_22)["rows"]
+            return rows, json.loads(d46.recalcular(src, ROOT, UNIT_22))
+
+    def refused(self, exceptions, pattern, change=None):
+        with self.assertRaisesRegex(d46.EvidenceError, pattern):
+            self.evidence_with(exceptions, change)
+
+    def test_a_declared_exception_that_holds_leaves_the_baseline(self) -> None:
+        rows, evidence = self.evidence_with([self.REJECTED, self.CPYTHON])
+        excepted = {r["id"]: r for r in rows if r["decision"] == "EXCEPTED"}
+        self.assertEqual(sorted(excepted), ["CVE-2024-6923", "CVE-2025-23090"])
+        self.assertTrue(excepted["CVE-2025-23090"]["basis"].startswith(
+            "declared exception cna-rejected: the CNA record is REJECTED; cna/CVE-2025-23090.json sha256 "))
+        self.assertIn("declared exception foreign-product: the CNA names ['CPython']", excepted["CVE-2024-6923"]["basis"])
+        for cve in excepted:
+            self.assertNotIn(cve, evidence["baseline"]["fixed_cves"])
+            self.assertNotIn(cve, evidence["unfixed_known_cves"])
+        committed = json.loads(EVIDENCE_22.read_text())
+        self.assertEqual(set(committed["unfixed_known_cves"]) - set(evidence["unfixed_known_cves"]), set(excepted))
+        self.assertNotEqual(evidence["sources_manifest_sha256"], committed["sources_manifest_sha256"])
+        self.assertFalse((SOURCES_22 / d46.EXCEPTIONS).exists())  # no real exception is declared yet
+
+    def test_an_exception_that_does_not_hold_fails_closed(self) -> None:
+        def into_the_node_index(root: Path) -> None:
+            edit_json("nodejs/security-wg-core.json", lambda d: d.__setitem__("9999", {"cve": ["CVE-2024-6923"]}))(root)
+            origins = json.loads((root / "ORIGENS.json").read_text())
+            origins["files"]["nodejs/security-wg-core.json"]["original_sha256"] = "0" * 64  # a cut, not a full copy
+            (root / "ORIGENS.json").write_bytes(d46.dump(origins))
+        cases = {
+            "rejected reason on a published record": ([{**self.CPYTHON, "reason": "cna-rejected"}], "does not hold"),
+            "foreign product on an OpenSSL record": ([{"id": "CVE-2026-28386", "origin": "openssl",
+                                                       "wolfi_fixed_in": "3.6.2-r0", "reason": "foreign-product",
+                                                       "note": "test"}], "does not hold"),
+            "a regression": ([{"id": "CVE-2026-27171", "origin": "zlib", "wolfi_fixed_in": "1.3.2-r0",
+                               "reason": "foreign-product", "note": "test"}], "only an undetermined row"),
+            "a decided row": ([{"id": "CVE-2026-111497", "origin": "brotli", "wolfi_fixed_in": "1.2.0-r7",
+                                "reason": "foreign-product", "note": "test"}], "only an undetermined row"),
+            "no such row": ([{**self.REJECTED, "wolfi_fixed_in": "22.13.1-r9"}], "names no single row"),
+            "twice": ([self.REJECTED, self.REJECTED], "names no single row, or twice"),
+            "another reason": ([{**self.REJECTED, "reason": "accepted-risk"}], "malformed exception"),
+            "an extra key": ([{**self.REJECTED, "approved": "yes"}], "malformed exception"),
+            "an empty note": ([{**self.REJECTED, "note": ""}], "malformed exception"),
+        }
+        for name, (exceptions, pattern) in cases.items():
+            with self.subTest(case=name):
+                self.refused(exceptions, pattern)
+        with self.subTest(case="named by the Node index"):
+            self.refused([self.CPYTHON], "does not hold", into_the_node_index)
+        with self.subTest(case="not schema 1"):
+            tmp, root = copy_sources_22()
+            with tmp:
+                (root / d46.EXCEPTIONS).write_text(json.dumps({"schema": 2, "exceptions": []}))
+                d46.write_manifest(root)
+                with self.assertRaisesRegex(d46.EvidenceError, "not schema 1"):
+                    d46.decide(d46.Sources(root), ROOT, UNIT_22)
+
+    def test_the_declaration_is_never_an_official_source(self) -> None:
+        tmp, root = copy_sources_22()
+        with tmp:
+            (root / d46.EXCEPTIONS).write_text(json.dumps({"schema": 1, "exceptions": []}))
+            origins = json.loads((root / "ORIGENS.json").read_text())
+            origins["files"][d46.EXCEPTIONS] = dict(next(iter(origins["files"].values())))
+            (root / "ORIGENS.json").write_bytes(d46.dump(origins))
+            d46.write_manifest(root)
+            with self.assertRaisesRegex(d46.EvidenceError, "a declaration, not a source"):
+                d46.Sources(root)
+            (root / d46.EXCEPTIONS).unlink()  # outside MANIFEST it is refused as any other stray file
+            d46.write_manifest(root)
+        tmp, root = copy_sources_22()
+        with tmp:
+            (root / d46.EXCEPTIONS).write_text(json.dumps({"schema": 1, "exceptions": []}))
+            with self.assertRaisesRegex(d46.EvidenceError, "files and MANIFEST differ"):
+                d46.Sources(root)
 
 
 class SourcesIntegrityTests(unittest.TestCase):
@@ -450,6 +650,18 @@ class SourcesIntegrityTests(unittest.TestCase):
             code, out = run("verificar", str(SOURCES), str(ROOT), str(forged))
             self.assertEqual(code, 1)
             self.assertIn("evidence-differs", out)
+
+    def test_an_evidence_of_the_same_size_with_one_byte_changed_fails_verification(self) -> None:
+        # M26 of the round 2 review 2 of #271: the comparison is by bytes, never by size.
+        data = bytearray(EVIDENCE.read_bytes())
+        at = data.index(b'"sources_manifest_sha256": "') + len(b'"sources_manifest_sha256": "')
+        data[at:at + 1] = b"0" if data[at:at + 1] != b"0" else b"1"
+        with tempfile.TemporaryDirectory() as name:
+            forged = Path(name) / "non-regression.json"
+            forged.write_bytes(bytes(data))
+            self.assertEqual(len(bytes(data)), EVIDENCE.stat().st_size)
+            code, out = run("verificar", str(SOURCES), str(ROOT), str(forged))
+        self.assertEqual((code, out.startswith("RESULT FAIL evidence-differs")), (1, True), out)
 
     def test_every_failure_ends_in_one_result_line(self) -> None:
         with tempfile.TemporaryDirectory() as name:
@@ -687,6 +899,49 @@ class DecisionMechanismTests(unittest.TestCase):
         rows = rows_after(append(f"#if 0\n{old_side}\n#endif\nstatic void live_copy(void) {{\n{new_side}\n}}",
                                  drop_pre=True))
         self.assertEqual(states(rows["CVE-2026-85091"])["deps/zlib"], "FIXED")
+
+    def test_post_fix_code_that_cannot_run_is_not_the_fix(self) -> None:
+        # P3 of the round 2 reviews of #271: with the pre-fix code removed, the post-fix code after a jump or under
+        # if (0) still counted as the fix.
+        gz = f"{V}/deps/zlib/gzwrite.c"
+        new_side = d46._hunk_sides((SOURCES / "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch").read_text(),
+                                   "gzwrite.c")[1]
+        pre = "            if (ret == -1)\n                return state->again ? put - len : 0;"
+
+        def appended(body: str):
+            def change(root: Path) -> None:
+                text = (root / gz).read_text().replace(pre, "            (void)ret;", 1)
+                (root / gz).write_text(text + "\nstatic int dead_copy(int x) {\n" + body.replace("@", new_side) + "\n}\n")
+            return change
+        dead = {
+            "after a return": "    return 0;\n@",
+            "after a goto": "    goto out;\n@\n    return 1;\n    out:\n    return 0;",
+            "inside if (0)": "    if (0) {\n@\n    }",
+            "inside if (0) do": "    if (0) do {\n@\n    } while (0);",
+            "inside while (0)": "    while (0) {\n@\n    }",
+            "right after if (0)": "    if (0)\n@",
+        }
+        for name, body in dead.items():
+            with self.subTest(case=name):
+                self.assertEqual(states(rows_after(appended(body))["CVE-2026-85091"])["deps/zlib"], "UNDETERMINED")
+        live = {
+            "plain": "@",
+            "after a conditional return": "    if (x)\n        return 1;\n@",
+            "after a return in a nested block": "    if (x) {\n        return 1;\n    }\n@",
+            "after a return and a label": "    if (x)\n        goto again;\n    return 0;\n    again:\n@",
+            "after a return and a case": "    switch (x) {\n    case 1:\n        return 1;\n    case 2:\n@\n    }",
+        }
+        for name, body in live.items():
+            with self.subTest(case=name):
+                self.assertEqual(states(rows_after(appended(body))["CVE-2026-85091"])["deps/zlib"], "FIXED")
+
+    def test_a_copy_without_a_definition_of_the_guarded_function_is_undetermined(self) -> None:
+        # R11 of the round 2 review 1 of #271: no definition is neither fixed nor unfixed.
+        crc = f"{V}/deps/v8/third_party/zlib/crc32.c"
+        rows = rows_after(replace_in(crc, "uLong ZEXPORT crc32_combine_gen64(z_off64_t len2) {",
+                                     "uLong ZEXPORT crc32_combine_gen64_elsewhere(z_off64_t len2) {"))
+        self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNDETERMINED")
+        self.assertEqual(rows["CVE-2026-27171"]["decision"], "UNDETERMINED")
 
     def test_build_entries_are_normalized_inside_the_copy(self) -> None:
         gn = f"{V}/deps/zlib/BUILD.gn"
