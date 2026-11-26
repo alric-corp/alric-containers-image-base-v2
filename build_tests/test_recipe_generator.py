@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -152,6 +153,9 @@ def write_tree(root: Path, files: dict[str, bytes], links: dict[str, str] | None
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        source = ROOT / rel  # the execute bit of the same path in the checkout, as a git checkout would set it
+        if source.is_file() and not source.is_symlink() and source.stat().st_mode & stat.S_IXUSR:
+            target.chmod(0o755)
     for rel, link_target in (links or {}).items():
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1680,6 +1684,94 @@ class P3SingleRoundTests(TrustFixtureCase):
                 result = generate_recipe(definition, trust=trust, candidate_root=root)
                 self.assertEqual(result.eligibility.reason_code, "D41_SUBJECT_MISMATCH")
 
+
+# The exact gate set of the v3 contract of an ELIGIBLE release (documented in §5.1 of
+# docs/engineering/gerador-deterministico-receitas.md); written out, never derived from the constants.
+V3_GATES_ELIGIBLE = {
+    "TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED", "CANDIDATE_TREE": "PASS", "ORIGIN_URLS": "PASS",
+    "ARCHITECTURES": "PASS", "DEPENDENCIES": "PASS", "SIGNATURE": "PASS", "CHECKSUMS": "PASS", "TEMPLATES": "PASS",
+    "PINS_CHECK": "PASS", "D41_EVIDENCE": "PASS", "D46_NON_REGRESSION": "PASS",
+    "ACQUISITION_PATH": "NOT_OBSERVED",
+    "BINARY_HASHES": "REQUIRED_DOWNSTREAM", "BUILD_FETCH": "REQUIRED_DOWNSTREAM", "D41_VERDICT": "REQUIRED_DOWNSTREAM",
+    "SCAN": "REQUIRED_DOWNSTREAM", "TRUST": "REQUIRED_DOWNSTREAM", "TRUST_BINDING": "REQUIRED_DOWNSTREAM",
+}
+
+
+class P3SingleReservationTests(TrustFixtureCase):
+    """PR B of the single P3 reservation of #255 (7178406469): the P3 of #291 on the generator."""
+
+    RELEASE = "pipeline/release/nodejs24"
+
+    @requires_gnupg
+    def test_the_v3_contract_carries_exactly_the_documented_gates(self) -> None:
+        contract = prepare_mechanical_pr_contract(self.def_ok, trust=self.trust_ok, candidate_root=self.ok_repo)
+        eligibility = contract["eligibility"]
+        self.assertEqual(eligibility["gates"], V3_GATES_ELIGIBLE)
+        self.assertEqual(eligibility["gates_verified"], {k: v == "PASS" for k, v in V3_GATES_ELIGIBLE.items()})
+        self.assertEqual(eligibility["downstream_gates_required"],
+                         sorted(k for k, v in V3_GATES_ELIGIBLE.items() if v == "REQUIRED_DOWNSTREAM"))
+        # A HOLD keeps the same names: only the states change.
+        held = prepare_mechanical_pr_contract(self.def_real, trust=self.trust_real, candidate_root=ROOT)
+        self.assertEqual(set(held["eligibility"]["gates"]), set(V3_GATES_ELIGIBLE))
+
+    @requires_gnupg
+    def test_in_hold_no_format_prints_a_recipe_a_lock_or_a_provenance_report(self) -> None:
+        result = self.evaluate(self.def_real, trust=self.trust_real, candidate_root=ROOT)
+        self.assertEqual(result.eligibility.status, "HOLD")
+        self.assertIsNotNone(result.release_lock)  # the HOLD comes after the lock was computed
+        for fmt in ("yaml", "lock-json", "provenance-json"):
+            with self.subTest(format=fmt):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(ROOT / "pipeline" / "recipe_generator" / "cli.py"),
+                     "--repo-root", str(ROOT), "--trust-git-dir", str(self.real_repo), "--trust-commit",
+                     self.real_commit, "--unit", "nodejs24", "--format", fmt],
+                    capture_output=True, text=True, timeout=120, check=False)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout), result.eligibility.to_dict())
+                for marker in ("lock_sha256", "provenance_sha256", "package:"):
+                    self.assertNotIn(marker, proc.stdout)
+
+    def test_the_execute_bit_of_the_release_scripts_is_compared(self) -> None:
+        modes = dict(self.trust_ok.release_modes)
+        self.assertEqual({p: modes[p] for p in (f"{self.RELEASE}/derive-binary-hash.sh", f"{self.RELEASE}/check-recipe-pins.sh",
+                                                 f"{self.RELEASE}/README.md", VERIFIER)},
+                         {f"{self.RELEASE}/derive-binary-hash.sh": True, f"{self.RELEASE}/check-recipe-pins.sh": True,
+                          f"{self.RELEASE}/README.md": False, VERIFIER: True})
+        files = with_d46(self.files)
+        self.assertEqual(compare_candidate_tree(self.repos.tree(files), self.trust_ok), [])
+        cases = {
+            "helper loses x": (f"{self.RELEASE}/derive-binary-hash.sh", 0o644, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD"),
+            "readme gains x": (f"{self.RELEASE}/README.md", 0o755, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD"),
+            "verifier loses x": (VERIFIER, 0o644, "TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED"),
+        }
+        for name, (path, mode, code, status) in cases.items():
+            with self.subTest(case=name):
+                candidate = self.repos.tree(files)
+                (candidate / path).chmod(mode)
+                findings = compare_candidate_tree(candidate, self.trust_ok)
+                self.assertEqual([(f.path, f.code, f.status, f.detail) for f in findings],
+                                 [(path, code, status, "execute bit changed by the candidate")])
+        # Another permission bit than the owner's execute bit is no change of what git records.
+        candidate = self.repos.tree(files)
+        (candidate / f"{self.RELEASE}/README.md").chmod(0o600)
+        self.assertEqual(compare_candidate_tree(candidate, self.trust_ok), [])
+
+    def test_extension_modules_and_sourceless_bytecode_in_the_running_package_diverge(self) -> None:
+        import importlib.machinery as machinery
+        from pipeline.recipe_generator import renderer
+        package = Path(renderer.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as name:
+            copy_dir = Path(name) / "recipe_generator"
+            shutil.copytree(package, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+            with mock.patch.object(renderer, "__file__", str(copy_dir / "renderer.py")):
+                self.assertEqual(renderer._running_code_divergence(self.trust_ok), [])
+                extension = "models" + machinery.EXTENSION_SUFFIXES[0]  # would be imported before models.py
+                (copy_dir / extension).write_bytes(b"\x7fELF")
+                (copy_dir / "zz.abi3.so").write_bytes(b"\x7fELF")
+                (copy_dir / "helper.pyc").write_bytes(b"sourceless bytecode")
+                (copy_dir / "templates" / "notes.txt").write_text("not loadable: not compared")
+                self.assertEqual(renderer._running_code_divergence(self.trust_ok), sorted(
+                    f"pipeline/recipe_generator/{n}" for n in (extension, "zz.abi3.so", "helper.pyc")))
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 Reserva: #255, coordenação 7123193620, §4. INICIO 7123462627. Corretivo pedido pela coordenação 7132317879.
 
 Arquivos:
-- a evidência, `pipeline/release/nodejs24/coverage/non-regression.json`, no esquema 2 do gerador #255 (algoritmo `d46_non_regression` versão `2`);
+- a evidência, `pipeline/release/nodejs24/coverage/non-regression.json`, no esquema 2 do gerador #255 (algoritmo `d46_non_regression` versão `3`, desde a reserva única dos P3, 7178406469; as decisões da 24 são as mesmas da versão 2, e só o campo `algorithm` mudou);
 - as fontes recortadas, em `pipeline/release/nodejs24/coverage/d46-sources/`;
 - o capturador, recalculador e verificador, `pipeline/scripts/d46_non_regression.py`.
 
@@ -31,21 +31,21 @@ As quatro vão para `unfixed_known_cves`, e o gerador dá HOLD.
 |---|---|---|
 | CVE-2026-85091 (`gzwrite` não bloqueante) | `zlib` 1.3.2.1_rc20260601-r0 | **Regressão.** A cópia `deps/zlib` (`ZLIB_VERSION` "1.3.2.1-motley", a que o binário informa em `process.versions.zlib`, "1.3.2.1-motley-285e94b") compila o `gzwrite.c` com o código **anterior** a `madler/zlib@df84af25`. A cópia `deps/v8/third_party/zlib` ("1.3.0.1-motley") não tem nem o código anterior nem o corrigido (não tem o caminho `again`) e fica indeterminada. |
 | CVE-2026-27171 (`crc32_combine_gen64` com `len2 < 0`) | `zlib` 1.3.2-r0 | **Regressão.** A cópia `deps/zlib` tem o guarda. A cópia do V8 compila o `crc32.c` (alvo `v8_zlib` do `v8.gyp`) **sem** ele, como a avaliação aprovada da D41 já registra e como a revisão 7033292838 apontou (P3-4). |
-| CVE-2026-58055 (nghttp2) | `nghttp2` 1.70.0-r0 | **Sem prova.** A CNA (VulnCheck) lista `0` a `1.69.0` como afetadas, mas o `defaultStatus` é `affected`: pela semântica CVE 5, a 1.70.0 embutida também é afetada. O Wolfi corrigiu com a release upstream 1.70.0. As fontes divergem, então a correção não conta. |
+| CVE-2026-58055 (nghttp2) | `nghttp2` 1.70.0-r0 | **Sem prova.** A CNA (VulnCheck) lista `0` a `1.69.0` como afetadas, mas o `defaultStatus` é `affected`: pela semântica CVE 5, a 1.70.0 embutida também é afetada. O Wolfi corrigiu com a release upstream 1.70.0. As fontes divergem, então a correção não conta. O registro da CNA e o aviso do GitHub (`GHSA-xrr7-82jr-v58x`) descrevem o defeito no proxy `nghttpx`, e o commit de correção (`nghttp2/nghttp2@ab28105c`) só altera arquivos `src/shrpx_*`, não a `libnghttp2` embutida. Isso não muda a decisão, que é da regra. |
 | CVE-2023-45853 (`minizip`) | `zlib` 1.3.1-r0 | **Sem prova.** O `contrib/minizip/zip.c` não está em nenhuma lista do `deps/zlib/zlib.gyp`, então não é compilado nessa cópia. No `v8.gyp` ele está fora do alvo `v8_zlib`, mas o arquivo tem entradas que a ferramenta não expande (`GN-scraper` sobre o `BUILD.gn` do V8, variáveis de lista), então a ausência não está provada. |
 
 As outras 69 correções estão no binário oficial:
 - **Node (15):** cruzamento da CNA com o índice `vuln/core` do `nodejs/security-wg`. Em 14, as duas fontes dizem que a 24.22.3 está corrigida (ou fora da faixa vulnerável). A CVE-2026-123863 não está no índice, e a CNA `openjs` decide sozinha. Uma correção do Wolfi numa versão do Node mais nova que a 24.22.3 nunca conta (trava de ordem).
 - **OpenSSL 4.0 (43):** os estados da CNA `openssl` põem a 3.5.9 como não afetada: o defeito já foi corrigido na 3.5.x ou é só da 4.0.
 - **brotli (1):** a CVE-2026-111497 foi corrigida pelo Node, sem mudar a versão do brotli embutido. Decide o índice do Node (`patched ^22.23.4 || ^24.22.1 || ^26.12.1`, entrada 204), nunca o rótulo do componente.
-- **c-ares (5), libuv (1) e nghttp2 (2):** pelos estados da CNA, ou porque o Wolfi corrigiu com a release upstream (`-r0`) da mesma linha que a versão embutida já contém, quando a CNA não diz nada sobre a versão embutida.
+- **c-ares (5), libuv (1) e nghttp2 (2):** pela release upstream (`-r0`) da mesma linha que a versão embutida já contém, quando a CNA não diz nada sobre a versão embutida. A exceção é a CVE-2023-44487 do nghttp2, decidida pelo índice do Node (entrada 126: a 24.22.3 fica fora da faixa vulnerável `18.x || 20.x`).
 - **zlib (2 antigas):** a CVE-2018-25032 e a CVE-2022-37434, pela versão `ZLIB_VERSION` das duas cópias, com o arquivo da correção nas listas de build.
 
 Entradas do Wolfi com versão `0` (declaradas "não afetado") não são correções e ficam fora da baseline. Um exemplo é a CVE-2026-22184 (`untgz`).
 
 **Ressalva:** os 8 CVEs de OpenSSL registrados na avaliação D41 (por exemplo CVE-2026-35190) afetam a 3.5.0–3.5.9 **e** a 4.0.0–4.0.3, e o Wolfi não declara correção. Não são regressão D46, porque nenhum dos dois lados tem a correção, mas são vulnerabilidades conhecidas nos dois.
 
-## 3. Como cada correção é decidida (algoritmo versão 2)
+## 3. Como cada correção é decidida (algoritmo versão 3)
 
 - **Estados CVE 5** (como `node_gate.primary_version_proof`). Decidem as regras que contêm a versão embutida ou, sem regra, o `defaultStatus`, e todas as entradas do produto precisam concordar. Ficam ambíguos, e nunca dão "corrigida":
   - um estado `unknown`;
@@ -56,9 +56,11 @@ Entradas do Wolfi com versão `0` (declaradas "não afetado") não são correç�
 
   Um "afetado" que só vem do `defaultStatus` não confirma regressão. Ele deixa a correção sem prova.
 - **Node.** CNA e índice do Node cruzados: duas fontes que divergem dão "sem prova".
-- **Componente corrigido pelo Node.** Quando o índice do Node nomeia a CVE, a faixa `patched` dele decide, não o rótulo do componente.
+- **Componente corrigido pelo Node.** Quando o índice do Node nomeia a CVE, a faixa `patched` dele decide, não o rótulo do componente. Duas entradas do índice para a mesma CVE não decidem nada: a correção fica sem prova (versão 3).
 - **Release upstream (`-r0`).** Vale só quando a CNA não diz nada sobre a versão embutida, as versões se ordenam e são da mesma linha maior.
-- **Trava de ordem.** Uma correção do Wolfi que veio numa versão upstream mais nova que a da rota, na mesma linha, nunca conta.
+- **Trava de ordem.** Uma correção do Wolfi que veio numa versão upstream mais nova que a da rota, na mesma linha de release, nunca conta. Na versão 3, a linha do OpenSSL é a maior e a menor (3.5 e 3.6 são linhas diferentes), e a dos outros componentes continua sendo a maior. Entre duas linhas da mesma maior, só uma regra explícita da CNA para a linha embutida decide "corrigido" (`evidencia-d46-nodejs22.md` §3). Na 24 isso não muda nada: o OpenSSL do Wolfi é o 4.0 e o embutido é o 3.5.9.
+- **Exceções declaradas** (versão 3): `d46-sources/EXCECOES.json`, com dois motivos que a ferramenta confere contra o registro capturado (`evidencia-d46-nodejs22.md` §4). A 24 não declara nenhuma.
+- **Código que não roda** (versão 3): o trecho posterior ao commit de correção só vale onde pode rodar. Depois de um `return`, `goto`, `break` ou `continue` do mesmo bloco, sem rótulo no meio, ou sob `if (0)` ou `while (0)`, ele não prova a correção.
 - **zlib, por prova de fonte nas duas cópias.**
   - As listas de build são lidas como estrutura. O `zlib.gyp` e o `v8.gyp` passam por `ast.literal_eval`. As condições do gyp que dependem só de variáveis fixas do arquivo são decididas, e as outras levam todos os ramos possíveis.
   - O `BUILD.gn` é lido pela emulação do `GN-scraper` do Node, fixada às duas linhas do `tools/v8_gypfiles/GN-scraper.py` da tag: se elas mudarem, a cópia fica indeterminada.

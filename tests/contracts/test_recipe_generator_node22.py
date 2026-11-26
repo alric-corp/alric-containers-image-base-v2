@@ -60,6 +60,7 @@ def _trust_commit(tmp: Path, extra: dict[str, bytes]) -> tuple[Path, str]:
                 target = tmp / path.relative_to(ROOT)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(path.read_bytes())
+                shutil.copymode(path, target)  # the execute bit too, as a git checkout of the same commit
     for rel, data in extra.items():
         (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp / rel).write_bytes(data)
@@ -122,6 +123,18 @@ class RecipeGeneratorNode22ContractTests(unittest.TestCase):
         trust = load_trust_policy(git_dir=repo, trust_commit=commit, unit=UNIT)
         return trust, resolve_node_release_from_evidence(repo_root=repo, trust=trust, unit=UNIT, version=VERSION,
                                                          route_active=route_active)
+
+    @requires_gnupg
+    def test_the_v3_contract_carries_exactly_the_documented_gates(self) -> None:
+        # Single P3 reservation of #255 (7178406469), PR B: the gate set of §5.1, written out.
+        trust, definition = self.definition(self.ok_repo, self.ok_commit)
+        gates = prepare_mechanical_pr_contract(definition, trust=trust, candidate_root=self.ok_repo)["eligibility"]["gates"]
+        downstream = ("BINARY_HASHES", "BUILD_FETCH", "D41_VERDICT", "SCAN", "TRUST", "TRUST_BINDING")
+        checked = ("CANDIDATE_TREE", "ORIGIN_URLS", "ARCHITECTURES", "DEPENDENCIES", "SIGNATURE", "CHECKSUMS",
+                   "TEMPLATES", "PINS_CHECK", "D41_EVIDENCE", "D46_NON_REGRESSION")
+        self.assertEqual(gates, {"TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED",
+                                 **{name: "PASS" for name in checked}, "ACQUISITION_PATH": "NOT_OBSERVED",
+                                 **{name: "REQUIRED_DOWNSTREAM" for name in downstream}})
 
     @requires_gnupg
     def test_the_production_recipes_of_the_active_route_are_reproduced_byte_for_byte(self) -> None:

@@ -469,6 +469,9 @@ class TrustPolicy:
     # (path, sha256) of the regular files directly in the unit's release directory at the trust commit (helper
     # scripts, README), the verifier excluded (it is a trust anchor of its own); P3-3.
     release_files: tuple[tuple[str, str], ...] = ()
+    # (path, executable) of the same files and of the verifier, from the git mode at the trust commit (100755 or
+    # 100644): a candidate that flips the execute bit changes the script (P3 of #291).
+    release_modes: tuple[tuple[str, bool], ...] = ()
 
     def identity(self) -> dict[str, Any]:
         return {

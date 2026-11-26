@@ -119,7 +119,7 @@ flowchart TD
 | Divergência de checksum | Tarballs da definição contra o manifesto, que só conta depois de verificado. | `CHECKSUM_MISMATCH`, `INVALID_CHECKSUM` (`REFUSED`) |
 | Dependências não previstas | Comparação exata com a política do commit de confiança. | `UNAUTHORIZED_DEPENDENCY` (`REFUSED`) |
 | Evidência D41 (P2-2) | A avaliação do candidato precisa ter os mesmos bytes da aprovada no commit de confiança. A aprovada precisa ter o escopo da família e exatamente um sujeito por arquitetura, igual ao `bin/node` do `PINS`, com inventário. O veredito D41 em si não é do gerador. | `D41_BASELINE_ABSENT`, `D41_ASSESSMENT_ABSENT`, `D41_ASSESSMENT_NOT_APPROVED`, `D41_SCOPE_MISMATCH`, `D41_SUBJECT_MISMATCH`, `D41_INVENTORY_ABSENT`, `COVERAGE_REQUIRED_HOLD` (`HOLD`) |
-| Não regressão D46 (P2-2 e P2-1 da rodada 2) | Evidência aprovada no commit de confiança, com os mesmos bytes no candidato, no esquema 2 (§3.2), vinculada a unidade, versão e `bin/node`. A baseline identifica os pacotes do Wolfi em uso: nome, origem e versão `x-rN` de cada um, a entrada do APKINDEX (`C:` e SHA-256 do índice) nas duas arquiteturas, e o primeiro pacote é o da política da unidade. Uma lista de correções vazia só vale com `empty_reason`. Uma correção da baseline ausente no candidato, ou listada como não corrigida, é regressão. | `D46_EVIDENCE_ABSENT`, `D46_EVIDENCE_NOT_APPROVED`, `D46_EVIDENCE_NOT_BOUND`, `D46_BASELINE_UNIDENTIFIED`, `D46_EVIDENCE_MALFORMED`, `CVE_REGRESSION_D46_HOLD` (`HOLD`) |
+| Não regressão D46 (P2-2 e P2-1 da rodada 2) | Evidência aprovada no commit de confiança, com os mesmos bytes no candidato, no esquema 2 (§3.2), vinculada a unidade, versão e `bin/node`. A baseline identifica os pacotes do Wolfi em uso: nome, origem e versão `x-rN` de cada um, a entrada do APKINDEX (`C:` e SHA-256 do índice) nas duas arquiteturas, e o primeiro pacote é o da política da unidade. Uma lista de correções vazia só vale com `empty_reason`. Uma correção da baseline ausente no candidato, ou listada como não corrigida, é regressão. Uma CVE que está em `candidate_fixed_cves` e em `unfixed_known_cves` conta como não corrigida: `unfixed_known_cves` vence. Isso acontece quando a mesma CVE foi corrigida em duas origens do Wolfi e só uma tem prova. | `D46_EVIDENCE_ABSENT`, `D46_EVIDENCE_NOT_APPROVED`, `D46_EVIDENCE_NOT_BOUND`, `D46_BASELINE_UNIDENTIFIED`, `D46_EVIDENCE_MALFORMED`, `CVE_REGRESSION_D46_HOLD` (`HOLD`) |
 
 ### 3.1 Estados dos gates
 
@@ -233,6 +233,17 @@ Interface:
 }
 ```
 
+**O conjunto de gates é fixo: 19 nomes, sempre os mesmos, em `ELIGIBLE`, `HOLD` ou `REFUSED`.** Só os estados mudam. Os testes `test_the_v3_contract_carries_exactly_the_documented_gates` fixam o conjunto no contrato da nodejs24 e no da nodejs22.
+
+| Gate | Classe | Estado numa liberação `ELIGIBLE` |
+|---|---|---|
+| `TRUST_ROOT`, `GENERATOR_CODE` | elegibilidade, declarados | `DECLARED` (`gates_verified` falso). O vínculo com a base protegida é do wrapper da #218 (`TRUST_BINDING`) |
+| `CANDIDATE_TREE`, `ORIGIN_URLS`, `ARCHITECTURES`, `DEPENDENCIES`, `SIGNATURE`, `CHECKSUMS`, `TEMPLATES`, `PINS_CHECK`, `D41_EVIDENCE`, `D46_NON_REGRESSION` | elegibilidade, verificados | `PASS` |
+| `ACQUISITION_PATH` | informativo, fora da elegibilidade | `NOT_OBSERVED`, ou `RECORDED_BY_COLLECTOR` quando o coletor registrou a aquisição. O consumidor do #273 aceita só `NOT_OBSERVED` (decisão do recibo 7172092570), e o gate nunca conta como aprovado |
+| `BINARY_HASHES`, `BUILD_FETCH`, `D41_VERDICT`, `SCAN`, `TRUST`, `TRUST_BINDING` | a jusante | `REQUIRED_DOWNSTREAM`, também em `downstream_gates_required` |
+
+`gates_verified` só é verdadeiro para `PASS`.
+
 ### 5.2 Garantias e obrigações na interface com a #218
 
 1. **Sem `ELIGIBLE`, sem PR.** `artifacts` vem vazio, `release_lock` e `provenance_report` vêm `null`, e `eligibility.reason_code` diz o motivo. `HOLD` exige evidência ou revisão; `REFUSED` é recusa.
@@ -267,3 +278,9 @@ O contrato `factory-recipe-generator-d19-v3`, com `schema_version` 3, vale tamb�
   - os scripts e o README do diretório da release (`derive-binary-hash.sh`, `check-recipe-pins.sh`, `README.md`) alterados, acrescentados ou removidos pelo candidato são mudança estrutural (HOLD);
   - no código em execução, todo arquivo de `__pycache__` precisa ser um `.pyc` do interpretador cujo código é igual ao do fonte confiável compilado; um arquivo `.py` a mais também diverge.
 - **CLI:** `--format yaml` em HOLD não imprime receita, só a elegibilidade.
+
+Mudanças da reserva única dos P3 (7178406469, PR B). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
+- **Conjunto de gates:** documentado no §5.1 e fixado em teste, com `ACQUISITION_PATH`.
+- **CLI:** em HOLD, `--format lock-json` e `--format provenance-json` também imprimem só a elegibilidade e saem com 1. Nenhum formato imprime receita, lock ou proveniência de uma liberação em HOLD.
+- **Bit de execução:** o modo de cada script do diretório da release (`100755` ou `100644`), lido do commit de confiança, é comparado com o candidato. Num script auxiliar ou no README, a diferença é `STRUCTURAL_CHANGE_REVIEW_REQUIRED` (HOLD). No `verify-release.sh`, é `TRUST_ANCHOR_CHANGED_BY_CANDIDATE` (REFUSED).
+- **Código em execução:** além do `.py` e do `__pycache__`, entra todo arquivo do pacote com sufixo que o interpretador carrega: `.pyc` fora do `__pycache__` e módulos de extensão (`.so`, `.abi3.so`, `.pyd`), que o import prefere a um `.py` de mesmo nome. Um a mais ou diferente do commit de confiança dá `GENERATOR_CODE_NOT_FROM_TRUST` (HOLD).

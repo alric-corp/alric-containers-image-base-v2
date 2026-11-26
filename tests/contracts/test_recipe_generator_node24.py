@@ -54,6 +54,7 @@ def _trust_commit(tmp: Path, extra: dict[str, bytes]) -> tuple[Path, str]:
                 target = tmp / path.relative_to(ROOT)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(path.read_bytes())
+                shutil.copymode(path, target)  # the execute bit too, as a git checkout of the same commit
     for rel, data in extra.items():
         (tmp / rel).write_bytes(data)
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "--no-gpg-sign", "-m", "trust"]):
