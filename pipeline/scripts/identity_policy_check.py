@@ -359,26 +359,47 @@ def permissions_unread(text):
     return False
 
 
-def _without_comment(line):
-    """The line without its trailing YAML comment (a ``#`` after white space, outside quotes)."""
-    quote = None
-    for index, char in enumerate(line):
-        if quote:
-            quote = None if char == quote else quote
-        elif char in '"\'':
-            quote = char
+def _split_line(line):
+    """``(code, masked)``: the line without its trailing YAML comment, and the same with the inside of every quoted
+    scalar replaced by ``Q``. A quote opens only at the start of a token (not inside ``don't``); in double quotes a
+    backslash takes the next character; a quote with no end on the line is an ordinary character. A ``#`` starts a
+    comment only after white space and outside quotes."""
+    code, masked, index, size = [], [], 0, len(line)
+    while index < size:
+        char = line[index]
+        if char in '"\'' and (index == 0 or line[index - 1] in ' \t[{,:'):
+            end, cursor = None, index + 1
+            while cursor < size:
+                if char == '"' and line[cursor] == '\\':
+                    cursor += 2
+                    continue
+                if line[cursor] == char:
+                    if char == "'" and line[cursor + 1:cursor + 2] == "'":
+                        cursor += 2
+                        continue
+                    end = cursor
+                    break
+                cursor += 1
+            if end is not None:
+                code.append(line[index:end + 1])
+                masked.append(char + 'Q' * (end - index - 1) + char)
+                index = end + 1
+                continue
         elif char == '#' and (index == 0 or line[index - 1] in ' \t'):
-            return line[:index]
-    return line
+            break
+        code.append(char)
+        masked.append(char)
+        index += 1
+    return ''.join(code), ''.join(masked)
 
 
 _LEAD = r"""(?:^\s*(?:-\s+)*|:\s+|[\[,]\s*|(?<![{$])\{\s*)"""
-UNSUPPORTED_FORMS = (
-    (re.compile(_LEAD + r'!'), 'a YAML tag'),
-    (re.compile(_LEAD + r'&[^\s]'), 'a YAML anchor'),
-    (re.compile(_LEAD + r'\*[^\s]'), 'a YAML alias'),
-    (re.compile(r'^\s*(?:-\s+)*\?(?:\s|$)'), 'a complex key (?)'),
-    (re.compile(r'"[^"\n]*\\[xuU][^"\n]*"\s*:'), 'an escape (\\x, \\u, \\U) in a quoted key'),
+UNSUPPORTED_FORMS = (  # (pattern, label, looked up in the masked line or in the code)
+    (re.compile(_LEAD + r'!'), 'a YAML tag', True),
+    (re.compile(_LEAD + r'&[^\s]'), 'a YAML anchor', True),
+    (re.compile(_LEAD + r'\*[^\s]'), 'a YAML alias', True),
+    (re.compile(r'^\s*(?:-\s+)*\?(?:\s|$)'), 'a complex key (?)', True),
+    (re.compile(r'"[^"\n]*\\[xuU][^"\n]*"\s*:'), 'an escape (\\x, \\u, \\U) in a quoted key', False),
 )
 
 
@@ -395,7 +416,7 @@ def unsupported_forms(text):
     scalar_indent = None  # indent of the step key that opened a block scalar: its body is a string
     steps_indent = item_indent = None  # indent of ``steps:`` and of the dash of its items
     for line in text.splitlines():
-        code = _without_comment(line)
+        code, masked = _split_line(line)
         if not code.strip():
             continue
         indent = len(line) - len(line.lstrip())
@@ -425,9 +446,9 @@ def unsupported_forms(text):
                             scalar_indent = indent
                             continue
         if exempt:
-            code = re.sub(r"""^(\s*(?:-\s+)?['"]?run['"]?\s*:).*$""", r'\1', code)
-        for pattern, label in UNSUPPORTED_FORMS:
-            if pattern.search(code) and label not in found:
+            code = masked = re.sub(r"""^(\s*(?:-\s+)?['"]?run['"]?\s*:).*$""", r'\1', code)
+        for pattern, label, use_masked in UNSUPPORTED_FORMS:
+            if pattern.search(masked if use_masked else code) and label not in found:
                 found.append(label)
     return found
 

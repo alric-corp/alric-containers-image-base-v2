@@ -388,6 +388,43 @@ class WorkflowMutants(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertTrue(self._unsupported(self.HEAD + text))
 
+    def test_a_backslash_in_double_quotes_does_not_end_the_string_before_a_hash(self):
+        line = 'm: {runs-on: x, a: "q\\" # ", permissions: {"id-\\x74oken": write}}\n'
+        job = self.HEAD + 'jobs:\n  ' + line + '  n:\n    environment: e\n'
+        workflow = self.HEAD + line.replace('m: ', '', 1).replace('{runs-on: x, ', 'a: "q\\" # ", ', 1).replace(
+            ', permissions: {"id-\\x74oken": write}}', '\nb: {"id-\\x74oken": write}')
+        self.assertTrue(self._unsupported(job))
+        self.assertTrue(self._unsupported(workflow))
+
+    def test_marks_inside_quotes_are_not_forms(self):
+        text = (self.HEAD + 'name: "Check: *all* &x !y"\nA: ["a, *b", \'c: &d\']\nB: don\'t *b\n'
+                'jobs:\n  m:\n    steps:\n      - name: "x: *y"\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unterminated_quote_does_not_hide_the_rest_of_the_line(self):
+        self.assertTrue(self._unsupported(self.HEAD + 'a: x "b: *c\n'))
+
+    def test_an_apostrophe_and_a_hash_without_space_hide_nothing(self):
+        self.assertTrue(self._unsupported(self.HEAD + "a: don't b: *c can't\n"))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: [x#y, *z]\n'))
+
+    def test_comment_and_quote_rules_of_the_line_splitter(self):
+        split = ipc._split_line
+        self.assertEqual(('a: b ', 'a: b '), split('a: b # c'))
+        self.assertEqual(('a: "b # c"', 'a: "QQQQQ"'), split('a: "b # c"'))
+        self.assertEqual(('a: \'it\'\'s # x\'', 'a: \'QQQQQQQQQ\''), split("a: 'it''s # x'"))
+        self.assertEqual(("a: don't # x"[:9], "a: don't # x"[:9]), split("a: don't # x"))
+        self.assertEqual('a: "q\\\\"', split('a: "q\\\\" # c')[0].rstrip())
+        self.assertEqual('a: "q\\" # "', split('a: "q\\" # "')[0])
+
+    def test_quoted_steps_and_block_scalar_indicators(self):
+        for key in ("steps", '"steps"', "'steps'"):
+            for indicator in ('|', '|-', '|+', '>', '>2', '|2-'):
+                with self.subTest(key=key, indicator=indicator):
+                    text = (self.HEAD + 'jobs:\n  m:\n    ' + key + ':\n      - run: ' + indicator
+                            + '\n          echo *x &y !z \\\\x\n')
+                    self.assertEqual([], self._unsupported(text))
+
     def test_a_run_key_at_the_wrong_place_is_read_like_any_other(self):
         nested = 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: "k\\x41": 1\n'
         after = 'jobs:\n  m:\n    steps:\n      - name: n\n  z:\n    q:\n      w:\n        run: "k\\x41": 1\n'
