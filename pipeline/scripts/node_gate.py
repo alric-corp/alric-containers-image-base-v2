@@ -29,6 +29,7 @@ GRYPE = 'ghcr.io/anchore/grype@sha256:013e16ae96bd64108973e3e9fecec63f7ff276358d
 ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
 ELF_MACHINES = {'amd64': 62, 'arm64': 183}
 COVERAGE_LIMIT = 2 * 1024 * 1024
+MAX_SUBJECTS = 8  # the current version and a few candidates, per both architectures
 SOURCE_LIMIT = 512 * 1024
 INVENTORY_METADATA = {'node', 'modules', 'napi', 'cldr', 'unicode', 'tz'}
 PRIMARY_REPOS = {'nodejs/node', 'madler/zlib', 'openssl/openssl', 'CVEProject/cvelistV5'}
@@ -156,16 +157,24 @@ def load_coverage(path, source_revision=None):
             if fetch_coverage_source(source['url']) != body:
                 raise ValueError('fonte primária diverge dos bytes preservados')
         sources[key] = {**source, 'body': body, 'authenticated': body is not None}
-    if not isinstance(document['subjects'], list) or len(document['subjects']) != len(ARCHES):
-        raise ValueError('assessment exige um sujeito por arquitetura')
+    # A subject is the assessment of one exact executable. The assessment may carry the subjects of several
+    # versions (the evidence of a candidate version enters before its PINS does), at least one per architecture;
+    # the build and the approval use the one whose hash is the executable they measure, and none other.
+    if (not isinstance(document['subjects'], list) or len(document['subjects']) > MAX_SUBJECTS):
+        raise ValueError('assessment com sujeitos demais (no máximo ' + str(MAX_SUBJECTS) + ')')
     subjects = {}
     for subject in document['subjects']:
-        closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'})
+        closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'}
+               | ({'version'} if isinstance(subject, dict) and 'version' in subject else set()))
         arch = subject['architecture']
-        if arch not in ARCHES or arch in subjects or subject['elf_machine'] != ELF_MACHINES[arch]:
-            raise ValueError('arquitetura ELF da cobertura ausente/duplicada/divergente')
-        if not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
+        if not isinstance(arch, str) or arch not in ARCHES or subject['elf_machine'] != ELF_MACHINES[arch]:
+            raise ValueError('arquitetura ELF da cobertura ausente/divergente')
+        if not isinstance(subject['node_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
             raise ValueError('hash do sujeito de cobertura inválido')
+        if 'version' in subject and (not isinstance(subject['version'], str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', subject['version'])):
+            raise ValueError('versão do sujeito de cobertura inválida')
+        if (arch, subject['node_sha256']) in subjects:
+            raise ValueError('sujeito de cobertura duplicado para a mesma arquitetura e o mesmo executável')
         inventory = subject['inventory']
         if (not isinstance(inventory, dict) or not 1 <= len(inventory) <= 64
                 or any(not isinstance(k, str) or not re.fullmatch('[a-z][a-z0-9_]{0,63}', k)
@@ -194,7 +203,9 @@ def load_coverage(path, source_revision=None):
                 raise ValueError('referência de lacuna de cobertura inválida')
         if names != inventory.keys():
             raise ValueError('conjunto avaliado difere do inventário')
-        subjects[arch] = subject
+        subjects[(arch, subject['node_sha256'])] = subject
+    if {arch for arch, _ in subjects} != set(ARCHES):
+        raise ValueError('assessment sem sujeito para alguma arquitetura')
     return {'document': document, 'sources': sources, 'subjects': subjects, 'raw': raw,
             'sha256': sha(raw), 'source_revision': source_revision}
 
@@ -302,8 +313,10 @@ def primary_version_proof(proof, component, sources):
 
 
 def coverage_subject(context, binary, arch, inventory, binding):
-    subject = context['subjects'][arch]
-    if sha(binary) != subject['node_sha256'] or inventory != subject['inventory']:
+    subject = context['subjects'].get((arch, sha(binary)))
+    if subject is None:
+        raise ValueError('nenhum sujeito da cobertura tem o hash do executável medido')
+    if inventory != subject['inventory']:
         raise ValueError('sujeito/hash/inventário de cobertura diverge do executável medido')
     if binding.get('platform') != 'linux/' + arch or any(
             not re.fullmatch('sha256:[0-9a-f]{64}', binding.get(k, ''))
