@@ -1388,7 +1388,11 @@ class Evaluation:
         a commit before the file had no request of a new assessment. False for any other commit (the absent file is then NOT a read); Stop when
         the comparison cannot be read."""
         if sha not in self._predates:
-            status, body = self.reader.get(f'/repos/{self.repository}/compare/{sha}...{REEVALUATION_INTRODUCED}', {})
+            try:
+                status, body = self.reader.get(f'/repos/{self.repository}/compare/{sha}...{REEVALUATION_INTRODUCED}', {})
+            except Exception as error:      # a defect of the transport is a comparison that was not read, never an evaluation error
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ',
+                           reason=type(error).__name__) from error
             if status != 200 or not isinstance(body, dict) or not isinstance(body.get('status'), str):
                 raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ')
             self._predates[sha] = body['status'] in ('ahead', 'identical')

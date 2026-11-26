@@ -1082,9 +1082,13 @@ class UnitHoldTests(unittest.TestCase):
                 broken.answers.append(('/compare/', answer))
                 unit = decide(broken, sha=NEW)
                 self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
-        lost = baseline_sim(**{REEVALUATION: None})
-        lost.answers.append(('/compare/', OSError('lost')))
-        self.assertEqual(decide(lost, sha=NEW)['decision'], 'HOLD')                                # the transport failing is a hold too
+        for failure in (OSError('lost'), TimeoutError('slow'), ConnectionResetError('reset'), ValueError('bad')):
+            with self.subTest(failure=type(failure).__name__):      # the transport failing is the comparison not read, not an evaluation error
+                lost = baseline_sim(**{REEVALUATION: None})
+                lost.answers.append(('/compare/', failure))
+                unit = decide(lost, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['where'], unit['data']['reason']),
+                                 ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ', type(failure).__name__))
         # only that document: any other file absent at such a commit is still not a read
         sim = baseline_sim(**{REEVALUATION: None, FRAMEWORK: None})
         sim.compare[OLD] = 'ahead'
