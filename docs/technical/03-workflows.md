@@ -664,9 +664,9 @@ não do script.
 
 **A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
 estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
-`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para dotnet10,
-go1-25, go1-26, java21, java25, nodejs22, nodejs24 e python3-14 (conferido por GET: os sete runs de `cycle-dev.yml` são todos da
-python3-13). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25, go1-27,
+java21, java25, nodejs22, nodejs26, python3-14 e python3-15 (conferido por GET: os runs de `cycle-dev.yml` são todos da python3-13). Os pares de
+**dotnet10, go1-26 e nodejs24 saíram da tabela** quando as três ganharam baseline por evidência (`pipeline/cycle-baselines.json`, abaixo). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
 (a declaração de origens abaixo); as duas unidades passam para o bloqueio seguinte, `NO_BASELINE`, e um par da tabela que passou para
 outro bloqueio estrutural é informado em `structural_cleared`. Um par fora da tabela (uma unidade nova, ou uma
 linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
@@ -733,8 +733,10 @@ agora, o que a entrada diz: ela vem dos relatórios de uma leitura independente 
 O produtor `cycle_baseline_produce.py` é **offline** (sem rede nem nuvem): `entry` monta a entrada do relatório da leitura independente
 (`independent-read-dev.yml`) e do artifact do SBOM do build, **que tem de ser o do build da release**: o `validated-index.json` de cada membro carrega o digest do
 membro e o das plataformas (os mesmos que a leitura independente viu) e o SHA-256 dos três arquivos de SBOM, e o produtor recusa o SBOM em que um deles
-não bate (um SBOM de outro build, de outra imagem ou com um pacote editado); o `--sbom-digest` (o digest da listagem do artifact) é obrigatório; e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem; `verify` **recalcula** cada entrada do arquivo a partir dos artifacts e falha se uma não for a que o arquivo traz, para que um PR que mude o arquivo possa prová-lo. Produzir as
-entradas das unidades reais é outro trabalho (precisa da leitura independente). O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
+não bate (um SBOM de outro build, de outra imagem ou com um pacote editado); o `--sbom-digest` (o digest da listagem do artifact) é obrigatório; e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem; `verify` **recalcula** cada entrada do arquivo a partir dos artifacts e falha se uma não for a que o arquivo traz, para que um PR que mude o arquivo possa prová-lo. Hoje o arquivo tem as entradas **reais** de
+**go1-26** (`r44981190456-a1`), **dotnet10** (`r45119998752-a1`) e **nodejs24** (`r44453233335-a1`), cada uma de uma leitura independente em modo de
+observação (`PROMOTED`) e do SBOM do build da própria release, provadas pelo `verify` e fixadas em teste com os artifacts reais
+(`build_tests/baseline_real`); as outras unidades dependem de uma leitura independente nova (as de 11/11) ou de um ciclo novo. O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
 allowlist da #218 e deve entrar na lista protegida do gate (#290).
 
 **A política na base de uma unidade.** O hash `policy` da base de uma unidade é o da **projeção** da política de promoção sobre ela (os campos

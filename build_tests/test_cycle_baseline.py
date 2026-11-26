@@ -498,7 +498,8 @@ class ProducerTests(unittest.TestCase):
 
 class RepositoryFileTests(unittest.TestCase):
     def test_the_file_of_the_repository_is_readable_and_has_no_entry_that_is_not_a_baseline(self):
-        loaded = baseline.load((ROOT / baseline.PATH).read_bytes(), UNITS, EXCLUDE)
+        from distroless_factory.catalog.units import canonical_units
+        loaded = baseline.load((ROOT / baseline.PATH).read_bytes(), [unit.runtime for unit in canonical_units()], EXCLUDE)     # the units of the catalog
         self.assertEqual(loaded['errors'], {})
         self.assertTrue(1 <= loaded['max_age_days'] <= 180)
         # every entry the repository carries is of the form (an entry is a decision of eligibility: the file is protected like the table)
