@@ -12,7 +12,7 @@ O que faz, nesta ordem, e o que é HOLD:
    confiança que o gerador recebe (``--trust-commit``);
 2. lista os arquivos do PR e, de cada lado, o modo e o conteúdo lidos dos objetos git do repositório;
 3. executa o gerador do commit de confiança sobre a árvore candidata, num processo sem token, e lê o contrato
-   ``factory-recipe-generator-d19-v2`` com ``mechanical_update_contract``;
+   ``factory-recipe-generator-d19-v3`` com ``mechanical_update_contract``;
 4. monta os ``facts`` (a classe de mudança é ``version_update`` porque é a do contrato, não um campo do PR) e chama
    ``mechanical_update_eligibility.decide``;
 5. relê o PR no fim: head, base e ``develop`` iguais aos do início, ou HOLD (``MOVED_DURING_VERIFICATION``).
@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 import mechanical_update_contract as contract_mod
-from mechanical_update_eligibility import Hold, apko_paths, decide, load_policy, pins, release_paths, sha256
+from mechanical_update_eligibility import Hold, apko_paths, decide, load_policy, pins, release_paths, route_active, sha256
 from mechanical_update_merge import GitHubApi, decision_sha256
 
 PAGE = 100
@@ -62,6 +62,27 @@ class ReadApi(GitHubApi):
                 return files
         raise Hold('FILES_INCOMPLETE', 'mais arquivos que o limite de páginas')
 
+    def pr_commits(self, number, expected):
+        """Each commit of the PR with its authors, parents, message and files: the history, not only the final diff."""
+        listed, details = [], []
+        for page in range(1, 3):
+            got = self._call(f'pulls/{self._number(number)}/commits?per_page={PAGE}&page={page}')
+            listed += got
+            if len(got) < PAGE:
+                break
+        if len(listed) != expected:
+            raise Hold('COMMITS_INCOMPLETE', f'{len(listed)} commits lidos, o PR tem {expected}')
+        for item in listed:
+            commit = self._call(f'commits/{self._sha(item["sha"])}')
+            files = commit.get('files') or []
+            if len(files) >= 300:
+                raise Hold('COMMITS_INCOMPLETE', 'commit com arquivos demais para ser lido por inteiro')
+            details.append({'sha': commit['sha'], 'author_id': (commit.get('author') or {}).get('id'),
+                            'committer_id': (commit.get('committer') or {}).get('id'),
+                            'message': commit['commit']['message'], 'parents': len(commit['parents']),
+                            'files': [f['filename'] for f in files]})
+        return details
+
     def entry(self, commit_sha, path):
         """The mode, type and object id of ``path`` at a commit, walking the trees one level at a time."""
         node = self._call(f'git/commits/{self._sha(commit_sha)}')['tree']['sha']
@@ -88,13 +109,13 @@ class ReadApi(GitHubApi):
         return base64.b64decode(data['content'])
 
 
-def run_generator(trusted_dir, candidate_dir, trust_commit, unit, runner=subprocess.run):
+def run_generator(trusted_dir, candidate_dir, trust_commit, unit, active=False, runner=subprocess.run):
     """The generator of the trusted checkout on the candidate tree: no token, no network, no candidate code."""
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONPATH': str(trusted_dir), 'PYTHONDONTWRITEBYTECODE': '1',
            'HOME': os.environ.get('RUNNER_TEMP', '/tmp'), 'LC_ALL': 'C.UTF-8'}
     argv = [sys.executable, '-B', '-m', 'pipeline.recipe_generator.cli', '--repo-root', str(candidate_dir),
             '--trust-git-dir', str(Path(trusted_dir) / '.git'), '--trust-commit', trust_commit, '--unit', unit,
-            '--format', 'contract-json']
+            '--format', 'contract-json'] + (['--route-active'] if active else [])
     try:
         proc = runner(argv, cwd=str(trusted_dir), capture_output=True, timeout=GENERATOR_TIMEOUT, check=False, env=env)
     except subprocess.TimeoutExpired as exc:
@@ -149,7 +170,7 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
     files = api.pr_files(number)
     unit = unit_of(policy, files)
     spec = policy['contract']
-    raw_contract = generator(trusted_dir, candidate_dir, start['base_sha'], unit)
+    raw_contract = generator(trusted_dir, candidate_dir, start['base_sha'], unit, route_active(policy, unit))
     contract = contract_mod.parse(raw_contract)
     checked = contract_mod.check(contract, spec=spec, trust_commit=start['base_sha'])
     if checked['unit'] != unit:
@@ -203,7 +224,8 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
           'base_ref': start['base_ref'], 'head_sha': start['head_sha'], 'base_sha': start['base_sha'], 'develop_sha': develop,
           'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'author_id': start['author_id'],
           'changed_files': start['changed_files'], 'commits': start['commits']}
-    return {'pr': pr, 'files': entries, 'checks': api.check_runs(start['head_sha']), 'proposal': proposal,
+    return {'pr': pr, 'files': entries, 'commit_details': api.pr_commits(number, start['commits']),
+            'checks': api.check_runs(start['head_sha']), 'proposal': proposal,
             'evidence': contract_mod.evidence_from(contract, checked), 'contract_files': checked['files'],
             'contract_optional': sorted(optional)}
 
@@ -249,6 +271,10 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
             # the decision names the run, the attempt and the workflow that wrote it: the merge job refuses any other
             decision['run'] = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt,
                                'workflow_ref': args.workflow_ref, 'trusted_sha': args.trusted_sha}
+            # TRUST_BINDING, the downstream gate of the generator contract that this wrapper satisfies: the commit of
+            # trust the generator was given is the protected base the API showed, and the code that ran is that commit
+            decision['trust_binding'] = {'gate': 'TRUST_BINDING', 'satisfied_by': 'mechanical-update-verify',
+                                         'trust_commit': args.trusted_sha, 'base_sha': decision['base_sha']}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     body = json.dumps(decision, sort_keys=True)
     (args.out_dir / 'decision.json').write_text(body + '\n', encoding='utf-8')

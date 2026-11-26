@@ -69,7 +69,8 @@ jobs:
         run: |
           set -eu
           sha="$(gh api "repos/${REPO}/git/ref/heads/develop" --jq .object.sha)"
-          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the develop ref is not a commit"; exit 2; }
+          case "$sha" in *[!0-9a-f]*|'') echo "::error::the develop ref is not a commit"; exit 2;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::the develop ref is not a commit"; exit 2; }
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Check out the trusted code (the develop at the observed SHA)
@@ -88,7 +89,8 @@ jobs:
         run: |
           set -eu
           sha="$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)"
-          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the pull request head is not a commit"; exit 2; }
+          case "$sha" in *[!0-9a-f]*|'') echo "::error::the pull request head is not a commit"; exit 2;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::the pull request head is not a commit"; exit 2; }
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Check out the pull request tree as data, pinned to that head
@@ -159,7 +161,8 @@ jobs:
           TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}
         run: |
           set -eu
-          printf '%s' "$TRUSTED_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::the trusted SHA is not a commit"; exit 2; }
+          case "$TRUSTED_SHA" in *[!0-9a-f]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
+          [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
           mkdir -p "$RUNNER_TEMP/exec"
           for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
@@ -187,8 +190,9 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
+          TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}
         run: |
           set -u
           python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision "$RUNNER_TEMP/exec/decision.json" \
             --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" \
-            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF"
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"
