@@ -422,7 +422,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'pipeline/melange/melange-version.txt', 'pipeline/melange/keys/k.pub', 'pipeline/melange/image-base-nodejs-26.yaml',
                      'pipeline/melange/image-base-java-21.yaml', 'pipeline/frameworks/go1-26.yaml', 'pipeline/release/nodejs24/x.json',
                      'pipeline/reports/a.json', 'pipeline/upload-layouts/a', 'pipeline/upload-sbom/a', 'pipeline/reports-version.txt',
-                     'pipeline/cycle-schedule-structural.json', 'pipeline/reevaluation.json',
+                     'pipeline/cycle-schedule-structural.json', 'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json',
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
                      'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',

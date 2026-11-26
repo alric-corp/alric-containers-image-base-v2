@@ -447,6 +447,7 @@ class TheCodeowners(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
                      'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
                      'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json',
+                     'pipeline/cycle-baselines.json',
                      'pipeline/route-origins-evidence.json', 'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(self.owned(path) and gate.is_protected(path), path)

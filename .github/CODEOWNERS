@@ -39,6 +39,7 @@
 /pipeline/reports-version.txt                @alric-corp/factory-code-owners
 /pipeline/cycle-schedule-structural.json     @alric-corp/factory-code-owners
 /pipeline/reevaluation.json                  @alric-corp/factory-code-owners
+/pipeline/cycle-baselines.json               @alric-corp/factory-code-owners
 /pipeline/route-origins.json                 @alric-corp/factory-code-owners
 /pipeline/route-origins-evidence.json        @alric-corp/factory-code-owners
 /setup.py                                    @alric-corp/factory-code-owners
