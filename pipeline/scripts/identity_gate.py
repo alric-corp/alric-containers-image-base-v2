@@ -131,6 +131,10 @@ class GateError(Exception):
     """A reason the pull request cannot pass; the text is written to the check, so it carries no secret."""
 
 
+class NotJudged(GateError):
+    """The gate was asked about a pull request it must not judge (closed or merged when it ran): neutral, never a verdict."""
+
+
 def clean(text, work_dir=None, limit=LINE_LIMIT):
     """Text of the PR (a file name, a violation, a stderr) made safe to print and to write to the check: no line
     break, no control character, no ``::`` (a runner command), no temporary path of the runner, and a length limit."""
@@ -415,7 +419,7 @@ def judge(event, api, run, work_dir):
     if pull['head']['sha'] != event['head_sha']:
         raise GateError('the head of the pull request moved after the event')
     if pull.get('state') != 'open':
-        raise GateError('the pull request is not open')
+        raise NotJudged('the pull request is not open')
     if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
         raise GateError('the base of the pull request is not the protected branch')
     # against the CURRENT tip of the protected branch (by name), not the base sha the event carries, which may be old
@@ -448,7 +452,10 @@ def summary_lines(problems, touched, work_dir=None):
     lines = [f'- {clean(item, work_dir)}' for item in problems[:30]]
     if len(problems) > 30:
         lines.append(f'- and {len(problems) - 30} more')
-    if touched:
+    if touched is None:
+        # an error or a pull request that was not judged: the paths were never looked at, so the summary must not say anything about them
+        lines.append('The paths of this pull request were not examined.')
+    elif touched:
         shown = ', '.join(clean(item, work_dir, 120) for item in touched[:10]) + (', ...' if len(touched) > 10 else '')
         lines.append(f'Protected paths touched: {shown}. The review of a code owner is imposed by the branch protection, '
                      f'not by this check.')
@@ -459,7 +466,12 @@ def summary_lines(problems, touched, work_dir=None):
     return '\n'.join(lines)
 
 
-def report(event, api, problems, touched, work_dir=None):
+def report(event, api, problems, touched, work_dir=None, judged=True):
+    if not judged:
+        # closed or merged when the gate ran: no verdict, and not a word about paths (nothing was recomputed)
+        text = '; '.join(clean(item, work_dir) for item in problems)
+        return api.create_check(event['head_sha'], 'neutral', f'{CHECK_NAME}: not judged',
+                                f'The gate did not judge this pull request: {text}. No path was examined and no verdict is given.')
     summary = summary_lines(problems, touched, work_dir)
     if problems:
         return api.create_check(event['head_sha'], 'failure', f'{CHECK_NAME}: {len(problems)} reason(s) to block', summary)
@@ -479,27 +491,29 @@ def main(environ=None, api=None, remote=None):
         return 2
     run = {'base_dir': environ.get('GITHUB_WORKSPACE', ''), 'python': environ.get('GATE_PYTHON', ''), 'token': token,
            'remote': remote or f'{SERVER_URL}/{event["repo"]}.git'}
-    work_dir = None
+    work_dir, judged = None, True
     try:
         api = api or HttpApi(API_URL, event['repo'], token)
         with tempfile.TemporaryDirectory(prefix='gate-') as work:
             work_dir = work
             problems, touched = judge(event, api, run, work)
             problems = [clean(item, work) for item in problems]
+    except NotJudged as error:
+        problems, touched, judged = [clean(error, work_dir)], None, False
     except GateError as error:
-        problems, touched = [clean(error, work_dir)], []
+        problems, touched = [clean(error, work_dir)], None
     except Exception as error:  # fail closed: any other error is a failure without its text
-        problems, touched = [f'unexpected error: {type(error).__name__}'], []
+        problems, touched = [f'unexpected error: {type(error).__name__}'], None
     try:
         if api is None:
             api = HttpApi(API_URL, event['repo'], token)
-        report(event, api, problems, touched, work_dir)
+        report(event, api, problems, touched, work_dir, judged)
     except GateError as error:
         print(f'gate could not write the check: {clean(error)}', file=sys.stderr)
         return 3
     for item in problems:
         print(f'BLOCK {clean(item, work_dir)}')
-    print(f'{CHECK_NAME}: {"block" if problems else "pass"}')
+    print(f'{CHECK_NAME}: {"not judged" if not judged else "block" if problems else "pass"}')
     # The verdict is the check written on the head SHA, not the exit of this job: a job of pull_request_target is
     # recorded on the commit of the default branch, where a red job would only be noise.
     return 0

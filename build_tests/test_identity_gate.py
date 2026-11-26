@@ -658,12 +658,50 @@ class TheStateOfThePullRequest(unittest.TestCase):
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
 
+    def test_a_pull_request_that_is_closed_or_merged_when_the_gate_runs_is_not_judged_and_the_summary_says_nothing_about_paths(self):
+        # P3 of the integration of 298: the event ready_for_review ran after the merge and wrote a failure with the text "the pull
+        # request is not open" followed by "No protected path touched", which is false: nothing was recomputed.
+        for state in ('closed', 'closed and merged'):                # the API says `closed` for both; the merged flag is not read
+            world = World(self)
+            world.pr({'docs/readme.md': 'x\n'})
+            world.api.state = 'closed'
+            world.run(action='ready_for_review')
+            self.assertEqual(world.verdicts(), [(world.head, 'neutral')], state)
+            created = world.api.created[0]
+            self.assertEqual(created['title'], 'identity-gate: not judged')
+            self.assertIn('did not judge', created['summary'])
+            self.assertIn('the pull request is not open', created['summary'])
+            self.assertIn('No path was examined and no verdict is given', created['summary'])
+            self.assertNotIn('No protected path touched', created['summary'])
+            self.assertNotIn('Protected paths touched', created['summary'])
+            self.assertNotIn('reason(s) to block', created['title'])
+            self.assertNotIn('files', world.api.calls)                              # no list of files was read, no path was looked at
+        # an error while judging (not a closed PR) is a failure, and its summary says the paths were not examined, not that none is protected
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.head_sequence = ['f' * 40]
+        world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('The paths of this pull request were not examined.', world.api.created[0]['summary'])
+        self.assertNotIn('No protected path touched', world.api.created[0]['summary'])
+        # a real verdict keeps saying what it examined
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run()
+        self.assertIn('No protected path touched.', world.api.created[0]['summary'])
+        # a closed pull request that is reopened is judged again, by the event reopened
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run(action='reopened')
+        self.assertEqual(world.verdicts(), [(world.head, 'success')])
+
     def test_a_closed_pull_request_and_a_base_that_is_not_the_protected_branch(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         world.api.state = 'closed'
         world.run()
         self.assertIn('not open', world.api.created[0]['summary'])
+        self.assertEqual(world.verdicts(), [(world.head, 'neutral')])                # round 7 (P3 of the integration of 298), see below
         world.api.created.clear()
         world.api.state, world.api.base_ref = 'open', 'feature'
         world.run()
