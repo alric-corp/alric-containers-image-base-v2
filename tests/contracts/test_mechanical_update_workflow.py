@@ -117,8 +117,9 @@ def problems(text):
     run_step = next((s for s in steps(merge) if 'python3 -B' in s.get('run', '') and 'mechanical_update_merge.py' in s.get('run', '')), None)
     if run_step is None or '$RUNNER_TEMP/exec/mechanical_update_merge.py' not in run_step['run'] or 'trusted/' in run_step['run']:
         out.append('merge must run the executor it fetched from the protected SHA')
-    elif not all(flag in run_step['run'] for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--decision-sha256')):
-        out.append('merge must pass the run, the attempt, the workflow and the decision hash to the executor')
+    elif (not all(flag in run_step['run'] for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--decision-sha256', '--trusted-sha'))
+          or 'needs.verify.outputs.trusted_sha' not in str(run_step.get('env', ''))):
+        out.append('merge must pass the run, the attempt, the workflow, the decision hash and the SHA it fetched the code at to the executor')
     fetch = next((s for s in steps(merge) if 'git hash-object' in s.get('run', '')), None)
     if (fetch is None or 'contents/${f}?ref=${TRUSTED_SHA}' not in fetch['run'] or '"$got" = "$want"' not in fetch['run']
             or 'needs.verify.outputs.trusted_sha' not in str(fetch.get('env', ''))):
@@ -213,13 +214,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('"$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision', 'trusted/pipeline/scripts/mechanical_update_merge.py --decision'), 'fetched from the protected SHA')
         self.refused(self.mutated('[ "$got" = "$want" ]', '[ "$got" = "$got" ]'), 'git object id')
         self.refused(self.mutated('contents/${f}?ref=${TRUSTED_SHA}', 'contents/${f}?ref=develop'), 'git object id')
-        self.refused(self.mutated('TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}', 'TRUSTED_SHA: develop'), 'git object id')
+        self.refused(self.mutated('TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}', 'TRUSTED_SHA: develop', 2), 'git object id')
         self.refused(self.mutated('git hash-object', 'git cat-file'), 'git object id')
 
     def test_the_decision_is_an_output_of_the_same_run_and_names_the_run(self):
         self.refused(self.mutated('DECISION: ${{ needs.verify.outputs.decision }}', 'DECISION: ${{ inputs.pr }}'), 'output of the verify job')
-        self.refused(self.mutated(' --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"', ''), 'verify must write the run')
-        self.refused(self.mutated(' \\\n            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF"\n', '\n'), 'pass the run')
+        self.refused(self.mutated(' --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"', '', 2), 'verify must write the run')
+        self.refused(self.mutated(' \\\n            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"\n', '\n'), 'pass the run')
+        self.refused(self.mutated(' --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"\n', ' --workflow-ref "$WORKFLOW_REF"\n'), 'pass the run')
         self.refused(self.mutated("      trusted_sha: ${{ steps.base.outputs.sha }}\n", ''), 'verify must publish exactly')
         self.refused(self.mutated("      decision: ${{ steps.decide.outputs.decision }}\n", ''), 'verify must publish exactly')
 
@@ -243,6 +245,55 @@ class WorkflowContractTests(unittest.TestCase):
                     'develop', '', 'refs/heads/develop/x'):
             with self.subTest(ref=ref):
                 self.assertEqual(self.guard_output('true', ref), 'enabled=false')
+
+    def verify_step(self, name_part, env, gh_prints):
+        """Run one ``verify`` step in bash with a fake ``gh`` that prints ``gh_prints``; its exit code and output file."""
+        step = next(s for s in steps(load(TEXT)['jobs']['verify']) if name_part in s.get('name', ''))
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / 'bin'
+            fake.mkdir()
+            gh = fake / 'gh'
+            gh.write_text('#!/bin/sh\nprintf "%s" "$FAKE_GH"\n')
+            gh.chmod(0o755)
+            out = Path(folder) / 'out'
+            out.touch()
+            done = subprocess.run(['bash', '-c', step['run']], capture_output=True, text=True, timeout=30,
+                                  env={'PATH': f'{fake}:/usr/bin:/bin', 'GITHUB_OUTPUT': str(out), 'FAKE_GH': gh_prints, **env})
+            return done.returncode, out.read_text().strip()
+
+    def test_the_dispatch_guard_of_verify_accepts_only_the_exact_develop_ref_and_a_number(self):
+        """W12: the ref guard of verify was pinned by its text only; here the step runs."""
+        ok = {'REF': 'refs/heads/develop', 'PR': '301'}
+        self.assertEqual(self.verify_step('dispatch origin', ok, '')[0], 0)
+        for ref in ('refs/heads/Develop', 'refs/heads/DEVELOP', 'refs/heads/develop2', 'refs/heads/feature', 'refs/tags/develop', 'develop', '',
+                    'refs/heads/develop/x', ' refs/heads/develop', 'refs/heads/develop '):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.verify_step('dispatch origin', {**ok, 'REF': ref}, '')[0], 2)
+        for pr in ('', 'x', '1x', '-1', '1 2', '1.5', '0x1', '１２', '1\n2'):
+            with self.subTest(pr=pr):
+                self.assertEqual(self.verify_step('dispatch origin', {**ok, 'PR': pr}, '')[0], 2)
+        for pr in ('1', '301', '007'):
+            self.assertEqual(self.verify_step('dispatch origin', {**ok, 'PR': pr}, '')[0], 0)
+
+    def test_the_shas_observed_on_the_api_must_be_forty_lowercase_hex(self):
+        """W10: the format of the observed base and head is checked by running the steps."""
+        sha = 'a' * 40
+        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1'}
+        for name, key in (('protected base', 'sha'), ('head of the pull request', 'sha')):
+            code, out = self.verify_step(name, env, sha)
+            self.assertEqual((code, out), (0, f'sha={sha}'), name)
+            for bad in ('', 'a' * 39, 'a' * 41, 'A' * 40, 'g' * 40, ' ' + 'a' * 39, 'a' * 40 + '\n' + 'b' * 40, 'main', 'a' * 40 + 'x',
+                        'a' * 20 + ' ' + 'a' * 19):
+                with self.subTest(step=name, sha=bad):
+                    code, out = self.verify_step(name, env, bad)
+                    self.assertEqual(code, 2, (bad, out))
+                    self.assertEqual(out, '')
+
+    def test_no_sha_is_checked_with_a_line_based_grep(self):
+        """grep matches a line, so a value of two lines with one good SHA passed: the three checks use case and a length."""
+        self.assertNotIn("grep -Eq '^[0-9a-f]{40}$'", TEXT)
+        self.assertEqual(TEXT.count('[ "${#sha}" -eq 40 ]'), 2)
+        self.assertEqual(TEXT.count('[ "${#TRUSTED_SHA}" -eq 40 ]'), 1)
 
     def test_the_environment_is_the_dedicated_one_and_only_in_the_merge_job(self):
         self.refused(self.mutated('    environment: factory-mechanical-update\n', ''), 'environment')

@@ -30,7 +30,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mechanical_update_eligibility import Hold, check_checks, load_policy, sha256
+from mechanical_update_eligibility import (VERSION, Hold, apko_paths, check_checks, load_policy, release_paths,
+                                           sha256, version_tuple)
 
 TIMEOUT = 60
 PAGE = 100
@@ -38,8 +39,11 @@ MAX_PAGES = 20
 SHA1 = re.compile(r'[0-9a-f]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DECISION_KEYS = {'decision', 'reasons', 'policy_sha256', 'facts_sha256', 'pr', 'head_sha', 'base_sha', 'unit',
-                 'old_version', 'new_version', 'files', 'author_id', 'checks', 'run'}
+                 'old_version', 'new_version', 'files', 'author_id', 'checks', 'run', 'trust_binding'}
 RUN_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
+TRUST_BINDING_KEYS = {'gate', 'satisfied_by', 'trust_commit', 'base_sha'}
+RUN_CONTEXT_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
+HTTP = re.compile(r'HTTP (\d{3})')
 
 
 class GitHubApi:
@@ -62,10 +66,23 @@ class GitHubApi:
             proc = self.runner(argv, capture_output=True, timeout=TIMEOUT, check=False, env=env)
         except subprocess.TimeoutExpired as exc:
             raise Hold('API_TIMEOUT', f'{method} {path}') from exc
+        except OSError as exc:
+            raise Hold('API_UNAVAILABLE', f'{method} {path}: {type(exc).__name__}') from exc
         if proc.returncode != 0:
             stderr = proc.stderr.decode('utf-8', 'replace')
-            code = 'CREDENTIAL_REJECTED' if re.search(r'HTTP (401|403)', stderr) else 'API_REFUSED'
-            raise Hold(code, f'{method} {path}: {stderr[:200]}')
+            found = HTTP.search(stderr)
+            status = int(found.group(1)) if found else None
+            if status in (403, 429) and re.search(r'rate limit', stderr, re.I):
+                code = 'API_RATE_LIMITED'  # a failure to retry later, never an empty answer and never a bad credential
+            elif status in (401, 403):
+                code = 'CREDENTIAL_REJECTED'
+            elif status is not None and status >= 500:
+                code = 'API_SERVER_ERROR'
+            else:
+                code = 'API_REFUSED'
+            hold = Hold(code, f'{method} {path}: {stderr[:200]}')
+            hold.http_status = status
+            raise hold
         try:
             return json.loads(proc.stdout or b'{}')
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -75,7 +92,12 @@ class GitHubApi:
         data = self._call(f'pulls/{self._number(number)}')
         return {'state': data['state'], 'merged': data['merged'], 'draft': data['draft'],
                 'head_sha': data['head']['sha'], 'base_sha': data['base']['sha'], 'base_ref': data['base']['ref'],
-                'merge_commit_sha': data.get('merge_commit_sha')}
+                'merge_commit_sha': data.get('merge_commit_sha'), 'mergeable_state': data.get('mergeable_state')}
+
+    def compare(self, base, head):
+        """How ``head`` stands against ``base``: ahead of it and not behind it means the base is an ancestor of the head."""
+        data = self._call(f'compare/{self._sha(base)}...{self._sha(head)}')
+        return {'status': data['status'], 'ahead_by': data['ahead_by'], 'behind_by': data['behind_by']}
 
     def develop_sha(self):
         ref = self._call('git/ref/heads/develop')['object']
@@ -137,6 +159,11 @@ def validate_decision(decision):
           and isinstance(decision['checks'], list) and _valid_run(decision['run']))
     if not ok:
         raise Hold('DECISION_INVALID', 'a decisão não tem o formato exato do verificador')
+    binding = decision['trust_binding']
+    if (not isinstance(binding, dict) or set(binding) != TRUST_BINDING_KEYS or binding['gate'] != 'TRUST_BINDING'
+            or binding['satisfied_by'] != 'mechanical-update-verify'
+            or not (binding['trust_commit'] == binding['base_sha'] == decision['base_sha'])):
+        raise Hold('TRUST_BINDING_NOT_RECORDED', 'a decisão não registra o commit de confiança como a base protegida')
 
 
 def _valid_run(run):
@@ -146,7 +173,7 @@ def _valid_run(run):
             and isinstance(run['trusted_sha'], str) and SHA1.fullmatch(run['trusted_sha']) is not None)
 
 
-def check_run(decision, *, repository, run_id, run_attempt, workflow_ref):
+def check_run(decision, *, repository, run_id, run_attempt, workflow_ref, trusted_sha):
     """The decision must be the one THIS run's verify job wrote, for the trusted code this run is about to run."""
     run = decision['run']
     mine = {'repository': repository, 'run_id': run_id, 'run_attempt': run_attempt, 'workflow_ref': workflow_ref}
@@ -154,9 +181,55 @@ def check_run(decision, *, repository, run_id, run_attempt, workflow_ref):
         raise Hold('DECISION_OF_ANOTHER_RUN', 'a decisão não é a do run, da tentativa ou do workflow que a executa')
     if run['trusted_sha'] != decision['base_sha']:
         raise Hold('TRUSTED_CODE_IS_NOT_THE_BASE', 'o código confiável não é o commit base decidido')
+    # the SHA this job fetched the executor and the policy at is the one the decision was written for
+    if trusted_sha != run['trusted_sha']:
+        raise Hold('FETCHED_CODE_IS_NOT_THE_TRUSTED_SHA', 'o executor e a política foram buscados em outro SHA que o da decisão')
 
 
-def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context=None):
+def check_decision_against_policy(decision, policy):
+    """The executor does not take the verifier's word: the content of the decision must itself fit the policy.
+
+    Unit, files (the recipe and the three release files of the new version, plus the apko pair only for a route-active
+    unit), versions, author and checks are read against the policy the executor loaded, so a decision that the
+    verifier would have refused cannot be merged by a forged hash that happens to match."""
+    spec = policy['contract']
+    unit = decision['unit']
+    major = spec['units'].get(unit)
+    if major is None:
+        raise Hold('DECISION_OUTSIDE_POLICY', f'unidade {unit}')
+    for key in ('old_version', 'new_version'):
+        if not VERSION.fullmatch(decision[key]):
+            raise Hold('DECISION_OUTSIDE_POLICY', f'{key} fora do formato')
+    if not version_tuple(decision['new_version']) > version_tuple(decision['old_version']):
+        raise Hold('DECISION_OUTSIDE_POLICY', 'a versão nova não é maior')
+    proposal = {'unit': unit, 'old_version': decision['old_version'], 'new_version': decision['new_version']}
+    recipe = spec['recipe'].replace('{major}', major)
+    release = release_paths(policy, proposal)
+    apko = apko_paths(policy, proposal)
+    files = decision['files']
+    if files != sorted(set(files)) or not ({recipe} | release) <= set(files) or not set(files) <= {recipe} | release | apko:
+        raise Hold('DECISION_OUTSIDE_POLICY', 'os arquivos da decisão não são os da atualização mecânica da unidade')
+    if len(files) > policy['max_files'] + len(apko):
+        raise Hold('DECISION_OUTSIDE_POLICY', 'arquivos demais')
+    if decision['author_id'] not in policy['authors']:
+        raise Hold('DECISION_OUTSIDE_POLICY', 'autor fora da política')
+    checks = decision['checks']
+    if (not all(isinstance(c, (list, tuple)) and len(c) == 2 and all(isinstance(x, str) for x in c) for c in checks)
+            or any(c[1] != 'success' for c in checks)
+            or not set(policy['required_checks']) <= {c[0] for c in checks}):
+        raise Hold('DECISION_OUTSIDE_POLICY', 'os checks da decisão não são os exigidos, passados')
+
+
+def _may_have_written(hold):
+    """After a failed PUT: could the merge have been done anyway? Only a definite refusal says no.
+
+    A timeout, an unreadable answer, a server error (5xx) or an error with no HTTP status leave it open; a 4xx the
+    API answered (401, 403, 404, 405, 409, 422, 429) means it was refused before any write."""
+    status = getattr(hold, 'http_status', None)
+    return hold.code in ('API_TIMEOUT', 'API_INVALID_RESPONSE', 'API_UNAVAILABLE') or status is None or status >= 500
+
+
+def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context):
     """MERGED, ALREADY_MERGED, HOLD (nothing written), MERGED_UNVERIFIED or MERGE_OUTCOME_UNKNOWN; never raises."""
     out = {'result': 'HOLD', 'reasons': []}
     written = False
@@ -167,17 +240,21 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context=
         if out['decision_sha256'] != expected_decision_sha256:
             raise Hold('DECISION_TAMPERED', 'a decisão não é a que o job de verificação publicou')
         validate_decision(decision)
-        if run_context is not None:
-            check_run(decision, **run_context)
+        if not isinstance(run_context, dict) or set(run_context) != RUN_CONTEXT_KEYS:
+            raise Hold('RUN_CONTEXT_MISSING', 'o executor não recebeu o run, a tentativa, o workflow e o SHA buscado')
+        check_run(decision, **run_context)
         policy = load_policy(policy_raw)
         if decision['policy_sha256'] != sha256(policy_raw):
             raise Hold('POLICY_CHANGED', 'a política vigente não é a da decisão')
+        check_decision_against_policy(decision, policy)
         number, head, base = decision['pr'], decision['head_sha'], decision['base_sha']
         out.update(pr=number, head_sha=head, base_sha=base)
         live = api.pull(number)
         if live['merged']:
             if live['head_sha'] != head:
                 raise Hold('HEAD_CHANGED', 'PR mesclado em outro head')
+            if live['base_ref'] != policy['base_ref']:
+                raise Hold('ALREADY_MERGED_DIFFERENTLY', f'o PR foi mesclado em {live["base_ref"]}')
             if sorted(api.parents(live['merge_commit_sha'])) != sorted([base, head]):
                 raise Hold('ALREADY_MERGED_DIFFERENTLY', 'o PR foi mesclado sobre outra base')
             out.update(result='ALREADY_MERGED', merge_commit_sha=live['merge_commit_sha'])
@@ -188,17 +265,24 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context=
             raise Hold('HEAD_CHANGED', 'o head mudou desde a decisão')
         if live['base_sha'] != base or api.develop_sha() != base:
             raise Hold('BASE_CHANGED', 'a base ou a develop mudou desde a decisão')
+        if live['mergeable_state'] != 'clean':
+            raise Hold('PR_NOT_CLEAN', f'mergeable_state={live["mergeable_state"]!r}: o GitHub não o dá como pronto para mesclar')
+        position = api.compare(base, head)
+        if position['behind_by'] != 0 or position['status'] not in ('ahead', 'identical'):
+            raise Hold('HEAD_NOT_ON_THE_BASE', f'o head está {position["status"]}, {position["behind_by"]} atrás da base decidida')
         check_checks(policy, api.check_runs(head), head)
         try:
             answer = api.merge(number, head)
         except Hold as hold:
-            # the write may have happened before the answer was lost: read the PR before saying HOLD
+            if not _may_have_written(hold):
+                raise  # refused by the API before any write: nothing was written
+            # the write may have happened before the answer was lost: read the PR before saying anything
             try:
                 after_error = api.pull(number)
             except Exception:
                 raise Hold('MERGE_OUTCOME_UNKNOWN', f'{hold.code}; o estado não pôde ser relido') from hold
             if not after_error['merged']:
-                raise
+                raise Hold('MERGE_OUTCOME_UNKNOWN', f'{hold.code}; o PUT pode ter sido aceito e o PR ainda não consta mesclado') from hold
             written = True
             raise Hold('MERGED_UNVERIFIED', f'a resposta se perdeu ({hold.code}) mas o PR consta mesclado') from hold
         written = answer.get('merged') is True
@@ -242,13 +326,15 @@ def main(argv=None, *, environ=None, api_factory=GitHubApi):
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--run-attempt', required=True)
     parser.add_argument('--workflow-ref', required=True)
+    parser.add_argument('--trusted-sha', required=True)
     args = parser.parse_args(argv)
     out = {'result': 'HOLD', 'reasons': []}
     try:
         decision = strict_decision(args.decision.read_bytes())
         policy_raw = args.policy.read_bytes()
         api = api_factory(args.repository, environ.get(CREDENTIAL_ENV))
-        context = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt, 'workflow_ref': args.workflow_ref}
+        context = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt, 'workflow_ref': args.workflow_ref,
+                   'trusted_sha': args.trusted_sha}
         out = execute(decision, policy_raw, api, expected_decision_sha256=args.decision_sha256, run_context=context)
     except Hold as hold:
         out['reasons'].append({'code': hold.code, 'detail': hold.detail})
