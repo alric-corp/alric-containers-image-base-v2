@@ -357,10 +357,39 @@ class WorkflowMutants(unittest.TestCase):
             with self.subTest(level=level):
                 self.assertEqual([], self._env_findings(self._with_block(block, level)))
 
-    def test_a_value_other_than_read_or_none_is_capable(self):
-        for level in ('workflow', 'job'):
-            with self.subTest(level=level):
-                self.assertTrue(self._env_findings(self._with_block('permissions:\n  contents: write\n', level)))
+    def test_write_of_a_known_key_other_than_id_token_is_not_capable(self):
+        for key in ('actions', 'contents', 'pull-requests'):
+            for level in ('workflow', 'job'):
+                with self.subTest(key=key, level=level):
+                    self.assertEqual([], self._env_findings(self._with_block(f'permissions:\n  {key}: write\n', level)))
+
+    def test_id_token_write_an_unknown_key_or_value_is_capable(self):
+        for block in ('  id-token: write\n', '  idtoken: read\n', '  contents: admin\n', '  id-token: maybe\n'):
+            for level in ('workflow', 'job'):
+                with self.subTest(block=block, level=level):
+                    self.assertTrue(self._env_findings(self._with_block('permissions:\n' + block, level)))
+
+    def test_a_dotted_path_to_a_local_reusable_workflow(self):
+        for path in ('./.github/./workflows/o.yml', './.github//workflows/o.yml'):
+            with self.subTest(path=path):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses: ' + path + '\n    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
+    def test_a_dotted_path_with_the_value_on_the_next_line(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/./workflows/o.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_unsupported_forms_outside_run_scripts_are_refused_inside_them_are_not(self):
+        inside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: *x\n      - run: !z echo\n      - run: echo *x &y !z \\x\n      - run: |\n          echo *x &y !z \\x\n'
+        self.assertEqual([], self._unsupported(inside))
+        outside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - uses: a/b@' + 'a' * 40 + '\n        with:\n          script: |\n            x\n        env: *e\n'
+        self.assertTrue(self._unsupported(outside))
+
+    def test_an_escaped_job_header_after_an_innocent_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    "permis\\x73ions":\n      "id-\\x74oken": write\n'
+                '    environment: e\n')
+        self.assertTrue(self._unsupported(text))
+        self.assertTrue(self._env_findings(text) or self._unsupported(text))
 
     def test_an_empty_permissions_block_is_capable(self):
         text = self.HEAD + 'permissions:\njobs:\n  m:\n    environment: e\n'

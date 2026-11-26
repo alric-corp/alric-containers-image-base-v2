@@ -307,19 +307,36 @@ def scan_workflow(text):
             pending = ('permissions', indent)
         if ROLE_ASSUMPTION.search(line):
             assumes = True
-        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
+        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/(?:\.?/)*workflows/""", line):
             reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
     # a reusable workflow whose value is on the line after ``uses:``
-    if re.search(r"""(?m)^[\s-]*['"]?uses['"]?\s*:\s*(#.*)?\r?\n\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", text):
+    if re.search(r"""(?m)^[\s-]*['"]?uses['"]?\s*:\s*(#.*)?\r?\n\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/(?:\.?/)*workflows/""", text):
         reuses = True
     return {'triggers': sorted(set(triggers)), 'id_token': id_token, 'assumes_role': assumes,
             'environment': environment, 'reuses_workflow': reuses}
 
 
 PERMISSIONS_HEADER = re.compile(r"""^(\s*)['"]?permissions['"]?\s*:\s*(#.*)?$""")
-PERMISSION_LINE = re.compile(r'^\s+[A-Za-z][A-Za-z-]*\s*:\s*(read|none)\s*(#.*)?$')
+PERMISSION_KEYS = ('actions', 'attestations', 'checks', 'contents', 'deployments', 'discussions', 'id-token', 'issues',
+                   'models', 'packages', 'pages', 'pull-requests', 'repository-projects', 'security-events', 'statuses')
+_PERMISSION_LINE = re.compile(r'^\s+([A-Za-z][A-Za-z-]*)\s*:\s*(read|write|none)\s*(#.*)?$')
+
+
+class _PermissionLine:
+    """A known permission key in plain form. ``write`` is allowed for every key but id-token: only id-token: write
+    gives OIDC, and the other keys are not what the environment rule is about."""
+
+    @staticmethod
+    def match(line):
+        found = _PERMISSION_LINE.match(line)
+        if not found or found.group(1) not in PERMISSION_KEYS:
+            return None
+        return None if (found.group(1) == 'id-token' and found.group(2) != 'read' and found.group(2) != 'none') else found
+
+
+PERMISSION_LINE = _PermissionLine()
 
 
 def permissions_unread(text):
@@ -379,8 +396,11 @@ def unsupported_forms(text):
             if indent > scalar_indent:
                 continue
             scalar_indent = None
-        if re.search(r"""(?::|^\s*-)\s+[|>][+-]?[0-9]?[+-]?\s*$""", code):
+        # only the text of a ``run:`` script is shell, where * & ! and backslashes are legitimate
+        if re.match(r"""^\s*(?:-\s+)*['"]?run['"]?\s*:\s*[|>][+-]?[0-9]?[+-]?\s*$""", code):
             scalar_indent = indent
+            continue
+        code = re.sub(r"""^(\s*(?:-\s+)*['"]?run['"]?\s*:).*$""", r'\1', code)
         for pattern, label in UNSUPPORTED_FORMS:
             if pattern.search(code) and label not in found:
                 found.append(label)
