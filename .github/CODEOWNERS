@@ -44,6 +44,7 @@
 /pipeline/route-origins.json                 @alric-corp/factory-code-owners
 /pipeline/route-origins-evidence.json        @alric-corp/factory-code-owners
 /build_tests/test_cycle_baseline.py          @alric-corp/factory-code-owners
+/build_tests/test_cycle_schedule.py          @alric-corp/factory-code-owners
 /setup.py                                    @alric-corp/factory-code-owners
 /pyproject.toml                              @alric-corp/factory-code-owners
 /setup.cfg                                   @alric-corp/factory-code-owners

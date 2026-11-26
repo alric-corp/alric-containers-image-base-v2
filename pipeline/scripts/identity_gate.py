@@ -67,7 +67,8 @@ PROTECTED_PREFIXES = (
     'build_tests/baseline_real/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
                    'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json',
-                   'pipeline/route-origins-evidence.json', 'build_tests/test_cycle_baseline.py', 'setup.py', 'pyproject.toml',
+                   'pipeline/route-origins-evidence.json', 'build_tests/test_cycle_baseline.py', 'build_tests/test_cycle_schedule.py',
+                   'setup.py', 'pyproject.toml',
                    'setup.cfg', 'MANIFEST.in')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
 # are DERIVED, not listed here: the expansion per unit of the ``paths`` of pipeline/mechanical-update/D19.json, read from

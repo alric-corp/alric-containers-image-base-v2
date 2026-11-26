@@ -428,7 +428,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
                      'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',
                      'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json',
-                     'build_tests/baseline_real/sbom-and-build-inputs-1.zip', 'build_tests/test_cycle_baseline.py', 'setup.cfg', 'MANIFEST.in',
+                     'build_tests/baseline_real/sbom-and-build-inputs-1.zip', 'build_tests/test_cycle_baseline.py', 'build_tests/test_cycle_schedule.py', 'setup.cfg', 'MANIFEST.in',
                      'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
