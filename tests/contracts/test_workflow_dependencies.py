@@ -518,7 +518,8 @@ class PythonVersionTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertLessEqual(set(values), allowed)
                 self.assertNotIn('3.12', text)
-        self.assertEqual(with_python, sorted(self.OPERATIONAL + ('ci.yml',)))  # not vacuous
+        # ci.yml and identity-gate.yml use lists the subset reader of this module cannot read: each has its own contract
+        self.assertEqual(with_python, sorted(self.OPERATIONAL + ('ci.yml', 'identity-gate.yml')))  # not vacuous
 
     def test_the_ci_matrix_is_3_15_only_and_the_job_keeps_its_name(self):
         text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
