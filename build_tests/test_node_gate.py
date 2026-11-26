@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import re
 import json
 from pathlib import Path
 import subprocess
@@ -790,21 +791,27 @@ class CoverageRetentionTests(unittest.TestCase):
 class ReleaseFromTheRecipeTests(unittest.TestCase):
     """Reservation 7182661425: the release the gate checks is the one the recipe names, never a literal version."""
     RECIPE = ROOT / 'pipeline/melange/image-base-nodejs-22.yaml'
+    # The live version comes from the recipe of the checkout, so a legitimate update of the version does not break
+    # these tests; the version after it is the one a simulated update moves to.
+    LIVE = re.search(r'^  version: "([0-9.]+)"', RECIPE.read_text(encoding='utf-8'), re.M).group(1)
+    NEXT = '.'.join(LIVE.split('.')[:2] + [str(int(LIVE.split('.')[2]) + 1)])
 
-    def tree(self, tmp, version='22.23.6', folders=('22.23.5', '22.23.6'), pins_version=None, recipe=None):
+    def tree(self, tmp, version=None, folders=None, pins_version=None, recipe=None):
         """A copy of the layout: ``melange/`` recipe, ``release/nodejs22/v<version>/PINS`` for each folder."""
         tmp = Path(tmp)
         (tmp / 'scripts').mkdir(exist_ok=True)
         (tmp / 'melange').mkdir(exist_ok=True)
+        version = version or self.NEXT
+        folders = folders if folders is not None else (self.LIVE, self.NEXT)
         text = self.RECIPE.read_text(encoding='utf-8')
         if recipe is None:
-            recipe = text.replace('  version: "22.23.5"', f'  version: "{version}"', 1)
+            recipe = text.replace(f'  version: "{self.LIVE}"', f'  version: "{version}"', 1)
         (tmp / 'melange/image-base-nodejs-22.yaml').write_text(recipe, encoding='utf-8')
-        real_pins = (gate.RELEASE / 'v22.23.5/PINS').read_text(encoding='utf-8')
+        real_pins = (gate.RELEASE / f'v{self.LIVE}/PINS').read_text(encoding='utf-8')
         for folder in folders:
             target = tmp / 'release/nodejs22' / f'v{folder}'
             target.mkdir(parents=True)
-            (target / 'PINS').write_text(real_pins.replace('22.23.5', pins_version or folder), encoding='utf-8')
+            (target / 'PINS').write_text(real_pins.replace(self.LIVE, pins_version or folder), encoding='utf-8')
         return tmp
 
     def select(self, root):
@@ -812,52 +819,90 @@ class ReleaseFromTheRecipeTests(unittest.TestCase):
 
     def test_the_real_recipe_selects_its_real_release(self):
         selected, version = gate.selected_release(self.RECIPE, gate.RELEASE)
-        self.assertEqual((selected, version), (gate.RELEASE / 'v22.23.5', '22.23.5'))
+        self.assertEqual((selected, version), (gate.RELEASE / f'v{self.LIVE}', self.LIVE))
 
     def test_a_legitimate_update_selects_the_folder_of_the_new_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self.tree(tmp)
             selected, version = self.select(root)
-            self.assertEqual((selected, version), (root / 'release/nodejs22/v22.23.6', '22.23.6'))
-            self.assertEqual(gate.pins(selected)[0], '22.23.6')
+            self.assertEqual((selected, version), (root / f'release/nodejs22/v{self.NEXT}', self.NEXT))
+            self.assertEqual(gate.pins(selected)[0], self.NEXT)
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(self.select(self.tree(tmp, version='22.23.5'))[1], '22.23.5')
+            self.assertEqual(self.select(self.tree(tmp, version=self.LIVE))[1], self.LIVE)
 
     def test_an_absent_or_linked_folder_fails_closed_with_the_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = self.tree(tmp, folders=('22.23.5',))
+            root = self.tree(tmp, folders=(self.LIVE,))
             with self.assertRaises(ValueError) as caught:
                 self.select(root)
-            self.assertIn('v22.23.6', str(caught.exception))
+            self.assertIn(f'v{self.NEXT}', str(caught.exception))
             self.assertIn('não existe', str(caught.exception))
             elsewhere = root / 'elsewhere'
             elsewhere.mkdir()
-            (elsewhere / 'PINS').write_text((root / 'release/nodejs22/v22.23.5/PINS').read_text().replace('22.23.5', '22.23.6'))
-            (root / 'release/nodejs22/v22.23.6').symlink_to(elsewhere)
-            with self.assertRaises(ValueError):
+            (elsewhere / 'PINS').write_text((root / f'release/nodejs22/v{self.LIVE}/PINS').read_text().replace(self.LIVE, self.NEXT))
+            (root / f'release/nodejs22/v{self.NEXT}').symlink_to(elsewhere)
+            with self.assertRaises(ValueError) as linked:
                 self.select(root)
+            self.assertIn('link', str(linked.exception))
 
     def test_a_folder_whose_pins_name_another_version_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = self.tree(tmp, folders=('22.23.6',), pins_version='22.23.5')
+            root = self.tree(tmp, folders=(self.NEXT,), pins_version=self.LIVE)
             with self.assertRaises(ValueError) as caught:
                 self.select(root)
             self.assertIn('PINS', str(caught.exception))
 
     def test_a_recipe_without_one_plain_package_version_fails_closed(self):
         text = self.RECIPE.read_text(encoding='utf-8')
-        plain = '  version: "22.23.5"\n'
+        plain = f'  version: "{self.LIVE}"\n'
         cases = {
             'no version': text.replace(plain, '', 1),
-            'two versions': text.replace(plain, plain + '  version: "22.23.6"\n', 1),
-            'version in a nested key only': text.replace(plain, '', 1).replace('pipeline:', 'pipeline:\n    version: "22.23.5"', 1),
-            'a version that is not a version': text.replace('"22.23.5"', '"latest"', 1),
-            'a path in the version': text.replace('"22.23.5"', '"../22.23.5"', 1),
+            'two versions': text.replace(plain, plain + f'  version: "{self.NEXT}"\n', 1),
+            'version in a nested key only': text.replace(plain, '', 1).replace('pipeline:', f'pipeline:\n    version: "{self.LIVE}"', 1),
+            'a version that is not a version': text.replace(f'"{self.LIVE}"', '"latest"', 1),
+            'a path in the version': text.replace(f'"{self.LIVE}"', f'"../{self.LIVE}"', 1),
         }
         for label, recipe in cases.items():
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(ValueError):
                     self.select(self.tree(tmp, recipe=recipe))
+
+    def test_the_reader_of_the_recipe_version(self):
+        text = self.RECIPE.read_text(encoding='utf-8')
+        plain = f'  version: "{self.LIVE}"\n'
+        accepted = {
+            'unquoted': plain.replace('"', ''),
+            'a trailing comment': plain.rstrip('\n') + '  # the version\n',
+        }
+        for label, line in accepted.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = self.tree(tmp, recipe=text.replace(plain, line, 1))
+                self.assertEqual(self.select(root)[1], self.LIVE)
+        refused = {
+            'a version of another top-level key only': text.replace(plain, '', 1).replace('package:', 'other:\n  version: "1.2.3"\npackage:', 1),
+            'a version of a key after the package': text.replace(plain, '', 1).rstrip('\n') + '\nother:\n  version: "' + self.LIVE + '"\n',
+            'a tab before the key': text.replace(plain, plain.replace('  ', '\t', 1), 1),
+            'a version under the package indented deeper': text.replace(plain, '  x:\n    version: "' + self.LIVE + '"\n', 1),
+            'a four-part version': text.replace(f'"{self.LIVE}"', f'"{self.LIVE}.1"', 1),
+        }
+        for label, recipe in refused.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    self.select(self.tree(tmp, recipe=recipe))
+
+    def test_the_whole_update_recipe_folder_pins_and_a_subject_labelled_with_the_old_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp)
+            code, calls, decision = self.run_main(root)
+            self.assertEqual((code, decision['result']), (0, 'PASS_BUILD'), decision)
+            selected, version = self.select(root)
+            self.assertEqual((selected.name, version), (f'v{self.NEXT}', self.NEXT))
+        binary = b'fixture executable'
+        subject = {'version': self.LIVE, 'inventory': {}, 'components': []}
+        context = {'subjects': {('arm64', gate.sha(binary)): subject}}
+        with self.assertRaises(ValueError) as caught:
+            gate.coverage_subject(context, binary, 'arm64', {}, {}, version=self.NEXT)
+        self.assertIn('rótulo', str(caught.exception))
 
     def run_main(self, root, operation='build'):
         calls = []
@@ -877,14 +922,14 @@ class ReleaseFromTheRecipeTests(unittest.TestCase):
             code, calls, decision = self.run_main(root)
             self.assertEqual((code, decision['result']), (0, 'PASS_BUILD'), decision)
             release = str(root / 'release/nodejs22')
-            self.assertEqual(calls[0][1:3], [release + '/verify-release.sh', release + '/v22.23.6'])
+            self.assertEqual(calls[0][1:3], [release + '/verify-release.sh', release + f'/v{self.NEXT}'])
             self.assertEqual(calls[1][1:4], [release + '/check-recipe-pins.sh', str(root / 'melange/image-base-nodejs-22.yaml'),
-                                             release + '/v22.23.6'])
-            self.assertFalse(any('v22.23.5' in part for call in calls for part in call))
+                                             release + f'/v{self.NEXT}'])
+            self.assertFalse(any(f'v{self.LIVE}' in part for call in calls for part in call))
 
     def test_the_build_fails_closed_before_any_check_when_the_folder_is_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = self.tree(tmp, folders=('22.23.5',))
+            root = self.tree(tmp, folders=(self.LIVE,))
             code, calls, decision = self.run_main(root)
             self.assertEqual((code, decision['result'], calls), (1, 'INDETERMINATE', []))
             self.assertIn('não existe', decision['reason'])

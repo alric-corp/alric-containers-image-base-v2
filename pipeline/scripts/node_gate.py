@@ -488,7 +488,9 @@ def selected_release(recipe, release_root):
         raise ValueError('a receita não tem uma versão única no pacote')
     version = versions[0]
     selected = Path(release_root) / ('v' + version)
-    if selected.is_symlink() or not selected.is_dir():
+    if selected.is_symlink():
+        raise ValueError(f'a pasta de release v{version} que a receita nomeia é um link')
+    if not selected.is_dir():
         raise ValueError(f'a pasta de release v{version} que a receita nomeia não existe')
     pinned, _ = pins(selected)
     if pinned != version:
