@@ -770,7 +770,8 @@ release nova (o relatório mostra), e o SBOM é o do build dela.
 | python3-14 | `r43079769916-a1` | 2026-11-26 05:36Z | 2027-02-04 | 2027-02-15 | **2027-02-09** |
 
 O `verify` sobre os artifacts do GitHub só é possível até o SBOM do build expirar (o das três de 11/11 expira antes de elas vencerem, em 2027-02-09); depois a prova
-é a dos fixtures, que são os mesmos bytes.
+é a dos fixtures, que são os mesmos bytes. **As entradas de go1-25, java21 e python3-14 têm de ser renovadas antes de 2027-02-09**, quando os SBOMs expiram (a de
+2027-02-15 ainda valeria): a renovação nasce, então, com a âncora do digest da listagem lido por GET, e não só com os bytes dos fixtures.
 
 **A política na base de uma unidade.** O hash `policy` da base de uma unidade é o da **projeção** da política de promoção sobre ela (os campos
 globais `policy`, `schema_version`, `environment`, `enabled`, `soak_hours` e a entrada da própria unidade), e não o do arquivo inteiro: uma unidade
