@@ -342,6 +342,51 @@ def permissions_unread(text):
     return False
 
 
+def _without_comment(line):
+    """The line without its trailing YAML comment (a ``#`` after white space, outside quotes)."""
+    quote = None
+    for index, char in enumerate(line):
+        if quote:
+            quote = None if char == quote else quote
+        elif char in '"\'':
+            quote = char
+        elif char == '#' and (index == 0 or line[index - 1] in ' \t'):
+            return line[:index]
+    return line
+
+
+_LEAD = r"""(?:^\s*(?:-\s+)*|:\s+|[\[,]\s*|(?<![{$])\{\s*)"""
+UNSUPPORTED_FORMS = (
+    (re.compile(_LEAD + r'!'), 'a YAML tag'),
+    (re.compile(_LEAD + r'&[^\s]'), 'a YAML anchor'),
+    (re.compile(_LEAD + r'\*[^\s]'), 'a YAML alias'),
+    (re.compile(r'^\s*(?:-\s+)*\?(?:\s|$)'), 'a complex key (?)'),
+    (re.compile(r'"[^"\n]*\\[xuU][^"\n]*"\s*:'), 'an escape (\\x, \\u, \\U) in a quoted key'),
+)
+
+
+def unsupported_forms(text):
+    """YAML forms the line reader cannot follow, outside comments: tag, anchor, alias, complex key, escaped quoted key.
+    Anywhere in the file, so a hidden ``permissions`` header or key cannot go unseen (fail closed)."""
+    found = []
+    scalar_indent = None  # indent of the key that opened a block scalar: its body is a string, not YAML structure
+    for line in text.splitlines():
+        code = _without_comment(line)
+        if not code.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if scalar_indent is not None:
+            if indent > scalar_indent:
+                continue
+            scalar_indent = None
+        if re.search(r"""(?::|^\s*-)\s+[|>][+-]?[0-9]?[+-]?\s*$""", code):
+            scalar_indent = indent
+        for pattern, label in UNSUPPORTED_FORMS:
+            if pattern.search(code) and label not in found:
+                found.append(label)
+    return found
+
+
 def check_workflows(matrix, rules, workflow_texts):
     """V-5 and V-6. ``workflow_texts`` maps file name to text, or is None to skip the disk."""
     findings = []
@@ -383,6 +428,10 @@ def check_workflows(matrix, rules, workflow_texts):
         if not scanned['triggers'] or on_unreadable(text):
             findings.append(f'V-6 {name}: the triggers (on) cannot be read: write `on:` as a block mapping or a '
                             f'flow list on the same line, with no alias, anchor or tag')
+        if name not in allowed_target:
+            for label in unsupported_forms(text):
+                findings.append(f'V-6 {name}: unsupported YAML form, {label}: the line reader cannot follow it '
+                                f'(fail closed)')
         if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
         # The pin is checked for EVERY workflow the base names, whatever triggers the line reader saw.

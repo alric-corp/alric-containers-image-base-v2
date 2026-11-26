@@ -386,6 +386,50 @@ class WorkflowMutants(unittest.TestCase):
                 '    uses: org/repo/.github/workflows/o.yml@' + 'a' * 40 + '\n    environment: e\n')
         self.assertTrue(self._env_findings(text))
 
+    def _unsupported(self, text, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        return [item for item in ipc.verify(MATRIX, MATRIX, texts) if f'V-6 {name}: unsupported YAML form' in item]
+
+    def test_every_unsupported_yaml_form_is_refused_in_the_workflow_and_in_the_job(self):
+        forms = {
+            'tag': '!!str permissions:\n  id-token: write\n',
+            'anchor': '&p permissions:\n  "id-token": write\n',
+            'alias': 'permissions: *p\n',
+            'complex key': '? permissions\n: {id-token: write}\n',
+            'escaped key': '"permis\\x73ions":\n  "id-\\x74oken": write\n',
+            'escaped unicode key': '"permis\\u0073ions":\n  contents: read\n',
+            'single tag in a value': 'permissions:\n  contents: !!str read\n',
+        }
+        for label, block in forms.items():
+            for level in ('workflow', 'job'):
+                with self.subTest(form=label, level=level):
+                    text = self._with_block(block, level)
+                    self.assertTrue(self._unsupported(text))
+                    self.assertTrue(self._env_findings(text) or self._unsupported(text))
+
+    def test_marks_in_comments_and_block_scalars_are_not_forms(self):
+        text = (self.HEAD + 'permissions:\n  contents: read  # n: *alias, &anchor, !tag, \"\\\\x\": 1\njobs:\n  m:\n    steps:\n'
+                '      - run: |\n          if ! grep -q "*" f; then echo "a" && b; fi\n          &x *y !z\n'
+                '      - if: ${{ !cancelled() }}\n        run: echo ok\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_comment_inside_a_permissions_block_does_not_hide_an_unreadable_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\n  # note\n  "id-token": write\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+        clean = self.HEAD + 'permissions:\n  contents: read\n  # note\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(clean))
+
+    def test_a_job_block_hidden_after_a_clean_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n      contents: read\n'
+                '      "id-token": write\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_the_real_workflows_have_no_unsupported_form(self):
+        for name, text in WORKFLOWS.items():
+            with self.subTest(workflow=name):
+                self.assertEqual([], ipc.unsupported_forms(text))
+
     def test_environment_fails_closed_when_triggers_cannot_be_read(self):
         text = 'permissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
         self.assertTrue(self._env_findings(text))
