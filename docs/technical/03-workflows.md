@@ -664,9 +664,9 @@ não do script.
 
 **A tabela dos bloqueios estruturais, por par (corte 3c-1c).** `NO_BASELINE`, `BASELINE_EXPIRED` e `ROUTE_GATE_REFUSED` só são
 estruturais (verde, sem efeito) para os **pares (unidade, código) conhecidos**, numa tabela fechada, versionada e revisável em PR:
-`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-25, go1-27,
-java21, java25, nodejs22, nodejs26, python3-14 e python3-15 (conferido por GET: os runs de `cycle-dev.yml` são todos da python3-13). Os pares de
-**dotnet10, go1-26 e nodejs24 saíram da tabela** quando as três ganharam baseline por evidência (`pipeline/cycle-baselines.json`, abaixo). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
+`pipeline/cycle-schedule-structural.json` (fora de `policies/`, que é um conjunto fechado). Hoje: `NO_BASELINE` para go1-27, java25, nodejs22, nodejs26 e python3-15 (conferido por GET: os runs de `cycle-dev.yml` são todos da python3-13), e o par
+**permanente** `BASELINE_EXPIRED` para as seis unidades com baseline por evidência (dotnet10, go1-25, go1-26, java21, nodejs24 e python3-14; seus pares `NO_BASELINE` saíram
+quando elas ganharam a entrada em `pipeline/cycle-baselines.json`, abaixo). `ROUTE_GATE_REFUSED` de dotnet10 e nodejs22, que a tabela tinha até o run 45338603924, saiu porque a causa foi resolvida
 (a declaração de origens abaixo); as duas unidades passam para o bloqueio seguinte, `NO_BASELINE`, e um par da tabela que passou para
 outro bloqueio estrutural é informado em `structural_cleared`. Um par fora da tabela (uma unidade nova, ou uma
 linha de base que venceu) é `HOLD` indeterminado `STRUCTURAL_PAIR_UNKNOWN`, com o par (`pair_code`): run **vermelho**, para uma
@@ -733,11 +733,35 @@ agora, o que a entrada diz: ela vem dos relatórios de uma leitura independente 
 O produtor `cycle_baseline_produce.py` é **offline** (sem rede nem nuvem): `entry` monta a entrada do relatório da leitura independente
 (`independent-read-dev.yml`) e do artifact do SBOM do build, **que tem de ser o do build da release**: o `validated-index.json` de cada membro carrega o digest do
 membro e o das plataformas (os mesmos que a leitura independente viu) e o SHA-256 dos três arquivos de SBOM, e o produtor recusa o SBOM em que um deles
-não bate (um SBOM de outro build, de outra imagem ou com um pacote editado); o `--sbom-digest` (o digest da listagem do artifact) é obrigatório; e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem; `verify` **recalcula** cada entrada do arquivo a partir dos artifacts e falha se uma não for a que o arquivo traz, para que um PR que mude o arquivo possa prová-lo. Hoje o arquivo tem as entradas **reais** de
-**go1-26** (`r44981190456-a1`), **dotnet10** (`r45119998752-a1`) e **nodejs24** (`r44453233335-a1`), cada uma de uma leitura independente em modo de
-observação (`PROMOTED`) e do SBOM do build da própria release, provadas pelo `verify` e fixadas em teste com os artifacts reais
-(`build_tests/baseline_real`); as outras unidades dependem de uma leitura independente nova (as de 11/11) ou de um ciclo novo. O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
-allowlist da #218 e deve entrar na lista protegida do gate (#290).
+não bate (um SBOM de outro build, de outra imagem ou com um pacote editado); o `--sbom-digest` (o digest da listagem do artifact) é obrigatório; e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem; `verify` **recalcula** cada entrada do arquivo a partir dos artifacts e falha se uma não for a que o arquivo traz, para que um PR que mude o arquivo possa prová-lo. Hoje o arquivo tem as entradas **reais** de seis unidades: **go1-26** (`r44981190456-a1`), **dotnet10** (`r45119998752-a1`) e **nodejs24** (`r44453233335-a1`),
+das provas, e **go1-25** (`r43077803316-a1`), **python3-14** (`r43079769916-a1`) e **java21** (`r43074218085-a1`), da cadeia de 11/11, cada uma de uma leitura
+independente em modo de observação (`PROMOTED`) e do SBOM do build da própria release, provadas pelo `verify` e fixadas em teste com os artifacts reais
+(`build_tests/baseline_real`); as outras (java25, nodejs22, nodejs26, go1-27 e python3-15) precisam de um ciclo novo (nenhuma tem release promovida). O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
+allowlist da #218, e ele e a tabela são caminhos protegidos do gate (#290).
+
+**Quando cada entrada vence, e o que fazer antes.** A idade de uma entrada conta da leitura independente (`independent_read.completed_at`) e o limite
+são 80 dias (a menor entre o `max_age_days` do arquivo e o `max_baseline_age_days` do avaliador): a entrada vale até o dia 80 e **no dia 81 é
+`BASELINE_EXPIRED`** (`source: EVIDENCE`). Esse vencimento é um **bloqueio estrutural verde**: cada unidade com entrada tem na tabela estrutural o par
+**permanente** `BASELINE_EXPIRED`, entregue na mesma mudança da entrada (um teste exige o par para toda unidade do arquivo, e esse par, enquanto a
+unidade tem evidência, não é "par velho" em `structural_cleared`). Sem o par, o dia 81 seria o `STRUCTURAL_PAIR_UNKNOWN` vermelho e derrubaria o cron
+de todas as unidades. **Dez dias antes** (dia 70) o log traz um `::warning::` verde (`baselines_aging`, com `source: EVIDENCE` e `expires_in_days`): é o dia
+de renovar. **Renovar** é uma **nova leitura independente por D54** (um dispatch único de `independent-read-dev.yml`, em modo de observação, com registro
+prévio) mais o produtor offline: enquanto o SBOM do build estiver vivo o produtor usa o artifact; depois que ele expira, usa o **mesmo SBOM**, que é imutável
+e está guardado em `build_tests/baseline_real/<unidade>/sbom.zip` (o `sbom.sha256` da entrada não muda). A entrada nova entra por PR revisado, com o relatório
+novo nos fixtures e o `verify` passando: **toda** entrada do arquivo exige os fixtures e o `verify` na CI. Se o `stable` da unidade mudou, a entrada nova é da
+release nova (o relatório mostra), e o SBOM é o do build dela.
+
+| Unidade | Release | Leitura independente | Avisa a partir de (dia 70) | Vence (primeira avaliação, dia 81) | O SBOM do build expira |
+|---|---|---|---|---|---|
+| nodejs24 | `r44453233335-a1` | 2026-11-19 03:57Z | 2027-01-28 | 2027-02-08 | 2027-02-17 |
+| go1-26 | `r44981190456-a1` | 2026-11-22 15:03Z | 2027-01-31 | 2027-02-11 | 2027-02-20 |
+| dotnet10 | `r45119998752-a1` | 2026-11-23 06:09Z | 2027-02-01 | 2027-02-12 | 2027-02-21 |
+| go1-25 | `r43077803316-a1` | 2026-11-26 05:33Z | 2027-02-04 | 2027-02-15 | **2027-02-09** |
+| java21 | `r43074218085-a1` | 2026-11-26 05:39Z | 2027-02-04 | 2027-02-15 | **2027-02-09** |
+| python3-14 | `r43079769916-a1` | 2026-11-26 05:36Z | 2027-02-04 | 2027-02-15 | **2027-02-09** |
+
+O `verify` sobre os artifacts do GitHub só é possível até o SBOM do build expirar (o das três de 11/11 expira antes de elas vencerem, em 2027-02-09); depois a prova
+é a dos fixtures, que são os mesmos bytes.
 
 **A política na base de uma unidade.** O hash `policy` da base de uma unidade é o da **projeção** da política de promoção sobre ela (os campos
 globais `policy`, `schema_version`, `environment`, `enabled`, `soak_hours` e a entrada da própria unidade), e não o do arquivo inteiro: uma unidade
