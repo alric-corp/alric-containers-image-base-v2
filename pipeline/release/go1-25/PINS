@@ -1,0 +1,15 @@
+# Go 1.25.14, the official Linux toolchains for the alternative route of go1-25 (VERSION: time 2026-08-18T21:44:21Z).
+# The newest 1.25 on go.dev; the stable go1-25-dev image has Wolfi's go-1.25 1.25.12-r1, and Wolfi moved
+# go-1.25 out of its public repository on 2026-08-12, so no newer go-1.25 reaches that feed.
+# Read on 2026-11-19 from https://go.dev/dl/?mode=json&include=all (field sha256 of each file); each value is
+# also the content of https://dl.google.com/go/<file>.sha256. See README.md.
+#
+# "tarball" lines must equal the official checksum of the file. "binary" lines are the SHA-256 of bin/go and
+# bin/gofmt inside each checked tarball; the recipe checks them again when it builds.
+version 1.25.14
+tarball go1.25.14.linux-amd64.tar.gz a21ae5633a269bcd7e90cf767e48225633795e99d831742cbf3397064fee7712
+tarball go1.25.14.linux-arm64.tar.gz 9bf234ea70ffec9347fdf6b22ce4add51717d3386a38a441e8c8743fceb5eaee
+binary x86_64 bin/go 9347e73e5188af1ef4c2046cbc9c985473f0155c187d4005ae44c21b300062eb
+binary x86_64 bin/gofmt 59a0b075af71587b362ad2f8fd692607460bf3908e8490042413cad4e27ae025
+binary aarch64 bin/go 4a78f4a4f9c8105e359b4b3877228c732b6084239cc1e17bab9a4819d0ff4374
+binary aarch64 bin/gofmt 52fdd6131440bc6ac9eae815c1352e832824a7d5c9c539ebdfd58d9de4cbf54c
