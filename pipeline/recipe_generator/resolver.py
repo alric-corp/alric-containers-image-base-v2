@@ -313,12 +313,15 @@ def load_trust_policy(
         raise _trust_error("TRUST_ROOT_UNAVAILABLE", "git could not list the release directory at the trust commit",
                            hold=True)
     release_files: list[tuple[str, str]] = []
+    release_modes: list[tuple[str, bool]] = []
     for record in release_listing.stdout.split(b"\0"):
         if not record:
             continue
         meta, _, raw_path = record.partition(b"\t")
         mode, kind = meta.split()[0], meta.split()[1]
         path = raw_path.decode("utf-8")
+        if kind == b"blob" and mode in _REGULAR_MODES:
+            release_modes.append((path, mode == b"100755"))
         if kind == b"tree" or path == verifier_blob.path:
             continue  # version directories, keys/ and coverage/ have their own rules; the verifier is an anchor
         if kind != b"blob" or mode not in _REGULAR_MODES:
@@ -345,6 +348,7 @@ def load_trust_policy(
         approved_non_regression=non_regression,
         package_files=tuple(sorted(package_files)),
         release_files=tuple(sorted(release_files)),
+        release_modes=tuple(sorted(release_modes)),
     )
 
 
@@ -410,6 +414,11 @@ def read_candidate(root: Path, rel: str) -> bytes | None:
 
 def _candidate_error(exc: CandidatePathError) -> RecipeGenerationError:
     return RecipeGenerationError("CANDIDATE_PATH_REFUSED", str(exc))
+
+
+def _executable(root: Path, rel: str) -> bool:
+    """The owner execute bit of a regular in-tree file of the candidate (what git records as 100755)."""
+    return bool(os.lstat(_candidate_root(root) / rel).st_mode & stat.S_IXUSR)
 
 
 def _top_level_files(root: Path, repo_dir: str, skip: str) -> tuple[list[str], list[str]]:
@@ -480,6 +489,7 @@ def compare_candidate_tree(candidate_root: Path, trust: TrustPolicy) -> list[Tre
     never read.
     """
     findings: list[TreeFinding] = []
+    trusted_modes = dict(trust.release_modes)
 
     def compare(path: str, expected_sha: str | None, code: str, status: str) -> None:
         if expected_sha is None:
@@ -494,6 +504,8 @@ def compare_candidate_tree(candidate_root: Path, trust: TrustPolicy) -> list[Tre
             findings.append(TreeFinding(code, status, path, "removed by the candidate"))
         elif sha256_hex(data) != expected_sha:
             findings.append(TreeFinding(code, status, path, "changed by the candidate"))
+        elif path in trusted_modes and _executable(candidate_root, path) != trusted_modes[path]:
+            findings.append(TreeFinding(code, status, path, "execute bit changed by the candidate"))
 
     # Keys and verifier: any change is a refusal (trust anchor substitution, reduction or addition).
     keys_dir = trust.pinned_file.path.rsplit("/", 1)[0]

@@ -209,17 +209,18 @@ def main(argv: list[str] | None = None) -> int:
     if result.release_lock is None or result.provenance_report is None:
         sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
         return 1
+    if not result.eligibility.eligible:
+        # A recipe, a lock or a provenance report on stdout reads as usable: in HOLD only the eligibility is
+        # printed, whatever the format (P3-5 of #257; lock-json and provenance-json, P3 of #291).
+        sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
+        return 1
     if args.format == "yaml":
-        if not result.eligibility.eligible:
-            # A recipe on stdout reads as usable; in HOLD only the eligibility is printed (P3-5).
-            sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
-            return 1
         sys.stdout.write(result.melange_recipe_yaml or "")
     elif args.format == "lock-json":
         sys.stdout.write(result.release_lock.to_canonical_bytes().decode("utf-8"))
     else:
         sys.stdout.write(result.provenance_report.to_canonical_bytes().decode("utf-8"))
-    return 0 if result.eligibility.eligible else 1
+    return 0
 
 
 if __name__ == "__main__":
