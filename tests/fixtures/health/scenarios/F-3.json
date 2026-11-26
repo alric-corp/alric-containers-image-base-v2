@@ -93,6 +93,9 @@
      }
     ]
    },
+   "go1-27": {
+    "value": []
+   },
    "java21": {
     "value": []
    },
@@ -105,6 +108,9 @@
    "nodejs24": {
     "value": []
    },
+   "nodejs26": {
+    "value": []
+   },
    "python3-13": {
     "value": [
      {
@@ -113,17 +119,17 @@
       "digests": [
        [
         "python3-13",
-        "sha256:000000000000000000000000000000000000000000000000000000000000271e"
+        "sha256:0000000000000000000000000000000000000000000000000000000000002722"
        ],
        [
         "python3-13-dev",
-        "sha256:000000000000000000000000000000000000000000000000000000000000271f"
+        "sha256:0000000000000000000000000000000000000000000000000000000000002723"
        ]
       ],
       "environment": "DEV",
       "failed_phase": null,
       "op_id": "op-promote-r200-a1",
-      "record_sha256": "0e1a72ccf8fb45d09d2bf6c700dd6e8db57a369a357a661a709d7a07c3a5c2db",
+      "record_sha256": "f4f0fc9ba7032ccafbca59a3906c6294f34c4cd94329c58e2836301a1eeed204",
       "release": {
        "producer": {
         "owner_id": 10,
@@ -145,17 +151,17 @@
       "digests": [
        [
         "python3-14",
-        "sha256:0000000000000000000000000000000000000000000000000000000000002720"
+        "sha256:0000000000000000000000000000000000000000000000000000000000002724"
        ],
        [
         "python3-14-dev",
-        "sha256:0000000000000000000000000000000000000000000000000000000000002721"
+        "sha256:0000000000000000000000000000000000000000000000000000000000002725"
        ]
       ],
       "environment": "DEV",
       "failed_phase": null,
       "op_id": "op-promote-r200-a1",
-      "record_sha256": "f42a7b67f942633d65dc9c0abd50a32e1e168a69df75a96675ae380a722b0af3",
+      "record_sha256": "b6beffdf446e32f1b61e4e9fa1f4ba1294e6a776e989ecb632636a26c082a4a5",
       "release": {
        "producer": {
         "owner_id": 10,
@@ -168,6 +174,9 @@
       "unit": "python3-14"
      }
     ]
+   },
+   "python3-15": {
+    "value": []
    }
   },
   "policy": null,
@@ -211,6 +220,20 @@
     "value": {
      "artifact": "go1-26-dev",
      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002715",
+     "environment": "DEV"
+    }
+   },
+   "go1-27": {
+    "value": {
+     "artifact": "go1-27",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "go1-27-dev": {
+    "value": {
+     "artifact": "go1-27-dev",
+     "digest": null,
      "environment": "DEV"
     }
    },
@@ -270,31 +293,59 @@
      "environment": "DEV"
     }
    },
+   "nodejs26": {
+    "value": {
+     "artifact": "nodejs26",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "nodejs26-dev": {
+    "value": {
+     "artifact": "nodejs26-dev",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
    "python3-13": {
     "value": {
      "artifact": "python3-13",
-     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002722",
      "environment": "DEV"
     }
    },
    "python3-13-dev": {
     "value": {
      "artifact": "python3-13-dev",
-     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271f",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002723",
      "environment": "DEV"
     }
    },
    "python3-14": {
     "value": {
      "artifact": "python3-14",
-     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002724",
      "environment": "DEV"
     }
    },
    "python3-14-dev": {
     "value": {
      "artifact": "python3-14-dev",
-     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002725",
+     "environment": "DEV"
+    }
+   },
+   "python3-15": {
+    "value": {
+     "artifact": "python3-15",
+     "digest": null,
+     "environment": "DEV"
+    }
+   },
+   "python3-15-dev": {
+    "value": {
+     "artifact": "python3-15-dev",
+     "digest": null,
      "environment": "DEV"
     }
    }
@@ -360,6 +411,12 @@
      }
     }
    },
+   "go1-27": {
+    "value": null
+   },
+   "go1-27-dev": {
+    "value": null
+   },
    "java21": {
     "value": null
    },
@@ -384,6 +441,12 @@
    "nodejs24-dev": {
     "value": null
    },
+   "nodejs26": {
+    "value": null
+   },
+   "nodejs26-dev": {
+    "value": null
+   },
    "python3-13": {
     "value": {
      "artifact": "python3-13",
@@ -395,7 +458,7 @@
       },
       "release_id": "r100-a1"
      },
-     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271e",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002722",
      "environment": "DEV",
      "hold": null,
      "watermark": {
@@ -419,7 +482,7 @@
       },
       "release_id": "r100-a1"
      },
-     "digest": "sha256:000000000000000000000000000000000000000000000000000000000000271f",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002723",
      "environment": "DEV",
      "hold": null,
      "watermark": {
@@ -443,7 +506,7 @@
       },
       "release_id": "r100-a1"
      },
-     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002720",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002724",
      "environment": "DEV",
      "hold": null,
      "watermark": {
@@ -467,7 +530,7 @@
       },
       "release_id": "r100-a1"
      },
-     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002721",
+     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000002725",
      "environment": "DEV",
      "hold": null,
      "watermark": {
@@ -479,18 +542,27 @@
       "release_id": "r100-a1"
      }
     }
+   },
+   "python3-15": {
+    "value": null
+   },
+   "python3-15-dev": {
+    "value": null
    }
   },
   "units": [
    "dotnet10",
    "go1-25",
    "go1-26",
+   "go1-27",
    "java21",
    "java25",
    "nodejs22",
    "nodejs24",
+   "nodejs26",
    "python3-13",
-   "python3-14"
+   "python3-14",
+   "python3-15"
   ]
  },
  "coherent": true,

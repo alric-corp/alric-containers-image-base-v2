@@ -12,7 +12,8 @@ from distroless_factory.catalog.units import (
 )
 
 
-EXPECTED_MEMBERS = (
+# The seven pairs of V1, which keep their place in the catalog.
+V1_PAIRS = (
     ('dotnet10', 'dotnet10-dev'),
     ('go1-25', 'go1-25-dev'),
     ('go1-26', 'go1-26-dev'),
@@ -20,16 +21,30 @@ EXPECTED_MEMBERS = (
     ('java25', 'java25-dev'),
     ('nodejs22', 'nodejs22-dev'),
     ('nodejs24', 'nodejs24-dev'),
+)
+# Twelve units since the owner's D11 (#211): go1-27, nodejs26 and python3-15 enter, each with its -dev.
+EXPECTED_MEMBERS = (
+    ('dotnet10', 'dotnet10-dev'),
+    ('go1-25', 'go1-25-dev'),
+    ('go1-26', 'go1-26-dev'),
+    ('go1-27', 'go1-27-dev'),
+    ('java21', 'java21-dev'),
+    ('java25', 'java25-dev'),
+    ('nodejs22', 'nodejs22-dev'),
+    ('nodejs24', 'nodejs24-dev'),
+    ('nodejs26', 'nodejs26-dev'),
     ('python3-13', 'python3-13-dev'),
     ('python3-14', 'python3-14-dev'),
+    ('python3-15', 'python3-15-dev'),
 )
 EXPECTED_ARTIFACTS = tuple(name for members in EXPECTED_MEMBERS for name in members)
-# The catalog before the owner's decision of 2026-11-10 (point 3, #122): the two Python units had one
-# member. The model still accepts a one-member unit, so OneMemberUnitTests (and the modules that need a
-# real one-member unit, such as tests/unit/lifecycle/test_g2_state_finalization.py) run over this
-# membership, patched into the units module and into every import-time copy of the catalog.
+# The catalog before the owner's decision of 2026-11-10 (point 3, #122): the seven pairs of V1 and the two
+# Python units with one member. The model still accepts a one-member unit, so OneMemberUnitTests (and the
+# modules that need a real one-member unit, such as tests/unit/lifecycle/test_g2_state_finalization.py) run
+# over this membership, patched into the units module and into every import-time copy of the catalog. It is
+# written from V1_PAIRS, not from the catalog of now, so the units D11 added never enter it.
 ONE_MEMBER_CATALOG = tuple(
-    ReleaseUnit(*members) for members in EXPECTED_MEMBERS[:7]) + (ReleaseUnit('python3-13'), ReleaseUnit('python3-14'))
+    ReleaseUnit(*members) for members in V1_PAIRS) + (ReleaseUnit('python3-13'), ReleaseUnit('python3-14'))
 
 
 class _OneMemberCatalog:
@@ -70,23 +85,25 @@ def one_member_catalog():
 
 class CanonicalCatalogTests(unittest.TestCase):
     def test_nine_units_have_exact_membership_identity_and_order(self):
+        # The name keeps the ID of the base; the catalog has twelve units since D11 (#211).
         units = canonical_units()
         self.assertIsInstance(units, tuple)
-        self.assertEqual(len(units), 9)
+        self.assertEqual(len(units), 12)
         self.assertTrue(all(isinstance(unit, ReleaseUnit) for unit in units))
         self.assertEqual(tuple(unit.members for unit in units), EXPECTED_MEMBERS)
         self.assertEqual(tuple(unit.unit_id for unit in units),
                          tuple(members[0] for members in EXPECTED_MEMBERS))
-        self.assertEqual(len({unit.unit_id for unit in units}), 9)
-        self.assertEqual(sum(unit.dev is not None for unit in units), 9)
+        self.assertEqual(len({unit.unit_id for unit in units}), 12)
+        self.assertEqual(sum(unit.dev is not None for unit in units), 12)
         self.assertEqual(sum(unit.dev is None for unit in units), 0)
 
     def test_eighteen_artifacts_have_exact_disjoint_coverage_and_order(self):
+        # The name keeps the ID of the base; the catalog has twenty-four artifacts since D11 (#211).
         artifacts = catalog_artifacts()
         self.assertIsInstance(artifacts, tuple)
         self.assertEqual(artifacts, EXPECTED_ARTIFACTS)
-        self.assertEqual(len(artifacts), 18)
-        self.assertEqual(len(set(artifacts)), 18)
+        self.assertEqual(len(artifacts), 24)
+        self.assertEqual(len(set(artifacts)), 24)
         for name in artifacts:
             with self.subTest(name=name):
                 self.assertEqual(sum(name in unit.members for unit in canonical_units()), 1)
@@ -116,7 +133,7 @@ class CoverageTests(unittest.TestCase):
     def test_missing_artifact_is_rejected(self):
         with self.assertRaises(ValueError) as caught:
             check_coverage(EXPECTED_ARTIFACTS[:-1])
-        self.assertIn("missing=['python3-14-dev']", str(caught.exception))
+        self.assertIn("missing=['python3-15-dev']", str(caught.exception))
         self.assertNotIsInstance(caught.exception, SelectionError)
 
     def test_empty_coverage_reports_every_missing_artifact_sorted(self):
@@ -218,7 +235,7 @@ class InvalidSelectionTests(unittest.TestCase):
 
     def test_names_are_exact_case_sensitive_and_never_trimmed(self):
         for name in ('ruby3', 'Python3-13', 'python3-13 ', ' python3-13',
-                     ' ', 'python3-15-dev', 'python3-13-DEV', 'go1-26-DEV', 'go1-26\x00'):
+                     ' ', 'python3-12-dev', 'python3-13-DEV', 'go1-26-DEV', 'go1-26\x00'):
             with self.subTest(name=name):
                 self.assert_issues([name], [(IssueCode.UNKNOWN_NAME, name)])
 

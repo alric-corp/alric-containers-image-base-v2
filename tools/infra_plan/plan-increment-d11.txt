@@ -1,0 +1,12 @@
+module.image_base_repository["go1-27"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27"].aws_ecr_repository.this
+module.image_base_repository["go1-27-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27-dev"].aws_ecr_repository.this
+module.image_base_repository["nodejs26"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26"].aws_ecr_repository.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_repository.this
+module.image_base_repository["python3-15"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15"].aws_ecr_repository.this
+module.image_base_repository["python3-15-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15-dev"].aws_ecr_repository.this

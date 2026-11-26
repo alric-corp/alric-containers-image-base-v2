@@ -144,15 +144,17 @@ class RecipeGeneratorNode22ContractTests(unittest.TestCase):
         self.assertEqual(contract["template_identity"], trust.templates.template_identity)
 
     @requires_gnupg
-    def test_the_real_tree_generates_but_holds_without_d46_evidence(self) -> None:
+    def test_the_real_tree_generates_but_holds_on_the_d46_regression(self) -> None:
         trust, definition = self.definition(self.real_repo, self.real_commit)
         result = generate_recipe(definition, trust=trust, candidate_root=ROOT)
         self.assertEqual(result.melange_recipe_bytes, RECIPE.read_bytes())  # generated...
         self.assertEqual((result.eligibility.status, result.eligibility.reason_code),
-                         ("HOLD", "D46_EVIDENCE_ABSENT"))  # ...but its use is not authorized
+                         ("HOLD", "CVE_REGRESSION_D46_HOLD"))  # ...but D46 holds its use
         held = {k: v for k, v in result.eligibility.gates.items() if v != "PASS"}
         self.assertEqual(held, {"D46_NON_REGRESSION": "HOLD", "ACQUISITION_PATH": "NOT_OBSERVED",
+                                "TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED",
                                 **{k: v for k, v in held.items() if v == "REQUIRED_DOWNSTREAM"}})
+        self.assertIn("TRUST_BINDING", result.eligibility.downstream_gates_required)
         contract = prepare_mechanical_pr_contract(definition, trust=trust, candidate_root=ROOT)
         self.assertEqual((contract["eligibility"]["status"], contract["artifacts"], contract["release_lock"]),
                          ("HOLD", [], None))
@@ -209,7 +211,7 @@ class RecipeGeneratorNode22ContractTests(unittest.TestCase):
         self.assertEqual(unit["authorized_runtime_dependencies"], [])
         self.assertEqual(unit["approved_evidence"], {
             "assessment_path": "pipeline/release/nodejs22/coverage/assessment.json", "non_regression_path": NON_REGRESSION})
-        self.assertFalse((ROOT / NON_REGRESSION).exists())  # no D46 evidence for nodejs22 yet: HOLD
+        self.assertTrue((ROOT / NON_REGRESSION).is_file())  # the D46 evidence of nodejs22 (#255): it holds
 
 
 if __name__ == "__main__":

@@ -412,7 +412,7 @@ class StateTests(unittest.TestCase):
             (OTHER_OP, GO): (ReconcileClass.NOT_STARTED, ABSENT, None),
             (OTHER_OP, PY): (ReconcileClass.INCOMPLETE, ABSENT, None)})
         reads = [call[1:] for call in world.calls[before:] if call[0] == 'TerminalReceipts.read']
-        self.assertEqual((len(reads), len(set(reads)), {call[2] for call in reads}), (18, 18, {OP, OTHER_OP}))
+        self.assertEqual((len(reads), len(set(reads)), {call[2] for call in reads}), (24, 24, {OP, OTHER_OP}))
 
     def test_the_group_without_an_operation_has_no_receipt_to_speak_of(self):
         # A hold written by V1 names no operation: there is no receipt key to read.
@@ -462,7 +462,7 @@ class UnchangedTests(unittest.TestCase):
                 reads = [call[1:] for call in calls if call[0] == 'TerminalReceipts.read']
                 self.assertEqual(len(reads), len(set(reads)))
                 operations = [group for group in groups if group.op_id is not None]
-                self.assertEqual(len(reads), 9 * len(operations))
+                self.assertEqual(len(reads), 12 * len(operations))
                 for method in ('TerminalReceipts.history', 'TerminalReceipts.evidence'):
                     made = [call[1:] for call in calls if call[0] == method]
                     self.assertEqual(len(made), len(set(made)), method)

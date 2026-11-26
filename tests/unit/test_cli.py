@@ -159,11 +159,11 @@ class IntegratedCatalogTests(unittest.TestCase):
         status, out, err = self.run_domain('units', 'list', '--format', 'json')
         self.assertEqual((status, err), (0, ''))
         units = json.loads(out)['units']
-        self.assertEqual(len(units), 9)
-        self.assertEqual(sum(len(unit['members']) for unit in units), 18)
+        self.assertEqual(len(units), 12)   # twelve units and 24 artifacts since D11 (#211); the name keeps the ID
+        self.assertEqual(sum(len(unit['members']) for unit in units), 24)
         self.assertEqual([unit['unit_id'] for unit in units if unit['dev'] is None], [])
         self.assertEqual([unit['dev'] for unit in units if unit['unit_id'].startswith('python3-')],
-                         ['python3-13-dev', 'python3-14-dev'])
+                         ['python3-13-dev', 'python3-14-dev', 'python3-15-dev'])
 
     def test_validate_accepts_a_pair_and_refuses_half_of_one(self):
         self.assertEqual(self.run_domain('units', 'validate', 'go1-26-dev', 'go1-26')[0], 0)
