@@ -4540,6 +4540,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 self.assertNotIn(unexpected, out.getvalue())
                 if days == 72:
                     self.assertIn('::warning::baseline evidence about to expire, renew it', out.getvalue())
+                    self.assertNotIn('baseline older than', out.getvalue())          # it is not the warning of a record (that one says the record expires)
                 if days == 81:
                     self.assertIn('::notice::structural blocks, no effect: ', out.getvalue())
                     self.assertNotIn('::warning::', out.getvalue())
