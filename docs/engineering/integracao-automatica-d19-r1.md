@@ -108,6 +108,14 @@ Os seis P3 operacionais do corte 1 e os P3 das revisões do corte 2, fechados em
 - **Verificador e política.** `binary` e `truncated` valem só `false`; uma versão com zero à esquerda (`1.2.04`) não é versão; `max_file_bytes` conta bytes, não caracteres; a política não pode deixar de proibir os prefixos do piso (workflows, verificador e executor, matriz de identidades, a própria política, pastas de release, testes).
 - **Workflow.** Os SHAs observados na API são conferidos por `case` e comprimento, não por `grep` de linha (um valor de duas linhas com um SHA bom passava); os passos de guarda são executados nos testes, inclusive o guarda de ref do `verify`.
 
+## Corte 2c: o que mudou depois do 2b (reserva 7192179557, só código)
+
+- **Sem retrocesso de versão no release do Node.** `tests/contracts/test_node_release_no_rollback.py` roda na CI de todo PR, de qualquer autor: as pastas `v<versão>` são versões da linha da unidade (três números, sem zero à esquerda), a receita nomeia a pasta mais nova da linha, e, contra o commit pai, a pasta mais nova já fixada não some, a receita não anda para trás e uma pasta nova é maior que todas as anteriores.
+- **O par apko é um modelo fechado.** `tests/contracts/test_apko_pair_closed_model.py`: cada arquivo do par das unidades de `route_active_units` tem, fora de linhas em branco e de comentários, exatamente as linhas do modelo da variante. Uma chave nova de `environment`, `entrypoint`, `accounts`, `repositories`, um pacote a mais, tag ou âncora falha.
+- **Executor:** um PUT 2xx sem `merged: true` é `MERGE_OUTCOME_UNKNOWN`; `mergeable_state` `unknown` é relido até três vezes antes de `PR_NOT_CLEAN`.
+- **Verificador e consumidor:** os commits são lidos antes da releitura final e o último é o head (`COMMITS_NOT_THE_HEAD`); `route_active_units` que não é lista de textos é `POLICY_INVALID`; o `VERSION` do consumidor é o do verificador, sem zero à esquerda.
+- **Workflow:** os dígitos hexadecimais são escritos por extenso nos três `case`; o passo de busca do `merge` tem teste que o executa.
+
 ## Prova hospedada (D19-R1 §5, do Conductor e do Owner)
 
 Os seis cenários são provados em execução real, depois da revisão e de autorização própria: atualização elegível (PR, CI e merge sem humano), mudança extra (HOLD), hash inválido (HOLD), CI reprovada (HOLD), head ou base alterados (nova validação ou HOLD) e execução repetida (sem PR nem merge duplicado). Os testes deste corte provam a lógica de cada recusa por código; não substituem a prova hospedada.
