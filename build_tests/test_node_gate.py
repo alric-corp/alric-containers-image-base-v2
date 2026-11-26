@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import re
 import json
 from pathlib import Path
 import subprocess
@@ -116,7 +117,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(gate.verdict({'m': rows}, {'result': 'CURRENT'}), 'REJECT')
 
 
-    def scan_fixture(self, root, environment):
+    def scan_fixture(self, root, environment, coverage=None):
         """Drive the scan orchestration with explicit OCI, process and scanner fixtures.
 
         Real identity, ELF path mapping, analysis and verdict code run; Docker and OCI
@@ -162,10 +163,10 @@ class GateTests(unittest.TestCase):
                     patch.object(gate, 'root_files', return_value=root) as read_root, \
                     patch.object(gate, 'load_process', return_value={
                         'version': '22.23.5', 'arch': 'arm64', 'path': '/usr/bin/node',
-                        'sha256': binary_hash}) as process, \
+                        'sha256': binary_hash, **({'versions': {'node': '22.23.5', 'zlib': '1.3.1'}} if coverage else {})}) as process, \
                     patch.object(gate, 'run', side_effect=scanner_fixture), \
                     patch.object(gate, 'analysis', side_effect=lambda *args: original_analysis(*args, now=self.now)):
-                rows = gate.scan_image(folder, 'nodejs22', folder, folder / 'reports', database=database)
+                rows = gate.scan_image(folder, 'nodejs22', folder, folder / 'reports', database=database, coverage=coverage)
             paths = folder / 'reports/arm64/identity-paths.json'
             mapping = json.loads(paths.read_text()) if paths.exists() else None
             return rows, calls, mapping, read_root.call_count, process.call_count
@@ -187,6 +188,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(mapping[gate.sha(root['usr/bin/node']['data'])],
                          ['usr/bin/node', 'opt/hidden/runtime22'])
         self.assertEqual(calls, ['identity-syft'])
+
+    def test_the_scan_gives_the_measured_version_to_the_coverage_subject(self):
+        root = copy.deepcopy(self.root)
+        root['usr/bin/node']['data'] = b'\x7fELFfixture Node executable bytes'
+        with patch.object(gate, 'coverage_subject', return_value={'result': 'COMPLETE'}) as chosen:
+            rows, *_ = self.scan_fixture(root, ['NODE_OPTIONS=--use-openssl-ca'], coverage={'fixture': True})
+        self.assertEqual(rows[0]['result'], 'PASS_ANALYSIS', rows)
+        self.assertEqual(chosen.call_count, 1)
+        self.assertEqual(chosen.call_args.kwargs, {'version': '22.23.5'})
 
     def test_missing_node_options_is_indeterminate_before_tools_or_process(self):
         root = copy.deepcopy(self.root)
@@ -694,6 +704,32 @@ class CoverageRetentionTests(unittest.TestCase):
                     assessment = gate.coverage_subject(context, binary, arch, subject['inventory'], self.binding(arch))
                     self.assertEqual(assessment['node_sha256'], gate.sha(binary))
 
+    def test_the_label_of_the_subject_must_be_the_version_that_was_measured(self):
+        """P3 of #287 (reservation 7182661425): a label naming another version is evidence of another release."""
+        document, binaries = self.material_zlib_fixture()
+        for subject in document['subjects']:
+            subject['version'] = '22.23.5'
+        context = self.load(document)
+        for arch in ('amd64', 'arm64'):
+            binary = binaries[arch]
+            inventory = context['subjects'][(arch, gate.sha(binary))]['inventory']
+            with self.subTest(architecture=arch):
+                gate.coverage_subject(context, binary, arch, inventory, self.binding(arch), version='22.23.5')
+                for measured in ('22.23.6', '22.23.4', '23.23.5'):
+                    with self.assertRaises(ValueError) as caught:
+                        gate.coverage_subject(context, binary, arch, inventory, self.binding(arch), version=measured)
+                    self.assertIn('rótulo', str(caught.exception))
+                gate.coverage_subject(context, binary, arch, inventory, self.binding(arch))  # no version given: as before
+
+    def test_a_subject_without_a_label_is_not_judged_by_it(self):
+        document, binaries = self.material_zlib_fixture()
+        for subject in document['subjects']:
+            subject.pop('version', None)
+        context = self.load(document)
+        binary = binaries['amd64']
+        inventory = context['subjects'][('amd64', gate.sha(binary))]['inventory']
+        gate.coverage_subject(context, binary, 'amd64', inventory, self.binding('amd64'), version='22.23.6')
+
     def test_the_fixture_gives_every_subject_its_own_executable_hash(self):
         document, binaries = self.material_zlib_fixture()
         hashes = [(s['architecture'], s['node_sha256']) for s in document['subjects']]
@@ -750,6 +786,153 @@ class CoverageRetentionTests(unittest.TestCase):
         self.assertEqual(context['sha256'], gate.sha(original))
         self.assertEqual(context['document'], self.document)
         self.assertNotIn('approved', context['document'])
+
+
+class ReleaseFromTheRecipeTests(unittest.TestCase):
+    """Reservation 7182661425: the release the gate checks is the one the recipe names, never a literal version."""
+    RECIPE = ROOT / 'pipeline/melange/image-base-nodejs-22.yaml'
+    # The live version comes from the recipe of the checkout, so a legitimate update of the version does not break
+    # these tests; the version after it is the one a simulated update moves to.
+    LIVE = re.search(r'^  version: "([0-9.]+)"', RECIPE.read_text(encoding='utf-8'), re.M).group(1)
+    NEXT = '.'.join(LIVE.split('.')[:2] + [str(int(LIVE.split('.')[2]) + 1)])
+
+    def tree(self, tmp, version=None, folders=None, pins_version=None, recipe=None):
+        """A copy of the layout: ``melange/`` recipe, ``release/nodejs22/v<version>/PINS`` for each folder."""
+        tmp = Path(tmp)
+        (tmp / 'scripts').mkdir(exist_ok=True)
+        (tmp / 'melange').mkdir(exist_ok=True)
+        version = version or self.NEXT
+        folders = folders if folders is not None else (self.LIVE, self.NEXT)
+        text = self.RECIPE.read_text(encoding='utf-8')
+        if recipe is None:
+            recipe = text.replace(f'  version: "{self.LIVE}"', f'  version: "{version}"', 1)
+        (tmp / 'melange/image-base-nodejs-22.yaml').write_text(recipe, encoding='utf-8')
+        real_pins = (gate.RELEASE / f'v{self.LIVE}/PINS').read_text(encoding='utf-8')
+        for folder in folders:
+            target = tmp / 'release/nodejs22' / f'v{folder}'
+            target.mkdir(parents=True)
+            (target / 'PINS').write_text(real_pins.replace(self.LIVE, pins_version or folder), encoding='utf-8')
+        return tmp
+
+    def select(self, root):
+        return gate.selected_release(root / 'melange/image-base-nodejs-22.yaml', root / 'release/nodejs22')
+
+    def test_the_real_recipe_selects_its_real_release(self):
+        selected, version = gate.selected_release(self.RECIPE, gate.RELEASE)
+        self.assertEqual((selected, version), (gate.RELEASE / f'v{self.LIVE}', self.LIVE))
+
+    def test_a_legitimate_update_selects_the_folder_of_the_new_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp)
+            selected, version = self.select(root)
+            self.assertEqual((selected, version), (root / f'release/nodejs22/v{self.NEXT}', self.NEXT))
+            self.assertEqual(gate.pins(selected)[0], self.NEXT)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.select(self.tree(tmp, version=self.LIVE))[1], self.LIVE)
+
+    def test_an_absent_or_linked_folder_fails_closed_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, folders=(self.LIVE,))
+            with self.assertRaises(ValueError) as caught:
+                self.select(root)
+            self.assertIn(f'v{self.NEXT}', str(caught.exception))
+            self.assertIn('não existe', str(caught.exception))
+            elsewhere = root / 'elsewhere'
+            elsewhere.mkdir()
+            (elsewhere / 'PINS').write_text((root / f'release/nodejs22/v{self.LIVE}/PINS').read_text().replace(self.LIVE, self.NEXT))
+            (root / f'release/nodejs22/v{self.NEXT}').symlink_to(elsewhere)
+            with self.assertRaises(ValueError) as linked:
+                self.select(root)
+            self.assertIn('link', str(linked.exception))
+
+    def test_a_folder_whose_pins_name_another_version_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, folders=(self.NEXT,), pins_version=self.LIVE)
+            with self.assertRaises(ValueError) as caught:
+                self.select(root)
+            self.assertIn('PINS', str(caught.exception))
+
+    def test_a_recipe_without_one_plain_package_version_fails_closed(self):
+        text = self.RECIPE.read_text(encoding='utf-8')
+        plain = f'  version: "{self.LIVE}"\n'
+        cases = {
+            'no version': text.replace(plain, '', 1),
+            'two versions': text.replace(plain, plain + f'  version: "{self.NEXT}"\n', 1),
+            'version in a nested key only': text.replace(plain, '', 1).replace('pipeline:', f'pipeline:\n    version: "{self.LIVE}"', 1),
+            'a version that is not a version': text.replace(f'"{self.LIVE}"', '"latest"', 1),
+            'a path in the version': text.replace(f'"{self.LIVE}"', f'"../{self.LIVE}"', 1),
+        }
+        for label, recipe in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    self.select(self.tree(tmp, recipe=recipe))
+
+    def test_the_reader_of_the_recipe_version(self):
+        text = self.RECIPE.read_text(encoding='utf-8')
+        plain = f'  version: "{self.LIVE}"\n'
+        accepted = {
+            'unquoted': plain.replace('"', ''),
+            'a trailing comment': plain.rstrip('\n') + '  # the version\n',
+        }
+        for label, line in accepted.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = self.tree(tmp, recipe=text.replace(plain, line, 1))
+                self.assertEqual(self.select(root)[1], self.LIVE)
+        refused = {
+            'a version of another top-level key only': text.replace(plain, '', 1).replace('package:', 'other:\n  version: "1.2.3"\npackage:', 1),
+            'a version of a key after the package': text.replace(plain, '', 1).rstrip('\n') + '\nother:\n  version: "' + self.LIVE + '"\n',
+            'a tab before the key': text.replace(plain, plain.replace('  ', '\t', 1), 1),
+            'a version under the package indented deeper': text.replace(plain, '  x:\n    version: "' + self.LIVE + '"\n', 1),
+            'a four-part version': text.replace(f'"{self.LIVE}"', f'"{self.LIVE}.1"', 1),
+        }
+        for label, recipe in refused.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    self.select(self.tree(tmp, recipe=recipe))
+
+    def test_the_whole_update_recipe_folder_pins_and_a_subject_labelled_with_the_old_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp)
+            code, calls, decision = self.run_main(root)
+            self.assertEqual((code, decision['result']), (0, 'PASS_BUILD'), decision)
+            selected, version = self.select(root)
+            self.assertEqual((selected.name, version), (f'v{self.NEXT}', self.NEXT))
+        binary = b'fixture executable'
+        subject = {'version': self.LIVE, 'inventory': {}, 'components': []}
+        context = {'subjects': {('arm64', gate.sha(binary)): subject}}
+        with self.assertRaises(ValueError) as caught:
+            gate.coverage_subject(context, binary, 'arm64', {}, {}, version=self.NEXT)
+        self.assertIn('rótulo', str(caught.exception))
+
+    def run_main(self, root, operation='build'):
+        calls = []
+        members, out = root / 'members', root / 'reports'
+        members.write_text('nodejs22\nnodejs22-dev\n')
+        with patch.object(gate, 'HERE', root / 'scripts'), patch.object(gate, 'RELEASE', root / 'release/nodejs22'), \
+                patch.object(gate, 'run', side_effect=lambda args, *_a, **_k: calls.append([str(x) for x in args]) or b''), \
+                patch.dict('os.environ', {'MELANGE_IMAGE': 'melange:test'}), \
+                patch.object(sys, 'argv', ['node_gate.py', operation, '--members', str(members), '--reports', str(out)]), \
+                patch('sys.stdout', new=io.StringIO()):
+            code = gate.main()
+        return code, calls, json.loads((out / 'decision.json').read_text())
+
+    def test_the_build_checks_the_signature_and_the_pins_of_the_version_of_the_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp)
+            code, calls, decision = self.run_main(root)
+            self.assertEqual((code, decision['result']), (0, 'PASS_BUILD'), decision)
+            release = str(root / 'release/nodejs22')
+            self.assertEqual(calls[0][1:3], [release + '/verify-release.sh', release + f'/v{self.NEXT}'])
+            self.assertEqual(calls[1][1:4], [release + '/check-recipe-pins.sh', str(root / 'melange/image-base-nodejs-22.yaml'),
+                                             release + f'/v{self.NEXT}'])
+            self.assertFalse(any(f'v{self.LIVE}' in part for call in calls for part in call))
+
+    def test_the_build_fails_closed_before_any_check_when_the_folder_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, folders=(self.LIVE,))
+            code, calls, decision = self.run_main(root)
+            self.assertEqual((code, decision['result'], calls), (1, 'INDETERMINATE', []))
+            self.assertIn('não existe', decision['reason'])
 
 
 if __name__ == '__main__': unittest.main()
