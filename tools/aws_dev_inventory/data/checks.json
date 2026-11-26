@@ -36,7 +36,7 @@
       "blocking": true,
       "origin": "account-inventory",
       "verification": "repositórios ECR em us-east-1",
-      "expected": "nenhum dos 17 nomes da V2; os demais, registrados"
+      "expected": "nenhum dos 25 nomes da V2; os demais, registrados"
     },
     {
       "id": "I-03-absent",
@@ -307,8 +307,8 @@
       "section": "§9.3",
       "blocking": true,
       "origin": "terraform-dev",
-      "verification": "17 repositórios",
-      "expected": "os 17 na lista; em cada um: registryId <conta-dev>, IMMUTABLE_WITH_EXCLUSION, exclusão [{WILDCARD, stable}], scanOnPush true, AES256 sem kmsKey"
+      "verification": "25 repositórios",
+      "expected": "os 25 na lista; em cada um: registryId <conta-dev>, IMMUTABLE_WITH_EXCLUSION, exclusão [{WILDCARD, stable}], scanOnPush true, AES256 sem kmsKey"
     },
     {
       "id": "R-02-absent",

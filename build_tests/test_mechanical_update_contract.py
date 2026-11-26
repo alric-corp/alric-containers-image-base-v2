@@ -4,11 +4,16 @@ Não roda o gerador: monta, neste arquivo, um contrato que segue o esquema docum
 ``docs/engineering/gerador-deterministico-receitas.md`` (#257, ``4299a684``) e muta um campo por caso. A
 comparação usa só ``artifacts[].sha256`` e ``release_lock``, nunca ``provenance_sha256``.
 """
+import base64
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,7 +44,7 @@ def contract(unit='nodejs24', version=VERSION):
             'template_identity': 'templates-1', 'trust_commit': TRUST, 'unit': unit, 'upstream_version': version,
             'lock_sha256': h('lock'), 'pins_text': pins}
     gates = {**{g: 'PASS' for g in contract_mod.PASS_GATES}, **{g: 'DECLARED' for g in contract_mod.DECLARED_GATES},
-             **{g: 'REQUIRED_DOWNSTREAM' for g in contract_mod.DOWNSTREAM}}
+             **{g: 'REQUIRED_DOWNSTREAM' for g in contract_mod.DOWNSTREAM}, **contract_mod.INFORMATIONAL}
     return {'schema_version': 3, 'contract': 'factory-recipe-generator-d19-v3', 'generator_version': '2.0.0', 'family': 'nodejs',
             'unit': unit, 'upstream_version': version, 'd21_window_independent': True, 'trust_commit': TRUST,
             'trust_binding': 'CALLER_ASSERTED', 'candidate_tree_checked': True,
@@ -80,6 +85,22 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(checked['files'][d + 'SHASUMS256.txt'], h('manifest'))
                 self.assertIsNone(checked['files'][d + 'SHASUMS256.txt.sig'])  # candidate data, no hash in the contract
                 self.assertEqual((checked['unit'], checked['version'], checked['lock_sha256']), (unit, VERSION, h('lock')))
+
+    def test_acquisition_path_is_informational_and_only_not_observed(self):
+        """Coordination decision on #218 (review 2 of #291): ACQUISITION_PATH is informational, never approved."""
+        self.assertEqual(contract_mod.INFORMATIONAL, {'ACQUISITION_PATH': 'NOT_OBSERVED'})
+        self.assertNotIn('ACQUISITION_PATH', contract_mod.PASS_GATES | contract_mod.DOWNSTREAM | contract_mod.DECLARED_GATES)
+        for state in ('RECORDED_BY_COLLECTOR', 'PASS', 'DECLARED', 'REQUIRED_DOWNSTREAM', 'HOLD', 'not_observed', '', None):
+            with self.subTest(state=state):
+                self.case(lambda c, st=state: c['eligibility']['gates'].update(ACQUISITION_PATH=st), 'GATES_INCOHERENT')
+        for verified in (True, 1, None):
+            with self.subTest(verified=verified):
+                self.case(lambda c, v=verified: c['eligibility']['gates_verified'].update(ACQUISITION_PATH=v), 'GATES_INCOHERENT')
+
+    def test_the_informational_gate_never_satisfies_another_gate(self):
+        for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM):
+            with self.subTest(gate=gate):
+                self.case(lambda c, g=gate: c['eligibility']['gates'].update({g: 'NOT_OBSERVED'}), 'GATES_INCOHERENT')
 
     def test_the_evidence_comes_from_the_lock_and_the_generator_gates(self):
         c = contract()
@@ -223,7 +244,7 @@ class ContractTests(unittest.TestCase):
         self.case(lambda c: c['eligibility']['gates_verified'].update(SIGNATURE=False), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates'].update(SCAN='PASS'), 'GATES_INCOHERENT')
         self.case(lambda c: c['eligibility']['gates'].update(EXTRA='PASS'), 'GATES_INCOHERENT')
-        for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM):
+        for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM | set(contract_mod.INFORMATIONAL)):
             with self.subTest(missing=gate):
                 def drop(c, gate=gate):
                     del c['eligibility']['gates'][gate]
@@ -321,15 +342,15 @@ class ContractTests(unittest.TestCase):
 
 
 class RealGeneratorOutputTests(unittest.TestCase):
-    """P2-1 of 7163328180: the fixtures come from the generator module of this repository, not from a hand-written dict.
+    """The fixtures come from the generator of this repository (the v3 generator of #291 and #296 is on the develop).
 
-    The payload is built by ``prepare_mechanical_pr_contract`` itself, from the module's own dataclasses (the lock,
-    the provenance report and the eligibility result); only the result of ``evaluate_release`` is supplied, because
-    a real one needs gpg, a trust commit and D46 evidence. What the generator of the develop emits today is the
-    v2 contract (1.2.0, ``trust_binding``, ``GENERATOR_CODE``, ``apko_config``); this consumer accepts only v3, so
-    it must refuse it, and it must accept the same payload once the documented v2 to v3 change is applied (decision
-    7158208433: name and schema, ``TRUST_ROOT`` and ``GENERATOR_CODE`` DECLARED, ``TRUST_BINDING`` downstream, and
-    generator 2.0.0). When the v3 generator (#291) is integrated, the change below becomes the identity and drops.
+    Two layers. The hermetic one builds the payload with ``prepare_mechanical_pr_contract`` itself from the module's
+    own dataclasses and the real gate sets; only the result of ``evaluate_release`` is supplied, because a real one
+    needs gpg. The gnupg one (``requires_gnupg``: skipped here when gpg is absent, always run in CI) takes the REAL
+    contract of ``prepare_mechanical_pr_contract`` for nodejs24 and nodejs22 from a trust commit made of this
+    checkout, with TEST-ONLY D46 evidence to reach ELIGIBLE, as the generator's own contract tests do. Either way the
+    consumer must accept it, including the informational ``ACQUISITION_PATH`` gate the generator emits as
+    NOT_OBSERVED (``renderer.py``), which a contract derived by hand from v2 did not carry.
     """
 
     def build(self, unit='nodejs24', route_active=False):
@@ -339,27 +360,28 @@ class RealGeneratorOutputTests(unittest.TestCase):
         from pipeline.recipe_generator import cli, models
         major = SPEC['units'][unit]
         recipe, pins = f'recipe {unit}\n', f'pins {unit}\n'
-        pass_gates = {g: 'PASS' for g in models.ELIGIBILITY_GATES}
-        gates = {**pass_gates, **{g: 'REQUIRED_DOWNSTREAM' for g in models.DOWNSTREAM_GATES}}
+        pass_gates = {g: 'PASS' for g in models.ELIGIBILITY_GATES if g not in models.DECLARED_GATES}
+        gates = {**pass_gates, **{g: 'DECLARED' for g in models.DECLARED_GATES}, 'ACQUISITION_PATH': models.GATE_NOT_OBSERVED,
+                 **{g: 'REQUIRED_DOWNSTREAM' for g in models.DOWNSTREAM_GATES}}
         eligibility = models.EligibilityResult(
             eligible=True, status='ELIGIBLE', refused=False, hold_required=False, reason_code='ELIGIBLE', detail='',
-            gates_verified={**{g: True for g in pass_gates}, **{g: False for g in models.DOWNSTREAM_GATES}}, gates=gates,
+            gates_verified={g: g in pass_gates for g in gates}, gates=gates,
             downstream_gates_required=tuple(sorted(models.DOWNSTREAM_GATES)))
         arch = lambda melange, name: {'melange_arch': melange, 'platform': 'linux', 'tarball_name': f'node-{name}.tar.xz',
                                       'download_url': f'https://nodejs.org/dist/{name}', 'tarball_sha256': h('t' + name), 'binary_sha256': h('b' + name)}
         apko = {f'{unit}.yaml': 'apko run\n', f'{unit}-dev.yaml': 'apko dev\n'} if route_active else {}
         lock = models.ReleaseLock(
-            schema_version=2, generator_version=models.GENERATOR_VERSION, family='nodejs', unit=unit, package_name='image-base-nodejs-' + major,
-            upstream_version=VERSION, epoch=0, template_identity='templates-1', trust_commit=TRUST, signer_fingerprint='A' * 40,
-            manifest_sha256=h('manifest'), coverage_assessment_sha256=h('cov'),
+            schema_version=3, generator_version=models.GENERATOR_VERSION, family='nodejs', unit=unit,
+            package_name='image-base-nodejs-' + major, upstream_version=VERSION, epoch=0, template_identity='templates-1',
+            trust_commit=TRUST, signer_fingerprint='A' * 40, manifest_sha256=h('manifest'), coverage_assessment_sha256=h('cov'),
             architectures={'amd64': arch('x86_64', 'amd64'), 'arm64': arch('aarch64', 'arm64')}, melange_yaml_sha256=h(recipe),
             apko_yaml_sha256={k: h(v) for k, v in apko.items()}, pins_text=pins, pins_sha256=h(pins), lock_sha256=h('lock'))
         provenance = models.ProvenanceReport(
-            schema_version=2, generator_version=models.GENERATOR_VERSION, family='nodejs', unit=unit, upstream_version=VERSION,
-            origin_identity={}, trust_root={}, template_identity='templates-1', verified_signer='A' * 40, signature_verifier={},
-            manifest_sha256=h('manifest'), signature_receipt_sha256=h('receipt'), coverage_assessment_sha256=h('cov'),
-            architectures_verified=('amd64', 'arm64'), hash_sources={}, acquisition={}, d21_window_independent=True, gates=gates,
-            output_hashes={}, provenance_sha256=h('environment'))
+            schema_version=3, generator_version=models.GENERATOR_VERSION, family='nodejs', unit=unit,
+            upstream_version=VERSION, origin_identity={}, trust_root={}, template_identity='templates-1', verified_signer='A' * 40,
+            signature_verifier={}, manifest_sha256=h('manifest'), signature_receipt_sha256=h('receipt'),
+            coverage_assessment_sha256=h('cov'), architectures_verified=('amd64', 'arm64'), hash_sources={}, acquisition={},
+            d21_window_independent=True, gates=gates, output_hashes={}, provenance_sha256=h('environment'))
         result = models.GenerationResult(eligibility=eligibility, melange_recipe_yaml=recipe, melange_recipe_bytes=recipe.encode(),
                                          yaml_sha256=h(recipe), apko_configs=apko, apko_sha256={k: h(v) for k, v in apko.items()},
                                          release_lock=lock, provenance_report=provenance)
@@ -370,45 +392,105 @@ class RealGeneratorOutputTests(unittest.TestCase):
         payload['trust_commit'] = TRUST  # the real call takes it from a TrustPolicy; the stub trust is not one
         return json.loads(json.dumps(payload))
 
-    def to_v3(self, payload):
-        """The documented v2 to v3 change; it becomes the identity when the generator of #291 is on the develop."""
-        payload = json.loads(json.dumps(payload))
-        payload.update(contract='factory-recipe-generator-d19-v3', schema_version=3, generator_version='2.0.0')
-        payload['release_lock'].update(schema_version=3, generator_version='2.0.0')
-        gates, verified = payload['eligibility']['gates'], payload['eligibility']['gates_verified']
-        for gate in ('TRUST_ROOT', 'GENERATOR_CODE'):
-            gates[gate], verified[gate] = 'DECLARED', False
-        gates['TRUST_BINDING'], verified['TRUST_BINDING'] = 'REQUIRED_DOWNSTREAM', False
-        payload['eligibility']['downstream_gates_required'] = sorted(payload['eligibility']['downstream_gates_required'] + ['TRUST_BINDING'])
-        return payload
+    def accepted(self, payload):
+        return contract_mod.check(contract_mod.parse(json.dumps(payload).encode()), spec=SPEC, trust_commit=payload['trust_commit'])
 
-    def test_the_payload_the_module_emits_today_is_the_v2_contract_and_the_consumer_refuses_it(self):
+    def test_the_payload_the_module_emits_is_the_v3_contract_and_the_consumer_accepts_it(self):
         for unit, active in (('nodejs24', False), ('nodejs22', True)):
             with self.subTest(unit=unit):
                 payload = self.build(unit, active)
                 self.assertEqual((payload['contract'], payload['schema_version'], payload['generator_version']),
-                                 ('factory-recipe-generator-d19-v2', 2, '1.2.0'))
-                self.assertIn('trust_binding', payload)
-                self.assertEqual(set(payload['eligibility']), contract_mod.ELIGIBILITY_KEYS)
-                with self.assertRaises(elig.Hold) as caught:
-                    contract_mod.check(contract_mod.parse(json.dumps(payload).encode()), spec=SPEC, trust_commit=TRUST)
-                self.assertEqual(caught.exception.code, 'CONTRACT_VERSION_NOT_ACCEPTED')
-
-    def test_the_real_shape_with_the_documented_v3_change_is_accepted_with_the_apko_pair_of_an_active_route(self):
-        for unit, active in (('nodejs24', False), ('nodejs22', True)):
-            with self.subTest(unit=unit):
-                payload = self.to_v3(self.build(unit, active))
+                                 ('factory-recipe-generator-d19-v3', 3, '2.0.0'))
                 self.assertEqual(set(payload), contract_mod.TOP_KEYS)
-                self.assertEqual(set(payload['release_lock']) >= contract_mod.LOCK_REQUIRED, True)
-                checked = contract_mod.check(contract_mod.parse(json.dumps(payload).encode()), spec=SPEC, trust_commit=TRUST)
-                self.assertEqual(sorted(checked['apko']) != [], active)
+                self.assertEqual(set(payload['eligibility']), contract_mod.ELIGIBILITY_KEYS)
+                self.assertEqual(payload['eligibility']['gates']['ACQUISITION_PATH'], 'NOT_OBSERVED')
+                self.assertTrue(set(payload['release_lock']) >= contract_mod.LOCK_REQUIRED)
+                checked = self.accepted(payload)
+                self.assertEqual(bool(checked['apko']), active)
                 self.assertEqual(checked['unit'], unit)
 
     def test_the_real_output_also_carries_fields_the_consumer_does_not_read(self):
-        payload = self.to_v3(self.build())
+        payload = self.build()
         self.assertIn('signature_receipt_sha256', payload['provenance_report'])
-        self.assertNotIn('signature_sha256', payload['release_lock'])
-        contract_mod.check(contract_mod.parse(json.dumps(payload).encode()), spec=SPEC, trust_commit=TRUST)
+        self.accepted(payload)
+
+    def test_the_same_real_payload_is_refused_when_the_acquisition_gate_says_anything_else(self):
+        payload = self.build()
+        for state in ('RECORDED_BY_COLLECTOR', 'PASS'):
+            with self.subTest(state=state):
+                changed = json.loads(json.dumps(payload))
+                changed['eligibility']['gates']['ACQUISITION_PATH'] = state
+                with self.assertRaises(elig.Hold) as caught:
+                    self.accepted(changed)
+                self.assertEqual(caught.exception.code, 'GATES_INCOHERENT')
+
+
+HAVE_GNUPG = all(shutil.which(tool) for tool in ('bash', 'gpg', 'gpgv', 'sha256sum'))
+requires_gnupg = unittest.skipUnless(HAVE_GNUPG or os.environ.get('CI') == 'true',
+                                     'GnuPG (gpg and gpgv) is not installed here; CI runs these tests')
+
+
+def _trust_commit(tmp, unit, extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update({'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+                'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'})
+    for top in ('pipeline/recipe_generator', f'pipeline/release/{unit}'):
+        for path in sorted((ROOT / top).rglob('*')):
+            if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc':
+                target = tmp / path.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(path.read_bytes())
+                shutil.copymode(path, target)
+    for rel, data in extra.items():
+        (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp / rel).write_bytes(data)
+    for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '--no-gpg-sign', '-m', 'trust']):
+        subprocess.run(['git', '-C', str(tmp), *args], env=env, check=True, capture_output=True)
+    commit = subprocess.run(['git', '-C', str(tmp), 'rev-parse', 'HEAD'], env=env, check=True, capture_output=True, text=True).stdout.strip()
+    return commit
+
+
+def _test_only_d46(unit, version, package_version):
+    binaries = {}
+    pins = ROOT / 'pipeline' / 'release' / unit / f'v{version}' / 'PINS'
+    for line in pins.read_text(encoding='utf-8').splitlines():
+        fields = line.split()
+        if fields and fields[0] == 'binary':
+            binaries[{'x86_64': 'amd64', 'aarch64': 'arm64'}[fields[1]]] = fields[2]
+    apk = {arch: {'checksum': 'Q1' + base64.b64encode(hashlib.sha1(f'test-{unit}'.encode()).digest()).decode(),
+                  'index_sha256': hashlib.sha256(arch.encode()).hexdigest()} for arch in ('x86_64', 'aarch64')}
+    return (json.dumps({
+        'schema_version': 2, 'unit': unit, 'upstream_version': version, 'subjects': binaries,
+        'algorithm': {'name': 'd46_non_regression', 'version': 'test'},
+        'sources_manifest_sha256': hashlib.sha256(b'test sources manifest').hexdigest(),
+        'baseline': {'packages': [{'name': unit.replace('nodejs', 'nodejs-'), 'version': package_version,
+                                   'origin': unit.replace('nodejs', 'nodejs-'), 'apkindex': apk}],
+                     'fixed_cves': [], 'empty_reason': 'TEST-ONLY: no Wolfi fix is asserted in this fixture'},
+        'candidate_fixed_cves': [], 'unfixed_known_cves': [],
+    }, indent=2, sort_keys=True) + '\n').encode()
+
+
+class TheRealContractOfTheGeneratorIsAccepted(unittest.TestCase):
+    """The contract the generator CLI emits for the two Node units, from a trust commit made of this checkout."""
+
+    @requires_gnupg
+    def test_nodejs24_and_nodejs22(self):
+        sys.path.insert(0, str(ROOT))
+        from pipeline.recipe_generator import load_trust_policy, prepare_mechanical_pr_contract, resolve_node_release_from_evidence
+        cases = (('nodejs24', '24.22.3', '24.22.3-r2', False), ('nodejs22', '22.23.5', '22.23.5-r0', True))
+        for unit, version, package_version, active in cases:
+            with self.subTest(unit=unit), tempfile.TemporaryDirectory(prefix='real-contract-') as tmp:
+                repo = Path(tmp)
+                rel = f'pipeline/release/{unit}/coverage/non-regression.json'
+                commit = _trust_commit(repo, unit, {rel: _test_only_d46(unit, version, package_version)})
+                trust = load_trust_policy(git_dir=repo, trust_commit=commit, unit=unit)
+                definition = resolve_node_release_from_evidence(repo_root=repo, trust=trust, unit=unit, version=version, route_active=active)
+                payload = json.loads(json.dumps(prepare_mechanical_pr_contract(definition, trust=trust, candidate_root=repo)))
+                self.assertEqual(payload['contract'], 'factory-recipe-generator-d19-v3')
+                self.assertEqual(payload['eligibility']['gates']['ACQUISITION_PATH'], 'NOT_OBSERVED')
+                checked = contract_mod.check(contract_mod.parse(json.dumps(payload).encode()), spec=SPEC, trust_commit=commit)
+                self.assertEqual((checked['unit'], checked['version']), (unit, version))
+                self.assertEqual(bool(checked['apko']), active)
 
 
 if __name__ == '__main__':

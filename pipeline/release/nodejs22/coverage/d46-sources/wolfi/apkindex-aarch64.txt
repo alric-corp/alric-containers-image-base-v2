@@ -1,0 +1,224 @@
+C:Q1agPkKjJLXAj+M3lu/eYMEOSKIP4=
+P:nodejs-22
+V:22.23.2-r1
+A:aarch64
+S:27553229
+I:78983799
+T:JavaScript runtime built on V8 engine
+L:MIT
+o:nodejs-22
+m:wolfi
+t:1786120252
+c:bfc495051901d6c413b1bb2ed155e7261412d96b
+D:so:ld-linux-aarch64.so.1 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6 so:libcares.so.2 so:libcrypto.so.3 so:libgcc_s.so.1 so:libicui18n.so.78 so:libicuuc.so.78 so:libm.so.6 so:libnghttp2.so.14 so:libssl.so.3 so:libstdc++.so.6 so:libuv.so.1 so:libz.so.1
+p:cmd:node=22.23.2-r1 nodejs=22.23.2-r1
+
+C:Q1zl7MkQAcloiAcvsikhC8EDqec9w=
+P:openssl-3.6-libcrypto
+V:3.6.5-r7
+A:aarch64
+S:2194987
+I:5417826
+T:OpenSSL libcrypto library
+L:Apache-2.0
+o:openssl
+m:wolfi
+t:1795443852
+c:192945801d77f27cb12ab935859bbc68ec51d19c
+D:openssl-4.0-libcrypto openssl-provider-legacy-allowed so:ld-linux-aarch64.so.1 so:libc.so.6
+p:libcrypto3=3.6.5-r7 so-ver:libcrypto.so.3=3.6.5-r7 so:libcrypto.so.3=3
+k:5
+
+C:Q1eGtCPfye/Bknvuaapazsfn+6TkI=
+P:openssl-3.6-libssl
+V:3.6.5-r7
+A:aarch64
+S:504386
+I:1164535
+T:OpenSSL libssl library
+L:Apache-2.0
+o:openssl
+m:wolfi
+t:1795443852
+c:192945801d77f27cb12ab935859bbc68ec51d19c
+D:openssl-3.6-libcrypto=3.6.5-r7 openssl-4.0-libssl so:ld-linux-aarch64.so.1 so:libc.so.6 so:libcrypto.so.3
+p:libssl3=3.6.5-r7 so-ver:libssl.so.3=3.6.5-r7 so:libssl.so.3=3
+k:5
+
+C:Q1xsqc7PMrIo4Ax/LEKUWoPaHKkzk=
+P:openssl-4.0-libcrypto
+V:4.0.3-r8
+A:aarch64
+S:2155859
+I:5301319
+T:OpenSSL libcrypto library
+L:Apache-2.0
+o:openssl-4.0
+m:wolfi
+t:1792447220
+c:53fb2f6751f832fa61ddba06cb8a40dbba5f409f
+D:openssl-provider-legacy-allowed so:ld-linux-aarch64.so.1 so:libbrotlidec.so.1 so:libbrotlienc.so.1 so:libc.so.6
+p:so-ver:libcrypto.so.4=4.0.3-r8 so:libcrypto.so.4=4
+
+C:Q1rI2Y8AG/AEGS8TEy4/LCN6qfsb4=
+P:openssl-4.0-libssl
+V:4.0.3-r8
+A:aarch64
+S:535346
+I:1228458
+T:OpenSSL libssl library
+L:Apache-2.0
+o:openssl-4.0
+m:wolfi
+t:1792447220
+c:53fb2f6751f832fa61ddba06cb8a40dbba5f409f
+D:so:ld-linux-aarch64.so.1 so:libc.so.6 so:libcrypto.so.4
+p:so-ver:libssl.so.4=4.0.3-r8 so:libssl.so.4=4
+
+C:Q1RGmfAK6VCICNjSxFpc2v7loP5G8=
+P:openssl-provider-legacy-allowed
+V:4.1.0-r1
+A:aarch64
+S:383662
+I:945601
+T:Chainguard Legacy Allowed FIPS 140-3 I.G. 2.4.A Provider
+L:Apache-2.0
+o:openssl-provider-legacy-allowed
+m:wolfi
+t:1795443515
+c:15995f0e0351e7b2013113658afb030045e00331
+D:so:ld-linux-aarch64.so.1 so:libc.so.6
+
+C:Q1jXp9xQZD/EaRX6fdBlO+Dz6CFnk=
+P:libicu78
+V:78.3-r4
+A:aarch64
+S:2939540
+I:7878066
+T:International Components for Unicode library (libs)
+L:MIT
+o:icu
+m:wolfi
+t:1790814654
+c:ff86c01e4b57072e6b837d066937eadf19da61e7
+D:icu78-data-full so:ld-linux-aarch64.so.1 so:libc.so.6 so:libgcc_s.so.1 so:libm.so.6 so:libstdc++.so.6
+p:so-ver:libicudata.so.78=78.3-r4 so-ver:libicui18n.so.78=78.3-r4 so-ver:libicuio.so.78=78.3-r4 so-ver:libicuuc.so.78=78.3-r4 so:libicudata.so.78=78 so:libicui18n.so.78=78 so:libicuio.so.78=78 so:libicuuc.so.78=78
+
+C:Q1mDloxDH8Uy9eDSITgLzi44EX5/E=
+P:icu78-data-full
+V:78.3-r4
+A:aarch64
+S:14031257
+I:33151023
+T:Full ICU data
+L:MIT
+o:icu
+m:wolfi
+t:1790814654
+c:ff86c01e4b57072e6b837d066937eadf19da61e7
+
+C:Q11xQxk9sKFQ5dbHLwKw2lOJzCDOs=
+P:libbrotlicommon1
+V:1.2.1-r4
+A:aarch64
+S:87553
+I:235871
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:libc.so.6
+p:so-ver:libbrotlicommon.so.1=1.2.1-r4 so:libbrotlicommon.so.1=1
+
+C:Q1SQX7DYFOD83HLzK2npGUWIvAook=
+P:libbrotlidec1
+V:1.2.1-r4
+A:aarch64
+S:48614
+I:107028
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:ld-linux-aarch64.so.1 so:libbrotlicommon.so.1 so:libc.so.6
+p:so-ver:libbrotlidec.so.1=1.2.1-r4 so:libbrotlidec.so.1=1
+
+C:Q1nACWHzZ/7LFTAoLPtvenAMoG7bw=
+P:libbrotlienc1
+V:1.2.1-r4
+A:aarch64
+S:458099
+I:902204
+T:
+L:MIT
+o:brotli
+m:wolfi
+t:1795052150
+c:aff16b716f3ab2dc7c7ea882138811528974ba2f
+D:so:ld-linux-aarch64.so.1 so:libbrotlicommon.so.1 so:libc.so.6 so:libm.so.6
+p:so-ver:libbrotlienc.so.1=1.2.1-r4 so:libbrotlienc.so.1=1
+
+C:Q1wlegovzrCwKayi/LjEeCO+UmLqc=
+P:c-ares
+V:1.34.9-r1
+A:aarch64
+S:159486
+I:406511
+T:an asynchronous DNS resolution library
+L:MIT
+o:c-ares
+m:wolfi
+t:1795014119
+c:d688b31366eea0a02ede2129296e0b22c213ec8b
+D:so:ld-linux-aarch64.so.1 so:libc.so.6
+p:so-ver:libcares.so.2=1.34.9-r1 so:libcares.so.2=2
+
+C:Q1art4MPRDt9ckOqmKqqG5WHDCws8=
+P:libnghttp2-14
+V:1.71.0-r2
+A:aarch64
+S:119434
+I:266770
+T:nghttp2 client library
+L:MIT
+o:nghttp2
+m:wolfi
+t:1795444095
+c:5803aa2c6610683afc9934a930b86ea380a5e80c
+D:so:ld-linux-aarch64.so.1 so:libc.so.6
+p:so-ver:libnghttp2.so.14=1.71.0-r2 so:libnghttp2.so.14=14
+
+C:Q1Lo8Qvw4+MO8P9ueg57a4Y8/Cx3c=
+P:libuv
+V:1.53.0-r1
+A:aarch64
+S:132958
+I:343166
+T:cross-platform asynchronous I/O library
+L:MIT AND ISC
+o:libuv
+m:wolfi
+t:1794880304
+c:e1148fd209a975d67351fb60a37001fc375b81d7
+D:so:ld-linux-aarch64.so.1 so:libc.so.6
+p:so-ver:libuv.so.1=1.53.0-r1 so:libuv.so.1=1
+
+C:Q1WpQ7drOHLheIjK3ZkGHXioNlrKg=
+P:zlib
+V:1.4-r0
+A:aarch64
+S:72333
+I:177788
+T:a library implementing the zlib compression algorithms
+L:MPL-2.0 AND MIT
+o:zlib
+m:wolfi
+t:1794772799
+c:39dffadc2ebd903e1e9159176da4c86af805b44b
+D:merged-lib so:ld-linux-aarch64.so.1 so:libc.so.6 wolfi-baselayout
+p:so-ver:libz.so.1=1.4-r0 so:libz.so.1=1
+k:100

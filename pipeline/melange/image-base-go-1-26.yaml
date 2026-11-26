@@ -1,0 +1,97 @@
+# Alternative route of go1-26 (D21, #217): the official Go 1.26 toolchain from go.dev, unmodified,
+# in a Factory APK.
+#
+# This is not a Wolfi package, and no image uses it: pipeline/frameworks/go1-26-dev.yaml still lists
+# Wolfi's go-1.26. The recipe stays built and tested so the unit can switch when D21 calls for it.
+#
+# Where the hashes come from: release/go1-26/PINS, read from the official checksum index of go.dev
+# (release/go1-26/README.md says where and how to check it). release/go1-26/check-recipe-pins.sh fails
+# when this recipe and PINS disagree, and the install step below checks bin/go and bin/gofmt again.
+#
+# Paths: the same as Wolfi's go-1.26 (/usr/lib/go with bin, pkg, lib, src and go.env, and the links
+# /usr/bin/go and /usr/bin/gofmt), with the same files removed from src. No patch, no strip: the
+# executables stay identical to the files go.dev published.
+package:
+  name: image-base-go-1-26
+  version: "1.26.11"
+  epoch: 0
+  description: Official Go 1.26 toolchain from go.dev, repackaged unmodified by the Factory. Not a Wolfi package.
+  url: https://go.dev/dl/
+  copyright:
+    - license: BSD-3-Clause
+  # The CPE of Go in the NVD dictionary, the same as Wolfi's go-1.26; melange adds the version.
+  cpe:
+    vendor: golang
+    product: go
+  dependencies:
+    provides:
+      # Wolfi's go-1.NN packages provide the same name, so one image never holds both.
+      - go=${{package.full-version}}
+    # No runtime dependency: Wolfi's go-1.26 1.26.11-r0 declares none.
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  # One tarball per architecture: the official linux-amd64 and linux-arm64 archives.
+  - if: ${{build.arch}} == 'x86_64'
+    uses: fetch
+    with:
+      uri: https://dl.google.com/go/go${{package.version}}.linux-amd64.tar.gz
+      expected-sha256: 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+      purl-name: go
+      purl-version: ${{package.version}}
+
+  - if: ${{build.arch}} == 'aarch64'
+    uses: fetch
+    with:
+      uri: https://dl.google.com/go/go${{package.version}}.linux-arm64.tar.gz
+      expected-sha256: 6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+      purl-name: go
+      purl-version: ${{package.version}}
+
+  - name: Install the toolchain in the paths of Wolfi's go-1.26
+    runs: |
+      set -eu
+      # The installed executables must be, byte for byte, bin/go and bin/gofmt of the checked tarball.
+      case "${{build.arch}}" in
+        x86_64) go_sha=95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d gofmt_sha=cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5 ;;
+        aarch64) go_sha=2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb gofmt_sha=241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05 ;;
+        *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
+      esac
+      for pair in "bin/go ${go_sha}" "bin/gofmt ${gofmt_sha}"; do
+        file="${pair% *}"
+        found="$(sha256sum "${file}" | awk '{print $1}')"
+        [ "${found}" = "${pair#* }" ] || { echo "${file} is not the pinned upstream binary: ${found}" >&2; exit 1; }
+      done
+      [ "$(head -n 1 VERSION)" = "go${{package.version}}" ] || { echo "the tarball is $(head -n 1 VERSION)" >&2; exit 1; }
+
+      root="${{targets.destdir}}/usr/lib/go"
+      mkdir -p "${root}/bin" "${{targets.destdir}}/usr/bin"
+      for tool in go gofmt; do
+        install -m 0755 "bin/${tool}" "${root}/bin/${tool}"
+        ln -s "/usr/lib/go/bin/${tool}" "${{targets.destdir}}/usr/bin/${tool}"
+      done
+      cp -a pkg lib src "${root}/"
+      cp -p go.env "${root}/go.env"
+
+      # The files Wolfi's go-1.26 removes from src, so the image keeps the paths it has today.
+      find "${root}/src" \( -type f -a -name "*_test.go" \) -exec rm -rf {} +
+      find "${root}/src" \( -type d -a -name "testdata" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "*.rc" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "*.bat" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "*.pem" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "go.mod" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "go.sum" \) -exec rm -rf {} +
+      find "${root}/src" \( -type f -a -name "package.json" \) -exec rm -rf {} +
+
+      install -D -m 0644 LICENSE "${{targets.destdir}}/usr/share/licenses/${{package.name}}/LICENSE"
+      install -D -m 0644 PATENTS "${{targets.destdir}}/usr/share/licenses/${{package.name}}/PATENTS"
+      # Left out on purpose, as in Wolfi's go-1.26: api, doc, misc, test and the top-level text files.
+      # No strip step: the executables stay identical to the files go.dev published.

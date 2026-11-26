@@ -33,7 +33,7 @@ from .pins_checker import verify_recipe_pins
 from .renderer import evaluate_release
 from .resolver import load_trust_policy, resolve_node_release_from_evidence
 
-CONTRACT_NAME = "factory-recipe-generator-d19-v2"
+CONTRACT_NAME = "factory-recipe-generator-d19-v3"
 
 
 def _identity(definition: CanonicalReleaseDefinition | dict[str, Any]) -> tuple[str, str, str, bool]:
@@ -68,7 +68,7 @@ def prepare_mechanical_pr_contract(
     result: GenerationResult = evaluate_release(definition, trust=trust, candidate_root=candidate_root)
     family, unit, version, route_active = _identity(definition)
     base: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "contract": CONTRACT_NAME,
         "generator_version": GENERATOR_VERSION,
         "family": family,
@@ -209,13 +209,18 @@ def main(argv: list[str] | None = None) -> int:
     if result.release_lock is None or result.provenance_report is None:
         sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
         return 1
+    if not result.eligibility.eligible:
+        # A recipe, a lock or a provenance report on stdout reads as usable: in HOLD only the eligibility is
+        # printed, whatever the format (P3-5 of #257; lock-json and provenance-json, P3 of #291).
+        sys.stdout.write(canonical_json_bytes(result.eligibility.to_dict()).decode("utf-8"))
+        return 1
     if args.format == "yaml":
         sys.stdout.write(result.melange_recipe_yaml or "")
     elif args.format == "lock-json":
         sys.stdout.write(result.release_lock.to_canonical_bytes().decode("utf-8"))
     else:
         sys.stdout.write(result.provenance_report.to_canonical_bytes().decode("utf-8"))
-    return 0 if result.eligibility.eligible else 1
+    return 0
 
 
 if __name__ == "__main__":

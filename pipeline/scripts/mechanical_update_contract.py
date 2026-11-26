@@ -45,6 +45,11 @@ DECLARED_GATES = {'TRUST_ROOT', 'GENERATOR_CODE'}
 # The gates the generator itself verifies (docs of #255, section 3.1). All must be PASS for ELIGIBLE.
 PASS_GATES = {'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 'SIGNATURE', 'CHECKSUMS', 'TEMPLATES',
               'PINS_CHECK', 'D41_EVIDENCE', 'D46_NON_REGRESSION'}
+# Informational, never counted as approved and never satisfying another gate: what a collector observed of the
+# download path. The generator CLI that the verifier runs passes no acquisition records, so the real contract always
+# has it NOT_OBSERVED; RECORDED_BY_COLLECTOR (documented by #296, only reachable with records the CLI cannot supply)
+# is not accepted, and neither is any other state.
+INFORMATIONAL = {'ACQUISITION_PATH': 'NOT_OBSERVED'}
 TRUST_BINDING = 'CALLER_ASSERTED'
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 KINDS_ALLOWED = {'melange_recipe', 'release_pins', 'apko_config'}
@@ -87,10 +92,11 @@ def check(contract, *, spec, trust_commit):
         raise Hold('CONTRACT_INVALID', 'eligibility.hold_required, refused ou detail fora do esquema')
     gates, verified = el['gates'], el['gates_verified']
     if (not isinstance(gates, dict) or not isinstance(verified, dict) or set(gates) != set(verified)
-            or set(gates) != PASS_GATES | DECLARED_GATES | DOWNSTREAM):
+            or set(gates) != PASS_GATES | DECLARED_GATES | DOWNSTREAM | set(INFORMATIONAL)):
         raise Hold('GATES_INCOHERENT', 'os gates do gerador não são o conjunto exato do esquema 3')
     for gate, state in gates.items():
-        expected = 'PASS' if gate in PASS_GATES else 'DECLARED' if gate in DECLARED_GATES else 'REQUIRED_DOWNSTREAM'
+        expected = ('PASS' if gate in PASS_GATES else 'DECLARED' if gate in DECLARED_GATES
+                    else INFORMATIONAL.get(gate, 'REQUIRED_DOWNSTREAM'))
         if state != expected or verified[gate] is not (gate in PASS_GATES):
             raise Hold('GATES_INCOHERENT', f'{gate}: {state}, verificado {verified[gate]!r}; esperado {expected}')
     pending = el['downstream_gates_required']

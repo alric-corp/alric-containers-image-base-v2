@@ -35,6 +35,9 @@ UNITS = {'nodejs24': ('nodejs-24', ['ca-certificates-bundle'])}
 PLATFORMS = (('x86_64', 'x64'), ('aarch64', 'arm64'))
 SCRIPTS = ('check-recipe-pins.sh', 'verify-release.sh', 'derive-binary-hash.sh')
 SOURCE_COMMIT = '481637f813e912c4aa3622d7964ab426c97b8e8d'
+# The units whose release folder, key anchor and coverage evidence do not depend on the version a mechanical update
+# (D19) moves to: nodejs22 has its route active, nodejs24 is ready. UNITS keeps the unit-specific route checks.
+VERSION_AGNOSTIC_UNITS = ('nodejs22', 'nodejs24')
 BASH = shutil.which('bash')
 
 
@@ -543,12 +546,17 @@ class KeyTests(unittest.TestCase):
                 self.assertEqual(files, sorted(['PINNED'] + [row[2] for row in pinned_keys(unit)]))
 
     def test_pinned_names_where_the_keys_come_from(self):
-        for unit in UNITS:
+        """The tag names when the keys were pinned, not the version the PINS has now: a mechanical update does not edit PINNED.
+
+        The identity of the keys stays checked where it matters: the fingerprints of keys/PINNED against the files,
+        and the signature of every manifest against them (SignedManifestTests), neither of which this relaxes.
+        """
+        for unit in VERSION_AGNOSTIC_UNITS:
             with self.subTest(unit=unit):
                 text = (RELEASE / unit / 'keys' / 'PINNED').read_text(encoding='utf-8')
                 self.assertIn(SOURCE_COMMIT, text)
                 self.assertIn('nodejs/release-keys', text)
-                self.assertIn(f'tag v{pins(release(unit))["version"][0]}', text)
+                self.assertRegex(text, r'(?m)\btag v[0-9]+\.[0-9]+\.[0-9]+\b')
 
 
 class CoverageTests(unittest.TestCase):
@@ -561,25 +569,48 @@ class CoverageTests(unittest.TestCase):
         return json.loads((RELEASE / unit / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))
 
     def test_the_document_has_the_schema_of_the_nodejs22_assessment(self):
-        for unit in UNITS:
+        for unit in VERSION_AGNOSTIC_UNITS:
             with self.subTest(unit=unit):
                 document = self.document(unit)
                 self.assertEqual(sorted(document), ['review_basis', 'schema_version', 'scope', 'sources', 'subjects'])
                 self.assertEqual((document['schema_version'], document['scope']), (1, 'official-node-embedded'))
-                self.assertEqual(sorted(p.name for p in (RELEASE / unit / 'coverage').iterdir()), ['assessment.json'])
+                if unit in UNITS:  # the nodejs22 folder also keeps the inputs of its assessment (control, advisories)
+                    self.assertEqual(sorted(p.name for p in (RELEASE / unit / 'coverage').iterdir()),
+                                     ['assessment.json', 'd46-sources', 'non-regression.json'] if unit == 'nodejs24' else ['assessment.json'])
                 for reference in document['review_basis']:
                     self.assertEqual(sorted(reference), ['bytes', 'id', 'scope_note', 'sha256', 'url'])
                     self.assertTrue(reference['url'].startswith('https://'))
                     self.assertRegex(reference['sha256'], r'\A[0-9a-f]{64}\Z')
                     self.assertIs(type(reference['bytes']), int)
 
-    def test_each_subject_is_the_pinned_executable_of_its_architecture(self):
-        for unit in UNITS:
+    def test_each_subject_is_the_exact_executable_of_its_architecture_and_the_recipe_release_has_one(self):
+        """D41 evidence may name a candidate version before its PINS exists (the generator contract orders the evidence
+        first), so the assessment may carry more subjects than the PINS of the recipe. It never carries one without an
+        exact hash: the release the recipe names has an exact subject per architecture, no hash repeats, and a subject
+        that names a version with a PINS in the repository agrees with that PINS. The build gate then uses only the
+        subject whose hash is the executable it measures (build_tests/test_node_gate.py)."""
+        machines = {'amd64': 62, 'arm64': 183}
+        for unit in VERSION_AGNOSTIC_UNITS:
             with self.subTest(unit=unit):
                 subjects = self.document(unit)['subjects']
+                self.assertEqual({s['architecture'] for s in subjects}, set(machines))
+                for subject in subjects:
+                    self.assertEqual(subject['elf_machine'], machines[subject['architecture']])
+                    self.assertRegex(subject['node_sha256'], r'\A[0-9a-f]{64}\Z')
+                keys = [(s['architecture'], s['node_sha256']) for s in subjects]
+                self.assertEqual(len(keys), len(set(keys)))
                 pinned = pins(release(unit))['binary']
-                self.assertEqual([(s['architecture'], s['elf_machine']) for s in subjects], [('amd64', 62), ('arm64', 183)])
-                self.assertEqual([s['node_sha256'] for s in subjects], [pinned['x86_64'], pinned['aarch64']])
+                self.assertIn(('amd64', pinned['x86_64']), keys)
+                self.assertIn(('arm64', pinned['aarch64']), keys)
+                for subject in subjects:
+                    version = subject.get('version')
+                    if version is None:
+                        continue
+                    self.assertRegex(version, r'\A[0-9]+\.[0-9]+\.[0-9]+\Z')
+                    directory = RELEASE / unit / ('v' + version)
+                    if directory.is_dir():
+                        wanted = pins(directory)['binary']['x86_64' if subject['architecture'] == 'amd64' else 'aarch64']
+                        self.assertEqual(subject['node_sha256'], wanted)
 
     def test_every_measured_component_is_assessed_once_and_nothing_else(self):
         for unit in UNITS:
@@ -704,10 +735,12 @@ class AnchorTests(unittest.TestCase):
                 for anchor in ('https://nodejs.org/dist/v<versão>/SHASUMS256.txt',
                                'https://nodejs.org/dist/v<versão>/SHASUMS256.txt.sig', 'nodejs/release-keys',
                                SOURCE_COMMIT, 'Muda só por PR revisado.',
-                               f'v={pins(release(unit))["version"][0]}\n',
+                               'v=',
                                'bash verify-release.sh "v$v" keys',
                                f'bash check-recipe-pins.sh ../../melange/{package(unit)}.yaml "v$v"\n'):
                     self.assertIn(anchor, text)
+                # the version of the example is a version, not necessarily the one the PINS has now
+                self.assertRegex(text, r'(?m)^v=[0-9]+\.[0-9]+\.[0-9]+$')
 
     def test_the_readme_says_what_the_anchor_does_not_cover_and_what_differs(self):
         for unit, (wolfi, _) in UNITS.items():

@@ -1,0 +1,253 @@
+{
+  "126": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2023-44487"
+    ],
+    "overview": "Rapidly creating and cancelling streams (HEADERS frame immediately followed by RST_STREAM) without bound causes denial of service (High)",
+    "patched": "^18.18.2 || ^20.8.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2023-security-releases/",
+    "severity": "high",
+    "vulnerable": "18.x || 20.x"
+  },
+  "156": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-55130"
+    ],
+    "description": "FS Permissions Bypass",
+    "overview": "A flaw in Node.js\u2019s Permissions model allows attackers to bypass `--allow-fs-read` and `--allow-fs-write` restrictions using crafted relative symlink paths. By chaining directories and symlinks, a script granted access only to the current directory can escape the allowed path and read sensitive files. This breaks the expected isolation guarantees and enables arbitrary file read/write, leading to potential system compromise.\nThis vulnerability affects users of the permission model on Node.js v20,  v22,  v24, and v25.",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0 || ^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "high",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "157": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-55131"
+    ],
+    "description": "Timeout-based race conditions make Uint8Array/Buffer.alloc non-zerofilled",
+    "overview": "A flaw in Node.js's buffer allocation logic can expose uninitialized memory when allocations are interrupted, when using the `vm` module with the timeout option. Under specific timing conditions, buffers allocated with `Buffer.alloc` and other `TypedArray` instances like `Uint8Array` may contain leftover data from previous operations, allowing in-process secrets like tokens or passwords to leak or causing data corruption. While exploitation typically requires precise timing or in-process code execution, it can become remotely exploitable when untrusted input influences workload and timeouts, leading to potential confidentiality and integrity impact.",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0 || ^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "high",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "158": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-55132"
+    ],
+    "description": "fs.futimes() Bypasses Read-Only Permission Model",
+    "overview": "A flaw in Node.js's permission model allows a file's access and modification timestamps to be changed via `futimes()` even when the process has only read permissions. Unlike `utimes()`, `futimes()` does not apply the expected write-permission checks, which means file metadata can be modified in read-only directories. This behavior could be used to alter timestamps in ways that obscure activity, reducing the reliability of logs. This vulnerability affects users of the permission model on Node.js v20,  v22,  v24, and v25.",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0 || ^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "low",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "159": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-59464"
+    ],
+    "description": "Memory leak that enables remote Denial of Service against applications processing TLS client certificates",
+    "overview": "A memory leak in Node.js\u2019s OpenSSL integration occurs when converting `X.509` certificate fields to UTF-8 without freeing the allocated buffer. When applications call `socket.getPeerCertificate(true)`, each certificate field leaks memory, allowing remote clients to trigger steady memory growth through repeated TLS connections. Over time this can lead to resource exhaustion and denial of service.",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "medium",
+    "vulnerable": "20.x || 22.x || 24.x"
+  },
+  "160": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-59465"
+    ],
+    "description": "Node.js HTTP/2 server crashes with unhandled error when receiving malformed HEADERS frame",
+    "overview": "A malformed `HTTP/2 HEADERS` frame with oversized, invalid `HPACK` data can cause Node.js to crash by triggering an unhandled `TLSSocket` error `ECONNRESET`. Instead of safely closing the connection, the process crashes, enabling a remote denial of service. This primarily affects applications that do not attach explicit error handlers to secure sockets, for example:\n```\nserver.on('secureConnection', socket => {\n  socket.on('error', err => {\n    console.log(err)\n  })\n})\n```",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0 || ^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "high",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "161": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2025-59466"
+    ],
+    "description": "Uncatchable \"Maximum call stack size exceeded\" error on Node.js via async_hooks leads to process crashes bypassing error handlers",
+    "overview": "We have identified a bug in Node.js error handling where \"Maximum call stack size exceeded\" errors become uncatchable when `async_hooks.createHook()` is enabled. Instead of reaching `process.on('uncaughtException')`, the process terminates, making the crash unrecoverable. Applications that rely on `AsyncLocalStorage` (v22, v20) or `async_hooks.createHook()` (v24, v22, v20) become vulnerable to denial-of-service crashes triggered by deep recursion under specific conditions.",
+    "patched": "^20.20.0 || ^22.22.0 || ^24.13.0 || ^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "medium",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "162": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-21636"
+    ],
+    "description": "Node.js permission model bypass via unchecked Unix Domain Socket connections (UDS)",
+    "overview": "A flaw in Node.js's permission model allows Unix Domain Socket (UDS) connections to bypass network restrictions when `--permission` is enabled. Even without `--allow-net`, attacker-controlled inputs (such as URLs or socketPath options) can connect to arbitrary local sockets via net, tls, or undici/fetch. This breaks the intended security boundary of the permission model and enables access to privileged local services, potentially leading to privilege escalation, data exposure, or local code execution.\n\n* The issue affects users of the Node.js permission model on version v25.\n\nIn the moment of this vulnerability, network permissions (`--allow-net`) are still in the experimental phase.\n",
+    "patched": "^25.3.0",
+    "ref": "https://nodejs.org/en/blog/vulnerability/december-2025-security-releases",
+    "severity": "medium",
+    "vulnerable": "25.x"
+  },
+  "163": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-21637"
+    ],
+    "description": "Incomplete fix for CVE-2026-21637: loadSNI() in _tls_wrap.js lacks try/catch leading to Remote DoS",
+    "overview": "A flaw in Node.js TLS error handling leaves `SNICallback` invocations unprotected against synchronous exceptions, while the equivalent ALPN and PSK callbacks were already addressed in CVE-2026-21637. This represents an incomplete fix of that prior vulnerability.\n\nWhen an `SNICallback` throws synchronously on unexpected input the exception bypasses TLS error handlers and propagates as an uncaught exception, crashing the Node.js process.\n\n* This vulnerability affects all Node.js versions that received the CVE-2026-21637 fix, including **20.x, 22.x, 24.x, and 25.x**, on any TLS server where `SNICallback` may throw on unexpected `servername` input.",
+    "patched": "^20.20.2 || ^22.22.2 || ^24.14.1 || ^25.8.2",
+    "ref": "https://nodejs.org/en/blog/vulnerability/march-2026-security-releases",
+    "severity": "high",
+    "vulnerable": "20.x || 22.x || 24.x || 25.x"
+  },
+  "187": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-56850"
+    ],
+    "description": "HTTPS Agent PFX object-array key collision allows mTLS client identity reuse across different per-request certificates",
+    "overview": "A flaw in Node.js HTTPS Agent connection reuse can cause PFX object-array key collisions, allowing mutual TLS (mTLS) client identities to be reused across requests configured with different client certificates.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.2 || ^24.18.1 || ^26.5.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/july-2026-security-releases",
+    "severity": "medium",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "195": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-105481"
+    ],
+    "description": "Keep-alive socket process a response that was written before the request was sent",
+    "overview": "A flaw in Node.js HTTP Agent connection reuse can cause a client to accept as valid a response that was sent before the client has sent the request. This is an incomplete fix of CVE-2026-48931.\n\nThe guard that destroys idle keep-alive sockets when unexpected data arrives only runs when the event loop polls for I/O. If an unsolicited response has already reached the socket but has not been read yet when the socket is handed to a new request, for example because the event loop was busy with synchronous work, the guard is removed without seeing it and the data is parsed as the response to the new request.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "medium",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "196": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-105482"
+    ],
+    "description": "dns.resolve truncates names containing NUL char",
+    "overview": "A flaw in Node.js DNS resolution allows hostnames containing a NUL byte to be silently truncated by the `dns.resolve*()` functions and `dns.reverse()`. This is an incomplete fix of CVE-2026-48930, which only covered `dns.lookup()` and the `net`/`tls` host options.\n\nBecause the name is passed to c-ares as a C string, resolving `attacker.example\\0.trusted.example` queries `attacker.example` and returns its records without any error. Applications that validate a hostname, for example against a domain allowlist, and then resolve it with `dns.resolve*()` can act on records for a different name than the one they validated.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "high",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "197": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-105483"
+    ],
+    "description": "TLS certificate hostname bypass when the IP is written fullwidth digits",
+    "overview": "A flaw in Node.js TLS hostname verification allows a certificate without a matching IP address SAN to authenticate a connection to an IPv4 address when the host is written with non-ASCII characters, such as fullwidth digits (`\uff11\uff12\uff17.0.0.1`).\n\n`tls.checkServerIdentity()` did not recognize such hosts as IP addresses, even though they normalize and resolve to a regular IPv4 address, and matched them against the certificate DNS names and Common Name instead. A certificate containing `DNS:127.0.0.1` or `DNS:*.0.0.1` could therefore be accepted for an IP endpoint it was not issued for. This is a regression introduced after the fix for CVE-2026-48618.\n\nThis vulnerability affects Node.js **26.x** and **24.x**.",
+    "patched": "^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "high",
+    "vulnerable": "24.x || 26.x"
+  },
+  "198": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-106069"
+    ],
+    "description": "TLS certificate hostname bypass when the host loosely resolves to an IP address",
+    "overview": "A flaw in Node.js TLS hostname verification can cause a server certificate to be validated against a different IP address than the one the client connected to, when the host is a non-canonical IPv4 literal with a leading zero, such as `0127.0.0.1`.\n\n`tls.checkServerIdentity()` normalizes the host following the WHATWG URL rules, which read a leading-zero octet as octal (`0127.0.0.1` becomes `87.0.0.1`), while the connection is made through the operating system resolver, which on some platforms such as macOS reads it as decimal (`127.0.0.1`). A server at the connected address can then be authenticated with a certificate issued for another IP address.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "high",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "201": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-106072"
+    ],
+    "description": "Improper certificate validation for non-canonical IPv4 hostnames allows DNS SANs to authenticate IP endpoints",
+    "overview": "A flaw in Node.js TLS hostname verification allows a certificate with only a DNS SAN to authenticate an IP endpoint when the client connects using a non-canonical IPv4 spelling, such as `0177.0.0.1`, `0x7f.0.0.1`, `2130706433` or `127.1`.\n\n`tls.checkServerIdentity()` did not classify these hosts as IP addresses, but normalized them to their canonical form and matched the result against the certificate DNS names. A certificate containing `DNS:127.0.0.1` and no `IP Address:127.0.0.1` SAN was therefore accepted, while the same certificate is correctly rejected for `127.0.0.1`. Exploitation requires a certificate with a numeric DNS SAN issued by a CA trusted by the client, and a platform resolver that accepts these spellings, such as glibc.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "medium",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "202": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-106073"
+    ],
+    "description": "Permission Model bypass with fs.realpathSync",
+    "overview": "A flaw in Node.js Permission Model filesystem enforcement leaves `fs.realpathSync()` without the required read permission checks. This is an incomplete fix of CVE-2026-21715, which only covered `fs.realpathSync.native()`.\n\nAs a result, code running under `--permission` with restricted `--allow-fs-read` can still use `fs.realpathSync()` to check file existence, resolve symlink targets, and enumerate filesystem paths outside of permitted directories.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "low",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "203": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-106074"
+    ],
+    "description": "crypto.randomUUID() and randomInt() entropy caches are saved into user-land startup snapshots and SEAs, so every process repeats the same values",
+    "overview": "A flaw in Node.js `crypto` causes the internal entropy caches used by `crypto.randomUUID()`, `crypto.randomUUIDv7()`, and `crypto.randomInt()` to be saved into user-land startup snapshots (`--build-snapshot`) and single executable applications built with `useSnapshot`.\n\nIf any of these functions, or an API that relies on them such as `URL.createObjectURL()`, is called while the snapshot is built, every process started from that snapshot returns the same values until the cache is refilled: up to 127 UUIDs and about 1,000 `randomInt()` values. Identifiers expected to be unique can collide across processes, and values issued by one process can be predicted by observing another.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "medium",
+    "vulnerable": "22.x || 24.x || 26.x"
+  },
+  "204": {
+    "affectedEnvironments": [
+      "all"
+    ],
+    "cve": [
+      "CVE-2026-111497"
+    ],
+    "description": "Node.js Brotli decoder out-of-bounds write permits remote code execution",
+    "overview": "A flaw in the Brotli decoder bundled with Node.js allows malformed compressed input to write past the end of an internal decoder buffer.\n\nAn invalid block switch was reported as a temporary need for more input instead of a permanent format error, so the streaming decoder kept appending input bytes to an eight-byte internal buffer. An attacker who can supply Brotli data that an application decompresses with `node:zlib` can corrupt process memory, which can lead to a crash, disclosure of process memory, or remote code execution.\n\nThis vulnerability affects Node.js **26.x**, **24.x**, and **22.x**.",
+    "patched": "^22.23.4 || ^24.22.1 || ^26.12.1",
+    "ref": "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases",
+    "severity": "high",
+    "vulnerable": "22.x || 24.x || 26.x"
+  }
+}

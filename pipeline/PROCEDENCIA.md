@@ -65,6 +65,11 @@ Observações:
   `-dev` de Python: foram escritas para a V2 (#126) pelo padrão das outras `-dev` — a inclusão da variante `run`
   (`distroless/runtime.yaml`), o pacote da linguagem, o `pip` da mesma versão e `busybox`. O SHA-256 delas é o do
   conteúdo no commit desta entrega.
+- `frameworks/go1-27.yaml`, `frameworks/go1-27-dev.yaml`, `frameworks/nodejs26.yaml`, `frameworks/nodejs26-dev.yaml`,
+  `frameworks/python3-15.yaml` e `frameworks/python3-15-dev.yaml` **não vêm da V1**: foram escritas para a V2 (D11, #211)
+  a partir das receitas da mesma família (`go1-26`, `nodejs24` e `python3-14`), trocando só o pacote da linguagem
+  (`go-1.27`, `nodejs-26`, `python-3.15` e `py3.15-pip`) e o nome nos comentários. O SHA-256 delas é o do conteúdo no
+  commit desta entrega.
 
 ## Arquivos autorados para a V2 (não copiados)
 

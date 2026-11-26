@@ -21,9 +21,13 @@ Inputs: a candidate ``CanonicalReleaseDefinition`` (release data and evidence, n
 """
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
+import marshal
 from pathlib import Path
 import re
+import sys
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,6 +38,8 @@ from .models import (
     GATE_DOWNSTREAM,
     GATE_HOLD,
     GATE_NOT_OBSERVED,
+    DECLARED_GATES,
+    GATE_DECLARED,
     GATE_PASS,
     GATE_RECORDED,
     GENERATOR_VERSION,
@@ -55,6 +61,12 @@ _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
+# Placeholders that only name the unit in comments and descriptions: an approved template may leave them out
+# (the Node 22 recipe names neither its unit nor Wolfi's package). Every placeholder that carries a version, a
+# hash, a URL, a dependency, a repository or a key stays mandatory.
+_DESCRIPTIVE_PLACEHOLDERS = frozenset({"unit", "major", "wolfi_package"})
+# Declared bound of the package epoch (P3-4): the recipes use 0; a rebuild of the same version adds one.
+MAX_EPOCH = 99
 _FORBIDDEN_SHELL_CHARS_RE = re.compile(r"[;&|`$\n\r\x00]")
 
 
@@ -171,7 +183,9 @@ def _parse_manifest_checksums(manifest_bytes: bytes) -> dict[str, str]:
     return entries
 
 
-def _render_strict_template(template_text: str, variables: dict[str, str]) -> str:
+def _render_strict_template(
+    template_text: str, variables: dict[str, str], optional: frozenset[str] = frozenset()
+) -> str:
     found_placeholders = set(_PLACEHOLDER_RE.findall(template_text))
     expected_placeholders = set(variables.keys())
     unknown_in_template = found_placeholders - expected_placeholders
@@ -180,7 +194,7 @@ def _render_strict_template(template_text: str, variables: dict[str, str]) -> st
             "TEMPLATE_ERROR",
             f"template references undeclared placeholder(s): {sorted(unknown_in_template)}",
         )
-    unused_variables = expected_placeholders - found_placeholders
+    unused_variables = expected_placeholders - found_placeholders - optional
     if unused_variables:
         raise RecipeGenerationError(
             "TEMPLATE_ERROR",
@@ -409,12 +423,21 @@ def _d41_evidence(
         if isinstance(subject, dict) and isinstance(subject.get("architecture"), str):
             by_arch.setdefault(subject["architecture"], []).append(subject)
     for arch in required_archs:
-        subjects = by_arch.get(arch, [])
+        # D41 by hash (7151443314, 7151527210 §3): the assessment may hold subjects of other versions; exactly one
+        # subject per architecture must be the bin/node of the candidate PINS, and its version, when stated, must
+        # be the candidate's. No subject is accepted without the exact hash.
         expected = definition.architectures[arch].binary_sha256
-        if len(subjects) != 1 or subjects[0].get("node_sha256") != expected:
+        subjects = [s for s in by_arch.get(arch, []) if s.get("node_sha256") == expected]
+        if len(subjects) != 1:
             raise _Hold(
                 "D41_SUBJECT_MISMATCH",
                 f"approved assessment does not have exactly one {arch} subject for bin/node {expected}",
+            )
+        if "version" in subjects[0] and subjects[0]["version"] != definition.upstream_version:
+            raise _Hold(
+                "D41_SUBJECT_MISMATCH",
+                f"the {arch} subject for bin/node {expected} is of version {subjects[0]['version']!r}, "
+                f"not {definition.upstream_version}",
             )
         inventory = subjects[0].get("inventory")
         if not isinstance(inventory, dict) or not inventory:
@@ -491,7 +514,8 @@ def _d46_evidence(
     doc = _closed_json(approved.content, "approved D46 evidence", "D46_EVIDENCE_MALFORMED")
     expected_keys = {"schema_version", "unit", "upstream_version", "subjects", "algorithm",
                      "sources_manifest_sha256", "baseline", "candidate_fixed_cves", "unfixed_known_cves"}
-    if not isinstance(doc, dict) or set(doc) != expected_keys or doc.get("schema_version") != 2:
+    if (not isinstance(doc, dict) or set(doc) != expected_keys or type(doc.get("schema_version")) is not int
+            or doc["schema_version"] != 2):
         raise _Hold("D46_EVIDENCE_MALFORMED", f"D46 evidence (schema 2) must have exactly {sorted(expected_keys)}")
     algorithm = doc["algorithm"]
     if (not isinstance(algorithm, dict) or set(algorithm) != {"name", "version"}
@@ -536,7 +560,56 @@ def _running_code_divergence(trust: TrustPolicy) -> list[str]:
         if "__pycache__" not in path.parts
     }
     trusted = {path: digest for path, digest in trust.package_files if path.endswith(".py")}
-    return sorted(path for path in set(running) | set(trusted) if running.get(path) != trusted.get(path))
+    diverging = {path for path in set(running) | set(trusted) if running.get(path) != trusted.get(path)}
+    # Anything else the import system may load from the package (P3 of #291): sourceless bytecode outside
+    # __pycache__ and extension modules (.so, .abi3.so, .pyd), which win over a .py of the same name.
+    loadable = tuple(s for s in importlib.machinery.all_suffixes() if s != ".py")
+    running_other = {
+        f"{PACKAGE_REPO_DIR}/{path.relative_to(package_dir).as_posix()}": (
+            None if path.is_symlink() or not path.is_file() else sha256_hex(path.read_bytes()))
+        for path in sorted(package_dir.rglob("*"))
+        if "__pycache__" not in path.parts and path.name.endswith(loadable)
+    }
+    trusted_other = {path: digest for path, digest in trust.package_files if path.endswith(loadable)}
+    diverging |= {path for path in set(running_other) | set(trusted_other)
+                  if running_other.get(path) is None or running_other.get(path) != trusted_other.get(path)}
+    diverging |= set(_bytecode_divergence(package_dir))
+    return sorted(diverging)
+
+
+def _bytecode_divergence(package_dir: Path) -> list[str]:
+    """Bytecode the interpreter may load instead of the sources (P3-2): every file under a __pycache__ of the
+    running package must be a .pyc of this interpreter's cache tag whose code equals the compiled source next
+    to it; a .pyc of another tag is never loaded here and is skipped. Anything else is a divergence."""
+    found: list[str] = []
+    tag = sys.implementation.cache_tag
+    for cache in sorted(p for p in package_dir.rglob("__pycache__")):
+        rel_cache = f"{PACKAGE_REPO_DIR}/{cache.relative_to(package_dir).as_posix()}"
+        if cache.is_symlink() or not cache.is_dir():
+            found.append(rel_cache)
+            continue
+        for entry in sorted(cache.iterdir()):
+            rel = f"{rel_cache}/{entry.name}"
+            parts = entry.name.split(".")
+            if entry.is_symlink() or not entry.is_file() or parts[-1] != "pyc" or len(parts) not in (3, 4):
+                found.append(rel)
+                continue
+            if parts[1] != tag:
+                continue
+            source = cache.parent / f"{parts[0]}.py"
+            optimize = {"opt-1": 1, "opt-2": 2}.get(parts[2], 0) if len(parts) == 4 else 0
+            if len(parts) == 4 and parts[2] not in ("opt-1", "opt-2"):
+                found.append(rel)
+                continue
+            try:
+                data = entry.read_bytes()
+                loaded = marshal.loads(data[16:]) if data[:4] == importlib.util.MAGIC_NUMBER else None
+                compiled = compile(source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=optimize)
+            except (OSError, ValueError, EOFError, TypeError, SyntaxError):
+                loaded, compiled = None, False
+            if loaded is None or loaded != compiled:
+                found.append(rel)
+    return found
 
 
 def generate_recipe(
@@ -558,6 +631,10 @@ def generate_recipe(
             "MALFORMED_INPUT",
             f"expected CanonicalReleaseDefinition or dict, got {type(definition).__name__}",
         )
+    if type(definition.epoch) is not int or not 0 <= definition.epoch <= MAX_EPOCH:
+        raise RecipeGenerationError(
+            "MALFORMED_INPUT", f"epoch must be an integer from 0 to {MAX_EPOCH}, got {definition.epoch!r}"
+        )
 
     family_policy, unit_policy = _check_trust_policy(trust)
     if definition.family != trust.family or definition.unit != trust.unit:
@@ -568,14 +645,14 @@ def generate_recipe(
         )
     origins = trust.origins
     gates: dict[str, str] = {name: GATE_DOWNSTREAM for name in DOWNSTREAM_GATES}
-    gates["TRUST_ROOT"] = GATE_PASS
+    gates["TRUST_ROOT"] = GATE_DECLARED
     divergent = _running_code_divergence(trust)
     if divergent:
         gates["GENERATOR_CODE"] = GATE_HOLD
         holds_code = ("GENERATOR_CODE", "GENERATOR_CODE_NOT_FROM_TRUST",
                       f"the running generator differs from the trust commit in {divergent}")
     else:
-        gates["GENERATOR_CODE"] = GATE_PASS
+        gates["GENERATOR_CODE"] = GATE_DECLARED
         holds_code = None
     holds: list[tuple[str, str, str]] = [] if holds_code is None else [holds_code]  # (gate, code, detail)
 
@@ -939,6 +1016,12 @@ def generate_recipe(
     package_name = f"{unit_policy['package_prefix']}-{major}"
     wolfi_package = f"{unit_policy['wolfi_package_prefix']}-{major}"
 
+    if len(deps.runtime) > 1:
+        raise RecipeGenerationError(
+            "TEMPLATE_ERROR",
+            f"the Melange template renders at most one runtime dependency; {definition.unit} authorizes "
+            f"{list(deps.runtime)}",
+        )
     melange_vars = {
         "unit": definition.unit,
         "major": major,
@@ -951,7 +1034,6 @@ def generate_recipe(
         "cpe_vendor": origin.cpe_vendor,
         "cpe_product": origin.cpe_product,
         "provides_entry": deps.provides[0],
-        "runtime_dependency": deps.runtime[0],
         "wolfi_repository": deps.repositories[0],
         "wolfi_keyring": deps.keyring[0],
         "build_package": deps.build_packages[0],
@@ -966,8 +1048,14 @@ def generate_recipe(
         "x86_64_binary_sha256": amd64_art.binary_sha256,
         "aarch64_binary_sha256": arm64_art.binary_sha256,
     }
+    if deps.runtime:
+        # Offered only when the unit authorizes one: a template that names it for a unit without runtime
+        # dependencies fails closed (undeclared placeholder).
+        melange_vars["runtime_dependency"] = deps.runtime[0]
 
-    melange_yaml = _render_strict_template(tmpl.melange_template_content, melange_vars)
+    melange_yaml = _render_strict_template(
+        tmpl.melange_template_content, melange_vars, optional=_DESCRIPTIVE_PLACEHOLDERS
+    )
     melange_bytes = melange_yaml.encode("utf-8")
     melange_sha256 = sha256_hex(melange_bytes)
 
@@ -1023,13 +1111,16 @@ def generate_recipe(
     apko_configs[dev_name] = dev_yaml
     apko_sha256[dev_name] = sha256_hex(dev_yaml)
 
-    # 15. Eligibility from the gates: every eligibility gate must be PASS.
+    # 15. Eligibility from the gates: every eligibility gate must be PASS (DECLARED for DECLARED_GATES).
     missing_gates = [name for name in ELIGIBILITY_GATES if name not in gates]
     if missing_gates:
         raise RecipeGenerationError("INTERNAL_GATE_ERROR", f"gates not evaluated: {missing_gates}")
     hold_order = {name: idx for idx, name in enumerate(ELIGIBILITY_GATES)}
     holds.sort(key=lambda item: hold_order[item[0]])
-    eligible = all(gates[name] == GATE_PASS for name in ELIGIBILITY_GATES) and not holds
+    eligible = not holds and all(
+        gates[name] == GATE_PASS or (name in DECLARED_GATES and gates[name] == GATE_DECLARED)
+        for name in ELIGIBILITY_GATES
+    )
     downstream = tuple(sorted(name for name, state in gates.items() if state == GATE_DOWNSTREAM))
     if eligible:
         eligibility = EligibilityResult(
@@ -1074,7 +1165,7 @@ def generate_recipe(
     }
     pins_sha256 = sha256_hex(pins_text)
     lock_fields: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "generator_version": GENERATOR_VERSION,
         "family": definition.family,
         "unit": definition.unit,
@@ -1122,7 +1213,7 @@ def generate_recipe(
         "tarball_sha256": f"signed manifest SHASUMS256.txt, signer {verified_signer}, verified by GnuPG",
     }
     prov_fields: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "generator_version": GENERATOR_VERSION,
         "family": definition.family,
         "unit": definition.unit,

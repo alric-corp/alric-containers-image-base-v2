@@ -1,0 +1,366 @@
+{
+  "algorithm": {
+    "name": "d46_non_regression",
+    "version": "3"
+  },
+  "baseline": {
+    "empty_reason": null,
+    "fixed_cves": [
+      "CVE-2018-25032",
+      "CVE-2022-37434",
+      "CVE-2023-31124",
+      "CVE-2023-31130",
+      "CVE-2023-31147",
+      "CVE-2023-32067",
+      "CVE-2023-44487",
+      "CVE-2023-45853",
+      "CVE-2024-24806",
+      "CVE-2024-25629",
+      "CVE-2024-28182",
+      "CVE-2025-55130",
+      "CVE-2025-55131",
+      "CVE-2025-55132",
+      "CVE-2025-59464",
+      "CVE-2025-59465",
+      "CVE-2026-105481",
+      "CVE-2026-105482",
+      "CVE-2026-105483",
+      "CVE-2026-106069",
+      "CVE-2026-106072",
+      "CVE-2026-106073",
+      "CVE-2026-106074",
+      "CVE-2026-111497",
+      "CVE-2026-123863",
+      "CVE-2026-14456",
+      "CVE-2026-14457",
+      "CVE-2026-18798",
+      "CVE-2026-21637",
+      "CVE-2026-27171",
+      "CVE-2026-34180",
+      "CVE-2026-34181",
+      "CVE-2026-34182",
+      "CVE-2026-34183",
+      "CVE-2026-35188",
+      "CVE-2026-35189",
+      "CVE-2026-35191",
+      "CVE-2026-42764",
+      "CVE-2026-42765",
+      "CVE-2026-42766",
+      "CVE-2026-42767",
+      "CVE-2026-42768",
+      "CVE-2026-42769",
+      "CVE-2026-42770",
+      "CVE-2026-42771",
+      "CVE-2026-42772",
+      "CVE-2026-45445",
+      "CVE-2026-45446",
+      "CVE-2026-45447",
+      "CVE-2026-54872",
+      "CVE-2026-54873",
+      "CVE-2026-54874",
+      "CVE-2026-54875",
+      "CVE-2026-54876",
+      "CVE-2026-56850",
+      "CVE-2026-58055",
+      "CVE-2026-63072",
+      "CVE-2026-63073",
+      "CVE-2026-63074",
+      "CVE-2026-63075",
+      "CVE-2026-63076",
+      "CVE-2026-72897",
+      "CVE-2026-7383",
+      "CVE-2026-75803",
+      "CVE-2026-75804",
+      "CVE-2026-75805",
+      "CVE-2026-75806",
+      "CVE-2026-77696",
+      "CVE-2026-84782",
+      "CVE-2026-84783",
+      "CVE-2026-84784",
+      "CVE-2026-85091",
+      "CVE-2026-9076"
+    ],
+    "packages": [
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1NnlzIJLs06VDCFKT3tBNV1Rj/tA=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1iU6JcZjHyQtwiwUmZSWvVUhXmeY=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "nodejs-24",
+        "origin": "nodejs-24",
+        "version": "24.22.3-r2"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1xsqc7PMrIo4Ax/LEKUWoPaHKkzk=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1W9piTcgyubhrducJCMM7+qErDxo=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "openssl-4.0-libcrypto",
+        "origin": "openssl-4.0",
+        "version": "4.0.3-r8"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1rI2Y8AG/AEGS8TEy4/LCN6qfsb4=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1arwi4n4L3VZ3S8YJ6P4WwY/7JjY=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "openssl-4.0-libssl",
+        "origin": "openssl-4.0",
+        "version": "4.0.3-r8"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1RGmfAK6VCICNjSxFpc2v7loP5G8=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1MJbi7jyRBoS1VddlE1o/2DO4hEg=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "openssl-provider-legacy-allowed",
+        "origin": "openssl-provider-legacy-allowed",
+        "version": "4.1.0-r1"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1vZOVNEPAIYMZKIPdwZyPS/iCnVQ=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1O/RbRibJa3fV//6UGPrbxMFZKc0=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libicu79",
+        "origin": "icu",
+        "version": "79.1-r2"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1hEbRvon0wG2uq16ARZIom1NbJwU=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1+eppVg4k8eqeQMCEF1kz+BYPb+E=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "icu79-data-full",
+        "origin": "icu",
+        "version": "79.1-r2"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q11xQxk9sKFQ5dbHLwKw2lOJzCDOs=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1COZSrx/FvfYz7P8A5i8Efk+Te4Y=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libbrotlicommon1",
+        "origin": "brotli",
+        "version": "1.2.1-r4"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1SQX7DYFOD83HLzK2npGUWIvAook=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1ytpxBJMhBm3PQEnszbJfHgljQDg=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libbrotlidec1",
+        "origin": "brotli",
+        "version": "1.2.1-r4"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1nACWHzZ/7LFTAoLPtvenAMoG7bw=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1WvMjqhPxtupIzptfF5isxhh/qs8=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libbrotlienc1",
+        "origin": "brotli",
+        "version": "1.2.1-r4"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1wlegovzrCwKayi/LjEeCO+UmLqc=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1JA8EwXvUvFlQvKtv15GQRf3Q6g4=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "c-ares",
+        "origin": "c-ares",
+        "version": "1.34.9-r1"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1art4MPRDt9ckOqmKqqG5WHDCws8=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q14CXaoIv17RGgwgI5duq7zrvtGVo=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libnghttp2-14",
+        "origin": "nghttp2",
+        "version": "1.71.0-r2"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1Lo8Qvw4+MO8P9ueg57a4Y8/Cx3c=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1uFC1+FQX+MCUsuYCxpe6HgJRWHw=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "libuv",
+        "origin": "libuv",
+        "version": "1.53.0-r1"
+      },
+      {
+        "apkindex": {
+          "aarch64": {
+            "checksum": "Q1WpQ7drOHLheIjK3ZkGHXioNlrKg=",
+            "index_sha256": "aaee35bcc01fba3956a147f9c9f3d1c75042551b9e038baa299dab7fa2cafdd0"
+          },
+          "x86_64": {
+            "checksum": "Q1qVwTiCkkizmeQd8KP04a2CqR+38=",
+            "index_sha256": "59cd27f8f3a8d3ed2922259632675a9c23562080bf1fa66d35e5f7cd017cf61f"
+          }
+        },
+        "name": "zlib",
+        "origin": "zlib",
+        "version": "1.4-r0"
+      }
+    ]
+  },
+  "candidate_fixed_cves": [
+    "CVE-2018-25032",
+    "CVE-2022-37434",
+    "CVE-2023-31124",
+    "CVE-2023-31130",
+    "CVE-2023-31147",
+    "CVE-2023-32067",
+    "CVE-2023-44487",
+    "CVE-2024-24806",
+    "CVE-2024-25629",
+    "CVE-2024-28182",
+    "CVE-2025-55130",
+    "CVE-2025-55131",
+    "CVE-2025-55132",
+    "CVE-2025-59464",
+    "CVE-2025-59465",
+    "CVE-2026-105481",
+    "CVE-2026-105482",
+    "CVE-2026-105483",
+    "CVE-2026-106069",
+    "CVE-2026-106072",
+    "CVE-2026-106073",
+    "CVE-2026-106074",
+    "CVE-2026-111497",
+    "CVE-2026-123863",
+    "CVE-2026-14456",
+    "CVE-2026-14457",
+    "CVE-2026-18798",
+    "CVE-2026-21637",
+    "CVE-2026-34180",
+    "CVE-2026-34181",
+    "CVE-2026-34182",
+    "CVE-2026-34183",
+    "CVE-2026-35188",
+    "CVE-2026-35189",
+    "CVE-2026-35191",
+    "CVE-2026-42764",
+    "CVE-2026-42765",
+    "CVE-2026-42766",
+    "CVE-2026-42767",
+    "CVE-2026-42768",
+    "CVE-2026-42769",
+    "CVE-2026-42770",
+    "CVE-2026-42771",
+    "CVE-2026-42772",
+    "CVE-2026-45445",
+    "CVE-2026-45446",
+    "CVE-2026-45447",
+    "CVE-2026-54872",
+    "CVE-2026-54873",
+    "CVE-2026-54874",
+    "CVE-2026-54875",
+    "CVE-2026-54876",
+    "CVE-2026-56850",
+    "CVE-2026-63072",
+    "CVE-2026-63073",
+    "CVE-2026-63074",
+    "CVE-2026-63075",
+    "CVE-2026-63076",
+    "CVE-2026-72897",
+    "CVE-2026-7383",
+    "CVE-2026-75803",
+    "CVE-2026-75804",
+    "CVE-2026-75805",
+    "CVE-2026-75806",
+    "CVE-2026-77696",
+    "CVE-2026-84782",
+    "CVE-2026-84783",
+    "CVE-2026-84784",
+    "CVE-2026-9076"
+  ],
+  "schema_version": 2,
+  "sources_manifest_sha256": "98338460f9c395bb56b31e4842b43e0ba2b74dad11f3147d84f5fd085a45ed3e",
+  "subjects": {
+    "amd64": "a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01",
+    "arm64": "8f9c2a55879e9705cb285b6cdd649d95df642c6720f052cb30f300d2677da99f"
+  },
+  "unfixed_known_cves": [
+    "CVE-2023-45853",
+    "CVE-2026-27171",
+    "CVE-2026-58055",
+    "CVE-2026-85091"
+  ],
+  "unit": "nodejs24",
+  "upstream_version": "24.22.3"
+}

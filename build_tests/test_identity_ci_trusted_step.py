@@ -192,7 +192,7 @@ class StepShape(unittest.TestCase):
         steps = job_steps()
         names = [step_name(step) for step in steps]
         gate = names.index(STEP)
-        self.assertEqual(names[:gate], ['Check out the repository', 'Set up Python ${{ matrix.python-version }}'])
+        self.assertEqual(names[:gate], ['Check out the repository', 'Set up Python 3.15'])
         for step in steps[:gate]:
             text = '\n'.join(step)
             self.assertRegex(text, r'(?m)^        uses: [\w./-]+@[0-9a-f]{40}')
@@ -377,7 +377,6 @@ class TrustedBaseJudges(unittest.TestCase):
         # lives in the same file the PR can edit, and that the step carries no `if` and no `continue-on-error`.
         block = '\n'.join(step_block())
         self.assertNotRegex(block, r'(?m)^\s+(if|continue-on-error):')
-        self.assertIn('ci.yml', Path(__file__).read_text(encoding='utf-8'))
         text = CI.read_text(encoding='utf-8')
         self.assertIn('so a PR can remove it', text.replace('\n      # ', ' '))  # the comment of the step says so
         self.assertIn('does NOT judge', text.replace('\n      # ', ' '))
