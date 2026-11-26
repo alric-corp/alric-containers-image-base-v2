@@ -24,7 +24,7 @@ Modes:
       Offline. Check the sources, recalculate and compare bytes with EVIDENCE. With --originais, also check
       that every cut matches its preserved original and verify the APKINDEX signatures again.
   decisoes SOURCES_DIR REPO_ROOT [--unit U]
-      Offline. Print the decision of every Wolfi fix, with its basis.
+      Offline. Print the decision of every Wolfi fix, with its basis (EXCEPTED for a declared exception).
   frescor SOURCES_DIR CAPTURE_DIR [--unit U]
       Offline. Freshness rule: the evidence holds only while the signed APKINDEX entries (version and C:) and the
       secdb fixes of the closure are the ones it pins. A newer capture with any difference: RESULT STALE, exit 1,
@@ -32,7 +32,7 @@ Modes:
 
 Every mode prints one RESULT line: PASS, FAIL <reason> or STALE.
 
-Decision of each fix the Wolfi side has (secdb version other than "0"), algorithm version 2:
+Decision of each fix the Wolfi side has (secdb version other than "0"), algorithm version 3:
   FIXED_IN_OFFICIAL  every applicable source decides "fixed": the CNA states (CVE 5 semantics, as
                      node_gate.primary_version_proof: matched rules or the default, all equal and none unknown)
                      put the embedded version unaffected; or, for a component the Node security releases
@@ -42,9 +42,15 @@ Decision of each fix the Wolfi side has (secdb version other than "0"), algorith
   REGRESSION         a compiled copy has the pre-fix code, or the CNA states put the embedded version affected,
                      or the Node advisory does not cover the route's version;
   UNDETERMINED       anything else: ambiguous or unknown CNA states, a version that cannot be ordered, a Wolfi
-                     fix newer than the route's version on the same release line, sources that disagree, code
-                     neither before nor after the fix. It never counts as fixed: unfixed_known_cves, HOLD.
-Wolfi entries under version "0" (declared not affected) are not fixes.
+                     fix newer than the route's version on the same release line, sources that disagree, two
+                     entries of the Node index for one CVE, code neither before nor after the fix, or post-fix
+                     code only where it cannot run. It never counts as fixed: unfixed_known_cves, HOLD.
+Release lines (algorithm 3): a component's line is its major, and major.minor for OpenSSL (3.5 and 3.6 are two
+lines). A Wolfi fix newer than the route's on the same line is never fixed (order lock). On another line of the
+same major, only a CNA rule for the embedded line decides "fixed": the embedded version unaffected by a version
+rule, or an affected range of that line ending at or before it; a defaultStatus alone leaves it UNDETERMINED.
+Wolfi entries under version "0" (declared not affected) are not fixes. A declared exception (EXCECOES.json in the
+sources, checked by the tool against the captured CNA record) takes an UNDETERMINED row out of the baseline.
 """
 from __future__ import annotations
 
@@ -65,12 +71,24 @@ import sys
 import tokenize
 from urllib.parse import urlsplit
 
-ALGORITHM = {"name": "d46_non_regression", "version": "2"}
+ALGORITHM = {"name": "d46_non_regression", "version": "3"}
 WOLFI_ARCHES = ("x86_64", "aarch64")
 SUBJECT_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 WOLFI_KEY = "pipeline/melange/keys/wolfi-signing.rsa.pub"
 WOLFI_KEY_RECORD = "pipeline/melange/keys/wolfi-signing-key.json"
-# Policy per unit (structural: changes only by reviewed PR). No release version is written here.
+EXCEPTIONS = "EXCECOES.json"  # declared exceptions, in the sources (MANIFEST), never an official source
+# An embedded component of the official binary: the CNA product names, the process.versions key, and how many
+# leading numbers name one release line of it. OpenSSL keeps separate lines per major.minor (3.5 and 3.6 are
+# different lines, each with its own fixes); the other components are read by the major.
+_OPENSSL = {"products": ("OpenSSL",), "component": "openssl", "line": 2}
+_BROTLI = {"products": ("Brotli",), "component": "brotli", "line": 1}
+_CARES = {"products": ("c-ares",), "component": "ares", "line": 1}
+_LIBUV = {"products": ("libuv",), "component": "uv", "line": 1}
+_NGHTTP2 = {"products": ("nghttp2",), "component": "nghttp2", "line": 1}
+_ICU = {"products": ("ICU", "icu4c"), "component": "icu", "line": 1}
+_ZLIB = {"products": ("zlib",), "component": "zlib", "line": 1}
+# Policy per unit (structural: changes only by reviewed PR). No release version is written here. "embedded" maps
+# each Wolfi origin of the closure that the official binary embeds to its component.
 UNITS = {
     "nodejs24": {
         "release_dir": "pipeline/release/nodejs24",
@@ -83,6 +101,8 @@ UNITS = {
             "libnghttp2-14", "libuv", "zlib",
         ),
         "node_origin": "nodejs-24",
+        "embedded": {"openssl-4.0": _OPENSSL, "brotli": _BROTLI, "c-ares": _CARES, "libuv": _LIBUV,
+                     "nghttp2": _NGHTTP2, "icu": _ICU, "zlib": _ZLIB},
     },
     "nodejs22": {
         "release_dir": "pipeline/release/nodejs22",
@@ -96,18 +116,10 @@ UNITS = {
             "libbrotlicommon1", "libbrotlidec1", "libbrotlienc1", "c-ares", "libnghttp2-14", "libuv", "zlib",
         ),
         "node_origin": "nodejs-22",
+        # Two OpenSSL lines of the Wolfi: "openssl" (openssl-3.6-*) and "openssl-4.0".
+        "embedded": {"openssl": _OPENSSL, "openssl-4.0": _OPENSSL, "brotli": _BROTLI, "c-ares": _CARES,
+                     "libuv": _LIBUV, "nghttp2": _NGHTTP2, "icu": _ICU, "zlib": _ZLIB},
     },
-}
-# Wolfi origin -> (CNA product names, process.versions key of the official binary; None = Node itself).
-EMBEDDED = {
-    "openssl": (("OpenSSL",), "openssl"),  # the 3.x line of Wolfi (openssl-3.6-*), in the nodejs22 closure
-    "openssl-4.0": (("OpenSSL",), "openssl"),
-    "brotli": (("Brotli",), "brotli"),
-    "c-ares": (("c-ares",), "ares"),
-    "libuv": (("libuv",), "uv"),
-    "nghttp2": (("nghttp2",), "nghttp2"),
-    "icu": (("ICU", "icu4c"), "icu"),
-    "zlib": (("zlib",), "zlib"),
 }
 # zlib is embedded twice: decide from the source of the tag. "gyp"/"gyp_target" name the build list of each copy
 # (the GN list of deps/zlib is read through Node's GN-scraper, emulated below and pinned to its source); "linked"
@@ -511,6 +523,8 @@ class Sources:
             if sha256((root / rel).read_bytes()) != digest:
                 raise EvidenceError(f"{rel} differs from MANIFEST")
         self.origins = self.json("ORIGENS.json")
+        if EXCEPTIONS in self.origins.get("files", {}):
+            raise EvidenceError(f"ORIGENS.json names {EXCEPTIONS}, which is a declaration, not a source")
         for rel, origin in self.origins.get("files", {}).items():
             if rel not in listed:
                 raise EvidenceError(f"ORIGENS.json names {rel}, which is not a source")
@@ -523,7 +537,7 @@ class Sources:
                 raise EvidenceError(f"{rel}: no SHA-256 of the original")
             if str(origin.get("cut")).startswith("full") and listed[rel] != origin["original_sha256"]:
                 raise EvidenceError(f"{rel}: a full copy that differs from its original")
-        missing = set(listed) - set(self.origins.get("files", {})) - {"ORIGENS.json"}
+        missing = set(listed) - set(self.origins.get("files", {})) - {"ORIGENS.json", EXCEPTIONS}
         if missing:
             raise EvidenceError(f"sources without an origin: {sorted(missing)}")
 
@@ -677,6 +691,8 @@ def node_patched(entry: dict | None, node_version: str) -> tuple[bool | None, st
     """True when the Node advisory does not reach the route's Node version or its patched range holds it."""
     if entry is None:
         return None, "not in the Node advisories"
+    if "_duplicate" in entry:
+        return None, f"two Node advisories name this CVE ({', '.join(entry['_duplicate'])})"
     observed = num(node_version)
     if observed is None:
         return None, f"Node version {node_version} cannot be ordered"
@@ -936,6 +952,53 @@ def _hunk_sides(patch: str, file_name: str) -> tuple[str, str]:
     return "\n".join(old), "\n".join(new)
 
 
+_JUMPS = ("return", "goto", "break", "continue")
+_DISABLED = (["if", "(", "0", ")"], ["while", "(", "0", ")"], ["if", "(", "false", ")"], ["while", "(", "false", ")"])
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _disabled_header(tokens: list[str], end: int) -> bool:
+    """tokens[:end] ends with 'if (0)' or 'while (0)' (or false), with an optional 'do' after it."""
+    k = end - 1 if end > 0 and tokens[end - 1] == "do" else end
+    return tokens[max(0, k - 4):k] in _DISABLED
+
+
+def _dead(tokens: list[str], start: int) -> bool:
+    """Code at `start` that cannot run: under 'if (0)' / 'while (0)' (directly or by an enclosing block), or after an
+    unconditional return, goto, break or continue of its own block with no label in between. A reading of C by
+    tokens: it can only take a FIXED away, never give one."""
+    opens, depth = [], 0
+    for i in range(start - 1, -1, -1):
+        if tokens[i] == "}":
+            depth += 1
+        elif tokens[i] == "{":
+            if depth:
+                depth -= 1
+            else:
+                opens.append(i)
+    if _disabled_header(tokens, start) or any(_disabled_header(tokens, b) for b in opens):
+        return True
+    if not opens:
+        return False
+    depth, jumped, statement = 0, False, []
+    for i in range(opens[0] + 1, start):
+        tok = tokens[i]
+        if tok in ("{", "}"):
+            depth += 1 if tok == "{" else -1
+            statement = []
+            continue
+        if depth:
+            continue
+        prev = tokens[i - 1]
+        if tok in _JUMPS and prev in (";", "{", "}"):
+            jumped = True
+        elif tok == ":" and (statement[:1] in (["case"], ["default"])
+                             or (len(statement) == 1 and _IDENT_RE.fullmatch(statement[0]))):
+            jumped = False  # a label: other paths may reach what follows
+        statement = [] if tok in (";", ":") else statement + [tok]
+    return jumped
+
+
 def _function_spans(tokens: list[str], name: str) -> list[tuple[int, int]]:
     """(index of '{', index after '}') of every definition of the function (a call or a prototype is not
     followed by '{')."""
@@ -965,8 +1028,9 @@ def _function_bodies(tokens: list[str], name: str) -> list[list[str]]:
 
 def fix_state(src: Sources, version: str, copy: str, cve: str) -> str:
     """FIXED only when the post-fix code is certainly what is built:
-      patch  the post-fix side is present outside any preprocessor conditional and the pre-fix side is absent
-             (both present, or the post-fix side only inside a conditional: UNDETERMINED);
+      patch  the post-fix side is present outside any preprocessor conditional, where it can run, and the pre-fix
+             side is absent (both present, or the post-fix side only inside a conditional or after a jump or
+             under 'if (0)': UNDETERMINED);
       guard  the guard is the first statement of every definition of the function, outside any preprocessor
              conditional (after a return, inside 'if (0)', '#ifdef' or a string it is not the guard)."""
     file_name, how, _ = ZLIB_SOURCE_FIXES[cve]
@@ -976,7 +1040,7 @@ def fix_state(src: Sources, version: str, copy: str, cve: str) -> str:
         new_at, old_at = _positions(tokens, new), _positions(tokens, old)
         if old_at and not new_at:
             return "UNFIXED"
-        if new_at and not old_at and any(not any(conditional[i:i + len(new)]) for i in new_at):
+        if new_at and not old_at and any(not any(conditional[i:i + len(new)]) and not _dead(tokens, i) for i in new_at):
             return "FIXED"
         return "UNDETERMINED"
     spans = _function_spans(tokens, how[1])
@@ -1026,7 +1090,12 @@ def decide(src: Sources, repo: Path, unit: str) -> dict:
     packages = _apkindex_entries(src, policy["closure"])
     secdb = src.json("wolfi/secdb-closure.json")
     aliases = alias_map(src.json(r) for r in src.origins["files"] if r.startswith(("osv/", "ghsa/")))
-    core = {c: {**v, "_id": k} for k, v in src.json("nodejs/security-wg-core.json").items() for c in v.get("cve", [])}
+    core: dict[str, dict] = {}
+    for key, entry in src.json("nodejs/security-wg-core.json").items():
+        for cve in entry.get("cve", []):
+            # Two entries of the Node index for one CVE: neither decides (never "the last one wins").
+            core[cve] = {"_duplicate": sorted([core[cve].get("_id", "?"), key])} if cve in core else {**entry, "_id": key}
+    embedded = policy["embedded"]
     rows, not_affected = [], []
     for origin in sorted({p["origin"] for p in packages.values()}):
         for wolfi_version, ids in sorted(secdb.get(origin, {}).items()):
@@ -1051,23 +1120,118 @@ def decide(src: Sources, repo: Path, unit: str) -> dict:
                     row.update(_decide_zlib(src, version, cve, inventory))
                 elif origin == policy["node_origin"]:
                     row.update(_decide_node(record, core.get(cve), version, wolfi_version))
-                elif origin in EMBEDDED and inventory.get(EMBEDDED[origin][1]) is not None:
-                    row.update(_decide_embedded(record, core.get(cve), version, wolfi_version,
-                                                EMBEDDED[origin][0], inventory[EMBEDDED[origin][1]]))
+                elif origin in embedded and inventory.get(embedded[origin]["component"]) is not None:
+                    component = embedded[origin]
+                    row.update(_decide_embedded(record, core.get(cve), version, wolfi_version, component["products"],
+                                                inventory[component["component"]], component["line"]))
                 else:
                     row.update(decision="UNDETERMINED", basis=f"{origin} is not in the embedded inventory")
                 rows.append(row)
+    _apply_exceptions(src, rows, core, inventory, embedded)
     return {"packages": packages, "subjects": subjects, "release": version, "rows": rows,
             "wolfi_declared_not_affected": not_affected}
 
 
-def _order_lock(wolfi_version: str, embedded: str) -> str | None:
-    """A Wolfi fix that came with an upstream release newer than the route's, on the same release line."""
+EXCEPTION_REASONS = ("cna-rejected", "foreign-product")
+NODE_PRODUCTS = ("node", "Node.js", "nodejs")
+
+
+def _apply_exceptions(src: Sources, rows: list[dict], core: dict, inventory: dict, embedded: dict) -> None:
+    """The declared exceptions of EXCECOES.json (reviewed by PR, bound by MANIFEST). Each names one undetermined
+    row and a reason this tool checks against the captured record, never against the text of the file:
+      cna-rejected     the CNA record of the CVE is REJECTED;
+      foreign-product  the CNA record names products and none is a component of the unit (Node, the embedded
+                       components, the keys of process.versions), and the Node index does not name the CVE.
+    An excepted row leaves the baseline and is listed by decisoes with its reason. An exception that does not hold,
+    names a row twice, or names a row that is not UNDETERMINED (a REGRESSION, a decided row): EvidenceError."""
+    if not src.has(EXCEPTIONS):
+        return
+    doc = src.json(EXCEPTIONS)
+    if not isinstance(doc, dict) or set(doc) != {"schema", "exceptions"} or doc["schema"] != 1 \
+            or not isinstance(doc["exceptions"], list):
+        raise EvidenceError(f"{EXCEPTIONS}: not schema 1 with a list of exceptions")
+    components = {n.lower() for n in NODE_PRODUCTS} | {k.lower() for k in inventory}
+    components |= {name.lower() for c in embedded.values() for name in c["products"]}
+    seen = set()
+    for item in doc["exceptions"]:
+        if not isinstance(item, dict) or set(item) != {"id", "origin", "wolfi_fixed_in", "reason", "note"} \
+                or item["reason"] not in EXCEPTION_REASONS or not all(isinstance(v, str) and v for v in item.values()):
+            raise EvidenceError(f"{EXCEPTIONS}: malformed exception {item!r}")
+        key = (item["origin"], item["wolfi_fixed_in"], item["id"])
+        matches = [r for r in rows if (r["origin"], r["wolfi_fixed_in"], r["id"]) == key]
+        if key in seen or len(matches) != 1:
+            raise EvidenceError(f"{EXCEPTIONS}: {key} names no single row, or twice")
+        seen.add(key)
+        row = matches[0]
+        if row["decision"] != "UNDETERMINED":
+            raise EvidenceError(f"{EXCEPTIONS}: {key} is {row['decision']}; only an undetermined row may be excepted")
+        rel = f"cna/{item['id']}.json"
+        record = src.json(rel) if src.has(rel) else None
+        if record is None:
+            raise EvidenceError(f"{EXCEPTIONS}: {key} has no captured CNA record")
+        state = record.get("cveMetadata", {}).get("state")
+        if item["reason"] == "cna-rejected":
+            holds, why = state == "REJECTED", f"the CNA record is {state}"
+        else:
+            named = {e.get(f) for e in record.get("containers", {}).get("cna", {}).get("affected", [])
+                     for f in ("product", "packageName")} - {None}
+            holds = (state == "PUBLISHED" and bool(named) and all(isinstance(n, str) for n in named)
+                     and not {n.lower() for n in named} & components and item["id"] not in core)
+            why = f"the CNA names {sorted(map(str, named))}, none a component of the unit, and the Node index does not name it"
+        if not holds:
+            raise EvidenceError(f"{EXCEPTIONS}: {key} {item['reason']} does not hold ({why})")
+        row.update(decision="EXCEPTED", basis=f"declared exception {item['reason']}: {why}; "
+                                              f"{rel} sha256 {src.origins['files'][rel]['original_sha256']}")
+
+
+def _line(version: tuple, width: int) -> tuple:
+    return (version + (0,) * width)[:width]
+
+
+def _order_lock(wolfi_version: str, embedded: str, width: int = 1) -> str | None:
+    """A Wolfi fix that came with an upstream release newer than the route's, on the same release line (the first
+    `width` numbers: the major, or major.minor for OpenSSL)."""
     upstream, observed = _upstream(wolfi_version), num(embedded)
     if upstream is None or observed is None:
         return None
-    if upstream[0] == observed[0] and upstream > observed:
+    if _line(upstream, width) == _line(observed, width) and upstream > observed:
         return f"the Wolfi fix ({wolfi_version}) is newer than the route's {embedded}"
+    return None
+
+
+def _other_line(wolfi_version: str, embedded: str, width: int) -> str | None:
+    """A Wolfi fix newer than the route's, on another release line of the same major (OpenSSL 3.6 against 3.5):
+    the order lock of the major held it until algorithm 3."""
+    upstream, observed = _upstream(wolfi_version), num(embedded)
+    if width < 2 or upstream is None or observed is None:
+        return None
+    if upstream[0] == observed[0] and _line(upstream, width) != _line(observed, width) and upstream > observed:
+        return ".".join(map(str, _line(observed, width)))
+    return None
+
+
+def explicit_line_rule(record: dict | None, products: tuple[str, ...], version: str, width: int) -> str | None:
+    """The CNA rule that states the embedded release line: a rule matching the embedded version as unaffected,
+    or an affected range whose upper bound is on that line, at or before the embedded version. None: the CNA is
+    silent about the line (a defaultStatus alone never states it)."""
+    observed = num(version)
+    if record is None or observed is None:
+        return None
+    for entry in record.get("containers", {}).get("cna", {}).get("affected", []):
+        if not {entry.get("product"), entry.get("packageName")} & set(products):
+            continue
+        for rule in entry.get("versions") or []:
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("status") == "unaffected" and _rule_applies(rule, observed, version):
+                return f"{version} unaffected by a version rule"
+            inclusive = "lessThanOrEqual" in rule
+            bound = rule.get("lessThanOrEqual" if inclusive else "lessThan")
+            if rule.get("status") != "affected" or ("lessThan" in rule and inclusive) or num(bound) is None:
+                continue
+            c = compare(observed, bound)
+            if _line(num(bound), width) == _line(observed, width) and c is not None and (c > 0 if inclusive else c >= 0):
+                return f"affected {rule.get('version')} to {'<=' if inclusive else '<'} {bound}"
     return None
 
 
@@ -1077,9 +1241,11 @@ def _decide_node(record, advisory, version: str, wolfi_version: str) -> dict:
     Two sources that disagree, an ambiguous CNA without a vulnerable verdict, or a CNA "affected" that rests
     only on its defaultStatus: UNDETERMINED. A version rule of the CNA or the Node advisory saying vulnerable,
     with no source saying fixed: REGRESSION. One saying fixed and none saying vulnerable: FIXED_IN_OFFICIAL."""
-    cna, cna_basis, kind = cna_state(record, ("node", "Node.js", "nodejs"), version)
+    cna, cna_basis, kind = cna_state(record, NODE_PRODUCTS, version)
     node, node_basis = node_patched(advisory, version)
     basis = f"{cna_basis}; {node_basis}"
+    if advisory is not None and "_duplicate" in advisory:  # the Node index contradicts itself: nothing decides
+        return {"decision": "UNDETERMINED", "basis": basis, "official": version}
     lock = _order_lock(wolfi_version, version)
     verdicts = {v for v in ({True: "vulnerable", False: "fixed"}.get(cna), {False: "vulnerable", True: "fixed"}.get(node)) if v}
     if lock:
@@ -1094,20 +1260,31 @@ def _decide_node(record, advisory, version: str, wolfi_version: str) -> dict:
     return {"decision": decision, "basis": basis, "official": version}
 
 
-def _decide_embedded(record, advisory, node_version: str, wolfi_version: str, products, embedded: str) -> dict:
+def _decide_embedded(record, advisory, node_version: str, wolfi_version: str, products, embedded: str,
+                     width: int = 1) -> dict:
     if advisory is not None:
         # The Node security release shipped the fix for this component: its range decides, not the label.
         node, basis = node_patched(advisory, node_version)
         decision = {True: "FIXED_IN_OFFICIAL", False: "REGRESSION", None: "UNDETERMINED"}[node]
         return {"decision": decision, "basis": f"patched by a Node security release: {basis}", "official": embedded}
     cna, basis, kind = cna_state(record, products, embedded)
-    lock = _order_lock(wolfi_version, embedded)
+    lock = _order_lock(wolfi_version, embedded, width)
     if cna is True and kind == "rule":
         return {"decision": "REGRESSION", "basis": basis, "official": embedded}
     if cna is True or kind == "ambiguous":
         return {"decision": "UNDETERMINED", "basis": basis, "official": embedded}
     if lock:
         return {"decision": "UNDETERMINED", "basis": f"{basis}; {lock}", "official": embedded}
+    line = _other_line(wolfi_version, embedded, width)
+    if line is not None:
+        # Another release line of the component: only a rule of the CNA for the embedded line decides "fixed".
+        stated = explicit_line_rule(record, products, embedded, width) if cna is False else None
+        if stated is None:
+            return {"decision": "UNDETERMINED", "official": embedded,
+                    "basis": f"{basis}; the Wolfi fix ({wolfi_version}) is on another release line and the CNA "
+                             f"states nothing explicit for the {line} line"}
+        return {"decision": "FIXED_IN_OFFICIAL", "official": embedded,
+                "basis": f"{basis}; the Wolfi fix ({wolfi_version}) is on another release line; the {line} line: {stated}"}
     if cna is False:
         return {"decision": "FIXED_IN_OFFICIAL", "basis": basis, "official": embedded}
     upstream, observed = _upstream(wolfi_version), num(embedded)
@@ -1186,7 +1363,7 @@ def _decide_zlib(src: Sources, version: str, cve: str, inventory: dict) -> dict:
 
 def recalcular(src: Sources, repo: Path, unit: str) -> bytes:
     result = decide(src, repo, unit)
-    rows = result["rows"]
+    rows = [r for r in result["rows"] if r["decision"] != "EXCEPTED"]  # a declared exception leaves the baseline
     if any(not _CVE_RE.fullmatch(r["id"]) for r in rows):
         raise EvidenceError("a Wolfi fix has no CVE identifier; the evidence cannot list it")
     fixed = sorted({r["id"] for r in rows})
