@@ -1064,7 +1064,7 @@ class UnitHoldTests(unittest.TestCase):
         ev = evaluation(sim, ('python3-13',), sha=NEW)
         ev.catalog = list(CATALOG)
         ev.decide('python3-13')
-        ev.decide('python3-13')
+        self.assertEqual([ev.predates_reevaluation(OLD) for _ in range(3)], [True, True, True])      # another unit built at that commit asks again
         self.assertEqual(len([call for call in sim.calls if '/compare/' in call[1]]), 1)
         broken = baseline_sim(**{REEVALUATION: None})
         broken.answers.append(('/compare/', (500, None)))
