@@ -202,6 +202,7 @@ facts = _sibling('cycle_facts')
 route = _sibling('route_select')
 necessity = _sibling('cycle_necessity')
 links = _sibling('cycle_origin_links')
+baseline_evidence = _sibling('cycle_baseline')
 plan = _guarded('execution_plan')
 
 SCHEMA = 1
@@ -334,6 +335,8 @@ NOT_VERIFIED = DOES_NOT_PROVE + (
     'that the evidence of a route origin is true: the evaluator checks its form, its binding to the unit, the sha256 of the trust anchors '
     'and the consistency of what the checkout pins for the route (state FORM_AND_LOCAL_LINKS), not the signature of the vendor manifest, '
     'the vendor live, the text of the decisions at their comments or the release in the destination',
+    'that the baseline evidence of a unit (the file of the baselines) is true of the destination, the release record or the SBOM now: '
+    'the evaluator reads the entry from the checkout, checks its form and consistency and has no AWS; a readable cycle record wins',
     'that a route is free of regression against the Wolfi package it replaces (D46): the approval of the origin does not prove it, a '
     'declared origin is not an authorization to produce, and the gates of the build, the approval and the promotion (D41, D46) decide',
     'the catalog at the baseline commit: the members of a unit are the unit and its -dev by construction, so the '
@@ -949,7 +952,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'origins': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'origins': None, 'baselines': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -984,6 +987,8 @@ class Evaluation:
         self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
         self.evidence = None        # {route unit: evidence} of the units that verified, or None while the evidence is not read
         self.evidence_errors = {}   # {route unit: why its evidence did not verify}
+        self._baseline_file = None  # (the baseline evidence of the checkout, the reason it is not readable), read once, or None
+        self.baseline_used = set()  # the units whose baseline is the evidence of the file
         self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
         self.verifiers = verifiers or {}   # the OpenPGP check of the Node manifest, replaceable by a test
         self.journal = necessity.Journal(external.get, clock or (lambda: self.now)) if external is not None else None
@@ -1224,6 +1229,70 @@ class Evaluation:
             return (('OPEN_HOLD' if kind == 'HOLD' else 'COMPLETE'), read, row)
         return ('NONE',)
 
+    def baseline_file(self):
+        """(the baseline evidence of the checkout as ``cycle_baseline.load`` gives it, the reason it is not readable): read once, from
+        the checkout of the commit evaluated, with no request."""
+        if self._baseline_file is None:
+            try:
+                self._baseline_file = (baseline_evidence.load(self.local[0](baseline_evidence.PATH), [name for name, _ in self.catalog],
+                                                              route.factory_packages()), None)
+            except baseline_evidence.Unread as unread:
+                self._baseline_file = (None, str(unread)[:200])
+            except (OSError, ValueError, route.Refused) as error:
+                self._baseline_file = (None, f'the file could not be read ({type(error).__name__})')
+        return self._baseline_file
+
+    def baseline_state(self, unit):
+        """``cycle_state``, and the evidence of the file when the unit has no readable cycle record: ``('EVIDENCE', entry)``.
+
+        A readable COMPLETE record always wins, and an open or running cycle is the state of the unit: the evidence is only the baseline of
+        a unit whose history is empty (``NO_BASELINE``) or whose record is gone (``BASELINE_EXPIRED``). A file or an entry that is not valid is
+        the HOLD ``BASELINE_EVIDENCE_NOT_READ`` of the units that need it, never a baseline; a unit with no entry keeps its own Stop.
+        """
+        try:
+            state = self.cycle_state(unit)
+        except Stop as stop:
+            if stop.code not in ('NO_BASELINE', 'BASELINE_EXPIRED'):
+                raise
+            return self.evidence_state(unit, stop)
+        if state[0] == 'NONE':
+            return self.evidence_state(unit, Stop('NO_BASELINE', reason='no cycle of the unit was ever listed: none COMPLETE, none expired'))
+        return state
+
+    def evidence_state(self, unit, original):
+        loaded, error = self.baseline_file()
+        if error is not None:
+            raise Stop('BASELINE_EVIDENCE_NOT_READ', path=baseline_evidence.PATH, reason=error, instead_of=original.code)
+        if unit in loaded['errors']:
+            raise Stop('BASELINE_EVIDENCE_NOT_READ', path=baseline_evidence.PATH, reason=loaded['errors'][unit], instead_of=original.code)
+        entry = loaded['entries'].get(unit)
+        if entry is None:
+            raise original
+        age = baseline_evidence.age_days(entry, self.now)
+        if age > loaded['max_age_days']:
+            raise Stop('BASELINE_EXPIRED', source='EVIDENCE', release=entry['release'], baseline_age_days=age,
+                       max_age_days=loaded['max_age_days'], reason='the baseline evidence of the unit is older than the age the file declares')
+        self.baseline_used.add(unit)
+        return ('EVIDENCE', entry)
+
+    def _baselines_record(self):
+        """What the evaluation did with the baseline evidence: the file, and the state of each entry (USED, VALID, EXPIRED, INVALID)."""
+        if not self.catalog:
+            return {'path': baseline_evidence.PATH, 'state': 'NOT_EVALUATED'}
+        loaded, error = self.baseline_file()
+        if error is not None:
+            return {'path': baseline_evidence.PATH, 'state': 'NOT_READ', 'reason': error}
+        units = {}
+        for unit, reason in loaded['errors'].items():
+            units[unit] = {'state': 'INVALID', 'reason': reason}
+        for unit, entry in loaded['entries'].items():
+            age = baseline_evidence.age_days(entry, self.now)
+            state = 'EXPIRED' if age > loaded['max_age_days'] else 'USED' if unit in self.baseline_used else 'VALID'
+            units[unit] = {'state': state, 'release': entry['release'], 'age_days': age}
+        return {'path': baseline_evidence.PATH, 'sha256': loaded['sha256'], 'state': 'OK', 'max_age_days': loaded['max_age_days'],
+                'units': dict(sorted(units.items())), 'proves': list(baseline_evidence.PROVES),
+                'does_not_prove': list(baseline_evidence.DOES_NOT_PROVE)}
+
     def _expired_baseline(self, unit, row, stop):
         """The Stop of a unit whose newest readable-or-not cycle record is gone (expired). Only what the listing proves:
 
@@ -1356,7 +1425,16 @@ class Evaluation:
         return self._indexes[arch]
 
     def baseline_sbom(self, unit, members, read):
-        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read)."""
+        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read).
+
+        A baseline that is evidence of the file carries the packages itself (its SBOM was read when the entry was produced), so nothing is
+        downloaded and an artifact that expired changes nothing.
+        """
+        entry = read.get('evidence')
+        if entry is not None:
+            return dict(entry['packages']), {'source': 'EVIDENCE', 'release': entry['release'], 'build_run': entry['build_run'],
+                                             'sha256': entry['sbom']['sha256'], 'packages_sha256': entry['sbom']['packages_sha256'],
+                                             'packages': entry['sbom']['count']}
         def unread(reason, **data):
             return Stop('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
         built = [entry for entry in read['entries'] if entry['stage'] == 'build' and entry.get('run_id') is not None]
@@ -1443,7 +1521,7 @@ class Evaluation:
                            reason=self.evidence_errors.get(unit) or 'the route of the unit has no readable evidence of its approval')
             row['route']['evidence'] = evidence_summary(entry)
         # the cycle of the unit: in flight, open in HOLD, or the last COMPLETE one
-        state = self.cycle_state(unit)
+        state = self.baseline_state(unit)
         if state[0] == 'IN_FLIGHT':
             return self._in_flight(row, state[1])
         if state[0] == 'OPEN_HOLD':
@@ -1454,7 +1532,11 @@ class Evaluation:
                        max_attempts=retry.DEFAULT_LIMITS.max_attempts)
         if state[0] == 'NONE':
             raise Stop('NO_BASELINE', reason='no cycle of the unit was ever listed: none COMPLETE, none expired')
-        read, baseline = state[1], state[2]
+        if state[0] == 'EVIDENCE':
+            entry = state[1]
+            read, baseline = {'build_sha': entry['build_sha'], 'cycle': {'window': None}, 'evidence': entry}, {'id': None, 'created': entry['completed']}
+        else:
+            read, baseline = state[1], state[2]
         row['baseline_age_days'] = self._age_days(baseline['created'])
         row['baseline_aging'] = row['baseline_age_days'] > self.params['max_baseline_age_days']
         # the basis now and at the baseline
@@ -1463,6 +1545,10 @@ class Evaluation:
         row['basis'] = current
         row['baseline'] = {'run_id': baseline['id'], 'window': read['cycle']['window'], 'build_sha': read['build_sha'],
                            'basis': before}
+        if state[0] == 'EVIDENCE':
+            row['baseline'] = {'source': 'EVIDENCE', 'release': entry['release'], 'build_run': entry['build_run'], 'build_sha': entry['build_sha'],
+                               'independent_read': entry['collector_run'], 'release_record_sha256': entry['release_record']['object_sha256'],
+                               'sbom_sha256': entry['sbom']['sha256'], 'basis': before}
         changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
         second, key_basis = None, current
         if not changed:
@@ -1471,7 +1557,7 @@ class Evaluation:
             row['necessity'] = second
             if not second['reasons']:
                 row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES) + list(PROVES_SECOND_SOURCE),
-                           does_not_prove=list(DOES_NOT_PROVE))
+                           does_not_prove=list(DOES_NOT_PROVE) + (list(baseline_evidence.DOES_NOT_PROVE) if state[0] == 'EVIDENCE' else []))
                 return row
             changed = second['reasons']
             key_basis = {**current, 'second_source': facts.fingerprint({
@@ -1548,6 +1634,7 @@ class Evaluation:
                                     data=dict(stop.data)) for name in self._names()]
         if self.deadline is not None and self.deadline.hit:
             self._expired(record, holds)
+        record['baselines'] = self._baselines_record()
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
         decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
             and not getattr(self.reader, 'exceeded', False)

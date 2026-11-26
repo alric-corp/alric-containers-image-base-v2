@@ -2577,7 +2577,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record['record'], 'cycle-schedule-decision')
         self.assertEqual(record['schema_version'], 1)
         self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters',
-                                       'structural_table', 'origins', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger'})
+                                       'structural_table', 'origins', 'baselines', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger'})
         self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
                                                 'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
 
@@ -4034,6 +4034,167 @@ class SecondSourceTests(unittest.TestCase):
         self.assertEqual(sorted(schedule.necessity.HOSTS), ['builds.dotnet.microsoft.com', 'nodejs.org', 'packages.wolfi.dev', 'raw.githubusercontent.com'])
         self.assertEqual(REAL_WOLFI_KEY_PATH, 'pipeline/melange/keys/wolfi-signing.rsa.pub')
         self.assertTrue((ROOT / REAL_WOLFI_KEY_PATH).is_file())
+
+
+def baseline_entry(unit='go1-26', packages=None, run=45000000001, **changes):
+    """A valid entry of the baseline evidence of ``unit``: the Wolfi packages of the fixture index (what the simulated officials know)."""
+    packages = signed.REAL_RUNTIME if packages is None else packages
+    listed = sorted(({'package': name, 'arch': arch, 'version': version} for name, version in packages.items() for arch in signed.ARCHES),
+                    key=lambda item: (item['package'], item['arch']))
+    members = {unit: 'sha256:' + '1' * 64, unit + '-dev': 'sha256:' + '2' * 64}
+    entry = {'unit': unit, 'release': f'r{run}-a1', 'build_run': run, 'build_sha': OLD,
+             'release_record': {'object_sha256': 'b' * 64},
+             'independent_read': {'record': 'independent-promotion-observation-dev', 'collector_run': 'r45000000002-a1',
+                                  'completed_at': stamp(NOW - 3 * 86400), 'members': dict(members), 'stable': dict(members)},
+             'sbom': {'sha256': 'c' * 64, 'packages_sha256': schedule.baseline_evidence.packages_hash(listed), 'packages': listed}}
+    entry.update(changes)
+    return entry
+
+
+def with_baselines(entries=None, raw=None, max_age_days=80):
+    """``local`` of an evaluation: this checkout with the baseline evidence file replaced by ``entries`` (or by the bytes ``raw``;
+    ``raw=False`` is an absent file). The structural table is the one of ``repository_local``."""
+    base = repository_local()[0]
+
+    def read(path):
+        if path == schedule.baseline_evidence.PATH:
+            if raw is False:
+                return None
+            if raw is not None:
+                return raw
+            return json.dumps({'schema_version': 1, 'kind': 'cycle-baselines', 'max_age_days': max_age_days,
+                               'baselines': sorted(entries or [], key=lambda item: item['unit'])}).encode()
+        return base(path)
+    return read, schedule.facts._lister(ROOT)
+
+
+class BaselineEvidenceTests(unittest.TestCase):
+    """The baseline of a unit that has no readable cycle record, from the evidence file (#239, D59 section 7, D60 section 10)."""
+
+    def evaluated(self, entries=None, unit='go1-26', sim=None, source=None, **kwargs):
+        ev = evaluation(sim or Sim(), (unit,), local=with_baselines(entries, **{k: kwargs.pop(k) for k in ('raw', 'max_age_days') if k in kwargs}),
+                        **({'source': source} if source is not None else {}), **kwargs)
+        ev.catalog = list(CATALOG)
+        ev._origins({}, [])
+        return ev, ev.decide(unit)
+
+    def test_a_unit_with_no_cycle_takes_its_baseline_from_the_evidence_and_the_officials_decide(self):
+        ev, row = self.evaluated([baseline_entry()])
+        self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'))
+        self.assertEqual(row['baseline'], {'source': 'EVIDENCE', 'release': 'r45000000001-a1', 'build_run': 45000000001, 'build_sha': OLD,
+                                           'independent_read': 'r45000000002-a1', 'release_record_sha256': 'b' * 64, 'sbom_sha256': 'c' * 64,
+                                           'basis': row['basis']})
+        self.assertEqual(row['baseline_age_days'], 3)
+        sbom = row['necessity']['baseline_sbom']
+        self.assertEqual((sbom['source'], sbom['release'], sbom['packages']), ('EVIDENCE', 'r45000000001-a1', len(signed.REAL_RUNTIME) * 2))
+        self.assertEqual(row['necessity']['wolfi']['checked_packages'], len(signed.REAL_RUNTIME) * 2)
+        zips = [call for call in ev.reader._reader.calls if call[1].endswith('/zip')]
+        self.assertEqual(zips, [])                                    # no artifact of a run was downloaded: nothing that expires is read
+        self.assertTrue(set(schedule.baseline_evidence.DOES_NOT_PROVE) <= set(row['does_not_prove']))
+        self.assertEqual(ev.baseline_used, {'go1-26'})
+
+    def test_a_wolfi_package_newer_than_the_evidence_is_eligible_and_a_changed_basis_does_not_read_the_officials(self):
+        _, row = self.evaluated([baseline_entry()], source=Source(newer={'xz': '5.8.5-r0'}))
+        self.assertEqual((row['decision'], row['reasons'], row['action']), ('ELIGIBLE', ['WOLFI_CHANGED'], 'CYCLE'))
+        self.assertEqual({item['package'] for item in row['necessity']['wolfi']['changed']}, {'xz'})
+        sim = Sim()
+        framework = 'pipeline/frameworks/go1-26.yaml'
+        sim.contents[(OLD, framework)] = (ROOT / framework).read_bytes() + b'# older\n'
+        _, row = self.evaluated([baseline_entry()], sim=sim)
+        self.assertEqual((row['decision'], row['action'], 'SOURCE_CHANGED' in row['reasons']), ('ELIGIBLE', 'CYCLE', True))
+        self.assertEqual(row['necessity']['state'], 'NOT_CONSULTED')
+
+    def test_a_unit_without_an_entry_keeps_NO_BASELINE_and_the_other_units_are_not_touched(self):
+        _, row = self.evaluated([baseline_entry('go1-25')])
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'NO_BASELINE'))
+        self.assertIn('no cycle of the unit was ever listed', row['data']['reason'])
+        _, none = self.evaluated(None)
+        self.assertEqual((none['decision'], none['code']), ('HOLD', 'NO_BASELINE'))
+
+    def test_an_entry_that_is_not_a_baseline_is_a_hold_of_its_unit_and_never_a_no_change_or_an_eligible(self):
+        cases = (('no release record', lambda e: e.pop('release_record')), ('no independent read', lambda e: e.pop('independent_read')),
+                 ('no sbom', lambda e: e.pop('sbom')), ('a tag alone: the stable is another digest',
+                                                         lambda e: e['independent_read']['stable'].update({'go1-26': 'sha256:' + '9' * 64})),
+                 ('the members are not the unit and its dev', lambda e: e['independent_read']['members'].pop('go1-26-dev')),
+                 ('a release of another run', lambda e: e.update(release='r45000000009-a1')),
+                 ('a list of packages that does not hash', lambda e: e['sbom']['packages'][0].update(version='9.9-r0')))
+        for name, change in cases:
+            with self.subTest(name):
+                entry = baseline_entry()
+                change(entry)
+                _, row = self.evaluated([entry], source=Source(newer={'xz': '5.8.5-r0'}))
+                self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EVIDENCE_NOT_READ'))
+                self.assertEqual((row['data']['path'], row['data']['instead_of']), ('pipeline/cycle-baselines.json', 'NO_BASELINE'))
+                self.assertNotIn(row['decision'], ('NO_CHANGE', 'ELIGIBLE'))
+        record = evaluate(Sim(), ('go1-25', 'go1-26'), local=with_baselines([dict(baseline_entry('go1-25'), release='x'), baseline_entry()]))
+        self.assertEqual((unit_of(record, 'go1-25')['code'], unit_of(record, 'go1-26')['decision']), ('BASELINE_EVIDENCE_NOT_READ', 'NO_CHANGE'))
+        self.assertEqual({unit: item['state'] for unit, item in record['baselines']['units'].items()}, {'go1-25': 'INVALID', 'go1-26': 'USED'})
+        self.assertEqual(record['verdict']['decision'], 'HOLD')            # the invalid entry is a red, indeterminate HOLD, not a structural block
+
+    def test_a_file_that_is_absent_or_not_of_the_form_holds_the_units_that_need_it_and_not_the_others(self):
+        for name, kwargs in (('absent', {'raw': False}), ('not JSON', {'raw': b'{'}), ('a repeated key', {'raw': b'{"a": 1, "a": 2}'}),
+                             ('not the schema', {'raw': b'{"schema_version": 2}'}), ('an age out of bounds', {'max_age_days': 500})):
+            with self.subTest(name):
+                _, row = self.evaluated([baseline_entry()], **kwargs)
+                self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EVIDENCE_NOT_READ'))
+                self.assertEqual(row['data']['instead_of'], 'NO_BASELINE')
+                record = evaluate(Sim(), ('python3-13', 'go1-26'), local=with_baselines([baseline_entry()], **kwargs))
+                self.assertEqual((unit_of(record, 'python3-13')['decision'], unit_of(record, 'go1-26')['code']), ('NO_CHANGE', 'BASELINE_EVIDENCE_NOT_READ'))
+                self.assertEqual(record['baselines']['state'], 'NOT_READ')
+
+    def test_an_entry_older_than_the_declared_age_is_BASELINE_EXPIRED_with_the_age_and_the_declared_limit(self):
+        _, row = self.evaluated([baseline_entry()], max_age_days=2)
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'))
+        self.assertEqual({key: row['data'][key] for key in ('source', 'release', 'baseline_age_days', 'max_age_days')},
+                         {'source': 'EVIDENCE', 'release': 'r45000000001-a1', 'baseline_age_days': 3, 'max_age_days': 2})
+        _, fresh = self.evaluated([baseline_entry()], max_age_days=3)
+        self.assertEqual(fresh['decision'], 'NO_CHANGE')                       # the age is exclusive of the limit itself
+        record = evaluate(Sim(), ('go1-26',), local=with_baselines([baseline_entry()], max_age_days=2))
+        self.assertEqual(record['baselines']['units']['go1-26'], {'state': 'EXPIRED', 'release': 'r45000000001-a1', 'age_days': 3})
+        self.assertEqual(record['baselines']['max_age_days'], 2)
+
+    def test_a_readable_cycle_record_always_wins_over_the_evidence(self):
+        wrong = baseline_entry('python3-13', packages={'xz': '1.0-r0'}, release='r45000000001-a1')
+        record = evaluate(Sim(), ('python3-13',), local=with_baselines([wrong]))
+        row = unit_of(record)
+        self.assertEqual((row['decision'], row['baseline']['run_id']), ('NO_CHANGE', 45295882505))      # the record, and its SBOM, decided
+        self.assertEqual(record['baselines']['units']['python3-13'], {'state': 'VALID', 'release': 'r45000000001-a1', 'age_days': 3})
+
+    def test_a_cycle_in_flight_is_the_state_of_the_unit_and_a_lost_record_gives_way_to_the_evidence(self):
+        sim = Sim()
+        sim.add_run(45299999999, 'go1-26', HEAD, status='in_progress', conclusion=None, created=NOW - 600)
+        _, row = self.evaluated([baseline_entry()], sim=sim)
+        self.assertEqual((row['decision'], row['code']), ('DEFERRED', 'CYCLE_IN_FLIGHT'))
+        ev, row = self.evaluated([baseline_entry('python3-13')], unit='python3-13', sim=BaselineTests.expired_sim(91))
+        self.assertEqual((row['decision'], row['baseline']['source'], ev.baseline_used), ('NO_CHANGE', 'EVIDENCE', {'python3-13'}))
+        none = decide(BaselineTests.expired_sim(91), local=with_baselines([]))
+        self.assertEqual((none['decision'], none['code']), ('HOLD', 'BASELINE_EXPIRED'))     # no entry: the record expiry stands
+
+    def test_the_record_says_what_was_read_and_a_structural_pair_is_cleared_when_the_unit_has_a_baseline(self):
+        entries = [baseline_entry(), baseline_entry('go1-25', run=45000000003)]
+        data = with_baselines(entries)[0](schedule.baseline_evidence.PATH)
+        record = evaluate(Sim(), ('go1-25', 'go1-26'), local=with_baselines(entries))
+        block = record['baselines']
+        self.assertEqual((block['path'], block['sha256'], block['state'], block['max_age_days']),
+                         ('pipeline/cycle-baselines.json', hashlib.sha256(data).hexdigest(), 'OK', 80))
+        self.assertEqual({unit: item['state'] for unit, item in block['units'].items()}, {'go1-25': 'USED', 'go1-26': 'USED'})
+        self.assertEqual(block['proves'], list(schedule.baseline_evidence.PROVES))
+        self.assertEqual(block['does_not_prove'], list(schedule.baseline_evidence.DOES_NOT_PROVE))
+        self.assertTrue(any('baseline evidence of a unit' in line for line in record['not_verified']))
+        self.assertEqual(record['verdict']['decision'], 'NO_CHANGE')
+        self.assertEqual({(item['unit'], item['code']) for item in record['verdict']['structural_cleared']},
+                         {('go1-25', 'NO_BASELINE'), ('go1-26', 'NO_BASELINE')})
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+        self.assertNotRegex(json.dumps(record['baselines']), r'/Users/|arn:aws|Bearer|token')
+        empty = evaluate(Sim(), ('go1-26',), local=with_baselines([]))
+        self.assertEqual((empty['baselines']['units'], unit_of(empty, 'go1-26')['code']), ({}, 'NO_BASELINE'))
+        before = evaluate(Sim(), ('go1-26',), local=repository_local())
+        self.assertEqual(before['baselines']['state'], 'OK')              # the file of the repository
+        self.assertEqual(before['baselines']['units'], {})
+
+    def test_an_evaluation_that_did_not_reach_the_catalog_says_so(self):
+        record = evaluate(Sim(), ('go1-26',), local=with_baselines([baseline_entry()]), ask_=lambda *a, **k: (_ for _ in ()).throw(schedule.catalog_unit.Refused('x')))
+        self.assertEqual(record['baselines'], {'path': 'pipeline/cycle-baselines.json', 'state': 'NOT_EVALUATED'})
 
 
 def necessity_url(which):
