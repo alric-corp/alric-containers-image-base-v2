@@ -739,6 +739,13 @@ independente em modo de observação (`PROMOTED`) e do SBOM do build da própria
 (`build_tests/baseline_real`); as outras (java25, nodejs22, nodejs26, go1-27 e python3-15) precisam de um ciclo novo (nenhuma tem release promovida). O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
 allowlist da #218, e ele e a tabela são caminhos protegidos do gate (#290).
 
+**A base no commit do baseline, e o documento de pedidos de reavaliação.** A base de uma unidade no commit do baseline inclui o hash dos pedidos de uma
+nova avaliação (`pipeline/reevaluation.json`). As releases da cadeia de 11/11 foram construídas **antes** desse arquivo existir: sem tratamento, a base delas
+no commit do baseline seria `FACTS_NOT_READ` (`POLICY_ABSENT`), um `HOLD` vermelho por falta de um arquivo que não existia (foi o achado da avaliação real com as
+entradas de go1-25, java21 e python3-14). Um 404 desse arquivo num commit de baseline é lido como **nenhum pedido** somente quando o commit é **provado
+ancestral** do que introduziu o arquivo (`REEVALUATION_INTRODUCED`, uma requisição de comparação, uma vez por commit); o arquivo do head, a ausência em qualquer outro commit,
+um arquivo que existe e não se lê e uma comparação que não se lê continuam estritos (`HOLD`). Entra em `does_not_prove`.
+
 **Quando cada entrada vence, e o que fazer antes.** A idade de uma entrada conta da leitura independente (`independent_read.completed_at`) e o limite
 são 80 dias (a menor entre o `max_age_days` do arquivo e o `max_baseline_age_days` do avaliador): a entrada vale até o dia 80 e **no dia 81 é
 `BASELINE_EXPIRED`** (`source: EVIDENCE`). Esse vencimento é um **bloqueio estrutural verde**: cada unidade com entrada tem na tabela estrutural o par
