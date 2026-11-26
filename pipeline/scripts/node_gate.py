@@ -312,10 +312,14 @@ def primary_version_proof(proof, component, sources):
                         'severity': 'UNKNOWN', 'source_ids': [proof['source_id']]}
 
 
-def coverage_subject(context, binary, arch, inventory, binding):
+def coverage_subject(context, binary, arch, inventory, binding, version=None):
     subject = context['subjects'].get((arch, sha(binary)))
     if subject is None:
         raise ValueError('nenhum sujeito da cobertura tem o hash do executável medido')
+    # The label of the subject names the version its evidence was written for; when the caller gives the version
+    # it measured, a label that names another one is evidence of another release, whatever the hash says.
+    if version is not None and 'version' in subject and subject['version'] != version:
+        raise ValueError(f'o rótulo de versão do sujeito ({subject["version"]}) não é a versão medida ({version})')
     if inventory != subject['inventory']:
         raise ValueError('sujeito/hash/inventário de cobertura diverge do executável medido')
     if binding.get('platform') != 'linux/' + arch or any(
@@ -459,6 +463,37 @@ def pins(root):
             or any(len(r) != 3 or not re.fullmatch('[0-9a-f]{64}', r[2]) for r in binaries)):
         raise ValueError('pins de executável ausentes/duplicados/inválidos')
     return versions[0], {r[1]: r[2] for r in binaries}
+
+
+RECIPE_VERSION = re.compile(r'^  version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*(#.*)?$')
+
+
+def selected_release(recipe, release_root):
+    """The release folder the recipe names: ``v<version>`` of the ``version`` of the package of the recipe.
+
+    No version is written in this gate. A recipe with no (or no plain) version, a folder that does not exist (a new
+    version needs its folder first), a folder that is a link, or a PINS whose version is not the recipe's, is a failure
+    with the reason: the signature and the pins checked are always those of the version the recipe builds."""
+    versions = []
+    in_package = False
+    for line in Path(recipe).read_text(encoding='utf-8').splitlines():
+        if line.startswith('package:'):
+            in_package = True
+        elif line and not line[0].isspace() and not line.startswith('#'):
+            in_package = False
+        found = RECIPE_VERSION.match(line) if in_package else None
+        if found:
+            versions.append(found.group(1))
+    if len(versions) != 1:
+        raise ValueError('a receita não tem uma versão única no pacote')
+    version = versions[0]
+    selected = Path(release_root) / ('v' + version)
+    if selected.is_symlink() or not selected.is_dir():
+        raise ValueError(f'a pasta de release v{version} que a receita nomeia não existe')
+    pinned, _ = pins(selected)
+    if pinned != version:
+        raise ValueError(f'a versão da receita ({version}) não é a dos PINS ({pinned})')
+    return selected, version
 
 
 def origin(root, out):
@@ -714,7 +749,7 @@ def scan_image(layout, member, release_root, out, database=None, require_ca=True
                     raise ValueError('inventário do processo vinculado ausente/inválido')
                 inventory = {k: v for k, v in measured.items() if k not in INVENTORY_METADATA}
                 row['inventory'] = inventory
-                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row)
+                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row, version=version)
             mount = ['-v', str(out.resolve()) + ':' + str(out.resolve())]
             run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
                  *mount, SYFT, 'scan', 'dir:' + str((dest / 'binary').resolve()),
@@ -776,10 +811,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     decision = {'result': 'INDETERMINATE', 'hardening': 'non-PIE; no fortify; corporate approval absent; R107 active'}
     try:
-        selected = RELEASE / 'v22.23.5'
+        recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
+        selected, _ = selected_release(recipe, RELEASE)
         origin(selected, out)
         if args.operation == 'build':
-            recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
             run(['bash', RELEASE / 'check-recipe-pins.sh', recipe, selected], out, 'recipe-pins')
             for arch in ARCHES.values():
                 run(['docker', 'run', '--privileged', '--rm', '-v', str(recipe.parent) + ':/work', '-w', '/work',
