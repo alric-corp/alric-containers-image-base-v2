@@ -559,6 +559,20 @@ class TheCodeowners(unittest.TestCase):
             self.assertEqual(Path(path).suffix, '.yaml')        # a recipe (data), not a script
             self.assertFalse(any(path.startswith(prefix) for prefix in document['forbidden_prefixes']), path)
 
+    def test_the_real_d19_is_inside_the_ceiling_and_a_widened_one_voids_the_exception(self):
+        # P2 of the review of 290, round 5: the ceiling of the exception is in the gate, not in the document it is derived from
+        document = json.loads(D19.read_text(encoding='utf-8'))
+        self.assertIsNone(gate.MECHANICAL_NOTE)
+        self.assertTrue(gate.MECHANICAL_PATHS)
+        for path in gate.MECHANICAL_PATHS:
+            self.assertTrue(gate.MECHANICAL_CEILING.fullmatch(path), path)
+        for target in ('setup.py', 'pyproject.toml', 'pipeline/scripts/identity_gate.py', 'pipeline/identity/matriz-identidades-autonomia.json',
+                       'policies/p.json', 'hosted/s3_conformance/x.py', 'pipeline/melange/keys/k.pub', 'pipeline/mechanical-update/D19.json',
+                       '.github/workflows/ci.yml'):
+            widened = json.loads(json.dumps(document))
+            widened['paths'][target] = {'units': {'u': '1'}}
+            self.assertEqual(gate.mechanical_exception(widened)[0], (), target)
+
     def test_every_other_file_of_the_directories_the_privileged_workflows_read_is_protected(self):
         names, files = privileged_files()
         read_folders = {'/'.join(item.split('/')[:2]) for item in files if item.startswith(('pipeline/melange/', 'pipeline/frameworks/'))}

@@ -451,23 +451,88 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
         self.assertEqual(gate.protected_touched([{'filename': 'pipeline/melange/image-base-nodejs-22.yaml',
                                                   'previous_filename': 'pipeline/scripts/x.py'}]), ['pipeline/scripts/x.py'])
 
+    @staticmethod
+    def d19(*paths, units=None):
+        """A D19 document whose ``paths`` are the given patterns, each with the units ``units`` (default: one unit, major 1)."""
+        return {'paths': {pattern: {'units': units or {'u': '1'}} for pattern in paths}}
+
     def test_the_mechanical_paths_are_derived_from_the_d19_document_and_not_written_in_the_gate(self):
         # round 5 (coordination): no literal of a route package in the gate; the document that says what is merged without a
         # human says what has no code owner.
         self.assertNotIn('image-base-nodejs', Path(gate.__file__).read_text(encoding='utf-8'))
-        document = {'paths': {'a/b-{major}.yaml': {'units': {'u1': '1', 'u2': '2'}}, 'c/{major}/d.yaml': {'units': {'u3': '9', 'u4': '9'}}}}
-        self.assertEqual(gate.mechanical_paths(document), ('a/b-1.yaml', 'a/b-2.yaml', 'c/9/d.yaml'))
-        self.assertEqual(gate.mechanical_paths({'paths': {}}), ())
-        # a missing, malformed or hostile document gives NO exception (every path stays protected)
+        document = self.d19('pipeline/melange/b-{major}.yaml', units={'u1': '1', 'u2': '2'})
+        document['paths']['pipeline/melange/c-{major}.yaml'] = {'units': {'u3': '9', 'u4': '9'}}
+        self.assertEqual(gate.mechanical_exception(document),
+                         (('pipeline/melange/b-1.yaml', 'pipeline/melange/b-2.yaml', 'pipeline/melange/c-9.yaml'), None))
+        self.assertEqual(gate.mechanical_exception({'paths': {}}), ((), None))           # D19 states no path: no exception, no alarm
+        # a missing, malformed or hostile document gives NO exception (every path stays protected), and says why
         for bad in ({}, {'paths': 3}, {'paths': {'a-{major}': {'units': 3}}}, {'paths': {'a-{major}': {}}}, [], 'text',
-                    {'paths': {'../x-{major}': {'units': {'u': '1'}}}}, {'paths': {'/abs-{major}': {'units': {'u': '1'}}}},
-                    {'paths': {'a/{major}': {'units': {'u': '../b'}}}}, {'paths': {'a b-{major}': {'units': {'u': '1'}}}},
-                    {'paths': {'a-{major}': {'units': {'u': 1}}}}):
+                    self.d19('pipeline/melange/x-{major}.yaml', units={'u': 1})):
             self.assertEqual(gate.mechanical_paths(bad), (), bad)
+        self.assertEqual(gate.mechanical_exception({})[1], 'D19 does not have the expected structure')
         with mock.patch.object(gate.Path, 'read_text', side_effect=OSError('missing')):
-            self.assertEqual(gate.mechanical_paths(), ())
+            self.assertEqual(gate.mechanical_exception(), ((), 'D19 is missing or unreadable'))
         with mock.patch.object(gate.Path, 'read_text', return_value='{'):
-            self.assertEqual(gate.mechanical_paths(), ())
+            self.assertEqual(gate.mechanical_exception(), ((), 'D19 is not valid JSON'))
+
+    # Round 6 (P2 of the review of 290): a valid but WIDENED D19 must not open the exception to any file. The ceiling is in code.
+    WIDENED = ('pipeline/scripts/identity_gate.py', 'pipeline/scripts/identity_policy_check.py',
+               'pipeline/identity/matriz-identidades-autonomia.json', 'setup.py', 'pyproject.toml', 'policies/p.json',
+               'hosted/ecr_conformance/run_conformance.py', 'pipeline/melange/keys/k.rsa.pub', 'pipeline/melange/certificates/c.pem',
+               'pipeline/melange/keys/k.yaml', 'pipeline/melange/certificates/c.yaml', 'pipeline/mechanical-update/D19.json',
+               'pipeline/mechanical-update/x.yaml', '.github/workflows/ci.yml', '.github/CODEOWNERS', 'tools/smoke/go1-26/main.go',
+               'pipeline/melange/a/b.yaml', 'pipeline/melange/x.yml', 'pipeline/melange/x.yaml.bak', 'pipeline/melange/.x.yaml',
+               'pipeline/melange/x', 'pipeline/melange/', 'pipeline/melange', 'pipeline/melange/x.YAML', './pipeline/melange/x.yaml',
+               '.pipeline/melange/x.yaml', '/pipeline/melange/x.yaml', 'pipeline/melange/../scripts/x.yaml', 'pipeline/melange/x y.yaml',
+               'pipeline/frameworks/go1-26.yaml', 'pipeline/melange2/x.yaml', 'xpipeline/melange/x.yaml')
+
+    def test_a_widened_d19_does_not_open_the_exception_to_any_file_outside_the_ceiling(self):
+        good = 'pipeline/melange/image-x-{major}.yaml'
+        for target in self.WIDENED:
+            for document in (self.d19(target), self.d19(good, target), self.d19(target, good), self.d19(target.replace('x', '{major}'))):
+                paths, reason = gate.mechanical_exception(document)
+                self.assertEqual(paths, (), (target, document))                      # ONE entry outside voids the WHOLE exception
+                self.assertIsNotNone(reason, target)
+        # the targets of the review are protected for real once the exception is void
+        for target in ('pipeline/scripts/identity_gate.py', 'pipeline/scripts/identity_policy_check.py',
+                       'pipeline/identity/matriz-identidades-autonomia.json', 'setup.py', 'pyproject.toml', 'policies/p.json',
+                       'hosted/ecr_conformance/run_conformance.py', 'pipeline/melange/keys/k.rsa.pub',
+                       'pipeline/mechanical-update/D19.json'):
+            paths, _reason = gate.mechanical_exception(self.d19(target))
+            with mock.patch.object(gate, 'MECHANICAL_PATHS', paths):
+                self.assertTrue(gate.is_protected(target), target)
+        # what stays inside: a recipe of one level, with the units expanded
+        self.assertEqual(gate.mechanical_exception(self.d19('pipeline/melange/image-x-{major}.yaml', units={'a': '3', 'b': '4'}))[0],
+                         ('pipeline/melange/image-x-3.yaml', 'pipeline/melange/image-x-4.yaml'))
+
+    def test_one_bad_entry_voids_the_whole_exception_whatever_its_place(self):
+        for bad in ('pipeline/scripts/x.py', './pipeline/melange/x.yaml', 'pipeline/melange/.x.yaml'):
+            for order in ((bad, 'pipeline/melange/a.yaml', 'pipeline/melange/b-{major}.yaml'),
+                          ('pipeline/melange/a.yaml', bad, 'pipeline/melange/b-{major}.yaml'),
+                          ('pipeline/melange/a.yaml', 'pipeline/melange/b-{major}.yaml', bad)):
+                self.assertEqual(gate.mechanical_paths(self.d19(*order)), (), (bad, order))
+        self.assertEqual(gate.mechanical_paths(self.d19('pipeline/melange/a.yaml', 'pipeline/melange/b-{major}.yaml')),
+                         ('pipeline/melange/a.yaml', 'pipeline/melange/b-1.yaml'))
+
+    def test_an_empty_exception_is_said_in_the_summary_and_why(self):
+        # P3 of the reviews of 290: a D19 that cannot be read on the base must not make the exception vanish in silence
+        self.assertNotIn('EMPTY', gate.summary_lines([], []))
+        reason = gate.mechanical_exception({})[1]
+        with mock.patch.object(gate, 'MECHANICAL_NOTE', reason):
+            for problems, touched in (([], []), (['x'], ['setup.py'])):
+                summary = gate.summary_lines(problems, touched)
+                self.assertIn('The mechanical exception is EMPTY, every path is protected: D19 does not have the expected structure.', summary)
+        with mock.patch.object(gate, 'MECHANICAL_NOTE', 'D19 names `a`:: b\nc, outside'):
+            summary = gate.summary_lines([], [])
+            self.assertNotIn('`', summary)
+            self.assertNotIn('::', summary)
+            self.assertEqual(len(summary.splitlines()), 2)
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        with mock.patch.object(gate, 'MECHANICAL_NOTE', reason):
+            world.run()
+        self.assertIn('The mechanical exception is EMPTY', world.api.created[0]['summary'])
+        self.assertEqual(world.verdicts(), [(world.head, 'success')])                   # an empty exception blocks nothing by itself
 
     def test_a_rename_counts_both_names(self):
         files = [{'filename': 'docs/new.md', 'previous_filename': 'pipeline/identity/old.json'}]

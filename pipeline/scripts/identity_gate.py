@@ -76,11 +76,16 @@ PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeli
 # human PR that changes only these files has no code owner either. Anything the document does not state cleanly gives
 # no exception at all (every path stays protected).
 MECHANICAL_POLICY = 'pipeline/mechanical-update/D19.json'
+# The CEILING of the exception, in code (not in the document it is derived from): a widened D19 must not open it to any file.
+# Only a recipe of ONE level of pipeline/melange, ending in .yaml, can be exempt: never a deeper path (so never keys/ or
+# certificates/), never a dot file, never the mechanical policy itself. One entry outside the ceiling voids the WHOLE exception.
+MECHANICAL_CEILING = re.compile(r'pipeline/melange/[A-Za-z0-9_][A-Za-z0-9_.-]*\.yaml')
 
 
-def mechanical_paths(document=None):
-    """The files of the mechanical update: each ``paths`` pattern of D19 with ``{major}`` replaced by the value of each
-    of its units. A missing or malformed document, or a pattern that is not a plain relative path, gives ``()``."""
+def mechanical_exception(document=None):
+    """``(paths, reason)``: the files of the mechanical update, each ``paths`` pattern of D19 with ``{major}`` replaced by
+    the value of each of its units, and why the exception is EMPTY when it is (``None`` when it is not, or when D19 states
+    no path). A missing or malformed document, or ONE path outside ``MECHANICAL_CEILING``, gives ``((), reason)``."""
     try:
         if document is None:
             document = json.loads((Path(__file__).resolve().parents[2] / MECHANICAL_POLICY).read_text(encoding='utf-8'))
@@ -88,15 +93,22 @@ def mechanical_paths(document=None):
         for pattern, entry in document['paths'].items():
             for major in entry['units'].values():
                 path = pattern.replace('{major}', major)
-                if not isinstance(path, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_./-]*', path) or '..' in path.split('/'):
-                    return ()
+                if not isinstance(path, str) or not MECHANICAL_CEILING.fullmatch(path) or path.startswith(
+                        ('pipeline/melange/keys/', 'pipeline/melange/certificates/', 'pipeline/mechanical-update/')):
+                    return (), f'D19 names {clean(path)}, outside the ceiling of the exception (one level of pipeline/melange, .yaml)'
                 found.append(path)
-        return tuple(sorted(set(found)))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ()
+        return tuple(sorted(set(found))), None
+    except OSError:
+        return (), 'D19 is missing or unreadable'
+    except ValueError:
+        return (), 'D19 is not valid JSON'
+    except (KeyError, TypeError, AttributeError):
+        return (), 'D19 does not have the expected structure'
 
 
-MECHANICAL_PATHS = mechanical_paths()
+def mechanical_paths(document=None):
+    return mechanical_exception(document)[0]
+
 # A symlink whose FIRST component is one of these is refused (the verifier reads there, a link would point out of the
 # data), and so is a symlink that IS one of these names.
 GUARDED_FIRST = ('.github', 'pipeline', 'policies')
@@ -129,6 +141,9 @@ def clean(text, work_dir=None, limit=LINE_LIMIT):
         text = text.replace('::', ': :')
     text = text.replace('`', "'").replace('|', '/')
     return text if len(text) <= limit else text[:limit - 3] + '...'
+
+
+MECHANICAL_PATHS, MECHANICAL_NOTE = mechanical_exception()     # after ``clean``: the reason is cleaned text
 
 
 # ---------------------------------------------------------------------------------------------------- the event
@@ -437,6 +452,8 @@ def summary_lines(problems, touched, work_dir=None):
                      f'not by this check.')
     else:
         lines.append('No protected path touched.')
+    if MECHANICAL_NOTE:
+        lines.append(f'The mechanical exception is EMPTY, every path is protected: {clean(MECHANICAL_NOTE, work_dir)}.')
     return '\n'.join(lines)
 
 
