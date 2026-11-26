@@ -22,7 +22,8 @@ class FakeApi:
 
     def __init__(self, head=HEAD, base=BASE):
         self.pr = {'state': 'open', 'merged': False, 'draft': False, 'head_sha': head, 'base_sha': base,
-                   'base_ref': 'develop', 'merge_commit_sha': None}
+                   'base_ref': 'develop', 'merge_commit_sha': None, 'mergeable_state': 'clean'}
+        self.position = {'status': 'ahead', 'ahead_by': 1, 'behind_by': 0}
         self.develop = base
         self.checks = [{'name': CHECK, 'head_sha': head, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}]
         self.calls, self.answer, self.merge_parents = [], {'merged': True, 'sha': MERGED}, [BASE, HEAD]
@@ -38,6 +39,10 @@ class FakeApi:
     def check_runs(self, sha):
         self.calls.append(('checks', sha))
         return copy.deepcopy(self.checks)
+
+    def compare(self, base, head):
+        self.calls.append(('compare', base, head))
+        return dict(self.position)
 
     def merge(self, number, sha):
         self.calls.append(('merge', number, sha))
@@ -55,19 +60,28 @@ class FakeApi:
 
 RUN = {'repository': 'owner/repo', 'run_id': '4242', 'run_attempt': '1', 'workflow_ref': 'owner/repo/.github/workflows/mechanical-update.yml@refs/heads/develop',
        'trusted_sha': BASE}
-CONTEXT = {k: RUN[k] for k in ('repository', 'run_id', 'run_attempt', 'workflow_ref')}
+CONTEXT = dict(RUN)
+
+
+def refusal(code, status):
+    """A Hold of the API with the HTTP status the call got, as ``GitHubApi._call`` raises it."""
+    hold = elig.Hold(code, f'PUT pulls/301/merge: HTTP {status}')
+    hold.http_status = status
+    return hold
 
 
 def decision(facts=None):
     out = elig.decide(POLICY, json.dumps(facts or update()).encode())
     if out['decision'] == 'ELIGIBLE':
         out['run'] = dict(RUN)
+        out['trust_binding'] = {'gate': 'TRUST_BINDING', 'satisfied_by': 'mechanical-update-verify', 'trust_commit': BASE, 'base_sha': BASE}
     return out
 
 
-def run(api, dec=None, policy=POLICY, sha=None):
+def run(api, dec=None, policy=POLICY, sha=None, context=None):
     dec = decision() if dec is None else dec
-    return merge.execute(dec, policy, api, expected_decision_sha256=sha or merge.decision_sha256(dec))
+    return merge.execute(dec, policy, api, expected_decision_sha256=sha or merge.decision_sha256(dec),
+                         run_context=CONTEXT if context is None else context)
 
 
 class ExecuteTests(unittest.TestCase):
@@ -122,7 +136,8 @@ class ExecuteTests(unittest.TestCase):
         for dec in (decision(facts), {}, None, {'decision': 'ELIGIBLE'}, {'decision': 'eligible'}, [], 'ELIGIBLE'):
             with self.subTest(dec=str(dec)[:40]):
                 api = FakeApi()
-                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec) if isinstance(dec, (dict, list)) else '0' * 64)
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec) if isinstance(dec, (dict, list)) else '0' * 64,
+                                    run_context=CONTEXT)
                 self.assertEqual(out['result'], 'HOLD')
                 self.assertEqual(api.merges(), [])
                 self.assertEqual(api.calls, [])
@@ -140,7 +155,7 @@ class ExecuteTests(unittest.TestCase):
         for dec in forged:
             with self.subTest(dec={k: v for k, v in dec.items() if k in ('pr', 'head_sha', 'files', 'extra')}):
                 api = FakeApi()
-                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec))
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
                 self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_INVALID'), out)
                 self.assertEqual(api.calls, [])
 
@@ -149,13 +164,13 @@ class ExecuteTests(unittest.TestCase):
         for tampered in ({**base, 'head_sha': 'c' * 40}, {**base, 'pr': 302}, {**base, 'files': ['x']}):
             with self.subTest(pr=tampered['pr']):
                 api = FakeApi()
-                out = merge.execute(tampered, POLICY, api, expected_decision_sha256=merge.decision_sha256(base))
+                out = merge.execute(tampered, POLICY, api, expected_decision_sha256=merge.decision_sha256(base), run_context=CONTEXT)
                 self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_TAMPERED'))
                 self.assertEqual(api.calls, [])
         for bad in (None, '', 'x', 'F' * 64, 7):
             with self.subTest(sha=bad):
                 api = FakeApi()
-                out = merge.execute(base, POLICY, api, expected_decision_sha256=bad)
+                out = merge.execute(base, POLICY, api, expected_decision_sha256=bad, run_context=CONTEXT)
                 self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_INVALID'))
                 self.assertEqual(api.calls, [])
 
@@ -163,7 +178,7 @@ class ExecuteTests(unittest.TestCase):
         """A decision re-signed for PR 999 is checked against the live PR 999, whose head is not the decided one."""
         dec = {**decision(), 'pr': 999}
         api = FakeApi(head='c' * 40)
-        out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec))
+        out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'HEAD_CHANGED'), out)
         self.assertEqual(api.calls, [('pull', 999)])
         self.assertEqual(api.merges(), [])
@@ -246,7 +261,7 @@ class ExecuteTests(unittest.TestCase):
         out = run(api)
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGED_UNVERIFIED', 'MERGED_UNVERIFIED'), out)
         api = FakeApi()
-        api.merge = lambda number, sha: (_ for _ in ()).throw(elig.Hold('API_REFUSED', 'PUT: 405'))
+        api.merge = lambda number, sha: (_ for _ in ()).throw(refusal('API_REFUSED', 405))
         out = run(api)
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'API_REFUSED'), out)
         api = FakeApi()
@@ -260,6 +275,165 @@ class ExecuteTests(unittest.TestCase):
         api.merge = lambda number, sha: (_ for _ in ()).throw(elig.Hold('API_TIMEOUT', 'PUT'))
         out = run(api)
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN'), out)
+
+    def failing_put(self, hold, reread=None):
+        """An API whose PUT fails with ``hold``; the re-read answers ``reread``: a PR dict, or an exception to raise."""
+        api = FakeApi()
+        calls = []
+        def pull(number):
+            calls.append(number)
+            if len(calls) == 1 or reread is None:
+                return copy.deepcopy(api.pr)
+            if isinstance(reread, BaseException):
+                raise reread
+            return copy.deepcopy(reread)
+        api.pull = pull
+        api.merge = lambda number, sha: (_ for _ in ()).throw(hold)
+        return api
+
+    def test_a_put_that_may_have_been_accepted_is_an_unknown_outcome_never_a_hold(self):
+        """P3 of the first cut: timeout, 5xx, an unreadable answer, no status. The PR may still be merged in a moment."""
+        cases = {
+            'timeout': elig.Hold('API_TIMEOUT', 'PUT pulls/301/merge'),
+            'unreadable answer': elig.Hold('API_INVALID_RESPONSE', 'PUT pulls/301/merge'),
+            'gh missing': elig.Hold('API_UNAVAILABLE', 'PUT: FileNotFoundError'),
+            '502': refusal('API_SERVER_ERROR', 502),
+            '504': refusal('API_SERVER_ERROR', 504),
+            '500': refusal('API_SERVER_ERROR', 500),
+            'no status at all': elig.Hold('API_REFUSED', 'PUT: gh failed'),
+        }
+        for label, hold in cases.items():
+            for reread in (None, elig.Hold('API_TIMEOUT', 'GET')):
+                with self.subTest(case=label, reread='unreadable' if reread else 'not merged'):
+                    api = self.failing_put(hold, reread)
+                    out = run(api)
+                    self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN'), out)
+                    self.assertEqual(len(api.merges()), 0)  # the fake never wrote: the executor still does not call it a hold
+            with self.subTest(case=label, reread='merged'):
+                api = self.failing_put(hold, {**FakeApi().pr, 'merged': True, 'state': 'closed'})
+                self.assertEqual(run(api)['result'], 'MERGED_UNVERIFIED')
+
+    def test_an_unreadable_answer_is_unknown_whatever_status_the_transport_noted(self):
+        for status in (200, 201, 404):
+            with self.subTest(status=status):
+                api = self.failing_put(refusal('API_INVALID_RESPONSE', status))
+                out = run(api)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN'), out)
+
+    def test_a_put_the_api_refused_is_a_hold_even_when_the_reread_fails(self):
+        """A 4xx the API answered means nothing was written; a 401 whose re-read is also a 401 is not an unknown outcome."""
+        for status, code in ((401, 'CREDENTIAL_REJECTED'), (403, 'CREDENTIAL_REJECTED'), (403, 'API_RATE_LIMITED'), (404, 'API_REFUSED'),
+                             (405, 'API_REFUSED'), (409, 'API_REFUSED'), (422, 'API_REFUSED'), (429, 'API_RATE_LIMITED')):
+            for reread in (None, refusal(code, status)):
+                with self.subTest(status=status, code=code, reread=bool(reread)):
+                    api = self.failing_put(refusal(code, status), reread)
+                    out = run(api)
+                    self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', code), out)
+
+    def test_a_pr_that_is_not_clean_or_not_on_the_decided_base_is_held_before_the_write(self):
+        for state in (None, 'behind', 'blocked', 'dirty', 'unstable', 'unknown', 'has_hooks', 'draft', 'CLEAN', ''):
+            with self.subTest(state=state):
+                api = FakeApi()
+                api.pr['mergeable_state'] = state
+                self.held(api, 'PR_NOT_CLEAN')
+        for position in ({'status': 'behind', 'ahead_by': 0, 'behind_by': 2}, {'status': 'diverged', 'ahead_by': 1, 'behind_by': 1},
+                         {'status': 'ahead', 'ahead_by': 1, 'behind_by': 1}, {'status': 'ahead', 'ahead_by': 1, 'behind_by': None},
+                         {'status': 'unknown', 'ahead_by': 0, 'behind_by': 0}):
+            with self.subTest(position=position):
+                api = FakeApi()
+                api.position = position
+                self.held(api, 'HEAD_NOT_ON_THE_BASE')
+        api = FakeApi()
+        self.assertEqual(run(api)['result'], 'MERGED')
+        self.assertIn(('compare', BASE, HEAD), api.calls)
+        api = FakeApi()
+        api.position = {'status': 'identical', 'ahead_by': 0, 'behind_by': 0}
+        self.assertEqual(run(api)['result'], 'MERGED')
+
+    def test_the_executor_rereads_the_content_of_the_decision_against_the_policy(self):
+        """The document promised more than the code did: a decision no verifier would write is refused even with a valid hash."""
+        base = decision()
+        apko = ['pipeline/frameworks/nodejs24.yaml', 'pipeline/frameworks/nodejs24-dev.yaml']
+        cases = {
+            'a unit outside the contract': {'unit': 'go1-26'},
+            'a version with a leading zero': {'new_version': '1.2.04'},
+            'a version that is not newer': {'new_version': '1.2.3', 'old_version': '1.2.3'},
+            'an older version': {'new_version': '1.2.2'},
+            'a file outside the update': {'files': sorted(base['files'] + ['.github/workflows/ci.yml'])},
+            'the recipe of another unit': {'files': sorted(base['files'][1:] + ['pipeline/melange/image-base-nodejs-22.yaml'])},
+            'a missing release file': {'files': base['files'][:-1]},
+            'files out of order': {'files': list(reversed(base['files']))},
+            'a repeated file': {'files': sorted(base['files'] + base['files'][:1])},
+            'the apko pair of a unit whose route is not active': {'files': sorted(base['files'] + apko)},
+            'an author the policy does not list': {'author_id': 1},
+            'no check': {'checks': []},
+            'a failed check': {'checks': [[CHECK, 'failure']]},
+            'another check only': {'checks': [['other', 'success']]},
+            'a check that is not a pair': {'checks': [CHECK]},
+        }
+        for label, change in cases.items():
+            with self.subTest(case=label):
+                dec = {**base, **change}
+                api = FakeApi()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+                self.assertEqual((out['result'], [r['code'] for r in out['reasons']]), ('HOLD', ['DECISION_OUTSIDE_POLICY']), out)
+                self.assertEqual(api.calls, [])
+
+    def test_the_apko_pair_of_a_route_active_unit_is_part_of_a_decision(self):
+        from test_mechanical_update_eligibility import release_entry
+        facts = update('nodejs22')
+        names = ['pipeline/frameworks/nodejs22.yaml', 'pipeline/frameworks/nodejs22-dev.yaml']
+        for name in names:
+            facts['contract_optional'].append(name)
+            facts['contract_files'][name] = '0' * 64
+        dec = decision(facts)
+        self.assertEqual(dec['decision'], 'ELIGIBLE', dec)
+        api = FakeApi()
+        self.assertEqual(run(api, dec)['result'], 'MERGED')
+        dec = {**dec, 'files': sorted(dec['files'] + names)}
+        api = FakeApi()
+        self.assertEqual(run(api, dec)['result'], 'MERGED')  # the pair may be named (changed in the PR) for a route-active unit
+
+    def test_the_run_context_is_required_and_has_exactly_its_five_keys(self):
+        dec = decision()
+        for context in (None, {}, {k: v for k, v in CONTEXT.items() if k != 'trusted_sha'}, {**CONTEXT, 'extra': 1}, 'x', []):
+            with self.subTest(context=context):
+                api = FakeApi()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=context)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'RUN_CONTEXT_MISSING'), out)
+                self.assertEqual(api.calls, [])
+        with self.assertRaises(TypeError):
+            merge.execute(dec, POLICY, FakeApi(), expected_decision_sha256=merge.decision_sha256(dec))
+
+    def test_the_sha_the_code_was_fetched_at_must_be_the_trusted_sha_of_the_decision(self):
+        dec = decision()
+        api = FakeApi()
+        out = run(api, dec, context={**CONTEXT, 'trusted_sha': 'c' * 40})
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'FETCHED_CODE_IS_NOT_THE_TRUSTED_SHA'), out)
+        self.assertEqual(api.calls, [])
+
+    def test_the_decision_records_the_trust_binding(self):
+        base = decision()
+        bad = {'absent': None, 'empty': {}, 'another gate': {**base['trust_binding'], 'gate': 'TRUST'},
+               'another satisfier': {**base['trust_binding'], 'satisfied_by': 'somebody'},
+               'a trust commit that is not the base': {**base['trust_binding'], 'trust_commit': 'c' * 40},
+               'a base that is not the decided base': {**base['trust_binding'], 'base_sha': 'c' * 40},
+               'an extra key': {**base['trust_binding'], 'extra': 1}, 'not a mapping': 'TRUST_BINDING'}
+        for label, binding in bad.items():
+            with self.subTest(case=label):
+                dec = {**base, 'trust_binding': binding}
+                api = FakeApi()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'TRUST_BINDING_NOT_RECORDED'), out)
+                self.assertEqual(api.calls, [])
+        dec = {k: v for k, v in base.items() if k != 'trust_binding'}
+        out = merge.execute(dec, POLICY, FakeApi(), expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+        self.assertEqual(out['reasons'][0]['code'], 'DECISION_INVALID')
+
+    def test_a_pr_merged_into_another_branch_is_not_already_merged(self):
+        api = FakeApi()
+        api.pr.update(merged=True, state='closed', merge_commit_sha=MERGED, base_ref='main')
+        self.held(api, 'ALREADY_MERGED_DIFFERENTLY')
 
     def test_an_api_failure_before_the_write_is_a_hold(self):
         for failing in ('pull', 'develop_sha', 'check_runs'):
@@ -358,11 +532,12 @@ class TransportTests(unittest.TestCase):
 
     def test_each_read_is_a_get_with_its_own_path(self):
         pull = {'state': 'open', 'merged': False, 'draft': False, 'head': {'sha': HEAD}, 'base': {'sha': BASE, 'ref': 'develop'},
-                'merge_commit_sha': None}
+                'merge_commit_sha': None, 'mergeable_state': 'clean'}
         api, runner = self.api(json_proc(pull), json_proc({'object': {'type': 'commit', 'sha': BASE}}),
                                json_proc({'parents': [{'sha': BASE}, {'sha': HEAD}]}))
         self.assertEqual(api.pull(301), {'state': 'open', 'merged': False, 'draft': False, 'head_sha': HEAD,
-                                         'base_sha': BASE, 'base_ref': 'develop', 'merge_commit_sha': None})
+                                         'base_sha': BASE, 'base_ref': 'develop', 'merge_commit_sha': None,
+                                         'mergeable_state': 'clean'})
         self.assertEqual(api.develop_sha(), BASE)
         self.assertEqual(api.parents(MERGED), [BASE, HEAD])
         paths = [(c[0][5], c[0][6]) for c in runner.calls]
@@ -449,6 +624,40 @@ class TransportTests(unittest.TestCase):
                     api.merge(301, HEAD)
                 self.assertEqual(caught.exception.code, code)
 
+    def test_a_rate_limit_is_a_failure_with_its_own_code_and_the_status_is_kept(self):
+        """P3: a 403 or 429 for the rate limit is neither a rejected credential nor an empty answer."""
+        for stderr, code, status in ((b'gh: API rate limit exceeded for user (HTTP 403)', 'API_RATE_LIMITED', 403),
+                                     (b'gh: You have exceeded a secondary rate limit (HTTP 403)', 'API_RATE_LIMITED', 403),
+                                     (b'gh: rate limit (HTTP 429)', 'API_RATE_LIMITED', 429),
+                                     (b'gh: Bad credentials (HTTP 401)', 'CREDENTIAL_REJECTED', 401),
+                                     (b'gh: Server Error (HTTP 502)', 'API_SERVER_ERROR', 502),
+                                     (b'gh: Gateway Timeout (HTTP 504)', 'API_SERVER_ERROR', 504),
+                                     (b'gh: Not Found (HTTP 404)', 'API_REFUSED', 404), (b'', 'API_REFUSED', None)):
+            with self.subTest(stderr=stderr):
+                api, _ = self.api(Proc(stderr=stderr, returncode=1))
+                with self.assertRaises(elig.Hold) as caught:
+                    api.pull(301)
+                self.assertEqual((caught.exception.code, getattr(caught.exception, 'http_status', None)), (code, status))
+        for call in (lambda a: a.check_runs(HEAD), lambda a: a.develop_sha(), lambda a: a.parents(HEAD), lambda a: a.compare(BASE, HEAD)):
+            api, _ = self.api(Proc(stderr=b'gh: API rate limit exceeded (HTTP 403)', returncode=1))
+            with self.assertRaises(elig.Hold) as caught:
+                call(api)
+            self.assertEqual(caught.exception.code, 'API_RATE_LIMITED')
+
+    def test_gh_missing_is_an_unavailable_api(self):
+        api, _ = self.api(FileNotFoundError('gh'))
+        with self.assertRaises(elig.Hold) as caught:
+            api.pull(301)
+        self.assertEqual(caught.exception.code, 'API_UNAVAILABLE')
+
+    def test_compare_reads_the_position_of_the_head_against_the_base(self):
+        api, runner = self.api(json_proc({'status': 'ahead', 'ahead_by': 2, 'behind_by': 0, 'files': []}))
+        self.assertEqual(api.compare(BASE, HEAD), {'status': 'ahead', 'ahead_by': 2, 'behind_by': 0})
+        self.assertEqual((runner.calls[0][0][5], runner.calls[0][0][6]), ('GET', f'repos/owner/repo/compare/{BASE}...{HEAD}'))
+        for base, head in (('short', HEAD), (BASE, 'x/../y')):
+            with self.assertRaises(elig.Hold):
+                api.compare(base, head)
+
     def test_a_timeout_and_an_unreadable_answer_are_holds(self):
         api, _ = self.api(subprocess.TimeoutExpired(['gh'], 60))
         with self.assertRaises(elig.Hold) as caught:
@@ -490,7 +699,7 @@ class MainTests(unittest.TestCase):
         (root / 'policy.json').write_bytes(POLICY)
         self.args = ['--decision', str(root / 'decision.json'), '--decision-sha256', merge.decision_sha256(self.decision),
                      '--policy', str(root / 'policy.json'), '--repository', 'owner/repo', '--run-id', '4242', '--run-attempt', '1',
-                     '--workflow-ref', RUN['workflow_ref']]
+                     '--workflow-ref', RUN['workflow_ref'], '--trusted-sha', RUN['trusted_sha']]
         self.root = root
 
     def run_main(self, environ, api=None):
