@@ -987,6 +987,8 @@ futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineer
   byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
+**Corte 2b (código).** O `verify` lê cada commit do PR e passa `--route-active` ao gerador só para as unidades que a política lista como de rota ativa; a decisão registra o `TRUST_BINDING`. O `merge` passa ao executor o SHA em que buscou o código (`--trusted-sha`), e o executor relê a decisão contra a política, exige `mergeable_state` limpo e o head sobre a base decidida, e trata um PUT que pode ter sido aceito como resultado desconhecido (detalhes em `docs/engineering/integracao-automatica-d19-r1.md`). Os SHAs observados na API são conferidos por `case` e comprimento.
+
 **Desligado por padrão.** O `merge` só roda com a variável de repositório `MECHANICAL_UPDATE_ENABLED` igual a `true`, a
 partir da `develop`, e com a decisão ELIGIBLE. A coordenação não a define.
 
