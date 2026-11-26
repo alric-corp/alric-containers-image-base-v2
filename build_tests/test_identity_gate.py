@@ -705,6 +705,27 @@ class TheStateOfThePullRequest(unittest.TestCase):
         world.run(action='reopened')
         self.assertEqual(world.verdicts(), [(world.head, 'success')])
 
+    def test_two_runs_on_the_same_sha_an_open_one_with_a_violation_and_a_closed_one_never_end_on_success_or_neutral(self):
+        # P2 of the review 7194377207 of 301: the check belongs to the SHA. The open pull request has a REAL violation of the verifier
+        # of the base (a workflow outside the matrix, V-5); the closed one shares the head. Whatever the order of the two runs, the last
+        # conclusion on the SHA is the failure, and the sequence has no success and no neutral.
+        violation = {'.github/workflows/new.yml': 'name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs: {}\n'}
+        for order, events in (('open, then closed', ('open', 'closed')), ('closed, then open', ('closed', 'open')),
+                              ('closed, open, closed (a reopen)', ('closed', 'open', 'closed'))):
+            world = World(self)
+            world.pr(violation)
+            sequence = []
+            for state in events:
+                world.api.state = state
+                world.run(action='reopened' if state == 'open' else 'ready_for_review')
+                sequence = [item['conclusion'] for item in world.api.created]
+            self.assertTrue(sequence, order)
+            self.assertEqual(set(sequence), {'failure'}, order)                          # every check ever written on the SHA is the failure
+            self.assertNotIn(sequence[-1], ('success', 'neutral'), order)               # the last conclusion on the SHA
+            self.assertEqual({item['head_sha'] for item in world.api.created}, {world.head}, order)
+            self.assertEqual(len(world.api.created), events.count('open'), order)       # the closed pull request wrote nothing at all
+            self.assertIn('V-5', world.api.created[-1]['summary'], order)
+
     def test_a_closed_pull_request_and_a_base_that_is_not_the_protected_branch(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
