@@ -559,7 +559,11 @@ class TheCodeowners(unittest.TestCase):
                 'pip download .', 'python3 -m build', 'python setup.py bdist_wheel', 'python setup.py install', 'python3 ./setup.py develop',
                 'uv build', 'uv pip install .', 'uv sync', 'poetry build', 'poetry install', 'hatch build', 'flit build', 'pdm build',
                 'pipx run build', 'pipx install .', 'tox', 'nox', 'pyproject-build', 'python -m uv build', 'python -m pip install $SOME_VARIABLE',
-                'x="$GITHUB_WORKSPACE"; pip install "$x"', 'python -m build \\\n            .', 'pip install \\\n            ${{ github.workspace }}')
+                'x="$GITHUB_WORKSPACE"; pip install "$x"', 'python -m build \\\n            .', 'pip install \\\n            ${{ github.workspace }}',
+                # the workspace root named WITHOUT any build family (mutant W04: `$PWD` is one of the ways), and a family word split
+                # from its subcommand by a continuation (mutant W07: the lines are joined before the family is looked up)
+                './tool --root "$PWD"', './tool --root "$(pwd)"', './tool --root ${PWD}', './tool .', './tool ./',
+                'python -m \\\n            build "$out_dir"', 'pip \\\n            install "$wheel_dir"')
             for command in spellings:
                 self.assertEqual(project_roots(f'      - run: |\n          {command}\n', root), everything, command)
             # the folded form of a step, and a continuation BEFORE the argument (mutant X05: the lines are not joined)
