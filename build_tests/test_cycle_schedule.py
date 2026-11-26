@@ -1229,8 +1229,12 @@ class GateTests(unittest.TestCase):
         sim.contents[(OLD, 'pipeline/frameworks/python3-14.yaml')] = (ROOT / 'pipeline/frameworks/python3-14.yaml').read_bytes() + b'# older\n'
         sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
         record = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_active_units': 1})
-        self.assertEqual([unit_of(record, name)['decision'] for name in ('python3-13', 'python3-14')], ['ELIGIBLE', 'HOLD'])
-        self.assertEqual(unit_of(record, 'python3-14')['code'], 'BUDGET_ACTIVE_UNITS')
+        self.assertEqual([unit_of(record, name)['decision'] for name in ('python3-13', 'python3-14')], ['ELIGIBLE', 'DEFERRED'])
+        self.assertEqual(unit_of(record, 'python3-14')['code'], 'BUDGET_ACTIVE_UNITS')           # no slot left: a green deferral, not a failure
+        self.assertEqual(unit_of(record, 'python3-14')['data']['limit'], 1)
+        self.assertEqual((record['verdict']['decision'], record['verdict']['eligible'], record['verdict']['indeterminate']),
+                         ('ELIGIBLE', ['python3-13'], []))
+        self.assertEqual(record['verdict']['deferred'], [{'unit': 'python3-14', 'code': 'BUDGET_ACTIVE_UNITS'}])
         self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
         both = evaluate(sim, ('python3-13', 'python3-14'), sha=NEW, params={'max_active_units': 2})
         self.assertEqual([unit_of(both, name)['decision'] for name in ('python3-13', 'python3-14')], ['ELIGIBLE', 'ELIGIBLE'])
@@ -3925,38 +3929,61 @@ class SecondSourceTests(unittest.TestCase):
         self.assertNotIn('only ELIGIBLE says a cycle is needed, and only for the units it lists', joined)
         self.assertIn('no cycle is needed for it and it takes no active-unit slot', schedule.__doc__)
 
-    def two_cycles_sim(self):
-        """python3-13 and nodejs22, each with its own baseline and build run, both with the Wolfi package older than the index."""
+    def two_cycles_sim(self, nodejs_created=None):
+        """python3-13 and nodejs22, each with its own baseline and build run, both with the Wolfi package older than the index. The baseline of
+        python3-13 is the real run 45295882505 (created 2026-11-24T00:16:58Z); ``nodejs_created`` is when the baseline of nodejs22 was made."""
         sim = Sim()
         record = derived(REAL['records']['45295882505'], 45299000001, unit='nodejs22', build_sha=HEAD)
         for entry in record['stages']:
             if entry['stage'] == 'build':
                 entry['run_id'] = 45299000099
                 entry['url'] = entry['url'].replace('45294038230', '45299000099')
-        sim.add_run(45299000001, 'nodejs22', HEAD, record=record, conclusion='success')
+        sim.add_run(45299000001, 'nodejs22', HEAD, record=record, conclusion='success', created=nodejs_created)
         return sim
 
-    def test_a_unit_with_a_cycle_and_a_pin_takes_the_slot_and_the_other_cycle_waits_for_it_q04(self):
-        """Q04 of the review of #283: a cycle that also has a pin to move is a cycle: it takes the one slot."""
+    def test_the_slot_goes_to_the_unit_that_waited_longest_and_the_other_is_a_green_deferral(self):
+        """Q04 of the review of #283 and the decision of the coordination: a cycle that also has a pin to move is a cycle and takes a slot;
+        the unit that finds none is DEFERRED (green), the slots go to the oldest baseline first, whatever the order they were asked in."""
         source = Source(newer={'xz': '5.8.5-r0'}, node='22.24.0')
-        record = evaluation(self.two_cycles_sim(), ('nodejs22', 'python3-13'), params={'max_active_units': 1}, source=source).run()
-        rows = {row['unit']: row for row in record['units']}
-        self.assertEqual((rows['nodejs22']['decision'], rows['nodejs22']['action'], rows['nodejs22']['reasons']),
-                         ('ELIGIBLE', 'CYCLE', ['WOLFI_CHANGED', 'UPSTREAM_CHANGED']))
-        self.assertIsNotNone(rows['nodejs22']['pin_update'])                      # the pin is still asked, in the same row
-        self.assertEqual((rows['python3-13']['decision'], rows['python3-13']['code']), ('HOLD', 'BUDGET_ACTIVE_UNITS'))
-        self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
-        self.assertEqual(record['verdict']['decision'], 'HOLD')                  # a unit held by the budget makes the verdict red
-        self.assertEqual((record['verdict']['eligible'], record['verdict']['eligible_not_actionable']), (['nodejs22'], ['nodejs22']))      # named, not an order
-        # with the other order the cycle of python3-13 has the slot; the unit with the pin loses it and, in that run, its request (record only)
-        reverse = evaluation(self.two_cycles_sim(), ('python3-13', 'nodejs22'), params={'max_active_units': 1}, source=source).run()
-        rows = {row['unit']: row for row in reverse['units']}
-        self.assertEqual((rows['python3-13']['decision'], rows['nodejs22']['decision'], rows['nodejs22']['code']), ('ELIGIBLE', 'HOLD', 'BUDGET_ACTIVE_UNITS'))
-        self.assertEqual(reverse['verdict']['pin_updates'], [])
+        for created, winner, loser in ((NOW - 600, 'python3-13', 'nodejs22'), (NOW - 5 * 86400, 'nodejs22', 'python3-13')):
+            for order in (('nodejs22', 'python3-13'), ('python3-13', 'nodejs22')):
+                with self.subTest(nodejs_created=created, order=order):
+                    record = evaluation(self.two_cycles_sim(created), order, params={'max_active_units': 1}, source=source).run()
+                    rows = {row['unit']: row for row in record['units']}
+                    self.assertEqual((rows[winner]['decision'], rows[winner]['action']), ('ELIGIBLE', 'CYCLE'))
+                    self.assertEqual((rows[loser]['decision'], rows[loser]['code']), ('DEFERRED', 'BUDGET_ACTIVE_UNITS'))
+                    self.assertEqual(rows[loser]['data']['would_be_eligible_for'],
+                                     ['WOLFI_CHANGED', 'UPSTREAM_CHANGED'] if loser == 'nodejs22' else ['WOLFI_CHANGED'])
+                    self.assertEqual(rows[loser]['data']['waiting_since'], rows[loser]['waiting_since'])
+                    self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+                    verdict = record['verdict']
+                    self.assertEqual((verdict['decision'], verdict['eligible'], verdict['indeterminate']), ('ELIGIBLE', [winner], []))   # green
+                    self.assertEqual([item['unit'] for item in verdict['deferred']], [loser])
+        # a cycle with a pin that has the slot is still a cycle and a request, in both lists
+        record = evaluation(self.two_cycles_sim(NOW - 5 * 86400), ('nodejs22', 'python3-13'), params={'max_active_units': 1}, source=source).run()
+        self.assertIsNotNone(unit_of(record, 'nodejs22')['pin_update'])
+        self.assertEqual([item['unit'] for item in record['verdict']['pin_updates']], ['nodejs22'])
+        # the unit that lost the slot loses its pin request for that run (record only: the next evaluation asks again)
+        record = evaluation(self.two_cycles_sim(NOW - 600), ('nodejs22', 'python3-13'), params={'max_active_units': 1}, source=source).run()
+        self.assertEqual(record['verdict']['pin_updates'], [])
         two = evaluation(self.two_cycles_sim(), ('nodejs22', 'python3-13'), params={'max_active_units': 2}, source=source).run()
-        self.assertEqual(two['verdict']['decision'], 'ELIGIBLE')
-        self.assertEqual((two['verdict']['eligible'], [item['unit'] for item in two['verdict']['pin_updates']]),
-                         (['nodejs22', 'python3-13'], ['nodejs22']))
+        self.assertEqual((two['verdict']['decision'], two['verdict']['eligible'], [item['unit'] for item in two['verdict']['pin_updates']]),
+                         ('ELIGIBLE', ['nodejs22', 'python3-13'], ['nodejs22']))
+        self.assertEqual(two['verdict']['deferred'], [])
+
+    def test_a_tie_in_the_waiting_is_broken_by_the_name_and_a_blocker_still_holds_a_unit_that_would_be_deferred(self):
+        tie = calendar.timegm(time.strptime('2026-11-24T00:16:58', '%Y-%m-%dT%H:%M:%S'))      # the real baseline of python3-13 was made then
+        sim = self.two_cycles_sim(tie)
+        ev = evaluation(sim, ('python3-13', 'nodejs22'), params={'max_active_units': 1}, source=Source(newer={'xz': '5.8.5-r0'}))
+        ev.active_runs = lambda: {'state': 'OK'}
+        record = ev.run()
+        names = {row['unit']: row['decision'] for row in record['units']}
+        self.assertEqual(names, {'python3-13': 'DEFERRED', 'nodejs22': 'ELIGIBLE'})
+        blocked = evaluation(self.two_cycles_sim(0), ('python3-13', 'nodejs22'), params={'max_active_units': 1}, source=Source(newer={'xz': '5.8.5-r0'}))
+        blocked.active_runs = lambda: {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ'}
+        record = blocked.run()
+        self.assertEqual({row['decision'] for row in record['units']}, {'HOLD'})
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
 
     def test_a_budget_of_requests_that_ran_out_holds_a_pin_update_request_too_q15(self):
         """Q15 of the review of #283: an evaluation the limit cut decides nothing, a pin request included."""
@@ -4083,7 +4110,8 @@ class BaselineEvidenceTests(unittest.TestCase):
         self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'))
         self.assertEqual(row['baseline'], {'source': 'EVIDENCE', 'release': 'r45000000001-a1', 'build_run': 45000000001, 'build_sha': OLD,
                                            'independent_read': 'r45000000002-a1', 'release_record_sha256': 'b' * 64, 'sbom_sha256': 'c' * 64,
-                                           'basis': row['basis']})
+                                           'basis': row['basis'],
+                                           'replaces': {'code': 'NO_BASELINE', 'reason': 'no cycle of the unit was ever listed: none COMPLETE, none expired'}})
         self.assertEqual(row['baseline_age_days'], 3)
         sbom = row['necessity']['baseline_sbom']
         self.assertEqual((sbom['source'], sbom['release'], sbom['packages']), ('EVIDENCE', 'r45000000001-a1', len(signed.REAL_RUNTIME) * 2))
@@ -4153,6 +4181,57 @@ class BaselineEvidenceTests(unittest.TestCase):
         self.assertEqual(record['baselines']['units']['go1-26'], {'state': 'EXPIRED', 'release': 'r45000000001-a1', 'age_days': 3})
         self.assertEqual(record['baselines']['max_age_days'], 2)
 
+    def test_an_independent_read_dated_in_the_future_never_gives_a_baseline_and_is_a_hold_of_the_unit(self):
+        """P2-2 of the review of #294: an instant in the future would never expire (the age was limited to zero)."""
+        for name, at, ok in (('2099', stamp(calendar.timegm((2099, 1, 1, 0, 0, 0, 0, 0, 0))), False), ('two days ahead', stamp(NOW + 2 * 86400), False),
+                             ('a second over the day', stamp(NOW + 86401), False), ('a day ahead, a clock skew', stamp(NOW + 86400), True)):
+            with self.subTest(name):
+                entry = baseline_entry()
+                entry['independent_read']['completed_at'] = at
+                _, row = self.evaluated([entry], max_age_days=1, source=Source(newer={'xz': '5.8.5-r0'}))
+                if ok:
+                    self.assertEqual((row['decision'], row['baseline']['source'], row['baseline_age_days']), ('ELIGIBLE', 'EVIDENCE', 0))
+                else:
+                    self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EVIDENCE_NOT_READ'))
+                    self.assertIn('dated in the future', row['data']['reason'])
+                    self.assertNotIn(row['decision'], ('NO_CHANGE', 'ELIGIBLE'))
+        entry = baseline_entry()
+        entry['independent_read']['completed_at'] = '2099-01-01T00:00:00Z'
+        record = evaluate(Sim(), ('go1-26',), local=with_baselines([entry], max_age_days=1))
+        self.assertEqual(record['baselines']['units']['go1-26']['state'], 'INVALID')
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
+    def test_the_age_allowed_is_the_lesser_of_the_age_of_the_file_and_the_limit_of_the_evaluator_counted_from_the_independent_read(self):
+        def entry_aged(days):
+            entry = baseline_entry()
+            entry['independent_read']['completed_at'] = stamp(NOW - days * 86400)
+            return entry
+        # the file allows 180 days, the evaluator 80 (a record, and what the entry was made from, are kept 90): the evaluator's limit stands
+        _, row = self.evaluated([entry_aged(100)], max_age_days=180)
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'))
+        self.assertEqual({key: row['data'][key] for key in ('source', 'baseline_age_days', 'max_age_days', 'file_max_age_days', 'evaluator_limit_days',
+                                                              'age_counted_from')},
+                         {'source': 'EVIDENCE', 'baseline_age_days': 100, 'max_age_days': 80, 'file_max_age_days': 180, 'evaluator_limit_days': 80,
+                          'age_counted_from': 'independent_read.completed_at'})
+        _, row = self.evaluated([entry_aged(80)], max_age_days=180)
+        self.assertEqual(row['decision'], 'NO_CHANGE')                                                # the limit itself is inside
+        # the file allows less than the evaluator: the file's stands
+        _, row = self.evaluated([entry_aged(70)], max_age_days=60)
+        self.assertEqual((row['code'], row['data']['max_age_days']), ('BASELINE_EXPIRED', 60))
+        # a lower limit of the evaluator is the one that counts
+        _, row = self.evaluated([entry_aged(30)], max_age_days=180, params={'max_baseline_age_days': 20})
+        self.assertEqual((row['code'], row['data']['max_age_days'], row['data']['evaluator_limit_days']), ('BASELINE_EXPIRED', 20, 20))
+        # the age is of the independent read, not of the build: an old build read yesterday is young
+        old_build = baseline_entry()
+        old_build['build_sha'] = OLD
+        old_build['independent_read']['completed_at'] = stamp(NOW - 86400)
+        _, row = self.evaluated([old_build], max_age_days=2)
+        self.assertEqual((row['decision'], row['baseline_age_days']), ('NO_CHANGE', 1))
+        record = evaluate(Sim(), ('go1-26',), local=with_baselines([entry_aged(100)], max_age_days=180))
+        block = record['baselines']
+        self.assertEqual((block['max_age_days'], block['effective_max_age_days'], block['age_counted_from'], block['units']['go1-26']['state']),
+                         (180, 80, 'independent_read.completed_at', 'EXPIRED'))
+
     def test_a_readable_cycle_record_always_wins_over_the_evidence(self):
         wrong = baseline_entry('python3-13', packages={'xz': '1.0-r0'}, release='r45000000001-a1')
         record = evaluate(Sim(), ('python3-13',), local=with_baselines([wrong]))
@@ -4167,6 +4246,9 @@ class BaselineEvidenceTests(unittest.TestCase):
         self.assertEqual((row['decision'], row['code']), ('DEFERRED', 'CYCLE_IN_FLIGHT'))
         ev, row = self.evaluated([baseline_entry('python3-13')], unit='python3-13', sim=BaselineTests.expired_sim(91))
         self.assertEqual((row['decision'], row['baseline']['source'], ev.baseline_used), ('NO_CHANGE', 'EVIDENCE', {'python3-13'}))
+        self.assertEqual(row['baseline']['replaces'], {          # the record that gave way is told, with why: the evaluation says it existed
+            'code': 'BASELINE_EXPIRED', 'run': 45295882505, 'record_lost_run': 45295882505, 'baseline_age_days': 91, 'retention_days': 90,
+            'evidence': 'ARTIFACT_EXPIRED_FLAG', 'reason': 'a COMPLETE-candidate run of the unit has lost its record; no readable baseline is left'})
         none = decide(BaselineTests.expired_sim(91), local=with_baselines([]))
         self.assertEqual((none['decision'], none['code']), ('HOLD', 'BASELINE_EXPIRED'))     # no entry: the record expiry stands
 

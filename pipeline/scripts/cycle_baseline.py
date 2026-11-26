@@ -44,6 +44,8 @@ HEX64 = re.compile(r'[0-9a-f]{64}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 STAMP = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z')
 DAY_SECONDS = 86400
+AGE_FROM = 'independent_read.completed_at'     # the age of an entry is counted from the independent read, not from the build
+FUTURE_TOLERANCE_SECONDS = DAY_SECONDS       # an instant this far ahead of the evaluation is a clock skew; further, it is refused
 PROVES = (
     'the entry of the unit is of the form: the three evidences are there (the release record, the independent read and the SBOM), the members '
     'are exactly the unit and its -dev, the stable of the unit is the digest of the release, the release is of its build run and the list '
@@ -126,7 +128,7 @@ def _members(unit):
     return {unit, unit + '-dev'}
 
 
-def validate_entry(unit, raw, exclude):
+def validate_entry(unit, raw, exclude, now=None):
     """A baseline entry of ``unit``: the dict the evaluator uses; Invalid (with the reason) when it is not one of the three-evidence form."""
     if not isinstance(raw, dict):
         raise Invalid('the entry is not an object')
@@ -151,6 +153,8 @@ def validate_entry(unit, raw, exclude):
     completed = epoch_of(read['completed_at'])
     if completed is None:
         raise Invalid('the independent read has no instant of the form YYYY-MM-DDTHH:MM:SSZ')
+    if now is not None and completed > now + FUTURE_TOLERANCE_SECONDS:
+        raise Invalid('the independent read is dated in the future (more than a day after this evaluation): it would never expire')
     for name in ('members', 'stable'):
         value = read[name]
         if not isinstance(value, dict) or set(value) != _members(unit) \
@@ -187,10 +191,11 @@ def validate_entry(unit, raw, exclude):
             'packages': packages}
 
 
-def load(data, units, exclude):
+def load(data, units, exclude, now=None):
     """The file as the evaluator uses it: ``{'sha256', 'max_age_days', 'entries': {unit: entry}, 'errors': {unit: reason}}``.
 
-    ``units`` are the units of the catalog. Unread when the file is absent (``data`` is None) or is not of the form; an entry that is not
+    ``units`` are the units of the catalog; ``now`` (the instant of the evaluation) refuses, for that unit, an independent read dated more than
+    a day ahead of it. Unread when the file is absent (``data`` is None) or is not of the form; an entry that is not
     valid, or is of a unit that is not in the catalog, is an error of that unit only.
     """
     if data is None:
@@ -211,12 +216,12 @@ def load(data, units, exclude):
             errors[name] = 'the unit is not in the catalog'
             continue
         try:
-            entries[name] = validate_entry(name, raw, exclude)
+            entries[name] = validate_entry(name, raw, exclude, now)
         except Invalid as invalid:
             errors[name] = str(invalid)
     return {'sha256': hashlib.sha256(data).hexdigest(), 'max_age_days': document['max_age_days'], 'entries': entries, 'errors': errors}
 
 
 def age_days(entry, now):
-    """Whole days between the independent read of the entry and ``now``."""
+    """Whole days between the independent read of the entry and ``now`` (0 for an instant at most a day ahead, which ``load`` allows)."""
     return max(0, int((now - entry['completed']) // DAY_SECONDS))

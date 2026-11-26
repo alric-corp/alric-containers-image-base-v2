@@ -716,18 +716,23 @@ ser os mesmos digests; (c) o **SHA-256 do SBOM atestado do build** e o conjunto 
 depender do artifact que expira. **A regra do baseline não é uma escolha por unidade:** a candidata é a release para a qual o `stable` da unidade
 aponta em DEV; faltando qualquer das três evidências, a unidade continua `NO_BASELINE`, e uma tag stable sozinha nunca basta (D59).
 
-O avaliador lê o arquivo do **checkout do commit avaliado** (o `contents: read` que já tem; nenhuma IAM, AWS, requisição, segredo ou workflow novos),
+O avaliador lê o arquivo do **checkout do commit avaliado** (o `contents: read` que já tem; nenhuma IAM, AWS, segredo ou workflow novos, e **nenhum tipo de requisição novo**: cada unidade que usa evidência gasta cerca de 12 requisições a mais, as da leitura da base no commit do build, dentro das 400 do orçamento),
 uma vez, no molde da tabela estrutural. **Falha fechada, por unidade:** arquivo ausente, fora do esquema ou com chave repetida é o `HOLD`
 `BASELINE_EVIDENCE_NOT_READ` das unidades que precisam dele; uma entrada fora da forma (membros que não são a unidade e o `-dev`, `stable` diferente
 do digest da release, release que não é do run de build, lista de pacotes que não confere com o hash, evidência faltando) é o mesmo `HOLD` só da
 unidade dela; uma unidade sem entrada segue `NO_BASELINE`. **Nunca `NO_CHANGE` nem `ELIGIBLE` por evidência malformada.** Uma entrada mais velha que
-a idade declarada no arquivo (`max_age_days`, mostrada no registro) é `BASELINE_EXPIRED`. **Um registro de ciclo `COMPLETE` legível sempre vence a
+a idade permitida é `BASELINE_EXPIRED`: a idade permitida é a **menor** entre o `max_age_days` do arquivo e o `max_baseline_age_days` do avaliador (80, no
+máximo 89), contada **da leitura independente** (`independent_read.completed_at`), não do build; o registro diz as três (`max_age_days`,
+`effective_max_age_days`, `age_counted_from`). Um instante da leitura **além de agora mais um dia** nunca venceria e é `HOLD` da unidade
+(`BASELINE_EVIDENCE_NOT_READ`), no avaliador e no produtor. **Um registro de ciclo `COMPLETE` legível sempre vence a
 evidência** (as duas nunca se somam), um ciclo em andamento ou aberto em `HOLD` é o estado da unidade, e a evidência só entra no lugar de um
-registro que sumiu. O registro do avaliador traz `baselines` (o arquivo, o hash, a idade declarada e o estado de cada entrada: `USED`, `VALID`,
+registro que sumiu; quando entra no lugar de um registro expirado, a linha da unidade diz isso (`baseline.replaces`: o código, a execução, a idade e o motivo). O registro do avaliador traz `baselines` (o arquivo, o hash, a idade declarada e o estado de cada entrada: `USED`, `VALID`,
 `EXPIRED`, `INVALID`) e, na linha da unidade, `baseline.source: EVIDENCE`. **Não prova** que o registro da release, o destino ou o SBOM sejam,
 agora, o que a entrada diz: ela vem dos relatórios de uma leitura independente e do SBOM do build quando foi produzida, e o avaliador não tem AWS.
 O produtor `cycle_baseline_produce.py` é **offline** (sem rede nem nuvem): `entry` monta a entrada do relatório da leitura independente
-(`independent-read-dev.yml`) e do artifact do SBOM do build, e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem. Produzir as
+(`independent-read-dev.yml`) e do artifact do SBOM do build, **que tem de ser o do build da release**: o `validated-index.json` de cada membro carrega o digest do
+membro e o das plataformas (os mesmos que a leitura independente viu) e o SHA-256 dos três arquivos de SBOM, e o produtor recusa o SBOM em que um deles
+não bate (um SBOM de outro build, de outra imagem ou com um pacote editado); o `--sbom-digest` (o digest da listagem do artifact) é obrigatório; e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem; `verify` **recalcula** cada entrada do arquivo a partir dos artifacts e falha se uma não for a que o arquivo traz, para que um PR que mude o arquivo possa prová-lo. Produzir as
 entradas das unidades reais é outro trabalho (precisa da leitura independente). O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
 allowlist da #218 e deve entrar na lista protegida do gate (#290).
 
@@ -826,7 +831,7 @@ nem do ciclo, a mesma noção de destino do runner (`ACTIVE_RUN`: a unidade que 
 `ACTIVE_RUNS_NOT_READ`, `WORKFLOWS_NOT_READ`: `HOLD`); o orçamento:
 unidades por avaliação (`BUDGET_UNITS`, encerra a avaliação), runs de ciclo nas últimas 24 horas (`BUDGET_CYCLE_RUNS`),
 requisições GET da API (`BUDGET_REQUESTS`; os downloads de artifact não entram na conta) e unidades que um início posterior pode processar de uma vez, `max_active_units` da #235
-(`BUDGET_ACTIVE_UNITS`); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
+(`BUDGET_ACTIVE_UNITS`: as unidades além dos slots ficam `DEFERRED`, verde, e os slots vão para a que esperou mais, a de baseline mais antigo, o nome desempata); o histórico das avaliações (`SCHEDULE_HISTORY_NOT_READ`). Uma falha de execução do próprio avaliador
 é `HOLD` `EVALUATION_ERROR`, nunca uma decisão. Os valores dos limites são parâmetros declarados (o Owner os fixa).
 
 **Prazo de relógio (corte 3c-1b).** O passo do workflow tem `timeout-minutes: 15`, e um passo morto por ele não deixa

@@ -14,8 +14,15 @@ to, a missing evidence or an SBOM that is not exactly the one of the unit. ``mer
 declared age; the result is validated by the same reader the evaluator uses. Producing the entries of real units from the destination is a
 different job (it needs the independent read to run): this one only turns what the read left into an entry.
 
-  cycle_baseline_produce.py entry --unit go1-26 --report independent-read-reports.zip --sbom sbom-and-build-inputs-1.zip [--sbom-digest sha256:..]
+  cycle_baseline_produce.py entry --unit go1-26 --report independent-read-reports.zip --sbom sbom-and-build-inputs-1.zip --sbom-digest sha256:..
   cycle_baseline_produce.py merge --file pipeline/cycle-baselines.json --entry entry.json [--max-age-days N]
+  cycle_baseline_produce.py verify --file pipeline/cycle-baselines.json --evidence DIR     (DIR/<unit>/report.zip|report.json and DIR/<unit>/sbom.zip)
+
+The SBOM artifact must be the one of the build of the release: the ``validated-index.json`` of each member carries the digest of the member and
+of its platforms (the same the independent read saw) and the sha256 of each SBOM file, and the producer refuses an SBOM where any of them is not
+the one of the report or of the bytes in the zip. ``--sbom-digest`` (the digest the listing of the artifact gave) is not optional. An
+independent read dated more than a day ahead of now is refused. ``verify`` recomputes every entry of the file from the artifacts and fails when
+one is not the entry in the file, so a change of the file can be proven.
 """
 import argparse
 import hashlib
@@ -23,6 +30,7 @@ import io
 import json
 import re
 import sys
+import time
 import zipfile
 from importlib import util
 from pathlib import Path
@@ -44,6 +52,8 @@ route = _sibling('route_select')
 necessity = baseline.necessity
 RELEASE_OBJECT = re.compile(r'v2/DEV/releases/[A-Za-z0-9-]{1,64}/(r[1-9][0-9]{0,17}-a[1-9][0-9]{0,2})\.json')
 REQUIRED_CHECKS = ('release_source_sha', 'release_exact_catalog_units', 'release_source_run_attempt')
+PLATFORMS = (('linux/amd64', 'sbom/sbom-x86_64.spdx.json'), ('linux/arm64', 'sbom/sbom-aarch64.spdx.json'))
+INDEX_SBOM = 'sbom/sbom-index.spdx.json'
 REPORT_LIMIT = 4 * 1024 * 1024
 SBOM_LIMIT = 64 * 1024 * 1024
 DEFAULT_MAX_AGE_DAYS = 80
@@ -77,8 +87,51 @@ def _report(data):
         raise Refused(f'the report is not strict JSON: {error}') from error
 
 
-def entry_of(unit, report, sbom, sbom_digest=None):
-    """The entry of ``unit``: from the report of the independent read and the bytes of the SBOM artifact; Refused otherwise."""
+def bind_sbom(unit, report, sbom):
+    """The SBOM artifact is the one of the build of this release: Refused unless the ``validated-index.json`` of each member carries the digest of
+    the member and of its platforms that the independent read saw, and the sha256 of each of its three SBOM files, which are the bytes in the zip."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(sbom))
+    except zipfile.BadZipFile as error:
+        raise Refused('the SBOM is not a readable zip') from error
+    seen = {item['member']: item for item in report['members']}
+    for member in sorted(baseline._members(unit)):
+        item = seen[member]
+        platforms = item.get('platforms')
+        if not isinstance(platforms, dict) or set(platforms) != {name for name, _ in PLATFORMS} \
+                or not all(isinstance(v, str) and baseline.DIGEST.fullmatch(v) for v in platforms.values()):
+            raise Refused(f'the independent read has not the digests of the two platforms of {member}')
+        try:
+            index = baseline.strict_json(archive.read(f'{member}.oci/validated-index.json'))
+        except KeyError as error:
+            raise Refused(f'the SBOM has no validated-index.json of {member}') from error
+        except baseline.Unread as error:
+            raise Refused(f'the validated-index.json of {member} is not strict JSON') from error
+        if not isinstance(index, dict) or index.get('digest') != item['digest'] or index.get('platforms') != platforms:
+            raise Refused(f'the SBOM is not of the build of this release: the validated-index.json of {member} has other digests than the independent read')
+        wanted = {INDEX_SBOM: item['digest'], **{path: platforms[name] for name, path in PLATFORMS}}
+        listed = index.get('sboms')
+        found = {}
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, dict) or not isinstance(entry.get('path'), str) or entry['path'] in found:
+                raise Refused(f'the validated-index.json of {member} lists an SBOM that is not of the form, or twice')
+            found[entry['path']] = entry
+        if set(found) != set(wanted):
+            raise Refused(f'the validated-index.json of {member} does not list exactly its three SBOM files')
+        for path, subject in wanted.items():
+            try:
+                data = archive.read(f'{member}.oci/{path}')
+            except KeyError as error:
+                raise Refused(f'the SBOM has no {path} of {member}') from error
+            if found[path].get('subject') != subject or found[path].get('sha256') != hashlib.sha256(data).hexdigest():
+                raise Refused(f'the SBOM file {path} of {member} is not the one the build attested for the digest of the release')
+
+
+def entry_of(unit, report, sbom, sbom_digest, now=None):
+    """The entry of ``unit``: from the report of the independent read and the bytes of the SBOM artifact; Refused otherwise.
+
+    ``sbom_digest`` is the digest the listing of the artifact gave; it is mandatory. ``now`` (the clock by default) refuses an independent read
+    dated more than a day ahead of it."""
     members = sorted(baseline._members(unit))
     if not isinstance(report, dict) or report.get('record') not in baseline.RECORD_KINDS or report.get('schema_version') != 1 \
             or report.get('environment') != 'DEV':
@@ -133,8 +186,9 @@ def entry_of(unit, report, sbom, sbom_digest=None):
     if stamp is None or not isinstance(collector, dict) or not isinstance(collector.get('run'), str):
         raise Refused('the independent read has no instant or collector run')
     attested = hashlib.sha256(sbom).hexdigest()
-    if sbom_digest is not None and sbom_digest != 'sha256:' + attested:
-        raise Refused('the SBOM does not hash to the digest given for it')
+    if sbom_digest is None or sbom_digest != 'sha256:' + attested:
+        raise Refused('the SBOM does not hash to the digest given for it (the digest of its listing is mandatory)')
+    bind_sbom(unit, report, sbom)
     try:
         packages = necessity.baseline_packages(sbom, 'sha256:' + attested, members, route.factory_packages())
     except necessity.Unread as error:
@@ -146,7 +200,7 @@ def entry_of(unit, report, sbom, sbom_digest=None):
                                   'members': dict(sorted(digests.items())), 'stable': dict(sorted(stable.items()))},
              'sbom': {'sha256': attested, 'packages_sha256': baseline.packages_hash(listed), 'packages': listed}}
     try:
-        baseline.validate_entry(unit, entry, route.factory_packages())
+        baseline.validate_entry(unit, entry, route.factory_packages(), time.time() if now is None else now)
     except baseline.Invalid as error:
         raise Refused(f'the entry made is not a baseline: {error}') from error
     return entry
@@ -172,6 +226,28 @@ def merged(existing, entry, max_age_days=None):
     return text
 
 
+def verified(data, evidence, now=None):
+    """Recompute every entry of the file from the artifacts in ``evidence`` (``<unit>/report.zip`` or ``report.json``, ``<unit>/sbom.zip``)
+    and Refuse unless each is the entry the file has, and the file has no unit without its artifacts. The digest of the SBOM is the one of the
+    entry itself (what the listing gave when it was made). Returns a line that says how many entries were proven."""
+    document = baseline.strict_json(data)
+    units = [item.get('unit') for item in document.get('baselines', [])] if isinstance(document, dict) else []
+    found = baseline.load(data, units, route.factory_packages())
+    if found['errors']:
+        raise Refused('the file has entries that are not baselines: ' + ', '.join(sorted(found['errors'])))
+    for item in document['baselines']:
+        unit = item['unit']
+        folder = Path(evidence) / unit
+        reports = [folder / name for name in ('report.zip', 'report.json') if (folder / name).is_file()]
+        if len(reports) != 1 or not (folder / 'sbom.zip').is_file():
+            raise Refused(f'the evidence of {unit} is not in {folder} (one report.zip or report.json, and sbom.zip)')
+        sbom = _read(folder / 'sbom.zip', SBOM_LIMIT)
+        made = entry_of(unit, _report(_read(reports[0], REPORT_LIMIT)), sbom, 'sha256:' + item['sbom']['sha256'], now)
+        if made != item:
+            raise Refused(f'the entry of {unit} is not the one its artifacts give')
+    return f"{len(document['baselines'])} entries proven from their artifacts"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='cycle_baseline_produce.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -179,14 +255,19 @@ def main(argv=None):
     make.add_argument('--unit', required=True)
     make.add_argument('--report', required=True)
     make.add_argument('--sbom', required=True)
-    make.add_argument('--sbom-digest', default=None)
+    make.add_argument('--sbom-digest', required=True)
     put = commands.add_parser('merge')
     put.add_argument('--file', required=True)
     put.add_argument('--entry', required=True)
     put.add_argument('--max-age-days', type=int, default=None)
+    check = commands.add_parser('verify')
+    check.add_argument('--file', required=True)
+    check.add_argument('--evidence', required=True)
     arguments = parser.parse_args(argv)
     try:
-        if arguments.command == 'entry':
+        if arguments.command == 'verify':
+            print(verified(Path(arguments.file).read_bytes(), Path(arguments.evidence)))
+        elif arguments.command == 'entry':
             entry = entry_of(arguments.unit, _report(_read(arguments.report, REPORT_LIMIT)), _read(arguments.sbom, SBOM_LIMIT),
                              arguments.sbom_digest)
             print(json.dumps(entry, indent=2, ensure_ascii=True))

@@ -51,11 +51,33 @@ REPORT_ZIP = (FIXTURES / 'independent-read-reports.zip').read_bytes()
 SBOM_ZIP = (FIXTURES / 'sbom-and-build-inputs-1.zip').read_bytes()
 SBOM_DIGEST = 'sha256:1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198'
 REPORT = produce._report(REPORT_ZIP)
+CLOCK = baseline.epoch_of('2026-11-23T00:00:00Z')              # the day after the independent read of the fixtures
 UNITS = ['dotnet10', 'go1-25', 'go1-26', 'python3-13']
 
 
 def real_entry(unit='go1-26'):
-    return produce.entry_of(unit, copy.deepcopy(REPORT), SBOM_ZIP, SBOM_DIGEST)
+    return produce.entry_of(unit, copy.deepcopy(REPORT), SBOM_ZIP, SBOM_DIGEST, CLOCK)
+
+
+def retouched(data, changes):
+    """The zip ``data`` with the files in ``changes`` replaced (bytes) or removed (None), and the digest it now hashes to."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(out, 'w') as target:
+        for info in source.infolist():
+            if info.filename in changes:
+                if changes[info.filename] is not None:
+                    target.writestr(info, changes[info.filename])
+            else:
+                target.writestr(info, source.read(info))
+    made = out.getvalue()
+    return made, 'sha256:' + hashlib.sha256(made).hexdigest()
+
+
+def edited_index(member, change):
+    with zipfile.ZipFile(io.BytesIO(SBOM_ZIP)) as archive:
+        index = json.loads(archive.read(f'{member}.oci/validated-index.json'))
+    change(index)
+    return json.dumps(index, indent=2).encode()
 
 
 def sample_entry(unit='go1-25', run=44000000001):
@@ -103,7 +125,7 @@ class RealEvidenceTests(unittest.TestCase):
         self.assertEqual(len(entry['packages']), 22)
         self.assertEqual(entry['packages'][('busybox', 'x86_64')], '1.38.0-r3')
         self.assertEqual((entry['completed_at'], baseline.age_days(entry, entry['completed'] + 3 * 86400 + 5)), ('2026-11-22T15:03:45Z', 3))
-        self.assertEqual(baseline.age_days(entry, 0), 0)                                      # never negative
+        self.assertEqual(baseline.AGE_FROM, 'independent_read.completed_at')                  # the age is counted from the independent read
         self.assertEqual(loaded['sha256'], hashlib.sha256(text(document([real_entry()]))).hexdigest())
 
     def test_the_real_data_is_what_the_tests_say_it_is(self):
@@ -234,12 +256,12 @@ class FileTests(unittest.TestCase):
 
 
 class ProducerTests(unittest.TestCase):
-    def refused(self, change=None, expected='', sbom=SBOM_ZIP, digest=SBOM_DIGEST, unit='go1-26'):
+    def refused(self, change=None, expected='', sbom=SBOM_ZIP, digest=SBOM_DIGEST, unit='go1-26', now=CLOCK):
         report = copy.deepcopy(REPORT)
         if change:
             change(report)
         with self.assertRaises(produce.Refused) as caught:
-            produce.entry_of(unit, report, sbom, digest)
+            produce.entry_of(unit, report, sbom, digest, now)
         self.assertIn(expected, str(caught.exception))
 
     def test_a_report_that_is_not_complete_and_coherent_is_refused(self):
@@ -260,8 +282,76 @@ class ProducerTests(unittest.TestCase):
                 self.refused(lambda r: r.update(completed_at=value), 'no instant or collector run')
         self.refused(lambda r: r.pop('collector'), 'no instant or collector run')
         self.refused(lambda r: r['collector'].update(run=5), 'no instant or collector run')
-        self.assertEqual(produce.entry_of('go1-26', dict(copy.deepcopy(REPORT), completed_at='2026-11-22T15:03:45+00:00'), SBOM_ZIP)
+        self.assertEqual(produce.entry_of('go1-26', dict(copy.deepcopy(REPORT), completed_at='2026-11-22T15:03:45+00:00'), SBOM_ZIP, SBOM_DIGEST, CLOCK)
                          ['independent_read']['completed_at'], '2026-11-22T15:03:45Z')                                  # no fraction is fine too
+
+    def test_an_independent_read_dated_in_the_future_is_refused_by_the_producer_and_the_reader(self):
+        """P2-2 of the review of #294: an instant in the future would never expire."""
+        edge = baseline.epoch_of('2026-11-22T15:03:45Z')
+        for completed, now, ok in (('2099-01-01T00:00:00+00:00', CLOCK, False), ('2026-11-22T15:03:46+00:00', edge - 86400, False),
+                                   ('2026-11-22T15:03:45+00:00', edge - 86400, True), ('2026-11-22T15:03:45+00:00', edge, True),
+                                   ('2026-11-22T15:03:45+00:00', edge - 86401, False)):
+            with self.subTest(completed=completed, now=now - edge):
+                if ok:
+                    self.assertEqual(produce.entry_of('go1-26', dict(copy.deepcopy(REPORT), completed_at=completed), SBOM_ZIP, SBOM_DIGEST, now)['unit'], 'go1-26')
+                else:
+                    self.refused(lambda r: r.update(completed_at=completed), 'dated in the future', now=now)
+        entry = sample_entry('go1-25')
+        for at, now, ok in (('2026-11-22T15:03:45Z', baseline.epoch_of('2026-11-21T15:03:45Z'), True), ('2026-11-22T15:03:46Z', baseline.epoch_of('2026-11-21T15:03:45Z'), False),
+                            ('2099-01-01T00:00:00Z', CLOCK, False), ('2026-11-22T15:03:45Z', None, True), ('2099-01-01T00:00:00Z', None, True)):
+            with self.subTest(read_at=at, reader_now=now):
+                entry['independent_read']['completed_at'] = at
+                if ok:
+                    checked = baseline.validate_entry('go1-25', entry, EXCLUDE, now)
+                    self.assertEqual(baseline.age_days(checked, checked['completed'] - 5), 0)            # a skew of a day has age 0
+                else:
+                    with self.assertRaises(baseline.Invalid) as caught:
+                        baseline.validate_entry('go1-25', entry, EXCLUDE, now)
+                    self.assertIn('dated in the future', str(caught.exception))
+        loaded = baseline.load(text(document([dict(sample_entry('go1-25'), independent_read=dict(sample_entry('go1-25')['independent_read'],
+                                                                                         completed_at='2099-01-01T00:00:00Z'))])), UNITS, EXCLUDE, CLOCK)
+        self.assertEqual((loaded['entries'], list(loaded['errors'])), ({}, ['go1-25']))
+
+    def test_verify_recomputes_every_entry_from_its_artifacts_and_refuses_a_file_that_says_more(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / 'go1-26').mkdir()
+            (folder / 'go1-26' / 'report.zip').write_bytes(REPORT_ZIP)
+            (folder / 'go1-26' / 'sbom.zip').write_bytes(SBOM_ZIP)
+            good = text(document([real_entry()]))
+            self.assertEqual(produce.verified(good, folder, CLOCK), '1 entries proven from their artifacts')
+            self.assertEqual(produce.verified(text(document([])), folder, CLOCK), '0 entries proven from their artifacts')
+            forged = real_entry()
+            forged['sbom']['packages'][0]['version'] = '9.9.9-r0'
+            forged['sbom']['packages_sha256'] = baseline.packages_hash(forged['sbom']['packages'])        # a list and a hash that agree, and are not the SBOM's
+            for name, data in (('a package edited with its hash recomputed', text(document([forged]))),
+                               ('a release record hash edited', text(document([dict(real_entry(), release_record={'object_sha256': 'f' * 64})]))),
+                               ('a stable edited', text(document([dict(real_entry(), build_sha='a' * 40)])))):
+                with self.subTest(name), self.assertRaises(produce.Refused) as caught:
+                    produce.verified(data, folder, CLOCK)
+                self.assertIn('not the one its artifacts give', str(caught.exception))
+            with self.assertRaises(produce.Refused):
+                produce.verified(text(document([sample_entry('go1-25')])), folder, CLOCK)          # no artifacts for the unit
+            for name, data in (('an age out of the bounds', text(document([real_entry()], max_age_days=500))),
+                               ('entries out of order', text(document([real_entry(), dict(real_entry(), unit='go1-25')])))):
+                with self.subTest(name), self.assertRaises((produce.Refused, baseline.Unread)):
+                    produce.verified(data, folder, CLOCK)                                          # the file is read back with the reader of the evaluator
+            (folder / 'go1-26' / 'report.json').write_bytes(b'{}')
+            with self.assertRaises(produce.Refused):
+                produce.verified(good, folder, CLOCK)                                              # two reports: which one?
+            (folder / 'go1-26' / 'report.json').unlink()
+            (folder / 'go1-26' / 'sbom.zip').write_bytes(retouched(SBOM_ZIP, {'go1-26.oci/sbom/sbom-x86_64.spdx.json': b'{}'})[0])
+            with self.assertRaises(produce.Refused):
+                produce.verified(good, folder, CLOCK)                                              # the artifacts are not the entry's
+            (folder / 'go1-26' / 'sbom.zip').write_bytes(SBOM_ZIP)
+            (folder / 'file.json').write_bytes(good)
+            with unittest.mock.patch('sys.stdout', io.StringIO()) as out, unittest.mock.patch('time.time', return_value=CLOCK):
+                self.assertEqual(produce.main(['verify', '--file', str(folder / 'file.json'), '--evidence', str(folder)]), 0)
+            self.assertIn('1 entries proven', out.getvalue())
+            (folder / 'file.json').write_bytes(text(document([forged])))
+            with unittest.mock.patch('sys.stderr', io.StringIO()) as errors, unittest.mock.patch('time.time', return_value=CLOCK):
+                self.assertEqual(produce.main(['verify', '--file', str(folder / 'file.json'), '--evidence', str(folder)]), 2)
+            self.assertIn('refused:', errors.getvalue())
 
     def test_the_release_the_stable_points_to_needs_the_release_record_read_exactly_once(self):
         self.refused(lambda r: r.update(reads=[x for x in r['reads'] if x['service'] != 's3' or x['operation'] != 'GetObject']), 'release record')
@@ -294,9 +384,45 @@ class ProducerTests(unittest.TestCase):
 
     def test_the_sbom_is_the_one_of_the_unit_and_hashes_to_the_digest_given(self):
         self.refused(None, 'does not hash to the digest given', digest='sha256:' + '0' * 64)
-        self.refused(None, 'not the baseline of the unit', sbom=signed.sbom_zip(members=('python3-13', 'python3-13-dev')), digest=None)
-        self.refused(None, 'not the baseline of the unit', sbom=b'not a zip', digest=None)
-        self.assertEqual(produce.entry_of('go1-26', copy.deepcopy(REPORT), SBOM_ZIP)['sbom']['sha256'], SBOM_DIGEST[len('sha256:'):])      # no digest given
+        self.refused(None, 'digest of its listing is mandatory', digest=None)               # the digest of the listing is not optional
+        other = signed.sbom_zip(members=('python3-13', 'python3-13-dev'))
+        self.refused(None, 'no validated-index.json', sbom=other, digest='sha256:' + hashlib.sha256(other).hexdigest())
+        self.refused(None, 'not a readable zip', sbom=b'not a zip', digest='sha256:' + hashlib.sha256(b'not a zip').hexdigest())
+
+    def test_the_sbom_has_to_be_the_one_of_the_build_of_the_release_not_only_one_of_the_unit(self):
+        """P2-1 of the review of #294: the validated-index.json of each member carries the digests the independent read saw and the sha256 of its
+        SBOM files; an SBOM that only looks like the unit's is refused, whatever digest the listing would give it."""
+        index, other = 'go1-26.oci/validated-index.json', 'sha256:' + '9' * 64
+        with zipfile.ZipFile(io.BytesIO(SBOM_ZIP)) as archive:
+            sbom_x64 = archive.read('go1-26.oci/sbom/sbom-x86_64.spdx.json')
+            sbom_index = archive.read('go1-26-dev.oci/sbom/sbom-index.spdx.json')
+        cases = (
+            ('the digest of the member is another build', {index: edited_index('go1-26', lambda d: d.update(digest=other))}, 'not of the build of this release'),
+            ('a platform is another build', {index: edited_index('go1-26', lambda d: d['platforms'].update({'linux/amd64': other}))},
+             'not of the build of this release'),
+            ('a platform less', {index: edited_index('go1-26', lambda d: d['platforms'].pop('linux/arm64'))}, 'not of the build of this release'),
+            ('the validated index of a member is absent', {index: None}, 'no validated-index.json of go1-26'),
+            ('an SBOM file with a package version edited', {'go1-26.oci/sbom/sbom-x86_64.spdx.json': sbom_x64.replace(b'ca-certificates-bundle@20261020-r0', b'ca-certificates-bundle@20261020-r9')},
+             'not the one the build attested'),
+            ('an SBOM file of another image', {'go1-26.oci/sbom/sbom-x86_64.spdx.json': sbom_index}, 'not the one the build attested'),
+            ('the index SBOM of the dev member edited', {'go1-26-dev.oci/sbom/sbom-index.spdx.json': sbom_index + b' '}, 'not the one the build attested'),
+            ('an SBOM file absent', {'go1-26.oci/sbom/sbom-aarch64.spdx.json': None}, 'no sbom/sbom-aarch64.spdx.json of go1-26'),
+            ('a listed SBOM less', {index: edited_index('go1-26', lambda d: d['sboms'].pop())}, 'does not list exactly'),
+            ('a listed SBOM twice', {index: edited_index('go1-26', lambda d: d['sboms'].append(dict(d['sboms'][0])))}, 'or twice'),
+            ('a listed SBOM that is not an object', {index: edited_index('go1-26', lambda d: d['sboms'].__setitem__(0, 5))}, 'or twice'),
+            ('a subject that is another digest', {index: edited_index('go1-26', lambda d: d['sboms'][1].update(subject=other))}, 'not the one the build attested'),
+            ('a hash that is another', {index: edited_index('go1-26', lambda d: d['sboms'][2].update(sha256='0' * 64))}, 'not the one the build attested'),
+            ('sboms that is not a list', {index: edited_index('go1-26', lambda d: d.update(sboms={}))}, 'does not list exactly'),
+            ('a validated index that is not an object', {index: b'[]'}, 'not of the build of this release'),
+            ('a validated index with a repeated key', {index: b'{"digest": "a", "digest": "b"}'}, 'not strict JSON'))
+        for name, changes, expected in cases:
+            with self.subTest(name):
+                made, digest = retouched(SBOM_ZIP, changes)
+                self.refused(None, expected, sbom=made, digest=digest)
+        self.refused(lambda r: r['members'][0].pop('platforms'), 'digests of the two platforms')
+        self.refused(lambda r: r['members'][0]['platforms'].pop('linux/arm64'), 'digests of the two platforms')
+        self.refused(lambda r: r['members'][0]['platforms'].update({'linux/amd64': 'sha256:12'}), 'digests of the two platforms')
+        self.assertEqual(real_entry()['unit'], 'go1-26')                                       # the real pair is bound
 
     def test_the_report_is_read_from_its_json_or_from_the_zip_of_the_artifact(self):
         with zipfile.ZipFile(io.BytesIO(REPORT_ZIP)) as archive:
@@ -339,7 +465,7 @@ class ProducerTests(unittest.TestCase):
             (folder / 'report.zip').write_bytes(REPORT_ZIP)
             (folder / 'sbom.zip').write_bytes(SBOM_ZIP)
             out = io.StringIO()
-            with unittest.mock.patch('sys.stdout', out):
+            with unittest.mock.patch('sys.stdout', out), unittest.mock.patch('time.time', return_value=CLOCK):
                 self.assertEqual(produce.main(['entry', '--unit', 'go1-26', '--report', str(folder / 'report.zip'), '--sbom', str(folder / 'sbom.zip'),
                                                '--sbom-digest', SBOM_DIGEST]), 0)
             entry = json.loads(out.getvalue())
@@ -354,8 +480,12 @@ class ProducerTests(unittest.TestCase):
             errors = io.StringIO()
             with unittest.mock.patch('sys.stderr', errors):
                 self.assertEqual(produce.main(['merge', '--file', str(target), '--entry', str(folder / 'bad.json')]), 2)
-                self.assertEqual(produce.main(['entry', '--unit', 'go1-25', '--report', str(folder / 'report.zip'), '--sbom', str(folder / 'sbom.zip')]), 2)
-                self.assertEqual(produce.main(['entry', '--unit', 'go1-26', '--report', str(folder / 'missing'), '--sbom', str(folder / 'sbom.zip')]), 2)
+                self.assertEqual(produce.main(['entry', '--unit', 'go1-25', '--report', str(folder / 'report.zip'), '--sbom', str(folder / 'sbom.zip'),
+                                               '--sbom-digest', SBOM_DIGEST]), 2)
+                self.assertEqual(produce.main(['entry', '--unit', 'go1-26', '--report', str(folder / 'missing'), '--sbom', str(folder / 'sbom.zip'),
+                                               '--sbom-digest', SBOM_DIGEST]), 2)
+                with self.assertRaises(SystemExit):                                               # the digest of the listing is not optional
+                    produce.main(['entry', '--unit', 'go1-26', '--report', str(folder / 'report.zip'), '--sbom', str(folder / 'sbom.zip')])
             self.assertEqual(target.read_bytes(), before)                                 # nothing was written
             self.assertIn('refused:', errors.getvalue())
 

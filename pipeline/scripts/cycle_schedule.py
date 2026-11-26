@@ -75,7 +75,7 @@ write the destination or in the cycle workflow, the same notion of destination a
 (``ACTIVE_RUN``: the ELIGIBLE units are DEFERRED; ``ACTIVE_RUN_STUCK``, ``ACTIVE_RUNS_NOT_READ``, ``WORKFLOWS_NOT_READ``: HOLD); the budget: units per evaluation
 (``BUDGET_UNITS``, stops the evaluation), cycle runs in the last 24 hours (``BUDGET_CYCLE_RUNS``), requests
 (``BUDGET_REQUESTS``) and units a later start may process at once, ``max_active_units`` of #235
-(``BUDGET_ACTIVE_UNITS``); the history of the evaluations (``SCHEDULE_HISTORY_NOT_READ``).
+(``BUDGET_ACTIVE_UNITS``: the units beyond the slots are DEFERRED, green, the one that waited longest first); the history of the evaluations (``SCHEDULE_HISTORY_NOT_READ``).
 
 Lateness. The record says when the last concluded evaluation ended and how late this one is against the expected
 interval (a declared parameter): ``since_last_seconds``, ``late_by_seconds``, ``late``. The first evaluation has
@@ -1235,7 +1235,7 @@ class Evaluation:
         if self._baseline_file is None:
             try:
                 self._baseline_file = (baseline_evidence.load(self.local[0](baseline_evidence.PATH), [name for name, _ in self.catalog],
-                                                              route.factory_packages()), None)
+                                                              route.factory_packages(), self.now), None)
             except baseline_evidence.Unread as unread:
                 self._baseline_file = (None, str(unread)[:200])
             except (OSError, ValueError, route.Refused) as error:
@@ -1268,12 +1268,20 @@ class Evaluation:
         entry = loaded['entries'].get(unit)
         if entry is None:
             raise original
-        age = baseline_evidence.age_days(entry, self.now)
-        if age > loaded['max_age_days']:
-            raise Stop('BASELINE_EXPIRED', source='EVIDENCE', release=entry['release'], baseline_age_days=age,
-                       max_age_days=loaded['max_age_days'], reason='the baseline evidence of the unit is older than the age the file declares')
+        age, limit = baseline_evidence.age_days(entry, self.now), self.evidence_age_limit(loaded)
+        if age > limit:
+            raise Stop('BASELINE_EXPIRED', source='EVIDENCE', release=entry['release'], baseline_age_days=age, max_age_days=limit,
+                       file_max_age_days=loaded['max_age_days'], evaluator_limit_days=self.params['max_baseline_age_days'],
+                       age_counted_from=baseline_evidence.AGE_FROM,
+                       reason='the baseline evidence of the unit is older than the age allowed (the lesser of the age the file declares and the limit of the evaluator)')
         self.baseline_used.add(unit)
-        return ('EVIDENCE', entry)
+        return ('EVIDENCE', entry, original)
+
+    def evidence_age_limit(self, loaded):
+        """The age, in days, after which an entry of the file is an expired baseline: the lesser of the ``max_age_days`` the file declares and
+        the ``max_baseline_age_days`` of the evaluator (a record is kept 90 days, and so is what the entry was made from). The age is counted from
+        the independent read of the entry (``independent_read.completed_at``), not from the build."""
+        return min(loaded['max_age_days'], self.params['max_baseline_age_days'])
 
     def _baselines_record(self):
         """What the evaluation did with the baseline evidence: the file, and the state of each entry (USED, VALID, EXPIRED, INVALID)."""
@@ -1287,9 +1295,10 @@ class Evaluation:
             units[unit] = {'state': 'INVALID', 'reason': reason}
         for unit, entry in loaded['entries'].items():
             age = baseline_evidence.age_days(entry, self.now)
-            state = 'EXPIRED' if age > loaded['max_age_days'] else 'USED' if unit in self.baseline_used else 'VALID'
+            state = 'EXPIRED' if age > self.evidence_age_limit(loaded) else 'USED' if unit in self.baseline_used else 'VALID'
             units[unit] = {'state': state, 'release': entry['release'], 'age_days': age}
         return {'path': baseline_evidence.PATH, 'sha256': loaded['sha256'], 'state': 'OK', 'max_age_days': loaded['max_age_days'],
+                'effective_max_age_days': self.evidence_age_limit(loaded), 'age_counted_from': baseline_evidence.AGE_FROM,
                 'units': dict(sorted(units.items())), 'proves': list(baseline_evidence.PROVES),
                 'does_not_prove': list(baseline_evidence.DOES_NOT_PROVE)}
 
@@ -1538,6 +1547,7 @@ class Evaluation:
         else:
             read, baseline = state[1], state[2]
         row['baseline_age_days'] = self._age_days(baseline['created'])
+        row['waiting_since'] = _stamp(baseline['created'])
         row['baseline_aging'] = row['baseline_age_days'] > self.params['max_baseline_age_days']
         # the basis now and at the baseline
         current = self.basis(self.sha, unit)
@@ -1548,7 +1558,10 @@ class Evaluation:
         if state[0] == 'EVIDENCE':
             row['baseline'] = {'source': 'EVIDENCE', 'release': entry['release'], 'build_run': entry['build_run'], 'build_sha': entry['build_sha'],
                                'independent_read': entry['collector_run'], 'release_record_sha256': entry['release_record']['object_sha256'],
-                               'sbom_sha256': entry['sbom']['sha256'], 'basis': before}
+                               'sbom_sha256': entry['sbom']['sha256'], 'basis': before,
+                               'replaces': {'code': state[2].code, **{name: state[2].data[name] for name in (
+                                   'run', 'record_lost_run', 'record_lost_conclusion', 'baseline_age_days', 'retention_days', 'evidence')
+                                   if name in state[2].data}, 'reason': str(state[2].data.get('reason', ''))[:200]}}
         changed = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != before[name]]
         second, key_basis = None, current
         if not changed:
@@ -1706,9 +1719,9 @@ class Evaluation:
                 units.append(self.decide(name))
         blockers = [hold['code'] for hold in holds if hold['unit'] is None]
         selected = 0
-        for unit in units:
-            if unit['decision'] != 'ELIGIBLE':
-                continue
+        # the slots go to the units that have waited longest (the oldest baseline first, the name breaks a tie), so no unit starves
+        for unit in sorted((item for item in units if item['decision'] == 'ELIGIBLE'),
+                           key=lambda item: (item.get('waiting_since') or '', item['unit'])):
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
             elif unit.get('action') == 'PIN_UPDATE_REQUEST':
@@ -1717,8 +1730,10 @@ class Evaluation:
                 unit.update(decision='DEFERRED', code=deferrals[0], reasons=[], dedup_key=None,
                             data={'deferrals': list(deferrals), 'would_be_eligible_for': list(unit['reasons'])})
             elif selected >= self.params['max_active_units']:
-                unit.update(decision='HOLD', code='BUDGET_ACTIVE_UNITS', reasons=[], dedup_key=None,
-                            data={'limit': self.params['max_active_units']})
+                # no slot left: the unit waits for the next evaluation (a green deferral, not a failure); nothing is dispatched for it now
+                unit.update(decision='DEFERRED', code='BUDGET_ACTIVE_UNITS', reasons=[], dedup_key=None,
+                            data={'limit': self.params['max_active_units'], 'would_be_eligible_for': list(unit['reasons']),
+                                  'waiting_since': unit.get('waiting_since')})
             else:
                 selected += 1
         if getattr(self.reader, 'exceeded', False):
