@@ -975,7 +975,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -1831,6 +1831,11 @@ class Evaluation:
             decision = 'STRUCTURAL_ONLY'
         else:
             decision = 'NO_CHANGE'
+        # an entry of the baseline evidence that expired: the unit is undecided until it is renewed, and the log says it in every run
+        expired = [{'unit': unit['unit'], 'release': unit['data'].get('release'), 'baseline_age_days': unit['data'].get('baseline_age_days'),
+                    'max_age_days': unit['data'].get('max_age_days')}
+                   for unit in units if unit['decision'] == 'HOLD' and unit['code'] == 'BASELINE_EXPIRED'
+                   and unit.get('data', {}).get('source') == 'EVIDENCE']
         aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days'],
                   **({'source': 'EVIDENCE', 'expires_in_days': unit['baseline_expires_in_days']} if 'baseline_expires_in_days' in unit else {})}
                  for unit in units if unit.get('baseline_aging')]
@@ -1839,7 +1844,7 @@ class Evaluation:
                 'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
-                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
+                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging, 'baselines_expired': expired,
                 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
 
 
@@ -1985,6 +1990,9 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
               f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in records_aging),
               flush=True)
+    if verdict['baselines_expired']:
+        print('::warning::baseline evidence EXPIRED, the unit is undecided until it is renewed (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d (limit {item['max_age_days']}d)" for item in verdict['baselines_expired']), flush=True)
     if evidence_aging:
         print('::warning::baseline evidence about to expire, renew it (an independent read of the unit and the offline producer): '
               + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)

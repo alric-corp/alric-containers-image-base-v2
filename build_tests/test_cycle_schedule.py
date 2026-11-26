@@ -506,7 +506,7 @@ class RealRunsTests(unittest.TestCase):
         self.assertEqual(record['gates']['ci'], {'state': 'OK', 'code': None, 'run': 45290582452})
         self.assertEqual(record['verdict'], {
             'decision': 'NO_CHANGE', 'counts': {'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}, 'holds': [],
-            'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
+            'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
@@ -4577,6 +4577,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                     else:
                         self.assertEqual(aging, [])
                     self.assertEqual(record['verdict']['structural_cleared'], [])                     # the standing pair is armed, not stale
+                    self.assertEqual(record['verdict']['baselines_expired'], [])                      # nothing expired up to the day 80
                     self.assertEqual(record['verdict']['indeterminate'], [])
             for days in (81, 82, 120):
                 with self.subTest(unit=unit, days=days):
@@ -4586,6 +4587,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                     self.assertEqual((row['data']['source'], row['data']['baseline_age_days'], row['data']['max_age_days']), ('EVIDENCE', days, 80))
                     verdict = record['verdict']
                     self.assertEqual((verdict['decision'], verdict['indeterminate']), ('STRUCTURAL_ONLY', []))      # green: nothing red for anyone
+                    self.assertEqual(verdict['baselines_expired'], [{'unit': unit, 'release': self.RELEASES[unit][0], 'baseline_age_days': days, 'max_age_days': 80}])
                     self.assertIn({'unit': unit, 'code': 'BASELINE_EXPIRED'}, verdict['structural'])
                     self.assertEqual(unit_of(record, 'go1-27')['code'], 'NO_BASELINE')                               # the other unit is not touched
                     self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
@@ -4606,29 +4608,41 @@ class RepositoryBaselineTests(unittest.TestCase):
         self.assertEqual((record['verdict']['decision'], record['verdict']['eligible'], record['verdict']['indeterminate']), ('ELIGIBLE', ['python3-13'], []))
         self.assertIn({'unit': 'nodejs24', 'code': 'BASELINE_EXPIRED'}, record['verdict']['structural'])
 
-    def test_the_log_warns_before_the_expiry_and_says_the_expired_block_is_structural_and_not_stale(self):
-        entry = self.entries()['entries']['go1-26']
-        for days, expected, unexpected in ((60, None, 'about to expire'), (72, 'go1-26 72d, 8d left', 'cleared'), (81, 'go1-26 BASELINE_EXPIRED', 'cleared')):
-            now = entry['completed'] + days * 86400 + 3600
-            sim = Sim()
-            out, err = io.StringIO(), io.StringIO()
-            local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
-            with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                    unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
-                arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='go1-26')
-                code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=HEAD), reader=sim, fetcher=sim, ask=ask, clock=lambda: now,
-                                     source=self.index_source(entry, now), verifiers={'verify': Source.verify})
-            with self.subTest(days=days):
-                self.assertEqual(code, 0, err.getvalue())
-                if expected:
-                    self.assertIn(expected, out.getvalue())
-                self.assertNotIn(unexpected, out.getvalue())
-                if days == 72:
-                    self.assertIn('::warning::baseline evidence about to expire, renew it', out.getvalue())
-                    self.assertNotIn('baseline older than', out.getvalue())          # it is not the warning of a record (that one says the record expires)
-                if days == 81:
-                    self.assertIn('::notice::structural blocks, no effect: ', out.getvalue())
-                    self.assertNotIn('::warning::', out.getvalue())
+    def log_at(self, unit, days):
+        entry = self.entries()['entries'][unit]
+        now = entry['completed'] + days * 86400 + 3600
+        out, err = io.StringIO(), io.StringIO()
+        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        sim = Sim()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
+            arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=unit)
+            code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=HEAD), reader=sim, fetcher=sim, ask=ask, clock=lambda: now,
+                                 source=self.index_source(entry, now), verifiers={'verify': Source.verify})
+        self.assertEqual(code, 0, err.getvalue())
+        return out.getvalue()
+
+    def test_the_log_warns_before_the_expiry_and_in_every_run_from_the_day_81_while_the_unit_stays_expired(self):
+        """The review of #300 (P2-1): the warning must not end on the day 81, when the unit is undecided and nobody is looking."""
+        for unit in EVIDENCE_UNITS:
+            for days in (60, 69, 70, 72, 80, 81, 82, 100, 120):
+                with self.subTest(unit=unit, days=days):
+                    log = self.log_at(unit, days)
+                    soon, expired = '::warning::baseline evidence about to expire, renew it', '::warning::baseline evidence EXPIRED'
+                    self.assertNotIn('cleared', log)                                   # the standing pair is never reported as stale
+                    self.assertNotIn('baseline older than', log)                       # and the warning of a record is not this one
+                    if days < 70:
+                        self.assertNotIn(soon, log)
+                        self.assertNotIn(expired, log)
+                    elif days <= 80:
+                        self.assertIn(f'{soon}', log)
+                        self.assertIn(f'{unit} {days}d, {80 - days}d left', log)
+                        self.assertNotIn(expired, log)
+                    else:
+                        self.assertIn(expired, log)                                    # a warning in every run, with the age and the limit
+                        self.assertIn(f'{unit} {days}d (limit 80d)', log)
+                        self.assertNotIn(soon, log)
+                        self.assertIn(f'{unit} BASELINE_EXPIRED', log)                # and the structural notice, as before
 
 
 def necessity_url(which):
