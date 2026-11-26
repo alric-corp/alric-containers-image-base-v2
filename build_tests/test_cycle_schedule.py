@@ -4492,8 +4492,11 @@ class RepositoryBaselineTests(unittest.TestCase):
             clock = max(entry['completed'] for entry in loaded['entries'].values()) + 86400
             self.assertEqual(produce.verified(ORIGINAL_READER(ROOT)(schedule.baseline_evidence.PATH), folder, clock),
                              f"{len(loaded['entries'])} entries proven from their artifacts")
-        stray = sorted(path.name for path in REAL_DIR.iterdir() if path.is_dir() and path.name not in loaded['entries'])
-        self.assertEqual(stray, [], 'fixtures of a unit that has no entry in the file')
+        # nothing else in the folder: no fixture of a unit that has no entry, no loose file at the top (but the two of go1-26), no extra file in a unit
+        found = sorted(str(path.relative_to(REAL_DIR)) for path in REAL_DIR.rglob('*'))
+        expected = sorted(['independent-read-reports.zip', 'sbom-and-build-inputs-1.zip'] +
+                          [name for unit in loaded['entries'] if unit != 'go1-26' for name in (unit, f'{unit}/report.zip', f'{unit}/sbom.zip')])
+        self.assertEqual(found, expected, 'a file or a folder in build_tests/baseline_real that is not the proof of an entry of the file')
 
     def test_the_evaluator_over_the_real_tree_takes_each_unit_out_of_NO_BASELINE_and_the_armed_pair_is_not_stale(self):
         """Each real entry is the baseline of its unit: the officials are simulated with an index that is exactly the packages of the entry, so the
