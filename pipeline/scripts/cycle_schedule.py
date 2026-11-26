@@ -283,6 +283,7 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
           'max_baseline_age_days': (1, RETENTION_DAYS - 1),
           'max_in_flight_minutes': (CYCLE_JOB_TIMEOUT_MINUTES + 5, 1380)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
+EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
@@ -1275,7 +1276,7 @@ class Evaluation:
                        age_counted_from=baseline_evidence.AGE_FROM,
                        reason='the baseline evidence of the unit is older than the age allowed (the lesser of the age the file declares and the limit of the evaluator)')
         self.baseline_used.add(unit)
-        return ('EVIDENCE', entry, original)
+        return ('EVIDENCE', entry, original, limit)
 
     def evidence_age_limit(self, loaded):
         """The age, in days, after which an entry of the file is an expired baseline: the lesser of the ``max_age_days`` the file declares and
@@ -1549,6 +1550,10 @@ class Evaluation:
         row['baseline_age_days'] = self._age_days(baseline['created'])
         row['waiting_since'] = _stamp(baseline['created'])
         row['baseline_aging'] = row['baseline_age_days'] > self.params['max_baseline_age_days']
+        if state[0] == 'EVIDENCE':
+            # an entry of the evidence file is about to expire EVIDENCE_WARNING_DAYS before its limit: a green warning, the day to renew it
+            row['baseline_expires_in_days'] = state[3] - row['baseline_age_days']
+            row['baseline_aging'] = row['baseline_expires_in_days'] <= EVIDENCE_WARNING_DAYS
         # the basis now and at the baseline
         current = self.basis(self.sha, unit)
         before = self.basis(read['build_sha'], unit)
@@ -1782,6 +1787,8 @@ class Evaluation:
         for unit, code in sorted(table or ()):
             if unit not in names:
                 not_evaluated.append({'unit': unit, 'code': code})
+            elif code == 'BASELINE_EXPIRED' and (names[unit].get('baseline') or {}).get('source') == 'EVIDENCE':
+                continue      # the standing pair of a unit baselined by evidence: armed for the day the entry expires, not stale
             elif decided and (names[unit]['decision'] != 'HOLD' or (names[unit]['code'] in STRUCTURAL_CODES and names[unit]['code'] != code)):
                 # the unit went past the block, or is blocked by another structural block (its next, real one): informed, not an
                 # error; the pair of the block it is in now has its own line in the table (or is the red STRUCTURAL_PAIR_UNKNOWN)
@@ -1798,8 +1805,9 @@ class Evaluation:
             decision = 'STRUCTURAL_ONLY'
         else:
             decision = 'NO_CHANGE'
-        aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
-                 if unit.get('baseline_aging')]
+        aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days'],
+                  **({'source': 'EVIDENCE', 'expires_in_days': unit['baseline_expires_in_days']} if 'baseline_expires_in_days' in unit else {})}
+                 for unit in units if unit.get('baseline_aging')]
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
                 'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
                 'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
@@ -1945,10 +1953,15 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print('::notice::structural block cleared, remove the pair from ' + STRUCTURAL_PATH + ': ' + ', '.join(
             sorted(f"{item['unit']} {item['code']} -> {item['now']} {item['now_code']}" for item in verdict['structural_cleared'])),
               flush=True)
-    if verdict['baselines_aging']:
+    records_aging = [item for item in verdict['baselines_aging'] if item.get('source') != 'EVIDENCE']
+    evidence_aging = [item for item in verdict['baselines_aging'] if item.get('source') == 'EVIDENCE']
+    if records_aging:
         print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
-              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in verdict['baselines_aging']),
+              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in records_aging),
               flush=True)
+    if evidence_aging:
+        print('::warning::baseline evidence about to expire, renew it (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
     return 0
 
 
