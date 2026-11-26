@@ -509,7 +509,7 @@ class InputTests(RegistryCase):
     def test_4_1_image_base_repositories_maps_the_catalog_injectively(self):
         mapping = image_base_repositories(ARTIFACTS)
         self.assertEqual(mapping, tuple((name, 'image-base-' + name) for name in ARTIFACTS))
-        self.assertEqual(len(mapping), 18)
+        self.assertEqual(len(mapping), 24)
         destination = RegistryDestination(DEV, ACCOUNT, REGION, mapping, ScriptedTransport((), region=REGION))
         self.assertEqual(destination.repositories, mapping)  # DR-04: every decided name is valid
         for value in ([GO], (GO, 5), None):

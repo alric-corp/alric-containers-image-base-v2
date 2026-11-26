@@ -14,6 +14,15 @@ python3-14-dev, which are not V1 data: they come from the owner's decision of
 The 65,536 subsets of the V1 membership, with its two one-member Python units,
 still run over that membership patched into the units module (the model still
 accepts a one-member unit), so the one-member path keeps its exhaustive proof.
+
+Since the owner's D11 (#211) the catalog has twelve units and 24 artifacts. All
+2**24 = 16,777,216 subsets do not fit in the suite, so the proof is split in two
+windows of nine units over the real module, 262,144 subsets each: the nine units
+above, and _D11_WINDOW, which holds the three D11 units (go1-27, nodejs26 and
+python3-15, not V1 data), the unit before each one in the canonical order, and the
+first and last units of the catalog. Limit: a subset that mixes a D11 unit with a
+unit outside _D11_WINDOW is not enumerated; the rules decide each unit on its own
+members, and both windows run against the real twelve-unit catalog.
 """
 import unittest
 from unittest import mock
@@ -39,6 +48,19 @@ _OWNER_DEV = {'python3-13': 'python3-13-dev', 'python3-14': 'python3-14-dev'}
 _MEMBERS = tuple(members + ((_OWNER_DEV[members[0]],) if members[0] in _OWNER_DEV else ())
                  for members in _V1_MEMBERS)
 _CATALOG = tuple(name for members in _MEMBERS for name in members)
+# Not V1: the owner's D11 of 2026-11-19 (OWNER_DECISION 6998956195 on #211).
+_D11_UNITS = (('go1-27', 'go1-27-dev'), ('nodejs26', 'nodejs26-dev'), ('python3-15', 'python3-15-dev'))
+_D11_WINDOW = (
+    ('dotnet10', 'dotnet10-dev'),
+    ('go1-26', 'go1-26-dev'),
+    ('go1-27', 'go1-27-dev'),
+    ('java25', 'java25-dev'),
+    ('nodejs24', 'nodejs24-dev'),
+    ('nodejs26', 'nodejs26-dev'),
+    ('python3-13', 'python3-13-dev'),
+    ('python3-14', 'python3-14-dev'),
+    ('python3-15', 'python3-15-dev'),
+)
 
 
 def _v1_release_units(frameworks, member_table):
@@ -112,11 +134,23 @@ class ExhaustiveSelectionTests(unittest.TestCase):
     def test_all_262144_subsets_accept_exactly_511_nonempty_complete_unions(self):
         self.assertEqual(self.check_every_subset(_MEMBERS), (262_144, 511, 261_633))
 
+    def test_the_d11_window_holds_the_three_units_and_the_catalog_is_both_memberships(self):
+        self.assertEqual(len(_D11_WINDOW), 9)
+        self.assertTrue(all(len(members) == 2 for members in _D11_WINDOW))
+        self.assertTrue(set(_D11_UNITS) <= set(_D11_WINDOW))
+        self.assertEqual({name for members in _D11_WINDOW for name in members} - set(_CATALOG),
+                         {name for members in _D11_UNITS for name in members})
+        self.assertEqual(sorted(units_module.catalog_artifacts()),
+                         sorted(_CATALOG + tuple(name for members in _D11_UNITS for name in members)))
+
+    def test_all_262144_subsets_of_the_d11_window_accept_exactly_511_nonempty_complete_unions(self):
+        self.assertEqual(self.check_every_subset(_D11_WINDOW), (262_144, 511, 261_633))
+
     def test_all_65536_subsets_accept_exactly_511_nonempty_complete_unions(self):
         # The V1 membership, with its two one-member units, patched into the units module.
         with _v1_catalog_patch():
             self.assertEqual(self.check_every_subset(_V1_MEMBERS), (65_536, 511, 65_025))
-        self.assertEqual(len(units_module.catalog_artifacts()), 18)
+        self.assertEqual(len(units_module.catalog_artifacts()), 24)
 
 
 if __name__ == '__main__':

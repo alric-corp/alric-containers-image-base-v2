@@ -1,0 +1,76 @@
+# Entries of the official Go vulnerability database (https://vuln.go.dev/vulndb.zip, index modified
+# 2026-11-11T02:51:11Z, SHA-256 714ff02d9533ec6ca269e565b61b27cbd959aa0af89d51f318261322e875861c) that apply to
+# go1.26.0: the control. The rows were written at 2026-11-20T05:15:36Z, before any scanner ran on the control, and
+# are copied here unchanged. The pinned go1.26.11 has no entry (0 stdlib, 0 toolchain).
+# What the scanners saw of them is in assessment.json (scanner.control_go1.26.0_amd64).
+#
+# id	module	aliases	fixed_in_1.26	packages
+GO-2026-4599	stdlib	CVE-2026-27137	1.26.1	crypto/x509
+GO-2026-4600	stdlib	CVE-2026-27138	1.26.1	crypto/x509
+GO-2026-4601	stdlib	CVE-2026-25679	1.26.1	net/url
+GO-2026-4602	stdlib	CVE-2026-27139	1.26.1	os
+GO-2026-4603	stdlib	CVE-2026-27142	1.26.1	html/template
+GO-2026-4864	stdlib	CVE-2026-32282	1.26.2	internal/syscall/unix
+GO-2026-4865	stdlib	CVE-2026-32289	1.26.2	html/template
+GO-2026-4866	stdlib	CVE-2026-33810	1.26.2	crypto/x509
+GO-2026-4867	toolchain	CVE-2026-27144	1.26.2	cmd/compile
+GO-2026-4868	toolchain	CVE-2026-27143	1.26.2	cmd/compile
+GO-2026-4869	stdlib	CVE-2026-32288	1.26.2	archive/tar
+GO-2026-4870	stdlib	CVE-2026-32283	1.26.2	crypto/tls
+GO-2026-4871	toolchain	CVE-2026-27140	1.26.2	cmd/go
+GO-2026-4918	stdlib	CVE-2026-33814	1.26.3	net/http
+GO-2026-4946	stdlib	CVE-2026-32281	1.26.2	crypto/x509
+GO-2026-4947	stdlib	CVE-2026-32280	1.26.2	crypto/x509
+GO-2026-4970	stdlib	CVE-2026-39822	1.26.5	os
+GO-2026-4971	stdlib	CVE-2026-39836	1.26.3	net
+GO-2026-4976	stdlib	CVE-2026-39825	1.26.3	net/http/httputil
+GO-2026-4977	stdlib	CVE-2026-42499	1.26.3	net/mail
+GO-2026-4978	toolchain	CVE-2026-39819	1.26.3	cmd/go
+GO-2026-4979	toolchain	CVE-2026-39817	1.26.3	cmd/go
+GO-2026-4980	stdlib	CVE-2026-39826	1.26.3	html/template
+GO-2026-4981	stdlib	CVE-2026-33811	1.26.3	net
+GO-2026-4982	stdlib	CVE-2026-39823	1.26.3	html/template
+GO-2026-4984	toolchain	CVE-2026-42501	1.26.3	cmd/go
+GO-2026-4986	stdlib	CVE-2026-39820	1.26.3	net/mail
+GO-2026-5026	stdlib	CVE-2026-39821	1.26.6	net/http,net/http/internal/http2
+GO-2026-5037	stdlib	CVE-2026-27145	1.26.4	crypto/x509
+GO-2026-5038	stdlib	CVE-2026-42504	1.26.4	mime
+GO-2026-5039	stdlib	CVE-2026-42507	1.26.4	net/textproto
+GO-2026-5856	stdlib	CVE-2026-42505	1.26.5	crypto/tls
+GO-2026-5942	stdlib	CVE-2026-46600	1.26.6	net
+GO-2026-5972	stdlib	CVE-2026-33818	1.26.6	encoding/asn1
+GO-2026-6088	stdlib	CVE-2026-56859	1.26.6	encoding/xml
+GO-2026-6089	stdlib	CVE-2026-56853	1.26.6	net/http
+GO-2026-6090	stdlib	CVE-2026-56862	1.26.6	crypto/tls
+GO-2026-6091	stdlib	CVE-2026-56858	1.26.6	html/template
+GO-2026-6179	toolchain	CVE-2026-56865	1.26.6	cmd/go
+GO-2026-6180	toolchain	CVE-2026-56864	1.26.6	cmd/go
+GO-2026-6218	stdlib	CVE-2026-56860	1.26.6	net/url
+GO-2026-6599	stdlib	CVE-2026-94448	1.26.9	html/template
+GO-2026-6600	stdlib	CVE-2026-97030	1.26.9	html/template
+GO-2026-6601	toolchain	CVE-2026-94444	1.26.9	cmd/go
+GO-2026-6602	toolchain	CVE-2026-94447	1.26.9	cmd/go
+GO-2026-6603	stdlib	CVE-2026-78659	1.26.9	net/http
+GO-2026-6604	stdlib	CVE-2026-56857	1.26.9	os,internal/syscall/windows
+GO-2026-6605	stdlib	CVE-2026-56866	1.26.9	net/http,net/http/httputil
+GO-2026-6607	stdlib	CVE-2026-97031	1.26.9	crypto/tls
+GO-2026-6608	stdlib	CVE-2026-94440	1.26.9	net/textproto,mime/multipart
+GO-2026-6609	stdlib	CVE-2026-78667	1.26.9	net/http
+GO-2026-6610	stdlib	CVE-2026-78660	1.26.9	net/http
+GO-2026-6611	stdlib	CVE-2026-78669	1.26.9	net/http
+GO-2026-6612	stdlib	CVE-2026-78663	1.26.9	net/http
+GO-2026-6613	stdlib	CVE-2026-94439	1.26.9	net/http
+GO-2026-6617	stdlib	CVE-2026-97032	1.26.9	net/http
+GO-2026-6809	stdlib	CVE-2026-111943	1.26.10	crypto/x509
+GO-2026-6848	toolchain	CVE-2026-97043	1.26.11	cmd/go,cmd/compile
+GO-2026-6849	toolchain	CVE-2026-97042	1.26.11	cmd/cgo,cmd/compile,cmd/link
+GO-2026-6850	toolchain	CVE-2026-97041	1.26.11	cmd/compile,cmd/link
+GO-2026-6851	toolchain	CVE-2026-97040	1.26.11	cmd/go,cmd/link
+GO-2026-6852	toolchain	CVE-2026-97039	1.26.11	cmd/go
+GO-2026-6853	toolchain	CVE-2026-97038	1.26.11	cmd/go
+GO-2026-6854	toolchain	CVE-2026-97037	1.26.11	cmd/go
+GO-2026-6855	toolchain	CVE-2026-97036	1.26.11	cmd/go
+GO-2026-6856	toolchain	CVE-2026-97035	1.26.11	cmd/go
+GO-2026-6857	toolchain	CVE-2026-97034	1.26.11	cmd/go
+GO-2026-6858	toolchain	CVE-2026-97033	1.26.11	cmd/go
+GO-2026-6859	stdlib	CVE-2026-97054	1.26.11	net/http

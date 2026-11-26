@@ -99,7 +99,7 @@ As entradas e saídas abaixo são tipos do módulo dos casos de uso, criados na 
 - **Saída:** `VALID` ou `REFUSED`, com os motivos; o alvo (`V1PromotionReceipt` ou um `TerminalReceipt` por unidade); o `GateResult` de cada membro no destino; a `Operation` da release inteira. `VALID` não autoriza execução (R2).
 
 **`ReconcileOperation`**
-- **Entrada:** `environment`; `op_id`, ou nada, e então as operações são descobertas pelos `Hold.operation` dos 18 artefatos; o modo, `inspect` (padrão) ou `repair`, que exige o mesmo contexto do executor de `ExecutePromotion`.
+- **Entrada:** `environment`; `op_id`, ou nada, e então as operações são descobertas pelos `Hold.operation` dos 24 artefatos; o modo, `inspect` (padrão) ou `repair`, que exige o mesmo contexto do executor de `ExecutePromotion`.
 - **Saída:** por operação e unidade, uma classe do §5.3 e o reparo feito, ou o que falta para concluir.
 
 | Caso de uso | Portas da CL-04 | Regras da CO-02 |
