@@ -1057,7 +1057,16 @@ class UnitHoldTests(unittest.TestCase):
                 self.assertEqual(unit['code'] if unit['decision'] == 'HOLD' else unit['decision'], expected)
                 if expected == 'FACTS_NOT_READ':
                     self.assertEqual((unit['data']['refusal'], unit['data']['where']), ('REEVALUATION_NOT_READ', 'POLICY_ABSENT'))
+        # the introducing commit is a literal of the code: nobody who writes to a branch chooses it by editing a file the evaluator reads, and the
+        # comparison is made against it, never against a commit the baseline names
         self.assertEqual(schedule.REEVALUATION_INTRODUCED, 'bdf6b18008b333ce30216579f1f6953e3458b08c')
+        self.assertRegex(schedule.REEVALUATION_INTRODUCED, r'[0-9a-f]{40}')
+        sim = baseline_sim(**{REEVALUATION: None})
+        sim.compare[OLD] = 'ahead'
+        decide(sim, sha=NEW)
+        asked = [call[1] for call in sim.calls if '/compare/' in call[1]]
+        self.assertEqual(asked, [f'/repos/{R}/compare/{OLD}...{schedule.REEVALUATION_INTRODUCED}'])
+        self.assertTrue(all(call[2] == {} for call in sim.calls if '/compare/' in call[1]))
         # the comparison is read once per commit, and a comparison that cannot be read is a hold, never an absent file read as no request
         sim = baseline_sim(**{REEVALUATION: None})
         sim.compare[OLD] = 'ahead'
@@ -1066,10 +1075,16 @@ class UnitHoldTests(unittest.TestCase):
         ev.decide('python3-13')
         self.assertEqual([ev.predates_reevaluation(OLD) for _ in range(3)], [True, True, True])      # another unit built at that commit asks again
         self.assertEqual(len([call for call in sim.calls if '/compare/' in call[1]]), 1)
-        broken = baseline_sim(**{REEVALUATION: None})
-        broken.answers.append(('/compare/', (500, None)))
-        unit = decide(broken, sha=NEW)
-        self.assertEqual((unit['code'], unit['data']['where']), ('FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        for answer in ((403, {'message': 'Forbidden'}), (404, {'message': 'Not Found'}), (422, {'message': 'No common ancestor'}), (500, None),
+                       (502, {'message': 'Bad Gateway'}), (503, None), (200, None), (200, []), (200, {}), (200, {'status': 5}), (200, {'status': None})):
+            with self.subTest(answer=answer):                  # a comparison that does not answer with a status is never an ancestor
+                broken = baseline_sim(**{REEVALUATION: None})
+                broken.answers.append(('/compare/', answer))
+                unit = decide(broken, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        lost = baseline_sim(**{REEVALUATION: None})
+        lost.answers.append(('/compare/', OSError('lost')))
+        self.assertEqual(decide(lost, sha=NEW)['decision'], 'HOLD')                                # the transport failing is a hold too
         # only that document: any other file absent at such a commit is still not a read
         sim = baseline_sim(**{REEVALUATION: None, FRAMEWORK: None})
         sim.compare[OLD] = 'ahead'
@@ -1082,8 +1097,10 @@ class UnitHoldTests(unittest.TestCase):
         unit = decide(sim, sha=NEW)
         self.assertEqual((unit['code'], unit['data']['refusal']), ('FACTS_NOT_READ', 'REEVALUATION_NOT_READ'))
         base = real_reader()
-        head_absent = decide(Sim(), local=(lambda path: None if path == REEVALUATION else base(path), facts._lister(ROOT)))
+        quiet = Sim()
+        head_absent = decide(quiet, local=(lambda path: None if path == REEVALUATION else base(path), facts._lister(ROOT)))
         self.assertEqual((head_absent['decision'], head_absent['code']), ('HOLD', 'FACTS_NOT_READ'))
+        self.assertEqual([call for call in quiet.calls if '/compare/' in call[1]], [])          # the head is never compared: its absence is a refusal
 
     def test_a_missing_policy_at_the_baseline_is_a_hold_and_not_a_change(self):
         unit = decide(baseline_sim(**{POLICY: None}), sha=NEW)
