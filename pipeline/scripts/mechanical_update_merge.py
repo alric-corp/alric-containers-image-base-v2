@@ -28,12 +28,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from mechanical_update_eligibility import (VERSION, Hold, apko_paths, check_checks, load_policy, release_paths,
                                            sha256, version_tuple)
 
 TIMEOUT = 60
+MERGEABLE_RETRIES = 3
+MERGEABLE_WAIT = 2
+SLEEP = time.sleep
 PAGE = 100
 MAX_PAGES = 20
 SHA1 = re.compile(r'[0-9a-f]{40}')
@@ -265,6 +269,14 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
             raise Hold('HEAD_CHANGED', 'o head mudou desde a decisão')
         if live['base_sha'] != base or api.develop_sha() != base:
             raise Hold('BASE_CHANGED', 'a base ou a develop mudou desde a decisão')
+        for _ in range(MERGEABLE_RETRIES):
+            if live['mergeable_state'] not in (None, 'unknown'):
+                break
+            # GitHub computes the state after a push: unknown is "not yet", read again (bounded) before saying no
+            SLEEP(MERGEABLE_WAIT)
+            live = api.pull(number)
+            if live['merged'] or live['head_sha'] != head or live['base_sha'] != base or live['state'] != 'open':
+                raise Hold('HEAD_CHANGED', 'o PR mudou enquanto se esperava o estado de mesclagem')
         if live['mergeable_state'] != 'clean':
             raise Hold('PR_NOT_CLEAN', f'mergeable_state={live["mergeable_state"]!r}: o GitHub não o dá como pronto para mesclar')
         position = api.compare(base, head)
@@ -286,8 +298,11 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
             written = True
             raise Hold('MERGED_UNVERIFIED', f'a resposta se perdeu ({hold.code}) mas o PR consta mesclado') from hold
         written = answer.get('merged') is True
-        if not written or not isinstance(answer.get('sha'), str):
-            raise Hold('MERGE_NOT_CONFIRMED', 'a API não confirmou o merge')
+        if not written:
+            # a 2xx that does not say "merged: true": the API answered, so the write may have happened
+            raise Hold('MERGE_OUTCOME_UNKNOWN', 'a API respondeu 2xx sem confirmar o merge; o PR pode ter sido mesclado')
+        if not isinstance(answer.get('sha'), str):
+            raise Hold('MERGE_NOT_CONFIRMED', 'a API confirmou o merge sem o commit')
         after = api.pull(number)
         parents = api.parents(answer['sha'])
         if not after['merged'] or after['merge_commit_sha'] != answer['sha'] or sorted(parents) != sorted([base, head]):

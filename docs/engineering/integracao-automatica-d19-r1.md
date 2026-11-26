@@ -86,7 +86,7 @@ Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escri
 
 ## O que a garantia não cobre
 
-- **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v2`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
+- **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v3`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
 - **D41 e D46 como cálculo.** São campos obrigatórios da evidência, não são calculados aqui: o verificador recusa a ausência e o estado desconhecido, mas não decide se há CVE.
 - **A proteção da `develop`.** O merge respeita a proteção atual (um check obrigatório, branch atualizada, `enforce_admins` desligado). Este corte não a altera; ela é a barreira final, e só vale para uma credencial que não a contorne (seção acima).
 - **O que acontece depois do merge.** A CI de push e a continuação da Factory dependem de a identidade do merge não ser o `GITHUB_TOKEN` (que não dispara novos workflows). O merge usa a Fine-grained PAT (D19-R2); não há GitHub App.
