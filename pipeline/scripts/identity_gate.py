@@ -64,10 +64,11 @@ PROTECTED_PREFIXES = (
     'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
     'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
     'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'tests/architecture/',
-    'build_tests/test_identity_', 'tests/contracts/test_identity_')
+    'build_tests/baseline_real/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
-                   'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json', 'setup.py',
-                   'pyproject.toml')
+                   'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json',
+                   'pipeline/route-origins-evidence.json', 'build_tests/test_cycle_baseline.py', 'setup.py', 'pyproject.toml',
+                   'setup.cfg', 'MANIFEST.in')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
 # are DERIVED, not listed here: the expansion per unit of the ``paths`` of pipeline/mechanical-update/D19.json, read from
 # the checkout of the base (this script runs from there), so the same file that says what is merged without a human says
@@ -417,7 +418,8 @@ def judge(event, api, run, work_dir):
         raise GateError('the pull request is not open')
     if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
         raise GateError('the base of the pull request is not the protected branch')
-    behind = api.compare(event['base_sha'], event['head_sha']).get('behind_by')
+    # against the CURRENT tip of the protected branch (by name), not the base sha the event carries, which may be old
+    behind = api.compare(DEFAULT_BRANCH, event['head_sha']).get('behind_by')
     if behind != 0:
         problems.append(f'the head does not contain the base (behind_by {behind}): update the branch')
     repo_dir, data_dir = Path(work_dir) / 'pr.git', Path(work_dir) / 'data'
@@ -461,7 +463,8 @@ def report(event, api, problems, touched, work_dir=None):
     summary = summary_lines(problems, touched, work_dir)
     if problems:
         return api.create_check(event['head_sha'], 'failure', f'{CHECK_NAME}: {len(problems)} reason(s) to block', summary)
-    return api.create_check(event['head_sha'], 'success', f'{CHECK_NAME}: pass', summary)
+    title = f'{CHECK_NAME}: pass' + (' (protected paths touched)' if touched else '')
+    return api.create_check(event['head_sha'], 'success', title, summary)
 
 
 def main(environ=None, api=None, remote=None):

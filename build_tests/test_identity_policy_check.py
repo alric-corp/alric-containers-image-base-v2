@@ -1609,6 +1609,89 @@ class ProtectedGateRules(unittest.TestCase):
             self.assertEqual(ipc.on_hidden_forms(self.workflow(on)), [], on)
             self.assertFalse(ipc.mentions_pull_request_target(self.workflow(on)), on)
 
+    # P3 reservation of the gate (#234): the forms that hide a trigger are closed by the rule of #292 for the whole file, and each
+    # one has a test that says WHICH rule closes it. Escaped line breaks inside double quotes, and an anchor with an escape defined
+    # outside the on block (reviews 7177257836 and 7177208858).
+    HIDDEN_BY_ESCAPED_LINE_BREAK = {
+        'a list item': 'on:\n  - push\n  - "pull_request_\\\n    target"\n',
+        'a list item, another point of the name': 'on:\n  - push\n  - "pull_re\\\n    quest_target"\n',
+        'a key': 'on:\n  push:\n  "pull_request\\\n    _target":\n',
+        'a flow list that closes on its first line': 'on: ["push", "pull_request_\\\n  target"]\n',
+        'a description of an input': 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        description: "a \\\n          b"\n',
+    }
+    HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON = {
+        'an anchor in env used as a key': 'env:\n  N: &n "pull_request_\\x74arget"\non:\n  push:\n  *n : {}\n',
+        'an anchor at the top used in a flow list': 'x-names: &n "pull_request_\\x74arget"\non: [push, *n]\n',
+        'an anchor merged with a key': 'x-base: &b {a: 1}\non:\n  push:\n    <<: *b\n',
+        'an anchor in a job env': 'jobs_env: &e {K: "pull_request_\\u0074arget"}\non:\n  push:\n  *e : {}\n',
+    }
+
+    def test_the_forms_that_hide_a_trigger_are_closed_by_the_rule_of_the_whole_file_of_292(self):
+        for how, on in self.HIDDEN_BY_ESCAPED_LINE_BREAK.items():
+            text = self.workflow(on)
+            self.assertIn('a quote that does not close on its line', ipc.unsupported_forms(text), how)      # the rule of 292
+            self.assertTrue(messages(self.other(text), 'V-6 other.yml: unsupported YAML form, a quote that does not close'), how)
+        for how, on in self.HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON.items():
+            text = self.workflow(on)
+            forms = ipc.unsupported_forms(text)
+            self.assertTrue('a YAML anchor' in forms and ('a YAML alias' in forms), (how, forms))             # the rule of 292
+            found = self.other(text)
+            self.assertTrue(messages(found, 'V-6 other.yml: unsupported YAML form, a YAML anchor'), how)
+            self.assertTrue(messages(found, 'V-6 other.yml: unsupported YAML form, a YAML alias'), how)
+        # the on block rules of this gate do not see the anchor outside the block: the whole-file rule is what closes it
+        self.assertEqual(ipc.on_hidden_forms(self.workflow(self.HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON['an anchor in env used as a key'])), [])
+        # and the named gate is NOT refused for them: it is judged by its digest (R12-03 and J06 of the reviews of 4b3f982)
+        for extra in ('x: &a b\n', 'y: !!str c\n', 'z: *a\n', '? k\n: v\n'):
+            text = self.GATE.replace('name: gate\n', 'name: gate\n' + extra)
+            matrix, base, texts = self.tree(text, pinned=text)
+            found = ipc.verify(matrix, base, texts)
+            self.assertEqual(messages(found, 'V-6 identity-gate.yml: unsupported YAML form'), [], extra)
+            self.assertEqual(messages(found, 'V-6'), [], extra)
+            under_another_name = self.other(text.replace('pull_request_target', 'workflow_dispatch'))
+            self.assertTrue(messages(under_another_name, 'V-6 other.yml: unsupported YAML form'), extra)
+
+    def test_a_legitimate_escape_in_an_input_of_the_on_block_is_refused_with_a_message_that_explains_it(self):
+        # P3 of the reviews of 289 and 290: `default: "\x41"` in an input is refused (fail closed), and the message says why and what to do
+        refused = self.workflow('on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: "\\x41"\n')
+        found = self.other(refused)
+        message = messages(found, 'V-6 other.yml: an escape')
+        self.assertTrue(message)
+        self.assertIn('refused even in an input value', message[0])
+        self.assertIn('single quotes', message[0])
+        self.assertIn('move it out of the on block', message[0])
+        # what the message says to do works: single quotes (no escapes there) and the same text outside the on block
+        for ok in ('on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: \'\\x41\'\n',
+                   'on:\n  workflow_dispatch:\n', 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: "plain"\n'):
+            self.assertEqual(ipc.on_hidden_forms(self.workflow(ok)), [], ok)
+        # an escape outside the on block is not an on block form (the unsupported forms rule only looks at keys there)
+        self.assertEqual(ipc.on_hidden_forms(self.workflow('on:\n  push:\nenv:\n  X: "\\x41"\n')), [])
+
+    def test_the_word_violation_says_how_to_fix_it(self):
+        found = self.other(self.workflow('on:\n  push:\n') + '      - run: echo pull_request_target\n')
+        message = messages(found, 'V-6 other.yml: the word pull_request_target')
+        self.assertTrue(message)
+        self.assertIn('rewrite the mention', message[0])
+        self.assertIn('exception map', message[0])
+        self.assertIn('in a trigger, a name or a run line', message[0])
+
+    def test_marks_inside_quotes_and_the_exempt_run_are_not_unsupported_forms(self):
+        # mutants R10-07, D09, D11 and D13 of the reviews of 292: each has an input that tells it from the original
+        for line in ('name: "a, !t"', 'name: "x: !!str y"', "name: '[!t]'", 'name: "a, *b"', "name: 'x: &c y'"):          # R10-07
+            self.assertEqual(ipc.unsupported_forms(f'{line}\n'), [], line)
+        steps = 'jobs:\n  j:\n    steps:\n      - run: echo a, *b ; echo x: !t ; echo [&c] ; echo ? ; echo a: *d\n'
+        self.assertEqual(ipc.unsupported_forms(steps), [])                                                          # D09: the inline run
+        self.assertEqual(ipc.unsupported_forms(steps.replace('- run:', '- name: n\n        run:')), [])
+        for line in ('"a: !t": 1', "'b, *c': 2", '"[&d]": 3', "'x: *e': 4"):                                       # D11: a quote at column 0
+            self.assertEqual(ipc.unsupported_forms(f'{line}\n'), [], line)
+        for header in ('"steps":', "'steps':", 'steps:'):                                                          # D13: steps between quotes
+            quoted = f'jobs:\n  j:\n    {header}\n      - run: echo a, *b\n'
+            self.assertEqual(ipc.unsupported_forms(quoted), [], header)
+        # the same marks OUTSIDE quotes and outside an exempt run are still refused
+        self.assertIn('a YAML tag', ipc.unsupported_forms('name: x, !t\nk: [!t]\n'))
+        self.assertIn('a YAML alias', ipc.unsupported_forms('k: [a, *b]\n'))
+        self.assertIn('a YAML anchor', ipc.unsupported_forms('k: {a: &c 1}\n'))
+        self.assertIn('a YAML alias', ipc.unsupported_forms('jobs:\n  j:\n    nosteps:\n      - run: echo a, *b\n'))
+
     def test_the_named_gate_is_not_judged_by_the_word_rules_its_digest_holds_it(self):
         matrix, base, texts = self.tree()
         self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])       # it names the trigger and is pinned

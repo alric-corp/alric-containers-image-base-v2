@@ -69,7 +69,7 @@ class FakeApi:
 
     def __init__(self, world):
         self.world = world
-        self.created, self.calls = [], []
+        self.created, self.calls, self.compared = [], [], []
         self.state, self.base_ref = 'open', 'develop'
         self.head_sequence = None       # a list of head SHAs the PR reports, one per call (a moving head)
         self.behind = 0
@@ -85,6 +85,7 @@ class FakeApi:
 
     def compare(self, base_sha, head_sha):
         self.calls.append('compare')
+        self.compared.append((base_sha, head_sha))
         return {'behind_by': self.behind}
 
     def pull_files(self, number):
@@ -427,6 +428,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
                      'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',
                      'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json',
+                     'build_tests/baseline_real/sbom-and-build-inputs-1.zip', 'build_tests/test_cycle_baseline.py', 'setup.cfg', 'MANIFEST.in',
                      'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
@@ -548,6 +550,32 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
         self.assertEqual(world.verdicts(), [(world.head, 'success')])
         self.assertIn('Protected paths touched: .github/workflows/ci.yml', world.api.created[0]['summary'])
         self.assertIn('not by this check', world.api.created[0]['summary'])
+
+    def test_the_title_of_a_pass_says_when_a_protected_path_is_touched_and_the_check_name_does_not_change(self):
+        # P3 of the reviews of 290: a PR that touches a protected path had the same title as one that did not
+        plain, protected = World(self), World(self)
+        plain.pr({'docs/readme.md': 'x\n'})
+        self.protected_pr(protected)
+        plain.run()
+        protected.run()
+        self.assertEqual(plain.api.created[0]['title'], 'identity-gate: pass')
+        self.assertEqual(protected.api.created[0]['title'], 'identity-gate: pass (protected paths touched)')
+        self.assertEqual((plain.verdicts(), protected.verdicts()), ([(plain.head, 'success')], [(protected.head, 'success')]))
+        self.assertEqual(gate.CHECK_NAME, 'identity-gate')                         # the required check is by NAME, not by title
+        blocked = World(self)
+        blocked.pr({'docs/readme.md': 'x\n'})
+        blocked.api.behind = 2
+        blocked.run()
+        self.assertTrue(blocked.api.created[0]['title'].startswith('identity-gate: 1 reason(s) to block'))
+
+    def test_behind_by_is_asked_against_the_current_tip_of_the_protected_branch_by_name(self):
+        # P3 of the reviews of 289 and 290: it was asked against the base sha the event carries, which may be old
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run()
+        self.assertEqual(world.api.compared, [('develop', world.head)])
+        self.assertNotIn(world.base, [item[0] for item in world.api.compared])
+        self.assertEqual(world.api.compared[0][0], gate.DEFAULT_BRANCH)
 
     def test_a_pr_that_touches_nothing_protected_says_so(self):
         world = World(self)
