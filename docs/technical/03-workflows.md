@@ -29,6 +29,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
+| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -961,3 +962,35 @@ O estado da contagem **não** está no artifact: está no marcador do comentári
 falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. Hoje o produtor
 da detecção não existe no repositório: o resumo do dia sai como `DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de
 leitura.
+
+## 3.15 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
+
+**Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
+receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o orquestrador (#179) é o chamador
+futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+
+**Dois jobs, duas credenciais.**
+
+- `verify` (`contents`, `pull-requests` e `checks` em leitura; nenhum segredo): lê o SHA da `develop` pela API, faz o
+  checkout dele em `trusted/` (o código do gerador, a política e o verificador) e a árvore do PR em `candidate/`, só como
+  dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
+  token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
+  workflow e o SHA do código confiável que a escreveram.
+- `merge` (`needs: verify`; só `contents` em leitura): **não usa nenhuma action, não faz checkout e não executa artefato**.
+  Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
+  pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
+  executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
+  base decidido. O job declara o Environment dedicado `factory-mechanical-update`, com regra de branch só para a `develop`, e
+  só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. O primeiro passo compara a ativação e a ref byte a
+  byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
+  a credencial resulta em HOLD; nenhuma outra é tentada.
+
+**Desligado por padrão.** O `merge` só roda com a variável de repositório `MECHANICAL_UPDATE_ENABLED` igual a `true`, a
+partir da `develop`, e com a decisão ELIGIBLE. A coordenação não a define.
+
+**Artifact.** `factory-v2-mechanical-update-decision-r<run>-a<tentativa>` (90 dias): `decision.json` e `decision.sha256`,
+como evidência; o `merge` não o lê.
+
+**Contrato.** `tests/contracts/test_mechanical_update_workflow.py` prende os gatilhos, as permissões, a ausência de
+segredo no `verify`, nenhuma action nem checkout nem artefato no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
+só como dado.

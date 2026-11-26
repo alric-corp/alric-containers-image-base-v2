@@ -190,6 +190,7 @@ class PolicyTests(unittest.TestCase):
                   for item in policy['artifacts'] if item['basis'] != 'RD-09']
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
         # #186: cycle observation adds one RD-09 evidence artifact; OCI handoff stays one day.
+        # #218: mechanical-update.yml adds one RD-09 artifact, the decision.
         # #210 (D8): the consumer smoke adds two, the report of each platform and the summary of the run.
         # #207 (Prova A): the read-only proof adds one, its sanitized report.
         # #219 (D20, D51): the approval by policy adds one, its sanitized reports.
@@ -197,7 +198,7 @@ class PolicyTests(unittest.TestCase):
         # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.
         # #179 (cut 3c-1, #239): the schedule evaluator adds one, its decision record of identifiers.
         # #220 (D49): the daily summary adds one, the record of a run (the count lives in the comment).
-        self.assertEqual(len(decided), 21)
+        self.assertEqual(len(decided), 22)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):
