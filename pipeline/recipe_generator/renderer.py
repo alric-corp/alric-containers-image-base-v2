@@ -21,6 +21,7 @@ Inputs: a candidate ``CanonicalReleaseDefinition`` (release data and evidence, n
 """
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import json
 import marshal
@@ -560,6 +561,18 @@ def _running_code_divergence(trust: TrustPolicy) -> list[str]:
     }
     trusted = {path: digest for path, digest in trust.package_files if path.endswith(".py")}
     diverging = {path for path in set(running) | set(trusted) if running.get(path) != trusted.get(path)}
+    # Anything else the import system may load from the package (P3 of #291): sourceless bytecode outside
+    # __pycache__ and extension modules (.so, .abi3.so, .pyd), which win over a .py of the same name.
+    loadable = tuple(s for s in importlib.machinery.all_suffixes() if s != ".py")
+    running_other = {
+        f"{PACKAGE_REPO_DIR}/{path.relative_to(package_dir).as_posix()}": (
+            None if path.is_symlink() or not path.is_file() else sha256_hex(path.read_bytes()))
+        for path in sorted(package_dir.rglob("*"))
+        if "__pycache__" not in path.parts and path.name.endswith(loadable)
+    }
+    trusted_other = {path: digest for path, digest in trust.package_files if path.endswith(loadable)}
+    diverging |= {path for path in set(running_other) | set(trusted_other)
+                  if running_other.get(path) is None or running_other.get(path) != trusted_other.get(path)}
     diverging |= set(_bytecode_divergence(package_dir))
     return sorted(diverging)
 
