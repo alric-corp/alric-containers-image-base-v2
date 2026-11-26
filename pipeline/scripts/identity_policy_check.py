@@ -382,11 +382,18 @@ UNSUPPORTED_FORMS = (
 )
 
 
+_RUN_KEY = re.compile(r"""^(\s*)(-\s+)?['"]?run['"]?\s*:(.*)$""")
+_BLOCK_SCALAR = re.compile(r"""^\s*[|>][+-]?[0-9]?[+-]?\s*$""")
+
+
 def unsupported_forms(text):
     """YAML forms the line reader cannot follow, outside comments: tag, anchor, alias, complex key, escaped quoted key.
-    Anywhere in the file, so a hidden ``permissions`` header or key cannot go unseen (fail closed)."""
+    Anywhere in the file, so a hidden ``permissions`` header or key cannot go unseen (fail closed). Only the ``run:``
+    of a step (an item of ``steps``) with a plain or block scalar value is exempt: it is shell, where * & ! and
+    backslashes are legitimate. A ``run`` key anywhere else (a job named run, an env key) is read like any other."""
     found = []
-    scalar_indent = None  # indent of the key that opened a block scalar: its body is a string, not YAML structure
+    scalar_indent = None  # indent of the step key that opened a block scalar: its body is a string
+    steps_indent = item_indent = None  # indent of ``steps:`` and of the dash of its items
     for line in text.splitlines():
         code = _without_comment(line)
         if not code.strip():
@@ -396,11 +403,29 @@ def unsupported_forms(text):
             if indent > scalar_indent:
                 continue
             scalar_indent = None
-        # only the text of a ``run:`` script is shell, where * & ! and backslashes are legitimate
-        if re.match(r"""^\s*(?:-\s+)*['"]?run['"]?\s*:\s*[|>][+-]?[0-9]?[+-]?\s*$""", code):
-            scalar_indent = indent
-            continue
-        code = re.sub(r"""^(\s*(?:-\s+)*['"]?run['"]?\s*:).*$""", r'\1', code)
+        if steps_indent is not None and indent <= steps_indent:
+            steps_indent = item_indent = None
+        if re.match(r"""^\s*['"]?steps['"]?\s*:\s*$""", code):
+            steps_indent, item_indent = indent, None
+            exempt = False
+        else:
+            exempt = False
+            run = _RUN_KEY.match(code)
+            if steps_indent is not None:
+                dash = re.match(r'^(\s*)-(\s+)', code)
+                if dash and item_indent is None:
+                    item_indent = len(dash.group(1))
+                if run and item_indent is not None:
+                    at_item = bool(run.group(2)) and len(run.group(1)) == item_indent
+                    in_item = not run.group(2) and len(run.group(1)) == item_indent + 2
+                    value = run.group(3).strip()
+                    if (at_item or in_item) and not re.match(r'[{\[!&*]', value):
+                        exempt = True
+                        if _BLOCK_SCALAR.match(' ' + value):
+                            scalar_indent = indent
+                            continue
+        if exempt:
+            code = re.sub(r"""^(\s*(?:-\s+)?['"]?run['"]?\s*:).*$""", r'\1', code)
         for pattern, label in UNSUPPORTED_FORMS:
             if pattern.search(code) and label not in found:
                 found.append(label)

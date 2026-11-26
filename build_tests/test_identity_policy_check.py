@@ -375,12 +375,45 @@ class WorkflowMutants(unittest.TestCase):
                 text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses: ' + path + '\n    environment: e\n')
                 self.assertTrue(self._env_findings(text))
 
+    def test_run_is_exempt_only_as_the_run_of_a_step(self):
+        for label, text in {
+            'job named run in flow form with an escaped id-token': 'jobs:\n  run: {runs-on: x, permissions: {"id-\\x74oken": write}, steps: []}\n',
+            'job named run in block form': 'jobs:\n  run:\n    "permis\\x73ions":\n      contents: read\n',
+            'env key run with a tag': 'env:\n  run: !!str x\n',
+            'step run with a tag': 'jobs:\n  m:\n    steps:\n      - run: !!str x\n',
+            'step run with an alias': 'jobs:\n  m:\n    steps:\n      - run: *x\n',
+            'step run with a flow map': 'jobs:\n  m:\n    steps:\n      - run: {a: &b 1}\n',
+            'run key of a mapping nested in a step': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: !!str x\n',
+        }.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_a_run_key_at_the_wrong_place_is_read_like_any_other(self):
+        nested = 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: "k\\x41": 1\n'
+        after = 'jobs:\n  m:\n    steps:\n      - name: n\n  z:\n    q:\n      w:\n        run: "k\\x41": 1\n'
+        before = 'jobs:\n  m:\n    run: "k\\x41": 1\n'
+        for label, text in {'nested in a step': nested, 'after the steps block': after, 'no steps block': before}.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_the_run_of_a_step_in_the_two_item_forms_is_exempt(self):
+        text = (self.HEAD + 'jobs:\n  m:\n    steps:\n      - name: n\n        run: echo *x &y !z\n'
+                '      - run: |\n          echo *x &y !z \\x\n        name: n\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unknown_key_in_a_job_block_after_a_clean_workflow_block(self):
+        for block in ('      contents: read\n      idtoken: read\n', '      contents: read\n      id-token: {x: y}\n'):
+            with self.subTest(block=block):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n' + block
+                        + '    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
     def test_a_dotted_path_with_the_value_on_the_next_line(self):
         text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/./workflows/o.yml\n    environment: e\n')
         self.assertTrue(self._env_findings(text))
 
     def test_unsupported_forms_outside_run_scripts_are_refused_inside_them_are_not(self):
-        inside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: *x\n      - run: !z echo\n      - run: echo *x &y !z \\x\n      - run: |\n          echo *x &y !z \\x\n'
+        inside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo *x &y !z \\x\n      -   run: echo *x &y\n        name: n\n      - run: |\n          echo *x &y !z \\x\n'
         self.assertEqual([], self._unsupported(inside))
         outside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - uses: a/b@' + 'a' * 40 + '\n        with:\n          script: |\n            x\n        env: *e\n'
         self.assertTrue(self._unsupported(outside))
