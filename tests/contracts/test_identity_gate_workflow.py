@@ -446,7 +446,8 @@ class TheCodeowners(unittest.TestCase):
                      'pipeline/melange/image-base-java-21.yaml', 'pipeline/frameworks/go1-26.yaml', 'pipeline/release/nodejs22/verify-release.sh',
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
                      'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
-                     'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json',
+                     'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json',
+                     'pipeline/route-origins-evidence.json', 'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(self.owned(path) and gate.is_protected(path), path)
         for path in ('docs/a.md', '.github/artifact-retention.json', 'build_tests/test_other.py', 'src/a.py',
@@ -469,7 +470,8 @@ class TheCodeowners(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
                      'hosted/ecr_model_conformance/oidc_token.py', 'tools/smoke/go1-26', 'pipeline/frameworks/go1-26.yaml',
                      'pipeline/melange/image-base-ca-certificates.yaml', 'pipeline/release/nodejs22/verify-release.sh',
-                     'tools/catalog_support/schema.py', 'src/distroless_factory/cli.py', 'setup.py', 'pyproject.toml'):
+                     'tools/catalog_support/schema.py', 'src/distroless_factory/cli.py', 'setup.py', 'pyproject.toml',
+                     'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json', 'tests/architecture/test_boundaries.py'):
             self.assertTrue(any(item == must or item.startswith(must.rstrip('/') + '/') for item in files), must)
         for path in sorted(files):
             self.assertTrue(gate.is_protected(path) or path in gate.MECHANICAL_PATHS or path.startswith(DECLARED_UNPROTECTED),

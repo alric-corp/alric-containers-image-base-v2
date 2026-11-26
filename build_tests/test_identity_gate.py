@@ -426,18 +426,20 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/harness.py',
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
                      'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',
-                     'pipeline/mechanical-update/D19.json',
+                     'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json',
+                     'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
         for path in ('docs/readme.md', '.github/artifact-retention.json', 'src/a.py', 'src/distroless_factory/lifecycle/model.py',
                      'build_tests/test_other.py', '.github/workflow/x.yml', 'policies2/p.json', 'tools/projects_sync/x.py',
                      'pipeline/hom/x.py', 'pipeline/recipe_generator/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py',
-                     'setup.py.bak', 'xsetup.py', 'pyproject.toml2', 'sub/setup.py', 'pipeline/mechanical-updates/D19.json'):
+                     'pipeline/route-origins.json2', 'tests/architecture2/x.py', 'setup.py.bak', 'xsetup.py', 'pyproject.toml2', 'sub/setup.py', 'pipeline/mechanical-updates/D19.json'):
             self.assertFalse(gate.is_protected(path), path)
 
     def test_the_mechanical_update_files_are_not_protected_but_the_rest_of_their_folder_is(self):
         # D60 5: the exact files of the D19 mechanical update are covered by its own contract; nothing else of the folder is.
         self.assertEqual(gate.MECHANICAL_PATHS, ('pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-nodejs-24.yaml'))
+        self.assertEqual(gate.MECHANICAL_PATHS, gate.mechanical_paths())
         for path in gate.MECHANICAL_PATHS:
             self.assertFalse(gate.is_protected(path), path)
             self.assertEqual(gate.protected_touched([{'filename': path}]), [])
@@ -448,6 +450,24 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
         # a rename out of the mechanical file or onto a protected name is still seen
         self.assertEqual(gate.protected_touched([{'filename': 'pipeline/melange/image-base-nodejs-22.yaml',
                                                   'previous_filename': 'pipeline/scripts/x.py'}]), ['pipeline/scripts/x.py'])
+
+    def test_the_mechanical_paths_are_derived_from_the_d19_document_and_not_written_in_the_gate(self):
+        # round 5 (coordination): no literal of a route package in the gate; the document that says what is merged without a
+        # human says what has no code owner.
+        self.assertNotIn('image-base-nodejs', Path(gate.__file__).read_text(encoding='utf-8'))
+        document = {'paths': {'a/b-{major}.yaml': {'units': {'u1': '1', 'u2': '2'}}, 'c/{major}/d.yaml': {'units': {'u3': '9', 'u4': '9'}}}}
+        self.assertEqual(gate.mechanical_paths(document), ('a/b-1.yaml', 'a/b-2.yaml', 'c/9/d.yaml'))
+        self.assertEqual(gate.mechanical_paths({'paths': {}}), ())
+        # a missing, malformed or hostile document gives NO exception (every path stays protected)
+        for bad in ({}, {'paths': 3}, {'paths': {'a-{major}': {'units': 3}}}, {'paths': {'a-{major}': {}}}, [], 'text',
+                    {'paths': {'../x-{major}': {'units': {'u': '1'}}}}, {'paths': {'/abs-{major}': {'units': {'u': '1'}}}},
+                    {'paths': {'a/{major}': {'units': {'u': '../b'}}}}, {'paths': {'a b-{major}': {'units': {'u': '1'}}}},
+                    {'paths': {'a-{major}': {'units': {'u': 1}}}}):
+            self.assertEqual(gate.mechanical_paths(bad), (), bad)
+        with mock.patch.object(gate.Path, 'read_text', side_effect=OSError('missing')):
+            self.assertEqual(gate.mechanical_paths(), ())
+        with mock.patch.object(gate.Path, 'read_text', return_value='{'):
+            self.assertEqual(gate.mechanical_paths(), ())
 
     def test_a_rename_counts_both_names(self):
         files = [{'filename': 'docs/new.md', 'previous_filename': 'pipeline/identity/old.json'}]

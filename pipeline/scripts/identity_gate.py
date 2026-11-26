@@ -52,7 +52,9 @@ DEFAULT_BRANCH = 'develop'
 # packages and the reference model the scripts import, the two data documents the cycle reads (the structural
 # schedule and the reevaluation requests) and the project root that `python -m build` and `pip install` of the
 # checkout execute and read in the job with the token (setup.py, pyproject.toml). Also the policy of the mechanical
-# update (pipeline/mechanical-update/): it defines what is merged without a human. The same list is in
+# update (pipeline/mechanical-update/): it defines what is merged without a human. Also the two documents of the route
+# origins the cycle reads (pipeline/route-origins.json and its evidence) and the architecture tests that the scripts and
+# the package name (tests/architecture/: protected because the recompute reaches them, per the coordination). The same list is in
 # .github/CODEOWNERS and a contract test equates them and recomputes the privileged part from the workflows (relative
 # paths, working directories, the project root and the closure of the imports of the scripts). src/distroless_factory
 # and the contract of CL-09 that promote-dev only hashes are NOT protected (it would put almost every PR under a code
@@ -61,14 +63,40 @@ PROTECTED_PREFIXES = (
     '.github/workflows/', '.github/actions/', 'pipeline/identity/', 'pipeline/requirements/', 'pipeline/scripts/',
     'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
     'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
-    'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
+    'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'tests/architecture/',
+    'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
-                   'pipeline/reevaluation.json', 'setup.py', 'pyproject.toml')
+                   'pipeline/reevaluation.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json', 'setup.py',
+                   'pyproject.toml')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
-# are the expansion of the ``paths`` of pipeline/mechanical-update/D19.json per unit (a contract test equates them) and
-# are covered by the mechanical contract of #218 (allowlist, generator, downstream trust binding), not by a code owner.
-# The exception is by PATH, not by author: a human PR that changes only these files has no code owner either.
-MECHANICAL_PATHS = ('pipeline/melange/image-base-nodejs-22.yaml', 'pipeline/melange/image-base-nodejs-24.yaml')
+# are DERIVED, not listed here: the expansion per unit of the ``paths`` of pipeline/mechanical-update/D19.json, read from
+# the checkout of the base (this script runs from there), so the same file that says what is merged without a human says
+# what has no code owner. A contract test equates the two. They are covered by the mechanical contract of #218
+# (allowlist, generator, downstream trust binding), not by a code owner. The exception is by PATH, not by author: a
+# human PR that changes only these files has no code owner either. Anything the document does not state cleanly gives
+# no exception at all (every path stays protected).
+MECHANICAL_POLICY = 'pipeline/mechanical-update/D19.json'
+
+
+def mechanical_paths(document=None):
+    """The files of the mechanical update: each ``paths`` pattern of D19 with ``{major}`` replaced by the value of each
+    of its units. A missing or malformed document, or a pattern that is not a plain relative path, gives ``()``."""
+    try:
+        if document is None:
+            document = json.loads((Path(__file__).resolve().parents[2] / MECHANICAL_POLICY).read_text(encoding='utf-8'))
+        found = []
+        for pattern, entry in document['paths'].items():
+            for major in entry['units'].values():
+                path = pattern.replace('{major}', major)
+                if not isinstance(path, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_./-]*', path) or '..' in path.split('/'):
+                    return ()
+                found.append(path)
+        return tuple(sorted(set(found)))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ()
+
+
+MECHANICAL_PATHS = mechanical_paths()
 # A symlink whose FIRST component is one of these is refused (the verifier reads there, a link would point out of the
 # data), and so is a symlink that IS one of these names.
 GUARDED_FIRST = ('.github', 'pipeline', 'policies')
