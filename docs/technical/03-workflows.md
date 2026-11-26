@@ -705,6 +705,37 @@ com `openssl` na revisão do #283); o arquivo do repositório `dotnet/core` não
 canais concordam na versão, não nos bytes assinados. Isso basta para o sinal de necessidade; **antes de a #218 agir sobre o .NET** a assinatura
 deve ser verificada com a raiz fixada, e uma divergência passageira entre os canais, que hoje dá `HOLD` vermelho, deve ser tratada.
 
+**O baseline por evidência (#239, D59 §7, D60 §10; `pipeline/scripts/cycle_baseline.py`, `cycle_baseline_produce.py`, `pipeline/cycle-baselines.json`).**
+O avaliador compara a base do head com a base do **baseline** da unidade, que é o último registro de ciclo `COMPLETE`: um artifact de run, que
+expira com a retenção. Uma unidade que nunca teve esse ciclo (ou cujo registro sumiu) é `NO_BASELINE` e o cron não decide nada para ela. Para
+essa unidade, e só para ela, o baseline pode ser uma **evidência real** guardada no repositório, uma entrada por unidade, com **três evidências,
+todas obrigatórias**: (a) o **registro create-once da release** (o SHA-256 dos bytes que a leitura independente encontrou); (b) a **leitura
+independente do destino**: a release, os digests dos membros, exatamente `{unidade, unidade-dev}`, e o `stable` da unidade em DEV, que tem de
+ser os mesmos digests; (c) o **SHA-256 do SBOM atestado do build** e o conjunto de pacotes Wolfi dele (com o hash da lista), para o baseline não
+depender do artifact que expira. **A regra do baseline não é uma escolha por unidade:** a candidata é a release para a qual o `stable` da unidade
+aponta em DEV; faltando qualquer das três evidências, a unidade continua `NO_BASELINE`, e uma tag stable sozinha nunca basta (D59).
+
+O avaliador lê o arquivo do **checkout do commit avaliado** (o `contents: read` que já tem; nenhuma IAM, AWS, requisição, segredo ou workflow novos),
+uma vez, no molde da tabela estrutural. **Falha fechada, por unidade:** arquivo ausente, fora do esquema ou com chave repetida é o `HOLD`
+`BASELINE_EVIDENCE_NOT_READ` das unidades que precisam dele; uma entrada fora da forma (membros que não são a unidade e o `-dev`, `stable` diferente
+do digest da release, release que não é do run de build, lista de pacotes que não confere com o hash, evidência faltando) é o mesmo `HOLD` só da
+unidade dela; uma unidade sem entrada segue `NO_BASELINE`. **Nunca `NO_CHANGE` nem `ELIGIBLE` por evidência malformada.** Uma entrada mais velha que
+a idade declarada no arquivo (`max_age_days`, mostrada no registro) é `BASELINE_EXPIRED`. **Um registro de ciclo `COMPLETE` legível sempre vence a
+evidência** (as duas nunca se somam), um ciclo em andamento ou aberto em `HOLD` é o estado da unidade, e a evidência só entra no lugar de um
+registro que sumiu. O registro do avaliador traz `baselines` (o arquivo, o hash, a idade declarada e o estado de cada entrada: `USED`, `VALID`,
+`EXPIRED`, `INVALID`) e, na linha da unidade, `baseline.source: EVIDENCE`. **Não prova** que o registro da release, o destino ou o SBOM sejam,
+agora, o que a entrada diz: ela vem dos relatórios de uma leitura independente e do SBOM do build quando foi produzida, e o avaliador não tem AWS.
+O produtor `cycle_baseline_produce.py` é **offline** (sem rede nem nuvem): `entry` monta a entrada do relatório da leitura independente
+(`independent-read-dev.yml`) e do artifact do SBOM do build, e recusa o que não é completo e coerente; `merge` põe a entrada no arquivo, em ordem. Produzir as
+entradas das unidades reais é outro trabalho (precisa da leitura independente). O arquivo **decide elegibilidade como a tabela estrutural**: fica fora da
+allowlist da #218 e deve entrar na lista protegida do gate (#290).
+
+**A política na base de uma unidade.** O hash `policy` da base de uma unidade é o da **projeção** da política de promoção sobre ela (os campos
+globais `policy`, `schema_version`, `environment`, `enabled`, `soak_hours` e a entrada da própria unidade), e não o do arquivo inteiro: uma unidade
+nova que entra em `policies/promotion/DEV.json` (uma família nova do catálogo) não é mais `POLICY_CHANGED` para as outras (o cron 45695432888 deu
+python3-13 `ELIGIBLE` por isso). O arquivo continua validado **inteiro** (forma, unidades do catálogo, membros): uma política ilegível ou uma entrada
+malformada de outra unidade segue `POLICY_NOT_READ`.
+
 **As origens aprovadas do gate de rota (#239, D59 §7).** O gate de rota do #216 (`route_select.classify`) lê uma declaração da origem
 do runtime de cada unidade e a confere contra as receitas; sem ela, uma unidade cujas receitas usam pacotes da Factory (uma rota) é
 recusada como "declarada wolfi" (`ROUTE_GATE_REFUSED`). A declaração é `pipeline/route-origins.json` (o formato do `route_select`,
@@ -720,12 +751,12 @@ registrador publicou, o SHA-256 do texto literal; (b) as **entregas**, com `kind
 `d46c174f`; nodejs22, o PR #201, `7f077ce5`: a `ROUTE_DELIVERY` é o objeto revisado `02e71325` com os cinco commits da rota e o delta da retenção, `d0f0a9ad`, é a `GATE_DELIVERY`); (c) a release real que a rota construiu (os
 membros são exatamente `{unidade, unidade-dev}` e a release é do run de build dela) ou o código fechado da ausência (`NO_REAL_RELEASE`, com a
 referência do registro; texto livre não vale); (d) a **identidade da origem**: o tipo (`node-signed-manifest` ou `dotnet-official-hashes`),
-o fornecedor, os hosts oficiais, os assinantes aprovados, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
+o fornecedor, os hosts oficiais, as chaves de assinatura que a origem fixa, onde estão os arquivos, e o SHA-256 das **âncoras de confiança** (as chaves `.asc` e
 `PINNED`, `verify-release.sh`, `derive-binary-hash.sh` e `check-recipe-pins.sh`), que também não mudam com a versão.
 
 O que uma versão move (a receita, o `PINS`, o `SHASUMS256.txt` e a `.sig` da versão, o `upstream.json`, o framework apko) **não está na evidência
 e não tem hash em teste**: o avaliador o lê do checkout e confere a **consistência** (`cycle_origin_links.py`). Node: a versão da receita é a do
-diretório do `PINS`; o assinante do `PINS` é um dos aprovados e está nas chaves fixadas (e os aprovados são exatamente as chaves fixadas); os dois
+diretório do `PINS`; o assinante do `PINS` é uma das chaves fixadas em `PINNED` (comparação de texto; a autenticidade da assinatura é do `verify-release.sh` no build) e as chaves da evidência são exatamente as fixadas, uma âncora por chave; a versão da receita é da major que o nome do pacote diz (a nodejs22 só aceita 22.x, a dotnet10 só 10.x); os dois
 hashes de tarball da receita são os do `PINS` e os do `SHASUMS256.txt`; os hashes de `bin/node` que a receita confere são os do `PINS`; a
 `.sig` existe; **uma linha repetida** (no manifesto assinado, no `PINS`, nos hashes de binário da receita, nos pacotes ou nos arquivos do `upstream.json`) é `HOLD` da unidade, não vale a primeira nem a última. .NET: cada receita fixa uma versão cujos dois fetches (x86_64 e aarch64) são a URL, em host oficial, e o SHA-512 do mesmo
 pacote no `upstream.json`, de mesma versão, com as âncoras dele em hosts oficiais, e o framework apko fixa essa versão. **Uma troca de pino
