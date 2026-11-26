@@ -1075,7 +1075,7 @@ class UnitHoldTests(unittest.TestCase):
         sim.compare[OLD] = 'ahead'
         unit = decide(sim, sha=NEW)
         self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'FACTS_NOT_READ'))
-        self.assertNotEqual(unit['data'].get('refusal'), 'REEVALUATION_NOT_READ')
+        self.assertEqual((unit['data']['refusal'], unit['data']['where']), ('MATERIAL_ABSENT', FRAMEWORK))      # the absent recipe, not the document
         # the file of the head and a file that is there but unreadable at the baseline stay strict whatever the comparison says
         sim = baseline_sim(**{REEVALUATION: b'not json'})
         sim.compare[OLD] = 'ahead'
