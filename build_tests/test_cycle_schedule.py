@@ -82,9 +82,11 @@ def real_reader():
         if path != schedule.STRUCTURAL_PATH or data is None:
             return data
         document = json.loads(data)
-        known = {pair['unit'] for pair in document['pairs']}
-        for unit in EVIDENCE_UNITS:          # their pair left the table with their baseline; with no evidence they have no baseline again
-            if unit not in known:
+        # with the evidence hidden the units have no baseline again: the table as it was before them (the standing expiry pair out, NO_BASELINE in)
+        document['pairs'] = [pair for pair in document['pairs'] if not (pair['unit'] in EVIDENCE_UNITS and pair['code'] == 'BASELINE_EXPIRED')]
+        known = {(pair['unit'], pair['code']) for pair in document['pairs']}
+        for unit in EVIDENCE_UNITS:
+            if (unit, 'NO_BASELINE') not in known:
                 document['pairs'].append({'unit': unit, 'code': 'NO_BASELINE', 'reason': 'a unit whose baseline evidence this reader hides'})
         document['pairs'].sort(key=lambda pair: (pair['unit'], pair['code']))
         return json.dumps(document, indent=2).encode('utf-8')
@@ -126,8 +128,11 @@ NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if un
 # The units the repository baselines by evidence (pipeline/cycle-baselines.json): their NO_BASELINE pair left the table in the same change. The tests
 # above (REAL_STATE, REAL_PAIRS) are the evaluator with the evidence file empty (``real_reader``), the table as it was before: what the repository
 # carries now is told by RepositoryBaselineTests.
-EVIDENCE_UNITS = ('dotnet10', 'go1-26', 'nodejs24')
-REPOSITORY_PAIRS = tuple(pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS)
+EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-14')
+# The table of the repository: the NO_BASELINE pairs of the units with no evidence, and for each unit with evidence the standing pair of the day its
+# entry expires (BASELINE_EXPIRED), so that the expiry is a green structural block and never the red STRUCTURAL_PAIR_UNKNOWN.
+REPOSITORY_PAIRS = tuple(sorted([pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS] +
+                                [(unit, 'BASELINE_EXPIRED') for unit in EVIDENCE_UNITS]))
 PARAMS = {'expected_interval_seconds': 86400, 'window_seconds': 86400, 'max_units': 12, 'max_cycle_runs_per_day': 12,
           'max_requests': 1000, 'max_active_units': 8, 'deadline_seconds': 600,
           'max_baseline_age_days': 80, 'max_in_flight_minutes': 680}
@@ -2658,7 +2663,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = '7cac9465b7d9b8365f6a7cd05e78694439667b5c76ac330735026cab34d1fc20'
+    HASH = '696b61720f26f9939ecf3c444b8f16e232c4e3d099027f8a6406b0f932fe8b45'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -2674,7 +2679,8 @@ class StructuralTableTests(unittest.TestCase):
         self.assertFalse(schedule.STRUCTURAL_PATH.startswith('policies/'))        # policies/ is a closed snapshot
         real = {(unit, code) for unit, state, code in REAL_DECISION['units'] if state == 'HOLD'}
         self.assertEqual(real | {(unit, 'NO_BASELINE') for unit in FUTURE_UNITS}, set(REAL_PAIRS))   # these HOLDs and the units of the future, no others
-        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS})    # and the three baselined by evidence are not in the table
+        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS})    # the units baselined by evidence are not NO_BASELINE
+        self.assertEqual(pairs - set(REAL_PAIRS), {(unit, 'BASELINE_EXPIRED') for unit in EVIDENCE_UNITS})  # they carry the standing pair of their expiry
         self.assertTrue(set(pair[1] for pair in pairs) <= set(schedule.STRUCTURAL_CODES))
 
     def test_the_real_decision_is_structural_only_with_every_pair_known_and_the_table_hash_in_the_record(self):
@@ -4350,54 +4356,91 @@ REAL_DIR = Path(__file__).resolve().parent / 'baseline_real'
 
 
 class RepositoryBaselineTests(unittest.TestCase):
-    """What the repository carries in pipeline/cycle-baselines.json: three real entries (go1-26, dotnet10, nodejs24), proven from their artifacts
-    and used by the evaluator over the real tree (the other tests read the file empty, ``real_reader``)."""
+    """What the repository carries in pipeline/cycle-baselines.json: six real entries (the three promoted by the proofs and the three of the chain of
+    11/11), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
+    table (the other tests read the file empty, ``real_reader``)."""
+
+    RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456),
+                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-14': ('r43079769916-a1', 43079769916)}
+    SBOMS = {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
+             'go1-25': '41878c2442574d9bdadbe8884a0be4ed3211d44f27461d9048b61d7547bc19bd',
+             'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
+             'java21': 'f1d4e65a311a4e91fbc5f8f5af09859ba2cef1a5e9094003bff3d8cef92256a8',
+             'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58',
+             'python3-14': '33bc33ba9f1c6304242e793d137350e3b8419565d9c635e693a2e70648e2496b'}          # the digests the listings gave
 
     def entries(self):
         loaded = schedule.baseline_evidence.load(ORIGINAL_READER(ROOT)(schedule.baseline_evidence.PATH), UNITS, schedule.route.factory_packages())
         self.assertEqual(loaded['errors'], {})
         return loaded
 
-    def test_the_file_has_exactly_the_three_real_entries_in_order_and_each_unit_left_the_structural_table(self):
+    @staticmethod
+    def table():
+        return json.loads(ORIGINAL_READER(ROOT)(schedule.STRUCTURAL_PATH))
+
+    @staticmethod
+    def index_source(entry, now=None):
+        """The officials with an index that is exactly the packages of the entry, built an hour before ``now`` (a stale index is refused)."""
+        class Index(Source):
+            def index(self, arch, packages=entry['packages']):
+                return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
+        return Index(built=None if now is None else now - 3600)
+
+    def test_the_file_has_exactly_the_six_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
         loaded = self.entries()
         self.assertEqual((list(loaded['entries']), loaded['max_age_days']), (list(EVIDENCE_UNITS), 80))
-        self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()},
-                         {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-26': ('r44981190456-a1', 44981190456),
-                          'nodejs24': ('r44453233335-a1', 44453233335)})
-        self.assertEqual({unit: entry['sbom']['sha256'] for unit, entry in loaded['entries'].items()},
-                         {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
-                          'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
-                          'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58'})       # the digests the listings gave
-        pairs = {pair['unit'] for pair in json.loads(ORIGINAL_READER(ROOT)(schedule.STRUCTURAL_PATH))['pairs']}
-        self.assertEqual(pairs & set(EVIDENCE_UNITS), set())
+        self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()}, self.RELEASES)
+        self.assertEqual({unit: entry['sbom']['sha256'] for unit, entry in loaded['entries'].items()}, self.SBOMS)
+        pairs = {(pair['unit'], pair['code']) for pair in self.table()['pairs']}
+        self.assertEqual({pair for pair in pairs if pair[0] in EVIDENCE_UNITS}, {(unit, 'BASELINE_EXPIRED') for unit in EVIDENCE_UNITS})
+        for pair in self.table()['pairs']:
+            if pair['code'] == 'BASELINE_EXPIRED':
+                self.assertIn('expires by age', pair['reason'])
 
-    def test_every_entry_is_proven_from_its_artifacts_by_the_verify_of_the_producer(self):
+    def test_every_unit_with_evidence_in_the_file_has_its_standing_expiry_pair_in_the_table(self):
+        """The rule that makes the expiry green: a unit baselined by evidence whose pair is missing would be the red STRUCTURAL_PAIR_UNKNOWN the day
+        its entry expires. Any entry added to the file needs the pair in the same change."""
+        pairs = {(pair['unit'], pair['code']) for pair in self.table()['pairs']}
+        missing = [unit for unit in self.entries()['entries'] if (unit, 'BASELINE_EXPIRED') not in pairs]
+        self.assertEqual(missing, [], f'add a BASELINE_EXPIRED pair for {missing} to {schedule.STRUCTURAL_PATH}')
+
+    @staticmethod
+    def fixture(unit):
+        """The real artifacts that prove the entry of ``unit``: its report and its SBOM, kept in build_tests/baseline_real."""
+        if unit == 'go1-26':
+            return REAL_DIR / 'independent-read-reports.zip', REAL_DIR / 'sbom-and-build-inputs-1.zip'
+        return REAL_DIR / unit / 'report.zip', REAL_DIR / unit / 'sbom.zip'
+
+    def test_every_entry_of_the_real_file_has_its_fixtures_and_is_proven_from_them_by_the_verify_of_the_producer(self):
+        """An entry with no proof does not pass CI: for **every** entry of the file (not for a list written here) the report and the SBOM of the
+        release are in build_tests/baseline_real/<unit>/ and the verify of the producer recomputes the entry from them."""
         produce = schedule.baseline_evidence._sibling('cycle_baseline_produce')
+        loaded = self.entries()
+        self.assertTrue(loaded['entries'])
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            for unit in EVIDENCE_UNITS:
+            for unit in loaded['entries']:
+                report, sbom = self.fixture(unit)
+                self.assertTrue(report.is_file() and sbom.is_file(), f'the entry of {unit} has no fixtures in build_tests/baseline_real: no proof, no entry')
                 (folder / unit).mkdir()
-                source = REAL_DIR if unit == 'go1-26' else REAL_DIR / unit
-                (folder / unit / 'report.zip').write_bytes((source / ('independent-read-reports.zip' if unit == 'go1-26' else 'report.zip')).read_bytes())
-                (folder / unit / 'sbom.zip').write_bytes((source / ('sbom-and-build-inputs-1.zip' if unit == 'go1-26' else 'sbom.zip')).read_bytes())
-            clock = calendar.timegm((2026, 11, 26, 0, 0, 0, 0, 0, 0))
+                (folder / unit / 'report.zip').write_bytes(report.read_bytes())
+                (folder / unit / 'sbom.zip').write_bytes(sbom.read_bytes())
+            clock = max(entry['completed'] for entry in loaded['entries'].values()) + 86400
             self.assertEqual(produce.verified(ORIGINAL_READER(ROOT)(schedule.baseline_evidence.PATH), folder, clock),
-                             '3 entries proven from their artifacts')
+                             f"{len(loaded['entries'])} entries proven from their artifacts")
+        stray = sorted(path.name for path in REAL_DIR.iterdir() if path.is_dir() and path.name not in loaded['entries'])
+        self.assertEqual(stray, [], 'fixtures of a unit that has no entry in the file')
 
-    def test_the_evaluator_over_the_real_tree_takes_the_three_units_out_of_NO_BASELINE(self):
+    def test_the_evaluator_over_the_real_tree_takes_each_unit_out_of_NO_BASELINE_and_the_armed_pair_is_not_stale(self):
         """Each real entry is the baseline of its unit: the officials are simulated with an index that is exactly the packages of the entry, so the
-        decision is NO_CHANGE; the unit that needed a structural pair needs none now."""
+        decision is NO_CHANGE; the unit that needed a NO_BASELINE pair needs none now, and its standing expiry pair is not reported as cleared."""
         loaded = self.entries()
-        read = ORIGINAL_READER(ROOT)
-        local = (read, schedule.facts._lister(ROOT))
+        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
         for unit in EVIDENCE_UNITS:
             entry = loaded['entries'][unit]
-
-            class Index(Source):
-                def index(self, arch, packages=entry['packages']):
-                    return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
             with self.subTest(unit):
-                ev = evaluation(Sim(), (unit,), local=local, source=Index())
+                now = entry['completed'] + 3600
+                ev = evaluation(Sim(), (unit,), local=local, source=self.index_source(entry, now), now=now)
                 ev.catalog = list(CATALOG)
                 ev._origins({}, [])
                 row = ev.decide(unit)
@@ -4405,16 +4448,101 @@ class RepositoryBaselineTests(unittest.TestCase):
                 self.assertEqual((row['baseline']['source'], row['baseline']['release'], row['baseline']['sbom_sha256']),
                                  ('EVIDENCE', entry['release'], entry['sbom']['sha256']))
                 self.assertEqual(row['baseline']['replaces']['code'], 'NO_BASELINE')
-                self.assertEqual(row['baseline_age_days'], (NOW - entry['completed']) // 86400)
+                self.assertEqual((row['baseline_age_days'], row['baseline_expires_in_days'], row['baseline_aging']), (0, 80, False))
                 self.assertEqual(row['necessity']['baseline_sbom']['packages'], len(entry['packages']))
                 self.assertEqual([item for item in ev.reader._reader.calls if item[1].endswith('/zip')], [])      # no artifact of a run is read
         # the units with no entry and no cycle keep their structural pair: the table of the repository is complete for them
-        record = evaluate(Sim(), [unit for unit in UNITS if unit not in EVIDENCE_UNITS and unit != 'python3-13'], local=local)
+        late = max(entry['completed'] for entry in loaded['entries'].values()) + 3600      # the day after the last read: no entry is dated in the future
+        record = evaluate(Sim(), [unit for unit in UNITS if unit not in EVIDENCE_UNITS and unit != 'python3-13'], local=local, now=late)
         self.assertEqual(record['verdict']['indeterminate'], [])
         self.assertEqual({item['code'] for item in record['units']}, {'NO_BASELINE'})
         self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
         self.assertEqual(record['verdict']['structural_cleared'], [])
         self.assertEqual({unit: item['state'] for unit, item in record['baselines']['units'].items()}, {unit: 'VALID' for unit in EVIDENCE_UNITS})
+
+    def run_at(self, unit, days, table_pairs=None, others=('go1-27',)):
+        """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""
+        loaded = self.entries()
+        entry = loaded['entries'][unit]
+        base = ORIGINAL_READER(ROOT)
+
+        def read(path):
+            data = base(path)
+            if table_pairs is not None and path == schedule.STRUCTURAL_PATH:
+                document = json.loads(data)
+                document['pairs'] = [pair for pair in document['pairs'] if (pair['unit'], pair['code']) in table_pairs]
+                return json.dumps(document, indent=2).encode()
+            return data
+        now = entry['completed'] + days * 86400 + 3600
+        return evaluation(Sim(), (unit,) + tuple(others), local=(read, schedule.facts._lister(ROOT)), source=self.index_source(entry, now), now=now).run()
+
+    def test_the_day_81_the_entry_is_a_green_structural_block_and_the_other_units_are_not_touched(self):
+        """The review of #299 (P3-2): on the day 81 the BASELINE_EXPIRED of an entry was the red STRUCTURAL_PAIR_UNKNOWN (no pair in the table) and the
+        cron went red for every unit. With the standing pair it is a green structural block, and a warning says it ten days before."""
+        for unit in EVIDENCE_UNITS:
+            for days in (69, 70, 79, 80):
+                with self.subTest(unit=unit, days=days):
+                    record = self.run_at(unit, days)
+                    row = unit_of(record, unit)
+                    self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'), row)
+                    self.assertEqual((row['baseline_age_days'], row['baseline_expires_in_days']), (days, 80 - days))
+                    aging = record['verdict']['baselines_aging']
+                    if days >= 70:       # ten days before: the green warning with the days left
+                        self.assertEqual(aging, [{'unit': unit, 'baseline_age_days': days, 'source': 'EVIDENCE', 'expires_in_days': 80 - days}])
+                    else:
+                        self.assertEqual(aging, [])
+                    self.assertEqual(record['verdict']['structural_cleared'], [])                     # the standing pair is armed, not stale
+                    self.assertEqual(record['verdict']['indeterminate'], [])
+            for days in (81, 82, 120):
+                with self.subTest(unit=unit, days=days):
+                    record = self.run_at(unit, days)
+                    row = unit_of(record, unit)
+                    self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'))
+                    self.assertEqual((row['data']['source'], row['data']['baseline_age_days'], row['data']['max_age_days']), ('EVIDENCE', days, 80))
+                    verdict = record['verdict']
+                    self.assertEqual((verdict['decision'], verdict['indeterminate']), ('STRUCTURAL_ONLY', []))      # green: nothing red for anyone
+                    self.assertIn({'unit': unit, 'code': 'BASELINE_EXPIRED'}, verdict['structural'])
+                    self.assertEqual(unit_of(record, 'go1-27')['code'], 'NO_BASELINE')                               # the other unit is not touched
+                    self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+            with self.subTest(unit=unit, without_the_pair=True):
+                pairs = {(pair['unit'], pair['code']) for pair in self.table()['pairs']} - {(unit, 'BASELINE_EXPIRED')}
+                record = self.run_at(unit, 81, pairs)
+                self.assertEqual(record['verdict']['decision'], 'HOLD')                                 # what the review measured: the red cron
+                self.assertIn({'unit': unit, 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': 'BASELINE_EXPIRED'}, record['verdict']['indeterminate'])
+
+    def test_an_expired_unit_does_not_turn_the_cron_red_for_a_unit_that_needs_a_cycle(self):
+        entry = self.entries()['entries']['nodejs24']
+        now = entry['completed'] + 81 * 86400 + 3600
+        record = evaluation(Sim(), ('nodejs24', 'python3-13'), local=(ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)),
+                            source=Source(newer={'xz': '5.8.5-r0'}, built=now - 3600), now=now).run()
+        rows = {row['unit']: row for row in record['units']}
+        self.assertEqual((rows['nodejs24']['decision'], rows['nodejs24']['code']), ('HOLD', 'BASELINE_EXPIRED'))
+        self.assertEqual((rows['python3-13']['decision'], rows['python3-13']['reasons']), ('ELIGIBLE', ['WOLFI_CHANGED']))
+        self.assertEqual((record['verdict']['decision'], record['verdict']['eligible'], record['verdict']['indeterminate']), ('ELIGIBLE', ['python3-13'], []))
+        self.assertIn({'unit': 'nodejs24', 'code': 'BASELINE_EXPIRED'}, record['verdict']['structural'])
+
+    def test_the_log_warns_before_the_expiry_and_says_the_expired_block_is_structural_and_not_stale(self):
+        entry = self.entries()['entries']['go1-26']
+        for days, expected, unexpected in ((60, None, 'about to expire'), (72, 'go1-26 72d, 8d left', 'cleared'), (81, 'go1-26 BASELINE_EXPIRED', 'cleared')):
+            now = entry['completed'] + days * 86400 + 3600
+            sim = Sim()
+            out, err = io.StringIO(), io.StringIO()
+            local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+            with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
+                arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units='go1-26')
+                code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=HEAD), reader=sim, fetcher=sim, ask=ask, clock=lambda: now,
+                                     source=self.index_source(entry, now), verifiers={'verify': Source.verify})
+            with self.subTest(days=days):
+                self.assertEqual(code, 0, err.getvalue())
+                if expected:
+                    self.assertIn(expected, out.getvalue())
+                self.assertNotIn(unexpected, out.getvalue())
+                if days == 72:
+                    self.assertIn('::warning::baseline evidence about to expire, renew it', out.getvalue())
+                if days == 81:
+                    self.assertIn('::notice::structural blocks, no effect: ', out.getvalue())
+                    self.assertNotIn('::warning::', out.getvalue())
 
 
 def necessity_url(which):
