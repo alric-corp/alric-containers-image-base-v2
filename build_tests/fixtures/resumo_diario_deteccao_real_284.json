@@ -1,0 +1,754 @@
+{
+ "agora": "2026-11-25T17:53:50Z",
+ "esquema": 1,
+ "ferramenta": "tools/wolfi_monitor/detecta_diaria",
+ "formato_dados": 2,
+ "unidades": [
+  {
+   "acao": "ROTA_ALTERNATIVA",
+   "achados": [
+    {
+     "acao": "ROTA_ALTERNATIVA",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_NAO_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "corrigida": "10.0.115-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-114149",
+     "instalada": "10.0.114-r1",
+     "lacuna_cl14": null,
+     "membro": "dotnet10",
+     "motivo_dono": "pacote do próprio achado",
+     "origens_dono": [
+      "dotnet-10"
+     ],
+     "pacote": "dotnet-10",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "HIGH",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "ROTA_ALTERNATIVA",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_NAO_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "corrigida": "10.0.115-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-114149",
+     "instalada": "10.0.114-r1",
+     "lacuna_cl14": null,
+     "membro": "dotnet10",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "dotnet-10",
+     "origens_dono": [
+      "dotnet-10"
+     ],
+     "pacote": "aspnet-10-runtime",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "HIGH",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "INDETERMINADO",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "INDETERMINADA",
+     "classe_cl14": "ANUNCIADA_NAO_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "corrigida": "10.0.115-r0",
+     "dono": "PROPRIO",
+     "id": "GHSA-vmv3-wvjp-wqpj",
+     "instalada": "10.0.114-r1",
+     "lacuna_cl14": null,
+     "membro": "dotnet10",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "dotnet-10",
+     "origens_dono": [
+      "dotnet-10"
+     ],
+     "pacote": "aspnet-10-runtime",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "INDETERMINADA",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "NENHUMA",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "LEVE",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-24T04:58:03Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "libexpat1",
+      "versao": "2.11.0-r0"
+     },
+     "corrigida": "2.11.0-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-124317",
+     "instalada": "2.10.0-r1",
+     "lacuna_cl14": null,
+     "membro": "dotnet10",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "expat",
+     "origens_dono": [
+      "expat"
+     ],
+     "pacote": "libexpat1",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "MEDIUM",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    },
+    {
+     "acao": "INDETERMINADO",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "INDETERMINADA",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-04-17T17:39:52Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "dotnet-10-sdk",
+      "versao": "10.0.106-r0"
+     },
+     "corrigida": "4.9.7, 5.11.7, 6.8.2, 6.11.2, 6.12.5, 6.14.3, 7.0.3, 7.3.1",
+     "dono": "PELO_SBOM",
+     "id": "GHSA-g4vj-cjjj-v7hg",
+     "instalada": "7.0.3-rc.2326",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "dotnet10-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "dotnet-10"
+     ],
+     "pacote": "NuGet.Packaging",
+     "rota_atual": "wolfi",
+     "severidade": "LOW",
+     "severidade_politica": "INDETERMINADA",
+     "wolfi": "INSTALAVEL"
+    }
+   ],
+   "acoes": {
+    "INDETERMINADO": 41,
+    "NENHUMA": 8,
+    "ROTA_ALTERNATIVA": 40
+   },
+   "familia": "dotnet",
+   "fornecedor": {
+    "base_suporte": "releases-index do .NET: active",
+    "estado": "LIDA",
+    "fim_suporte": "2028-11-14",
+    "fontes": {
+     "indice": {
+      "obtido_em": "2026-11-25T17:53:14Z",
+      "sha256": "4bf95cfbeb14b5cca97f35c99ec41e11c658796c13435b0d76ec81dda22e9da7",
+      "url": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json"
+     },
+     "releases": {
+      "obtido_em": "2026-11-25T17:53:14Z",
+      "sha256": "482b9d79e76b331ef4cd5bcab02af3188f874ce78fd7aae07cb6163650da87c0",
+      "url": "https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json"
+     }
+    },
+    "suportada": true
+   },
+   "gatilhos_seletor": [
+    {
+     "achado": "CVE-2026-114149",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 10.0.15 do fornecedor (dia 2026-11-10, sem hora)",
+     "horas_max": 377.897,
+     "horas_min": 353.897,
+     "inicio_mais_cedo": "2026-11-10T00:00:00Z",
+     "inicio_mais_tarde": "2026-11-11T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "dotnet10",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "CNA",
+     "severidade_oficial": "HIGH",
+     "severidade_provedor": "microsoft",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    },
+    {
+     "achado": "CVE-2026-118747",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 10.0.15 do fornecedor (dia 2026-11-10, sem hora)",
+     "horas_max": 377.897,
+     "horas_min": 353.897,
+     "inicio_mais_cedo": "2026-11-10T00:00:00Z",
+     "inicio_mais_tarde": "2026-11-11T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "dotnet10",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "CNA",
+     "severidade_oficial": "HIGH",
+     "severidade_provedor": "microsoft",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    },
+    {
+     "achado": "CVE-2026-114149",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 10.0.15 do fornecedor (dia 2026-11-10, sem hora)",
+     "horas_max": 377.897,
+     "horas_min": 353.897,
+     "inicio_mais_cedo": "2026-11-10T00:00:00Z",
+     "inicio_mais_tarde": "2026-11-11T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "dotnet10",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "CNA",
+     "severidade_oficial": "HIGH",
+     "severidade_provedor": "microsoft",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    }
+   ],
+   "linha": "10.0",
+   "receitas": {
+    "estado": "INDETERMINADO",
+    "motivo": "relatório do monitor ausente",
+    "removidas": []
+   },
+   "release": "r43075819645-a1",
+   "unidade": "dotnet10"
+  },
+  {
+   "acao": "SAIDA",
+   "achados": [
+    {
+     "acao": "REGISTRAR",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "LEVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.26.10, 1.27.3",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-111943",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "MEDIUM",
+     "wolfi": "NAO_AFETADO"
+    },
+    {
+     "acao": "ROTA_ALTERNATIVA",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.25.13, 1.26.6, 1.27.0-rc.3",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-33818",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "HIGH",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "ROTA_ALTERNATIVA",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.25.13, 1.26.6, 1.27.0-rc.3",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-39821",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "CRITICAL",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "ROTA_ALTERNATIVA",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "LEVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.25.13, 1.26.6, 1.27.0-rc.3",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-56858",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "MEDIUM",
+     "wolfi": "NAO_INSTALAVEL"
+    },
+    {
+     "acao": "REGISTRAR",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.26.9, 1.27.2",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-78667",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "HIGH",
+     "severidade_politica": "HIGH",
+     "wolfi": "NAO_AFETADO"
+    },
+    {
+     "acao": "REGISTRAR",
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_SEM_PROVA",
+     "classe_trivy": "lang-pkgs",
+     "corrigida": "1.26.9, 1.27.2",
+     "dono": "PELO_SBOM",
+     "id": "CVE-2026-78663",
+     "instalada": "1.25.12",
+     "lacuna_cl14": "FORA_DA_FONTE",
+     "membro": "go1-25-dev",
+     "motivo_dono": "APK que contém o pacote no SBOM (CONTAINS)",
+     "origens_dono": [
+      "go-1.25"
+     ],
+     "pacote": "stdlib",
+     "rota_atual": "wolfi",
+     "severidade": "MEDIUM",
+     "severidade_politica": "CRITICAL",
+     "wolfi": "NAO_AFETADO"
+    }
+   ],
+   "acoes": {
+    "INDETERMINADO": 1,
+    "REGISTRAR": 30,
+    "ROTA_ALTERNATIVA": 14,
+    "SAIDA": 1
+   },
+   "familia": "go",
+   "fornecedor": {
+    "base_suporte": "política do Go: suporte até haver duas versões maiores mais novas",
+    "estado": "LIDA",
+    "fim_suporte": "2026-08-19",
+    "fontes": {
+     "dl": {
+      "obtido_em": "2026-11-25T17:53:16Z",
+      "sha256": "dff81fa9170d1a7c6a1f38b6cec38c0e3a9e67fd0354419c123ab7c8b8f3c3eb",
+      "url": "https://go.dev/dl/?mode=json&include=all"
+     },
+     "historico": {
+      "obtido_em": "2026-11-25T17:53:17Z",
+      "sha256": "516ce7d271d59f8246610d969ccd67261573a8a3f9cae4ea525f710f984345e5",
+      "url": "https://go.dev/doc/devel/release"
+     }
+    },
+    "suportada": false
+   },
+   "gatilhos_seletor": [
+    {
+     "achado": "CVE-2026-33818",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 1.25.13 do fornecedor (dia 2026-08-13, sem hora)",
+     "horas_max": 2513.897,
+     "horas_min": 2489.897,
+     "inicio_mais_cedo": "2026-08-13T00:00:00Z",
+     "inicio_mais_tarde": "2026-08-14T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "go1-25-dev",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "ADP",
+     "severidade_oficial": "HIGH",
+     "severidade_provedor": "CISA-ADP",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    },
+    {
+     "achado": "CVE-2026-39821",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 1.25.13 do fornecedor (dia 2026-08-13, sem hora)",
+     "horas_max": 2513.897,
+     "horas_min": 2489.897,
+     "inicio_mais_cedo": "2026-08-13T00:00:00Z",
+     "inicio_mais_tarde": "2026-08-14T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "go1-25-dev",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "ADP",
+     "severidade_oficial": "CRITICAL",
+     "severidade_provedor": "CISA-ADP",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    },
+    {
+     "achado": "CVE-2026-56853",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 1.25.13 do fornecedor (dia 2026-08-13, sem hora)",
+     "horas_max": 2513.897,
+     "horas_min": 2489.897,
+     "inicio_mais_cedo": "2026-08-13T00:00:00Z",
+     "inicio_mais_tarde": "2026-08-14T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "NAO_SE_APLICA",
+     "membro": "go1-25-dev",
+     "prazo_72h": "VENCIDO",
+     "regra": "imediata",
+     "severidade_nivel": "ADP",
+     "severidade_oficial": "HIGH",
+     "severidade_provedor": "CISA-ADP",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    },
+    {
+     "achado": "CVE-2026-56858",
+     "agora": "2026-11-25T17:53:50Z",
+     "arquitetura": "x86_64",
+     "base": "release 1.25.13 do fornecedor (dia 2026-08-13, sem hora)",
+     "horas_max": 2513.897,
+     "horas_min": 2489.897,
+     "inicio_mais_cedo": "2026-08-13T00:00:00Z",
+     "inicio_mais_tarde": "2026-08-14T00:00:00Z",
+     "instante_estado": "PROVADO",
+     "janela": "INICIADA",
+     "membro": "go1-25-dev",
+     "prazo_72h": "VENCIDO",
+     "regra": "72h",
+     "severidade_nivel": "ADP",
+     "severidade_oficial": "MEDIUM",
+     "severidade_provedor": "CISA-ADP",
+     "tipo": "CORRECAO_SO_NO_FORNECEDOR"
+    }
+   ],
+   "linha": "1.25",
+   "receitas": {
+    "estado": "INDETERMINADO",
+    "motivo": "relatório do monitor ausente",
+    "removidas": []
+   },
+   "release": "r43077803316-a1",
+   "unidade": "go1-25"
+  },
+  {
+   "acao": "RELEASE_NOVA",
+   "achados": [
+    {
+     "acao": "NENHUMA",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "LEVE",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-24T04:58:03Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "libexpat1",
+      "versao": "2.11.0-r0"
+     },
+     "corrigida": "2.11.0-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-124317",
+     "instalada": "2.10.0-r1",
+     "lacuna_cl14": null,
+     "membro": "java21",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "expat",
+     "origens_dono": [
+      "expat"
+     ],
+     "pacote": "libexpat1",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "MEDIUM",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    },
+    {
+     "acao": "INDETERMINADO",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "INDETERMINADA",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-24T04:58:03Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "libexpat1",
+      "versao": "2.11.0-r0"
+     },
+     "corrigida": "2.11.0-r0",
+     "dono": "PROPRIO",
+     "id": "GHSA-2qp8-23fp-hmf7",
+     "instalada": "2.10.0-r1",
+     "lacuna_cl14": null,
+     "membro": "java21",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "expat",
+     "origens_dono": [
+      "expat"
+     ],
+     "pacote": "libexpat1",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "INDETERMINADA",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    },
+    {
+     "acao": "RELEASE_NOVA",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "GRAVE",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-17T21:37:51Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "openjdk-21-jre",
+      "versao": "21.0.13.1-r0"
+     },
+     "corrigida": "21.0.13.1-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-114938",
+     "instalada": "21.0.13.0.3-r0",
+     "lacuna_cl14": null,
+     "membro": "java21",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "openjdk-21",
+     "origens_dono": [
+      "openjdk-21"
+     ],
+     "pacote": "openjdk-21-jre",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "HIGH",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    }
+   ],
+   "acoes": {
+    "INDETERMINADO": 27,
+    "NENHUMA": 16,
+    "RELEASE_NOVA": 10
+   },
+   "familia": "java",
+   "fornecedor": {
+    "base_suporte": "Adoptium: LTS disponível ou a feature release mais recente (sem data de fim na API)",
+    "estado": "LIDA",
+    "fim_suporte": null,
+    "fontes": {
+     "disponiveis": {
+      "obtido_em": "2026-11-25T17:53:18Z",
+      "sha256": "e980cb29aee790fb6c131e96eacf6c8f6c4822ad7486bd8ae05fe2e5a2e4e295",
+      "url": "https://api.adoptium.net/v3/info/available_releases"
+     },
+     "latest": {
+      "obtido_em": "2026-11-25T17:53:18Z",
+      "sha256": "0f487a1d9e93f4f024ff08c651dc3dbb0208ad8fe074eb233a89c022c9eed80e",
+      "url": "https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jdk&os=linux"
+     }
+    },
+    "suportada": true
+   },
+   "gatilhos_seletor": [],
+   "linha": "21",
+   "receitas": {
+    "estado": "INDETERMINADO",
+    "motivo": "relatório do monitor ausente",
+    "removidas": []
+   },
+   "release": "r43074218085-a1",
+   "unidade": "java21"
+  },
+  {
+   "acao": "SEM_RELEASE_STABLE",
+   "achados": [],
+   "gatilhos_seletor": [],
+   "unidade": "nodejs22"
+  },
+  {
+   "acao": "INDETERMINADO",
+   "achados": [
+    {
+     "acao": "NENHUMA",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "LEVE",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-24T04:58:03Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "libexpat1",
+      "versao": "2.11.0-r0"
+     },
+     "corrigida": "2.11.0-r0",
+     "dono": "PROPRIO",
+     "id": "CVE-2026-124317",
+     "instalada": "2.10.0-r1",
+     "lacuna_cl14": null,
+     "membro": "python3-13",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "expat",
+     "origens_dono": [
+      "expat"
+     ],
+     "pacote": "libexpat1",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "MEDIUM",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    },
+    {
+     "acao": "INDETERMINADO",
+     "ambigua": false,
+     "arquitetura": "x86_64",
+     "categoria_severidade": "INDETERMINADA",
+     "classe_cl14": "ANUNCIADA_INSTALAVEL",
+     "classe_trivy": "os-pkgs",
+     "correcao_wolfi": {
+      "construido_em": "2026-11-24T04:58:03Z",
+      "fonte": {
+       "assinatura": "verificada com a chave fixada",
+       "obtido_em": "2026-11-25T17:53:11Z",
+       "sha256": "2651bd424a57541d7d32fb0781c94812c255bd83af2fceae7eec1c1ac95c9a77",
+       "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+      },
+      "pacote": "libexpat1",
+      "versao": "2.11.0-r0"
+     },
+     "corrigida": "2.11.0-r0",
+     "dono": "PROPRIO",
+     "id": "GHSA-2qp8-23fp-hmf7",
+     "instalada": "2.10.0-r1",
+     "lacuna_cl14": null,
+     "membro": "python3-13",
+     "motivo_dono": "pacote do próprio achado",
+     "origem_oficial": "expat",
+     "origens_dono": [
+      "expat"
+     ],
+     "pacote": "libexpat1",
+     "rota_atual": "wolfi",
+     "severidade": null,
+     "severidade_politica": "INDETERMINADA",
+     "via": "subpacote-origem-secdb",
+     "wolfi": "INSTALAVEL"
+    }
+   ],
+   "acoes": {
+    "INDETERMINADO": 9,
+    "NENHUMA": 8
+   },
+   "familia": "python",
+   "fornecedor": {
+    "base_suporte": "release-cycle do Python: security",
+    "estado": "LIDA",
+    "fim_suporte": "2029-10",
+    "fontes": {
+     "ciclo": {
+      "obtido_em": "2026-11-25T17:53:21Z",
+      "sha256": "e0cd3ada63e48adc50877b475a7acbc960381ec2d65c7889fbac799a83ecec5d",
+      "url": "https://peps.python.org/api/release-cycle.json"
+     },
+     "releases": {
+      "obtido_em": "2026-11-25T17:53:20Z",
+      "sha256": "3c057488642b4dec9f01b4c2661df075bde5d24b1a337c995101ca8b6150149b",
+      "url": "https://www.python.org/api/v2/downloads/release/?is_published=true"
+     }
+    },
+    "suportada": true
+   },
+   "gatilhos_seletor": [],
+   "linha": "3.13",
+   "receitas": {
+    "estado": "INDETERMINADO",
+    "motivo": "relatório do monitor ausente",
+    "removidas": []
+   },
+   "release": "r43631324998-a1",
+   "unidade": "python3-13"
+  }
+ ]
+}

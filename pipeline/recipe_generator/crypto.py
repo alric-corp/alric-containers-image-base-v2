@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 from .models import RecipeGenerationError, TrustPolicy, sha256_hex
 
@@ -51,6 +52,39 @@ class SignatureVerification:
 
 def missing_verifier_tools() -> list[str]:
     return [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+
+
+def unstartable_verifier_tools(env: dict[str, str]) -> list[str]:
+    """GnuPG tools on PATH that do not start (a missing library, a broken binary): the verifier cannot run,
+    which is HOLD, never a rejected signature (P3-5)."""
+    broken = []
+    for tool in ("gpg", "gpgv"):
+        try:
+            proc = subprocess.run([shutil.which(tool, path=env.get("PATH")) or tool, "--version"], env=env,
+                                  capture_output=True,
+                                  timeout=VERIFIER_TIMEOUT_SECONDS, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            broken.append(tool)
+            continue
+        if proc.returncode != 0:
+            broken.append(tool)
+    return broken
+
+
+# Tolerance for a signature creation time ahead of this clock (P3-4); beyond it the signature is refused.
+SIGNATURE_CLOCK_SKEW_SECONDS = 300
+_SIG_CREATED_RE = re.compile(r"^\s*version [0-9]+, created ([0-9]+),", re.M)
+
+
+def signature_creation_times(signature_path: Path, env: dict[str, str]) -> list[int] | None:
+    """Creation times of the signature packets, read by GnuPG itself (gpg --list-packets); no own parser."""
+    try:
+        proc = subprocess.run([shutil.which("gpg") or "gpg", "--batch", "--list-packets", str(signature_path)],
+                              env=env, capture_output=True, text=True, timeout=VERIFIER_TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    times = [int(t) for t in _SIG_CREATED_RE.findall(proc.stdout)]
+    return times or None
 
 
 def verify_manifest_signature(
@@ -102,6 +136,13 @@ def verify_manifest_signature(
             "TZ": "UTC",
             "TMPDIR": str(work),
         }
+        broken = unstartable_verifier_tools(env)
+        if broken:
+            raise RecipeGenerationError(
+                "SIGNATURE_VERIFIER_UNAVAILABLE",
+                f"the GnuPG tools {broken} are on PATH but do not start; the signature cannot be proven",
+                status="HOLD",
+            )
         try:
             proc = subprocess.run(
                 [shutil.which("bash") or "bash", str(script), str(release_dir), str(keys_dir)],
@@ -124,10 +165,22 @@ def verify_manifest_signature(
                 f"the GnuPG verifier could not start: {exc}",
                 status="HOLD",
             ) from exc
+        created = signature_creation_times(release_dir / "SHASUMS256.txt.sig", env)
 
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     last = lines[-1] if lines else ""
     if proc.returncode == 0 and last == "RESULT PASS":
+        now = int(time.time())
+        if created is None:
+            raise RecipeGenerationError(
+                "INVALID_SIGNATURE", "[signature-time] GnuPG reported no creation time for the signature"
+            )
+        if max(created) > now + SIGNATURE_CLOCK_SKEW_SECONDS:
+            raise RecipeGenerationError(
+                "INVALID_SIGNATURE",
+                f"[signature-in-future] the signature was created at {max(created)}, after this clock ({now}) "
+                f"plus {SIGNATURE_CLOCK_SKEW_SECONDS} s",
+            )
         signers = [line.split()[1] for line in lines if line.startswith("verified-signer ") and len(line.split()) == 2]
         if len(signers) != 1 or not _FINGERPRINT_RE.fullmatch(signers[0]):
             raise RecipeGenerationError(

@@ -5,7 +5,7 @@ IaC da fundação AWS da V2 em DEV: conta `712107929769`, região `us-east-1`. O
 ## Roots
 
 - `bootstrap/`: o bucket de estado do Terraform, `712107929769-distroless-v2-tfstate`, e os seus controles (6 recursos).
-- `dev/`: o bucket de registros, os dois buckets de conformidade, os 18 repositórios `image-base-<artefato>` e o `distroless-v2-conformance`, cada um com a sua lifecycle policy (57 recursos). Nenhum recurso IAM.
+- `dev/`: o bucket de registros, os dois buckets de conformidade, os 24 repositórios `image-base-<artefato>` e o `distroless-v2-conformance`, cada um com a sua lifecycle policy (69 recursos). Nenhum recurso IAM.
 
 A lista de artefatos vem só de `catalog/artifacts.json`, que o teste de paridade compara com o catálogo do pacote. A role única de pipeline `itau-github-repo-factory-distroless-v2` não é recurso, saída nem documento deste diretório: o owner a cria e a mantém fora do Terraform e do repositório, e a CL-10 a define por requisitos por classe de recurso (§4.6 a §4.9), conferidos pelo read-back do owner (§4.10). Nenhum JSON de trust ou de permissões da role é versionado.
 

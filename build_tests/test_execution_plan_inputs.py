@@ -36,8 +36,9 @@ epi = load('execution_plan_inputs')
 ep = load('execution_plan')
 cf = epi.producer
 
-# The catalog of the tree: nine units, each with its runtime image and its -dev image.
-UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
+# The catalog of the tree: twelve units, each with its runtime image and its -dev image.
+UNITS = ('dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24', 'nodejs26', 'python3-13',
+         'python3-14', 'python3-15')
 CATALOG = [{'unit': unit, 'members': [unit, unit + '-dev']} for unit in UNITS]
 SOURCE = '6d2be1e26c32cbff0017134e082bc6c0b8e5c350'      # the commit release r43631324998-a1 was built from
 READER = '6b9b4dfcb0c0704990eb5e061accd08a020c17e1'      # the commit the independent read ran at
@@ -233,7 +234,7 @@ class RealCapturesTests(Case):
                 'sha': BATCH, 'run': '43737597701', 'attempt': '1', 'evidence_sha256': evidence['batch-summary.json']}}}}]})
         self.assertEqual((self.report['accepted'], self.report['previous_state'], self.report['support']),
                          (True, {'schema_version': 1, 'units': []}, None))
-        self.assertEqual(self.report['summary'], {'fields_translated': 3, 'gaps': 9 * 8 - 3,
+        self.assertEqual(self.report['summary'], {'fields_translated': 3, 'gaps': 12 * 8 - 3,
                                                   'units_with_every_required_field': []})
         release = field(self.report, 'python3-13', 'release')
         self.assertEqual((release['state'], release['capture'], release['release_id'], release['release_source_sha'],
@@ -362,7 +363,7 @@ class EdgeTests(Case):
         report = translate()
         self.assertEqual((report['accepted'], report['observations'], report['summary']),
                          (True, {'schema_version': 1, 'units': []},
-                          {'fields_translated': 0, 'gaps': 72, 'units_with_every_required_field': []}))
+                          {'fields_translated': 0, 'gaps': 96, 'units_with_every_required_field': []}))
 
     def test_a_read_that_is_not_complete_gives_neither_current_nor_absent(self):
         cases = [(dict(complete=False), 'READ_NOT_COMPLETE'), (dict(exit_code=1), 'READ_NOT_COMPLETE'),
@@ -1066,7 +1067,7 @@ class PilotTests(Case):
         translated, left = cc.to_core_plan(plan)
         found = cc.compose(dict(cc.CANDIDATES), plan, plan,
                            {'schema_version': 1, 'cycle': plan['correlation_key'], 'results': []})
-        self.assertEqual((found['accepted'], [unit['unit'] for unit in translated['units']], len(left)), (True, [PILOT], 8))
+        self.assertEqual((found['accepted'], [unit['unit'] for unit in translated['units']], len(left)), (True, [PILOT], 11))
         self.assertEqual(found['adapter_document']['steps'], [{
             'units': [PILOT], 'workflow': 'build-scan-publish-dev.yml', 'ref': 'develop', 'source_sha': SOURCE,
             'destination': 'DEV', 'inputs': {'sha': SOURCE, 'unit': PILOT, 'window': 'synthetic-window', 'publish': True}}])

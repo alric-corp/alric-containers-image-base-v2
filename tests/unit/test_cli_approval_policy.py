@@ -1420,7 +1420,7 @@ class HomEvidenceDocumentTests(HomCase):
             'a unit that is text': section(units=['go1-26']),
             'a unit key more': unit(note='x'),
             'a unit key missing': changed(lambda d: d['dev_promotion']['units'][0].pop('effects')),
-            'a unit that is not one': unit(unit='go1-27'),
+            'a unit that is not one': unit(unit='go1-28'),
             'outcome null': unit(outcome=None),
             'effects null': unit(effects=None),
             'members a list': unit(members=[]),

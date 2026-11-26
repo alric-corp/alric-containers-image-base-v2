@@ -1,0 +1,12 @@
+# The Sigstore verifier verify-release.sh accepts: cosign, the standalone verifier that
+# https://www.python.org/downloads/metadata/sigstore/ recommends, pinned by version and by the
+# SHA-256 of each Linux binary.
+# Source: https://github.com/sigstore/cosign/releases/tag/v3.1.4 (2026-10-20), read on 2026-11-20.
+# Both hashes equal the release's cosign_checksums.txt (SHA-256 e70e59b3...4c0) and the digests
+# GitHub lists for the assets. That checksums file verifies with its own bundle under the identity
+# keyless@projectsigstore.iam.gserviceaccount.com and the issuer https://accounts.google.com.
+#
+# verify-release.sh refuses any other binary. A new cosign is a reviewed change of this file.
+tool cosign v3.1.4
+binary linux-amd64 cosign-linux-amd64 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+binary linux-arm64 cosign-linux-arm64 ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2

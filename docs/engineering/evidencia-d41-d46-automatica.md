@@ -1,0 +1,151 @@
+# Evidência D41/D46 produzida e verificada sem aprovação manual por release saudável
+
+Reserva: #255, coordenação 7123193620, §4 (alínea 6), §5 e §6.
+
+Duas partes:
+- a investigação, só de leitura, dos 21 componentes `unresolved_v1` da D41 na nodejs22 e na nodejs24, nas duas arquiteturas;
+- como a D41 e a D46 passam a ser produzidas e verificadas por código confiável.
+
+Nada aqui altera o `assessment.json`, o `node_gate.py` ou entregas integradas. A implementação fica para reservas próprias.
+
+## 1. D41 na nodejs22 e na nodejs24: plano por componente
+
+As duas avaliações aprovadas são estas:
+- `pipeline/release/nodejs22/coverage/assessment.json`, da 22.23.5, rota ativa;
+- `pipeline/release/nodejs24/coverage/assessment.json`, da 24.22.3, em prontidão.
+
+Cada uma tem dois sujeitos: os `bin/node` x86_64 (ELF 62) e aarch64 (ELF 183) do `PINS`. Nas duas unidades, o inventário é **igual nas duas arquiteturas**. São 21 componentes por unidade; a 22 tem `cjs_module_lexer` e a 24 tem `merve`.
+
+Contagem das provas nas duas avaliações:
+
+| Prova | Quantas | Tipo |
+|---|---|---|
+| De componente: 2 unidades × 2 arquiteturas × 21 | 84 | todas `unresolved_v1` |
+| Por advisory: 9 por sujeito, nos 4 sujeitos | 36 | 34 `unresolved_v1` (os 8 CVEs de OpenSSL nos 4 sujeitos, e a CVE-2026-27171 na 24) e 2 `zlib_negative_length_signed_shift_v1` (a CVE-2026-27171 na 22, uma por arquitetura) |
+
+### 1.1 O que o gate já faz
+
+**Identidade e extração (todas as linhas da tabela).** `node_gate.load_process` executa o `/usr/bin/node` da imagem verificada (`docker run --network none --read-only --cap-drop ALL --platform linux/<arch>`) e lê `process.versions`, além do SHA-256 de `/proc/self/exe`. Depois, `coverage_subject` recusa um executável ou inventário diferente do sujeito (`INVENTORY_METADATA` fica fora). A extração é determinística para um binário dado, e cada arquitetura é medida no próprio binário.
+
+**Tipos de prova:**
+
+| Tipo | Decide | Limite |
+|---|---|---|
+| `unresolved_v1` | nada: `INCONCLUSIVE` | só registra a lacuna |
+| `primary_json_version_ranges_v1` | um advisory, pela faixa semver do registro CVE 5 autenticado em `CVEProject/cvelistV5` num commit fixo | não prova que não exista outro; recusado para o zlib |
+| `zlib_negative_length_signed_shift_v1` | a CVE-2026-27171, pelo corpo das 4 funções das duas cópias | digests por arquitetura só da nodejs22 (`ZLIB_UNCORRECTED`) |
+
+**Política** `NODE_BUILD_ANY_VULNERABILITY`: `PASS` só sem achado e sem `INCONCLUSIVE`; qualquer achado dá `REJECT`.
+
+### 1.2 Tabela por componente
+
+Colunas:
+- **Componente:** é a chave de `process.versions`, a identidade lida no binário (§1.1, extração determinística por arquitetura).
+- **22.23.5 e 24.22.3:** as versões medidas, iguais nas duas arquiteturas.
+- **Fonte primária:** quando aparece como "advisories `<org>/<repo>`", é a API `api.github.com/repos/<org>/<repo>/security-advisories`, que as duas avaliações já leram.
+  - Na captura das avaliações, 12 dos 17 feeds da classe A vieram **vazios** nas duas unidades. Só têm itens os de `c-ares/c-ares`, `nghttp2/nghttp2`, `simdutf/simdutf`, `nodejs/undici` e `libuv/libuv`.
+  - Um feed vazio não fecha o conjunto sozinho: precisa da segunda fonte (§1.3).
+- **Prova hoje:** o tipo de prova das avaliações aprovadas.
+- **Classe:** dá o critério conclusivo, detalhado no §1.3.
+  - **A:** feed de advisories do repositório upstream, com versão semver.
+  - **B:** página de vulnerabilidades do fornecedor e registros CNA.
+  - **C:** fork ou cópia sem versão comparável com as faixas.
+
+| Componente | 22.23.5 | 24.22.3 | Fonte primária | Prova hoje | Classe | Lacuna |
+|---|---|---|---|---|---|---|
+| `acorn` | 8.16.0 | 8.18.0 | advisories `acornjs/acorn` | `unresolved_v1` | A | fechamento |
+| `ada` | 2.9.2 | 4.0.0 | advisories `ada-url/ada` | `unresolved_v1` | A | fechamento |
+| `amaro` | 1.1.8 | 1.1.11 | advisories `nodejs/amaro` | `unresolved_v1` | A | fechamento |
+| `ares` (c-ares) | 1.34.9 | 1.34.9 | advisories `c-ares/c-ares` | `unresolved_v1` | A | fechamento |
+| `brotli` | 1.1.0 | 1.2.1 | advisories `google/brotli`, blog de vulnerabilidades do Node | `unresolved_v1` | A, com patch do Node | fechamento. Na 22, a faixa da CNA da CVE-2026-111497 (`Google`: 1.1.0 ≤ v < 1.1.1) inclui o rótulo 1.1.0, mas o Node a corrigiu na release de segurança de outubro de 2026 sem mudar o rótulo (a avaliação aprovada leu o commit `0ed4268a` e o blog). Pelo rótulo seria um falso achado: falta a prova de fonte. Na D46 da 22 (`evidencia-d46-nodejs22.md`), essa correção do Wolfi conta pelo índice do Node (entrada 204), não pelo rótulo |
+| `cjs_module_lexer` | 2.2.0 | — | advisories `nodejs/cjs-module-lexer` | `unresolved_v1` | A | fechamento |
+| `merve` | — | 1.2.2 | advisories `nodejs/merve` | `unresolved_v1` | A | fechamento |
+| `icu` | 78.3 | 78.3 | advisories `unicode-org/icu` | `unresolved_v1` | A | fechamento |
+| `llhttp` | 9.4.4 | 9.4.4 | advisories `nodejs/llhttp` | `unresolved_v1` | A | fechamento |
+| `nbytes` | 0.1.3 | 0.1.4 | advisories `nodejs/nbytes` | `unresolved_v1` | A | fechamento |
+| `ncrypto` | 0.0.1 | 0.0.1 | advisories `nodejs/ncrypto` | `unresolved_v1` | A | fechamento |
+| `nghttp2` | 1.69.0 | 1.70.0 | advisories `nghttp2/nghttp2`, blog do Node | `unresolved_v1` | A | fechamento. Na 22, a CVE-2026-58055 é **regressão D46**: uma regra de versão da CNA (VulnCheck) põe a 1.69.0 como afetada, e o Wolfi corrigiu (`evidencia-d46-nodejs22.md`) |
+| `simdjson` | 4.5.0 | 4.6.11 | advisories `simdjson/simdjson` | `unresolved_v1` | A | fechamento |
+| `simdutf` | 6.4.2 | 6.4.0 | advisories `simdutf/simdutf` | `unresolved_v1` | A | fechamento |
+| `undici` | 6.29.1 | 7.30.2 | advisories `nodejs/undici` | `unresolved_v1` | A | fechamento |
+| `uv` (libuv) | 1.51.0 | 1.52.1 | advisories `libuv/libuv` | `unresolved_v1` | A | fechamento |
+| `uvwasi` | 0.0.23 | 0.0.23 | advisories `nodejs/uvwasi` | `unresolved_v1` | A | fechamento |
+| `zstd` | 1.5.7 | 1.5.7 | advisories `facebook/zstd` | `unresolved_v1` | A | fechamento |
+| `openssl` | 3.5.9 | 3.5.9 | `openssl-library.org/news/vulnerabilities-3.5` e CNA `openssl` por CVE | `unresolved_v1`; 8 advisories `unresolved_v1` | B | fechamento pela página; 8 CVEs afetam a 3.5.9 (correção na 3.5.10): **achado** nas duas unidades. Na D46 da 22, 41 correções da linha 3.6 do Wolfi ficam sem prova: 39 pela trava de ordem por linha maior e 2 por regras da CNA que não se ordenam (`evidencia-d46-nodejs22.md` §2 e §3) |
+| `sqlite` | 3.54.1 | 3.54.1 | `www.sqlite.org/cves.html` | `unresolved_v1` | B | fechamento pela página (HTML, sem JSON assinado) |
+| `v8` | 12.4.254.21-node.57 | 13.6.233.17-node.63 | blog de vulnerabilidades do Node, `SECURITY.md`, `deps/v8/include` da tag | `unresolved_v1` | C | prova de fonte dos backports do Node; não há faixas semver por CVE |
+| `zlib` | 1.3.1-e00f703 | 1.3.2.1-motley-285e94b | CNA (produto `zlib`), `crc32.c` e `gzwrite.c` das duas cópias, correções upstream | `unresolved_v1`; CVE-2026-27171: `zlib_negative_length_signed_shift_v1` (22), `unresolved_v1` (24) | C | prova de fonte por correção e por cópia, no arquivo que a lista de build compila. As listas mudam por arquitetura só nos alvos SIMD (`zlib_adler32_simd` e `zlib_data_chunk_simd` em x64, `zlib_arm_crc32` em arm64); `crc32.c` e `gzwrite.c` estão no alvo comum `zlib` e no `v8_zlib`, nas duas. A prova por corpo de função continua por binário e arquitetura. A CVE-2026-27171 é **achado** (cópia do V8) nas duas unidades, e a CVE-2026-85091 na 24 (D46, `evidencia-d46-nodejs24.md`). Na D46 da 22, a CVE-2026-27171 é regressão nas **duas** cópias (nenhuma tem o guarda), e a CVE-2026-85091 fica sem prova (`evidencia-d46-nodejs22.md`) |
+
+### 1.3 Critério conclusivo, por classe
+
+- **A:** fechamento quando o feed do repositório, capturado com o SHA-256 e sem truncamento (paginação esgotada), mais uma consulta ao `cvelistV5` em commit fixo pelo produto, dão um **conjunto finito**. Cada advisory do conjunto é decidido pela faixa da CNA ou da GHSA. `COMPLETE` sem achado vale `PASS`; um advisory que afeta a versão vale `REJECT`. Conjunto vazio só com as duas fontes lidas.
+- **B:** o mesmo, com a página do fornecedor capturada com o SHA-256 e cada CVE decidido pelo registro CNA.
+- **Patch do Node sobre a dependência:** quando o Node aplica uma correção sem mudar o rótulo (por exemplo, o brotli da 22 na CVE-2026-111497), a faixa da CNA pelo rótulo não decide. O advisory passa à prova de fonte da classe C. A regra é: um advisory listado numa release de segurança do Node para o componente nunca é decidido só pelo rótulo.
+- **C:** para cada advisory do produto upstream, uma prova de fonte no arquivo **compilado** da tag, por cópia e por arquitetura: o trecho anterior ou o posterior à correção do commit referenciado pela CNA. Nenhum dos dois presentes dá `INCONCLUSIVE`. O V8 continua `INCONCLUSIVE` até existir um catálogo de correções por versão do Chromium. Fica proposto como exceção humana explícita, nunca como `PASS`.
+
+**Resultado previsível:** com o fechamento implementado, as duas unidades saem de `INCONCLUSIVE` para **`REJECT`**, pelos 8 CVEs de OpenSSL da 3.5.9 e pela cópia do zlib do V8. Isso é avaliação conclusiva, não `PASS`. A política para advisory baixo sem correção em nenhum dos lados fica com o Owner.
+
+### 1.4 Implementação necessária (reserva própria; não faz parte desta entrega)
+
+1. **`finite_advisory_set_v1` no `node_gate.py`** (classes A e B): feed e página capturados com SHA-256, `cvelistV5` em commit fixo, a decisão por advisory reaproveitando o `primary_version_proof`, e o resultado `COMPLETE`, `AFFECTED` ou `INCONCLUSIVE`.
+2. **`source_fix_presence_v1` no `node_gate.py`** (classe C): generaliza o `d46_non_regression.py` (trecho anterior ou posterior à correção no arquivo compilado, com a lista de build por cópia e por arquitetura) e o `zlib_negative_length_signed_shift_v1`.
+3. **A nodejs24 no gate:** os digests de função por unidade e arquitetura, ou a troca pela prova de fonte.
+4. **Assessments novas** (`pipeline/release/nodejs2{2,4}/coverage/assessment.json`) com os tipos novos. Elas são geradas pelo produtor (§2), nunca escritas à mão.
+
+O `node_gate.py` e as avaliações são entregas integradas, e o gate único da D41 (3) é da Claude sessão 6. Por isso a implementação depende de reserva da coordenação.
+
+## 2. Produção e verificação automáticas
+
+A regra é a da #219, "aprovação por política":
+- o humano aprova uma vez, por PR revisado, o algoritmo, as fontes e as regras;
+- a cada release saudável, a evidência é recalculada a partir de fontes fixadas por hash, e só passa com recálculo idêntico.
+
+### 2.1 Camadas
+
+| Camada | Aprovação | Conteúdo |
+|---|---|---|
+| Política | PR revisado (estrutural) | o algoritmo e a versão dele (`d46_non_regression.py`, versão 2); a política por unidade (`UNITS`: fechamento, origem do Node, diretório da release) e os componentes embutidos (`EMBEDDED`); as regras de prova de fonte (`ZLIB_SOURCE_FIXES`, `ZLIB_COPIES`, as linhas fixadas do `GN-scraper`); os hosts oficiais (`SOURCE_HOSTS`); as chaves fixadas; as regras de herança da D41. Nenhuma versão de release fica no código: ela vem do `PINS` |
+| Evidência por release | ninguém: o verificador recalcula | as fontes recortadas com URL, instante e SHA-256 de cada original (`ORIGENS.json`, `MANIFEST`); o `non-regression.json` recalculado |
+| Exceção | revisão específica (HOLD) | regressão real; decisão `UNDETERMINED`; componente novo; fonte indisponível; mudança de algoritmo ou de fonte |
+
+### 2.2 D46: recálculo determinístico, já implementado aqui
+
+O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
+- **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
+- **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
+- **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
+- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte. Com `--originais`, também contra a captura preservada, verificando de novo a assinatura.
+- **`decisoes`:** a decisão de cada correção, com a base.
+- **`frescor`:** compara a evidência com uma captura mais nova (entradas assinadas do APKINDEX e correções do secdb). Qualquer diferença dá `RESULT STALE`.
+
+As regras de decisão estão em `evidencia-d46-nodejs24.md`, §3. Desconhecido, ambíguo ou divergente nunca vale como corrigido: vai para `unfixed_known_cves` e vira HOLD. Para outra unidade da família, só muda a política (`UNITS`, regras de fonte), por PR revisado. A versão nunca muda no código.
+
+### 2.3 D41: herança da avaliação aprovada
+
+Quando, para todo componente, a versão (`process.versions`) e o digest da árvore vendorizada (`deps/<componente>` do tarball de fonte assinado no `SHASUMS256.txt`) forem iguais aos da release avaliada, a avaliação é herdada:
+- os sujeitos são revinculados aos `bin/node` novos;
+- as provas ligadas a um binário, como a do zlib por corpo de função, são refeitas pelo gate sobre o executável novo, e sem correspondência o resultado é INCONCLUSIVE;
+- componente com versão ou árvore diferente segue a política da D41 (prova automática onde existir, HOLD no resto).
+
+A herança preserva o estado: a nodejs24 continua INCONCLUSIVE até haver prova de fechamento e o gate único.
+
+### 2.4 O que cada parte já existente reaproveita
+
+| Necessidade | Mecanismo existente |
+|---|---|
+| Captura só de leitura, com hosts permitidos, redirecionamento conferido e SHA-256 do corpo | `tools/wolfi_monitor/fetch.py` (#215) |
+| APKINDEX assinado contra a chave fixada | `tools/wolfi_monitor/apkindex.read/verify` (#215) e `pipeline/melange/keys/wolfi-signing.rsa.pub` |
+| Versão em uso autoritativa (SBOM da release stable) e dono de achado de linguagem | manifesto da `detecta_diaria` e `sbom_dono` (#215) |
+| Registro CNA autenticado e faixas semver | `node_gate.primary_version_proof` (`cvelistV5` em commit fixo) |
+| Última release assinada do fornecedor | `pipeline/scripts/node_freshness.py` |
+| Inventário e esquema de cobertura | `coverage/assessment.json` (#217) e `node_gate.coverage_subject` |
+| Decisão D46 e verificação por recálculo | `pipeline/scripts/d46_non_regression.py` (esta entrega) |
+
+Não há detector, seletor, scanner nem autoridade de merge novos. A evidência entra pela classe `coverage_evidence` da #218, só com `pipeline/release/<unidade>/coverage/`, depois do corte 2 dela.
+
+### 2.5 O que falta, cada parte com reserva própria
+
+1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS.
+2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2).
+3. **Prova de fechamento da D41 e gate da nodejs24** (sessão 6, D41 (3)).
+4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.
