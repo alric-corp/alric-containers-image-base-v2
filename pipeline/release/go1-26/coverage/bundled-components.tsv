@@ -1,0 +1,28 @@
+# Components the official Go toolchain of this route embeds (go1.26.11), and how each one is seen.
+# Generated from assessment.json; the inventory comes from the build information of the executables and from
+# the modules.txt of src/vendor and src/cmd/vendor of the pinned tarballs (equal on amd64 and arm64).
+#
+# image_scan: the Trivy image scan of the workflow on a route image. isolated_binary_scan: the same Trivy on the
+# executables outside any OS package. vulndb_evaluation: coverage/vulndb-advisories.py on the official database.
+# A vendored module is seen only through the "stdlib" or "toolchain" entries that name the same vulnerability;
+# entries of the module alone are assessed one by one in assessment.json (vulndb.vendored_module_entries).
+#
+# component	version	vendored_in	embedded_in	image_scan	isolated_binary_scan	vulndb_evaluation
+stdlib	go1.26.11	-	every executable of the toolchain and every binary a consumer builds with it	NOT_SEEN	SEEN	SEEN
+toolchain	go1.26.11	-	go, gofmt and the executables of pkg/tool	NOT_SEEN	NOT_SEEN	SEEN
+golang.org/x/crypto	v0.46.1-0.20251210140736-7dacc380ba00	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/net	v0.47.1-0.20261008201845-026a91c07857	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/sys	v0.39.0	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/text	v0.32.0	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+github.com/google/pprof	v0.0.0-20251114195745-4902fdda35c8	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+github.com/ianlancetaylor/demangle	v0.0.0-20250417193237-f615e6bd150b	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/arch	v0.23.0	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/build	v0.0.0-20251128064159-b9bfd88b30e8	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/mod	v0.30.1-0.20260813213631-9239cba97fbe	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/sync	v0.19.0	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/sys	v0.39.0	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/telemetry	v0.0.0-20251128220624-abf20d0e57ec	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/term	v0.38.0	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/text	v0.32.0	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/tools	v0.39.1-0.20260527181557-0f52e3809b35	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+rsc.io/markdown	v0.0.0-20240306144322-0bf8f97ee8ef	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES

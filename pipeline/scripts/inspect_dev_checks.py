@@ -16,7 +16,7 @@ What each checks, beyond check_report.py of promote-dev.yml (which the workflow 
   consistent event).
 - general: the reconcile --mode inspect report without --operation discovers no operation:
   operations are discovered from holds (usecases.reconcile_operation), so an empty list is the
-  absence of any residual hold on the 18 artifacts, and of any V1 hold.
+  absence of any residual hold on the 24 artifacts, and of any V1 hold.
 - records: independent reads, with the same role, of the values the inspect report does not
   carry (cli.py _reconciliation): the receipt of (DEV, unit, operation) by GetObject, its
   SHA-256 equal to record_sha256 of the CLI (sha256 of encode_receipt) and to the expected one,
