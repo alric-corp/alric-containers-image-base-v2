@@ -313,7 +313,9 @@ class Sim:
             return self.content(rest[len('/contents/'):], query['ref'])
         found = re.fullmatch(r'/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})', rest)
         if found:   # the comparison of a baseline commit with the commit that introduced the reevaluation document: by default it is a later commit
-            return 200, {'status': self.compare.get(found[1], 'behind')}
+            status = self.compare.get(found[1], 'behind')
+            counts = {'ahead': (3, 0), 'identical': (0, 0), 'behind': (0, 5), 'diverged': (2, 2)}.get(status, (0, 0))
+            return 200, {'status': status, 'ahead_by': counts[0], 'behind_by': counts[1]}
         raise AssertionError(f'a request the simulation does not know: {path}')
 
     @staticmethod
@@ -1081,6 +1083,32 @@ class UnitHoldTests(unittest.TestCase):
                 broken = baseline_sim(**{REEVALUATION: None})
                 broken.answers.append(('/compare/', answer))
                 unit = decide(broken, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        # a body that contradicts its own status is a comparison that was not read (P3 of the review of #300): each field of each case
+        incoherent = (('ahead', 0, 0), ('ahead', None, 0), ('ahead', 3, 1), ('ahead', 3, None), ('ahead', -1, 0), ('ahead', '3', 0), ('ahead', True, 0),
+                      ('ahead', 3.0, 0), ('identical', 1, 0), ('identical', 0, 1), ('identical', None, None), ('identical', 0, None), ('identical', False, False))
+        for status, ahead_by, behind_by in incoherent:
+            with self.subTest(status=status, ahead_by=ahead_by, behind_by=behind_by):
+                broken = baseline_sim(**{REEVALUATION: None})
+                body = {'status': status}
+                if ahead_by is not None:
+                    body['ahead_by'] = ahead_by
+                if behind_by is not None:
+                    body['behind_by'] = behind_by
+                broken.answers.append(('/compare/', (200, body)))
+                unit = decide(broken, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        for status, ahead_by, behind_by in (('ahead', 1, 0), ('ahead', 3, 0), ('identical', 0, 0)):      # the coherent bodies are the ancestor
+            with self.subTest(coherent=status, ahead_by=ahead_by):
+                good = baseline_sim(**{REEVALUATION: None})
+                good.answers.append(('/compare/', (200, {'status': status, 'ahead_by': ahead_by, 'behind_by': behind_by})))
+                self.assertEqual(decide(good, sha=NEW)['decision'], 'NO_CHANGE')
+        # the HTTP 200 is checked: an answer that is not a 200 is never read, whatever its body says (mutant y04 of the review)
+        for http in (201, 204, 301, 304, 400, 401, 403, 404, 410, 422, 429, 500, 502, 503):
+            with self.subTest(http=http):
+                refused = baseline_sim(**{REEVALUATION: None})
+                refused.answers.append(('/compare/', (http, {'status': 'ahead', 'ahead_by': 5, 'behind_by': 0})))
+                unit = decide(refused, sha=NEW)
                 self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
         for failure in (OSError('lost'), TimeoutError('slow'), ConnectionResetError('reset'), ValueError('bad')):
             with self.subTest(failure=type(failure).__name__):      # the transport failing is the comparison not read, not an evaluation error

@@ -1395,6 +1395,13 @@ class Evaluation:
                            reason=type(error).__name__) from error
             if status != 200 or not isinstance(body, dict) or not isinstance(body.get('status'), str):
                 raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ')
+            ahead, behind = body.get('ahead_by'), body.get('behind_by')
+            counts = all(type(count) is int and count >= 0 for count in (ahead, behind))
+            # the status and the counts must say the same thing: ``ahead`` is the introducing commit ahead of the baseline commit and not behind
+            # it; ``identical`` is the same commit. A body that contradicts itself is a comparison that was not read, never an ancestor.
+            if body['status'] == 'ahead' and not (counts and ahead > 0 and behind == 0) \
+                    or body['status'] == 'identical' and not (counts and ahead == 0 and behind == 0):
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ', reason='INCOHERENT_BODY')
             self._predates[sha] = body['status'] in ('ahead', 'identical')
         return self._predates[sha]
 
