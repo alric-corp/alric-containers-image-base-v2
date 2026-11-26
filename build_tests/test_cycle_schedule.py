@@ -276,6 +276,7 @@ class Sim:
         self.contents = {}               # (ref, path) -> bytes | None | ('raw', status, body)
         self.artifacts = {}              # run -> list of artifact dicts (replaces the default)
         self.answers = []                # (substring of the path, answer) the simulation gives first
+        self.compare = {}                # baseline commit -> the status of its comparison with the commit that introduced the reevaluation document
         self.zips = {}                   # artifact id -> bytes
         self.refuse_fetch = None
 
@@ -310,6 +311,9 @@ class Sim:
             return self.listing(self.artifact_rows(int(found[1])), query, 'artifacts')
         if rest.startswith('/contents/'):
             return self.content(rest[len('/contents/'):], query['ref'])
+        found = re.fullmatch(r'/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})', rest)
+        if found:   # the comparison of a baseline commit with the commit that introduced the reevaluation document: by default it is a later commit
+            return 200, {'status': self.compare.get(found[1], 'behind')}
         raise AssertionError(f'a request the simulation does not know: {path}')
 
     @staticmethod
@@ -1041,6 +1045,39 @@ class UnitHoldTests(unittest.TestCase):
         sim = baseline_sim(**{REEVALUATION: None})
         unit = decide(sim, sha=NEW)
         self.assertEqual((unit['code'], unit['data']['refusal']), ('FACTS_NOT_READ', 'REEVALUATION_NOT_READ'))
+
+    def test_a_baseline_commit_proven_older_than_the_reevaluation_document_has_no_request_and_is_not_a_hold(self):
+        """The chain of 11/11 was built before pipeline/reevaluation.json existed: their basis cannot be a red FACTS_NOT_READ for want of a file that
+        did not exist. Only a commit proven to be an ancestor of the one that introduced the file counts as having no request."""
+        for status, expected in (('ahead', 'NO_CHANGE'), ('identical', 'NO_CHANGE'), ('behind', 'FACTS_NOT_READ'), ('diverged', 'FACTS_NOT_READ')):
+            with self.subTest(status=status):
+                sim = baseline_sim(**{REEVALUATION: None})
+                sim.compare[OLD] = status
+                unit = decide(sim, sha=NEW)
+                self.assertEqual(unit['code'] if unit['decision'] == 'HOLD' else unit['decision'], expected)
+                if expected == 'FACTS_NOT_READ':
+                    self.assertEqual((unit['data']['refusal'], unit['data']['where']), ('REEVALUATION_NOT_READ', 'POLICY_ABSENT'))
+        self.assertEqual(schedule.REEVALUATION_INTRODUCED, 'bdf6b18008b333ce30216579f1f6953e3458b08c')
+        # the comparison is read once per commit, and a comparison that cannot be read is a hold, never an absent file read as no request
+        sim = baseline_sim(**{REEVALUATION: None})
+        sim.compare[OLD] = 'ahead'
+        ev = evaluation(sim, ('python3-13',), sha=NEW)
+        ev.catalog = list(CATALOG)
+        ev.decide('python3-13')
+        ev.decide('python3-13')
+        self.assertEqual(len([call for call in sim.calls if '/compare/' in call[1]]), 1)
+        broken = baseline_sim(**{REEVALUATION: None})
+        broken.answers.append(('/compare/', (500, None)))
+        unit = decide(broken, sha=NEW)
+        self.assertEqual((unit['code'], unit['data']['where']), ('FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        # the file of the head and a file that is there but unreadable at the baseline stay strict whatever the comparison says
+        sim = baseline_sim(**{REEVALUATION: b'not json'})
+        sim.compare[OLD] = 'ahead'
+        unit = decide(sim, sha=NEW)
+        self.assertEqual((unit['code'], unit['data']['refusal']), ('FACTS_NOT_READ', 'REEVALUATION_NOT_READ'))
+        base = real_reader()
+        head_absent = decide(Sim(), local=(lambda path: None if path == REEVALUATION else base(path), facts._lister(ROOT)))
+        self.assertEqual((head_absent['decision'], head_absent['code']), ('HOLD', 'FACTS_NOT_READ'))
 
     def test_a_missing_policy_at_the_baseline_is_a_hold_and_not_a_change(self):
         unit = decide(baseline_sim(**{POLICY: None}), sha=NEW)
@@ -4459,6 +4496,31 @@ class RepositoryBaselineTests(unittest.TestCase):
         self.assertEqual(record['verdict']['decision'], 'STRUCTURAL_ONLY')
         self.assertEqual(record['verdict']['structural_cleared'], [])
         self.assertEqual({unit: item['state'] for unit, item in record['baselines']['units'].items()}, {unit: 'VALID' for unit in EVIDENCE_UNITS})
+
+    def test_the_three_entries_of_the_chain_of_11_11_are_decided_though_their_build_commit_has_no_reevaluation_document(self):
+        """The finding of the real evaluation: the build commit of go1-25, java21 and python3-14 (6796b6ee) predates pipeline/reevaluation.json, so the
+        basis at the baseline was a red FACTS_NOT_READ (POLICY_ABSENT) for each of them."""
+        loaded = self.entries()
+        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        for unit in ('go1-25', 'java21', 'python3-14'):
+            entry = loaded['entries'][unit]
+            self.assertEqual(entry['build_sha'], '6796b6ee7f373d0e6849f70e2e84d09f8bc2ae15')
+            now = entry['completed'] + 3600
+            with self.subTest(unit):
+                sim = Sim()
+                sim.contents[(entry['build_sha'], REEVALUATION)] = None
+                strict = evaluation(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)
+                strict.catalog = list(CATALOG)
+                strict._origins({}, [])
+                row = strict.decide(unit)
+                self.assertEqual((row['decision'], row['code'], row['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'POLICY_ABSENT'))   # not proven older
+                sim.compare[entry['build_sha']] = 'ahead'
+                ev = evaluation(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)
+                ev.catalog = list(CATALOG)
+                ev._origins({}, [])
+                row = ev.decide(unit)
+                self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'), row)
+                self.assertEqual(row['baseline']['source'], 'EVIDENCE')
 
     def run_at(self, unit, days, table_pairs=None, others=('go1-27',)):
         """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""

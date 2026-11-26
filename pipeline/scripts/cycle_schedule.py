@@ -283,6 +283,12 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
           'max_baseline_age_days': (1, RETENTION_DAYS - 1),
           'max_in_flight_minutes': (CYCLE_JOB_TIMEOUT_MINUTES + 5, 1380)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
+# What a baseline commit older than ``pipeline/reevaluation.json`` says of the requests of a new assessment: none. The builds of the chain of 11/11
+# predate the file (introduced with no request, by the commit below), and without this their basis could not be computed (FACTS_NOT_READ,
+# POLICY_ABSENT) and the unit would be a red HOLD for want of a file that did not exist. Only a 404 at a commit **proven to be an ancestor** of
+# the commit that introduced the file is read so: the file of the head, an absence at any other commit and any other answer stay strict.
+REEVALUATION_INTRODUCED = 'bdf6b18008b333ce30216579f1f6953e3458b08c'
+NO_REEVALUATION_YET = json.dumps({'policy': 'reevaluation', 'schema_version': 1, 'entries': []}).encode('utf-8')
 EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
@@ -328,6 +334,8 @@ DOES_NOT_PROVE = (
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
     'the support and lifecycle sources',
+    'the requests of a new assessment at a baseline commit older than pipeline/reevaluation.json: the absent file counts as no request when the '
+    'commit is proven to be an ancestor of the one that introduced it (the file of the head is read strictly)',
     'what a step of a recipe does beyond its fetches: a runs: step that downloads something is not seen, only the fetches with a hash are '
     'compared with the pins',
     'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
@@ -988,6 +996,7 @@ class Evaluation:
         self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
         self.evidence = None        # {route unit: evidence} of the units that verified, or None while the evidence is not read
         self.evidence_errors = {}   # {route unit: why its evidence did not verify}
+        self._predates = {}         # commit -> whether it is an ancestor of the commit that introduced pipeline/reevaluation.json
         self._baseline_file = None  # (the baseline evidence of the checkout, the reason it is not readable), read once, or None
         self.baseline_used = set()  # the units whose baseline is the evidence of the file
         self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
@@ -1366,7 +1375,24 @@ class Evaluation:
         if sha not in self._contents:
             self._contents[sha] = ContentsAt(self.reader, self.repository, sha)
         reads = self._contents[sha]
-        return reads.read, reads.listing
+
+        def read(path):
+            data = reads.read(path)
+            if data is None and path == facts.POLICY and self.predates_reevaluation(sha):
+                return NO_REEVALUATION_YET      # a commit older than the document of requests had no request (the head is read strictly)
+            return data
+        return read, reads.listing
+
+    def predates_reevaluation(self, sha):
+        """True when ``sha`` is an ancestor of the commit that introduced ``pipeline/reevaluation.json`` (one GET of the comparison, once per commit):
+        a commit before the file had no request of a new assessment. False for any other commit (the absent file is then NOT a read); Stop when
+        the comparison cannot be read."""
+        if sha not in self._predates:
+            status, body = self.reader.get(f'/repos/{self.repository}/compare/{sha}...{REEVALUATION_INTRODUCED}', {})
+            if status != 200 or not isinstance(body, dict) or not isinstance(body.get('status'), str):
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ')
+            self._predates[sha] = body['status'] in ('ahead', 'identical')
+        return self._predates[sha]
 
     def basis(self, sha, unit):
         """The basis of ``unit`` at ``sha``: the hashes of source, components, reevaluation and the policy; Stop otherwise."""
