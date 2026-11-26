@@ -291,6 +291,292 @@ class WorkflowMutants(unittest.TestCase):
         texts['sign-dev.yml'] += '\n    environment: x\n'
         self.assertIn('V-5', ids(ipc.verify(MATRIX, MATRIX, texts)))
 
+    def _env_findings(self, text, matrix=None, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        found = ipc.verify(matrix or MATRIX, matrix or MATRIX, texts)
+        return [item for item in found if f'V-5 {name}: declares an environment' in item]
+
+    def test_environment_in_a_workflow_without_oidc_is_allowed(self):
+        text = 'name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(text))
+
+    def test_environment_with_id_token_at_workflow_level(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  id-token: write\njobs:\n  m:\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_id_token_at_job_level(self):
+        text = ('on:\n  workflow_dispatch:\njobs:\n  m:\n    permissions:\n      id-token: write\n'
+                '    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_write_all(self):
+        text = 'on:\n  workflow_dispatch:\npermissions: write-all\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_a_reusable_workflow(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: ./.github/workflows/other.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_role_assumption(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+                '    steps:\n      - run: echo $AWS_ROLE_ARN\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_matrix_saying_oidc(self):
+        for key in ('id_token', 'assumes_role'):
+            matrix = mutant()
+            next(item for item in matrix['workflows'] if item['file'] == 'cycle-facts.yml')[key] = True
+            text = 'on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+            self.assertTrue(self._env_findings(text, matrix), key)
+
+    HEAD = 'on:\n  workflow_dispatch:\n'
+
+    def _with_block(self, block, level):
+        if level == 'workflow':
+            return self.HEAD + block + 'jobs:\n  m:\n    environment: e\n'
+        indented = ''.join('    ' + line + '\n' for line in block.splitlines())
+        return self.HEAD + 'jobs:\n  m:\n' + indented + '    environment: e\n'
+
+    def test_hidden_id_token_forms_in_the_second_position_are_capable(self):
+        forms = {
+            'escaped key': 'permissions:\n  contents: read\n  "id-\\x74oken": write\n',
+            'quoted key': 'permissions:\n  contents: read\n  "id-token": write\n',
+            'complex key': 'permissions:\n  contents: read\n  ? id-token\n  : write\n',
+            'flow value in the block': 'permissions:\n  contents: read\n  id-token: {x: write}\n',
+        }
+        for level in ('workflow', 'job'):
+            for label, block in forms.items():
+                with self.subTest(level=level, form=label):
+                    self.assertTrue(self._env_findings(self._with_block(block, level)))
+
+    def test_plain_read_or_none_permissions_are_not_capable(self):
+        for level in ('workflow', 'job'):
+            block = 'permissions:\n  contents: read\n  actions: none\n  checks: read\n'
+            with self.subTest(level=level):
+                self.assertEqual([], self._env_findings(self._with_block(block, level)))
+
+    def test_write_of_a_known_key_other_than_id_token_is_not_capable(self):
+        for key in ('actions', 'contents', 'pull-requests'):
+            for level in ('workflow', 'job'):
+                with self.subTest(key=key, level=level):
+                    self.assertEqual([], self._env_findings(self._with_block(f'permissions:\n  {key}: write\n', level)))
+
+    def test_id_token_write_an_unknown_key_or_value_is_capable(self):
+        for block in ('  id-token: write\n', '  idtoken: read\n', '  contents: admin\n', '  id-token: maybe\n'):
+            for level in ('workflow', 'job'):
+                with self.subTest(block=block, level=level):
+                    self.assertTrue(self._env_findings(self._with_block('permissions:\n' + block, level)))
+
+    def test_a_dotted_path_to_a_local_reusable_workflow(self):
+        for path in ('./.github/./workflows/o.yml', './.github//workflows/o.yml'):
+            with self.subTest(path=path):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses: ' + path + '\n    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
+    def test_run_is_exempt_only_as_the_run_of_a_step(self):
+        for label, text in {
+            'job named run in flow form with an escaped id-token': 'jobs:\n  run: {runs-on: x, permissions: {"id-\\x74oken": write}, steps: []}\n',
+            'job named run in block form': 'jobs:\n  run:\n    "permis\\x73ions":\n      contents: read\n',
+            'env key run with a tag': 'env:\n  run: !!str x\n',
+            'step run with a tag': 'jobs:\n  m:\n    steps:\n      - run: !!str x\n',
+            'step run with an alias': 'jobs:\n  m:\n    steps:\n      - run: *x\n',
+            'step run with a flow map': 'jobs:\n  m:\n    steps:\n      - run: {a: &b 1}\n',
+            'run key of a mapping nested in a step': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: !!str x\n',
+        }.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_a_backslash_in_double_quotes_does_not_end_the_string_before_a_hash(self):
+        line = 'm: {runs-on: x, a: "q\\" # ", permissions: {"id-\\x74oken": write}}\n'
+        job = self.HEAD + 'jobs:\n  ' + line + '  n:\n    environment: e\n'
+        workflow = self.HEAD + line.replace('m: ', '', 1).replace('{runs-on: x, ', 'a: "q\\" # ", ', 1).replace(
+            ', permissions: {"id-\\x74oken": write}}', '\nb: {"id-\\x74oken": write}')
+        self.assertTrue(self._unsupported(job))
+        self.assertTrue(self._unsupported(workflow))
+
+    def test_marks_inside_quotes_are_not_forms(self):
+        text = (self.HEAD + 'name: "Check: *all* &x !y"\nA: ["a, *b", \'c: &d\']\nB: don\'t *b\n'
+                'jobs:\n  m:\n    steps:\n      - name: "x: *y"\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unterminated_quote_does_not_hide_the_rest_of_the_line(self):
+        self.assertTrue(self._unsupported(self.HEAD + 'a: x "b: *c\n'))
+
+    def test_an_apostrophe_and_a_hash_without_space_hide_nothing(self):
+        self.assertTrue(self._unsupported(self.HEAD + "a: don't b: *c can't\n"))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: [x#y, *z]\n'))
+
+    def test_comment_and_quote_rules_of_the_line_splitter(self):
+        split = ipc._split_line
+        self.assertEqual(('a: b ', 'a: b ', False), split('a: b # c'))
+        self.assertEqual(('a: "b # c"', 'a: "QQQQQ"', False), split('a: "b # c"'))
+        self.assertEqual(('a: \'it\'\'s # x\'', 'a: \'QQQQQQQQQ\'', False), split("a: 'it''s # x'"))
+        self.assertEqual(("a: don't # x"[:9], "a: don't # x"[:9], False), split("a: don't # x"))
+        self.assertEqual('a: "q\\\\"', split('a: "q\\\\" # c')[0].rstrip())
+        self.assertEqual('a: "q\\" # "', split('a: "q\\" # "')[0])
+
+    def test_indicator_forms_for_the_run_of_a_step_in_both_item_forms(self):
+        for indicator in ('|', '>', '|-', '>-', '|+', '>+', '|2', '>2', '|2-', '>-2', '|+2'):
+            for shape in ('      - run: {i}\n          *x &y !z\n', '      - name: n\n        run: {i}\n          *x &y !z\n'):
+                with self.subTest(indicator=indicator, shape=shape[:24]):
+                    text = self.HEAD + 'jobs:\n  m:\n    steps:\n' + shape.format(i=indicator)
+                    self.assertEqual([], self._unsupported(text))
+
+    def test_exact_positions_of_the_steps_block_and_its_items(self):
+        bad = '"k\\x41": 1'
+        cases = {
+            'a deeper dash item under with': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          - run: ' + bad + '\n',
+            'a sibling key ends the steps block': 'jobs:\n  m:\n    steps:\n      - name: n\n    env:\n      x:\n        run: ' + bad + '\n',
+            'a key at the indent of the step dash ends the scalar': ('jobs:\n  m:\n    steps:\n      - run: |\n          x\n      - name: ' + bad + '\n'),
+            'a key at the indent of the step key ends the scalar': ('jobs:\n  m:\n    steps:\n      - name: n\n        run: |\n          x\n        ' + bad + '\n'),
+            'steps with an inline flow value is not a steps block': 'jobs:\n  m:\n    steps: [a]\n      - run: ' + bad + '\n',
+            'a key that only ends in steps': 'jobs:\n  m:\n    other_steps:\n      - run: ' + bad + '\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_marks_after_a_flow_key_marker_or_glued_to_a_colon(self):
+        for text in ('env: {? &p permissions : read, ? &t id-token : read}\n', 'm: {runs-on: x, ? *p : {? *t : write}}\n',
+                     'a: !!str x\n', 'a:!!str x\n', 'a: {b:*c}\n', 'a: [? !t x]\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_an_open_quote_in_the_shell_of_a_step_is_not_a_form(self):
+        text = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo "hi\n      - name: n\n        run: echo "a\n'
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_quote_that_does_not_close_on_its_line_is_refused(self):
+        for text in ('jobs:\n  m: {runs-on: x, a: "one\n    two", permissions: {"id-\\x74oken": write}}\n',
+                     "jobs:\n  m: {a: 'one\n    two # x'}\n", 'a: "x\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+        self.assertEqual([], self._unsupported(self.HEAD + "a: don't\nb: \"x\"\n"))
+
+    def test_marks_inside_quotes_of_every_kind_and_a_quote_right_after_a_colon(self):
+        for text in ('A: "!x"\n', "A: '&x'\n", 'A: "*x"\n', 'A: {"a":"!b"}\n'):
+            with self.subTest(text=text):
+                self.assertEqual([], self._unsupported(self.HEAD + text))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: {"k":"b # ", "id-\\x74oken": write}\n'))
+
+    def test_quoted_steps_and_block_scalar_indicators(self):
+        for key in ("steps", '"steps"', "'steps'"):
+            for indicator in ('|', '|-', '|+', '>', '>2', '|2-'):
+                with self.subTest(key=key, indicator=indicator):
+                    text = (self.HEAD + 'jobs:\n  m:\n    ' + key + ':\n      - run: ' + indicator
+                            + '\n          echo *x &y !z \\\\x\n')
+                    self.assertEqual([], self._unsupported(text))
+
+    def test_a_run_key_at_the_wrong_place_is_read_like_any_other(self):
+        nested = 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: "k\\x41": 1\n'
+        after = 'jobs:\n  m:\n    steps:\n      - name: n\n  z:\n    q:\n      w:\n        run: "k\\x41": 1\n'
+        before = 'jobs:\n  m:\n    run: "k\\x41": 1\n'
+        for label, text in {'nested in a step': nested, 'after the steps block': after, 'no steps block': before}.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_the_run_of_a_step_in_the_two_item_forms_is_exempt(self):
+        text = (self.HEAD + 'jobs:\n  m:\n    steps:\n      - name: n\n        run: echo *x &y !z\n'
+                '      - run: |\n          echo *x &y !z \\x\n        name: n\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unknown_key_in_a_job_block_after_a_clean_workflow_block(self):
+        for block in ('      contents: read\n      idtoken: read\n', '      contents: read\n      id-token: {x: y}\n'):
+            with self.subTest(block=block):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n' + block
+                        + '    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
+    def test_a_dotted_path_with_the_value_on_the_next_line(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/./workflows/o.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_unsupported_forms_outside_run_scripts_are_refused_inside_them_are_not(self):
+        inside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo *x &y !z \\x\n      -   run: echo *x &y\n        name: n\n      - run: |\n          echo *x &y !z \\x\n'
+        self.assertEqual([], self._unsupported(inside))
+        outside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - uses: a/b@' + 'a' * 40 + '\n        with:\n          script: |\n            x\n        env: *e\n'
+        self.assertTrue(self._unsupported(outside))
+
+    def test_an_escaped_job_header_after_an_innocent_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    "permis\\x73ions":\n      "id-\\x74oken": write\n'
+                '    environment: e\n')
+        self.assertTrue(self._unsupported(text))
+        self.assertTrue(self._env_findings(text) or self._unsupported(text))
+
+    def test_an_empty_permissions_block_is_capable(self):
+        text = self.HEAD + 'permissions:\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_permissions_forms_that_already_work(self):
+        forms = ('permissions: write-all\n', 'permissions: {id-token: write}\n', 'permissions :\n  id-token: write\n',
+                 'permissions: *anchor\n', 'permissions:\n  id-token:\n    write\n')
+        for block in forms:
+            with self.subTest(block=block):
+                self.assertTrue(self._env_findings(self._with_block(block, 'workflow')))
+
+    def test_crlf_workflow_with_id_token(self):
+        text = self._with_block('permissions:\n  id-token: write\n', 'workflow').replace('\n', '\r\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_reusable_workflow_with_the_value_on_the_next_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/workflows/o.yml\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_external_reusable_workflow_pinned_by_sha(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: org/repo/.github/workflows/o.yml@' + 'a' * 40 + '\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def _unsupported(self, text, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        return [item for item in ipc.verify(MATRIX, MATRIX, texts) if f'V-6 {name}: unsupported YAML form' in item]
+
+    def test_every_unsupported_yaml_form_is_refused_in_the_workflow_and_in_the_job(self):
+        forms = {
+            'tag': '!!str permissions:\n  id-token: write\n',
+            'anchor': '&p permissions:\n  "id-token": write\n',
+            'alias': 'permissions: *p\n',
+            'complex key': '? permissions\n: {id-token: write}\n',
+            'escaped key': '"permis\\x73ions":\n  "id-\\x74oken": write\n',
+            'escaped unicode key': '"permis\\u0073ions":\n  contents: read\n',
+            'single tag in a value': 'permissions:\n  contents: !!str read\n',
+        }
+        for label, block in forms.items():
+            for level in ('workflow', 'job'):
+                with self.subTest(form=label, level=level):
+                    text = self._with_block(block, level)
+                    self.assertTrue(self._unsupported(text))
+                    self.assertTrue(self._env_findings(text) or self._unsupported(text))
+
+    def test_marks_in_comments_and_block_scalars_are_not_forms(self):
+        text = (self.HEAD + 'permissions:\n  contents: read  # n: *alias, &anchor, !tag, \"\\\\x\": 1\njobs:\n  m:\n    steps:\n'
+                '      - run: |\n          if ! grep -q "*" f; then echo "a" && b; fi\n          &x *y !z\n'
+                '      - if: ${{ !cancelled() }}\n        run: echo ok\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_comment_inside_a_permissions_block_does_not_hide_an_unreadable_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\n  # note\n  "id-token": write\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+        clean = self.HEAD + 'permissions:\n  contents: read\n  # note\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(clean))
+
+    def test_a_job_block_hidden_after_a_clean_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n      contents: read\n'
+                '      "id-token": write\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_the_real_workflows_have_no_unsupported_form(self):
+        for name, text in WORKFLOWS.items():
+            with self.subTest(workflow=name):
+                self.assertEqual([], ipc.unsupported_forms(text))
+
+    def test_environment_fails_closed_when_triggers_cannot_be_read(self):
+        text = 'permissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
     def test_write_all_permissions_with_role_variable_in_ci(self):
         texts = dict(WORKFLOWS)
         texts['ci.yml'] = ('on:\n  pull_request:\npermissions: write-all\njobs:\n  t:\n    env:\n'
