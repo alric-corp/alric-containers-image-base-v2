@@ -770,7 +770,8 @@ class UnitNotSwitchedTests(unittest.TestCase):
         found = []
         for folder in (PIPELINE, ROOT / '.github', ROOT / 'src'):
             for path in folder.rglob('*'):
-                if not path.is_file() or path in route or RELEASE in path.parents:
+                # .github/CODEOWNERS is a map of owners (the mechanical recipes have an ownerless line there), not a file that builds an image
+                if not path.is_file() or path in route or RELEASE in path.parents or path == ROOT / '.github' / 'CODEOWNERS':
                     continue
                 try:
                     text = path.read_text(encoding='utf-8')
