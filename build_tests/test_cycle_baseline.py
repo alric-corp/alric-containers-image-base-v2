@@ -254,6 +254,15 @@ class ProducerTests(unittest.TestCase):
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'stable_links:go1-26']), 'lacks the checks stable_links:go1-26')
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'release_source_sha']), 'lacks the checks release_source_sha')
 
+    def test_the_instant_and_the_collector_of_the_read_are_of_the_form(self):
+        for value in ('2026-11-22T15:03:45+02:00', '2026-11-22T15:03:45', '2026-11-22T15:03:45Z', '2026-13-22T15:03:45+00:00', None, 5):
+            with self.subTest(completed_at=value):
+                self.refused(lambda r: r.update(completed_at=value), 'no instant or collector run')
+        self.refused(lambda r: r.pop('collector'), 'no instant or collector run')
+        self.refused(lambda r: r['collector'].update(run=5), 'no instant or collector run')
+        self.assertEqual(produce.entry_of('go1-26', dict(copy.deepcopy(REPORT), completed_at='2026-11-22T15:03:45+00:00'), SBOM_ZIP)
+                         ['independent_read']['completed_at'], '2026-11-22T15:03:45Z')                                  # no fraction is fine too
+
     def test_the_release_the_stable_points_to_needs_the_release_record_read_exactly_once(self):
         self.refused(lambda r: r.update(reads=[x for x in r['reads'] if x['service'] != 's3' or x['operation'] != 'GetObject']), 'release record')
         self.refused(lambda r: r['reads'].append(copy.deepcopy(next(x for x in r['reads'] if x['subject'].startswith('v2/DEV/releases/')))), 'exactly once')
