@@ -360,11 +360,11 @@ def permissions_unread(text):
 
 
 def _split_line(line):
-    """``(code, masked)``: the line without its trailing YAML comment, and the same with the inside of every quoted
+    """``(code, masked, unclosed)``: the line without its trailing YAML comment, and the same with the inside of every quoted
     scalar replaced by ``Q``. A quote opens only at the start of a token (not inside ``don't``); in double quotes a
     backslash takes the next character; a quote with no end on the line is an ordinary character. A ``#`` starts a
-    comment only after white space and outside quotes."""
-    code, masked, index, size = [], [], 0, len(line)
+    comment only after white space and outside quotes. ``unclosed`` says a quote opened and did not close on the line."""
+    code, masked, index, size, unclosed = [], [], 0, len(line), False
     while index < size:
         char = line[index]
         if char in '"\'' and (index == 0 or line[index - 1] in ' \t[{,:'):
@@ -385,15 +385,16 @@ def _split_line(line):
                 masked.append(char + 'Q' * (end - index - 1) + char)
                 index = end + 1
                 continue
+            unclosed = True
         elif char == '#' and (index == 0 or line[index - 1] in ' \t'):
             break
         code.append(char)
         masked.append(char)
         index += 1
-    return ''.join(code), ''.join(masked)
+    return ''.join(code), ''.join(masked), unclosed
 
 
-_LEAD = r"""(?:^\s*(?:-\s+)*|:\s+|[\[,]\s*|(?<![{$])\{\s*)"""
+_LEAD = r"""(?:^\s*(?:-\s+)*|:\s*|[\[,?]\s*|(?<![{$])\{\s*)"""
 UNSUPPORTED_FORMS = (  # (pattern, label, looked up in the masked line or in the code)
     (re.compile(_LEAD + r'!'), 'a YAML tag', True),
     (re.compile(_LEAD + r'&[^\s]'), 'a YAML anchor', True),
@@ -416,7 +417,7 @@ def unsupported_forms(text):
     scalar_indent = None  # indent of the step key that opened a block scalar: its body is a string
     steps_indent = item_indent = None  # indent of ``steps:`` and of the dash of its items
     for line in text.splitlines():
-        code, masked = _split_line(line)
+        code, masked, unclosed = _split_line(line)
         if not code.strip():
             continue
         indent = len(line) - len(line.lstrip())
@@ -445,6 +446,8 @@ def unsupported_forms(text):
                         if _BLOCK_SCALAR.match(' ' + value):
                             scalar_indent = indent
                             continue
+        if unclosed and not exempt and 'a quote that does not close on its line' not in found:
+            found.append('a quote that does not close on its line')
         if exempt:
             code = masked = re.sub(r"""^(\s*(?:-\s+)?['"]?run['"]?\s*:).*$""", r'\1', code)
         for pattern, label, use_masked in UNSUPPORTED_FORMS:

@@ -410,12 +410,56 @@ class WorkflowMutants(unittest.TestCase):
 
     def test_comment_and_quote_rules_of_the_line_splitter(self):
         split = ipc._split_line
-        self.assertEqual(('a: b ', 'a: b '), split('a: b # c'))
-        self.assertEqual(('a: "b # c"', 'a: "QQQQQ"'), split('a: "b # c"'))
-        self.assertEqual(('a: \'it\'\'s # x\'', 'a: \'QQQQQQQQQ\''), split("a: 'it''s # x'"))
-        self.assertEqual(("a: don't # x"[:9], "a: don't # x"[:9]), split("a: don't # x"))
+        self.assertEqual(('a: b ', 'a: b ', False), split('a: b # c'))
+        self.assertEqual(('a: "b # c"', 'a: "QQQQQ"', False), split('a: "b # c"'))
+        self.assertEqual(('a: \'it\'\'s # x\'', 'a: \'QQQQQQQQQ\'', False), split("a: 'it''s # x'"))
+        self.assertEqual(("a: don't # x"[:9], "a: don't # x"[:9], False), split("a: don't # x"))
         self.assertEqual('a: "q\\\\"', split('a: "q\\\\" # c')[0].rstrip())
         self.assertEqual('a: "q\\" # "', split('a: "q\\" # "')[0])
+
+    def test_indicator_forms_for_the_run_of_a_step_in_both_item_forms(self):
+        for indicator in ('|', '>', '|-', '>-', '|+', '>+', '|2', '>2', '|2-', '>-2', '|+2'):
+            for shape in ('      - run: {i}\n          *x &y !z\n', '      - name: n\n        run: {i}\n          *x &y !z\n'):
+                with self.subTest(indicator=indicator, shape=shape[:24]):
+                    text = self.HEAD + 'jobs:\n  m:\n    steps:\n' + shape.format(i=indicator)
+                    self.assertEqual([], self._unsupported(text))
+
+    def test_exact_positions_of_the_steps_block_and_its_items(self):
+        bad = '"k\\x41": 1'
+        cases = {
+            'a deeper dash item under with': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          - run: ' + bad + '\n',
+            'a sibling key ends the steps block': 'jobs:\n  m:\n    steps:\n      - name: n\n    env:\n      x:\n        run: ' + bad + '\n',
+            'a key at the indent of the step dash ends the scalar': ('jobs:\n  m:\n    steps:\n      - run: |\n          x\n      - name: ' + bad + '\n'),
+            'a key at the indent of the step key ends the scalar': ('jobs:\n  m:\n    steps:\n      - name: n\n        run: |\n          x\n        ' + bad + '\n'),
+            'steps with an inline flow value is not a steps block': 'jobs:\n  m:\n    steps: [a]\n      - run: ' + bad + '\n',
+            'a key that only ends in steps': 'jobs:\n  m:\n    other_steps:\n      - run: ' + bad + '\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_marks_after_a_flow_key_marker_or_glued_to_a_colon(self):
+        for text in ('env: {? &p permissions : read, ? &t id-token : read}\n', 'm: {runs-on: x, ? *p : {? *t : write}}\n',
+                     'a: !!str x\n', 'a:!!str x\n', 'a: {b:*c}\n', 'a: [? !t x]\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_an_open_quote_in_the_shell_of_a_step_is_not_a_form(self):
+        text = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo "hi\n      - name: n\n        run: echo "a\n'
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_quote_that_does_not_close_on_its_line_is_refused(self):
+        for text in ('jobs:\n  m: {runs-on: x, a: "one\n    two", permissions: {"id-\\x74oken": write}}\n',
+                     "jobs:\n  m: {a: 'one\n    two # x'}\n", 'a: "x\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+        self.assertEqual([], self._unsupported(self.HEAD + "a: don't\nb: \"x\"\n"))
+
+    def test_marks_inside_quotes_of_every_kind_and_a_quote_right_after_a_colon(self):
+        for text in ('A: "!x"\n', "A: '&x'\n", 'A: "*x"\n', 'A: {"a":"!b"}\n'):
+            with self.subTest(text=text):
+                self.assertEqual([], self._unsupported(self.HEAD + text))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: {"k":"b # ", "id-\\x74oken": write}\n'))
 
     def test_quoted_steps_and_block_scalar_indicators(self):
         for key in ("steps", '"steps"', "'steps'"):
