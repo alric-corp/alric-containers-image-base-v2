@@ -1070,6 +1070,12 @@ class UnitHoldTests(unittest.TestCase):
         broken.answers.append(('/compare/', (500, None)))
         unit = decide(broken, sha=NEW)
         self.assertEqual((unit['code'], unit['data']['where']), ('FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
+        # only that document: any other file absent at such a commit is still not a read
+        sim = baseline_sim(**{REEVALUATION: None, FRAMEWORK: None})
+        sim.compare[OLD] = 'ahead'
+        unit = decide(sim, sha=NEW)
+        self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'FACTS_NOT_READ'))
+        self.assertNotEqual(unit['data'].get('refusal'), 'REEVALUATION_NOT_READ')
         # the file of the head and a file that is there but unreadable at the baseline stay strict whatever the comparison says
         sim = baseline_sim(**{REEVALUATION: b'not json'})
         sim.compare[OLD] = 'ahead'
