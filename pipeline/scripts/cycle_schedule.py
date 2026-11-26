@@ -1930,9 +1930,14 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
             for hold in verdict['indeterminate']})), file=sys.stderr)
         return 3
-    if verdict['deferred']:
+    waiting = [item for item in verdict['deferred'] if item['code'] == 'BUDGET_ACTIVE_UNITS']
+    running = [item for item in verdict['deferred'] if item['code'] != 'BUDGET_ACTIVE_UNITS']
+    if running:
         print('::notice::deferred, a run is in flight: ' + ', '.join(
-            sorted(f"{item['unit']} {item['code']}" for item in verdict['deferred'])), flush=True)
+            sorted(f"{item['unit']} {item['code']}" for item in running)), flush=True)
+    if waiting:
+        print('::notice::deferred, no active-unit slot left (the oldest baseline goes first): ' + ', '.join(
+            sorted(item['unit'] for item in waiting)), flush=True)
     if verdict['structural']:
         print('::notice::structural blocks, no effect: ' + ', '.join(
             sorted(f"{hold['unit']} {hold['code']}" for hold in verdict['structural'])), flush=True)

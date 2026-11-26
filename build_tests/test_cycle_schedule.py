@@ -3971,6 +3971,17 @@ class SecondSourceTests(unittest.TestCase):
                          ('ELIGIBLE', ['nodejs22', 'python3-13'], ['nodejs22']))
         self.assertEqual(two['verdict']['deferred'], [])
 
+    def test_the_log_says_a_unit_without_a_slot_is_waiting_and_not_that_a_run_is_in_flight(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, err, record = VerdictTests.run_main(self, folder, self.two_cycles_sim(NOW - 600), 'nodejs22 python3-13',
+                                                           source=Source(newer={'xz': '5.8.5-r0'}))         # the production limit: one slot
+            self.assertEqual((code, record['verdict']['decision']), (0, 'ELIGIBLE'))
+            self.assertIn('::notice::deferred, no active-unit slot left (the oldest baseline goes first): nodejs22', out)
+            self.assertNotIn('a run is in flight: nodejs22', out)
+            summary = Path(folder) / 'summary.md'
+            schedule._summary(record, {'GITHUB_STEP_SUMMARY': str(summary)})
+            self.assertIn('- nodejs22: DEFERRED BUDGET_ACTIVE_UNITS', summary.read_text(encoding='utf-8'))
+
     def test_a_tie_in_the_waiting_is_broken_by_the_name_and_a_blocker_still_holds_a_unit_that_would_be_deferred(self):
         tie = calendar.timegm(time.strptime('2026-11-24T00:16:58', '%Y-%m-%dT%H:%M:%S'))      # the real baseline of python3-13 was made then
         sim = self.two_cycles_sim(tie)
