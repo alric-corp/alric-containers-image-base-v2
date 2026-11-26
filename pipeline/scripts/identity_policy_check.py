@@ -307,12 +307,153 @@ def scan_workflow(text):
             pending = ('permissions', indent)
         if ROLE_ASSUMPTION.search(line):
             assumes = True
-        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/workflows/""", line):
+        if re.search(r"""(?:^|[\s{,])['"]?uses['"]?\s*:\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/(?:\.?/)*workflows/""", line):
             reuses = True
         if re.match(r'^\s+environment:', line):
             environment = True
+    # a reusable workflow whose value is on the line after ``uses:``
+    if re.search(r"""(?m)^[\s-]*['"]?uses['"]?\s*:\s*(#.*)?\r?\n\s*['"]?(\./|[\w.-]+/[\w.-]+/)\.github/(?:\.?/)*workflows/""", text):
+        reuses = True
     return {'triggers': sorted(set(triggers)), 'id_token': id_token, 'assumes_role': assumes,
             'environment': environment, 'reuses_workflow': reuses}
+
+
+PERMISSIONS_HEADER = re.compile(r"""^(\s*)['"]?permissions['"]?\s*:\s*(#.*)?$""")
+PERMISSION_KEYS = ('actions', 'attestations', 'checks', 'contents', 'deployments', 'discussions', 'id-token', 'issues',
+                   'models', 'packages', 'pages', 'pull-requests', 'repository-projects', 'security-events', 'statuses')
+_PERMISSION_LINE = re.compile(r'^\s+([A-Za-z][A-Za-z-]*)\s*:\s*(read|write|none)\s*(#.*)?$')
+
+
+class _PermissionLine:
+    """A known permission key in plain form. ``write`` is allowed for every key but id-token: only id-token: write
+    gives OIDC, and the other keys are not what the environment rule is about."""
+
+    @staticmethod
+    def match(line):
+        found = _PERMISSION_LINE.match(line)
+        if not found or found.group(1) not in PERMISSION_KEYS:
+            return None
+        return None if (found.group(1) == 'id-token' and found.group(2) != 'read' and found.group(2) != 'none') else found
+
+
+PERMISSION_LINE = _PermissionLine()
+
+
+def permissions_unread(text):
+    """True when a ``permissions`` block, at the workflow or in a job, has any line that is not a known key in plain
+    form with the value read or none. Such a workflow may hold id-token: write in a form the line scan cannot see
+    (escaped or quoted key, complex key), so the caller treats it as able to use OIDC."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+    for number, line in enumerate(lines):
+        header = PERMISSIONS_HEADER.match(line)
+        if not header:
+            continue
+        indent = len(header.group(1))
+        rest = []
+        for follower in lines[number + 1:]:
+            if len(follower) - len(follower.lstrip()) <= indent:
+                break
+            rest.append(follower)
+        if not rest or not all(PERMISSION_LINE.match(item) for item in rest):
+            return True
+    return False
+
+
+def _split_line(line):
+    """``(code, masked, unclosed)``: the line without its trailing YAML comment, and the same with the inside of every quoted
+    scalar replaced by ``Q``. A quote opens only at the start of a token (not inside ``don't``); in double quotes a
+    backslash takes the next character; a quote with no end on the line is an ordinary character. A ``#`` starts a
+    comment only after white space and outside quotes. ``unclosed`` says a quote opened and did not close on the line."""
+    code, masked, index, size, unclosed = [], [], 0, len(line), False
+    while index < size:
+        char = line[index]
+        if char in '"\'' and (index == 0 or line[index - 1] in ' \t[{,:'):
+            end, cursor = None, index + 1
+            while cursor < size:
+                if char == '"' and line[cursor] == '\\':
+                    cursor += 2
+                    continue
+                if line[cursor] == char:
+                    if char == "'" and line[cursor + 1:cursor + 2] == "'":
+                        cursor += 2
+                        continue
+                    end = cursor
+                    break
+                cursor += 1
+            if end is not None:
+                code.append(line[index:end + 1])
+                masked.append(char + 'Q' * (end - index - 1) + char)
+                index = end + 1
+                continue
+            unclosed = True
+        elif char == '#' and (index == 0 or line[index - 1] in ' \t'):
+            break
+        code.append(char)
+        masked.append(char)
+        index += 1
+    return ''.join(code), ''.join(masked), unclosed
+
+
+_LEAD = r"""(?:^\s*(?:-\s+)*|:\s*|[\[,?]\s*|(?<![{$])\{\s*)"""
+UNSUPPORTED_FORMS = (  # (pattern, label, looked up in the masked line or in the code)
+    (re.compile(_LEAD + r'!'), 'a YAML tag', True),
+    (re.compile(_LEAD + r'&[^\s]'), 'a YAML anchor', True),
+    (re.compile(_LEAD + r'\*[^\s]'), 'a YAML alias', True),
+    (re.compile(r'^\s*(?:-\s+)*\?(?:\s|$)'), 'a complex key (?)', True),
+    (re.compile(r'"[^"\n]*\\[xuU][^"\n]*"\s*:'), 'an escape (\\x, \\u, \\U) in a quoted key', False),
+)
+
+
+_RUN_KEY = re.compile(r"""^(\s*)(-\s+)?['"]?run['"]?\s*:(.*)$""")
+_BLOCK_SCALAR = re.compile(r"""^\s*[|>][+-]?[0-9]?[+-]?\s*$""")
+
+
+def unsupported_forms(text):
+    """YAML forms the line reader cannot follow, outside comments: tag, anchor, alias, complex key, escaped quoted key.
+    Anywhere in the file, so a hidden ``permissions`` header or key cannot go unseen (fail closed). Only the ``run:``
+    of a step (an item of ``steps``) with a plain or block scalar value is exempt: it is shell, where * & ! and
+    backslashes are legitimate. A ``run`` key anywhere else (a job named run, an env key) is read like any other."""
+    found = []
+    scalar_indent = None  # indent of the step key that opened a block scalar: its body is a string
+    steps_indent = item_indent = None  # indent of ``steps:`` and of the dash of its items
+    for line in text.splitlines():
+        code, masked, unclosed = _split_line(line)
+        if not code.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if scalar_indent is not None:
+            if indent > scalar_indent:
+                continue
+            scalar_indent = None
+        if steps_indent is not None and indent <= steps_indent:
+            steps_indent = item_indent = None
+        if re.match(r"""^\s*['"]?steps['"]?\s*:\s*$""", code):
+            steps_indent, item_indent = indent, None
+            exempt = False
+        else:
+            exempt = False
+            run = _RUN_KEY.match(code)
+            if steps_indent is not None:
+                dash = re.match(r'^(\s*)-(\s+)', code)
+                if dash and item_indent is None:
+                    item_indent = len(dash.group(1))
+                if run and item_indent is not None:
+                    at_item = bool(run.group(2)) and len(run.group(1)) == item_indent
+                    in_item = not run.group(2) and len(run.group(1)) == item_indent + 2
+                    value = run.group(3).strip()
+                    if (at_item or in_item) and not re.match(r'[{\[!&*]', value):
+                        exempt = True
+                        if _BLOCK_SCALAR.match(' ' + value):
+                            scalar_indent = indent
+                            continue
+        if unclosed and not exempt and 'a quote that does not close on its line' not in found:
+            found.append('a quote that does not close on its line')
+        if exempt:
+            code = masked = re.sub(r"""^(\s*(?:-\s+)?['"]?run['"]?\s*:).*$""", r'\1', code)
+        for pattern, label, use_masked in UNSUPPORTED_FORMS:
+            if pattern.search(masked if use_masked else code) and label not in found:
+                found.append(label)
+    return found
 
 
 def check_workflows(matrix, rules, workflow_texts):
@@ -356,6 +497,10 @@ def check_workflows(matrix, rules, workflow_texts):
         if not scanned['triggers'] or on_unreadable(text):
             findings.append(f'V-6 {name}: the triggers (on) cannot be read: write `on:` as a block mapping or a '
                             f'flow list on the same line, with no alias, anchor or tag')
+        if name not in allowed_target:
+            for label in unsupported_forms(text):
+                findings.append(f'V-6 {name}: unsupported YAML form, {label}: the line reader cannot follow it '
+                                f'(fail closed)')
         if 'pull_request_target' in scanned['triggers'] and name not in allowed_target:
             findings.append(f'V-6 {name}: uses pull_request_target')
         # The pin is checked for EVERY workflow the base names, whatever triggers the line reader saw.
@@ -384,7 +529,12 @@ def check_workflows(matrix, rules, workflow_texts):
             findings.append(f'V-5 {name}: triggers on disk {scanned["triggers"]} differ from the matrix')
         if scanned['reuses_workflow'] and not entry['assumes_role']:
             findings.append(f'V-5 {name}: reuses a local workflow, which may assume the role, and the matrix says it does not')
-        if scanned['environment']:
+        # An environment changes the OIDC subject (CL-10 4.6), so it is a violation only where the OIDC subject
+        # matters: a workflow able to get a token or assume a role, on disk or in the matrix. Fail closed: a
+        # workflow whose triggers or permissions cannot be read in plain form is treated as capable.
+        capable = (privileged or scanned['reuses_workflow'] or entry['id_token'] or entry['assumes_role']
+                   or not scanned['triggers'] or permissions_unread(text))
+        if scanned['environment'] and capable:
             findings.append(f'V-5 {name}: declares an environment, which changes the OIDC subject (CL-10 4.6)')
     return findings
 
