@@ -1,0 +1,2823 @@
+{
+  "files": {
+    "cna/CVE-2018-25032.json": {
+      "captured_at": "2026-11-25T19:10:02.825446Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2018-25032",
+      "original_sha256": "be29c42b5241afa21d4084ca4c4daaa820a218f9a2a465269bf558c0e9361496",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:02.189937Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2018-25032"
+    },
+    "cna/CVE-2020-8927.json": {
+      "captured_at": "2026-11-25T19:10:04.094615Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2020-8927",
+      "original_sha256": "a07f66c7e1eecad1aec5a6dee0824c0bcb362ad47829e6513aeedf543fffc3bc",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:03.434396Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2020-8927"
+    },
+    "cna/CVE-2022-3358.json": {
+      "captured_at": "2026-11-25T19:10:04.760120Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-3358",
+      "original_sha256": "1c4c0becdbe3483f590f392fe89714588ade9888f6ccd6d7024e46065202f96a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:04.094764Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-3358"
+    },
+    "cna/CVE-2022-3602.json": {
+      "captured_at": "2026-11-25T19:10:05.483940Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-3602",
+      "original_sha256": "ee35ad721a748b87a8e744ee0f1ae1883575568dcb5a8a76881f24064d9c440f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:04.760250Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-3602"
+    },
+    "cna/CVE-2022-37434.json": {
+      "captured_at": "2026-11-25T19:10:06.113977Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-37434",
+      "original_sha256": "7217df6b154537b22c3b5ec73944d246a32e3872cb6d1c8dc2fc70b0aa5a6133",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:05.484027Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-37434"
+    },
+    "cna/CVE-2022-3786.json": {
+      "captured_at": "2026-11-25T19:10:06.703034Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-3786",
+      "original_sha256": "a231e62f7bebc1392955412b2906412b6804c5549f82b4da475a287a7aa9dd8b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:06.114072Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-3786"
+    },
+    "cna/CVE-2022-3996.json": {
+      "captured_at": "2026-11-25T19:10:07.293182Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-3996",
+      "original_sha256": "c11a4d281de1c03fbe3e6c140d9797c3a48cf2d4f9f84bc25a3382d84d879606",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:06.703193Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-3996"
+    },
+    "cna/CVE-2022-4203.json": {
+      "captured_at": "2026-11-25T19:10:08.017691Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-4203",
+      "original_sha256": "d9cef18cee423650c2de343cb7d5dbc3b0ec015f7e44a77d6965548eedd6e156",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:07.293268Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-4203"
+    },
+    "cna/CVE-2022-4304.json": {
+      "captured_at": "2026-11-25T19:10:08.605492Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-4304",
+      "original_sha256": "dc1d6c232425974b103d3f6c1fb2c4328cbcf1792d70f8c442c080b8e181cfa7",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:08.017933Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-4304"
+    },
+    "cna/CVE-2022-4450.json": {
+      "captured_at": "2026-11-25T19:10:09.213160Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2022-4450",
+      "original_sha256": "f277f17aacfd354f390626d4ffb9ccb2b16fa0276800bebde5f1725d864b664c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:08.605581Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2022-4450"
+    },
+    "cna/CVE-2023-0215.json": {
+      "captured_at": "2026-11-25T19:10:09.810105Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0215",
+      "original_sha256": "dacbe8e6f3079a18d85da7a3abe97d3becc059df2c3241824bfe2a2c3e6844c2",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:09.213232Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0215"
+    },
+    "cna/CVE-2023-0216.json": {
+      "captured_at": "2026-11-25T19:10:10.396083Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0216",
+      "original_sha256": "e3383d0762f591220fc4dc2e2d34b87d65779da97590ed9db44e068f45fa23cd",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:09.810182Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0216"
+    },
+    "cna/CVE-2023-0217.json": {
+      "captured_at": "2026-11-25T19:10:10.998671Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0217",
+      "original_sha256": "163e4218cdcc7fada1b844c701f104df66c99401628d3cd7324d6360447612d9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:10.396159Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0217"
+    },
+    "cna/CVE-2023-0286.json": {
+      "captured_at": "2026-11-25T19:10:11.581387Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0286",
+      "original_sha256": "5c9ab0925cb12492e254657bff1f3548b538a40f2d83ad5739fe1f61e878b100",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:10.998745Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0286"
+    },
+    "cna/CVE-2023-0401.json": {
+      "captured_at": "2026-11-25T19:10:12.164626Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0401",
+      "original_sha256": "d6d48dccd26d60aa702a9e9287b499b8b37246741c48c3c15043be390e17f3d8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:11.581453Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0401"
+    },
+    "cna/CVE-2023-0464.json": {
+      "captured_at": "2026-11-25T19:10:12.745991Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0464",
+      "original_sha256": "3f6ea38c87bf016f737788e1b7d382c624040ed3d4af6ce3d082969618402add",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:12.164807Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0464"
+    },
+    "cna/CVE-2023-0465.json": {
+      "captured_at": "2026-11-25T19:10:13.331682Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0465",
+      "original_sha256": "75493df0b8518b0cf8701813cb260ac620136030783f052290dc4c536a84f1ca",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:12.746078Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0465"
+    },
+    "cna/CVE-2023-0466.json": {
+      "captured_at": "2026-11-25T19:10:13.922458Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-0466",
+      "original_sha256": "b167f6019ffd6102e550fde62bd911cbcedc0b99d873663eeee2784fffe5c2f0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:13.331781Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-0466"
+    },
+    "cna/CVE-2023-1255.json": {
+      "captured_at": "2026-11-25T19:10:14.517648Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-1255",
+      "original_sha256": "a1eda2170540c1fae52623920113e0a3508c7280136fdd4332e53faf209aafd3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:13.922581Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-1255"
+    },
+    "cna/CVE-2023-2650.json": {
+      "captured_at": "2026-11-25T19:10:15.104176Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-2650",
+      "original_sha256": "1302aea0b42dfb501decc709f2a6a669c8f7da2d08c3c469fa9e747d12a31b4f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:14.517751Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-2650"
+    },
+    "cna/CVE-2023-2975.json": {
+      "captured_at": "2026-11-25T19:10:15.728753Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-2975",
+      "original_sha256": "86539d11f355415edc123a25d87261d07614ee86a805beb11b31d92c8248d744",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:15.104286Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-2975"
+    },
+    "cna/CVE-2023-31124.json": {
+      "captured_at": "2026-11-25T19:10:16.480589Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-31124",
+      "original_sha256": "0b89ba02069d18521f5f10e8bb1bb8dae3944589c0c5bca4940ae89ecb462d08",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:15.728889Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31124"
+    },
+    "cna/CVE-2023-31130.json": {
+      "captured_at": "2026-11-25T19:10:17.398448Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-31130",
+      "original_sha256": "3d2d78698ea7895b88ae0b3f640dad14aa417a0b716631364262dcd1f2a40c43",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:16.480666Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31130"
+    },
+    "cna/CVE-2023-31147.json": {
+      "captured_at": "2026-11-25T19:10:17.989703Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-31147",
+      "original_sha256": "cc3ff501d494d6b227ce777d195c86a9b8af983f69e99a28a4278514dd8e2481",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:17.398553Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-31147"
+    },
+    "cna/CVE-2023-32067.json": {
+      "captured_at": "2026-11-25T19:10:18.578947Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-32067",
+      "original_sha256": "00598987e4a3460dac0d81d366b59bb21ee07f07daea70481c18327c16f6597f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:17.989789Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-32067"
+    },
+    "cna/CVE-2023-3446.json": {
+      "captured_at": "2026-11-25T19:10:19.217981Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-3446",
+      "original_sha256": "e1fa6d55b54df131cd2331e480c0cb538c5b793bce3ec79edab2c298c9561146",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:18.579021Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-3446"
+    },
+    "cna/CVE-2023-3817.json": {
+      "captured_at": "2026-11-25T19:10:19.824969Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-3817",
+      "original_sha256": "edaf1cc74d93bffabd20cdde146bf4186fa21cc66db46d8f50e3f4d71bc9deb9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:19.218119Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-3817"
+    },
+    "cna/CVE-2023-44487.json": {
+      "captured_at": "2026-11-25T19:10:20.551227Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-44487",
+      "original_sha256": "36252377939960feaf18cdd80e797c07fa07af15d6d7d1691c80c053bc0a3e51",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:19.825095Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-44487"
+    },
+    "cna/CVE-2023-45853.json": {
+      "captured_at": "2026-11-25T19:10:21.152022Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-45853",
+      "original_sha256": "5b53891b380d12321c0e7575c4c44f07daee4d472ce8121caed8a9a76712edfc",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:20.551328Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-45853"
+    },
+    "cna/CVE-2023-4807.json": {
+      "captured_at": "2026-11-25T19:10:21.753365Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-4807",
+      "original_sha256": "06884851e0e36275943d58d51d35188c8a3040af6729f5675526ceac2da58cd4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:21.152121Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-4807"
+    },
+    "cna/CVE-2023-5363.json": {
+      "captured_at": "2026-11-25T19:10:22.355438Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-5363",
+      "original_sha256": "28e03006927af7fc76fef33b37065f0325bb6fc1ca9615480cb0174f334e0c85",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:21.753463Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-5363"
+    },
+    "cna/CVE-2023-5678.json": {
+      "captured_at": "2026-11-25T19:10:22.960950Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-5678",
+      "original_sha256": "8fc20cd007d743c4ceb2a5d1a7e8371c7a49432e22d3d2bee3a96d0df9e101c5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:22.355518Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-5678"
+    },
+    "cna/CVE-2023-6129.json": {
+      "captured_at": "2026-11-25T19:10:23.563033Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-6129",
+      "original_sha256": "69c67dc9612674c7f5480ec9784f30838e7f9a97c8fa1eaeed969f221915336d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:22.962284Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-6129"
+    },
+    "cna/CVE-2023-6237.json": {
+      "captured_at": "2026-11-25T19:10:24.162147Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2023-6237",
+      "original_sha256": "c02da836abaa2a97dd252546a6ed11820f0fae52b9d1da3ea3cf3667f7110003",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:23.563113Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2023-6237"
+    },
+    "cna/CVE-2024-0727.json": {
+      "captured_at": "2026-11-25T19:10:24.753574Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-0727",
+      "original_sha256": "ca107fa623a7ae76652048b7f5934746aac5e7d4ee3825bfc73eb1d360462f85",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:24.162309Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-0727"
+    },
+    "cna/CVE-2024-12797.json": {
+      "captured_at": "2026-11-25T19:10:25.344439Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-12797",
+      "original_sha256": "f36370c8e72d25c476d6d4e57626748c550fa486809b3b017fb1617b395c2956",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:24.753709Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-12797"
+    },
+    "cna/CVE-2024-13176.json": {
+      "captured_at": "2026-11-25T19:10:25.931414Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-13176",
+      "original_sha256": "968126626858018a01666c6d835d2d3e8c2aabc7da6de420f20f57bd65c7a43a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:25.344646Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-13176"
+    },
+    "cna/CVE-2024-22018.json": {
+      "captured_at": "2026-11-25T19:10:26.530559Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-22018",
+      "original_sha256": "7254ca1a69967e5f503229c7373aaa72c46d5084e7d786f07caed449b4719490",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:25.931515Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-22018"
+    },
+    "cna/CVE-2024-22020.json": {
+      "captured_at": "2026-11-25T19:10:27.171937Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-22020",
+      "original_sha256": "b424b45a0e54049a43b4e30e6a8070c631d8ea21dc5c09f29466203550356dfb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:26.530717Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-22020"
+    },
+    "cna/CVE-2024-24806.json": {
+      "captured_at": "2026-11-25T19:10:27.770535Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-24806",
+      "original_sha256": "e115343a3bddedad6e04c12f66edd9d2f1f1807ff4ffe5f74a95768a715ee01f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:27.172171Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-24806"
+    },
+    "cna/CVE-2024-2511.json": {
+      "captured_at": "2026-11-25T19:10:28.375487Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-2511",
+      "original_sha256": "5a544d7a9bc1f1449130e011d328f275e8b09b3bf2484f56e7a41940991b5640",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:27.771337Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-2511"
+    },
+    "cna/CVE-2024-25629.json": {
+      "captured_at": "2026-11-25T19:10:28.968435Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-25629",
+      "original_sha256": "a02fd6e2f13029a5ee6c58ebd9079f407b086597267d9c70188a514fb219ab7c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:28.375573Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-25629"
+    },
+    "cna/CVE-2024-28182.json": {
+      "captured_at": "2026-11-25T19:10:29.566927Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-28182",
+      "original_sha256": "d66b8f49becbde4df543d87f014d9720cb8030f74aafaea17163888b03e5c938",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:28.968540Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-28182"
+    },
+    "cna/CVE-2024-4603.json": {
+      "captured_at": "2026-11-25T19:10:30.157589Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-4603",
+      "original_sha256": "4e1d54fdb190a2c5ae6efa94e88d78c2a45bea419db5022848d674771a3b2ab7",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:29.567005Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-4603"
+    },
+    "cna/CVE-2024-4741.json": {
+      "captured_at": "2026-11-25T19:10:30.815963Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-4741",
+      "original_sha256": "723c3dff4f829bac466451260e593c0d6f44b51758057e792a2e4fd303e0e3f3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:30.157660Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-4741"
+    },
+    "cna/CVE-2024-5535.json": {
+      "captured_at": "2026-11-25T19:10:31.428852Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-5535",
+      "original_sha256": "ba450552a5fe82f1713b16920ce774380b81b17cf1b1a7b98a1f63057ad44773",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:30.816035Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-5535"
+    },
+    "cna/CVE-2024-6119.json": {
+      "captured_at": "2026-11-25T19:10:32.027291Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-6119",
+      "original_sha256": "658e214986cf3ddab73c33800b0da23d45aaadf6fb583e56cc31156525a53e56",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:31.428949Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-6119"
+    },
+    "cna/CVE-2024-6923.json": {
+      "captured_at": "2026-11-25T19:10:32.627590Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-6923",
+      "original_sha256": "b7f9c321d6a741be53e96cf70ba3395e177b9fa4a59b920e405ea865623401bf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:32.027436Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-6923"
+    },
+    "cna/CVE-2024-7592.json": {
+      "captured_at": "2026-11-25T19:10:33.219655Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-7592",
+      "original_sha256": "04307301d27f023c791a506e3c3d06f906e1ab7eac273fb1f1033dd9b1c0906d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:32.627667Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-7592"
+    },
+    "cna/CVE-2024-9143.json": {
+      "captured_at": "2026-11-25T19:10:33.807976Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2024-9143",
+      "original_sha256": "98855438bd49f514415adb244abbd98d9e64dec815c7d6a0f42a1ddf558ba630",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:33.219809Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2024-9143"
+    },
+    "cna/CVE-2025-11187.json": {
+      "captured_at": "2026-11-25T19:10:34.432672Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-11187",
+      "original_sha256": "b2de28e2dee5bf253f37e79a3561bccf7da4174f910d610267afffe6563dc17a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:33.808107Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-11187"
+    },
+    "cna/CVE-2025-15467.json": {
+      "captured_at": "2026-11-25T19:10:35.495821Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-15467",
+      "original_sha256": "775c65c64fe10b9dd7ffd5430054cba25d79776bc633aa327b90e69b488289d4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:34.432820Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-15467"
+    },
+    "cna/CVE-2025-15468.json": {
+      "captured_at": "2026-11-25T19:10:36.119273Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-15468",
+      "original_sha256": "95b41b005b7811b3dc1fe65c7c1e650fa7174400ca98d92e860624ca86200f53",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:35.496161Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-15468"
+    },
+    "cna/CVE-2025-15469.json": {
+      "captured_at": "2026-11-25T19:10:36.734838Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-15469",
+      "original_sha256": "dbfe87d725307dec5357be15b9d5b69889df4d8204b144cc7d96dad4b1cfccde",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:36.119370Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-15469"
+    },
+    "cna/CVE-2025-23083.json": {
+      "captured_at": "2026-11-25T19:10:37.334840Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-23083",
+      "original_sha256": "cdae47eb0eb320f06d1dec91925cb9a8c3af1cade00cd6b3e8c0c5348509197e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:36.734951Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-23083"
+    },
+    "cna/CVE-2025-23090.json": {
+      "captured_at": "2026-11-25T19:10:37.922924Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-23090",
+      "original_sha256": "6aa53d34b346d60f9a7ac20907bd056dbf377d245b8e7ef4bcafdda7d0cc8067",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:37.334931Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-23090"
+    },
+    "cna/CVE-2025-4575.json": {
+      "captured_at": "2026-11-25T19:10:38.569550Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-4575",
+      "original_sha256": "7a314962f63db82ab8fc154fcac8d9ae784363a87cf55c8c8398bf9a38ae143c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:37.923109Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-4575"
+    },
+    "cna/CVE-2025-55130.json": {
+      "captured_at": "2026-11-25T19:10:39.165665Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-55130",
+      "original_sha256": "dec45f0552dbd2312a7b4f5fff828e7a964b7b69c6bb03c108ff0fa53371cf9f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:38.569909Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55130"
+    },
+    "cna/CVE-2025-55131.json": {
+      "captured_at": "2026-11-25T19:10:39.804274Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-55131",
+      "original_sha256": "0dbf0e915afd8520412871e0991ce6ab8a2aa9dcca8e2d321bacd41c8292deee",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:39.165803Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55131"
+    },
+    "cna/CVE-2025-55132.json": {
+      "captured_at": "2026-11-25T19:10:40.441687Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-55132",
+      "original_sha256": "14a11b9b7ffeca02a85cb5e3b4cd0d77191909679ce3d144f20d0a3a46294ec2",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:39.804399Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-55132"
+    },
+    "cna/CVE-2025-59464.json": {
+      "captured_at": "2026-11-25T19:10:41.350155Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-59464",
+      "original_sha256": "a085ef0a1800be52f630961e1ef6db4c7af5b9548f20bf2350175864cc7e828c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:40.441795Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59464"
+    },
+    "cna/CVE-2025-59465.json": {
+      "captured_at": "2026-11-25T19:10:41.973467Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-59465",
+      "original_sha256": "f9002d9c32618053b7cc88cc8d03059cb8abbdc1b2d61bfd5b21c596fd28480a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:41.350294Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59465"
+    },
+    "cna/CVE-2025-59466.json": {
+      "captured_at": "2026-11-25T19:10:42.588192Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-59466",
+      "original_sha256": "18c136d32ac40030251dca847993cc78f1193a069a71a9e938066e2d85259f95",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:41.973589Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-59466"
+    },
+    "cna/CVE-2025-66199.json": {
+      "captured_at": "2026-11-25T19:10:43.247662Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-66199",
+      "original_sha256": "03e123de5378b9c41d8b41314f54225257cc88bf3ce83d50655a3960cb79173c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:42.588294Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-66199"
+    },
+    "cna/CVE-2025-68160.json": {
+      "captured_at": "2026-11-25T19:10:43.954945Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-68160",
+      "original_sha256": "88e88ffb24e3b147ffbfa8f6039c2495515b53b1f59cc0c42d90adc093c4bc8b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:43.247772Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-68160"
+    },
+    "cna/CVE-2025-69418.json": {
+      "captured_at": "2026-11-25T19:10:44.646889Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-69418",
+      "original_sha256": "76fe08eebffb48b292dba3870f4d1ba040fc6065f618dcff86908801f55fa9d3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:43.955117Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-69418"
+    },
+    "cna/CVE-2025-69419.json": {
+      "captured_at": "2026-11-25T19:10:45.255726Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-69419",
+      "original_sha256": "b51d602a2a4ae41cc955ce48f2c781554616ad142504cb5c4bf743722dc2c490",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:44.646989Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-69419"
+    },
+    "cna/CVE-2025-69420.json": {
+      "captured_at": "2026-11-25T19:10:46.063924Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-69420",
+      "original_sha256": "b67995e38eb6ff7129a1bd94d27b4884b949abc0dac9247b5cbc9142899025d3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:45.255810Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-69420"
+    },
+    "cna/CVE-2025-69421.json": {
+      "captured_at": "2026-11-25T19:10:46.891029Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-69421",
+      "original_sha256": "d936683675b9e549d9a51446aa41a223b037fae5ac7a4aac016a0a654b34b927",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:46.064041Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-69421"
+    },
+    "cna/CVE-2025-9230.json": {
+      "captured_at": "2026-11-25T19:10:47.796571Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-9230",
+      "original_sha256": "7f4f89e1a1a50624aa7b8415e0d8579a5166a9e26fc594dccb755626c7ad743e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:46.891183Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-9230"
+    },
+    "cna/CVE-2025-9231.json": {
+      "captured_at": "2026-11-25T19:10:48.565943Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-9231",
+      "original_sha256": "ef126e239da52d4fd9965acede9bdd78a25a1a5d1a2080a0f6a1d168c1104fd7",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:47.796686Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-9231"
+    },
+    "cna/CVE-2025-9232.json": {
+      "captured_at": "2026-11-25T19:10:49.321003Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2025-9232",
+      "original_sha256": "7b42858cbb06cc3dcf53f7b72078c6124042ddd7c46f27173402537baa3c4458",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:48.566046Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2025-9232"
+    },
+    "cna/CVE-2026-105481.json": {
+      "captured_at": "2026-11-25T19:10:50.116620Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-105481",
+      "original_sha256": "6408cae79204c62f2a340b4b48250610303f3bb448b1da332220e036dccc7ec3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:49.321254Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-105481"
+    },
+    "cna/CVE-2026-105482.json": {
+      "captured_at": "2026-11-25T19:10:50.813966Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-105482",
+      "original_sha256": "71922aa75f07f97731e36a039108dfeb8e1b7f5d43fc5655ecb6237f030dfdcb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:50.116760Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-105482"
+    },
+    "cna/CVE-2026-106069.json": {
+      "captured_at": "2026-11-25T19:10:51.413740Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-106069",
+      "original_sha256": "a4cede9976e32783fa012b801551e0e60f24056edd7122dcf79896b1153e4261",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:50.814065Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106069"
+    },
+    "cna/CVE-2026-106072.json": {
+      "captured_at": "2026-11-25T19:10:52.025274Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-106072",
+      "original_sha256": "ecc7f9b6e1ece05c0908601fe885957b915bace84a55d14dae2edb8709aaaf82",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:51.413877Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106072"
+    },
+    "cna/CVE-2026-106073.json": {
+      "captured_at": "2026-11-25T19:10:52.678854Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-106073",
+      "original_sha256": "c82404295e7f4e95e86dc55384ece2b1fab6c6b8911c035f6e67dbfa1549e690",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:52.025390Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106073"
+    },
+    "cna/CVE-2026-106074.json": {
+      "captured_at": "2026-11-25T19:10:53.301197Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-106074",
+      "original_sha256": "a827dfe329ef9c4023aa2e1301f8e86f32c63150f6738af95e19dc78cd57d707",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:52.679052Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-106074"
+    },
+    "cna/CVE-2026-111497.json": {
+      "captured_at": "2026-11-25T19:10:54.073659Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-111497",
+      "original_sha256": "8199a16fc5cb1320ed3dcd896275413ecdf48dd377868e24c167d268b96ce427",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:53.301315Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-111497"
+    },
+    "cna/CVE-2026-123863.json": {
+      "captured_at": "2026-11-25T19:10:54.689181Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-123863",
+      "original_sha256": "dc6075abc1f588511f8c626639bf38c420ec33a5f856e2a898c11d183e1663e9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:54.073865Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-123863"
+    },
+    "cna/CVE-2026-14456.json": {
+      "captured_at": "2026-11-25T19:10:55.291122Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-14456",
+      "original_sha256": "acda09c2f9b5a86543a38b4022473089cf67f20f1b5e3652dc158752d3bfa5ca",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:54.689290Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-14456"
+    },
+    "cna/CVE-2026-14457.json": {
+      "captured_at": "2026-11-25T19:10:55.909271Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-14457",
+      "original_sha256": "a119581283d693260d3f9d3c556f6fd58a03bae4db6d89cdbb2d42b86aa97aa1",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:55.291369Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-14457"
+    },
+    "cna/CVE-2026-18798.json": {
+      "captured_at": "2026-11-25T19:10:56.510422Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-18798",
+      "original_sha256": "2323c4db2a0e3f36bd080763344ef6f69bd863cbcec2bb03c7b74e72f9328615",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:55.909401Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-18798"
+    },
+    "cna/CVE-2026-21636.json": {
+      "captured_at": "2026-11-25T19:10:57.173182Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21636",
+      "original_sha256": "aab729cedc9b3c90bbfbe7d0cc614561791312fa8eca0af7a166cd9399e1c151",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:56.510560Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21636"
+    },
+    "cna/CVE-2026-21637.json": {
+      "captured_at": "2026-11-25T19:10:57.767586Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21637",
+      "original_sha256": "bb43776059945a331a04347ea898f54bc0f384d7db63a795349eaac54324c769",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:57.173276Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21637"
+    },
+    "cna/CVE-2026-21710.json": {
+      "captured_at": "2026-11-25T19:10:58.415787Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21710",
+      "original_sha256": "cd5512307cd8642ab7d57cc8e5b9268940de7aed4afd7e61c1e7cde0bca11dbf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:57.767719Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21710"
+    },
+    "cna/CVE-2026-21713.json": {
+      "captured_at": "2026-11-25T19:10:59.032568Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21713",
+      "original_sha256": "f58ebbcff324bb5fa083b25b991cbe7392abb8fe687c00e6873a08885059cb8a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:58.415897Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21713"
+    },
+    "cna/CVE-2026-21714.json": {
+      "captured_at": "2026-11-25T19:10:59.647239Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21714",
+      "original_sha256": "c34b7765087483d39c959792dfc63aea566e5373ec748dcfb8a24c6942361e46",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:59.032690Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21714"
+    },
+    "cna/CVE-2026-21715.json": {
+      "captured_at": "2026-11-25T19:11:00.268951Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21715",
+      "original_sha256": "9b1d255bf33db7d2a3ec69ccdbcf8a3f3ae897ebbc2c9386e56cd79008c86374",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:59.647328Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21715"
+    },
+    "cna/CVE-2026-21716.json": {
+      "captured_at": "2026-11-25T19:11:00.912349Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21716",
+      "original_sha256": "4464a101223787e1a5d2a28582c664cca255c23fb6a4a67f0b6f29fab4416307",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:00.269059Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21716"
+    },
+    "cna/CVE-2026-21717.json": {
+      "captured_at": "2026-11-25T19:11:01.505927Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-21717",
+      "original_sha256": "28d4af77a5939fddaf00739a3e8c43fa4e60e85869562f0a2fb61c09358d1a22",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:00.912436Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-21717"
+    },
+    "cna/CVE-2026-22184.json": {
+      "captured_at": "2026-11-25T19:11:02.276529Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-22184",
+      "original_sha256": "5aa9c88df16d888afcc60c700a63b5d036bb1b1520171c18e2e3b8275bd5ab38",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:01.506024Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-22184"
+    },
+    "cna/CVE-2026-22795.json": {
+      "captured_at": "2026-11-25T19:11:02.995075Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-22795",
+      "original_sha256": "0e0096b700eb209550830013cf50198d187dfb29167e6ee71d3bcfbecb2ae215",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:02.276632Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-22795"
+    },
+    "cna/CVE-2026-22796.json": {
+      "captured_at": "2026-11-25T19:11:03.622053Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-22796",
+      "original_sha256": "eb5d9b21eded577993c051f255cb72519cb99ffb1b842a1984e7241b894c64c2",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:02.995184Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-22796"
+    },
+    "cna/CVE-2026-2673.json": {
+      "captured_at": "2026-11-25T19:11:04.214174Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-2673",
+      "original_sha256": "063a94f49e88acbd07348f43cd1bea0be026c76d7cd9ed6ad07fa8a6eac557c2",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:03.622169Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-2673"
+    },
+    "cna/CVE-2026-27171.json": {
+      "captured_at": "2026-11-25T19:11:04.795153Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-27171",
+      "original_sha256": "1984bf5a89911c54d2a022af3324b85c61d60c1882a90fdaf0f7bf72cc1ae952",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:04.214297Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-27171"
+    },
+    "cna/CVE-2026-28386.json": {
+      "captured_at": "2026-11-25T19:11:05.384816Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-28386",
+      "original_sha256": "f0b7f2399607cd6443fd5d7208f42d4359be415ce2077afe19d329b4269967ee",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:04.795268Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-28386"
+    },
+    "cna/CVE-2026-28387.json": {
+      "captured_at": "2026-11-25T19:11:05.968089Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-28387",
+      "original_sha256": "4dfbb7c36ccc051a5d73846a921b677bd94392929dfd4d1f47f444167fc33b32",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:05.385930Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-28387"
+    },
+    "cna/CVE-2026-28388.json": {
+      "captured_at": "2026-11-25T19:11:06.543246Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-28388",
+      "original_sha256": "10212c576c4051bce327f6b29a8281fe1dd5b370127600caf6373eab961692ea",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:05.968196Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-28388"
+    },
+    "cna/CVE-2026-28389.json": {
+      "captured_at": "2026-11-25T19:11:07.118205Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-28389",
+      "original_sha256": "c3c80849908ed28b20c2e0491654aad1f7e4da920a5cde1f6611ec60ae5c2db6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:06.543338Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-28389"
+    },
+    "cna/CVE-2026-28390.json": {
+      "captured_at": "2026-11-25T19:11:07.700179Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-28390",
+      "original_sha256": "e6a33d059a5c55d5875ff25c84fc8741ae51867285135a861f53ec06318f5044",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:07.118319Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-28390"
+    },
+    "cna/CVE-2026-31789.json": {
+      "captured_at": "2026-11-25T19:11:08.272269Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-31789",
+      "original_sha256": "6a501e303aea24aefd198c8ecca8de1f67b74bf08ab293a3226e17f5c8d5f44a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:07.700279Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-31789"
+    },
+    "cna/CVE-2026-31790.json": {
+      "captured_at": "2026-11-25T19:11:08.850444Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-31790",
+      "original_sha256": "7e24db3d87d0df6de946b58df21659fcc9227ddaeca3872b8899a63e77945106",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:08.272385Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-31790"
+    },
+    "cna/CVE-2026-34180.json": {
+      "captured_at": "2026-11-25T19:11:09.437334Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-34180",
+      "original_sha256": "a017074cea3f343d94ddb912350d408799f8ac7b1ca3615cb8916e4c609070bf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:08.850571Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34180"
+    },
+    "cna/CVE-2026-34181.json": {
+      "captured_at": "2026-11-25T19:11:10.012215Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-34181",
+      "original_sha256": "a8a48e1a4683bc14dd6c53925a0d2c1be6b0568e8bc2d061922cf532182879fe",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:09.437448Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34181"
+    },
+    "cna/CVE-2026-34182.json": {
+      "captured_at": "2026-11-25T19:11:10.591775Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-34182",
+      "original_sha256": "c5cfcec115a252da8b275d0c4e44f5da25778987c50cbce679298277c19cdaa8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:10.012405Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34182"
+    },
+    "cna/CVE-2026-34183.json": {
+      "captured_at": "2026-11-25T19:11:11.168143Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-34183",
+      "original_sha256": "8a0147de4cc1c63860a056fb4b0ee2bea3362d8d300b503b4c538efd1147961e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:10.592747Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-34183"
+    },
+    "cna/CVE-2026-35188.json": {
+      "captured_at": "2026-11-25T19:11:11.749358Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-35188",
+      "original_sha256": "eb366aaccfa930783a3da769eda09401dd896158504c217a9762df9aac3a781b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:11.168243Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35188"
+    },
+    "cna/CVE-2026-35189.json": {
+      "captured_at": "2026-11-25T19:11:12.324863Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-35189",
+      "original_sha256": "110bcd21a537a59b0e5eec89f316821bb46db9f2c655b1c9551136482832d7cd",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:11.749508Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35189"
+    },
+    "cna/CVE-2026-35191.json": {
+      "captured_at": "2026-11-25T19:11:12.928795Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-35191",
+      "original_sha256": "1d529bde9f5a4bd2d3d89faaacdff4b3b46d51d7f2256a70e8b1eb4beb6d2e6e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:12.324986Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-35191"
+    },
+    "cna/CVE-2026-42764.json": {
+      "captured_at": "2026-11-25T19:11:13.519782Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42764",
+      "original_sha256": "fbbc197dea136a25cdcc060273b2dd1b21e05a0dd7d7cc782dffce57b580ca62",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:12.928908Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42764"
+    },
+    "cna/CVE-2026-42765.json": {
+      "captured_at": "2026-11-25T19:11:14.090939Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42765",
+      "original_sha256": "5d13dd492477e159917577de7b6eab3fe348cc54a32ab1cfdec1d9b0bc9fa9b6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:13.519878Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42765"
+    },
+    "cna/CVE-2026-42766.json": {
+      "captured_at": "2026-11-25T19:11:14.667109Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42766",
+      "original_sha256": "c5a5f979210b6dee2ea2001628284d42af973de4a9eed19e39a22a35d50563ac",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:14.091049Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42766"
+    },
+    "cna/CVE-2026-42767.json": {
+      "captured_at": "2026-11-25T19:11:15.244980Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42767",
+      "original_sha256": "6f616c60b539b3e18baf8c2b499e5a6171ecf76cb8ff472aae2783fcc2978703",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:14.667203Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42767"
+    },
+    "cna/CVE-2026-42768.json": {
+      "captured_at": "2026-11-25T19:11:15.834286Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42768",
+      "original_sha256": "a93bcbefe88ea3b8b09abfe0a94014980c6aaa83fc676f38899bf0fef52fa04b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:15.245110Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42768"
+    },
+    "cna/CVE-2026-42769.json": {
+      "captured_at": "2026-11-25T19:11:16.413503Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42769",
+      "original_sha256": "2ffa9bd1566eb36b1896b4fc1e3ea1b78f358183774c52d9e98e32c887c49ae1",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:15.834499Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42769"
+    },
+    "cna/CVE-2026-42770.json": {
+      "captured_at": "2026-11-25T19:11:16.991995Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42770",
+      "original_sha256": "407ac50432112040d3d9d5cddd40a159ece16952cb28e63a03cd8ebe64f98070",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:16.413659Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42770"
+    },
+    "cna/CVE-2026-42771.json": {
+      "captured_at": "2026-11-25T19:11:17.560078Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42771",
+      "original_sha256": "25246fe00823d97af6ac8064aba1347e424a775760e21812601e3c3996d5f7d9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:16.992110Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42771"
+    },
+    "cna/CVE-2026-42772.json": {
+      "captured_at": "2026-11-25T19:11:18.140930Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-42772",
+      "original_sha256": "3f47e3d4622dbd13be81d662b268ab5a6d6f3f7863c14b0e5e8a47c8ce46c347",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:17.560194Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-42772"
+    },
+    "cna/CVE-2026-45445.json": {
+      "captured_at": "2026-11-25T19:11:18.712318Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-45445",
+      "original_sha256": "be1faddd08abd49643e737d77146c46af87c267eb61ebf304ebab8c33978f3fd",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:18.141018Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45445"
+    },
+    "cna/CVE-2026-45446.json": {
+      "captured_at": "2026-11-25T19:11:19.298328Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-45446",
+      "original_sha256": "1cda374bb65fd41a62320bc013aeb874ae8a7243e45133d69c19945b66725366",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:18.712408Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45446"
+    },
+    "cna/CVE-2026-45447.json": {
+      "captured_at": "2026-11-25T19:11:20.022255Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-45447",
+      "original_sha256": "5256089181392431234457dc2b6563554d3422bd36cf6c16c497e6baae668c66",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:19.298514Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-45447"
+    },
+    "cna/CVE-2026-54872.json": {
+      "captured_at": "2026-11-25T19:11:20.605578Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-54872",
+      "original_sha256": "51848b3721f4ae6d664ed7b40761c8fa5532dd0b250f4c2d67261585002a939d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:20.022391Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54872"
+    },
+    "cna/CVE-2026-54873.json": {
+      "captured_at": "2026-11-25T19:11:21.183269Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-54873",
+      "original_sha256": "7110785dc3b27a2800b0ab978af29eecd430a57a19ed6ec4dbb98b09a9d4249b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:20.605673Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54873"
+    },
+    "cna/CVE-2026-54874.json": {
+      "captured_at": "2026-11-25T19:11:21.752493Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-54874",
+      "original_sha256": "020560091026a2ec920be9caec817420ff4be9edb210167c657683c95684d6ef",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:21.183393Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54874"
+    },
+    "cna/CVE-2026-54875.json": {
+      "captured_at": "2026-11-25T19:11:22.325834Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-54875",
+      "original_sha256": "9d0aa6a2ca95f5be69f732ee28c92ac9ed6d8406a6a1a15848e1285cfb98cc9e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:21.752611Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54875"
+    },
+    "cna/CVE-2026-54876.json": {
+      "captured_at": "2026-11-25T19:11:22.895733Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-54876",
+      "original_sha256": "9973fab3cc366381da594cb949e88569ab9cc9e01240a38af2095b78dee1148b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:22.325936Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-54876"
+    },
+    "cna/CVE-2026-56847.json": {
+      "captured_at": "2026-11-25T19:11:23.607431Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-56847",
+      "original_sha256": "b123062be0780fd6e42db9d7a58bc729893bf645b868b8259c5b9b4d215ed208",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:22.895825Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-56847"
+    },
+    "cna/CVE-2026-56850.json": {
+      "captured_at": "2026-11-25T19:11:24.236519Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-56850",
+      "original_sha256": "694f893289b4f500313e04a67b05f293e2f7e4389e4a426b9caff62a8d30d603",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:23.607550Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-56850"
+    },
+    "cna/CVE-2026-58043.json": {
+      "captured_at": "2026-11-25T19:11:24.803540Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-58043",
+      "original_sha256": "cdb53870e6c003e89c748484ca92c119b9dec216db2e83f478c696130eda7f74",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:24.236607Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-58043"
+    },
+    "cna/CVE-2026-58055.json": {
+      "captured_at": "2026-11-25T19:11:25.381841Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-58055",
+      "original_sha256": "65f18ee89ead7105495536f536d06a547fed2755b31bf66b572c8fa262412d8d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:24.803653Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-58055"
+    },
+    "cna/CVE-2026-63072.json": {
+      "captured_at": "2026-11-25T19:11:26.003245Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-63072",
+      "original_sha256": "ce14d52b1d9a41567e97f9f115260f55db59653357a313b3f6a265d07c5ac291",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:25.381954Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63072"
+    },
+    "cna/CVE-2026-63073.json": {
+      "captured_at": "2026-11-25T19:11:26.580907Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-63073",
+      "original_sha256": "0d9e6a0a232c77d464ab8405c5b0021316182ff2f0510227914a127c10217e59",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:26.003539Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63073"
+    },
+    "cna/CVE-2026-63074.json": {
+      "captured_at": "2026-11-25T19:11:27.223648Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-63074",
+      "original_sha256": "53b5aa496b1bcae4a10d5d6a5b2f8d9d15cbe19373353d1ea7563e7c9d16fed9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:26.581193Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63074"
+    },
+    "cna/CVE-2026-63075.json": {
+      "captured_at": "2026-11-25T19:11:27.796650Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-63075",
+      "original_sha256": "a0a0385d09c04b2274399e3238e2cd9d24c8a0dccef7293cd0718b6de4f395fd",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:27.223792Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63075"
+    },
+    "cna/CVE-2026-63076.json": {
+      "captured_at": "2026-11-25T19:11:28.372456Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-63076",
+      "original_sha256": "4992c59ff08694e008339a5dfbfa82879160520b26b5ffe88443109b3800f359",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:27.796794Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-63076"
+    },
+    "cna/CVE-2026-72897.json": {
+      "captured_at": "2026-11-25T19:11:28.944295Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-72897",
+      "original_sha256": "71fea16a5020d4202fda595579a2856dee6bdb600b550a31b9953a70bb801e45",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:28.372597Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-72897"
+    },
+    "cna/CVE-2026-7383.json": {
+      "captured_at": "2026-11-25T19:11:29.571484Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-7383",
+      "original_sha256": "a8050719862534f55907efa5a02db841d67d07d149bf8fc9dc759f74812e23f6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:28.944421Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-7383"
+    },
+    "cna/CVE-2026-75803.json": {
+      "captured_at": "2026-11-25T19:11:30.173761Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-75803",
+      "original_sha256": "a578298c26afe41be6d723855bf543d0f3219f1b62ac66e59e193e91160d6359",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:29.571579Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75803"
+    },
+    "cna/CVE-2026-75804.json": {
+      "captured_at": "2026-11-25T19:11:30.749485Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-75804",
+      "original_sha256": "baf6eb1afc504676a15c0fd52bc51586832ac135333bc4d951f70879d90bca23",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:30.173880Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75804"
+    },
+    "cna/CVE-2026-75805.json": {
+      "captured_at": "2026-11-25T19:11:31.338472Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-75805",
+      "original_sha256": "a2fb351b99ad3791ab051b03bc89a21d0d872ef3c0a2d7d61ce6cf75527d80c9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:30.749628Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75805"
+    },
+    "cna/CVE-2026-75806.json": {
+      "captured_at": "2026-11-25T19:11:31.907934Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-75806",
+      "original_sha256": "93f98c45cba78ce8f8bdd8dc43ae45b9e08b54b08d3c19e05434a8a177fd0601",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:31.338600Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-75806"
+    },
+    "cna/CVE-2026-77696.json": {
+      "captured_at": "2026-11-25T19:11:32.487867Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-77696",
+      "original_sha256": "faa4e5eebf3edc42cb22128f5c14d29dd0b6f9438657d619b9fd6d8e81462029",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:31.908086Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-77696"
+    },
+    "cna/CVE-2026-84782.json": {
+      "captured_at": "2026-11-25T19:11:33.069194Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-84782",
+      "original_sha256": "2ae060bacd620c0b8ed1c2e47cac884c1c51f0207fd1e7fdf0aaf4f309c0d84f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:32.488015Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84782"
+    },
+    "cna/CVE-2026-84783.json": {
+      "captured_at": "2026-11-25T19:11:33.654133Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-84783",
+      "original_sha256": "0c149e4fedde4912f0d28938f49727d318fff73f6e27334363b4821ad5c14da5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:33.069361Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84783"
+    },
+    "cna/CVE-2026-84784.json": {
+      "captured_at": "2026-11-25T19:11:34.229568Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-84784",
+      "original_sha256": "57d238db7f8e053e216b891a6b96382a24c8f80cb6339dfb97832e7ec1208044",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:33.654240Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-84784"
+    },
+    "cna/CVE-2026-85091.json": {
+      "captured_at": "2026-11-25T19:11:34.803022Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-85091",
+      "original_sha256": "775f89392e2264591bdacae71f99ab9c8b43c54ebcb9e01f9f2371cfb61af9c6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:34.229765Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-85091"
+    },
+    "cna/CVE-2026-9076.json": {
+      "captured_at": "2026-11-25T19:11:35.380531Z",
+      "cut": "full CVE 5 record",
+      "final_url": "https://cveawg.mitre.org/api/cve/CVE-2026-9076",
+      "original_sha256": "f81bf5589f798b5601982e36c88f93da764351e539f65dcf6e06e64dd2b662a5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:34.803110Z",
+      "url": "https://cveawg.mitre.org/api/cve/CVE-2026-9076"
+    },
+    "ghsa/GHSA-22vj-v4r3-878v.json": {
+      "captured_at": "2026-11-25T19:07:09.938520Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-22vj-v4r3-878v",
+      "original_sha256": "c32890f65bccd12b5e90ada5dcd1af7d91eb05e4ec7b34fbbb5d94ca3f9686e3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:09.458026Z",
+      "url": "https://api.github.com/advisories/GHSA-22vj-v4r3-878v"
+    },
+    "ghsa/GHSA-299c-jvhc-gxj8.json": {
+      "captured_at": "2026-11-25T19:07:11.218930Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-299c-jvhc-gxj8",
+      "original_sha256": "25e55ec926e695f3727bd61243feb45ef1c7985bbb01985fe7bfc36c4864025b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:10.738151Z",
+      "url": "https://api.github.com/advisories/GHSA-299c-jvhc-gxj8"
+    },
+    "ghsa/GHSA-2cj7-mg3x-9mhq.json": {
+      "captured_at": "2026-11-25T19:07:13.210743Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-2cj7-mg3x-9mhq",
+      "original_sha256": "9ae60e76338c08eea92f36bb884d1442b264b5d7a0e0c2787196c7429c86b54d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:12.730592Z",
+      "url": "https://api.github.com/advisories/GHSA-2cj7-mg3x-9mhq"
+    },
+    "ghsa/GHSA-2pj2-4hfp-vxp8.json": {
+      "captured_at": "2026-11-25T19:07:14.449307Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-2pj2-4hfp-vxp8",
+      "original_sha256": "106e4874bf1800c9d1233514a9b7c663de26c1d72a1e3e42038a3c386413dc37",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:13.965723Z",
+      "url": "https://api.github.com/advisories/GHSA-2pj2-4hfp-vxp8"
+    },
+    "ghsa/GHSA-2q27-mpm9-44m4.json": {
+      "captured_at": "2026-11-25T19:07:15.660736Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-2q27-mpm9-44m4",
+      "original_sha256": "5eaa3510e4f251c96ad0acc3abe523bdc0b59ff35166124c260e3f989a12287b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:15.257087Z",
+      "url": "https://api.github.com/advisories/GHSA-2q27-mpm9-44m4"
+    },
+    "ghsa/GHSA-326m-34v3-gv5p.json": {
+      "captured_at": "2026-11-25T19:07:16.819063Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-326m-34v3-gv5p",
+      "original_sha256": "2a2d6a8c3653fff63e04933c6647971f1723c22cf8c37998d9b5e78e9bba279b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:16.322372Z",
+      "url": "https://api.github.com/advisories/GHSA-326m-34v3-gv5p"
+    },
+    "ghsa/GHSA-38m8-39f8-gq75.json": {
+      "captured_at": "2026-11-25T19:07:17.997777Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-38m8-39f8-gq75",
+      "original_sha256": "a733344b38e9e23b8ec0723988aa765519ef6fa42412dabe716386f021186a2f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:17.511453Z",
+      "url": "https://api.github.com/advisories/GHSA-38m8-39f8-gq75"
+    },
+    "ghsa/GHSA-3c8f-qq7h-7qv6.json": {
+      "captured_at": "2026-11-25T19:07:19.121358Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3c8f-qq7h-7qv6",
+      "original_sha256": "1501b9dc84191e903ad2cce09ec9a0850adaa044eb123046a0055cf952b903d4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:18.666652Z",
+      "url": "https://api.github.com/advisories/GHSA-3c8f-qq7h-7qv6"
+    },
+    "ghsa/GHSA-3cxm-476w-ghm2.json": {
+      "captured_at": "2026-11-25T19:07:20.261772Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3cxm-476w-ghm2",
+      "original_sha256": "09fdc129923128bac11095ec71960e5610c385323c2909f5c92462271e208266",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:19.826196Z",
+      "url": "https://api.github.com/advisories/GHSA-3cxm-476w-ghm2"
+    },
+    "ghsa/GHSA-3j55-qf57-hqc2.json": {
+      "captured_at": "2026-11-25T19:07:21.556701Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3j55-qf57-hqc2",
+      "original_sha256": "230ad1306c1111222a883c54084c923b7942077486df5e771c74f959de48ac59",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:21.010446Z",
+      "url": "https://api.github.com/advisories/GHSA-3j55-qf57-hqc2"
+    },
+    "ghsa/GHSA-3p3x-vg38-6g9q.json": {
+      "captured_at": "2026-11-25T19:07:22.799805Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3p3x-vg38-6g9q",
+      "original_sha256": "0d56f7707496a6bed2304b71c2fc72dab8ab682231b7d0aaaa0b724cb4e6f200",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:22.276043Z",
+      "url": "https://api.github.com/advisories/GHSA-3p3x-vg38-6g9q"
+    },
+    "ghsa/GHSA-3r46-fh9h-qv77.json": {
+      "captured_at": "2026-11-25T19:07:24.009040Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3r46-fh9h-qv77",
+      "original_sha256": "bb779763cbd727b0faf0a7a86d791dbdef172bf15efb45d11b23e3b3a5bb61a4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:23.490487Z",
+      "url": "https://api.github.com/advisories/GHSA-3r46-fh9h-qv77"
+    },
+    "ghsa/GHSA-3vqq-45qg-2xf6.json": {
+      "captured_at": "2026-11-25T19:07:26.004828Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-3vqq-45qg-2xf6",
+      "original_sha256": "bdf3dbca2cffa9e072e736536726789481e6143f5b5aa62ce0877b4720290dc8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:25.495967Z",
+      "url": "https://api.github.com/advisories/GHSA-3vqq-45qg-2xf6"
+    },
+    "ghsa/GHSA-4fc7-mvrr-wv2c.json": {
+      "captured_at": "2026-11-25T19:07:27.870442Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4fc7-mvrr-wv2c",
+      "original_sha256": "b220bc020ffd7b4c2db0fcc6130ce3f9552e2ff466fce7837274b965ccb9f693",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:27.379701Z",
+      "url": "https://api.github.com/advisories/GHSA-4fc7-mvrr-wv2c"
+    },
+    "ghsa/GHSA-4fx9-95x6-pq4q.json": {
+      "captured_at": "2026-11-25T19:07:29.103195Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4fx9-95x6-pq4q",
+      "original_sha256": "629e203cf77c2248ba1ecc1339b8a7e5751f5ec5d8be1e04299875eab37f05f8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:28.580451Z",
+      "url": "https://api.github.com/advisories/GHSA-4fx9-95x6-pq4q"
+    },
+    "ghsa/GHSA-4h8f-fwpc-hwwf.json": {
+      "captured_at": "2026-11-25T19:07:30.365164Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4h8f-fwpc-hwwf",
+      "original_sha256": "849e47f484ba14f486793fd538fd5e009f63b9c91f41a961ba36bffc18bdf69f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:29.809104Z",
+      "url": "https://api.github.com/advisories/GHSA-4h8f-fwpc-hwwf"
+    },
+    "ghsa/GHSA-4jgc-cj59-f9mm.json": {
+      "captured_at": "2026-11-25T19:07:31.423717Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4jgc-cj59-f9mm",
+      "original_sha256": "8b808c54a94f1e7648c290a6184ae979135aa49d6c20b458ce15421f31cc4b89",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:31.037807Z",
+      "url": "https://api.github.com/advisories/GHSA-4jgc-cj59-f9mm"
+    },
+    "ghsa/GHSA-4qmx-59c6-fr6r.json": {
+      "captured_at": "2026-11-25T19:07:32.627437Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4qmx-59c6-fr6r",
+      "original_sha256": "a76963c1b5e20e88c7485751e08c4e074b3589babb6e6f36fd08eb6aa1b8de7d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:32.133594Z",
+      "url": "https://api.github.com/advisories/GHSA-4qmx-59c6-fr6r"
+    },
+    "ghsa/GHSA-4wp2-xw7p-2gfx.json": {
+      "captured_at": "2026-11-25T19:07:33.874995Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-4wp2-xw7p-2gfx",
+      "original_sha256": "a2299f2a80cb132958e0d8094db1497b2b16260ab614bc19a67fbffb6f5b0997",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:33.381756Z",
+      "url": "https://api.github.com/advisories/GHSA-4wp2-xw7p-2gfx"
+    },
+    "ghsa/GHSA-52xj-vx8w-46qj.json": {
+      "captured_at": "2026-11-25T19:07:35.084615Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-52xj-vx8w-46qj",
+      "original_sha256": "13211f435596ae27341bacc1f60973bda1da65e00f10e49622283d3a7867b5d7",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:34.570308Z",
+      "url": "https://api.github.com/advisories/GHSA-52xj-vx8w-46qj"
+    },
+    "ghsa/GHSA-53wr-cx66-4578.json": {
+      "captured_at": "2026-11-25T19:07:36.236071Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-53wr-cx66-4578",
+      "original_sha256": "d35e18fe3ad22e0fa8a995dfe6e8b1f1eb9a4eae573459260d330707b3eca3c6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:35.771585Z",
+      "url": "https://api.github.com/advisories/GHSA-53wr-cx66-4578"
+    },
+    "ghsa/GHSA-5888-36j9-c92p.json": {
+      "captured_at": "2026-11-25T19:07:37.418542Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5888-36j9-c92p",
+      "original_sha256": "4b99a18aaf32789055e59a4df37ecc49edb7808d57ee20fd7b97659a26082fe4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:36.900892Z",
+      "url": "https://api.github.com/advisories/GHSA-5888-36j9-c92p"
+    },
+    "ghsa/GHSA-58mv-qqmv-gqgv.json": {
+      "captured_at": "2026-11-25T19:07:38.628955Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-58mv-qqmv-gqgv",
+      "original_sha256": "f4c31a7e18f0be731e3ae70bb0589476c67aece10e886b60e92acbfc59f7d74e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:38.125581Z",
+      "url": "https://api.github.com/advisories/GHSA-58mv-qqmv-gqgv"
+    },
+    "ghsa/GHSA-5cfw-78wc-wvjq.json": {
+      "captured_at": "2026-11-25T19:07:39.864174Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5cfw-78wc-wvjq",
+      "original_sha256": "2368f91891d1f859c099f981b4ed527dffdaa963795c9e996cad67b8681504e6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:39.334158Z",
+      "url": "https://api.github.com/advisories/GHSA-5cfw-78wc-wvjq"
+    },
+    "ghsa/GHSA-5m8f-m8jv-3rp3.json": {
+      "captured_at": "2026-11-25T19:07:41.066692Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5m8f-m8jv-3rp3",
+      "original_sha256": "f4b56e6d663098160a6fe1a04efd82c73fb21c01d2fc229a4d0ae152b2008a54",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:40.631012Z",
+      "url": "https://api.github.com/advisories/GHSA-5m8f-m8jv-3rp3"
+    },
+    "ghsa/GHSA-5p85-47cf-3663.json": {
+      "captured_at": "2026-11-25T19:07:43.146788Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5p85-47cf-3663",
+      "original_sha256": "4d93a7a5e788e3c591d9c828c176532d17885cf46f6f3b754fdf7c77661314bf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:42.585664Z",
+      "url": "https://api.github.com/advisories/GHSA-5p85-47cf-3663"
+    },
+    "ghsa/GHSA-5pg7-f6xv-j6m4.json": {
+      "captured_at": "2026-11-25T19:07:44.653655Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5pg7-f6xv-j6m4",
+      "original_sha256": "0efda4c4f31ac9ebcc6f2278a51d8039740b8891ed814b34d78ba8f9c496f42c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:44.038594Z",
+      "url": "https://api.github.com/advisories/GHSA-5pg7-f6xv-j6m4"
+    },
+    "ghsa/GHSA-5r49-x3jp-qp9h.json": {
+      "captured_at": "2026-11-25T19:07:46.316557Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5r49-x3jp-qp9h",
+      "original_sha256": "4b807ddd99605f25932862ded6f944f60af4c64f9b26860c5ef493880af85ad8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:45.764591Z",
+      "url": "https://api.github.com/advisories/GHSA-5r49-x3jp-qp9h"
+    },
+    "ghsa/GHSA-5vvm-wqc8-r5m8.json": {
+      "captured_at": "2026-11-25T19:07:49.112247Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-5vvm-wqc8-r5m8",
+      "original_sha256": "af873ae69b41f3419b9ab6dfbb05dd3c6a3599107a55f7d30beac620ac40698a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:48.672897Z",
+      "url": "https://api.github.com/advisories/GHSA-5vvm-wqc8-r5m8"
+    },
+    "ghsa/GHSA-62wc-jj78-f4f6.json": {
+      "captured_at": "2026-11-25T19:07:50.230798Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-62wc-jj78-f4f6",
+      "original_sha256": "f6093b8f912d6f9f61dc046bf9159e71652748ae5b872296f6f53dfc16f0dde0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:49.839916Z",
+      "url": "https://api.github.com/advisories/GHSA-62wc-jj78-f4f6"
+    },
+    "ghsa/GHSA-6fmj-jmjq-qcmg.json": {
+      "captured_at": "2026-11-25T19:07:51.469308Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-6fmj-jmjq-qcmg",
+      "original_sha256": "255c9f54e7e6d930126df82652c6e7d1da058bb3a99585fb3df930b730996013",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:50.971082Z",
+      "url": "https://api.github.com/advisories/GHSA-6fmj-jmjq-qcmg"
+    },
+    "ghsa/GHSA-6m2h-7hrp-6jw8.json": {
+      "captured_at": "2026-11-25T19:07:52.875012Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-6m2h-7hrp-6jw8",
+      "original_sha256": "db7c23055a44379e92d69bc320968b7b54b743207523664f4935a74e22ebc9d8",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:52.369433Z",
+      "url": "https://api.github.com/advisories/GHSA-6m2h-7hrp-6jw8"
+    },
+    "ghsa/GHSA-6r7g-3mm3-fhw7.json": {
+      "captured_at": "2026-11-25T19:07:54.076172Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-6r7g-3mm3-fhw7",
+      "original_sha256": "5a5b5ca0498254ecc636dc85c2f5fa8af948d7378d5b82bdfeab942588bb1125",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:53.590765Z",
+      "url": "https://api.github.com/advisories/GHSA-6r7g-3mm3-fhw7"
+    },
+    "ghsa/GHSA-6vgq-8qjq-h578.json": {
+      "captured_at": "2026-11-25T19:07:55.277602Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-6vgq-8qjq-h578",
+      "original_sha256": "f2ff22c3f3d64c632e56535d66c25e6a313934b6cb5f2188894f3b553f3cdc7b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:54.751657Z",
+      "url": "https://api.github.com/advisories/GHSA-6vgq-8qjq-h578"
+    },
+    "ghsa/GHSA-6w84-hw79-7wgf.json": {
+      "captured_at": "2026-11-25T19:07:56.423142Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-6w84-hw79-7wgf",
+      "original_sha256": "bbb59fe4bc7524ec496453777189b5a5ac57f6b5662e6d529066a37f1f57ed3e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:55.961163Z",
+      "url": "https://api.github.com/advisories/GHSA-6w84-hw79-7wgf"
+    },
+    "ghsa/GHSA-7687-3v4j-49fr.json": {
+      "captured_at": "2026-11-25T19:07:57.654048Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7687-3v4j-49fr",
+      "original_sha256": "4a2b97478a84265c808976435e11d27a775999cb2a3c76a2d257b1fd6e563f31",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:57.163106Z",
+      "url": "https://api.github.com/advisories/GHSA-7687-3v4j-49fr"
+    },
+    "ghsa/GHSA-76r2-c3cg-f5r9.json": {
+      "captured_at": "2026-11-25T19:07:58.803566Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-76r2-c3cg-f5r9",
+      "original_sha256": "7eff212ee39d3ffef04d16445f422458810142c8a9afb12ad8fcf13d3a274dd3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:58.340246Z",
+      "url": "https://api.github.com/advisories/GHSA-76r2-c3cg-f5r9"
+    },
+    "ghsa/GHSA-777r-4cwx-g26v.json": {
+      "captured_at": "2026-11-25T19:08:00.086698Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-777r-4cwx-g26v",
+      "original_sha256": "f1cd396a7f10cd6d47ea1ca48c74f36fb9e725184705c24ddb31d26fb16c76fb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:59.538251Z",
+      "url": "https://api.github.com/advisories/GHSA-777r-4cwx-g26v"
+    },
+    "ghsa/GHSA-77f3-6546-6rj7.json": {
+      "captured_at": "2026-11-25T19:08:01.184992Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-77f3-6546-6rj7",
+      "original_sha256": "fb837e3e11f1bd109616a2e2d034e6c2ece39b8f9a3d2b975992bf47bd23b79d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:00.748077Z",
+      "url": "https://api.github.com/advisories/GHSA-77f3-6546-6rj7"
+    },
+    "ghsa/GHSA-78qr-24v5-7q73.json": {
+      "captured_at": "2026-11-25T19:08:02.379267Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-78qr-24v5-7q73",
+      "original_sha256": "a9debdf333894f0154b3bba681f507f2d324b95759d23487f1e8012e60f3f37c",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:01.884658Z",
+      "url": "https://api.github.com/advisories/GHSA-78qr-24v5-7q73"
+    },
+    "ghsa/GHSA-7h83-3rfm-3p3v.json": {
+      "captured_at": "2026-11-25T19:08:04.132014Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7h83-3rfm-3p3v",
+      "original_sha256": "e064fd55667123ab55d8c9f0ea863831566c647f767e8c3adfeace67ac6ec2e4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:03.669437Z",
+      "url": "https://api.github.com/advisories/GHSA-7h83-3rfm-3p3v"
+    },
+    "ghsa/GHSA-7m4m-pwhv-49c5.json": {
+      "captured_at": "2026-11-25T19:08:05.371695Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7m4m-pwhv-49c5",
+      "original_sha256": "b5d2d3bfccad8a21d40a032c44723b620ef16f5ce90227cebba9eaeabbd0001e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:04.870248Z",
+      "url": "https://api.github.com/advisories/GHSA-7m4m-pwhv-49c5"
+    },
+    "ghsa/GHSA-7phf-qpm5-q6p3.json": {
+      "captured_at": "2026-11-25T19:08:06.521995Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7phf-qpm5-q6p3",
+      "original_sha256": "0ba63d79c13d9389fac83110a06038f4593b80463bbcbd264ad68aed7f170818",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:06.059800Z",
+      "url": "https://api.github.com/advisories/GHSA-7phf-qpm5-q6p3"
+    },
+    "ghsa/GHSA-7pwv-g7hj-39pr.json": {
+      "captured_at": "2026-11-25T19:08:07.739538Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7pwv-g7hj-39pr",
+      "original_sha256": "c01b9d4e32912d007a18bb51e8d1ad0d6e94ca9ab8fa25d4d650c0b41c800a15",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:07.246881Z",
+      "url": "https://api.github.com/advisories/GHSA-7pwv-g7hj-39pr"
+    },
+    "ghsa/GHSA-7x88-9hgc-69gf.json": {
+      "captured_at": "2026-11-25T19:08:09.082184Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7x88-9hgc-69gf",
+      "original_sha256": "78ff53046bad630fee3d31c5767b9bd7ca7bdede3b0578b93130911ed90f201a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:08.461626Z",
+      "url": "https://api.github.com/advisories/GHSA-7x88-9hgc-69gf"
+    },
+    "ghsa/GHSA-7xhv-hcmf-4rfv.json": {
+      "captured_at": "2026-11-25T19:08:10.394640Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-7xhv-hcmf-4rfv",
+      "original_sha256": "76b18df4f36d33283da634c035d11a69bb78943cd9b4caee3e781ff216c3c514",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:09.769518Z",
+      "url": "https://api.github.com/advisories/GHSA-7xhv-hcmf-4rfv"
+    },
+    "ghsa/GHSA-826x-qg76-xqjx.json": {
+      "captured_at": "2026-11-25T19:08:11.596880Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-826x-qg76-xqjx",
+      "original_sha256": "37fabb74e33e494022098d8c77d8c9a0556cba65d2a4c1517ea5b26706cb1725",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:11.110827Z",
+      "url": "https://api.github.com/advisories/GHSA-826x-qg76-xqjx"
+    },
+    "ghsa/GHSA-85xr-ghj6-6m46.json": {
+      "captured_at": "2026-11-25T19:08:12.813068Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-85xr-ghj6-6m46",
+      "original_sha256": "0a184b4ec4f0e7f88bb1af8438576e3ac40a602d336e43d84c28ab7b02f5ef00",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:12.280023Z",
+      "url": "https://api.github.com/advisories/GHSA-85xr-ghj6-6m46"
+    },
+    "ghsa/GHSA-87qc-q3w7-7m8w.json": {
+      "captured_at": "2026-11-25T19:08:14.137948Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-87qc-q3w7-7m8w",
+      "original_sha256": "07cd5eab7edc2343d2ebdda6466b1201d854177d949c2fc134275d56b35cba87",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:13.499637Z",
+      "url": "https://api.github.com/advisories/GHSA-87qc-q3w7-7m8w"
+    },
+    "ghsa/GHSA-8jgr-5cgv-g667.json": {
+      "captured_at": "2026-11-25T19:08:15.285457Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-8jgr-5cgv-g667",
+      "original_sha256": "b8d98098ada8cec2cd15dc7cd737405494cbcffae647171e9211dfe124fe4feb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:14.823281Z",
+      "url": "https://api.github.com/advisories/GHSA-8jgr-5cgv-g667"
+    },
+    "ghsa/GHSA-8jj8-6qjx-8659.json": {
+      "captured_at": "2026-11-25T19:08:16.452299Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-8jj8-6qjx-8659",
+      "original_sha256": "a593c523bdd392f11184fbbf223b20b61058a8ad0035217154e13b7f63588e9a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:16.007852Z",
+      "url": "https://api.github.com/advisories/GHSA-8jj8-6qjx-8659"
+    },
+    "ghsa/GHSA-97g4-hhwh-c697.json": {
+      "captured_at": "2026-11-25T19:08:18.289851Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-97g4-hhwh-c697",
+      "original_sha256": "d273368b5aa64e4a5b35c04987612b24126ff49a9561f1b289679ad68b0c3608",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:17.776887Z",
+      "url": "https://api.github.com/advisories/GHSA-97g4-hhwh-c697"
+    },
+    "ghsa/GHSA-9jwr-p39p-hwg2.json": {
+      "captured_at": "2026-11-25T19:08:19.468911Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-9jwr-p39p-hwg2",
+      "original_sha256": "be60159f1984a40af4cd667fdea9137086cbf0dd80205ededd7569b86aa19da5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:18.978468Z",
+      "url": "https://api.github.com/advisories/GHSA-9jwr-p39p-hwg2"
+    },
+    "ghsa/GHSA-9mrx-mqmg-gwj9.json": {
+      "captured_at": "2026-11-25T19:08:20.600185Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-9mrx-mqmg-gwj9",
+      "original_sha256": "6157407c306d2b403be9218d3a87cb2afada9e4433ed85af768079869bf2b095",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:20.157434Z",
+      "url": "https://api.github.com/advisories/GHSA-9mrx-mqmg-gwj9"
+    },
+    "ghsa/GHSA-9qr7-mmm2-9f2r.json": {
+      "captured_at": "2026-11-25T19:08:21.845206Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-9qr7-mmm2-9f2r",
+      "original_sha256": "7ef7c0dd0287012770990e345255f0cb513951b9e934b3907c98e4595a351a81",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:21.342600Z",
+      "url": "https://api.github.com/advisories/GHSA-9qr7-mmm2-9f2r"
+    },
+    "ghsa/GHSA-9x89-v382-mjh7.json": {
+      "captured_at": "2026-11-25T19:08:24.307661Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-9x89-v382-mjh7",
+      "original_sha256": "1057d10b30691c880ac2454f0871201abc001bc7d4e45014baa5197cc479c9ac",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:23.884084Z",
+      "url": "https://api.github.com/advisories/GHSA-9x89-v382-mjh7"
+    },
+    "ghsa/GHSA-9xvm-xmw3-2hm2.json": {
+      "captured_at": "2026-11-25T19:08:25.680063Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-9xvm-xmw3-2hm2",
+      "original_sha256": "5c50763b5c59762f9319317f03584714b776f112ac4cd7defd30c610f9e25a65",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:25.021611Z",
+      "url": "https://api.github.com/advisories/GHSA-9xvm-xmw3-2hm2"
+    },
+    "ghsa/GHSA-c945-cqj5-wfv6.json": {
+      "captured_at": "2026-11-25T19:08:26.890184Z",
+      "cut": "full record",
+      "final_url": "https://api.github.com/advisories/GHSA-c945-cqj5-wfv6",
+      "original_sha256": "c524144c55c8cb7be57546a138690c4e2635bc86249910bf65c1696a8835e3fb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:26.387755Z",
+      "url": "https://api.github.com/advisories/GHSA-c945-cqj5-wfv6"
+    },
+    "ghsa/GHSA-cfmr-vrgj-vqwv.json": {
+      "captured_at": "2026-11-25T19:08:29.654388Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "da8f2e5ee3715f8e9378d38edf814a84205071e98debbccbb65f2ddf30bed4f5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:29.654388Z",
+      "url": "https://api.github.com/advisories/GHSA-cfmr-vrgj-vqwv"
+    },
+    "ghsa/GHSA-cfr8-f5q7-84wq.json": {
+      "captured_at": "2026-11-25T19:08:30.954229Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "cb9139e083f534f63c9cae7488d0d5ed768d6ba7e90eb197690273d3bb86b8f3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:30.954229Z",
+      "url": "https://api.github.com/advisories/GHSA-cfr8-f5q7-84wq"
+    },
+    "ghsa/GHSA-ch4x-f5c4-36gv.json": {
+      "captured_at": "2026-11-25T19:08:32.223908Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "6a7b584cef7c9d601172db088999a98d2875320acc436945147e41d3ad26e5f4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:32.223908Z",
+      "url": "https://api.github.com/advisories/GHSA-ch4x-f5c4-36gv"
+    },
+    "ghsa/GHSA-cj75-r57j-r5v8.json": {
+      "captured_at": "2026-11-25T19:08:33.520974Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "3c4679a57635d422954484ab3e0ba7a95c6598b31700412a41ec707fed291262",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:33.520974Z",
+      "url": "https://api.github.com/advisories/GHSA-cj75-r57j-r5v8"
+    },
+    "ghsa/GHSA-cwc7-c9hg-jq89.json": {
+      "captured_at": "2026-11-25T19:08:34.818104Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "2fae36c6d720cff398ff1ce67c8f5c883c659ad1082756cdd0b2db30647533cd",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:34.818104Z",
+      "url": "https://api.github.com/advisories/GHSA-cwc7-c9hg-jq89"
+    },
+    "ghsa/GHSA-f5vx-f6jp-89j6.json": {
+      "captured_at": "2026-11-25T19:08:36.101072Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "530ab66b2bdcefbd8bd64da191b8514e44635299ddd58702d37a04d49d580e48",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:36.101072Z",
+      "url": "https://api.github.com/advisories/GHSA-f5vx-f6jp-89j6"
+    },
+    "ghsa/GHSA-f684-cpcq-j565.json": {
+      "captured_at": "2026-11-25T19:08:37.449122Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "522051d0cff849f891b93bb467f64f31b2044a8ce5fa07c028f95ae35ae86f3b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:37.449122Z",
+      "url": "https://api.github.com/advisories/GHSA-f684-cpcq-j565"
+    },
+    "ghsa/GHSA-f9v2-4w9p-2cwc.json": {
+      "captured_at": "2026-11-25T19:08:38.753255Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "2cec660c5f43d5349ed6054d39d27a0afae7405d53dfa23f9ad88e57c439e474",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:38.753255Z",
+      "url": "https://api.github.com/advisories/GHSA-f9v2-4w9p-2cwc"
+    },
+    "ghsa/GHSA-fgpp-q3px-3xhc.json": {
+      "captured_at": "2026-11-25T19:08:40.147176Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "4246f50546cb2031783b9fdbdf935f60255cec428ccd6baaeaddc68d1e3972ef",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:40.147176Z",
+      "url": "https://api.github.com/advisories/GHSA-fgpp-q3px-3xhc"
+    },
+    "ghsa/GHSA-g5fp-32jq-cfw2.json": {
+      "captured_at": "2026-11-25T19:08:41.513186Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "b794d7f82944d71b6be912a8252d2a0ce010887148bcb56e3bef0d8fb630cd17",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:41.513186Z",
+      "url": "https://api.github.com/advisories/GHSA-g5fp-32jq-cfw2"
+    },
+    "ghsa/GHSA-g78j-46j5-97cr.json": {
+      "captured_at": "2026-11-25T19:08:42.847636Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "8707b7905c1476c7ee29e96d863ebfea024ffc3fb7c531939cac34a28672912f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:42.847636Z",
+      "url": "https://api.github.com/advisories/GHSA-g78j-46j5-97cr"
+    },
+    "ghsa/GHSA-ggxc-26fx-987r.json": {
+      "captured_at": "2026-11-25T19:08:44.275926Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "37e98a638b43950e43542977315aad7d1c069a919bd722a0de76610b3406b744",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:44.275926Z",
+      "url": "https://api.github.com/advisories/GHSA-ggxc-26fx-987r"
+    },
+    "ghsa/GHSA-gjmh-wx93-r4pw.json": {
+      "captured_at": "2026-11-25T19:08:45.755314Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "96b18a068467abd08dd8b46c9e86e4dbf7cb671593eb0bd861997f263dbe8422",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:45.755314Z",
+      "url": "https://api.github.com/advisories/GHSA-gjmh-wx93-r4pw"
+    },
+    "ghsa/GHSA-gpg3-m652-f2vc.json": {
+      "captured_at": "2026-11-25T19:08:47.041615Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "a5cd1d67696718cedc39d5898531b0ed4e4cc2076c74898fd75951f82aee62da",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:47.041615Z",
+      "url": "https://api.github.com/advisories/GHSA-gpg3-m652-f2vc"
+    },
+    "ghsa/GHSA-gqxg-9vfr-p9cg.json": {
+      "captured_at": "2026-11-25T19:08:48.344366Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "971d34be978dca698e7d51fa57b7ec4e86f5cb679ff79c4028ebde9737c0ad2d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:48.344366Z",
+      "url": "https://api.github.com/advisories/GHSA-gqxg-9vfr-p9cg"
+    },
+    "ghsa/GHSA-gxhg-7jx8-m22j.json": {
+      "captured_at": "2026-11-25T19:08:49.634769Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "ad12b45f6e31c0bfd7f270bfe6c74d69f97a9d0010ca108177d9e2317eac6606",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:49.634769Z",
+      "url": "https://api.github.com/advisories/GHSA-gxhg-7jx8-m22j"
+    },
+    "ghsa/GHSA-h2cc-wx97-xp8v.json": {
+      "captured_at": "2026-11-25T19:08:51.024213Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "98d67622e475fffec02dd0e5e76243944d25bee0ffa66105a281303de28c0386",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:51.024213Z",
+      "url": "https://api.github.com/advisories/GHSA-h2cc-wx97-xp8v"
+    },
+    "ghsa/GHSA-h858-mf2m-8jf4.json": {
+      "captured_at": "2026-11-25T19:08:52.327928Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "c47238efbebcd75a4222780f9551dd449276b04c39a8165bd524303bfb09a57a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:52.327928Z",
+      "url": "https://api.github.com/advisories/GHSA-h858-mf2m-8jf4"
+    },
+    "ghsa/GHSA-hpc7-gcqm-58fv.json": {
+      "captured_at": "2026-11-25T19:08:54.246008Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "0d88f382c13273e7c3e2adedf3fc7caa779abae7fd48630f3a71e2bd4257ea12",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:54.246008Z",
+      "url": "https://api.github.com/advisories/GHSA-hpc7-gcqm-58fv"
+    },
+    "ghsa/GHSA-hpqg-7fjp-436p.json": {
+      "captured_at": "2026-11-25T19:08:55.581089Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "0233ea152dab5560ef562f753accc7b9f90739927f67156c5f97865f00f944a3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:55.581089Z",
+      "url": "https://api.github.com/advisories/GHSA-hpqg-7fjp-436p"
+    },
+    "ghsa/GHSA-hvc4-mjv4-5mw6.json": {
+      "captured_at": "2026-11-25T19:08:56.901142Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "833877555e5c69d17ee8ad21f6d7cc477636ef36eed6a4894b3d6b8a540dcebe",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:56.901142Z",
+      "url": "https://api.github.com/advisories/GHSA-hvc4-mjv4-5mw6"
+    },
+    "ghsa/GHSA-hw7r-7v27-7388.json": {
+      "captured_at": "2026-11-25T19:08:58.271045Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "cf0adfa79f3beb7bc3da03cd12845e74a659fbfb73915d88d653effdb134737f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:58.271045Z",
+      "url": "https://api.github.com/advisories/GHSA-hw7r-7v27-7388"
+    },
+    "ghsa/GHSA-j79m-9jxq-788r.json": {
+      "captured_at": "2026-11-25T19:08:59.731156Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "a6c78c743ab7ab4301d2430666e0536ef39d45e49c0b5e645b45943afe4d5e43",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:59.731156Z",
+      "url": "https://api.github.com/advisories/GHSA-j79m-9jxq-788r"
+    },
+    "ghsa/GHSA-jj44-m59q-wmrj.json": {
+      "captured_at": "2026-11-25T19:09:01.733102Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "56d6c2033d4edece1d4821c4f3dcbca4f1342f15538503c0043f44776e342b91",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:01.733102Z",
+      "url": "https://api.github.com/advisories/GHSA-jj44-m59q-wmrj"
+    },
+    "ghsa/GHSA-pghh-9966-75r7.json": {
+      "captured_at": "2026-11-25T19:09:04.294337Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "2749af878746d1fd1a82467b7da43f415d690105f8b242290f6896c5fb575d29",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:04.294337Z",
+      "url": "https://api.github.com/advisories/GHSA-pghh-9966-75r7"
+    },
+    "ghsa/GHSA-pm9v-wcw9-xgpv.json": {
+      "captured_at": "2026-11-25T19:09:05.674690Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "e300bea0cd20ec81204bf67fc5e7aa7c884b173132404c494159626b465bc313",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:05.674690Z",
+      "url": "https://api.github.com/advisories/GHSA-pm9v-wcw9-xgpv"
+    },
+    "ghsa/GHSA-pxvj-4wx4-gv6w.json": {
+      "captured_at": "2026-11-25T19:09:06.918115Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "69313a6cf7c20b5d15e2a2440fae357d5acb0478c43d21f2f460a64001760492",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:06.918115Z",
+      "url": "https://api.github.com/advisories/GHSA-pxvj-4wx4-gv6w"
+    },
+    "ghsa/GHSA-q457-vx59-3fqg.json": {
+      "captured_at": "2026-11-25T19:09:08.274477Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "baca7fece6d5e046e4f0594f872a297196dc998d73bdf5507833f00917802443",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:08.274477Z",
+      "url": "https://api.github.com/advisories/GHSA-q457-vx59-3fqg"
+    },
+    "ghsa/GHSA-q4gq-r6f8-q6q9.json": {
+      "captured_at": "2026-11-25T19:09:09.606001Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "342adc640afe630b3c7ac884cbfcaa8bd7b0c77401977c164a5ee1f471f02622",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:09.606001Z",
+      "url": "https://api.github.com/advisories/GHSA-q4gq-r6f8-q6q9"
+    },
+    "ghsa/GHSA-q764-r57m-9wp9.json": {
+      "captured_at": "2026-11-25T19:09:10.898336Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "9d4f5301960a360f7f69c2e91bac9885c04cbff72f9b1acd2d4fc782e7bea28b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:10.898336Z",
+      "url": "https://api.github.com/advisories/GHSA-q764-r57m-9wp9"
+    },
+    "ghsa/GHSA-q98x-73c3-57gj.json": {
+      "captured_at": "2026-11-25T19:09:13.121857Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "82f0c685dfa65cd3f8efb72bf6c92c6dc28ea76a063ed552b4ec9c19e0a138d9",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:13.121857Z",
+      "url": "https://api.github.com/advisories/GHSA-q98x-73c3-57gj"
+    },
+    "ghsa/GHSA-qrq2-c54w-wgqm.json": {
+      "captured_at": "2026-11-25T19:09:15.174216Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "307080d55dab631ce1607f08293a9c4bc0142ba7609162a7b8e156e06f373f09",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:15.174216Z",
+      "url": "https://api.github.com/advisories/GHSA-qrq2-c54w-wgqm"
+    },
+    "ghsa/GHSA-r3hf-pf7x-wgqg.json": {
+      "captured_at": "2026-11-25T19:09:16.498735Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "c44b467f97a280add842aa5b9fa94abb15061fd8ce98e36cd612856776f8fc7f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:16.498735Z",
+      "url": "https://api.github.com/advisories/GHSA-r3hf-pf7x-wgqg"
+    },
+    "ghsa/GHSA-r9fv-h47r-823f.json": {
+      "captured_at": "2026-11-25T19:09:18.528065Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "74cccf30d7604d30c0c666c0d41f9ef5a1deec6a7d53f8eb78dcc0cc6abaabbc",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:18.528065Z",
+      "url": "https://api.github.com/advisories/GHSA-r9fv-h47r-823f"
+    },
+    "ghsa/GHSA-r9hf-rxjm-gv2f.json": {
+      "captured_at": "2026-11-25T19:09:19.805493Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "7ab65d49b6fdd2d68b98767a80a11b45e77d22e6490cd0b696dfc1895a627b45",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:19.805493Z",
+      "url": "https://api.github.com/advisories/GHSA-r9hf-rxjm-gv2f"
+    },
+    "ghsa/GHSA-rhx3-fg8p-f9m4.json": {
+      "captured_at": "2026-11-25T19:09:21.179265Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "4438e540967ffa8ff176f63ed102fb42878c436829dcdfcd168dd3fc7634dc75",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:21.179265Z",
+      "url": "https://api.github.com/advisories/GHSA-rhx3-fg8p-f9m4"
+    },
+    "ghsa/GHSA-rj8q-prqp-jwfg.json": {
+      "captured_at": "2026-11-25T19:09:22.491118Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "e8f5caede9db064b0628d28c31b2d3251750d6a57ed4261101fcce920bea97bc",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:22.491118Z",
+      "url": "https://api.github.com/advisories/GHSA-rj8q-prqp-jwfg"
+    },
+    "ghsa/GHSA-rpg5-467j-c25q.json": {
+      "captured_at": "2026-11-25T19:09:23.782866Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "158a32e68de071ec8b9945e7981a236a31c9e0685b9732ae58b44b8522adedd7",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:23.782866Z",
+      "url": "https://api.github.com/advisories/GHSA-rpg5-467j-c25q"
+    },
+    "ghsa/GHSA-rpj2-p5pj-r33v.json": {
+      "captured_at": "2026-11-25T19:09:25.221062Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "99d59311f31f67fa31a7e5d3fcf51c310e9a96c297e83d543074566b33cdca0a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:25.221062Z",
+      "url": "https://api.github.com/advisories/GHSA-rpj2-p5pj-r33v"
+    },
+    "ghsa/GHSA-rv5h-5m9v-ccwc.json": {
+      "captured_at": "2026-11-25T19:09:26.810218Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "569ca8c3ce5e089440110e868be976f8b5754d3fdc8f573ff4618b3392c36329",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:26.810218Z",
+      "url": "https://api.github.com/advisories/GHSA-rv5h-5m9v-ccwc"
+    },
+    "ghsa/GHSA-v2vr-926q-29fr.json": {
+      "captured_at": "2026-11-25T19:09:28.183371Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "47fd62b96f94b20ae1aebdd2394ef3da86ee45aa49f648ec146a5855e91cd91f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:28.183371Z",
+      "url": "https://api.github.com/advisories/GHSA-v2vr-926q-29fr"
+    },
+    "ghsa/GHSA-v446-xwfm-x7mr.json": {
+      "captured_at": "2026-11-25T19:09:29.499765Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "c81d810a5e442dcce2287a881c7e1eb728a1a80be7233645720048bac96fefe6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:29.499765Z",
+      "url": "https://api.github.com/advisories/GHSA-v446-xwfm-x7mr"
+    },
+    "ghsa/GHSA-v8qh-5c5w-48pp.json": {
+      "captured_at": "2026-11-25T19:09:31.532646Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "a5e5f7af262c71c65be2a30bca8af9fa2f292bc51c084cc5578b4a9c5586d8ae",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:31.532646Z",
+      "url": "https://api.github.com/advisories/GHSA-v8qh-5c5w-48pp"
+    },
+    "ghsa/GHSA-vc8w-w49c-4jgj.json": {
+      "captured_at": "2026-11-25T19:09:32.899196Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "0afad8cb136c22948392b3e77ee4344fb562f3590d87b346e7cb63302650cf30",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:32.899196Z",
+      "url": "https://api.github.com/advisories/GHSA-vc8w-w49c-4jgj"
+    },
+    "ghsa/GHSA-vgxx-5xj5-q97x.json": {
+      "captured_at": "2026-11-25T19:09:34.280230Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "df9d70ce9241a071e72533a3b5ee3a47bb0ce932e5c8530fe4b147b3953f7289",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:34.280230Z",
+      "url": "https://api.github.com/advisories/GHSA-vgxx-5xj5-q97x"
+    },
+    "ghsa/GHSA-vm8w-j6fw-jc7r.json": {
+      "captured_at": "2026-11-25T19:09:35.542991Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "fbae37687be1fb48a5f9dea268e56d0b3902f737bd7bc29cd3a24e2c82d733a0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:35.542991Z",
+      "url": "https://api.github.com/advisories/GHSA-vm8w-j6fw-jc7r"
+    },
+    "ghsa/GHSA-vr27-9w4v-hjw2.json": {
+      "captured_at": "2026-11-25T19:09:36.835580Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "19eb2f029ddc75e321fb7e31708191e04e4c97df7c99e0e2c61e70929b0362ea",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:36.835580Z",
+      "url": "https://api.github.com/advisories/GHSA-vr27-9w4v-hjw2"
+    },
+    "ghsa/GHSA-w2pg-hw7v-f7m9.json": {
+      "captured_at": "2026-11-25T19:09:40.134740Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "9075ab1ba4e91437d5091c66e8cb8ca0adf1fa8ef8a4e5123aa528b2d2a491b5",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:40.134740Z",
+      "url": "https://api.github.com/advisories/GHSA-w2pg-hw7v-f7m9"
+    },
+    "ghsa/GHSA-w2w6-xp88-5cvw.json": {
+      "captured_at": "2026-11-25T19:09:41.394591Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "052a7a76d57d86c1d991e6049ddaeec88385ef0e8717350a35ede971856a0bbb",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:41.394591Z",
+      "url": "https://api.github.com/advisories/GHSA-w2w6-xp88-5cvw"
+    },
+    "ghsa/GHSA-w3gx-6c8w-v66f.json": {
+      "captured_at": "2026-11-25T19:09:42.745813Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "709ecf16aef26768fa280957fe79f953d8e33c95e7026561a014bb99cbda0fbf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:42.745813Z",
+      "url": "https://api.github.com/advisories/GHSA-w3gx-6c8w-v66f"
+    },
+    "ghsa/GHSA-w42r-ph9f-9x66.json": {
+      "captured_at": "2026-11-25T19:09:44.102035Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "b61775f019fb0d7b087dd32106491f93aaf08e43a75e0f14d56c4c9d67ecf4ab",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:44.102035Z",
+      "url": "https://api.github.com/advisories/GHSA-w42r-ph9f-9x66"
+    },
+    "ghsa/GHSA-w63p-v5c6-3pmw.json": {
+      "captured_at": "2026-11-25T19:09:45.406500Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "18e214ab3951854ffcc5825acb5118f95b81105cb809631e22aa5cc6347b277e",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:45.406500Z",
+      "url": "https://api.github.com/advisories/GHSA-w63p-v5c6-3pmw"
+    },
+    "ghsa/GHSA-w853-v86g-gv7j.json": {
+      "captured_at": "2026-11-25T19:09:47.366917Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "e5398e98eddbc6da48c0f9dd3b9781e808b9094c322c2dfbaaf599d2c839727f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:47.366917Z",
+      "url": "https://api.github.com/advisories/GHSA-w853-v86g-gv7j"
+    },
+    "ghsa/GHSA-w9rv-xc8m-cmqp.json": {
+      "captured_at": "2026-11-25T19:09:48.781887Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "c43aa76231788f52d2a00ce4765387edaf6827567f2dd70fa96673af9b9468d4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:48.781887Z",
+      "url": "https://api.github.com/advisories/GHSA-w9rv-xc8m-cmqp"
+    },
+    "ghsa/GHSA-wj64-gh9j-xm82.json": {
+      "captured_at": "2026-11-25T19:09:50.149171Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "5670743f000332342630157ce93b9d4c2bbf76bb49dc8e573fd2923724e8847a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:50.149171Z",
+      "url": "https://api.github.com/advisories/GHSA-wj64-gh9j-xm82"
+    },
+    "ghsa/GHSA-wp5f-6q39-q2f4.json": {
+      "captured_at": "2026-11-25T19:09:51.479930Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "67dd1e5d6d5af31b76058bcd35bfbafa21d32848b9fdb010318b07bdb2a5e7f0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:51.479930Z",
+      "url": "https://api.github.com/advisories/GHSA-wp5f-6q39-q2f4"
+    },
+    "ghsa/GHSA-wv7p-rjf3-9fr5.json": {
+      "captured_at": "2026-11-25T19:09:52.806742Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "6922c3ee4e0da1b6faf1de825782a3ba086420e04090fc9553454fb9cf620385",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:52.806742Z",
+      "url": "https://api.github.com/advisories/GHSA-wv7p-rjf3-9fr5"
+    },
+    "ghsa/GHSA-wvhq-3h88-rf6g.json": {
+      "captured_at": "2026-11-25T19:09:54.173870Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "db0da9fc86dab33133b1344d597d5f0428022de7a800a1447d2f5d33c7fbfb42",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:54.173870Z",
+      "url": "https://api.github.com/advisories/GHSA-wvhq-3h88-rf6g"
+    },
+    "ghsa/GHSA-x77r-97gw-wh89.json": {
+      "captured_at": "2026-11-25T19:09:56.168281Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "c74a08b723f99870645ebcfe437cce6b6deec32a51800f33811942dc5d7ef00b",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:56.168281Z",
+      "url": "https://api.github.com/advisories/GHSA-x77r-97gw-wh89"
+    },
+    "ghsa/GHSA-x8gv-f6w5-h79g.json": {
+      "captured_at": "2026-11-25T19:09:57.494827Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "00e99aee0fdc696fd89fdacc245a7a565c370448aa3ab1cda4fb3973787e5a87",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:57.494827Z",
+      "url": "https://api.github.com/advisories/GHSA-x8gv-f6w5-h79g"
+    },
+    "ghsa/GHSA-xrr7-82jr-v58x.json": {
+      "captured_at": "2026-11-25T19:09:58.796119Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "314e3fa50970f5ca25547eea6b5f1761b80c59af7a615ed2973bb7441e27d1ed",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:58.796119Z",
+      "url": "https://api.github.com/advisories/GHSA-xrr7-82jr-v58x"
+    },
+    "ghsa/GHSA-xv6w-gxj8-v943.json": {
+      "captured_at": "2026-11-25T19:10:00.126716Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "3e6b83723047ca208deea90016900723efe3b847da0def19a678797dc85d2a89",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:00.126716Z",
+      "url": "https://api.github.com/advisories/GHSA-xv6w-gxj8-v943"
+    },
+    "ghsa/GHSA-xw78-pcr6-wrg8.json": {
+      "captured_at": "2026-11-25T19:10:01.434223Z",
+      "cut": "full record",
+      "declared_copy": "gh api (authenticated, read-only)",
+      "final_url": null,
+      "original_sha256": "5a49ce5ca0030e072ecca2874d12a8e20a556f4518750759d153afca293a223a",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:01.434223Z",
+      "url": "https://api.github.com/advisories/GHSA-xw78-pcr6-wrg8"
+    },
+    "node-v22.23.5/deps/v8/third_party/zlib/crc32.c": {
+      "captured_at": "2026-11-25T19:11:38.166060Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/crc32.c",
+      "original_sha256": "962c691f905bda5cf91a2d04e400fa211dac6835fdd169d190f01a987efd6cd3",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:37.826838Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/crc32.c"
+    },
+    "node-v22.23.5/deps/v8/third_party/zlib/gzwrite.c": {
+      "captured_at": "2026-11-25T19:11:37.826744Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/gzwrite.c",
+      "original_sha256": "469b1e58932ea11bdda2a153f6655f7b3c13254240fae157181b49ed1bc93b47",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:37.540631Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/gzwrite.c"
+    },
+    "node-v22.23.5/deps/v8/third_party/zlib/zlib.h": {
+      "captured_at": "2026-11-25T19:11:37.260103Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/zlib.h",
+      "original_sha256": "d6e12754edb0c019107c7560902c741eab10c15ced7e5f249e642b82c007c0bf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:36.949865Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/v8/third_party/zlib/zlib.h"
+    },
+    "node-v22.23.5/deps/zlib/BUILD.gn": {
+      "captured_at": "2026-11-25T19:11:36.407479Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/BUILD.gn",
+      "original_sha256": "e40d08770ba695a47a7ebb5fabf7574716453ddfdd4d6185b88491a8b7f35dd0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:36.156749Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/BUILD.gn"
+    },
+    "node-v22.23.5/deps/zlib/crc32.c": {
+      "captured_at": "2026-11-25T19:11:36.949682Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/crc32.c",
+      "original_sha256": "95d5b6dcb855ef71d84688c16c3238ae7d2a37f01c1c5a842907d707da9a846f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:36.663347Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/crc32.c"
+    },
+    "node-v22.23.5/deps/zlib/gzwrite.c": {
+      "captured_at": "2026-11-25T19:11:36.663223Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/gzwrite.c",
+      "original_sha256": "469b1e58932ea11bdda2a153f6655f7b3c13254240fae157181b49ed1bc93b47",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:36.407579Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/gzwrite.c"
+    },
+    "node-v22.23.5/deps/zlib/zlib.gyp": {
+      "captured_at": "2026-11-25T19:11:36.156637Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/zlib.gyp",
+      "original_sha256": "d57e1daed966e3fb4094b7d7b24012d1afa14472059965dbeb6e52e590abde5f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:35.920020Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/zlib.gyp"
+    },
+    "node-v22.23.5/deps/zlib/zlib.h": {
+      "captured_at": "2026-11-25T19:11:35.919909Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/zlib.h",
+      "original_sha256": "71e0dcf4cacb6b1674550a3d9407344746d27cdce739e6e25189d0b620b005ed",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:35.652429Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/deps/zlib/zlib.h"
+    },
+    "node-v22.23.5/tools/v8_gypfiles/GN-scraper.py": {
+      "captured_at": "2026-11-25T19:11:38.444652Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/tools/v8_gypfiles/GN-scraper.py",
+      "original_sha256": "8fd482b9c3cfdcf9cf2891c1765eeae01bc8d421a1e7d6e494b4266c004e0752",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:38.166203Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/tools/v8_gypfiles/GN-scraper.py"
+    },
+    "node-v22.23.5/tools/v8_gypfiles/v8.gyp": {
+      "captured_at": "2026-11-25T19:11:37.540539Z",
+      "cut": "full file",
+      "final_url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/tools/v8_gypfiles/v8.gyp",
+      "original_sha256": "6a6ec4bccac3420879d60f8c979eca1dc0ecf188d534beb977102499c26a13e6",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:37.260237Z",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v22.23.5/tools/v8_gypfiles/v8.gyp"
+    },
+    "nodejs/security-wg-core.json": {
+      "captured_at": "2026-11-25T19:11:35.652234Z",
+      "cut": "the entries that name a CVE of the closure",
+      "final_url": "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json",
+      "original_sha256": "f828e1488a638b970e88cc3e9993d34a8fb1fc02bd5e160b8ced2df99016d217",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:35.381143Z",
+      "url": "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json"
+    },
+    "osv/GHSA-29xx-hcv2-c4cp.json": {
+      "captured_at": "2026-11-25T19:07:12.019692Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-29xx-hcv2-c4cp",
+      "original_sha256": "6ca39ead01066cfdf3810c62a7ca2919bb2fd10d8da24742f093a06e670e959d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:11.218983Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-29xx-hcv2-c4cp"
+    },
+    "osv/GHSA-4f63-89w9-3jjv.json": {
+      "captured_at": "2026-11-25T19:07:26.699903Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-4f63-89w9-3jjv",
+      "original_sha256": "21699b9ed68a89db9ce4628f7389a4ad030dd10643227da6f6f545b8528dbf5d",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:26.004911Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-4f63-89w9-3jjv"
+    },
+    "osv/GHSA-5v8v-66v8-mwm7.json": {
+      "captured_at": "2026-11-25T19:07:47.980846Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-5v8v-66v8-mwm7",
+      "original_sha256": "9201ef5c76bb6afbf5820960393c3625cb285339f290a5b6b8af190f6b12c9e2",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:46.316708Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-5v8v-66v8-mwm7"
+    },
+    "osv/GHSA-79v4-65xg-pq4g.json": {
+      "captured_at": "2026-11-25T19:08:02.980616Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-79v4-65xg-pq4g",
+      "original_sha256": "374f5c34e9225600fcd81162ada4dddd80da517933b2146d8a73824516a75534",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:02.379348Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-79v4-65xg-pq4g"
+    },
+    "osv/GHSA-8rwr-x37p-mx23.json": {
+      "captured_at": "2026-11-25T19:08:17.094309Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-8rwr-x37p-mx23",
+      "original_sha256": "8392dba2c2579821faf706e92666268391a3e5bb007bf5e2bd519d8e15bfce0f",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:16.452434Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-8rwr-x37p-mx23"
+    },
+    "osv/GHSA-9v8h-qqgm-4m35.json": {
+      "captured_at": "2026-11-25T19:08:22.502008Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-9v8h-qqgm-4m35",
+      "original_sha256": "7ad456af0863e3bbbc439555cbbbecee55f38e39ef5d4f33219e628bd6b90e96",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:21.845318Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-9v8h-qqgm-4m35"
+    },
+    "osv/GHSA-9v9h-cgj8-h64p.json": {
+      "captured_at": "2026-11-25T19:08:23.148204Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-9v9h-cgj8-h64p",
+      "original_sha256": "ddbf003b20543254837ac7397e8b1e1193f52715f89cd975d680ea38f6f30282",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:22.502115Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-9v9h-cgj8-h64p"
+    },
+    "osv/GHSA-h8jm-2x53-xhp5.json": {
+      "captured_at": "2026-11-25T19:08:53.002024Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-h8jm-2x53-xhp5",
+      "original_sha256": "f0df18dd1d984170a0211128d16f11b275a023d3b039ef9cbc21ec418f64dea4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:52.328373Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-h8jm-2x53-xhp5"
+    },
+    "osv/GHSA-jc36-42cf-vqwj.json": {
+      "captured_at": "2026-11-25T19:09:00.443233Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-jc36-42cf-vqwj",
+      "original_sha256": "43e1d93bb5cc0a3937ded358b9e3455d9c41e0b5cc8701c125efaeb57d9085d4",
+      "redirects": [],
+      "started_at": "2026-11-25T19:08:59.731731Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-jc36-42cf-vqwj"
+    },
+    "osv/GHSA-mq29-j5xf-cjwr.json": {
+      "captured_at": "2026-11-25T19:09:02.394412Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-mq29-j5xf-cjwr",
+      "original_sha256": "0001925e5a1b2fdaabcaea9d9a6adb31ce771f03443d291edf8475f531aefdbf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:01.733692Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-mq29-j5xf-cjwr"
+    },
+    "osv/GHSA-p52g-cm5j-mjv4.json": {
+      "captured_at": "2026-11-25T19:09:03.025225Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-p52g-cm5j-mjv4",
+      "original_sha256": "0413da3dac007e46552f50ff0e958427b9099e2fe15bd841c56d2599cb1bd372",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:02.394514Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-p52g-cm5j-mjv4"
+    },
+    "osv/GHSA-qppj-fm5r-hxr3.json": {
+      "captured_at": "2026-11-25T19:09:13.880030Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-qppj-fm5r-hxr3",
+      "original_sha256": "909f97848f268c4af2571c7f5b696c8592b879e63587c0d38211a19fcdb0df92",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:13.122470Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-qppj-fm5r-hxr3"
+    },
+    "osv/GHSA-r7jw-wp68-3xch.json": {
+      "captured_at": "2026-11-25T19:09:17.117543Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-r7jw-wp68-3xch",
+      "original_sha256": "fa8b602c5d1f4e17628481e6b72620919116e842dcfe381fa22fdec00126fdcf",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:16.499324Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-r7jw-wp68-3xch"
+    },
+    "osv/GHSA-v5w6-wcm8-jm4q.json": {
+      "captured_at": "2026-11-25T19:09:30.201693Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-v5w6-wcm8-jm4q",
+      "original_sha256": "94a8a2d9903fae70c7bf4f65dfb82451376b584b34e4443af72b5d6c377bed30",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:29.500282Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-v5w6-wcm8-jm4q"
+    },
+    "osv/GHSA-vr8j-hgmm-jh9r.json": {
+      "captured_at": "2026-11-25T19:09:37.606794Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-vr8j-hgmm-jh9r",
+      "original_sha256": "79a627ef85bf67344bda58ea5c3df264084edd891f498c3468d8f3cda4bbf598",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:36.836250Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-vr8j-hgmm-jh9r"
+    },
+    "osv/GHSA-vrh7-x64v-7vxq.json": {
+      "captured_at": "2026-11-25T19:09:38.236637Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-vrh7-x64v-7vxq",
+      "original_sha256": "a6228a71a8f9fc5813794bf47dbf2ac5a33baf9dde4aee1e0c9b595999ddc446",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:37.606881Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-vrh7-x64v-7vxq"
+    },
+    "osv/GHSA-vxrh-cpg7-8vjr.json": {
+      "captured_at": "2026-11-25T19:09:38.849409Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-vxrh-cpg7-8vjr",
+      "original_sha256": "f049bd86a762cacd11eb517cbb757eeecd2c6f2d06866671aacfc34720b44070",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:38.236726Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-vxrh-cpg7-8vjr"
+    },
+    "osv/GHSA-w67w-mw4j-8qrv.json": {
+      "captured_at": "2026-11-25T19:09:46.054880Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-w67w-mw4j-8qrv",
+      "original_sha256": "d2af2e406ace096cac34579e2388a90fe65b1946c2dcfe1011faeb70268c5f13",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:45.407063Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-w67w-mw4j-8qrv"
+    },
+    "osv/GHSA-x4qr-2fvf-3mr5.json": {
+      "captured_at": "2026-11-25T19:09:54.831670Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GHSA-x4qr-2fvf-3mr5",
+      "original_sha256": "997c0eb9ced5a9267599a05fbef10368f6c36713f80bef0a9fc47f401d8953ed",
+      "redirects": [],
+      "started_at": "2026-11-25T19:09:54.174533Z",
+      "url": "https://api.osv.dev/v1/vulns/GHSA-x4qr-2fvf-3mr5"
+    },
+    "osv/GO-2026-6888.json": {
+      "captured_at": "2026-11-25T19:10:02.189691Z",
+      "cut": "full record",
+      "final_url": "https://api.osv.dev/v1/vulns/GO-2026-6888",
+      "original_sha256": "7819bdc73e68000068b0c6f31775f56c142ffe1018d81fb19761f406a028d3a0",
+      "redirects": [],
+      "started_at": "2026-11-25T19:10:01.434751Z",
+      "url": "https://api.osv.dev/v1/vulns/GO-2026-6888"
+    },
+    "wolfi/apkindex-aarch64.txt": {
+      "captured_at": "2026-11-25T19:07:06.563916Z",
+      "cut": "the newest block of each closure package",
+      "final_url": "https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz",
+      "original_sha256": "c0d2efbc061909d8654e2926bba9666625042a6327026ce5333df1ac0c88699b",
+      "redirects": [],
+      "signature": {
+        "algorithm": "RSA PKCS#1 v1.5 + SHA256",
+        "entry": ".SIGN.RSA256.wolfi-signing.rsa.pub",
+        "key": "pipeline/melange/keys/wolfi-signing.rsa.pub",
+        "key_sha256": "f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc",
+        "signature_b64": "VwZmVpNBxGb/a43DfTID8V0TsOy63PfxqtkXTzK4k0mDv77/74gLmGqUAe8HYc7Xgnw3qyLb5WCNSL4EtNSZOiAnd6PNQENTJVKdGkp0DxhF+kDG6i8yfATHWAXXtWb0rFtbnJXSPbnoEcKFqZwXT8PbRKV2CEaEmwSt6Y1Tc58UBio9Y1rb5eaohYgwQNeDu9iFXJ3vqilZHwU3Vn5+vpcjk2tCa6TI+F+WdpRU7hjkhhOeZfUXRRwT9RFP7LkFq9wicgRANcOX1lTpaOcYK1HhN8nGOmQqut3Zp2khZq6/mH0mZXMQcAbEhopXZBXV0TG+3gok6/0hhoDgA3+Q3yCn3LNzuRto25O7XVKIS3/xWGXer5BXb5uJ0TLOHDlCi/84jqv6ZVWe6rT6yRleFp8C9JXETOYTdkca1ci2WQFeeK9m9MLJd4CQlsuUv1Igkkjatu3fSuyRc19q+DOAZmEYLh3GVE3UubIgGiGsRJ1nf9xAjpaR2wzohXRliC9BSrSzBVs+qJg7AfTo9sbwYrbhcrK13Ewga3XFrzp+5vQXEXxMTFFxpFGGnLcHXWP+hiTsJm/QaeA9VwxuasOx/dF49K4nD7xTopjkM51S2HBZlh+3qPLf8X15bvhptPttwCwbukGSf7BUtYp14c4Obd42X0tzESoyQ3NtpwSS+5Y=",
+        "signed_part_sha256": "f695236538a116b72854ab7e1aa7c6c9c981af3738ffdff8ac81e863bea8b9d0",
+        "verified": true
+      },
+      "started_at": "2026-11-25T19:07:04.814289Z",
+      "url": "https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz"
+    },
+    "wolfi/apkindex-x86_64.txt": {
+      "captured_at": "2026-11-25T19:07:04.814183Z",
+      "cut": "the newest block of each closure package",
+      "final_url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz",
+      "original_sha256": "7a228db9c0f70a90d6e57df142c637cbf12d97749db0d18959d9955cf689e5af",
+      "redirects": [],
+      "signature": {
+        "algorithm": "RSA PKCS#1 v1.5 + SHA256",
+        "entry": ".SIGN.RSA256.wolfi-signing.rsa.pub",
+        "key": "pipeline/melange/keys/wolfi-signing.rsa.pub",
+        "key_sha256": "f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc",
+        "signature_b64": "ega0S3hlFJUlpw98QzDc4zp6fj86HyWtcbUZ4m9Tr4ubupykG7sSAAA3S6dBpfLP/SQkFRA/FhGcpzqsYriMdCz8GB/0P3xdFRwpNhgfuJ7pSWHYnok571viE2lG8qrhP+xU25kGfXGYER5Eaa0YrAa0UMbdnbi7RcbYsFZT74kiRra1lpIYLhtaQxgj97HzLkFaNS+ryJ9KUL0LFBD/wgjhsht3IyfJEeR3IMYG6TAVc79ffydpZ1f+rMfyCDGCeSvvMh0Qd7oXqqFsG6zYycCo1Ad43FCZbXLChm/IKWQkDbxkg3LFWVFKj5j5HP4Krt0Mb7JADviKZxSPppdNAWqwWcciy9CznybV9uIdFL/PakWnUA2LwDGAI/TeL9g7Kswsb500pbfgT7flgVvRB2VGZett5vDhIMMhcR6n/wYiJUsvur+DbMcuMiDjoYdIumSESLn1gau3QKQjVxiKnn24JFF9PM3At8HjYF1SuI8b7DaRPQS4fgBM8y5me0+EctI1Sl/3bEOWQn/W7ztWGblbt41y4tx2Mehvl37N65s2+3unpptXQk5h5KBjbS9pDN86HIXfWfl0AYuBF0LzOYgGdiWpoCMSAy5vM4Iksst/rHOlBz09mu8lPU2yXs8+5kUtl/bSDOeaHaQyj+1l6fndZzNRJfvqHRAPivruoyU=",
+        "signed_part_sha256": "ecc8024df4c3dca07279a6875b24429f4fffd0d339446d8ffab5da9006bc591c",
+        "verified": true
+      },
+      "started_at": "2026-11-25T19:07:02.722979Z",
+      "url": "https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz"
+    },
+    "wolfi/secdb-closure.json": {
+      "captured_at": "2026-11-25T19:07:08.652878Z",
+      "cut": "the secfixes of the closure origins",
+      "final_url": "https://packages.wolfi.dev/os/security.json",
+      "original_sha256": "a080205378f01f9d6159a1226cb47216d570e07bf8e5ebb3cfe4109d57a25c71",
+      "redirects": [],
+      "started_at": "2026-11-25T19:07:07.442886Z",
+      "url": "https://packages.wolfi.dev/os/security.json"
+    },
+    "zlib/df84af25dc1942490e1d1c899a07619152a46148.patch": {
+      "captured_at": "2026-11-25T19:11:38.822297Z",
+      "cut": "full file",
+      "final_url": "https://github.com/madler/zlib/commit/df84af25dc1942490e1d1c899a07619152a46148.patch",
+      "original_sha256": "110ff14375733173d8aa54574473424fbd7dfe4b81f1ca34a759c6fe14b15b14",
+      "redirects": [],
+      "started_at": "2026-11-25T19:11:38.444792Z",
+      "url": "https://github.com/madler/zlib/commit/df84af25dc1942490e1d1c899a07619152a46148.patch"
+    }
+  },
+  "release": "22.23.5",
+  "unit": "nodejs22"
+}

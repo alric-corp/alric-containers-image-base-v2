@@ -1,7 +1,7 @@
-"""Tests of the D46 non-regression evidence of nodejs24 and of its recalculator (#255, #271).
+"""Tests of the D46 non-regression evidence of nodejs24 and nodejs22 and of its recalculator (#255, #271).
 
-Offline: no network, no AWS, no GnuPG. The evidence must be the byte-exact recalculation of the cut sources in
-pipeline/release/nodejs24/coverage/d46-sources; every source must match MANIFEST and ORIGENS.json; each decision
+Offline: no network, no AWS, no GnuPG. Each evidence must be the byte-exact recalculation of the cut sources in
+pipeline/release/<unit>/coverage/d46-sources; every source must match MANIFEST and ORIGENS.json; each decision
 keeps its mechanism: CVE 5 states, the Node advisory, the upstream release of the Wolfi fix, or the pre-fix /
 post-fix code of the compiled zlib copies, read from the build lists.
 """
@@ -128,7 +128,7 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(d46.EvidenceError, "PINS of v24.22.3 declares"):
                 d46.release_version(repo, UNIT, None)
         with self.assertRaisesRegex(d46.EvidenceError, "no D46 policy"):
-            d46.release_version(ROOT, "nodejs22", None)
+            d46.release_version(ROOT, "nodejs26", None)
 
     def test_the_baseline_is_the_wolfi_closure_in_use_pinned_to_the_signed_index(self) -> None:
         packages = self.evidence["baseline"]["packages"]
@@ -208,6 +208,147 @@ class EvidenceTests(unittest.TestCase):
             if rel.startswith("cna/"):
                 self.assertEqual(json.loads((SOURCES / rel).read_text())["cveMetadata"]["cveId"], rel[4:-5])
                 self.assertEqual(origin["url"], f"https://cveawg.mitre.org/api/cve/{rel[4:-5]}")
+
+
+UNIT_22 = "nodejs22"
+COVERAGE_22 = ROOT / "pipeline/release/nodejs22/coverage"
+SOURCES_22 = COVERAGE_22 / "d46-sources"
+EVIDENCE_22 = COVERAGE_22 / "non-regression.json"
+# Measured with the pinned apko (docs/engineering/evidencia-d46-nodejs22.md §1): what leaves the image when the
+# unit takes the official binary instead of the Wolfi nodejs-22, the same on x86_64 and aarch64.
+CLOSURE_22 = ["nodejs-22", "openssl-3.6-libcrypto", "openssl-3.6-libssl", "openssl-4.0-libcrypto",
+              "openssl-4.0-libssl", "openssl-provider-legacy-allowed", "libicu78", "icu78-data-full",
+              "libbrotlicommon1", "libbrotlidec1", "libbrotlienc1", "c-ares", "libnghttp2-14", "libuv", "zlib"]
+REGRESSIONS_22 = ["CVE-2026-27171", "CVE-2026-58055"]
+OPENSSL_UNORDERABLE_22 = ["CVE-2022-3358", "CVE-2022-3602"]
+NODE_UNPROVEN_22 = ["CVE-2024-6923", "CVE-2024-7592", "CVE-2025-23090"]
+ZLIB_UNPROVEN_22 = ["CVE-2023-45853", "CVE-2026-85091"]
+
+
+class Node22EvidenceTests(unittest.TestCase):
+    """The nodejs22 evidence (reservation 7170899667): the official 22.23.5 against the Wolfi closure in use."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.src = d46.Sources(SOURCES_22)
+        cls.decided = d46.decide(cls.src, ROOT, UNIT_22)
+        cls.evidence = json.loads(d46.recalcular(cls.src, ROOT, UNIT_22))
+        cls.rows: dict[str, list[dict]] = {}
+        for row in cls.decided["rows"]:
+            cls.rows.setdefault(row["id"], []).append(row)
+
+    def only(self, cve: str) -> dict:
+        self.assertEqual(len(self.rows[cve]), 1, self.rows[cve])
+        return self.rows[cve][0]
+
+    def test_the_evidence_is_the_recalculation_of_the_sources(self) -> None:
+        self.assertEqual(d46.recalcular(self.src, ROOT, UNIT_22), EVIDENCE_22.read_bytes())
+        code, out = run("verificar", str(SOURCES_22), str(ROOT), str(EVIDENCE_22), "--unit", UNIT_22)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.startswith("RESULT PASS sha256=" + hashlib.sha256(EVIDENCE_22.read_bytes()).hexdigest()))
+        # The sources of one unit never verify the evidence of the other.
+        code, out = run("verificar", str(SOURCES_22), str(ROOT), str(EVIDENCE), "--unit", UNIT)
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: the sources do not name this unit and a release of its PINS\n"))
+
+    def test_the_evidence_is_bound_to_the_pinned_release_and_its_bin_node(self) -> None:
+        ev = self.evidence
+        self.assertEqual((ev["schema_version"], ev["unit"], ev["upstream_version"]), (2, UNIT_22, "22.23.5"))
+        self.assertEqual(d46.release_version(ROOT, UNIT_22, None), "22.23.5")
+        self.assertEqual(ev["algorithm"], {"name": "d46_non_regression", "version": "2"})
+        self.assertEqual(ev["sources_manifest_sha256"], hashlib.sha256((SOURCES_22 / "MANIFEST").read_bytes()).hexdigest())
+        pins = (ROOT / "pipeline/release/nodejs22/v22.23.5/PINS").read_text()
+        binaries = dict(re.findall(r"^binary (\S+) (\S+)$", pins, re.M))
+        self.assertEqual(ev["subjects"], {"amd64": binaries["x86_64"], "arm64": binaries["aarch64"]})
+        self.assertIsNone(ev["baseline"]["empty_reason"])
+
+    def test_the_baseline_is_the_measured_closure_pinned_to_the_signed_index(self) -> None:
+        self.assertEqual(list(d46.UNITS[UNIT_22]["closure"]), CLOSURE_22)
+        self.assertEqual(d46.UNITS[UNIT_22]["node_origin"], "nodejs-22")
+        packages = self.evidence["baseline"]["packages"]
+        self.assertEqual([p["name"] for p in packages], CLOSURE_22)
+        # The Wolfi nodejs-22 in use is older than the route's release: every Node fix is checked against 22.23.5.
+        self.assertEqual(packages[0], {**packages[0], "name": "nodejs-22", "origin": "nodejs-22", "version": "22.23.2-r1"})
+        self.assertEqual({p["origin"] for p in packages}, {"nodejs-22", "openssl", "openssl-4.0", "icu", "brotli",
+                                                          "c-ares", "nghttp2", "libuv", "zlib",
+                                                          "openssl-provider-legacy-allowed"})
+        origins = json.loads((SOURCES_22 / "ORIGENS.json").read_text())["files"]
+        for arch in ("x86_64", "aarch64"):
+            record = origins[f"wolfi/apkindex-{arch}.txt"]
+            self.assertEqual(record["url"], f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz")
+            self.assertTrue(record["signature"]["verified"])
+            for pkg in packages:
+                self.assertEqual(pkg["apkindex"][arch]["index_sha256"], record["original_sha256"])
+
+    def test_the_new_embedded_origin_is_the_3x_openssl_of_the_wolfi(self) -> None:
+        self.assertEqual(d46.EMBEDDED["openssl"], d46.EMBEDDED["openssl-4.0"])
+        self.assertNotIn("openssl", {p["origin"] for p in json.loads(EVIDENCE.read_text())["baseline"]["packages"]})
+        lines = {p["origin"]: p["version"] for p in self.evidence["baseline"]["packages"]}
+        self.assertTrue(lines["openssl"].startswith("3.6.") and lines["openssl-4.0"].startswith("4.0."))
+
+    def test_two_fixes_are_lost_in_the_switch(self) -> None:
+        for cve in REGRESSIONS_22:
+            self.assertEqual(self.only(cve)["decision"], "REGRESSION")
+        # zlib: neither copy of 22.23.5 has the guard (the D41 assessment of the 22 says the same).
+        self.assertEqual(states(self.only("CVE-2026-27171")),
+                         {"deps/zlib": "UNFIXED", "deps/v8/third_party/zlib": "UNFIXED"})
+        # nghttp2: a version rule of the CNA puts the embedded 1.69.0 affected; the Wolfi has 1.71.0.
+        self.assertEqual(self.only("CVE-2026-58055")["basis"], "CNA VulnCheck: 1.69.0 affected (version rule)")
+
+    def test_unproven_fixes_never_count_as_fixed(self) -> None:
+        unfixed = set(self.evidence["unfixed_known_cves"])
+        openssl_lock = sorted(c for c, rows in self.rows.items() for r in rows
+                              if r["origin"] == "openssl" and "is newer than the route's 3.5.9" in r["basis"])
+        self.assertEqual(len(openssl_lock), 39)
+        for cve in openssl_lock:  # the CNA says unaffected only by defaultStatus; the order lock holds it
+            row = next(r for r in self.rows[cve] if r["origin"] == "openssl")
+            self.assertEqual(row["decision"], "UNDETERMINED")
+            self.assertIn("CNA openssl: 3.5.9 unaffected (defaultStatus)", row["basis"])
+        for cve in OPENSSL_UNORDERABLE_22:
+            self.assertIn("cannot be ordered against 3.5.9", self.only(cve)["basis"])
+        self.assertIn("CNA record state REJECTED", self.only("CVE-2025-23090")["basis"])
+        for cve in ("CVE-2024-6923", "CVE-2024-7592"):  # CPython CVEs in the secdb of nodejs-22
+            self.assertEqual(self.only(cve)["basis"],
+                             "CNA PSF: no product ['node', 'Node.js', 'nodejs']; not in the Node advisories")
+        self.assertEqual(states(self.only("CVE-2026-85091")),
+                         {"deps/zlib": "UNDETERMINED", "deps/v8/third_party/zlib": "UNDETERMINED"})
+        self.assertEqual(states(self.only("CVE-2023-45853")),
+                         {"deps/zlib": "NOT_COMPILED", "deps/v8/third_party/zlib": "UNDETERMINED"})
+        expected = set(REGRESSIONS_22 + OPENSSL_UNORDERABLE_22 + NODE_UNPROVEN_22 + ZLIB_UNPROVEN_22 + openssl_lock)
+        self.assertEqual(unfixed, expected)
+        self.assertEqual(len(unfixed), 48)
+        for cve in unfixed:
+            self.assertTrue(any(r["decision"] in ("REGRESSION", "UNDETERMINED") for r in self.rows[cve]))
+
+    def test_a_cve_is_carried_only_when_every_origin_that_fixed_it_is_proven(self) -> None:
+        fixed, carried = set(self.evidence["baseline"]["fixed_cves"]), set(self.evidence["candidate_fixed_cves"])
+        unfixed = set(self.evidence["unfixed_known_cves"])
+        self.assertEqual((len(fixed), len(carried)), (141, 112))
+        self.assertEqual(carried | unfixed, fixed)
+        # 19 CVEs were fixed in both OpenSSL lines: the 4.0 row is proven, the 3.6 row is held by the order lock.
+        both = carried & unfixed
+        self.assertEqual(len(both), 19)
+        for cve in both:
+            self.assertEqual({(r["origin"], r["decision"]) for r in self.rows[cve]},
+                             {("openssl-4.0", "FIXED_IN_OFFICIAL"), ("openssl", "UNDETERMINED")})
+        for cve in carried - unfixed:
+            for row in self.rows[cve]:
+                self.assertEqual(row["decision"], "FIXED_IN_OFFICIAL", row)
+
+    def test_node_fixes_are_cross_checked_and_brotli_is_decided_by_the_node_advisory(self) -> None:
+        node = [r for r in self.decided["rows"] if r["origin"] == "nodejs-22"]
+        self.assertEqual(len(node), 28)
+        for row in node:
+            if row["id"] not in NODE_UNPROVEN_22:
+                self.assertEqual(row["decision"], "FIXED_IN_OFFICIAL", row)
+                self.assertRegex(row["basis"], r"; (Node advisory \d+: (in patched|22\.23\.5 outside)|not in the Node advisories)")
+        brotli = self.only("CVE-2026-111497")
+        self.assertEqual((brotli["origin"], brotli["decision"], brotli["official"]), ("brotli", "FIXED_IN_OFFICIAL", "1.1.0"))
+        self.assertIn("patched by a Node security release: Node advisory 204: in patched ^22.23.4", brotli["basis"])
+
+    def test_wolfi_entries_declared_not_affected_are_not_fixes(self) -> None:
+        declared = {r["id"] for r in self.decided["wolfi_declared_not_affected"]}
+        self.assertTrue({"CVE-2025-59466", "CVE-2026-21636", "CVE-2026-22184", "CVE-2023-0466"} <= declared)
+        self.assertEqual([r for r in self.decided["rows"] if r["wolfi_fixed_in"] == "0"], [])
 
 
 class SourcesIntegrityTests(unittest.TestCase):
@@ -315,8 +456,10 @@ class SourcesIntegrityTests(unittest.TestCase):
             code, out = run("verificar", str(SOURCES), str(ROOT), str(Path(name) / "absent.json"))
         self.assertEqual((code, out.count("\n"), out.startswith("RESULT FAIL internal: FileNotFoundError")),
                          (1, 1, True), out)
-        code, out = run("recalcular", str(SOURCES), str(ROOT), "--unit", "nodejs22")
-        self.assertEqual((code, out), (1, "RESULT FAIL sources: no D46 policy for unit 'nodejs22'\n"))
+        code, out = run("recalcular", str(SOURCES), str(ROOT), "--unit", "nodejs26")
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: no D46 policy for unit 'nodejs26'\n"))
+        code, out = run("recalcular", str(SOURCES), str(ROOT), "--unit", "nodejs22")  # sources of another unit
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: the sources do not name this unit and a release of its PINS\n"))
 
 
 class CveRecordTests(unittest.TestCase):
