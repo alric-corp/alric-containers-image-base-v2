@@ -493,7 +493,7 @@ class PythonVersionTests(unittest.TestCase):
                    'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
-                   'release-register-dev.yml', 'sign-dev.yml')
+                   'release-register-dev.yml', 'resumo-diario.yml', 'sign-dev.yml')
     # One setup-python per job that needs Python. The build workflow has two since #123: its build
     # job installs the pinned CLI to read the catalog, and its publish job already had one.
     # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary.
