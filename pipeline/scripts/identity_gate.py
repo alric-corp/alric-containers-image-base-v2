@@ -133,7 +133,7 @@ class GateError(Exception):
 
 
 class NotJudged(GateError):
-    """The gate was asked about a pull request it must not judge (closed or merged when it ran): neutral, never a verdict."""
+    """The gate was asked about a pull request it must not judge (closed or merged when it ran): no verdict and no check."""
 
 
 def clean(text, work_dir=None, limit=LINE_LIMIT):
@@ -454,7 +454,7 @@ def summary_lines(problems, touched, work_dir=None):
     if len(problems) > 30:
         lines.append(f'- and {len(problems) - 30} more')
     if touched is None:
-        # an error or a pull request that was not judged: the paths were never looked at, so the summary must not say anything about them
+        # an error while judging: the paths were never looked at, so the summary must not say anything about them
         lines.append('The paths of this pull request were not examined.')
     elif touched:
         shown = ', '.join(clean(item, work_dir, 120) for item in touched[:10]) + (', ...' if len(touched) > 10 else '')
@@ -467,12 +467,7 @@ def summary_lines(problems, touched, work_dir=None):
     return '\n'.join(lines)
 
 
-def report(event, api, problems, touched, work_dir=None, judged=True):
-    if not judged:
-        # closed or merged when the gate ran: no verdict, and not a word about paths (nothing was recomputed)
-        text = '; '.join(clean(item, work_dir) for item in problems)
-        return api.create_check(event['head_sha'], 'neutral', f'{CHECK_NAME}: not judged',
-                                f'The gate did not judge this pull request: {text}. No path was examined and no verdict is given.')
+def report(event, api, problems, touched, work_dir=None):
     summary = summary_lines(problems, touched, work_dir)
     if problems:
         return api.create_check(event['head_sha'], 'failure', f'{CHECK_NAME}: {len(problems)} reason(s) to block', summary)
@@ -492,7 +487,7 @@ def main(environ=None, api=None, remote=None):
         return 2
     run = {'base_dir': environ.get('GITHUB_WORKSPACE', ''), 'python': environ.get('GATE_PYTHON', ''), 'token': token,
            'remote': remote or f'{SERVER_URL}/{event["repo"]}.git'}
-    work_dir, judged = None, True
+    work_dir = None
     try:
         api = api or HttpApi(API_URL, event['repo'], token)
         with tempfile.TemporaryDirectory(prefix='gate-') as work:
@@ -500,7 +495,11 @@ def main(environ=None, api=None, remote=None):
             problems, touched = judge(event, api, run, work)
             problems = [clean(item, work) for item in problems]
     except NotJudged as error:
-        problems, touched, judged = [clean(error, work_dir)], None, False
+        # A pull request that is not open when the gate reads it gets NO check at all, not even a neutral one. A check belongs to the
+        # SHA, not to the pull request: two pull requests (or one that was closed and reopened) can share a head, and a neutral
+        # written on it after a failure could replace the failure for a required check that accepts neutral. A line in the log only.
+        print(f'{CHECK_NAME}: not judged ({clean(error, work_dir)}); no check written')
+        return 0
     except GateError as error:
         problems, touched = [clean(error, work_dir)], None
     except Exception as error:  # fail closed: any other error is a failure without its text
@@ -508,13 +507,13 @@ def main(environ=None, api=None, remote=None):
     try:
         if api is None:
             api = HttpApi(API_URL, event['repo'], token)
-        report(event, api, problems, touched, work_dir, judged)
+        report(event, api, problems, touched, work_dir)
     except GateError as error:
         print(f'gate could not write the check: {clean(error)}', file=sys.stderr)
         return 3
     for item in problems:
         print(f'BLOCK {clean(item, work_dir)}')
-    print(f'{CHECK_NAME}: {"not judged" if not judged else "block" if problems else "pass"}')
+    print(f'{CHECK_NAME}: {"block" if problems else "pass"}')
     # The verdict is the check written on the head SHA, not the exit of this job: a job of pull_request_target is
     # recorded on the commit of the default branch, where a red job would only be noise.
     return 0

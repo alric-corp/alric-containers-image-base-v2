@@ -259,8 +259,9 @@ class TheScript(unittest.TestCase):
                          ['GATE_PYTHON', 'GATE_TOKEN', 'GITHUB_EVENT_PATH', 'GITHUB_WORKSPACE', 'PATH'])  # PATH only to find git
 
     def test_the_check_is_written_on_the_head_sha_of_the_event_and_nowhere_else(self):
-        # the verdict, the failure of an error, and the neutral check of a pull request that is closed or merged (not judged)
-        self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 3)
+        # the verdict and the failure of an error: a pull request that is not open gets NO check (a check belongs to the SHA)
+        self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 2)
+        self.assertNotIn("'neutral'", self.TEXT)
         for match in re.finditer(r'api\.create_check\(([^,]+),', self.TEXT):
             self.assertEqual(match.group(1), "event['head_sha']")
         self.assertNotIn('base_sha', ''.join(re.findall(r'create_check\([^)]*\)', self.TEXT)))
