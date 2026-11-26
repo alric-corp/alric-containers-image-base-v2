@@ -1,7 +1,7 @@
 {
   "algorithm": {
     "name": "d46_non_regression",
-    "version": "2"
+    "version": "3"
   },
   "baseline": {
     "empty_reason": null,
