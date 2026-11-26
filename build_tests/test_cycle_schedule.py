@@ -4170,6 +4170,27 @@ class BaselineEvidenceTests(unittest.TestCase):
         none = decide(BaselineTests.expired_sim(91), local=with_baselines([]))
         self.assertEqual((none['decision'], none['code']), ('HOLD', 'BASELINE_EXPIRED'))     # no entry: the record expiry stands
 
+    def test_the_evidence_never_replaces_a_record_that_is_unreadable_ambiguous_or_an_open_hold(self):
+        """Only an empty history or a record that is gone gives way to the evidence: any other state of the unit is its own HOLD."""
+        entry = baseline_entry('python3-13')
+        for label, change in (('digest that is not the listing', lambda sim: sim.artifacts.update(
+                                  {45295882505: [dict(sim.artifact_rows(45295882505)[0], digest='sha256:' + '0' * 64)]})),
+                              ('listing refused', lambda sim: sim.answers.append(('/runs/45295882505/artifacts', (500, None)))),
+                              ('no digest', lambda sim: sim.artifacts.update(
+                                  {45295882505: [{k: v for k, v in sim.artifact_rows(45295882505)[0].items() if k != 'digest'}]}))):
+            with self.subTest(label):
+                sim = Sim().only(45295882505)
+                change(sim)
+                sim.artifact_rows(45295882505)
+                _, row = self.evaluated([entry], unit='python3-13', sim=sim)
+                self.assertEqual((row['decision'], row['code']), ('HOLD', 'CYCLE_RECORD_NOT_READ'))
+        hold = Sim().only(45295882505)
+        hold.records[45295882505] = derived(REAL['records'][ '45295882505'], 45295882505, build_sha=HEAD, outcome='HOLD')
+        hold.records[45295882505]['hold'] = {'code': 'DESTINATION_UNKNOWN', 'detail': 'x', 'stage': 'independent_read', 'units': ['python3-13'],
+                                             'evidence': None, 'expected_title': None, 'observed_title': None}
+        _, row = self.evaluated([entry], unit='python3-13', sim=hold)
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'UNIT_OPEN_HOLD'))
+
     def test_the_record_says_what_was_read_and_a_structural_pair_is_cleared_when_the_unit_has_a_baseline(self):
         entries = [baseline_entry(), baseline_entry('go1-25', run=45000000003)]
         data = with_baselines(entries)[0](schedule.baseline_evidence.PATH)
