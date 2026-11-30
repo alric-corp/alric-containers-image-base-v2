@@ -307,6 +307,7 @@ jobs:
           retention-days: 90
 
       - name: Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}
+        id: pin_send
         if: "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.pin_record.outcome == 'success'"
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -318,3 +319,7 @@ jobs:
             --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
             --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
             --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"
+
+      - name: Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}
+        if: "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''"
+        run: echo 'Runner confirmed no submission for the PIN keys named in this step.' >> "$GITHUB_STEP_SUMMARY"

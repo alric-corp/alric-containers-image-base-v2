@@ -152,7 +152,8 @@ def dispatch_problems(job):
     expected = ('Check dispatch authority', 'Check out evaluated source', 'Set up Python',
                 'Install the evaluated catalog', 'Verify the decision and prepare the handoff',
                 'Record the dispatch intent', 'Dispatch through the cycle runner', 'Record the dispatched cycle',
-                'Verify repetition of the manual proof', 'Publish pin update requests', 'Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}')
+                'Verify repetition of the manual proof', 'Publish pin update requests', 'Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}',
+                'Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}')
     if tuple(step.get('name') for step in steps) != expected:
         return out + ['closed governed dispatch step order']
     if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
@@ -165,7 +166,7 @@ def dispatch_problems(job):
         if 'continue-on-error' in step or '${{' in step.get('run', ''):
             out.append('dispatch cannot suppress failures or interpolate expressions into shell')
     for index, step in enumerate(steps):
-        if 'if' in step and index not in (5, 6, 7, 8, 9, 10):
+        if 'if' in step and index not in (5, 6, 7, 8, 9, 10, 11):
             out.append('required dispatch guard can be skipped')
     if 'secrets.' in json.dumps(job) or 'toJSON(vars)' in json.dumps(job):
         out.append('unexpected credential in dispatch')
@@ -177,8 +178,10 @@ def dispatch_problems(job):
 class CycleScheduleWorkflowContractTests(unittest.TestCase):
     def test_pin_dispatch_uses_the_two_uploaded_zip_identities_only_on_the_authorized_cron(self):
         dispatch = load(TEXT)['jobs']['dispatch']
-        publish, send = dispatch['steps'][-2:]
+        publish, send, stopped = dispatch['steps'][-3:]
         self.assertEqual(publish['id'], 'pin_record')
+        self.assertEqual(send['id'], 'pin_send')
+        self.assertEqual(stopped['if'], "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''")
         self.assertEqual(publish['with']['name'], 'cycle-schedule-pin-requests-r${{ github.run_id }}-a${{ github.run_attempt }}')
         self.assertEqual(send['if'], "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' "
                          "&& steps.pin_record.outcome == 'success'")
