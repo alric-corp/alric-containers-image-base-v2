@@ -52,7 +52,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Criação de PR | DEV | nenhum (credencial do GitHub, fora desta matriz) | nenhuma AWS | sim |
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
 | Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |
-| Merge automático | DEV | `mechanical-update` (#218, corte 2; só `workflow_dispatch`, sem `id-token`, sem role) | nenhuma AWS; o job `verify` lê com o token do run; o job `merge`, ligado só por `MECHANICAL_UPDATE_ENABLED`, é o único com a PAT `FACTORY_MECHANICAL_UPDATE_PAT` (D19-R2) e não faz checkout; ver §6 | sim |
+| Abertura e merge mecânicos | DEV | `mechanical-update-open` e `mechanical-update` (#218), ambos por `workflow_dispatch` | O job `produce` lê os artifacts e prepara o pacote com o token do run. O job `verify` verifica o PR com leitura. Somente os passos executores de `open` e `merge` recebem a mesma PAT `FACTORY_MECHANICAL_UPDATE_PAT` no Environment `factory-mechanical-update`. Ambos exigem `MECHANICAL_UPDATE_ENABLED=true`, operam na base protegida e dispensam OIDC e role AWS. | sim (AWS) |
 | Build e publicação | DEV | `build-scan-publish-dev` | O preflight exige as quatro leituras do bucket P-1 antes da publicação. A publicação usa P-4a (inclui `PutImage`) e P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
