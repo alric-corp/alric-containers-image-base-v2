@@ -4818,8 +4818,9 @@ class PinDeliveryTests(unittest.TestCase):
         self.schedule.scheduled_selection = lambda record, **context: {'action': 'CYCLE', 'unit': 'python3-13'}
         self.mode, self.posts = 'ack', []
         self.steps = {}
-        self.github.shape_jobs = lambda run, jobs: [dict(jobs[0], name='Dispatch the eligible DEV cycle', steps=[
-            {'name': 'Upload the PIN history checkpoint', 'number': 1, 'status': 'completed', 'conclusion': 'success'},
+        self.github.shape_jobs = lambda run, jobs: [dict(jobs[0], name='Dispatch the eligible DEV cycle', run_id=run['id'], steps=[
+            {'name': 'Upload the PIN history checkpoint', 'number': 1, 'status': 'completed',
+             'conclusion': 'success' if run['id'] in self.checkpoints else 'skipped'},
             *self.steps.get(run['id'], [{'name': 'Produce'}])])]
         self.admit(self.parent)
 
@@ -5014,6 +5015,7 @@ class PinDeliveryTests(unittest.TestCase):
 
     def test_an_older_parent_cannot_repeat_a_newer_parents_uncertain_submission(self):
         earlier = self.root, self.env, self.did, self.rid
+        self.github.runs[self.parent].update(status='in_progress', conclusion=None, left=10 ** 6)
         self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
         self.admit(self.parent + 1)
         self.mode = 'unknown'
@@ -5054,6 +5056,75 @@ class PinDeliveryTests(unittest.TestCase):
             self.admit(self.parent + 1)
         self.assertIn(self.parent + 1, self.checkpoints)
         self.assertEqual(self.posts, [])
+
+    def hidden_checkpoint(self, *, predecessor, omit_per_run):
+        first = self.parent
+        skipped = [{'name': runner.PIN_POST_STEP.rstrip(), 'number': 2, 'status': 'completed', 'conclusion': 'skipped'}]
+        if not predecessor:
+            # This older cron never wrote a checkpoint. Its explicit upload skip is visible to both reads.
+            empty_id, _ = self.checkpoints.pop(first)
+            del self.github.artifacts[empty_id]
+        self.steps[first] = skipped
+        child = 46399000001
+        pin = self.pins[0]
+        add_run(self.github, child, runner.PIN_WORKFLOW, f'mechanical update open {pin["unit"]} {pin["key"]}',
+                SHA, self.created, event='workflow_dispatch')
+        self.admit(first + 1)
+        saved = json.loads((self.root / 'pin-history.json').read_bytes())
+        self.assertEqual((saved['streams'][runner.PIN_WORKFLOW]['tip'], saved['children'][pin['key']]), (1, [child]))
+        generation, _ = self.checkpoints[first + 1]
+        self.steps[first + 1] = skipped
+        del self.github.runs[child]
+        before = self.api_reads
+        if omit_per_run:
+            del self.github.artifacts[generation]
+            self.admit(first + 2)
+        else:
+            get = self.github.get
+            def omit_global(path, query):
+                if path == f'/repos/{R}/actions/artifacts':
+                    self.api_reads += 1
+                    rows = [row for row in self.github.artifacts.values() if row['name'] == query['name'] and row['id'] != generation]
+                    return self.github.page('artifacts', sorted(rows, key=lambda row: -row['id']), query)
+                return get(path, query)
+            with unittest.mock.patch.object(self.github, 'get', omit_global):
+                self.admit(first + 2)
+        code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (3, 0), output)
+        if omit_per_run:
+            self.assertIn('history_written=false', (self.root / 'checkpoint-outputs').read_text())
+            self.assertFalse((self.root / 'pin-history.json').exists())
+        else:
+            saved = json.loads((self.root / 'pin-history.json').read_bytes())
+            self.assertEqual((saved['streams'][runner.PIN_WORKFLOW]['tip'], saved['children'][pin['key']]), (1, [child]))
+        self.assertLessEqual(self.api_reads - before, 400)
+
+    def test_a_confirmed_upload_and_vanished_manual_child_prevent_an_empty_genesis(self):
+        self.hidden_checkpoint(predecessor=False, omit_per_run=True)
+
+    def test_a_confirmed_upload_and_vanished_manual_child_prevent_rollback_to_the_previous_zip(self):
+        self.hidden_checkpoint(predecessor=True, omit_per_run=True)
+
+    def test_the_cron_recovers_a_globally_omitted_zip_with_the_vanished_manual_child_by_run(self):
+        self.hidden_checkpoint(predecessor=True, omit_per_run=False)
+
+    def test_upload_observer_gets_the_same_jobs_page_before_the_sender_parser_refuses(self):
+        service = runner.ScheduledPins(SHA, self.parent, 1, self.did, self.digest(self.did), self.github, self.github, lambda: self.now)
+        service.authorize_cron(self.env)
+        run = self.github.body(self.github.runs[self.parent])
+        self.steps[self.parent] = [{'name': 'Set up job'}]
+        seen = []
+        before = self.api_reads
+        with self.assertRaises(runner.Hold):
+            service.pin_sender_keys(run, observe_jobs=lambda source, jobs: seen.append((source['id'], jobs)))
+        self.assertEqual(self.api_reads - before, 1)
+        self.assertEqual(len(seen), 1)
+        identifier, jobs = seen[0]
+        self.assertEqual((identifier, jobs[0]['steps'][0]['conclusion']), (self.parent, 'success'))
+        prior = dict(run, id=self.parent - 1, head_sha=OTHER_SHA)
+        service.pre_pin_workflows[OTHER_SHA] = True
+        self.assertEqual(service.pin_sender_keys(prior, observe_jobs=lambda source, jobs: seen.append((source['id'], jobs))), set())
+        self.assertEqual((seen[-1], self.api_reads - before), ((self.parent - 1, None), 1))
 
     def test_a_partial_checkpoint_resumes_over_400_parents_and_only_the_unseen_request_can_post(self):
         self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
