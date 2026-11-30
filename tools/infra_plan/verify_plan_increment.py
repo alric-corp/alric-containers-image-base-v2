@@ -5,13 +5,16 @@ Usage:
 
 The file is the output of ``terraform show -json <plan>``; ``--created`` lists the addresses the plan may create
 (default: tools/infra_plan/plan-increment-d11.txt, the six repositories of go1-27, nodejs26 and python3-15 and
-the lifecycle policy of each). The plan passes only when:
+the lifecycle policy of each). The D11 manifest pins the addresses before the ECR module adopted count. For an
+increment after that migration, supply the reviewed --created manifest with the indexed lifecycle addresses. The
+manifest selects one exact layout for both the plan and its prior state. A migration is never part of an increment.
+The plan passes only when:
 
 * every managed change is ``create`` for an address of that list and ``no-op`` for every other address, so an
   ``update``, ``delete``, ``replace`` (``delete`` and ``create``), ``forget``, ``read`` with an effect, an import, a
   moved address or an address outside the list is a refusal;
-* the list is exactly the set of creations (nothing missing, nothing extra), is part of infra/dev/tests/expected/
-  plan-addresses.txt, and the prior state holds exactly the other addresses of that file (the catalog before the
+* the list is exactly the set of creations (nothing missing, nothing extra), is part of the selected layout of
+  infra/dev/tests/expected/plan-addresses.txt, and the prior state holds exactly its other addresses (the catalog before the
   increment), so a plan that starts from an empty or a different state is not an increment;
 * the new repositories and lifecycle policies carry the contract settings;
 * the only output that changes is ``repositories``, and only by gaining one ``image_base`` entry per new repository.
@@ -42,7 +45,7 @@ _spec.loader.exec_module(vp)
 
 VerificationError = vp.VerificationError
 REPOSITORY = re.compile(r'module\.image_base_repository\["([^"]+)"\]\.aws_ecr_repository\.this')
-LIFECYCLE = re.compile(r'module\.image_base_repository\["([^"]+)"\]\.aws_ecr_lifecycle_policy\.this')
+LIFECYCLE = re.compile(r'module\.image_base_repository\["([^"]+)"\]\.aws_ecr_lifecycle_policy\.this(?:\[0\])?')
 EXCLUSION = [{'filter': 'stable', 'filter_type': 'WILDCARD'}]
 # What Terraform may leave unknown on a new repository: the identifiers the provider assigns, and the tag maps that are
 # computed from the provider default tags (all empty here, so the marker is an empty object).
@@ -52,12 +55,22 @@ BASE_TAGS = {'ManagedBy': 'Terraform', 'Repository': 'alric-corp/alric-container
              'Environment': 'DEV', 'Purpose': 'image-base'}
 
 
+def increment_contract(created):
+    """Use the reviewed creation list to select the pre-migration or indexed addresses for the entire DEV root."""
+    addresses = vp.expected_addresses('dev')
+    if any(LIFECYCLE.fullmatch(address) and not address.endswith('[0]') for address in created):
+        # The ECR module moved exactly these singleton policy resources to their count index zero.
+        return [address.removesuffix('[0]') if vp.LIFECYCLE_POLICY_INSTANCE.fullmatch(address) else address
+                for address in addresses]
+    return addresses
+
+
 def read_created(path):
     """The addresses the plan may create, as a list; the file must be well formed and inside the contract."""
     lines = Path(path).read_text(encoding='ascii').splitlines()
     if not lines or any(not line for line in lines) or len(set(lines)) != len(lines):
         raise VerificationError('the list of created addresses is empty, has a blank line or repeats an address')
-    contract = set(vp.expected_addresses('dev'))
+    contract = set(increment_contract(lines))
     outside = sorted(set(lines) - contract)
     if outside:
         raise VerificationError(f'addresses outside plan-addresses.txt: {outside}')
@@ -178,7 +191,7 @@ def verify(plan, created, plan_json='<memory>', plan_sha256=None):
     if not isinstance(plan, dict):
         report.add('plan_json', False, 'the plan JSON is not an object')
         return _document(report, plan_sha256, created)
-    contract = vp.expected_addresses('dev')
+    contract = increment_contract(created)
     created_set = set(created)
     new_artifacts = increment_artifacts(created)
     report.run('terraform_version', lambda: vp._version_check(plan))
