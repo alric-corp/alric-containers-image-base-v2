@@ -123,7 +123,7 @@ class FakeReadApi:
     def pr_commits(self, number, expected):
         r = self.repo
         paths = sorted(p for p in r.head if r.base.get(p) != r.head[p])
-        return [{'sha': 'c' * 40, 'author_id': r.pr['author_id'], 'committer_id': r.pr['author_id'], 'message': 'chore: update\n',
+        return [{'sha': r.head_sha, 'author_id': r.pr['author_id'], 'committer_id': r.pr['author_id'], 'message': 'chore: update\n',
                  'parents': 1, 'files': paths}][:expected] if r.commit_details is None else copy.deepcopy(r.commit_details)
 
 
@@ -245,9 +245,9 @@ class VerifyTests(unittest.TestCase):
         """A commit added and reverted, a co-author or a merge commit does not show in the net diff."""
         repo = FakeRepo()
         repo.pr['commits'] = 2
-        good = {'sha': 'c' * 40, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': 'chore: update\n', 'parents': 1,
+        good = {'sha': HEAD, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': 'chore: update\n', 'parents': 1,
                 'files': [PATH, 'pipeline/release/nodejs24/v1.2.4/PINS']}
-        repo.commit_details = [good, {**good, 'sha': 'd' * 40, 'files': ['.github/workflows/ci.yml']}]
+        repo.commit_details = [{**good, 'sha': 'd' * 40, 'files': ['.github/workflows/ci.yml']}, good]
         self.hold(repo, 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE')
         for change, code in (({'message': 'x\n\nCo-authored-by: Y <y@example.invalid>'}, 'COMMIT_HAS_CO_AUTHOR'),
                              ({'author_id': AUTHOR + 1}, 'COMMIT_AUTHOR_NOT_ALLOWED'), ({'parents': 2}, 'COMMIT_NOT_LINEAR')):
@@ -255,6 +255,24 @@ class VerifyTests(unittest.TestCase):
                 repo = FakeRepo()
                 repo.commit_details = [{**good, **change}]
                 self.hold(repo, code)
+
+    def test_the_commits_are_read_before_the_closing_reread_of_the_pr(self):
+        """P3: details read after the last re-read were not tied to the head the verification started from."""
+        repo = FakeRepo()
+        order = []
+        read, commits = FakeReadApi.pull_details, FakeReadApi.pr_commits
+        FakeReadApi.pull_details = lambda self, number: (order.append('pull'), read(self, number))[1]
+        FakeReadApi.pr_commits = lambda self, number, expected: (order.append('commits'), commits(self, number, expected))[1]
+        try:
+            self.assertEqual(verify_it(repo)['decision'], 'ELIGIBLE')
+        finally:
+            FakeReadApi.pull_details, FakeReadApi.pr_commits = read, commits
+        self.assertEqual(order, ['pull', 'commits', 'pull'])
+
+    def test_commits_of_another_head_are_a_hold(self):
+        repo = FakeRepo()
+        repo.commit_details = [{'sha': 'd' * 40, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': 'x\n', 'parents': 1, 'files': [PATH]}]
+        self.hold(repo, 'COMMITS_NOT_THE_HEAD')
 
     def test_the_commits_come_from_the_api_with_the_count_of_the_pr(self):
         repo = FakeRepo()
