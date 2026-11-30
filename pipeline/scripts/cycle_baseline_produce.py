@@ -206,6 +206,91 @@ def entry_of(unit, report, sbom, sbom_digest, now=None):
     return entry
 
 
+def _object_digest(observation, name):
+    rows = [row for row in observation['reads'] if isinstance(row, dict) and row.get('service') == 's3'
+            and row.get('operation') == 'GetObject' and row.get('subject') == name]
+    if len(rows) != 1 or rows[0].get('result') != 'FOUND' or not isinstance(rows[0].get('sha256'), str) \
+            or not baseline.HEX64.fullmatch(rows[0]['sha256']):
+        raise Refused(f'the collector does not prove the durable object {name}')
+    return rows[0]['sha256']
+
+
+def renewed(unit, catalog, prior_report, sbom, archive, run, artifact, now=None):
+    """Reproduce the protected baseline and renew it with a later collector of the very same promoted release.
+
+    Run and artifact are the unmodified responses for the collector attempt and its artifact from the GitHub API.
+    The former SBOM and report are the preserved evidence reviewed alongside the catalog. Return a candidate entry.
+    """
+    now = time.time() if now is None else now
+    old = baseline.strict_json(catalog)
+    if not isinstance(old, dict) or not isinstance(old.get('baselines'), list) \
+            or not all(isinstance(item, dict) and isinstance(item.get('unit'), str) for item in old['baselines']):
+        raise Refused('the protected catalog is unreadable')
+    previous = [item for item in old['baselines'] if item['unit'] == unit]
+    if len(previous) != 1:
+        raise Refused('renewal requires an existing protected entry of the unit')
+    loaded = baseline.load(catalog, [item['unit'] for item in old['baselines']], route.factory_packages(), now)
+    if loaded['errors']:
+        raise Refused('the protected catalog has invalid entries')
+    previous = previous[0]
+    digest = 'sha256:' + previous['sbom']['sha256']
+    if entry_of(unit, prior_report, sbom, digest, now) != previous:
+        raise Refused('the preserved evidence does not reproduce the protected entry')
+    report = _report(archive)
+    if not all(isinstance(value, dict) for value in (report, run, artifact)):
+        raise Refused('the report or GitHub metadata is not an object')
+    repository, head, source = run.get('repository'), run.get('head_repository'), artifact.get('workflow_run')
+    if not all(isinstance(value, dict) for value in (repository, head, source)) or not isinstance(repository.get('owner'), dict):
+        raise Refused('the collector has no repository or owner identity')
+    repo_id, owner_id = repository.get('id'), repository['owner'].get('id')
+    run_id, attempt, sha = run.get('id'), run.get('run_attempt'), run.get('head_sha')
+    collector = f'r{run_id}-a{attempt}'
+    if not (type(repo_id) is int and repo_id > 0 and type(owner_id) is int and owner_id > 0
+            and repository.get('full_name') == _sibling('cycle_actions_adapter').REPOSITORY
+            and head.get('full_name') == repository['full_name'] and head.get('id') == repo_id
+            and type(run_id) is int and type(attempt) is int and baseline.RELEASE.fullmatch(collector)
+            and run.get('event') == 'workflow_dispatch' and run.get('head_branch') == 'develop'
+            and run.get('path') == '.github/workflows/independent-read-dev.yml' and run.get('status') == 'completed'
+            and run.get('conclusion') == 'success' and isinstance(sha, str) and baseline.SHA.fullmatch(sha)
+            and report.get('collector') == {'run': collector, 'sha': sha}
+            and type(artifact.get('id')) is int and artifact['id'] > 0 and artifact.get('name') == f'factory-v2-dev-independent-read-reports-{collector}'
+            and source.get('id') == run_id and source.get('head_sha') == sha and source.get('head_branch') == 'develop'
+            and source.get('repository_id') == source.get('head_repository_id') == repo_id
+            and artifact.get('size_in_bytes') == len(archive) and artifact.get('digest') == 'sha256:' + hashlib.sha256(archive).hexdigest()):
+        raise Refused('the report archive is not bound to the successful develop collector attempt and its listed digest')
+    candidate = entry_of(unit, report, sbom, digest, now)
+    if any(candidate[k] != previous[k] for k in ('release', 'build_run', 'build_sha', 'release_record', 'sbom')):
+        raise Refused('renewal must preserve the release record, build and SBOM')
+    started, ended = baseline.epoch_of(run.get('run_started_at')), baseline.epoch_of(run.get('updated_at'))
+    completed = baseline.epoch_of(candidate['independent_read']['completed_at'])
+    if collector == previous['independent_read']['collector_run'] or completed <= loaded['entries'][unit]['completed'] \
+            or started is None or ended is None or not started <= completed <= min(ended, now) \
+            or (now - completed) // 86400 > min(loaded['max_age_days'], DEFAULT_MAX_AGE_DAYS):
+        raise Refused('the report is not a fresh independent observation within the new collector attempt')
+    operation = report.get('operation')
+    if not isinstance(operation, str) or not re.fullmatch(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*', operation) \
+            or not isinstance(report.get('operation_sha'), str) or not baseline.SHA.fullmatch(report['operation_sha']) \
+            or (operation, report['operation_sha']) != (prior_report.get('operation'), prior_report.get('operation_sha')):
+        raise Refused('the operation differs from the prior observed promotion')
+    release = candidate['release']
+    required = {'caller_matches_configured_account_and_role', 'source_github_origin_sha_attempt_workflow',
+                'operation_github_origin_sha_attempt_workflow', 'approval_binds_release', 'collection_interval', 'receipt_links:' + unit}
+    observing = report['record'] == 'independent-promotion-observation-dev'
+    if observing:
+        required.update(('operation_develop_origin', 'positive_execution_evidence', 'closing_evidence', 'job_conclusion_matches_attestation'))
+    required.add(('event_links:' if observing else 'derived_completed_event:') + unit)
+    required.update(('promoted_state:' if observing else 'state_links:') + member for member in baseline._members(unit))
+    if not required <= {item['check'] for item in report['checks']}:
+        raise Refused('the new observation lacks proof of origin, approval, receipt, completed event or state')
+    objects = [f'v2/DEV/releases/{repo_id}-{owner_id}/{release}.json', f'v2/DEV/approvals/{repo_id}-{owner_id}/{release}.json',
+               f'v2/DEV/receipts/{unit}/{operation}.json', f'v2/DEV/evidence/{unit}/{operation}/COMPLETED.json']
+    for name in objects + [f'v2/DEV/state/{member}.json' for member in sorted(baseline._members(unit))]:
+        current = _object_digest(report, name)
+        if name in objects and _object_digest(prior_report, name) != current:
+            raise Refused(f'immutable promotion evidence changed: {name}')
+    return candidate
+
+
 def merged(existing, entry, max_age_days=None):
     """The text of the file with ``entry`` in it (replacing the entry of its unit), in order; the file is read by the evaluator's reader."""
     if existing is None:
@@ -256,6 +341,9 @@ def main(argv=None):
     make.add_argument('--report', required=True)
     make.add_argument('--sbom', required=True)
     make.add_argument('--sbom-digest', required=True)
+    renew = commands.add_parser('renew', help='emit a candidate for the same release from a fresh independent read and preserved SBOM')
+    for name in ('file', 'unit', 'prior-report', 'sbom', 'report', 'run-json', 'artifact-json'):
+        renew.add_argument('--' + name, required=True)
     put = commands.add_parser('merge')
     put.add_argument('--file', required=True)
     put.add_argument('--entry', required=True)
@@ -267,6 +355,12 @@ def main(argv=None):
     try:
         if arguments.command == 'verify':
             print(verified(Path(arguments.file).read_bytes(), Path(arguments.evidence)))
+        elif arguments.command == 'renew':
+            entry = renewed(arguments.unit, Path(arguments.file).read_bytes(), _report(_read(arguments.prior_report, REPORT_LIMIT)),
+                            _read(arguments.sbom, SBOM_LIMIT), _read(arguments.report, REPORT_LIMIT),
+                            baseline.strict_json(_read(arguments.run_json, REPORT_LIMIT)),
+                            baseline.strict_json(_read(arguments.artifact_json, REPORT_LIMIT)))
+            print(json.dumps(entry, indent=2, ensure_ascii=True))
         elif arguments.command == 'entry':
             entry = entry_of(arguments.unit, _report(_read(arguments.report, REPORT_LIMIT)), _read(arguments.sbom, SBOM_LIMIT),
                              arguments.sbom_digest)

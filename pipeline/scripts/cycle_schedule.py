@@ -927,6 +927,15 @@ def _selected_row(row, window, baselines, at, now):
     if reasons:
         _require_selection(second['state'] == 'NOT_CONSULTED', 'unexpected second source for a changed basis')
     else:
+        sbom = second['baseline_sbom']
+        if sbom.get('source') == 'EVIDENCE' and row['baseline'].get('source') != 'EVIDENCE':
+            entry = baselines['units'][unit]
+            completed = adapter._epoch(sbom.get('completed_at'))
+            _require_selection(baselines['state'] == 'OK' and entry['state'] == 'USED' and entry['release'] == sbom['release']
+                               and completed is not None and 0 <= now - completed
+                               and type(sbom['max_age_days']) is int and 0 < sbom['max_age_days'] == baselines['effective_max_age_days']
+                               <= DEFAULT_MAX_BASELINE_AGE_DAYS and (now - completed) // DAY_SECONDS <= sbom['max_age_days'],
+                               'retained build SBOM has expired or differs from the protected release')
         wolfi, upstream = second['wolfi'], second['upstream']
         reads = wolfi['reads']
         _require_selection([r['arch'] for r in reads] == list(necessity.ARCHES), 'incomplete Wolfi source readings')
@@ -1339,6 +1348,26 @@ class Evaluation:
             raise outcome
         return outcome
 
+    @staticmethod
+    def _governed_preflight_refusal(document, row, read):
+        hold = read['hold'] or {}
+        title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
+        cycle = read['cycle']
+        continuity, finops = document.get('continuity'), document.get('finops')
+        return (read['outcome'] == 'HOLD' and row['conclusion'] == 'failure' and row['head_branch'] == 'develop'
+                and row['event'] == 'workflow_dispatch' and title is not None and title.lastindex == 4
+                and title[4] == hold.get('decision') and title[2] == row['head_sha'] == cycle['source_sha']
+                and len(cycle['units']) == 1 and cycle['op_id'] == runner.cycle_op_id(cycle['run_id'], cycle['attempt'])
+                and cycle['window'] == runner.cycle_window(cycle['run_id']) and isinstance(continuity, dict) and continuity.get('initial_sha') == row['head_sha']
+                and isinstance(finops, dict) and finops.get('preflights') == [] and finops.get('measurement') is None
+                and read['build_sha'] is None and not read['advances'] and not read['entries'] and document.get('decisions') == []
+                and 'schedule_decision' not in document and 'resumed_from' not in document
+                and hold.get('stage') == 'schedule' and hold.get('code') == 'GOVERNED_ADMISSION_REFUSED'
+                and hold.get('cause') in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
+                                          'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
+                and type(hold.get('dispatches')) is int and hold['dispatches'] == 0
+                and hold.get('detail') == 'governed admission refused before the first effect')
+
     def _classify(self, row):
         run, attempt = row['id'], row['run_attempt']
 
@@ -1375,6 +1404,8 @@ class Evaluation:
         if cycle['run_id'] != str(run) or cycle['attempt'] != str(attempt) or sorted(cycle['units']) != sorted(row['units']):
             raise unread('CYCLE_RECORD_INVALID', 'the record is not of the run, attempt and units of its listing')
         read.update(run_id=run, window=cycle['window'])
+        if self._governed_preflight_refusal(document, row, read):
+            return ('REFUSAL', {'run_id': run, 'code': read['hold']['code']})
         if read['outcome'] == 'COMPLETE':
             expected = [(stage, units) for stage, units in runner.planned(cycle['units'])]
             seen = [(entry['stage'], entry['units']) for entry in read['entries']]
@@ -1646,17 +1677,16 @@ class Evaluation:
             raise self._indexes[arch]
         return self._indexes[arch]
 
-    def baseline_sbom(self, unit, members, read):
-        """The packages the last COMPLETE build of the unit resolved, from the SPDX SBOMs that build preserved: (them, the read).
+    @staticmethod
+    def evidence_packages(entry):
+        return dict(entry['packages']), {'source': 'EVIDENCE', 'release': entry['release'], 'build_run': entry['build_run'],
+                                         'sha256': entry['sbom']['sha256'], 'packages_sha256': entry['sbom']['packages_sha256'],
+                                         'packages': entry['sbom']['count']}
 
-        A baseline that is evidence of the file carries the packages itself (its SBOM was read when the entry was produced), so nothing is
-        downloaded and an artifact that expired changes nothing.
-        """
-        entry = read.get('evidence')
-        if entry is not None:
-            return dict(entry['packages']), {'source': 'EVIDENCE', 'release': entry['release'], 'build_run': entry['build_run'],
-                                             'sha256': entry['sbom']['sha256'], 'packages_sha256': entry['sbom']['packages_sha256'],
-                                             'packages': entry['sbom']['count']}
+    def baseline_sbom(self, unit, members, read):
+        """Read the build SBOM. After retention, the proven package inventory of the same release can supply it."""
+        if read.get('evidence') is not None:
+            return self.evidence_packages(read['evidence'])
         def unread(reason, **data):
             return Stop('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
         built = [entry for entry in read['entries'] if entry['stage'] == 'build' and entry.get('run_id') is not None]
@@ -1668,6 +1698,22 @@ class Evaluation:
             raise unread('the artifacts of the build run were not listed', run=run, detail=str(found)[:120])
         name = necessity.SBOM_ARTIFACT.format(attempt=attempt)
         listed = [item for item in found if item.get('name') == name]
+        build = built[0]
+        proof = build.get('proof')
+        created = adapter._epoch(proof.get('created_at')) if isinstance(proof, dict) else None
+        if (len(listed) == 1 and listed[0].get('expired') is True and type(listed[0].get('id')) is int
+                or not listed and created is not None and self._age_days(created) >= RETENTION_DAYS):
+            missing = unread('the SBOM expired and the protected catalog has no matching proof for this build', run=run)
+            loaded, error = self.baseline_file()
+            entry = loaded['entries'].get(unit) if error is None else None
+            if entry is None or read['outcome'] != 'COMPLETE' or read['build_sha'] != entry['build_sha'] \
+                    or build.get('sha') != entry['build_sha'] or entry['release'] != f'r{run}-a{attempt}' \
+                    or build.get('conclusion') != 'success' or unit not in build['units'] or unit not in read['cycle']['units'] \
+                    or listed and listed[0].get('digest') not in (None, 'sha256:' + entry['sbom']['sha256']):
+                raise missing
+            _, entry, _, limit = self.evidence_state(unit, missing)
+            packages, evidence = self.evidence_packages(entry)
+            return packages, {**evidence, 'replaces': name, 'completed_at': entry['completed_at'], 'max_age_days': limit}
         if len(listed) != 1 or listed[0].get('expired') is not False or not isinstance(listed[0].get('id'), int) \
                 or not isinstance(listed[0].get('digest'), str):
             raise unread(f'the build run has not exactly one live artifact {name} with a digest', run=run)

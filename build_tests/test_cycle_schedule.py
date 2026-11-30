@@ -523,6 +523,37 @@ class RealRunsTests(unittest.TestCase):
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
 
+    def test_governed_preflight_refusal_is_skipped_only_with_its_own_token_and_zero_effects(self):
+        unit, run = 'python3-13', 49000000005
+        token = 'r49000000001-a1.49000000002.' + 'a' * 64 + '.' + 'b' * 64
+        record = derived(REAL['records']['45295882505'], run, unit, source_sha=HEAD, window=schedule.runner.cycle_window(str(run)), outcome='HOLD')
+        record.pop('resumed_from', None)
+        record['continuity'].update(build_sha=None, advances=[])
+        record.update(stages=[], decisions=[], finops={'preflights': [], 'measurement': None},
+                      hold={'code': 'GOVERNED_ADMISSION_REFUSED', 'stage': 'schedule', 'cause': 'GOVERNED_PREFLIGHT_FOUNDATION',
+                            'detail': 'governed admission refused before the first effect', 'decision': token, 'dispatches': 0})
+        def result(data, current):
+            sim = Sim()
+            row = sim.add_run(run, unit, HEAD, data, conclusion='failure', created=NOW - 30)
+            row['display_title'] += ' decision ' + token
+            ev = evaluation(sim, (unit,), now=current)
+            ev.catalog = list(CATALOG)
+            observed = ev.cycle_rows()[0]
+            return ev.record_of(observed)[0], ev.baseline_state(unit)[0], ev.started_in_window(unit, ev.basis(HEAD, unit))
+        for current in (NOW, NOW + 86400):
+            with self.subTest(current=current):
+                kind, state, starts = result(record, current)
+                self.assertEqual((kind, state), ('REFUSAL', 'COMPLETE'))
+                self.assertNotIn(run, starts)
+        for change in (lambda r: r['hold'].update(decision=token[:-1] + 'c'), lambda r: r['hold'].update(dispatches=1),
+                       lambda r: r['hold'].update(cause='SCHEDULE_PRIOR_INTENT_UNKNOWN'),
+                       lambda r: r['hold'].update(cause='SCHEDULE_ARTIFACT_ABSENT'), lambda r: r.update(schedule_decision={}),
+                       lambda r: r.update(stages=[REAL['records']['45295882505']['stages'][0]]),
+                       lambda r: r['cycle'].update(window='another-window'), lambda r: r['finops'].update(preflights=[{}])):
+            changed = copy.deepcopy(record)
+            change(changed)
+            self.assertEqual(result(changed, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
+
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
         sim = Sim().only(45296244455, 45296153695, 45295882505)
         state = evaluation(sim).cycle_state('python3-13')
@@ -4633,6 +4664,47 @@ class RepositoryBaselineTests(unittest.TestCase):
                 self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'), row)
                 self.assertEqual(row['baseline']['source'], 'EVIDENCE')
 
+    def retained_build(self, unit, *, missing=False, digest=None, created='2026-11-11T12:00:00Z', change=None, now=None):
+        entry = self.entries()['entries'][unit]
+        now = now or schedule.baseline_evidence.epoch_of('2027-02-10T12:00:00Z')
+        sim, run = Sim(), 49000000000
+        record = derived(REAL['records']['45295882505'], run, unit=unit, source_sha=entry['build_sha'], build_sha=entry['build_sha'])
+        build = record['stages'][0]
+        build.update(run_id=entry['build_run'], url=schedule.runner.run_url(R, entry['build_run']), sha=entry['build_sha'])
+        build['proof']['created_at'] = created
+        if change:
+            change(build)
+        sim.add_run(run, unit, entry['build_sha'], record, conclusion='success', created=now - 2 * 86400)
+        sim.artifacts[build['run_id']] = [] if missing else [{'name': f"sbom-and-build-inputs-{build['attempt']}", 'id': 123,
+                                                            'expired': True, 'digest': digest or 'sha256:' + entry['sbom']['sha256']}]
+        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        ev = evaluation(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)
+        ev.catalog = list(CATALOG)
+        ev._origins({}, [])
+        return ev.decide(unit), sim
+
+    def test_the_real_package_inventories_survive_their_build_archives_with_a_readable_COMPLETE(self):
+        for unit in ('go1-25', 'java21', 'python3-14'):
+            entry = self.entries()['entries'][unit]
+            for missing in (False, True):
+                with self.subTest(unit=unit, missing=missing):
+                    row, sim = self.retained_build(unit, missing=missing)
+                    self.assertEqual(row['decision'], 'NO_CHANGE', row)
+                    self.assertEqual(row['baseline']['run_id'], 49000000000)
+                    evidence = row['necessity']['baseline_sbom']
+                    self.assertEqual((evidence['source'], evidence['release'], evidence['sha256'], evidence['packages']),
+                                     ('EVIDENCE', entry['release'], entry['sbom']['sha256'], len(entry['packages'])))
+                    self.assertNotIn('/artifacts/123/zip', [call[1] for call in sim.calls])
+
+    def test_missing_proofs_do_not_substitute_a_different_build_or_revive_an_expired_entry(self):
+        cases = [dict(digest='sha256:' + '9' * 64), dict(change=lambda b: b.update(attempt=2)),
+                 dict(change=lambda b: b.update(sha='a' * 40)), dict(missing=True, created='2027-02-09T10:00:00Z')]
+        for case in cases:
+            row, _ = self.retained_build('java21', **case)
+            self.assertEqual((row['decision'], row['code']), ('HOLD', 'NECESSITY_BASELINE_NOT_READ'), row)
+        row, _ = self.retained_build('java21', now=schedule.baseline_evidence.epoch_of('2027-02-16T12:00:00Z'))
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'), row)
+
     def run_at(self, unit, days, table_pairs=None, others=('go1-27',)):
         """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""
         loaded = self.entries()
@@ -4897,6 +4969,18 @@ class ScheduledSelectionTests(unittest.TestCase):
                     self.assertNotEqual(selected['key'], pin['key'])
                 else:
                     self.assertEqual(selected, {'action': 'PIN_UPDATE_REQUEST', 'window': None, **pin})
+
+    def test_expiry_of_a_protected_sbom_is_checked_again_before_effects(self):
+        record = self.route_record(wolfi=True)
+        row = record['units'][0]
+        unit = row['unit']
+        release = 'r45000000000-a1'
+        record['baselines'].update(state='OK', effective_max_age_days=80, units={unit: {'state': 'USED', 'release': release, 'age_days': 80}})
+        row['necessity']['baseline_sbom'].update(source='EVIDENCE', release=release, completed_at=stamp(NOW - 81 * 86400 + 30), max_age_days=80)
+        for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
+            self.assertTrue(consumer(record, **self.expected))
+            with self.assertRaisesRegex(ValueError, 'retained build SBOM'):
+                consumer(record, **dict(self.expected, now=NOW + 31))
 
     def test_a_pin_for_another_unit_is_kept_and_a_quiet_verdict_has_no_action(self):
         record = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
