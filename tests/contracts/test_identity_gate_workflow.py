@@ -588,7 +588,18 @@ class TheCodeowners(unittest.TestCase):
         matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
         pinned = matrix['rules']['pull_request_target_allowed']
         self.assertEqual(list(pinned), ['identity-gate.yml'])
-        self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
+        # First PR of the rotation. The protected workflow must still have the old
+        # content. The only additional digest admits removing its per-PR cancellation.
+        current = WORKFLOW.read_bytes()
+        cancel_group = (b'concurrency:\n'
+                        b'  group: identity-gate-${{ github.event.pull_request.number }}\n'
+                        b'  cancel-in-progress: true\n\n')
+        self.assertEqual(current.count(cancel_group), 1)
+        self.assertEqual(hashlib.sha256(current).hexdigest(),
+                         '92937ff6073ae1c296e01b02587de9466a49e25c4239fd7f0ea54566ea078aca')
+        successor = current.replace(cancel_group, b'')
+        self.assertEqual(pinned['identity-gate.yml'],
+                         [hashlib.sha256(data).hexdigest() for data in (current, successor)])
 
     def test_every_real_protected_file_on_disk_is_covered(self):
         for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):
