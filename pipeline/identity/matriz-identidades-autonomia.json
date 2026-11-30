@@ -23,7 +23,6 @@
       "s3:PutLifecycleConfiguration"
     ],
     "untrusted_triggers": ["issue_comment", "pull_request", "pull_request_target", "push", "workflow_run"],
-    "hom_recovery_owner_transition": {"issue_234_comment": 7286780924, "function": "recover_hom", "writes": ["ecr:PutImage@H-6", "s3:PutObject@H-3", "s3:PutObject@H-4"]},
     "exclusive_writes": {
       "ecr:CompleteLayerUpload@P-4b": ["build_publish", "sign"],
       "ecr:InitiateLayerUpload@P-4b": ["build_publish", "sign"],
@@ -32,10 +31,10 @@
       "s3:PutObject@P-3": ["approve_dev", "promote_dev", "release_register", "retry_remediate"],
       "ecr:CompleteLayerUpload@H-6": ["promote_hom"],
       "ecr:InitiateLayerUpload@H-6": ["promote_hom"],
-      "ecr:PutImage@H-6": ["promote_hom"],
+      "ecr:PutImage@H-6": ["promote_hom", "recover_hom"],
       "ecr:UploadLayerPart@H-6": ["promote_hom"],
-      "s3:PutObject@H-3": ["approve_hom", "promote_hom"],
-      "s3:PutObject@H-4": ["promote_hom"]
+      "s3:PutObject@H-3": ["approve_hom", "promote_hom", "recover_hom"],
+      "s3:PutObject@H-4": ["promote_hom", "recover_hom"]
     },
     "production_classes": ["P-1", "P-2", "P-3", "P-4a", "P-4b", "P-4c", "X-1", "H-1", "H-2", "H-3", "H-4", "H-5", "H-6"]
   },
