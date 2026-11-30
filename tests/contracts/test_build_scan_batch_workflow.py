@@ -61,12 +61,13 @@ WINDOW = 'dev-v2-fixture-window'
 OF_THE_PUBLICATION = ('published_digest', 'read_back_matches', 'image_tag_sent', 'signature', 'receipt')
 
 # SHA-256 of each step of the base 844b9159ba9bb77079b2c4c836e71d06f5fd9759, as the reader of
-# these tests gives it (json.dumps of the step, keys sorted). A step named here must still be that.
+# these tests gives it (json.dumps of the step, keys sorted), with the #234 Python isolation
+# change for the pinned CLI installation and the publish job. A step named here must still be that.
 OF_THE_BASE = {
     (BUILD, 'Check out the authorized commit'): '5a2c232dd674d41b9be21053d65837149457311aca1f0618a87563e4b69d7ecc',
     (BUILD, 'Confirm the checked-out commit'): 'b6b164e00621cdb7e9b25157c031108fbf4433cf46fc560388ad42b8fe305b11',
     (BUILD, 'Set up Python'): '976bf2abaf277bc48951f75710b9ac4f8bda34e5081ba5ee52256b339ef2816c',
-    (BUILD, 'Install the pinned CLI (CL-17 §5)'): '32d08fa1f34c11418927a5a2a542575b2d6fc9aaa01e291d5d172887d19aefb6',
+    (BUILD, 'Install the pinned CLI (CL-17 §5)'): 'c9871a925262bce7885e2b1982c54de89e1b81c7635eb19e92ab64be38871e15',
     (BUILD, 'Set up QEMU for arm64'): '00be380013a8d1706717747f8c6ad60e4321f75cd00a3762763e47adeffdb943',
     (BUILD, 'Record the melange version'): '1afb7e23cd4783bf71aba85281f9c0112feb39361bc3e6d3aebb1481345ccbd9',
     (BUILD, 'Generate an ephemeral melange signing key'):
@@ -87,7 +88,7 @@ OF_THE_BASE = {
 }
 # The scan step of one unit on the base (it had no ``if``), and the whole publish job on the base.
 SCAN_ONE_OF_THE_BASE = 'bdfa82ac46429eb691629309f2876bf6dfe3387f33e6aba82f1ddcf5c4df3633'
-PUBLISH_JOB_OF_THE_BASE = '72c38c2754df53132567144b5e3b2a87c9b18369d68563963aad3f7a5d322e4e'
+PUBLISH_JOB_OF_THE_BASE = '81aaf2d543f7e8d9bbc0ebf10e5fcdc719f59644eaf5bfbbdee8451d88272fec'
 # The build job of the base but for its steps: name, runner, time limit, permissions, outputs, env.
 BUILD_JOB_HEAD_OF_THE_BASE = 'e61e0340c5887c6b25574f5431e26b5fd4593e977c2ccad01e684752ac7f058c'
 STEPS_THE_BATCH_CHANGED = (CHECK, RESOLVE, SCAN_ONE, SCAN_BATCH)

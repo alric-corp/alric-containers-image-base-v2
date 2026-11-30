@@ -379,7 +379,7 @@ class InvocationTests(unittest.TestCase):
         for fragment in ('env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true',
                          'AWS_CONFIG_FILE="$base/identity/aws-config"',
                          'AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials"',
-                         'PYTHONPATH="$GITHUB_WORKSPACE"', f'"$python_bin" {RUNNER}'):
+                         'PYTHONPATH="$base/modules"', f'"$python_bin" {RUNNER}'):
             self.assertIn(fragment, command)
 
     def test_the_options_of_the_runner(self):

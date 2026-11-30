@@ -2220,7 +2220,7 @@ class OptionBWorkflowTests(unittest.TestCase):
         self.assertIn('assert d.get("Version") == 1', self.INSTALL)
         self.assertIn('echo "$java_sha" > "$work/java-db.sha256"', self.INSTALL)
 
-    GUARD_OPENER = ('python3 - "$jdb/trivy-java.db" <<\'PY\' '
+    GUARD_OPENER = ('python3 -I - "$jdb/trivy-java.db" <<\'PY\' '
                     '|| fail "the Trivy Java database is incomplete or damaged"\n')
 
     def _java_db_guard(self, path):
@@ -2529,7 +2529,7 @@ class AwsSdkDependencyTests(unittest.TestCase):
         self.assertLess(self._index(self.WHEEL_STEP), self._index(self.SDK_STEP))
         self.assertLess(self._index(self.SDK_STEP), self._index(self.FIRST_CLI_STEP))
         script = _step(self.SDK_STEP)['run']
-        self.assertIn('"$base/venv/bin/python" -m pip install', script)
+        self.assertIn('"$base/venv/bin/python" -I -m pip install', script)
         # P2-02: the pins live only in the versioned, hash-locked file, compared with the `aws`
         # extra by tests/contracts/test_workflow_dependencies.py; the step installs from that file.
         self.assertIn('--require-hashes --only-binary :all: --no-deps', script)
@@ -2539,7 +2539,7 @@ class AwsSdkDependencyTests(unittest.TestCase):
 
     def test_pip_check_and_import_version_run_in_the_cli_venv(self):
         script = _step(self.SDK_STEP)['run']
-        self.assertIn('"$base/venv/bin/python" -m pip check', script)
+        self.assertIn('"$base/venv/bin/python" -I -m pip check', script)
         self.assertIn('"$base/venv/bin/distroless-factory"', script)   # shebang read
         self.assertIn('#!$base/venv/bin/python', script)
         self.assertIn('env -i PATH=/usr/bin:/bin', script)

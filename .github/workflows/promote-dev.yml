@@ -159,12 +159,15 @@ jobs:
           # "$RUNNER_TEMP/factory-v2/venv" with no package index for the Factory distribution.
           # The build tooling is pinned by the environment, never fetched for the Factory package.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel" "$base/build"
           # The build venv: isolated. pip reaches its index ONLY for the build tooling, never for the
           # Factory package, which is built from the local checkout and installed from the local wheel.
-          python3 -m venv "$base/buildenv"
+          python3 -I -m venv "$base/buildenv"
           # P2-02 (KI-21 J2 debt; Owner D3): this job has id-token: write, so code installed here
           # could ask for the OIDC token. The build tooling comes only from the versioned,
           # hash-locked file: every distribution of its closure, exact version and sha256, wheels
@@ -172,21 +175,21 @@ jobs:
           # (--no-deps); pip refuses any file whose sha256 is not in the file, and pip check proves
           # the closure is complete. Not covered: the hashes are trusted as read from PyPI on
           # 2026-11-09; pip itself comes from the runner's Python (ensurepip of the venv).
-          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/buildenv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
-          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
+          "$base/buildenv/bin/python" -I -m pip check || fail "pip check found an incomplete build tooling closure"
           # Build only a wheel, pinned to this commit (CL-17 §4.1). --no-isolation uses the build
           # venv's pinned backend; setup.py validates HEAD == DISPATCH_SHA and a clean checkout.
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
-            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            "$base/buildenv/bin/python" -I -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
             || fail "the pinned wheel build failed (CL-17 §4.1: revision must equal the checkout HEAD)"
           wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
           [ -f "$wheel" ] || fail "no wheel was produced"
           # The runtime venv: install the local wheel with NO index at all for any package, so the
           # Factory distribution and its (empty) runtime dependencies come only from the wheel.
-          python3 -m venv "$base/venv"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$base/venv"
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel"), no index for the Factory distribution"
 
@@ -239,13 +242,16 @@ jobs:
           # needs PyPI to be reachable (an outage fails closed here); the hashes are trusted as
           # read from PyPI on 2026-11-09, not that the upstream release itself is benign.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt" || fail "the hash-locked AWS SDK did not install"
           # pip check: the installed set is complete and internally consistent.
-          "$base/venv/bin/python" -m pip check || fail "pip check found an inconsistent dependency set"
+          "$base/venv/bin/python" -I -m pip check || fail "pip check found an inconsistent dependency set"
           # Prove the interpreter checked below is the one the CLI uses: the distroless-factory
           # entry point is a script whose shebang points at $base/venv/bin/python.
           shebang="$(head -n 1 "$base/venv/bin/distroless-factory")"
@@ -921,7 +927,7 @@ jobs:
           curl -fsSL --retry 3 -o "$work/cosign" "$cosign_url"
           echo "${COSIGN_SHA256}  ${work}/cosign" | sha256sum -c - || fail "cosign does not match the pinned SHA-256"
           sudo install -m 0755 "$work/cosign" /opt/factory-v2/bin/cosign
-          cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
+          cosign_got="$(/opt/factory-v2/bin/cosign version --json | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["gitVersion"])')"
           [ "$cosign_got" = "$COSIGN_PIN" ] || fail "installed cosign is ${cosign_got}, not ${COSIGN_PIN}"
           # Trivy: the pinned release, verified against the pinned SHA-256 (not only the release
           # checksums.txt, which a swapped release would also carry) before install.
@@ -941,7 +947,7 @@ jobs:
             || fail "the Trivy database could not be fetched"
           db_sha="$(sudo sha256sum /opt/factory-v2/trivy-db/db/trivy.db | cut -d' ' -f1)"
           sudo install -m 0644 /opt/factory-v2/trivy-db/db/metadata.json "$work/metadata.json"
-          db_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
+          db_meta="$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/metadata.json")"
           # The Java index database, fetched now (outside the confinement) into the SAME cache-dir
           # as the scanner; the scan runs with --skip-java-db-update and no network. Trivy does NOT
           # fail on a corrupt or truncated Java DB (it ends with exit 0 and no jar coverage), so the
@@ -957,7 +963,7 @@ jobs:
           sudo chmod -R go+rX,go-w /opt/factory-v2/trivy-db
           [ "$(sudo head -c 15 "$jdb/trivy-java.db")" = "SQLite format 3" ] || fail "the Trivy Java database is not a SQLite file"
           [ "$(sudo stat -c %s "$jdb/trivy-java.db")" -ge 1048576 ] || fail "the Trivy Java database is truncated"
-          python3 - "$jdb/trivy-java.db" <<'PY' || fail "the Trivy Java database is incomplete or damaged"
+          python3 -I - "$jdb/trivy-java.db" <<'PY' || fail "the Trivy Java database is incomplete or damaged"
           import os, sqlite3, struct, sys
           path = sys.argv[1]
           with open(path, 'rb') as handle:
@@ -981,7 +987,7 @@ jobs:
               sys.exit('missing tables: %s' % sorted({'artifacts', 'indices'} - tables))
           PY
           sudo install -m 0644 "$jdb/metadata.json" "$work/java-metadata.json"
-          java_meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("Version") == 1, "Java DB Version != 1"; print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/java-metadata.json")" \
+          java_meta="$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("Version") == 1, "Java DB Version != 1"; print("Version=%s UpdatedAt=%s NextUpdate=%s DownloadedAt=%s" % (d.get("Version"), d.get("UpdatedAt"), d.get("NextUpdate"), d.get("DownloadedAt")))' "$work/java-metadata.json")" \
             || fail "the Trivy Java database metadata is unreadable or not Version 1"
           java_sha="$(sudo sha256sum "$jdb/trivy-java.db" | cut -d' ' -f1)"
           echo "$java_sha" > "$work/java-db.sha256"
@@ -993,7 +999,7 @@ jobs:
             > "$work/trusted_root.json" || fail "the trusted root could not be created"
           # Fail closed on the content: the offline verify needs at least one CA, one tlog and one
           # ctlog present in the trusted root.
-          python3 -c '
+          python3 -I -c '
           import json, sys
           root = json.load(open(sys.argv[1]))
           cas = root.get("certificateAuthorities") or []
@@ -1253,7 +1259,7 @@ jobs:
           workflow_path="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}"/}"; workflow_path="${workflow_path%@*}"
           contract_sha256="$(sha256sum "$GITHUB_WORKSPACE/docs/engineering/contrato-composicao-cli-cl-09.md" | cut -d' ' -f1)"
           FACTORY_WORKFLOW_PATH="$workflow_path" FACTORY_CONTRACT_SHA256="$contract_sha256" \
-          python3 - "$base/reports/context.json" "$GITHUB_WORKSPACE/policies" "$base/reports/started_at" "$base/reports/ended_at" <<'PY'
+          python3 -I - "$base/reports/context.json" "$GITHUB_WORKSPACE/policies" "$base/reports/started_at" "$base/reports/ended_at" <<'PY'
           import hashlib, json, os, pathlib, sys
           context_path, policies_dir, started_path, ended_path = sys.argv[1:5]
           # Policy digests, read in-process so a quoted or odd file name cannot break the shell (P3-3).

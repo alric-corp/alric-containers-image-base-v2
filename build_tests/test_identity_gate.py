@@ -10,8 +10,8 @@ fake GitHub API that records every check it is asked to write. What the tests pr
 - the evaluation is IDEMPOTENT: the same SHA gives the same verdict in ``opened``, ``ready_for_review``,
   ``reopened`` and a re-run, against an API that returns what the gate wrote; the gate reads neither reviews nor the
   checks already on the SHA, and only NOTES the protected paths in the summary (the review is the native one);
-- the check is written on the HEAD SHA of the event, never on the base, never when the head moved;
-- a moved head, a head that does not contain the base, a closed PR, a base that is not the protected branch, a fetch
+- the check is written on the HEAD SHA of the event, never on the base;
+- a moved head on an open PR, a head that does not contain the base, a base that is not the protected branch, a fetch
   that fails or times out, a malformed object: all are failures (fail closed);
 - the token is never on a command line nor in the environment of any child but the one that fetches; the hosts and
   the protected branch are constants; nothing of the PR reaches the log or the summary as a runner command.
@@ -69,7 +69,7 @@ class FakeApi:
 
     def __init__(self, world):
         self.world = world
-        self.created, self.calls = [], []
+        self.created, self.calls, self.compared = [], [], []
         self.state, self.base_ref = 'open', 'develop'
         self.head_sequence = None       # a list of head SHAs the PR reports, one per call (a moving head)
         self.behind = 0
@@ -85,6 +85,7 @@ class FakeApi:
 
     def compare(self, base_sha, head_sha):
         self.calls.append('compare')
+        self.compared.append((base_sha, head_sha))
         return {'behind_by': self.behind}
 
     def pull_files(self, number):
@@ -427,6 +428,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
                      'hosted/s3_conformance/x.py', 'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py',
                      'tools/wolfi_monitor/observations.py', 'tests/reference_ecr/model.py', 'setup.py', 'pyproject.toml',
                      'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json',
+                     'build_tests/baseline_real/sbom-and-build-inputs-1.zip', 'build_tests/test_cycle_baseline.py', 'build_tests/test_cycle_schedule.py', 'setup.cfg', 'MANIFEST.in',
                      'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_policy_check.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(gate.is_protected(path), path)
@@ -549,6 +551,32 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
         self.assertIn('Protected paths touched: .github/workflows/ci.yml', world.api.created[0]['summary'])
         self.assertIn('not by this check', world.api.created[0]['summary'])
 
+    def test_the_title_of_a_pass_says_when_a_protected_path_is_touched_and_the_check_name_does_not_change(self):
+        # P3 of the reviews of 290: a PR that touches a protected path had the same title as one that did not
+        plain, protected = World(self), World(self)
+        plain.pr({'docs/readme.md': 'x\n'})
+        self.protected_pr(protected)
+        plain.run()
+        protected.run()
+        self.assertEqual(plain.api.created[0]['title'], 'identity-gate: pass')
+        self.assertEqual(protected.api.created[0]['title'], 'identity-gate: pass (protected paths touched)')
+        self.assertEqual((plain.verdicts(), protected.verdicts()), ([(plain.head, 'success')], [(protected.head, 'success')]))
+        self.assertEqual(gate.CHECK_NAME, 'identity-gate')                         # the required check is by NAME, not by title
+        blocked = World(self)
+        blocked.pr({'docs/readme.md': 'x\n'})
+        blocked.api.behind = 2
+        blocked.run()
+        self.assertTrue(blocked.api.created[0]['title'].startswith('identity-gate: 1 reason(s) to block'))
+
+    def test_behind_by_is_asked_against_the_current_tip_of_the_protected_branch_by_name(self):
+        # P3 of the reviews of 289 and 290: it was asked against the base sha the event carries, which may be old
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run()
+        self.assertEqual(world.api.compared, [('develop', world.head)])
+        self.assertNotIn(world.base, [item[0] for item in world.api.compared])
+        self.assertEqual(world.api.compared[0][0], gate.DEFAULT_BRANCH)
+
     def test_a_pr_that_touches_nothing_protected_says_so(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
@@ -618,6 +646,33 @@ class TheStateOfThePullRequest(unittest.TestCase):
             self.assertEqual(world.verdicts(), [(world.head, 'failure')], moved_at)
             self.assertIn('moved', world.api.created[0]['summary'])
 
+    def test_closed_at_either_read_skips_publication_even_if_the_head_moved(self):
+        for closed_at in ('first', 'last'):
+            for moved in (False, True):
+                with self.subTest(closed_at=closed_at, moved=moved):
+                    world = World(self)
+                    world.pr({'docs/readme.md': 'x'})
+                    opened = world.api.pull(NUMBER)
+                    closed = dict(opened, state='closed', head={'sha': 'f' * 40 if moved else world.head})
+                    reads = [closed] if closed_at == 'first' else [opened, closed]
+                    with mock.patch.object(world.api, 'pull', side_effect=reads) as pull:
+                        self.assertEqual(world.run(), 0)
+                    self.assertEqual(pull.call_count, len(reads))
+                    self.assertEqual(world.verdicts(), [])
+
+    def test_invalid_or_missing_state_at_either_read_fails_closed(self):
+        for invalid in ({'state': 'unexpected'}, {}):
+            for invalid_at in ('first', 'last'):
+                with self.subTest(invalid=invalid, invalid_at=invalid_at):
+                    world = World(self)
+                    world.pr({'docs/readme.md': 'x'})
+                    opened = world.api.pull(NUMBER)
+                    reads = [invalid] if invalid_at == 'first' else [opened, invalid]
+                    with mock.patch.object(world.api, 'pull', side_effect=reads):
+                        world.run()
+                    self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+                    self.assertIn('state is missing or invalid', world.api.created[0]['summary'])
+
     def test_a_head_that_does_not_contain_the_base_is_blocked(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
@@ -630,12 +685,80 @@ class TheStateOfThePullRequest(unittest.TestCase):
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
 
+    def test_a_pull_request_that_is_not_open_when_the_gate_reads_it_gets_no_check_at_all(self):
+        # P3 of the integration of 298 and the defect found in the review of 301: the event ready_for_review ran after the merge and
+        # wrote a failure saying "No protected path touched", which is false. A neutral check is not the answer either: a check
+        # belongs to the SHA, not to the pull request, so a neutral written for a closed pull request on a head that an open pull
+        # request shares could replace its failure for a required check that accepts neutral. No check, a line in the log, exit 0.
+        for action in ('ready_for_review', 'synchronize', 'opened'):
+            world = World(self)
+            world.pr({'docs/readme.md': 'x\n'})
+            world.api.state = 'closed'                                                  # the API says `closed` for closed and for merged
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = world.run(action=action)
+            self.assertEqual(code, 0, action)
+            self.assertEqual(world.api.created, [], action)                            # nothing written, of any conclusion
+            self.assertNotIn('create', world.api.calls)
+            self.assertIn('identity-gate: not judged (the pull request is not open); no check written', out.getvalue())
+            self.assertNotIn('files', world.api.calls)                                  # no list of files was read, no path was looked at
+        # the case of the defect: two pull requests with the SAME head. The open one is blocked; the closed one writes nothing,
+        # so the failure of the open one is the only check on the SHA
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.behind = 3
+        world.run()                                                                     # the open pull request: failure on the head
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        world.api.state, world.api.behind = 'closed', 0                                  # the closed pull request, same head, later
+        world.run(action='ready_for_review')
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])                  # unchanged: no neutral, no success on top of it
+        self.assertEqual(len(world.api.created), 1)
+        # an error while judging (not a closed PR) is a failure, and its summary says the paths were not examined
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.head_sequence = ['f' * 40]
+        world.run()
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertIn('The paths of this pull request were not examined.', world.api.created[0]['summary'])
+        self.assertNotIn('No protected path touched', world.api.created[0]['summary'])
+        # a real verdict keeps saying what it examined
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run()
+        self.assertIn('No protected path touched.', world.api.created[0]['summary'])
+        # a pull request that was closed and is reopened is judged again, by the event reopened
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.run(action='reopened')
+        self.assertEqual(world.verdicts(), [(world.head, 'success')])
+
+    def test_two_runs_on_the_same_sha_an_open_one_with_a_violation_and_a_closed_one_never_end_on_success_or_neutral(self):
+        # P2 of the review 7194377207 of 301: the check belongs to the SHA. The open pull request has a REAL violation of the verifier
+        # of the base (a workflow outside the matrix, V-5); the closed one shares the head. Whatever the order of the two runs, the last
+        # conclusion on the SHA is the failure, and the sequence has no success and no neutral.
+        violation = {'.github/workflows/new.yml': 'name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs: {}\n'}
+        for order, events in (('open, then closed', ('open', 'closed')), ('closed, then open', ('closed', 'open')),
+                              ('closed, open, closed (a reopen)', ('closed', 'open', 'closed'))):
+            world = World(self)
+            world.pr(violation)
+            sequence = []
+            for state in events:
+                world.api.state = state
+                world.run(action='reopened' if state == 'open' else 'ready_for_review')
+                sequence = [item['conclusion'] for item in world.api.created]
+            self.assertTrue(sequence, order)
+            self.assertEqual(set(sequence), {'failure'}, order)                          # every check ever written on the SHA is the failure
+            self.assertNotIn(sequence[-1], ('success', 'neutral'), order)               # the last conclusion on the SHA
+            self.assertEqual({item['head_sha'] for item in world.api.created}, {world.head}, order)
+            self.assertEqual(len(world.api.created), events.count('open'), order)       # the closed pull request wrote nothing at all
+            self.assertIn('V-5', world.api.created[-1]['summary'], order)
+
     def test_a_closed_pull_request_and_a_base_that_is_not_the_protected_branch(self):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         world.api.state = 'closed'
         world.run()
-        self.assertIn('not open', world.api.created[0]['summary'])
+        self.assertEqual(world.verdicts(), [])                                         # not judged: no check at all, see below
         world.api.created.clear()
         world.api.state, world.api.base_ref = 'open', 'feature'
         world.run()
