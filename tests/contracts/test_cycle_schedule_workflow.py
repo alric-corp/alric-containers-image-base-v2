@@ -152,7 +152,7 @@ def dispatch_problems(job):
     expected = ('Check dispatch authority', 'Check out evaluated source', 'Set up Python',
                 'Install the evaluated catalog', 'Verify the decision and prepare the handoff',
                 'Record the dispatch intent', 'Dispatch through the cycle runner', 'Record the dispatched cycle',
-                'Publish pin update requests')
+                'Verify repetition of the manual proof', 'Publish pin update requests')
     if tuple(step.get('name') for step in steps) != expected:
         return out + ['closed governed dispatch step order']
     if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
@@ -165,7 +165,7 @@ def dispatch_problems(job):
         if 'continue-on-error' in step or '${{' in step.get('run', ''):
             out.append('dispatch cannot suppress failures or interpolate expressions into shell')
     for index, step in enumerate(steps):
-        if 'if' in step and index not in (5, 6, 7, 8):
+        if 'if' in step and index not in (5, 6, 7, 8, 9):
             out.append('required dispatch guard can be skipped')
     if 'secrets.' in json.dumps(job) or 'toJSON(vars)' in json.dumps(job):
         out.append('unexpected credential in dispatch')
@@ -209,7 +209,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_intent_precedes_post_and_child_receipt_follows_post(self):
         steps = load(TEXT)['jobs']['dispatch']['steps']
-        prepare, intent, send, receipt, pins = steps[-5:]
+        prepare, intent, send, receipt, repeat, pins = steps[-6:]
         self.assertIn('--prepare-intent "$RUNNER_TEMP/cycle-handoff/intent.json"', prepare['run'])
         self.assertEqual(intent['id'], 'intent')
         self.assertEqual(send['env']['INTENT_ID'], '${{ steps.intent.outputs.artifact-id }}')
@@ -218,6 +218,11 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
                        '--receipt-out "$RUNNER_TEMP/cycle-handoff/dispatch-receipt.json"'):
             self.assertIn(option, send['run'])
         self.assertEqual(receipt['if'], "steps.send.outputs.child_receipt == 'true'")
+        self.assertEqual(repeat['if'], "github.event_name == 'workflow_dispatch' && steps.send.outputs.child_receipt == 'true'")
+        self.assertIn('--prepare-intent "$repeat_dir/intent.json"', repeat['run'])
+        self.assertNotIn('--intent-artifact-id', repeat['run'])
+        self.assertIn("grep -Fxq 'action=ALREADY_DISPATCHED'", repeat['run'])
+        self.assertIn('[[ ! -e "$repeat_dir/intent.json" ]]', repeat['run'])
         self.assertEqual(pins['if'], "!cancelled() && steps.prepare.outputs.pin_requests == 'true'")
         for step, filename in ((intent, 'intent.json'), (receipt, 'dispatch-receipt.json'), (pins, 'pin-update-request.json')):
             self.assertEqual(step['with']['path'], '${{ runner.temp }}/cycle-handoff/' + filename)
