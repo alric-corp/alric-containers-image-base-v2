@@ -23,6 +23,7 @@
       "s3:PutLifecycleConfiguration"
     ],
     "untrusted_triggers": ["issue_comment", "pull_request", "pull_request_target", "push", "workflow_run"],
+    "hom_recovery_owner_transition": {"issue_234_comment": 7286780924, "function": "recover_hom", "writes": ["ecr:PutImage@H-6", "s3:PutObject@H-3", "s3:PutObject@H-4"]},
     "exclusive_writes": {
       "ecr:CompleteLayerUpload@P-4b": ["build_publish", "sign"],
       "ecr:InitiateLayerUpload@P-4b": ["build_publish", "sign"],
