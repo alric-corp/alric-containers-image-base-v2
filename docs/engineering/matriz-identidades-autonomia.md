@@ -76,7 +76,7 @@ O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `
 
 | Classe | Recurso (genérico) | Ações | Escrita |
 | --- | --- | --- | --- |
-| H-1 | bucket de registros HOM, nível do bucket | `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration`, `s3:ListBucket`, `s3:ListBucketVersions` | não |
+| H-1 | bucket de registros HOM, nível do bucket | `s3:GetBucketObjectLockConfiguration`, `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:GetEncryptionConfiguration`, `s3:GetLifecycleConfiguration`, `s3:ListBucket`, `s3:ListBucketVersions` | não |
 | H-2 | o mesmo bucket, prefixos `v2/HOM/` de releases, approvals, evidence e receipts | `s3:GetObject`, `s3:GetObjectVersion` | não |
 | H-3 | os mesmos quatro prefixos | `s3:PutObject` (create-once) | sim |
 | H-4 | chaves individuais de estado e a trava do destino | `s3:GetObject`, `s3:PutObject` | sim |
@@ -111,7 +111,7 @@ Para DEV, toda ação listada em `needs` está concedida por uma classe da inlin
 | G-5 | DEV | A inline viva não foi lida | texto: read-back do Owner (CL-10 §4.10); efeito: observação de workflow hospedado só de leitura (§11) |
 | G-6 | DEV | A leitura de retenção do preflight do S3 de registros (#237) chama a API `GetBucketLifecycleConfiguration`, cuja ação IAM é **`s3:GetLifecycleConfiguration`** e que a role não concede (a #237 declara isso para esta matriz). Efeito: `HOLD`, nunca `PASS` | falta real segundo a documentação da inline; **autorizada a resolver pela D59 §2**: primeiro a prova por workflow hospedado só de leitura; se negada, a alteração mínima no bucket de registros, aplicada pelo Owner (§5) |
 | G-7 | HOM | O mesmo preflight de retenção em HOM precisa de `s3:GetLifecycleConfiguration` no bucket de registros de HOM | já está em H-1 (requisito da role a provisionar); segue G-1 |
-| G-8 | HOM | `promocao-hom-ki-27` lista `s3:GetBucketObjectLockConfiguration` e `s3:GetEncryptionConfiguration` entre as ações do bucket HOM; a D59 §4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a)) | H-1 omite as duas leituras; o Codex (#42) confirma antes do bootstrap se a conferência de ausência ainda as exige |
+| G-8 | HOM | `promocao-hom-ki-27` lista `s3:GetBucketObjectLockConfiguration` e `s3:GetEncryptionConfiguration` entre as ações do bucket HOM; a D59 §4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a)) | o preflight lê a configuração de Object Lock e verifica SSE-S3 no bucket de registros HOM. H-1 e os planos de aprovação e promoção incluem as duas leituras. A conferência da inline real integra o read-back D57 da #41 |
 
 **Sobre o nome da ação de G-6.** A tabela de operações da Service Authorization Reference do S3 mapeia a operação `GetBucketLifecycleConfiguration` para a ação `s3:GetLifecycleConfiguration`; `s3:GetBucketLifecycleConfiguration` não é ação IAM, e um statement com esse nome não concede nada. Até 2026-11-23 a matriz, os testes dela e o texto deste documento usavam o nome da API como se fosse a ação. A matriz foi corrigida; a tabela `READ_ACTIONS` de `pipeline/scripts/s3_records_preflight.py` e a tabela do guia da #237 ainda usam o nome da API como rótulo (arquivos da #237, fora da reserva desta tarefa), e a comparação delas com a matriz deve passar pelo mapa operação → ação.
 
