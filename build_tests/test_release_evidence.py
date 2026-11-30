@@ -1,0 +1,1110 @@
+"""Tests of the producer of the release material of a Node.js unit (#255): pipeline/scripts/release_evidence.py.
+
+Run without network or AWS (from the repository root):
+    PYTHONPATH=. <python3.15> -B -m unittest -v build_tests.test_release_evidence
+
+Fixtures, all built here and thrown away:
+- a trust repository: a temporary git commit of pipeline/recipe_generator/** and pipeline/release/nodejs24/** of this
+  checkout (the .sh files keep their execute bit, as a git checkout would). The offline tests use it as it is (the
+  real pinned key set); the GnuPG tests replace the pinned key set by throwaway Ed25519 keys generated with gpg in a
+  temporary GNUPGHOME and approve them in the registry of the same commit (PINNED hash and fingerprints);
+- a synthetic release v24.99.1: two .tar.xz tarballs with node-v24.99.1-linux-<platform>/bin/node as a tiny fake
+  64-bit little-endian ELF (e_machine 62 for x64, 183 for arm64), SHASUMS256.txt listing them, its detached
+  signature, and an index.json list with the entry of the release;
+- a capture in the format of tools/wolfi_monitor/fetch.Collector (coleta.json and files/<label>).
+
+Tests that run the verifier (gpg, gpgv) are skipped when GnuPG is absent, and fail in CI (CI=true). The test
+keys sign nothing but these fixtures and exist only in the temporary GNUPGHOME of one test class.
+"""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+SCRIPT = ROOT / "pipeline" / "scripts" / "release_evidence.py"
+_spec = importlib.util.spec_from_file_location("release_evidence", SCRIPT)
+rel = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rel)
+
+from pipeline.recipe_generator.crypto import SignatureVerification  # noqa: E402
+from pipeline.recipe_generator.models import AcquisitionRecord, RecipeGenerationError  # noqa: E402
+from pipeline.recipe_generator.pins_checker import format_pins_text  # noqa: E402
+from pipeline.recipe_generator.resolver import load_trust_policy  # noqa: E402
+from tools.wolfi_monitor import __version__ as COLLECTOR_VERSION  # noqa: E402
+from tools.wolfi_monitor import fetch  # noqa: E402
+
+UNIT = "nodejs24"
+VERSION = "24.99.1"
+ORIGINS = "pipeline/recipe_generator/origins.json"
+KEYS = "pipeline/release/nodejs24/keys"
+VERIFIER = "pipeline/release/nodejs24/verify-release.sh"
+TRUST_SOURCES = ("pipeline/recipe_generator", "pipeline/release/nodejs24")
+PRODUCER = {"name": "release_evidence", "version": "1"}
+
+PLATFORM = {"amd64": "x64", "arm64": "arm64"}
+TARBALL = {arch: f"node-v{VERSION}-linux-{platform}.tar.xz" for arch, platform in PLATFORM.items()}
+BIN_NODE = {arch: f"node-v{VERSION}-linux-{platform}/bin/node" for arch, platform in PLATFORM.items()}
+RELEASE_URL = f"https://nodejs.org/dist/v{VERSION}/"
+# label -> (kind, url): written here by hand, never read from the producer.
+URLS = {
+    "index": ("index", "https://nodejs.org/dist/index.json"),
+    "manifest": ("manifest", RELEASE_URL + "SHASUMS256.txt"),
+    "signature": ("signature", RELEASE_URL + "SHASUMS256.txt.sig"),
+    "tarball-amd64": ("tarball", RELEASE_URL + TARBALL["amd64"]),
+    "tarball-arm64": ("tarball", RELEASE_URL + TARBALL["arm64"]),
+}
+ARM64_HOP = RELEASE_URL + "mirror/" + TARBALL["arm64"]  # a redirect inside the release path, on the allowed host
+OUTPUT = {f"v{VERSION}/PINS", f"v{VERSION}/SHASUMS256.txt", f"v{VERSION}/SHASUMS256.txt.sig",
+          "acquisitions.json", "subjects.json", "PRODUCAO.json"}
+JSON_KEYS = ["code", "differences", "pins_sha256", "producao_sha256", "producer", "result", "unit", "version"]
+INDEX_ENTRY = {"version": f"v{VERSION}", "date": "2026-11-20", "files": ["linux-x64", "linux-arm64", "src", "headers"],
+               "npm": "11.6.2", "v8": "13.6.233.10", "uv": "1.51.0", "zlib": "1.3.1", "openssl": "3.5.4",
+               "modules": "137", "lts": "Krypton", "security": True}
+EXPECTED_INDEX_ENTRY = {"version": f"v{VERSION}", "date": "2026-11-20", "security": True, "lts": "Krypton",
+                        "files": ["headers", "linux-arm64", "linux-x64", "src"]}
+PLACEHOLDER_SIGNATURE = b"offline tests fail before the verifier runs\n"
+
+GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
+HAVE_GNUPG = all(shutil.which(tool) for tool in GNUPG_TOOLS)
+requires_gnupg = unittest.skipUnless(
+    HAVE_GNUPG or os.environ.get("CI") == "true",
+    "GnuPG (gpg and gpgv) is not installed here; CI runs these tests",
+)
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# --- trust repositories ------------------------------------------------------------------------------------------
+
+_GIT = shutil.which("git")
+_GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+_GIT_ENV.update({
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_AUTHOR_NAME": "trust fixture",
+    "GIT_AUTHOR_EMAIL": "trust@example.invalid",
+    "GIT_COMMITTER_NAME": "trust fixture",
+    "GIT_COMMITTER_EMAIL": "trust@example.invalid",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+})
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    assert _GIT is not None, "git is required by these tests"
+    proc = subprocess.run([_GIT, "-C", str(repo), *args], env=_GIT_ENV, capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {args} failed: {proc.stderr.decode()}")
+    return proc.stdout
+
+
+def checkout_files() -> dict[str, bytes]:
+    """The trust files of this checkout, by repository path."""
+    files: dict[str, bytes] = {}
+    for top in TRUST_SOURCES:
+        for path in sorted((ROOT / top).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
+    return files
+
+
+def commit_trust(repo: Path, files: dict[str, bytes]) -> tuple[Path, str]:
+    """A git repository holding one commit of ``files``; the execute bit as a git checkout of this repo sets it."""
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    for rel_path, data in files.items():
+        target = repo / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        source = ROOT / rel_path
+        if rel_path.endswith(".sh") or (source.is_file() and source.stat().st_mode & stat.S_IXUSR):
+            target.chmod(0o755)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", "trust")
+    return repo, _git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+def with_registry(files: dict[str, bytes], mutate) -> dict[str, bytes]:
+    origins = json.loads(files[ORIGINS])
+    mutate(origins["families"]["nodejs"]["units"][UNIT])
+    return {**files, ORIGINS: (json.dumps(origins, indent=2) + "\n").encode()}
+
+
+def with_keys(files: dict[str, bytes], keys: list[tuple[str, bytes]]) -> dict[str, bytes]:
+    """Replace the pinned key set (PINNED, key files) and approve it in the registry of the same commit."""
+    out = {k: v for k, v in files.items() if not k.startswith(KEYS + "/")}
+    pinned = ("# test key set\n" + "".join(f"{fpr} {sha(data)} {fpr}.asc\n" for fpr, data in keys)).encode()
+    out[f"{KEYS}/PINNED"] = pinned
+    for fpr, data in keys:
+        out[f"{KEYS}/{fpr}.asc"] = data
+
+    def mutate(unit: dict) -> None:
+        unit["trust_anchors"]["pinned_file_sha256"] = sha(pinned)
+        unit["trust_anchors"]["fingerprints"] = sorted(fpr for fpr, _ in keys)
+
+    return with_registry(out, mutate)
+
+
+def with_verifier(files: dict[str, bytes], content: bytes) -> dict[str, bytes]:
+    """Another verify-release.sh, approved by the registry of the same commit."""
+    def mutate(unit: dict) -> None:
+        unit["signature_verifier"]["sha256"] = sha(content)
+
+    return with_registry({**files, VERIFIER: content}, mutate)
+
+
+# --- synthetic release -------------------------------------------------------------------------------------------
+
+def fake_elf(machine: int, tag: bytes, *, ei_class: int = 2) -> bytes:
+    """A 64-byte ELF header (64-bit little-endian unless ei_class says otherwise), e_machine at bytes 18-19."""
+    ident = b"\x7fELF" + bytes([ei_class, 1, 1, 0]) + bytes(8)
+    return ident + struct.pack("<HHI", 2, machine, 1) + bytes(40) + b"fake bin/node " + tag + b"\n"
+
+
+ELF = {"amd64": fake_elf(62, b"x64"), "arm64": fake_elf(183, b"arm64")}
+
+
+def make_tarball(arch: str, node: bytes | None = None, *, members: list[tuple[str, str, bytes]] | None = None,
+                 mode: str = "w:xz") -> bytes:
+    top = f"node-v{VERSION}-linux-{PLATFORM[arch]}"
+    if members is None:
+        members = [(top, "dir", b""), (f"{top}/bin", "dir", b""),
+                   (f"{top}/bin/node", "file", ELF[arch] if node is None else node),
+                   (f"{top}/README.md", "file", b"# fixture\n")]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as archive:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            info.mtime, info.uid, info.gid, info.uname, info.gname = 1_700_000_000, 0, 0, "", ""
+            if kind == "dir":
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(info)
+            elif kind == "symlink":
+                info.type, info.mode, info.linkname = tarfile.SYMTYPE, 0o777, data.decode()
+                archive.addfile(info)
+            else:
+                info.size, info.mode = len(data), 0o755
+                archive.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def make_manifest(tarballs: dict[str, bytes]) -> bytes:
+    """SHASUMS256.txt: the two tarballs plus a line the producer does not use, sorted by name like the real one."""
+    entries = {f"node-v{VERSION}.tar.xz": sha(b"fixture source tarball\n")}
+    entries.update({TARBALL[arch]: sha(data) for arch, data in tarballs.items()})
+    return "".join(f"{digest}  {name}\n" for name, digest in sorted(entries.items())).encode()
+
+
+def make_index(*entries: dict) -> bytes:
+    rows = [{"version": "v25.9.0", "date": "2026-11-25", "files": ["linux-x64"], "lts": False, "security": False},
+            *entries,
+            {"version": "v24.99.0", "date": "2026-10-01", "files": ["linux-x64"], "lts": "Krypton", "security": False}]
+    return json.dumps(rows).encode()
+
+
+TARBALLS = {arch: make_tarball(arch) for arch in PLATFORM}
+INDEX = make_index(INDEX_ENTRY)
+
+
+def capture_record(doc: dict, label: str) -> dict:
+    return next(r for r in doc["records"] if r.get("label") == label)
+
+
+def write_capture(root: Path, bodies: dict[str, bytes], *, commit: str, unit: str = UNIT, release: str = VERSION,
+                  edit=None) -> Path:
+    """A capture in the collector's format; ``edit`` changes coleta.json before it is written."""
+    files = root / "files"
+    files.mkdir(parents=True)
+    records = []
+    for position, (label, (kind, url)) in enumerate(URLS.items()):
+        body = bodies[label]
+        (files / label).write_bytes(body)
+        hops = [ARM64_HOP] if label == "tarball-arm64" else []
+        records.append({
+            "label": label, "kind": kind, "method": "GET", "url": url, "meta": {},
+            "started_at": f"2026-11-30T12:00:{position:02d}.000000Z", "outcome": "ok", "status": 200,
+            "headers": {"content-type": "application/octet-stream", "content-length": str(len(body))},
+            "redirects": [{"status": 302, "to": hop} for hop in hops], "final_url": hops[-1] if hops else url,
+            "bytes": len(body), "sha256": sha(body), "file": f"files/{label}",
+            "finished_at": f"2026-11-30T12:00:{position:02d}.500000Z",
+        })
+    doc = {"schema": 1, "tool_version": COLLECTOR_VERSION,
+           "allowed_hosts": sorted(fetch.ALLOWED_HOSTS | {"nodejs.org"}), "records": records,
+           "unit": unit, "release": release, "producer": PRODUCER, "trust_commit": commit}
+    if edit is not None:
+        edit(doc)
+    (root / "coleta.json").write_bytes((json.dumps(doc, ensure_ascii=False, indent=1) + "\n").encode())
+    return root
+
+
+def tree_bytes(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+# --- GnuPG keys --------------------------------------------------------------------------------------------------
+
+class GnuPGKeys:
+    """Throwaway Ed25519 keys in a temporary GNUPGHOME (gpg-agent is started by gpg and killed in close)."""
+
+    def __init__(self, base: Path) -> None:
+        self.home = base / "gnupg"
+        self.home.mkdir(mode=0o700)
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GNUPGHOME": str(self.home),
+                    "HOME": str(base), "LC_ALL": "C", "TZ": "UTC"}
+
+    def gpg(self, *args: str, data: bytes | None = None) -> bytes:
+        proc = subprocess.run(["gpg", "--batch", "--no-tty", "--pinentry-mode", "loopback", "--passphrase", "", *args],
+                              env=self.env, input=data, capture_output=True, check=False, timeout=120)
+        if proc.returncode != 0:
+            raise AssertionError(f"gpg {args} failed: {proc.stderr.decode(errors='replace')}")
+        return proc.stdout
+
+    def primaries(self) -> list[str]:
+        out, want = [], False
+        for line in self.gpg("--with-colons", "--list-keys").decode().splitlines():
+            fields = line.split(":")
+            if fields[0] == "pub":
+                want = True
+            elif fields[0] == "fpr" and want:
+                out.append(fields[9])
+                want = False
+        return out
+
+    def generate(self, uid: str) -> tuple[str, bytes]:
+        before = set(self.primaries())
+        self.gpg("--quick-gen-key", uid, "ed25519", "sign", "never")
+        (fpr,) = [f for f in self.primaries() if f not in before]
+        return fpr, self.gpg("--armor", "--export", fpr)
+
+    def sign(self, fpr: str, data: bytes) -> bytes:
+        return self.gpg("--local-user", f"{fpr}!", "--detach-sign", "--output", "-", data=data)
+
+    def close(self) -> None:
+        subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=self.env, capture_output=True, check=False)
+
+
+# --- base case -----------------------------------------------------------------------------------------------------
+
+class ProducerCase(unittest.TestCase):
+    """One trust commit and the bodies of one release per class; each test writes its captures in its own dir."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="release-evidence-", ignore_cleanup_errors=True)
+        cls.base = Path(cls._tmp.name)
+        cls._repos = 0
+        cls.files = checkout_files()
+        cls.prepare()
+        cls.repo, cls.commit = cls.new_commit(cls.trust_files)
+        cls.trust = load_trust_policy(git_dir=cls.repo, trust_commit=cls.commit, unit=UNIT)
+        cls.policy = rel.ReleasePolicy(cls.trust, VERSION)
+
+    @classmethod
+    def prepare(cls) -> None:
+        cls.trust_files = cls.files
+        cls.bodies = {"index": INDEX, "manifest": make_manifest(TARBALLS), "signature": PLACEHOLDER_SIGNATURE,
+                      "tarball-amd64": TARBALLS["amd64"], "tarball-arm64": TARBALLS["arm64"]}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    @classmethod
+    def new_commit(cls, files: dict[str, bytes]) -> tuple[Path, str]:
+        cls._repos += 1
+        return commit_trust(cls.base / f"trust-{cls._repos}", files)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="release-evidence-test-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self._dirs = 0
+
+    def fresh(self, name: str) -> Path:
+        self._dirs += 1
+        return self.work / f"{name}-{self._dirs}"
+
+    def capture(self, bodies: dict[str, bytes] | None = None, *, edit=None, unit: str = UNIT,
+                release: str = VERSION) -> Path:
+        return write_capture(self.fresh("capture"), {**self.bodies, **(bodies or {})}, commit=self.commit,
+                             unit=unit, release=release, edit=edit)
+
+    def run_main(self, *argv) -> tuple[int, str]:
+        """main() in this process; exactly one line on stdout."""
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = rel.main([str(a) for a in argv])
+        text = out.getvalue()
+        self.assertEqual(text.count("\n"), 1, text)
+        self.assertTrue(text.endswith("\n"), text)
+        return code, text[:-1]
+
+    def trust_args(self, repo: Path | None = None, commit: str | None = None, unit: str = UNIT) -> list[str]:
+        return ["--unit", unit, "--trust-commit", commit or self.commit, "--trust-git-dir", str(repo or self.repo)]
+
+    def montar(self, capture: Path, out: Path | None = None, **trust) -> tuple[int, str]:
+        return self.run_main("montar", capture, out or self.fresh("out"), *self.trust_args(**trust))
+
+    def verificar(self, capture: Path, produced: Path, *extra: str, **trust) -> tuple[int, str]:
+        return self.run_main("verificar", capture, produced, *self.trust_args(**trust), *extra)
+
+    def verificar_json(self, capture: Path, produced: Path, *extra: str, **trust) -> tuple[int, dict]:
+        code, line = self.verificar(capture, produced, "--json", *extra, **trust)
+        doc = json.loads(line)
+        self.assertEqual(sorted(doc), JSON_KEYS)
+        self.assertEqual(line, json.dumps(doc, sort_keys=True, ensure_ascii=True, separators=(",", ":")))
+        self.assertEqual(doc["producer"], PRODUCER)
+        self.assertEqual(doc["unit"], UNIT)
+        return code, doc
+
+    def fake_network(self, bodies_by_url: dict[str, bytes], *, fail: set[str] = frozenset(),
+                     redirect: dict[str, str] | None = None):
+        """(requests, patch): the patch makes fetch.Collector the real collector with a fake opener (no network);
+        each request records its URL, its method and the allowed hosts at that instant."""
+        requests: list[tuple[str, str, frozenset]] = []
+
+        class Response:
+            def __init__(self, url: str, body: bytes) -> None:
+                self.url, self.body, self.status = url, body, 200
+                self.headers = {"content-type": "application/octet-stream", "content-length": str(len(body))}
+
+            def read(self, size: int = -1) -> bytes:
+                return self.body if size < 0 else self.body[:size]
+
+            def geturl(self) -> str:
+                return self.url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> bool:
+                return False
+
+        test = self
+
+        def opener_factory(redirects):
+            class Opener:
+                def open(self, request, timeout=None):
+                    url = request.full_url
+                    requests.append((url, request.get_method(), frozenset(fetch.ALLOWED_HOSTS)))
+                    if url in fail:
+                        error = urllib.error.HTTPError(url, 404, "Not Found", None, None)
+                        test.addCleanup(error.close)  # the collector keeps only its text; close its empty body
+                        raise error
+                    if redirect and url in redirect:  # the collector's own redirect check, as urllib would call it
+                        redirects.redirect_request(request, None, 302, "Found", {}, redirect[url])
+                    return Response(url, bodies_by_url[url])
+            return Opener()
+
+        real = fetch.Collector
+
+        def collector(out_dir, **kwargs):
+            return real(out_dir, opener_factory=opener_factory, **kwargs)
+
+        return requests, mock.patch.object(fetch, "Collector", collector)
+
+    def served(self) -> dict[str, bytes]:
+        return {url: self.bodies[label] for label, (_, url) in URLS.items()}
+
+    def adquirir(self, out: Path) -> tuple[int, str]:
+        return self.run_main("adquirir", out, "--version", VERSION, *self.trust_args())
+
+    def assert_fail(self, result: tuple[int, str], expected_line: str) -> None:
+        code, line = result
+        self.assertEqual((code, line), (1, expected_line))
+
+    def assert_fail_prefix(self, result: tuple[int, str], prefix: str) -> None:
+        code, line = result
+        self.assertEqual(code, 1, line)
+        self.assertTrue(line.startswith(prefix), f"{line!r} does not start with {prefix!r}")
+
+
+# --- offline: no GnuPG -----------------------------------------------------------------------------------------
+
+class OfflineCaptureTests(ProducerCase):
+    """Refusals that happen before the verifier runs: capture, index, trust, unit and release. The trust commit holds
+    the checkout's own registry and pinned keys; the signature is a placeholder that is never verified."""
+
+    def test_policy_urls_come_from_the_registry_of_the_trust_commit(self) -> None:
+        self.assertEqual(self.policy.labels(), URLS)
+        self.assertEqual(self.policy.hosts, frozenset({"nodejs.org"}))
+        self.assertEqual({a: t["name"] for a, t in self.policy.tarballs.items()}, TARBALL)
+        with self.assertRaises(rel.ProducerError) as ctx:
+            rel.ReleasePolicy(self.trust, "24.99")
+        self.assertEqual(ctx.exception.code, "version")
+        self.assert_fail(self.montar(self.capture(release="24.99")), "RESULT FAIL version: '24.99' is not x.y.z")
+
+    def test_capture_labels_must_be_exactly_the_policy_labels(self) -> None:
+        wanted = "['index', 'manifest', 'signature', 'tarball-amd64', 'tarball-arm64']"
+
+        def extra(doc):
+            doc["records"].append({**capture_record(doc, "index"), "label": "extra"})
+
+        def missing(doc):
+            doc["records"] = [r for r in doc["records"] if r["label"] != "index"]
+
+        self.assert_fail(self.montar(self.capture(edit=extra)),
+                         "RESULT FAIL capture: labels ['extra', 'index', 'manifest', 'signature', 'tarball-amd64', "
+                         f"'tarball-arm64'] are not exactly {wanted}")
+        self.assert_fail(self.montar(self.capture(edit=missing)),
+                         "RESULT FAIL capture: labels ['manifest', 'signature', 'tarball-amd64', 'tarball-arm64'] "
+                         f"are not exactly {wanted}")
+
+    def test_a_label_recorded_twice_is_refused(self) -> None:
+        # The collector never writes one label twice (check_label); a coleta.json that does is not one capture.
+        def twice(doc):
+            first = dict(capture_record(doc, "manifest"), sha256="0" * 64, bytes=1, file="files/other")
+            doc["records"].insert(0, first)
+
+        self.assert_fail_prefix(self.montar(self.capture(edit=twice)), "RESULT FAIL capture: ")
+
+    def test_records_must_be_observed_successful_gets(self) -> None:
+        for field, value in (("method", "declared"), ("outcome", "http_404"), ("status", 304)):
+            with self.subTest(field=field):
+                result = self.montar(self.capture(edit=lambda doc: capture_record(doc, "signature").update({field: value})))
+                self.assert_fail(result, "RESULT FAIL capture: signature was not an observed successful GET")
+
+    def test_requested_urls_must_be_exactly_the_policy_urls(self) -> None:
+        cases = {
+            "manifest": ("url", RELEASE_URL + "SHASUMS256.txt.asc"),
+            "tarball-amd64": ("url", "http://nodejs.org/dist/v24.99.1/" + TARBALL["amd64"]),
+            "index": ("url", "https://nodejs.org/download/release/index.json"),
+        }
+        for label, (field, value) in cases.items():
+            with self.subTest(label=label):
+                result = self.montar(self.capture(edit=lambda doc: capture_record(doc, label).update({field: value})))
+                self.assert_fail(result, f"RESULT FAIL capture: {label} requested {value}, the policy names "
+                                         f"{URLS[label][1]}")
+        with self.subTest("kind"):
+            result = self.montar(self.capture(edit=lambda doc: capture_record(doc, "tarball-arm64").update(kind="manifest")))
+            self.assert_fail(result, f"RESULT FAIL capture: tarball-arm64 requested {URLS['tarball-arm64'][1]}, "
+                                     f"the policy names {URLS['tarball-arm64'][1]}")
+
+    def test_every_hop_stays_on_the_allowed_host_and_in_the_release_path(self) -> None:
+        evil = "https://evil.example/dist/v24.99.1/" + TARBALL["arm64"]
+        mirror = "https://mirror.example/dist/v24.99.1/SHASUMS256.txt"
+
+        def redirect(label, hops, final=None):
+            def edit(doc):
+                record = capture_record(doc, label)
+                record["redirects"] = [{"status": 302, "to": hop} for hop in hops]
+                record["final_url"] = final if final is not None else (hops[-1] if hops else record["url"])
+            return edit
+
+        cases = [
+            ("redirect to another host", redirect("tarball-arm64", [evil]),
+             f"RESULT FAIL capture: tarball-arm64: hop {evil} is outside the allowed hosts"),
+            ("final URL on another host", redirect("manifest", [], mirror),
+             f"RESULT FAIL capture: manifest: hop {mirror} is outside the allowed hosts"),
+            ("redirect to http", redirect("tarball-arm64", ["http://nodejs.org/dist/v24.99.1/" + TARBALL["arm64"]]),
+             f"RESULT FAIL capture: tarball-arm64: hop http://nodejs.org/dist/v24.99.1/{TARBALL['arm64']} is outside "
+             "the allowed hosts"),
+            ("redirect with a query", redirect("tarball-arm64", [ARM64_HOP + "?token=1"]),
+             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP}?token=1 is outside the allowed hosts"),
+            ("redirect with userinfo", redirect("tarball-arm64", [ARM64_HOP.replace("https://", "https://u@")]),
+             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP.replace('https://', 'https://u@')} is outside "
+             "the allowed hosts"),
+            ("redirect to another port", redirect("tarball-arm64", [ARM64_HOP.replace("nodejs.org", "nodejs.org:8443")]),
+             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP.replace('nodejs.org', 'nodejs.org:8443')} is outside "
+             "the allowed hosts"),
+            ("final URL is not the last hop", redirect("tarball-arm64", [ARM64_HOP], URLS["tarball-arm64"][1]),
+             f"RESULT FAIL capture: tarball-arm64: final URL {URLS['tarball-arm64'][1]} is not the last hop"),
+            ("served outside the release path",
+             redirect("signature", ["https://nodejs.org/download/release/v24.99.1/SHASUMS256.txt.sig"]),
+             "RESULT FAIL capture: signature: served from https://nodejs.org/download/release/v24.99.1/"
+             "SHASUMS256.txt.sig, outside the release path"),
+            ("served from another release", redirect("manifest", ["https://nodejs.org/dist/v24.99.0/SHASUMS256.txt"]),
+             "RESULT FAIL capture: manifest: served from https://nodejs.org/dist/v24.99.0/SHASUMS256.txt, "
+             "outside the release path"),
+        ]
+        for name, edit, expected in cases:
+            with self.subTest(name):
+                self.assert_fail(self.montar(self.capture(edit=edit)), expected)
+
+    def test_every_body_must_match_coleta_json(self) -> None:
+        with self.subTest("body changed after the capture"):
+            capture = self.capture()
+            (capture / "files" / "signature").write_bytes(PLACEHOLDER_SIGNATURE + b"x")
+            self.assert_fail(self.montar(capture), "RESULT FAIL capture: signature: body differs from coleta.json")
+        with self.subTest("recorded size differs"):
+            result = self.montar(self.capture(
+                edit=lambda doc: capture_record(doc, "tarball-amd64").update(bytes=len(TARBALLS["amd64"]) + 1)))
+            self.assert_fail(result, "RESULT FAIL capture: tarball-amd64: body differs from coleta.json")
+        with self.subTest("body missing"):
+            capture = self.capture()
+            (capture / "files" / "index").unlink()
+            self.assert_fail(self.montar(capture), "RESULT FAIL capture: files/index is not a regular file of the capture")
+
+    def test_a_body_outside_the_capture_or_behind_a_link_is_refused(self) -> None:
+        with self.subTest("file path escapes the capture"):
+            capture = self.capture(edit=lambda doc: capture_record(doc, "manifest").update(file="../outside/manifest"))
+            (capture.parent / "outside").mkdir()
+            (capture.parent / "outside" / "manifest").write_bytes(self.bodies["manifest"])  # same bytes, same hash
+            self.assert_fail(self.montar(capture),
+                             "RESULT FAIL capture: ../outside/manifest is not a regular file of the capture")
+        with self.subTest("absolute file path"):
+            outside = self.fresh("abs")
+            outside.mkdir()
+            (outside / "manifest").write_bytes(self.bodies["manifest"])
+            path = str(outside / "manifest")
+            capture = self.capture(edit=lambda doc: capture_record(doc, "manifest").update(file=path))
+            self.assert_fail(self.montar(capture), f"RESULT FAIL capture: {path} is not a regular file of the capture")
+        for name, target in (("body is a link out of files/", "../manifest.copy"),
+                             ("body is a link inside files/", "manifest.copy")):
+            with self.subTest(name):
+                # The second link resolves inside files/: only the link check itself refuses it.
+                capture = self.capture()
+                (capture / "manifest.copy").write_bytes(self.bodies["manifest"])
+                (capture / "files" / "manifest.copy").write_bytes(self.bodies["manifest"])
+                (capture / "files" / "manifest").unlink()
+                os.symlink(target, capture / "files" / "manifest")
+                self.assert_fail(self.montar(capture),
+                                 "RESULT FAIL capture: files/manifest is not a regular file of the capture")
+
+    def test_a_files_directory_that_is_a_link_out_of_the_capture_is_refused(self) -> None:
+        # files/ itself a symbolic link to a directory outside the capture, holding the same bodies: every body
+        # would be read from outside the capture although each path is "files/<label>".
+        capture = self.capture()
+        outside = self.fresh("outside-files")
+        shutil.move(str(capture / "files"), str(outside))
+        os.symlink(str(outside), capture / "files")
+        self.assert_fail_prefix(self.montar(capture), "RESULT FAIL capture: ")
+
+    def test_the_capture_must_name_the_unit_and_the_release(self) -> None:
+        self.assert_fail(self.montar(self.capture(unit="nodejs22")),
+                         "RESULT FAIL capture: the capture names nodejs22 24.99.1")
+        # main() builds the policy from the release the capture names: another release fails on its URLs.
+        self.assert_fail(self.montar(self.capture(release="24.99.2")),
+                         f"RESULT FAIL capture: manifest requested {URLS['manifest'][1]}, the policy names "
+                         "https://nodejs.org/dist/v24.99.2/SHASUMS256.txt")
+        # The check itself, for a policy of another release than the capture's.
+        with self.assertRaises(rel.ProducerError) as ctx:
+            rel.montar(self.capture(release="24.99.2"), None, self.policy)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("capture", "capture: the capture names nodejs24 24.99.2"))
+        capture = self.capture()
+        (capture / "coleta.json").write_bytes(b"not json\n")
+        self.assert_fail_prefix(self.montar(capture), "RESULT FAIL capture: coleta.json cannot be read: ")
+
+    def test_the_index_must_list_the_release_exactly_once(self) -> None:
+        cases = [
+            ("absent", make_index(), "RESULT FAIL index: the release index lists v24.99.1 0 times"),
+            ("twice", make_index(INDEX_ENTRY, dict(INDEX_ENTRY, date="2026-11-21")),
+             "RESULT FAIL index: the release index lists v24.99.1 2 times"),
+            ("not a list", json.dumps({"version": "v24.99.1"}).encode(),
+             "RESULT FAIL index: the release index lists v24.99.1 0 times"),
+        ]
+        for name, index, expected in cases:
+            with self.subTest(name):
+                self.assert_fail(self.montar(self.capture({"index": index})), expected)
+        with self.subTest("not JSON"):
+            self.assert_fail_prefix(self.montar(self.capture({"index": b"<html>"})),
+                                    "RESULT FAIL index: the release index is not JSON: ")
+
+    def test_the_pinned_mode_runs_on_the_written_pins_and_must_name_the_discovered_signer(self) -> None:
+        # The verifier replaced by a stub (the GnuPG tests run the real one): discovery (--latest, no PINS), then the
+        # pinned mode over exactly the PINS that would be written; nothing is written unless both agree.
+        discovered, other = "A" * 40, "B" * 40
+        calls = []
+
+        def stub(answers):
+            def verify(*, trust, pins_text, manifest_bytes, signature_bytes, latest=False):
+                calls.append((latest, pins_text, manifest_bytes, signature_bytes))
+                answer = answers[latest]
+                if isinstance(answer, Exception):
+                    raise answer
+                return SignatureVerification(signer=answer, verifier_path=VERIFIER, verifier_sha256="0" * 64,
+                                             gnupg_versions="stub", manifest_sha256=sha(manifest_bytes))
+            return verify
+
+        pins = format_pins_text(version=VERSION, signer=discovered, x64_tarball_sha256=sha(TARBALLS["amd64"]),
+                                arm64_tarball_sha256=sha(TARBALLS["arm64"]), x86_64_binary_sha256=sha(ELF["amd64"]),
+                                aarch64_binary_sha256=sha(ELF["arm64"]), unit=UNIT)
+        cases = [
+            ("another signer in the pinned mode", {True: discovered, False: other},
+             f"RESULT FAIL signature: signer {other} differs from the discovered {discovered}"),
+            ("the pinned mode refuses", {True: discovered, False: RecipeGenerationError(
+                "INVALID_SIGNATURE", "[tarball-pin] verify-release.sh rejected the signed manifest: stub")},
+             "RESULT FAIL signature: [tarball-pin] verify-release.sh rejected the signed manifest: stub"),
+            ("discovery refuses", {True: RecipeGenerationError(
+                "INVALID_SIGNATURE", "[signer-key-expired] verify-release.sh rejected the signed manifest: stub"),
+                False: discovered},
+             "RESULT FAIL signature: [signer-key-expired] verify-release.sh rejected the signed manifest: stub"),
+        ]
+        for name, answers, expected in cases:
+            with self.subTest(name):
+                calls.clear()
+                out = self.fresh("out")
+                with mock.patch.object(rel, "verify_manifest_signature", stub(answers)):
+                    self.assert_fail(self.montar(self.capture(), out), expected)
+                self.assertFalse(out.exists())
+                latest_call = (True, None, self.bodies["manifest"], self.bodies["signature"])
+                pinned_call = (False, pins, self.bodies["manifest"], self.bodies["signature"])
+                self.assertEqual(calls, [latest_call] if name == "discovery refuses" else [latest_call, pinned_call])
+
+    def test_a_missing_capture_is_capture_missing(self) -> None:
+        absent = self.work / "no-capture"
+        produced = self.fresh("produced")
+        produced.mkdir()
+        expected = f"RESULT FAIL capture-missing: {absent / 'coleta.json'} is not a regular file"
+        self.assert_fail(self.verificar(absent, produced), expected)
+        self.assert_fail(self.montar(absent), expected)
+        code, doc = self.verificar_json(absent, produced)
+        self.assertEqual(code, 1)
+        self.assertEqual((doc["result"], doc["code"], doc["version"], doc["pins_sha256"], doc["producao_sha256"]),
+                         ("FAIL", "capture-missing", None, None, None))
+        self.assertEqual(doc["differences"], [expected.removeprefix("RESULT FAIL ")])
+        with self.subTest("coleta.json is a link"):
+            capture = self.capture()
+            (capture / "real.json").write_bytes((capture / "coleta.json").read_bytes())
+            (capture / "coleta.json").unlink()
+            os.symlink("real.json", capture / "coleta.json")
+            self.assert_fail(self.montar(capture),
+                             f"RESULT FAIL capture-missing: {capture / 'coleta.json'} is not a regular file")
+
+    def test_trust_errors_come_from_the_trust_commit(self) -> None:
+        # The verifier of the trust commit differs from the SHA-256 its own registry approves.
+        changed = self.files[VERIFIER] + b"# changed after approval\n"
+        repo, commit = self.new_commit({**self.files, VERIFIER: changed})
+        capture = self.capture()
+        self.assert_fail(self.montar(capture, repo=repo, commit=commit),
+                         f"RESULT FAIL trust-trust_anchor_not_approved: signature verifier '{VERIFIER}' at the trust "
+                         f"commit is {sha(changed)}, the registry approves {sha(self.files[VERIFIER])}")
+        produced = self.fresh("produced")
+        produced.mkdir()
+        code, doc = self.verificar_json(capture, produced, repo=repo, commit=commit)
+        self.assertEqual((code, doc["result"], doc["code"], doc["version"]),
+                         (1, "FAIL", "trust-trust_anchor_not_approved", None))
+        with self.subTest("a branch name is not a trust commit"):
+            self.assert_fail_prefix(self.montar(capture, commit="HEAD"), "RESULT FAIL trust-trust_root_required: ")
+        with self.subTest("an unknown unit"):
+            self.assert_fail_prefix(self.montar(capture, unit="nodejs99"), "RESULT FAIL trust-unknown_unit: ")
+
+    # --- adquirir, with a fake opener: no network -----------------------------------------------------------------
+
+    def test_adquirir_gets_exactly_the_policy_urls_and_widens_the_hosts_only_during_the_call(self) -> None:
+        original = fetch.ALLOWED_HOSTS
+        self.assertNotIn("nodejs.org", original)
+        requests, patch = self.fake_network(self.served())
+        out = self.fresh("acquired")
+        with patch:
+            result = self.adquirir(out)
+        self.assertEqual(result, (0, f"RESULT PASS captured into {out}"))
+        self.assertEqual([url for url, _, _ in requests], [url for _, url in URLS.values()])
+        self.assertEqual({method for _, method, _ in requests}, {"GET"})
+        self.assertEqual({hosts for _, _, hosts in requests}, {frozenset({"nodejs.org"})})  # the family's host alone
+        self.assertIs(fetch.ALLOWED_HOSTS, original)
+        doc = json.loads((out / "coleta.json").read_bytes())
+        self.assertEqual((doc["unit"], doc["release"], doc["producer"], doc["trust_commit"]),
+                         (UNIT, VERSION, PRODUCER, self.commit))
+        self.assertEqual(doc["allowed_hosts"], ["nodejs.org"])
+        self.assertEqual([(r["label"], r["kind"], r["url"], r["outcome"]) for r in doc["records"]],
+                         [(label, kind, url, "ok") for label, (kind, url) in URLS.items()])
+        # What adquirir writes is what montar reads: the capture passes every check of Capture.
+        capture = rel.Capture(out, self.policy)
+        self.assertEqual(capture.bodies, self.bodies)
+        self.assertEqual(capture.hops, {label: [url] for label, (_, url) in URLS.items()})
+
+    def test_adquirir_fails_with_acquisition_when_a_get_fails(self) -> None:
+        original = fetch.ALLOWED_HOSTS
+        requests, patch = self.fake_network(self.served(), fail={URLS["signature"][1]})
+        out = self.fresh("acquired")
+        with patch:
+            result = self.adquirir(out)
+        self.assert_fail(result, "RESULT FAIL acquisition: signature http_404 HTTPError: HTTP Error 404: Not Found")
+        self.assertEqual(len(requests), 5)  # every GET is made and recorded, the failure is reported after
+        self.assertIs(fetch.ALLOWED_HOSTS, original)
+        doc = json.loads((out / "coleta.json").read_bytes())
+        self.assertEqual(capture_record(doc, "signature")["outcome"], "http_404")
+        self.assertFalse((out / "files" / "signature").exists())
+
+    def test_adquirir_widens_only_the_family_host(self) -> None:
+        evil = "https://evil.example/" + TARBALL["amd64"]
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: evil})
+        with patch:
+            result = self.adquirir(self.fresh("acquired"))
+        self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "
+                                 f"URL fora da lista: {evil}")
+
+    def test_adquirir_refuses_a_redirect_to_another_collector_host(self) -> None:
+        # The collector of #215 allows github.com for the Wolfi monitor; during the acquisition only the family's
+        # host is allowed, so the redirect is refused at acquisition, not later at montar.
+        other = "https://github.com/" + TARBALL["amd64"]
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: other})
+        with patch:
+            result = self.adquirir(self.fresh("acquired"))
+        self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "
+                                 f"URL fora da lista: {other}")
+
+    def test_adquirir_restores_the_hosts_when_the_collector_raises(self) -> None:
+        original = fetch.ALLOWED_HOSTS
+        seen = []
+
+        def broken(out_dir, **kwargs):
+            seen.append(frozenset(fetch.ALLOWED_HOSTS))
+            raise RuntimeError("collector broke")
+
+        with mock.patch.object(fetch, "Collector", broken):
+            result = self.adquirir(self.fresh("acquired"))
+            with self.assertRaises(RuntimeError):
+                rel.adquirir(self.policy, self.fresh("acquired"))
+        self.assert_fail(result, "RESULT FAIL internal: RuntimeError: collector broke")
+        self.assertEqual(seen, [frozenset({"nodejs.org"})] * 2)
+        self.assertIs(fetch.ALLOWED_HOSTS, original)
+
+
+# --- with GnuPG: the verifier runs -------------------------------------------------------------------------------
+
+@requires_gnupg
+class SignedProducerTests(ProducerCase):
+    """The whole chain with the repository's verifier, run from the trust commit, over throwaway test keys."""
+
+    @classmethod
+    def prepare(cls) -> None:
+        cls.keys = GnuPGKeys(cls.base)
+        cls.signer, cls.signer_asc = cls.keys.generate("Release Evidence Test Signer <signer@example.invalid>")
+        cls.second, cls.second_asc = cls.keys.generate("Release Evidence Second Signer <second@example.invalid>")
+        cls.rogue, _ = cls.keys.generate("Release Evidence Unpinned <rogue@example.invalid>")
+        cls.trust_files = with_keys(cls.files, [(cls.signer, cls.signer_asc)])
+        cls.bodies = cls.signed()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.keys.close()
+        super().tearDownClass()
+
+    @classmethod
+    def signed(cls, tarballs: dict[str, bytes] | None = None, *, manifest: bytes | None = None,
+               signer: str | None = None) -> dict[str, bytes]:
+        """Bodies of a release whose manifest is signed by ``signer`` (the pinned test key by default)."""
+        tarballs = {**TARBALLS, **(tarballs or {})}
+        manifest = make_manifest(tarballs) if manifest is None else manifest
+        return {"index": INDEX, "manifest": manifest, "signature": cls.keys.sign(signer or cls.signer, manifest),
+                "tarball-amd64": tarballs["amd64"], "tarball-arm64": tarballs["arm64"]}
+
+    def produce(self, capture: Path | None = None, **trust) -> tuple[Path, Path]:
+        capture = capture or self.capture()
+        out = self.fresh("out")
+        code, line = self.montar(capture, out, **trust)
+        self.assertEqual(code, 0, line)
+        return capture, out
+
+    def expected_pins(self, signer: str | None = None) -> bytes:
+        return format_pins_text(
+            version=VERSION, signer=signer or self.signer, x64_tarball_sha256=sha(TARBALLS["amd64"]),
+            arm64_tarball_sha256=sha(TARBALLS["arm64"]), x86_64_binary_sha256=sha(ELF["amd64"]),
+            aarch64_binary_sha256=sha(ELF["arm64"]), unit=UNIT).encode("utf-8")
+
+    # --- positive ------------------------------------------------------------------------------------------------
+
+    def test_montar_writes_exactly_the_release_material(self) -> None:
+        capture = self.capture()
+        out = self.fresh("out")
+        proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "montar", str(capture), str(out),
+                               *self.trust_args()], cwd=self.work, capture_output=True, text=True, check=False,
+                              timeout=300)
+        files = tree_bytes(out)
+        pins, production = files.get(f"v{VERSION}/PINS", b""), files.get("PRODUCAO.json", b"")
+        self.assertEqual((proc.returncode, proc.stdout),
+                         (0, f"RESULT PASS pins_sha256={sha(pins)} producao_sha256={sha(production)}\n"), proc.stderr)
+        self.assertEqual(set(files), OUTPUT)
+        self.assertEqual({p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_dir()}, {f"v{VERSION}"})
+
+        # PINS: the generator's own bytes, the discovered signer, the computed hashes.
+        self.assertEqual(pins, self.expected_pins())
+        self.assertIn(f"signer {self.signer}\n".encode(), pins)
+        self.assertEqual(files[f"v{VERSION}/SHASUMS256.txt"], self.bodies["manifest"])
+        self.assertEqual(files[f"v{VERSION}/SHASUMS256.txt.sig"], self.bodies["signature"])
+
+        self.assertEqual(json.loads(files["subjects.json"]), [
+            {"architecture": "amd64", "elf_machine": 62, "node_sha256": sha(ELF["amd64"]), "version": VERSION},
+            {"architecture": "arm64", "elf_machine": 183, "node_sha256": sha(ELF["arm64"]), "version": VERSION},
+        ])
+
+        collector = f"tools/wolfi_monitor/fetch.Collector {COLLECTOR_VERSION}"
+        acquisitions = json.loads(files["acquisitions.json"])
+        self.assertEqual(acquisitions, [
+            {"requested_url": URLS[label][1], "observed_urls": [URLS[label][1]] + hops,
+             "received_sha256": sha(self.bodies[label]), "collector": collector}
+            for label, hops in (("manifest", []), ("signature", []), ("tarball-amd64", []),
+                                ("tarball-arm64", [ARM64_HOP]))
+        ])
+        self.assertNotIn(URLS["index"][1], json.dumps(acquisitions))
+        for position, item in enumerate(acquisitions):  # the generator's --acquisitions reads them
+            AcquisitionRecord.from_dict(item, f"acquisitions[{position}]")
+
+        coleta = (capture / "coleta.json").read_bytes()
+        doc = json.loads(coleta)
+        self.assertEqual(json.loads(production), {
+            "producer": PRODUCER, "unit": UNIT, "version": VERSION, "trust_commit": self.commit,
+            "capture": {"coleta_sha256": sha(coleta),
+                        "instants": {r["label"]: [r["started_at"], r["finished_at"]]
+                                     for r in sorted(doc["records"], key=lambda r: r["label"])}},
+            "index_entry": EXPECTED_INDEX_ENTRY,
+            "signer": self.signer,
+            "verifier": {"path": VERIFIER, "sha256": sha(self.files[VERIFIER]),
+                         "pinned_file_sha256": sha(self.trust_files[f"{KEYS}/PINNED"])},
+            "manifest": {"url": URLS["manifest"][1], "sha256": sha(self.bodies["manifest"])},
+            "signature": {"url": URLS["signature"][1], "sha256": sha(self.bodies["signature"])},
+            "tarballs": {arch: {"name": TARBALL[arch], "url": URLS[f"tarball-{arch}"][1], "sha256": sha(TARBALLS[arch])}
+                         for arch in PLATFORM},
+            "binaries": {arch: sha(ELF[arch]) for arch in PLATFORM},
+        })
+
+        self.assertEqual(self.verificar(capture, out), (0, "RESULT PASS reproduced"))
+
+    def test_montar_twice_writes_identical_bytes(self) -> None:
+        capture, first = self.produce()
+        second = self.fresh("out")
+        self.assertEqual(self.montar(capture, second)[0], 0)
+        self.assertEqual(tree_bytes(first), tree_bytes(second))
+        self.assertEqual(set(tree_bytes(first)), OUTPUT)
+
+    def test_the_signer_is_discovered_among_the_pinned_keys(self) -> None:
+        repo, commit = self.new_commit(with_keys(self.files, [(self.signer, self.signer_asc),
+                                                              (self.second, self.second_asc)]))
+        capture = self.capture(self.signed(signer=self.second))
+        capture, out = self.produce(capture, repo=repo, commit=commit)
+        self.assertEqual((out / f"v{VERSION}" / "PINS").read_bytes(), self.expected_pins(self.second))
+        self.assertEqual(json.loads((out / "PRODUCAO.json").read_bytes())["signer"], self.second)
+        self.assertEqual(self.verificar(capture, out, repo=repo, commit=commit), (0, "RESULT PASS reproduced"))
+        # The same capture with the class trust commit, which pins only the first key: no public key.
+        self.assert_fail_prefix(self.montar(capture), "RESULT FAIL signature: [no-public-key] ")
+
+    # --- verificar -----------------------------------------------------------------------------------------------
+
+    def test_verificar_json_reproduced_and_differences(self) -> None:
+        capture, out = self.produce()
+        pins_sha, producao_sha = sha((out / f"v{VERSION}/PINS").read_bytes()), sha((out / "PRODUCAO.json").read_bytes())
+
+        proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "verificar", str(capture), str(out),
+                               *self.trust_args(), "--json"], capture_output=True, text=True, check=False, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.count("\n"), 1)
+        self.assertEqual(json.loads(proc.stdout), {
+            "code": "reproduced", "differences": [], "pins_sha256": pins_sha, "producao_sha256": producao_sha,
+            "producer": PRODUCER, "result": "PASS", "unit": UNIT, "version": VERSION})
+
+        def variant(change) -> Path:
+            copy = self.fresh("produced")
+            shutil.copytree(out, copy)
+            change(copy)
+            return copy
+
+        def flip(copy: Path) -> None:
+            data = bytearray((copy / "subjects.json").read_bytes())
+            data[10] ^= 0x01
+            (copy / "subjects.json").write_bytes(bytes(data))
+
+        cases = [
+            ("one byte changed", flip, ["subjects.json: differs"]),
+            ("an extra file", lambda c: (c / "extra.txt").write_bytes(b"x"), ["extra.txt: not produced by this capture"]),
+            ("an extra file in v<version>", lambda c: (c / f"v{VERSION}" / "NOTES").write_bytes(b"x"),
+             [f"v{VERSION}/NOTES: not produced by this capture"]),
+            ("a missing file", lambda c: (c / "acquisitions.json").unlink(), ["acquisitions.json: missing"]),
+        ]
+        for name, change, differences in cases:
+            with self.subTest(name):
+                produced = variant(change)
+                code, doc = self.verificar_json(capture, produced)
+                self.assertEqual((code, doc["result"], doc["code"], doc["differences"]),
+                                 (1, "FAIL", "differs", differences))
+                self.assertEqual((doc["pins_sha256"], doc["producao_sha256"], doc["version"]),
+                                 (pins_sha, producao_sha, VERSION))
+                self.assert_fail(self.verificar(capture, produced), "RESULT FAIL differs: " + "; ".join(differences))
+        with self.subTest("a symbolic link in the produced directory"):
+            produced = variant(lambda c: os.symlink("subjects.json", c / "link.json"))
+            code, doc = self.verificar_json(capture, produced)
+            self.assertEqual((code, doc["code"], doc["differences"]),
+                             (1, "produced", ["produced: link.json is a symbolic link"]))
+        with self.subTest("produced directory missing"):
+            absent = self.work / "no-such-output"
+            code, doc = self.verificar_json(capture, absent)
+            self.assertEqual((code, doc["result"], doc["code"], doc["differences"]),
+                             (1, "FAIL", "produced-missing", [f"produced-missing: {absent} is not a directory"]))
+            self.assert_fail(self.verificar(capture, absent), f"RESULT FAIL produced-missing: {absent} is not a directory")
+
+    def test_verificar_escopo_release_compares_only_the_version_directory(self) -> None:
+        capture, out = self.produce()
+        pins_sha, producao_sha = sha((out / f"v{VERSION}/PINS").read_bytes()), sha((out / "PRODUCAO.json").read_bytes())
+
+        def release_dir(extra: dict[str, bytes] | None = None, drop: str | None = None) -> Path:
+            root = self.fresh("release")
+            shutil.copytree(out / f"v{VERSION}", root / f"v{VERSION}")
+            for rel_path, data in {"keys/PINNED": b"# not compared\n", "v24.22.3/PINS": b"other release\n",
+                                   "README.md": b"not compared\n", **(extra or {})}.items():
+                (root / rel_path).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel_path).write_bytes(data)
+            if drop:
+                (root / drop).unlink()
+            return root
+
+        code, doc = self.verificar_json(capture, release_dir(), "--escopo", "release")
+        self.assertEqual((code, doc["result"], doc["code"], doc["differences"], doc["pins_sha256"],
+                          doc["producao_sha256"]), (0, "PASS", "reproduced", [], pins_sha, producao_sha))
+        self.assertEqual(self.verificar(capture, release_dir(), "--escopo", "release"), (0, "RESULT PASS reproduced"))
+        cases = [
+            ("an extra file inside v<version>", release_dir({f"v{VERSION}/NOTES": b"x"}),
+             [f"v{VERSION}/NOTES: not produced by this capture"]),
+            ("PINS changed", release_dir({f"v{VERSION}/PINS": b"version 24.99.1\n"}), [f"v{VERSION}/PINS: differs"]),
+            ("signature missing", release_dir(drop=f"v{VERSION}/SHASUMS256.txt.sig"),
+             [f"v{VERSION}/SHASUMS256.txt.sig: missing"]),
+        ]
+        for name, produced, differences in cases:
+            with self.subTest(name):
+                code, doc = self.verificar_json(capture, produced, "--escopo", "release")
+                self.assertEqual((code, doc["code"], doc["differences"]), (1, "differs", differences))
+        with self.subTest("no v<version> directory"):
+            root = self.fresh("release")
+            root.mkdir()
+            code, doc = self.verificar_json(capture, root, "--escopo", "release")
+            self.assertEqual((code, doc["code"]), (1, "produced-missing"))
+        with self.subTest("an OUT of montar is not a release directory in scope tudo terms"):
+            code, doc = self.verificar_json(capture, release_dir(), "--escopo", "tudo")
+            self.assertEqual((code, doc["code"]), (1, "differs"))
+            self.assertIn("acquisitions.json: missing", doc["differences"])
+
+    # --- refusals of montar --------------------------------------------------------------------------------------
+
+    def test_a_tarball_that_differs_from_the_signed_manifest_is_refused(self) -> None:
+        other = make_tarball("amd64", fake_elf(62, b"other x64"))
+        result = self.montar(self.capture({"tarball-amd64": other}))
+        self.assert_fail(result, f"RESULT FAIL tarball: {TARBALL['amd64']} is {sha(other)}, the signed manifest says "
+                                 f"{sha(TARBALLS['amd64'])}")
+
+    def test_a_manifest_changed_after_signing_is_refused_by_the_verifier(self) -> None:
+        manifest = self.bodies["manifest"].replace(sha(b"fixture source tarball\n").encode(), b"0" * 64)
+        self.assertNotEqual(manifest, self.bodies["manifest"])
+        self.assert_fail(self.montar(self.capture({"manifest": manifest})),
+                         "RESULT FAIL signature: [bad-signature] verify-release.sh rejected the signed manifest: "
+                         "the manifest does not match its signature")
+
+    def test_a_signature_by_an_unpinned_key_is_refused(self) -> None:
+        self.assert_fail(self.montar(self.capture(self.signed(signer=self.rogue))),
+                         "RESULT FAIL signature: [no-public-key] verify-release.sh rejected the signed manifest: "
+                         "signed by a key that is not in the pinned keyring")
+
+    def test_a_tarball_absent_from_the_signed_manifest_is_refused(self) -> None:
+        manifest = b"".join(line + b"\n" for line in self.bodies["manifest"].splitlines()
+                            if not line.endswith(TARBALL["amd64"].encode()))
+        self.assert_fail(self.montar(self.capture(self.signed(manifest=manifest))),
+                         f"RESULT FAIL tarball: {TARBALL['amd64']} is not in the signed manifest")
+
+    def test_bin_node_must_be_one_regular_elf_of_the_architecture(self) -> None:
+        top = f"node-v{VERSION}-linux-x64"
+        not_one = f"RESULT FAIL binary: {BIN_NODE['amd64']}: not exactly one regular file in the tarball"
+        not_elf = "RESULT FAIL binary: bin/node is not a 64-bit little-endian ELF"
+        cases = [
+            ("x64 bin/node is aarch64", {"amd64": make_tarball("amd64", fake_elf(183, b"x"))},
+             "RESULT FAIL binary: amd64: bin/node has ELF machine 183, expected 62"),
+            ("arm64 bin/node is x86_64", {"arm64": make_tarball("arm64", fake_elf(62, b"y"))},
+             "RESULT FAIL binary: arm64: bin/node has ELF machine 62, expected 183"),
+            ("bin/node is a symbolic link", {"amd64": make_tarball("amd64", members=[
+                (f"{top}/bin/node-real", "file", ELF["amd64"]), (f"{top}/bin/node", "symlink", b"node-real")])},
+             not_one),
+            ("two members named bin/node", {"amd64": make_tarball("amd64", members=[
+                (f"{top}/bin/node", "file", ELF["amd64"]), (f"{top}/bin/node", "file", ELF["amd64"])])}, not_one),
+            ("no bin/node", {"amd64": make_tarball("amd64", members=[(f"{top}/README.md", "file", b"x")])}, not_one),
+            ("bin/node is a script", {"amd64": make_tarball("amd64", b"#!/bin/sh\necho node\n")}, not_elf),
+            ("bin/node is a 32-bit ELF", {"amd64": make_tarball("amd64", fake_elf(62, b"z", ei_class=1))}, not_elf),
+            ("bin/node is only the ELF magic", {"amd64": make_tarball("amd64", b"\x7fELF")}, not_elf),
+        ]
+        for name, tarballs, expected in cases:
+            with self.subTest(name):
+                self.assert_fail(self.montar(self.capture(self.signed(tarballs))), expected)
+        with self.subTest("the tarball is not xz"):
+            tarballs = {"amd64": make_tarball("amd64", mode="w:gz")}
+            self.assert_fail_prefix(self.montar(self.capture(self.signed(tarballs))),
+                                    "RESULT FAIL binary: the tarball cannot be read: ")
+
+    def test_a_malformed_signed_manifest_is_refused(self) -> None:
+        good = self.bodies["manifest"]
+        first = good.splitlines()[0]
+        cases = [
+            ("one space", good.replace(b"  ", b" ", 1)),
+            ("a repeated line", good + first + b"\n"),
+            ("upper-case hex", first.upper() + b"\n" + b"\n".join(good.splitlines()[1:]) + b"\n"),
+            ("a blank line", b"\n" + good),
+        ]
+        for name, manifest in cases:
+            with self.subTest(name):
+                self.assert_fail_prefix(self.montar(self.capture(self.signed(manifest=manifest))),
+                                        "RESULT FAIL manifest: malformed or repeated line: ")
+
+    # --- the trust is the commit's, never the capture's ------------------------------------------------------------
+
+    def test_keys_in_the_capture_are_never_read(self) -> None:
+        rogue_asc = self.keys.gpg("--armor", "--export", self.rogue)
+        planted = {
+            "keys/PINNED": f"{self.rogue} {sha(rogue_asc)} {self.rogue}.asc\n".encode(),
+            f"keys/{self.rogue}.asc": rogue_asc,
+            "files/PINNED": f"{self.rogue} {sha(rogue_asc)} {self.rogue}.asc\n".encode(),
+            f"{KEYS}/PINNED": f"{self.rogue} {sha(rogue_asc)} {self.rogue}.asc\n".encode(),
+            f"{KEYS}/{self.rogue}.asc": rogue_asc,
+            "verify-release.sh": b"#!/usr/bin/env bash\necho 'verified-signer X'\necho 'RESULT PASS'\n",
+        }
+
+        def plant(capture: Path) -> Path:
+            for rel_path, data in planted.items():
+                (capture / rel_path).parent.mkdir(parents=True, exist_ok=True)
+                (capture / rel_path).write_bytes(data)
+            return capture
+
+        self.assert_fail(self.montar(plant(self.capture(self.signed(signer=self.rogue)))),
+                         "RESULT FAIL signature: [no-public-key] verify-release.sh rejected the signed manifest: "
+                         "signed by a key that is not in the pinned keyring")
+        _, clean = self.produce()
+        _, planted_out = self.produce(plant(self.capture()))
+        self.assertEqual(tree_bytes(planted_out), tree_bytes(clean))
+        self.assertNotIn(self.signer.encode(), (ROOT / KEYS / "PINNED").read_bytes())  # nor from this checkout
+
+    def test_the_verifier_is_the_one_of_the_trust_commit(self) -> None:
+        variant = self.files[VERIFIER] + b"# the verifier of this trust commit\n"
+        repo, commit = self.new_commit(with_verifier(self.trust_files, variant))
+        _, out = self.produce(repo=repo, commit=commit)
+        verifier = json.loads((out / "PRODUCAO.json").read_bytes())["verifier"]
+        self.assertEqual(verifier["sha256"], sha(variant))
+        self.assertNotEqual(verifier["sha256"], sha((ROOT / VERIFIER).read_bytes()))
+
+        refusing = b"#!/usr/bin/env bash\necho 'RESULT FAIL commit-verifier: the verifier of the trust commit ran'\nexit 1\n"
+        repo, commit = self.new_commit(with_verifier(self.trust_files, refusing))
+        self.assert_fail(self.montar(self.capture(), repo=repo, commit=commit),
+                         "RESULT FAIL signature: [commit-verifier] verify-release.sh rejected the signed manifest: "
+                         "the verifier of the trust commit ran")
+
+    def test_adquirir_then_montar(self) -> None:
+        requests, patch = self.fake_network(self.served())
+        acquired = self.fresh("acquired")
+        with patch:
+            self.assertEqual(self.adquirir(acquired), (0, f"RESULT PASS captured into {acquired}"))
+        self.assertEqual(len(requests), 5)
+        out = self.fresh("out")
+        self.assertEqual(self.montar(acquired, out)[0], 0)
+        self.assertEqual((out / f"v{VERSION}" / "PINS").read_bytes(), self.expected_pins())
+        self.assertEqual([item["observed_urls"] for item in json.loads((out / "acquisitions.json").read_bytes())],
+                         [[URLS[label][1]] for label in ("manifest", "signature", "tarball-amd64", "tarball-arm64")])
+        self.assertEqual(self.verificar(acquired, out), (0, "RESULT PASS reproduced"))
+
+
+if __name__ == "__main__":
+    unittest.main()
