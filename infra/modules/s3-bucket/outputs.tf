@@ -43,9 +43,21 @@ output "settings" {
     # Each rule is projected; the whole rule would carry the deprecated prefix.
     lifecycle_rules = [
       for rule in flatten(aws_s3_bucket_lifecycle_configuration.this[*].rule) : {
-        id                           = rule.id
-        status                       = rule.status
-        filters                      = length(rule.filter)
+        id      = rule.id
+        status  = rule.status
+        filters = length(rule.filter)
+        filter = [
+          for filter in rule.filter : {
+            prefix = filter.prefix
+            tag    = filter.tag
+            conjunction = [
+              for and_filter in filter.and : {
+                prefix = and_filter.prefix
+                tags   = and_filter.tags
+              }
+            ]
+          }
+        ]
         expiration_days              = try(rule.expiration[0].days, null)
         expired_object_delete_marker = try(rule.expiration[0].expired_object_delete_marker, null)
         noncurrent_days              = try(rule.noncurrent_version_expiration[0].noncurrent_days, null)

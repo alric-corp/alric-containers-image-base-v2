@@ -1,0 +1,44 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:*"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-tfstate",
+        "arn:aws:s3:::248908662184-distroless-v2-tfstate/*"
+      ],
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyVersioningChange",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutBucketVersioning"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-tfstate"
+      ]
+    },
+    {
+      "Sid": "DenyLifecycleConfiguration",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-tfstate"
+      ]
+    }
+  ]
+}
