@@ -38,12 +38,12 @@ variable "policy" {
 }
 
 variable "lifecycle_profile" {
-  description = "NONE, DISPOSABLE_1_DAY for conformance, or HOM_90_DAY_TAGGED for eligible HOM records."
+  description = "NONE for durable records and state, or DISPOSABLE_1_DAY for conformance."
   type        = string
 
   validation {
-    condition     = contains(["NONE", "DISPOSABLE_1_DAY", "HOM_90_DAY_TAGGED"], var.lifecycle_profile)
-    error_message = "lifecycle_profile is NONE, DISPOSABLE_1_DAY, or HOM_90_DAY_TAGGED."
+    condition     = contains(["NONE", "DISPOSABLE_1_DAY"], var.lifecycle_profile)
+    error_message = "lifecycle_profile is NONE or DISPOSABLE_1_DAY."
   }
 }
 

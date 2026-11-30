@@ -577,7 +577,7 @@ class CatalogParityTests(unittest.TestCase):
         bootstrap_hom = (INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(
             encoding='ascii')
         hom = (INFRA / 'hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 58)):
+        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 57)):
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -659,7 +659,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertIn('kms_key_id       = null', root_code)
         self.assertEqual(load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json'),
                          HOM_IMAGE_BASE_LIFECYCLE)
-        self.assertIn('lifecycle_profile   = "HOM_90_DAY_TAGGED"', root_code)
+        self.assertIn('lifecycle_profile   = "NONE"', root_code)
         readiness_module = hcl_code(
             (INFRA / 'modules' / 'hom-retention-readiness' / 'main.tf').read_text(encoding='ascii')
         )
@@ -678,7 +678,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         verifier = (INFRA / 'tools' / 'verify_plan.py').read_text(encoding='ascii')
         self.assertIn("ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')", verifier)
         self.assertIn("'no_kms_resources_or_permissions'", verifier)
-        self.assertEqual(len(contract_addresses('hom')), 58)
+        self.assertEqual(len(contract_addresses('hom')), 57)
         self.assertEqual(len(contract_addresses('bootstrap-hom')), 6)
 
     def test_providers_backends_and_module_versions_are_the_contract_text(self):
@@ -1118,9 +1118,9 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertEqual(len([item for item in addresses if item.startswith('module.image_base_repository[')]),
                          2 * len(catalog_artifacts()))
         self.assertIn('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', addresses)
-        self.assertIn('module.records_bucket.aws_s3_bucket_lifecycle_configuration.this[0]', addresses)
+        self.assertNotIn('module.records_bucket.aws_s3_bucket_lifecycle_configuration.this[0]', addresses)
         main = (INFRA / 'hom' / 'main.tf').read_text(encoding='ascii')
-        self.assertIn('lifecycle_profile   = "HOM_90_DAY_TAGGED"', main)
+        self.assertIn('lifecycle_profile   = "NONE"', main)
         self.assertIn('lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")', main)
         self.assertIn('image_base_lifecycle_ready = false', main)
         document = load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
@@ -1131,8 +1131,7 @@ class EcrLifecycleTests(unittest.TestCase):
                          ('sinceImagePushed', 'days', 1))
         self.assertNotIn('countNumber=3', main + json.dumps(document))
         bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
-        self.assertIn('"receipts", "evidence", "approvals"', bucket_module)
-        self.assertNotIn('v2/HOM/state/', bucket_module)
+        self.assertNotIn('factory-hom-retire', bucket_module)
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
@@ -1266,12 +1265,24 @@ class PlanVerifierTests(unittest.TestCase):
         self.assertEqual(report['result'], 'PASS')
         return report
 
+    def test_hom_plan_rejects_a_records_lifecycle_with_gates_pending(self):
+        plan = synthetic_plan('hom')
+        kind = 'aws_s3_bucket_lifecycle_configuration.this[0]'
+        source = change_of(plan, f'module.conformance_bucket.{kind}')
+        retired_selector = copy.deepcopy(source)
+        retired_selector['module_address'] = 'module.records_bucket'
+        retired_selector['address'] = f'module.records_bucket.{kind}'
+        plan['resource_changes'].append(retired_selector)
+        report = VERIFIER.verify('hom', plan)
+        self.assertIn('address_set', failed_checks(report))
+        self.assertEqual(report['result'], 'FAIL')
+
     def test_py23_contract_plans_pass_new_resumed_and_stable(self):
         # After amendment 632c82b the DEV root has 53 managed addresses (the four
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
         # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
-        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 58)):
+        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 57)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):

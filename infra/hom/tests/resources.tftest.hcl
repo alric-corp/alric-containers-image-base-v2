@@ -99,71 +99,11 @@ run "hom_resources_match_the_catalog" {
       module.records_bucket.settings.versioning_status == "Enabled" &&
       module.conformance_bucket.settings.versioning_status == "Enabled" &&
       module.conformance_unversioned_bucket.settings.versioning_status == null &&
-      length(module.records_bucket.settings.lifecycle_rules) == 6 &&
+      length(module.records_bucket.settings.lifecycle_rules) == 0 &&
       length(module.conformance_bucket.settings.lifecycle_rules) == 2 &&
       length(module.conformance_unversioned_bucket.settings.lifecycle_rules) == 1
     )
-    error_message = "Only signal-marked historical records receive a 90-day lifecycle; state and promotion-lock stay excluded."
-  }
-
-  assert {
-    condition = (
-      toset([for rule in module.records_bucket.settings.lifecycle_rules : rule.id]) == toset([
-        "hom-retire-receipts",
-        "hom-retire-evidence",
-        "hom-retire-approvals",
-        "hom-retire-markers-receipts",
-        "hom-retire-markers-evidence",
-        "hom-retire-markers-approvals"
-      ])
-    )
-    error_message = "The records bucket has only the six named HOM retirement lifecycle rules."
-  }
-
-  assert {
-    condition = alltrue([
-      for prefix in ["receipts", "evidence", "approvals"] : (
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-${prefix}"]).status == "Enabled" &&
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-${prefix}"]).expiration_days == 90 &&
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-${prefix}"]).noncurrent_days == 90
-      )
-    ])
-    error_message = "Signal-selected current and noncurrent records expire only after 90 days."
-  }
-
-  assert {
-    condition = alltrue([
-      for prefix in ["receipts", "evidence", "approvals"] : (
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-${prefix}"]).filter[0].conjunction[0].prefix ==
-        "v2/HOM/${prefix}/" &&
-        length(one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-${prefix}"]).filter[0].conjunction[0].tags) == 1 &&
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-          : rule if rule.id == "hom-retire-${prefix}"]).filter[0].conjunction[0].tags[
-          "factory-hom-retire"
-        ] == "v1"
-      )
-    ])
-    error_message = "Each historical prefix requires the exact factory-hom-retire=v1 tag."
-  }
-
-  assert {
-    condition = alltrue([
-      for prefix in ["receipts", "evidence", "approvals"] : (
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-markers-${prefix}"]).status == "Enabled" &&
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-markers-${prefix}"]).filter[0].prefix ==
-        "v2/HOM/${prefix}/" &&
-        one([for rule in module.records_bucket.settings.lifecycle_rules
-        : rule if rule.id == "hom-retire-markers-${prefix}"]).expired_object_delete_marker == true
-      )
-    ])
-    error_message = "Expired delete markers are cleaned only inside eligible historical HOM prefixes."
+    error_message = "HOM records must have zero lifecycle rules until retirement can select the original versions; conformance stays disposable."
   }
 
   assert {

@@ -29,9 +29,10 @@ module "records_bucket" {
 
   depends_on = [data.aws_caller_identity.current]
 
+  # Creation age cannot identify records retired for 90 days (RD-02).
   name                = local.records_bucket_name
   versioning          = "Enabled"
-  lifecycle_profile   = "HOM_90_DAY_TAGGED"
+  lifecycle_profile   = "NONE"
   policy              = jsonencode(local.records_bucket_policy)
   object_lock_enabled = false
   tags                = merge(local.tags, { Purpose = "records" })

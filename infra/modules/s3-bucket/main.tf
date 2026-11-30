@@ -102,47 +102,6 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
     }
   }
 
-  dynamic "rule" {
-    for_each = var.lifecycle_profile == "HOM_90_DAY_TAGGED" ? ["receipts", "evidence", "approvals"] : []
-
-    content {
-      id     = "hom-retire-${rule.value}"
-      status = "Enabled"
-
-      filter {
-        and {
-          prefix = "v2/HOM/${rule.value}/"
-          tags   = { "factory-hom-retire" = "v1" }
-        }
-      }
-
-      expiration {
-        days = 90
-      }
-
-      noncurrent_version_expiration {
-        noncurrent_days = 90
-      }
-    }
-  }
-
-  dynamic "rule" {
-    for_each = var.lifecycle_profile == "HOM_90_DAY_TAGGED" ? ["receipts", "evidence", "approvals"] : []
-
-    content {
-      id     = "hom-retire-markers-${rule.value}"
-      status = "Enabled"
-
-      filter {
-        prefix = "v2/HOM/${rule.value}/"
-      }
-
-      expiration {
-        expired_object_delete_marker = true
-      }
-    }
-  }
-
   depends_on = [aws_s3_bucket_versioning.this]
 }
 

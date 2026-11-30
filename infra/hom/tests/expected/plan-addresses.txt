@@ -50,7 +50,6 @@ module.image_base_repository["python3-14"].aws_ecr_repository.this
 module.image_base_repository["python3-14-dev"].aws_ecr_lifecycle_policy.this[0]
 module.image_base_repository["python3-14-dev"].aws_ecr_repository.this
 module.records_bucket.aws_s3_bucket.this
-module.records_bucket.aws_s3_bucket_lifecycle_configuration.this[0]
 module.records_bucket.aws_s3_bucket_ownership_controls.this
 module.records_bucket.aws_s3_bucket_policy.this
 module.records_bucket.aws_s3_bucket_public_access_block.this
