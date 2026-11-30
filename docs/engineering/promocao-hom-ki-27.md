@@ -19,7 +19,7 @@ Depois da #41, o script administrativo local confere novamente STS e OIDC, confr
 | Estado por artefato e trava do destino | `s3:GetObject`, `s3:PutObject` | A leitura alcança o estado HOM para detectar operações reaproveitadas. A escrita alcança apenas chaves individuais do inventário ratificado e a trava. A trava requer criação condicional ou comparação de ETag |
 | Identidade da sessão | `GetCallerIdentity` | STS confirma a identidade. A API dispensa concessão adicional na inline |
 
-A cópia usa a API ECR assinada e as camadas originais das assinaturas. Dispensa token de login do registry, ações de criação/exclusão de repositório, reemissão de assinatura e classes de conformidade de DEV. As operações de leitura usam sessões novas da mesma role por ambiente. O escopo IAM dessa role inclui as escritas autorizadas para o ambiente. Se a #41 aprovar SSE-KMS com necessidade de permissões de chave, o conjunto deverá ser revisto com a chave e as operações exatas antes do bootstrap. [ListImageReferrers no ECR](https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_ListImageReferrers.html) · [Permissão de lifecycle do S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html) · [Escritas condicionais S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+A cópia usa a API ECR assinada e as camadas originais das assinaturas. Dispensa token de login do registry, ações de criação/exclusão de repositório, reemissão de assinatura e classes de conformidade de DEV. As operações de leitura usam sessões novas da mesma role por ambiente. O escopo IAM dessa role inclui as escritas autorizadas para o ambiente. A RD-08(a) fixou SSE-S3/AES256. [ListImageReferrers no ECR](https://docs.aws.amazon.com/AmazonECR/latest/APIReference/API_ListImageReferrers.html) · [Permissão de lifecycle do S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketLifecycleConfiguration.html) · [Escritas condicionais S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
 
 ## Execução e recuperação
 
@@ -44,7 +44,7 @@ Para a #41 foi proposto um plano imutável em `v2/HOM/evidence/copy-plans/<op>.j
 ## Retenção D59 e recovery
 
 A promoção registra reserva, conclusão e elegibilidade em
-`v2/HOM/retention/<sequência>.json`, na mesma trava CAS de promoção. Cada
+`v2/HOM/releases/retention-ledger/<sequência>.json`, na mesma trava CAS de promoção. Cada
 entrada é create-once, lida por versão via leitor independente. A reserva
 vincula `op_id`, release, plano e inventário OCI antes da cópia. A conclusão
 exige o read-back integral, os recibos e os hashes/versões dos registros
@@ -72,22 +72,15 @@ versão ainda causam recusa. O leitor DEV preserva a regra de histórico anterio
 A integração do recovery no runtime usa a mesma trava e as mesmas barreiras de
 escrita de stable. Exige release original, aprovação, plano, recibos, evidências,
 marcas e closure. O resultado confirmado reordena a janela e preserva o
-`POST_RECOVERY` e o watermark. A identidade, janela de execução e dispatch
-protegido aguardam a KI-28. A função interna depende de um autorizador desse
-executor e ainda não possui ponto de entrada hospedado.
+`POST_RECOVERY` e o watermark. O dispatcher `recover-hom.yml` usa somente a sessão OIDC HOM. O job de leitura abre outra sessão e verifica o diário, a closure OCI, TRUST/SCAN, cada recibo, a evidência terminal, os digests de stable e o hold pós-recovery.
+
+A janela nominal de execução da KI-28 deve constar em `recovery_execution` no inventário pinado. O documento identifica a janela (`window`), `workflow`, `executor`, `starts_at` e `ends_at` com fuso, a unidade inteira, release, `source_op` da promoção HOM e `reason`. O executor é o ator autenticado do dispatch e da tentativa em curso. A execução verifica a autorização antes e depois de adquirir a trava. Um retry que adota uma trava ativa requer reconciliação administrativa identificada pelos campos `operation`, `execution`, `revision`, `writer_quiescent` e `evidence_sha256` em `reconcile` na janela. A autoridade externa confere o encerramento do escritor e a ausência de escritas pendentes, arquiva a prova e submete o novo pin à revisão. O dispatcher confere a tentativa anterior na API do GitHub antes de usar CAS. O registro nominal da janela e sua ativação continuam pendentes na #43.
 
 ### Interface da fundação e prova
 
-- Perfil pinado `D59-v1`: acrescenta `retention_ledger_prefix`. Os hashes da
-  política, versionamento observado, lifecycle S3, ausência de Object Lock,
-  SSE-S3 e controles do ECR continuam sujeitos ao preflight. No ECR a regra
-  positiva deve usar apenas `factory-hom-retire-`, e a configuração preserva
-  AES256, `IMMUTABLE_WITH_EXCLUSION` e a única exceção `stable`. No S3 os três
-  prefixos históricos exigem `factory-hom-retire=v1` na versão e 90 dias para
-  objetos correntes e não correntes. Marcadores órfãos têm uma regra separada
-  nos mesmos prefixos, dependente do Deny de exclusões e da autoridade externa
-  exclusiva de lifecycle. Estado, diário, releases e Terraform State ficam
-  fora dos seletores. Ver `pipeline/hom/retention.py` para os objetos exatos.
+- O perfil pinado `D59-v1` vincula `retention_ledger_prefix` e os controles observados. O ECR exige o seletor positivo `factory-hom-retire-`, AES256 e imutabilidade com exceção para `stable`.
+- O S3 mantém os originais com escrita create-once e Deny de exclusão. O evento durável no diário registra a elegibilidade. S3 Lifecycle seleciona por atributos da própria chave e mede a idade desde a criação. Duas versões com a mesma idade e atributos, uma retida e outra aposentada hoje, recebem o mesmo tratamento. Gravar um sinal em outra chave ou arquivar uma cópia conserva a versão original nas mesmas condições. O preflight exige ausência de lifecycle no bucket enquanto essa limitação persistir.
+- Proposta para decisão de Claude A e do Owner: registrar o instante da aposentadoria pela versão do evento no S3 e, após 90 dias completos, um reconciliador relê o evento e o pacote selado antes de marcar as versões exatas. Uma lifecycle por prefixo e tag permite então a expiração assíncrona. Para chamadas com `VersionId`, o acréscimo proposto à inline externa compreende `s3:GetObjectTagging`, `s3:GetObjectVersionTagging`, `s3:PutObjectTagging` e `s3:PutObjectVersionTagging` somente nos três recursos `v2/HOM/receipts/*`, `v2/HOM/evidence/*` e `v2/HOM/approvals/*` do bucket homologado. O reconciliador sempre especifica a versão vinculada. A referência da API documenta as permissões de tagging e as adicionais para acesso por versão. A mutação de tags e o reconciliador dependem de decisão e revisão. [Leitura das tags](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectTagging.html) · [Escrita das tags](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectTagging.html) · [Filtros e idade das regras S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 - O primeiro inventário ativo requer fundação vazia ou migração revisada do
   histórico e das marcas. Diário, vetos e reservas incompletas são duráveis.
   Uma resposta ambígua ao gravar o diário conserva a trava para reconciliação.
