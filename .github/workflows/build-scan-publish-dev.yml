@@ -607,6 +607,47 @@ jobs:
           [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
           echo "REGISTRY_ID=$ACCOUNT" >> "$GITHUB_ENV"
 
+      - name: Check the DEV records bucket before publishing
+        id: records_preflight
+        timeout-minutes: 3
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          base="$RUNNER_TEMP/dev-publish-preflight"
+          mkdir "$base"
+          # Read code and foundation from the authorized Git objects, outside the downloaded OCI layouts.
+          git -C "$GITHUB_WORKSPACE" archive "$GITHUB_SHA" -- pipeline/scripts/s3_records_preflight.py \
+            pipeline/scripts/s3_records_publish_preflight.py pipeline/s3-records-foundation-dev.json | tar -x -C "$base"
+          python3 -I -B "$base/pipeline/scripts/s3_records_publish_preflight.py" capture "$base/reports" \
+            "$base/pipeline/s3-records-foundation-dev.json"
+          digest="$(sha256sum "$base/reports/publish-preflight-receipt.json")"
+          echo "receipt_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve the DEV preflight receipt and report
+        if: ${{ !cancelled() && steps.records_preflight.outcome != 'skipped' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-publish-preflight-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dev-publish-preflight/reports/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Confirm the retained receipt for this DEV publisher
+        timeout-minutes: 2
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          RECEIPT_SHA256: ${{ steps.records_preflight.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/dev-publish-preflight"
+          python3 -I -B "$base/pipeline/scripts/s3_records_publish_preflight.py" confirm "$base/reports" "$RECEIPT_SHA256"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code --quiet "$GITHUB_SHA" -- pipeline/scripts/publish_ecr.py
+
       - name: Publish each image by digest and read it back (signed ECR API)
         timeout-minutes: 10
         working-directory: pipeline

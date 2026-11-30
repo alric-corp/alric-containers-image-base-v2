@@ -453,5 +453,69 @@ class MainTests(unittest.TestCase):
         self.assertFalse((Path(self.out) / 's3-records-preflight.json').exists())
 
 
+class PublishReceiptTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('publish_preflight', _SCRIPT.with_name('s3_records_publish_preflight.py'))
+        self.publish = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.publish)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.foundation = self.root / 'foundation.json'
+        self.foundation.write_text(json.dumps({'schema_version': 1, 'environment': 'DEV', 'versioning_enabled_at': ENABLED}))
+        self.env = {'GITHUB_REPOSITORY': 'example/repo', 'GITHUB_REF': self.publish.REF, 'GITHUB_SHA': 'a' * 40,
+                    'GITHUB_WORKFLOW_SHA': 'a' * 40, 'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
+                    'GITHUB_WORKFLOW_REF': f'example/repo/{self.publish.WORKFLOW}@{self.publish.REF}',
+                    'FACTORY_V2_DEV_ACCOUNT': ACCOUNT, 'REGISTRY_ID': ACCOUNT, 'AWS_REGION': 'us-east-1',
+                    'FACTORY_V2_DEV_RECORDS_BUCKET': BUCKET, 'UNIT_DIGESTS': 'nodejs22=sha256:' + 'c' * 64}
+
+    def capture(self, client, folder, env=None, foundation=None):
+        with redirect_stdout(io.StringIO()):
+            return self.publish.capture(folder, foundation or self.foundation, env or self.env, client=client, now=NOW)
+
+    def test_the_same_four_reads_release_only_this_run_attempt_and_destination(self):
+        folder = self.root / 'pass'
+        client = FakeClient()
+        self.assertEqual(self.capture(client, folder), 0)
+        self.assertEqual(len(client.calls), 4)
+        for _, params in client.calls:
+            self.assertEqual(params, {'Bucket': BUCKET, 'ExpectedBucketOwner': ACCOUNT})
+        receipt = (folder / self.publish.RECEIPT).read_bytes()
+        self.assertNotIn(ACCOUNT.encode(), receipt)
+        self.assertNotIn(BUCKET.encode(), receipt)
+        expected = self.publish.digest(receipt)
+        self.assertEqual(self.publish.confirm(folder, expected, self.env), 0)
+        for key, value in (('GITHUB_RUN_ATTEMPT', '3'), ('GITHUB_RUN_ID', '124'), ('GITHUB_REF', 'refs/heads/other'),
+                           ('GITHUB_WORKFLOW_REF', 'other'), ('GITHUB_SHA', 'b' * 40), ('GITHUB_WORKFLOW_SHA', 'b' * 40),
+                           ('REGISTRY_ID', '987654321012'), ('AWS_REGION', 'us-west-2'),
+                           ('FACTORY_V2_DEV_RECORDS_BUCKET', 'another-bucket'), ('UNIT_DIGESTS', 'nodejs24=sha256:' + 'c' * 64)):
+            with self.subTest(key=key):
+                self.assertNotEqual(self.publish.confirm(folder, expected, {**self.env, key: value}), 0)
+        self.assertNotEqual(self.publish.confirm(folder, '0' * 64, self.env), 0)
+        (folder / self.publish.REPORT).write_text('{}')
+        self.assertNotEqual(self.publish.confirm(folder, expected, self.env), 0)
+        (folder / self.publish.RECEIPT).unlink()
+        self.assertNotEqual(self.publish.confirm(folder, expected, self.env), 0)
+
+    def test_inconclusive_and_denied_keep_a_hold_and_refuse_publication(self):
+        unknown = self.root / 'foundation-unknown.json'
+        unknown.write_text(json.dumps({'schema_version': 1, 'environment': 'DEV', 'versioning_enabled_at': None}))
+        for name, foundation, client in (
+                ('unknown-age', unknown, FakeClient()),
+                ('lifecycle-denied', self.foundation, FakeClient(get_bucket_lifecycle_configuration=ClientError('AccessDenied', 403)))):
+            with self.subTest(name=name):
+                folder = self.root / name
+                self.assertNotEqual(self.capture(client, folder, foundation=foundation), 0)
+                raw = (folder / self.publish.RECEIPT).read_bytes()
+                receipt = json.loads(raw)
+                self.assertEqual(receipt['decision'], 'HOLD')
+                self.assertEqual(receipt['evidence_sha256'], json.loads((folder / self.publish.REPORT).read_bytes())['evidence_sha256'])
+                self.assertNotEqual(self.publish.confirm(folder, self.publish.digest(raw), self.env), 0)
+
+    def test_a_different_account_stops_before_reading_the_bucket(self):
+        client, folder = FakeClient(), self.root / 'wrong-account'
+        self.assertNotEqual(self.capture(client, folder, env={**self.env, 'REGISTRY_ID': '987654321012'}), 0)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(json.loads((folder / self.publish.RECEIPT).read_bytes())['decision'], 'HOLD')
+
+
 if __name__ == '__main__':
     unittest.main()
