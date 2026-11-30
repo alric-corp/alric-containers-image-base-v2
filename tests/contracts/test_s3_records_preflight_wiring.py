@@ -52,9 +52,9 @@ class WiringTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertIsInstance(preflight_index(name), int)
 
-    def test_no_other_workflow_runs_the_preflight(self):
+    def test_only_the_s3_writers_and_the_first_ecr_writer_run_the_preflight(self):
         runners = sorted(path.name for path in WORKFLOWS.glob('*.yml') if 's3_records_preflight.py' in path.read_text(encoding='utf-8'))
-        self.assertEqual(runners, sorted(WRITERS))
+        self.assertEqual(runners, sorted((*WRITERS, 'build-scan-publish-dev.yml')))
 
     def test_it_comes_before_every_other_step_that_calls_aws(self):
         for name in WRITERS:
@@ -150,9 +150,32 @@ class WiringTests(unittest.TestCase):
         self.assertTrue(SCRIPT.is_file())
         self.assertTrue(FOUNDATION.is_file())
 
-    def test_the_writers_that_do_not_write_records_are_left_alone(self):
-        for name in ('sign-dev.yml', 'build-scan-publish-dev.yml'):
-            self.assertNotIn('FACTORY_V2_DEV_RECORDS_BUCKET', (WORKFLOWS / name).read_text(encoding='utf-8'), name)
+    def test_signing_does_not_request_the_records_bucket(self):
+        self.assertNotIn('FACTORY_V2_DEV_RECORDS_BUCKET', (WORKFLOWS / 'sign-dev.yml').read_text())
+
+    def test_the_first_ecr_effect_follows_identity_preflight_retention_and_confirmation(self):
+        job = load((WORKFLOWS / 'build-scan-publish-dev.yml').read_text())['jobs']['publish']
+        steps = job['steps']
+        names = [s['name'] for s in steps]
+        at = names.index('Confirm the assumed identity and the registry account')
+        capture, retain, confirm, writer = steps[at + 1:at + 5]
+        self.assertEqual([s['name'] for s in (capture, retain, confirm, writer)], [
+            'Check the DEV records bucket before publishing', 'Preserve the DEV preflight receipt and report',
+            'Confirm the retained receipt for this DEV publisher', 'Publish each image by digest and read it back (signed ECR API)'])
+        for s in (capture, confirm, writer):
+            self.assertNotIn('if', s)
+        for s in (capture, retain, confirm, writer):
+            self.assertNotIn('continue-on-error', s)
+        self.assertIn('archive "$GITHUB_SHA" -- pipeline/scripts/s3_records_preflight.py', capture['run'])
+        self.assertIn('capture "$base/reports"', capture['run'])
+        self.assertIn('sha256sum "$base/reports/publish-preflight-receipt.json"', capture['run'])
+        self.assertEqual(capture['id'], 'records_preflight')
+        self.assertEqual(retain['if'], "${{ !cancelled() && steps.records_preflight.outcome != 'skipped' }}")
+        self.assertEqual(retain['with']['if-no-files-found'], 'error')
+        self.assertEqual(retain['with']['retention-days'], 90)
+        self.assertIn('confirm "$base/reports" "$RECEIPT_SHA256"', confirm['run'])
+        self.assertEqual(confirm['env']['RECEIPT_SHA256'], '${{ steps.records_preflight.outputs.receipt_sha256 }}')
+        self.assertIn('scripts/publish_ecr.py "$REGISTRY_ID" us-east-1', writer['run'])
 
 
 if __name__ == '__main__':

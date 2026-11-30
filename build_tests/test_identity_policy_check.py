@@ -181,7 +181,7 @@ class FunctionMutants(unittest.TestCase):
 
     def test_write_action_in_a_read_class_of_the_s3_records_read_line(self):
         matrix = mutant()
-        function(matrix, 's3_records_preflight_read')['needs']['P-2'].append('s3:PutObject')
+        function(matrix, 's3_records_preflight_read')['needs']['P-2'] = ['s3:PutObject']
         self.assertTrue(any(item.startswith('V-9') and 'requires write' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_s3_records_read_line_not_read_only_or_not_consumed_by_237(self):
@@ -723,41 +723,66 @@ class WorkflowMutants(unittest.TestCase):
         self.assertFalse(any('conformance_tests' in item for item in ipc.verify(MATRIX, MATRIX)))
 
 
-class S3RecordsNotGranted(unittest.TestCase):
-    """P2-1 of the review D: the lifecycle read the #237 preflight needs is a declared gap."""
+def matrix_before_g6():
+    """Model the role and the disclosed missing read at the time of Proof A."""
+    matrix = mutant()
+    action = 's3:GetLifecycleConfiguration'
+    key = action + '@P-1'
+    klass(matrix, 'P-1')['actions'].remove(action)
+    for item in matrix['functions']:
+        reads = item['needs'].get('P-1', [])
+        if action in reads:
+            reads.remove(action)
+    function(matrix, 's3_records_preflight_read')['not_granted'] = [key]
+    gap = next(item for item in matrix['gaps'] if item['id'] == 'G-6')
+    gap.clear()
+    gap.update(id='G-6', env='DEV', missing_actions=[key])
+    return matrix
 
-    def test_the_lifecycle_read_is_declared_as_a_gap_and_not_granted(self):
-        line = function(MATRIX, 's3_records_preflight_read')
-        # The IAM action of the API GetBucketLifecycleConfiguration is s3:GetLifecycleConfiguration (the Service
-        # Authorization Reference maps the operation to it); s3:GetBucketLifecycleConfiguration is not an IAM action.
-        self.assertEqual(line['not_granted'], ['s3:GetLifecycleConfiguration@P-1'])
-        self.assertNotIn('s3:GetLifecycleConfiguration', klass(MATRIX, 'P-1')['actions'])
+
+class S3RecordsPreflightReads(unittest.TestCase):
+    def test_the_reader_and_writers_cover_the_four_bucket_reads_of_the_preflight(self):
+        script = ROOT / 'pipeline' / 'scripts' / 's3_records_preflight.py'
+        spec = importlib.util.spec_from_file_location('s3_preflight_for_identity', script)
+        preflight = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preflight)
+
+        required = sorted(preflight.READ_ACTIONS.values())
+        reader = function(MATRIX, 's3_records_preflight_read')
+        self.assertEqual(reader['needs'], {'P-1': required})
+        self.assertNotIn('not_granted', reader)
+        self.assertEqual(function(MATRIX, 'build_publish')['needs']['P-1'], required)
+        for writer in ('release_register', 'approve_dev', 'promote_dev'):
+            self.assertLessEqual(set(required), set(function(MATRIX, writer)['needs']['P-1']))
+
+    def test_lifecycle_is_granted_for_the_dev_records_bucket(self):
+        action = 's3:GetLifecycleConfiguration'
+        self.assertEqual([item['id'] for item in MATRIX['role']['classes'] if action in item['actions']], ['P-1'])
         self.assertNotIn('s3:GetBucketLifecycleConfiguration', json.dumps(
             [item['actions'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']]))
-        gaps = {item['id']: item for item in MATRIX['gaps']}
-        self.assertEqual(gaps['G-6']['env'], 'DEV')
-        self.assertEqual(gaps['G-6']['missing_actions'], ['s3:GetLifecycleConfiguration@P-1'])
-        self.assertIn('D59', gaps['G-6']['adjustment'])
-        self.assertIn('Owner', gaps['G-6']['adjustment'])
-        self.assertEqual(gaps['G-7']['env'], 'HOM')
+        independent = function(MATRIX, 'independent_read')
+        self.assertIn(action, independent['needs']['P-1'])
+        self.assertNotIn(action + '@P-1', independent['workflow_reads']['aws-readonly-proof.yml']['outside_needs'])
+        gap = next(item for item in MATRIX['gaps'] if item['id'] == 'G-6')
+        self.assertNotIn('missing_actions', gap)
 
     def test_gap_removed_while_the_line_declares_it(self):
-        matrix = mutant()
+        matrix = matrix_before_g6()
         matrix['gaps'] = [item for item in matrix['gaps'] if item['id'] != 'G-6']
         self.assertTrue(any(item.startswith('V-9') and 'no gap names it' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_gap_without_the_declaration_in_the_line(self):
-        matrix = mutant()
+        matrix = matrix_before_g6()
         del function(matrix, 's3_records_preflight_read')['not_granted']
         self.assertTrue(any(item.startswith('V-9') and 'does not declare' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_declared_as_not_granted_but_the_class_grants_it(self):
-        matrix = mutant()
+        matrix = matrix_before_g6()
         klass(matrix, 'P-1')['actions'].append('s3:GetLifecycleConfiguration')
         self.assertTrue(any(item.startswith('V-9') and 'class grants it' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_a_write_cannot_be_declared_as_not_granted(self):
-        matrix = mutant()
+        matrix = matrix_before_g6()
         function(matrix, 's3_records_preflight_read')['not_granted'].append('s3:PutLifecycleConfiguration@P-1')
         self.assertTrue(any(item.startswith('V-9') and 'declares write' in item for item in ipc.verify(matrix, MATRIX)))
 
@@ -1896,14 +1921,13 @@ class EffectiveReconciliation(unittest.TestCase):
                 'observations': [{'action': a, 'class': c, 'result': r} for a, c, r in rows]}
 
     def full(self, result='ALLOWED', skip=()):
-        """A probe of every read action the role grants and of the action a gap declares absent."""
+        """A probe of every read action granted by the present DEV role."""
         rows = [(action, item['id'], result) for item in MATRIX['role']['classes'] for action in item['actions']
                 if not ipc.is_write(action, MATRIX['rules']['write_action_prefixes'])]
-        rows.append(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED'))
         return self.doc(*[row for row in rows if f'{row[0]}@{row[1]}' not in skip], scope='full')
 
     def test_the_gap_confirmed_absent_and_a_granted_read_allowed_are_clean(self):
-        findings, unobserved = ipc.reconcile_effective(MATRIX, self.doc(
+        findings, unobserved = ipc.reconcile_effective(matrix_before_g6(), self.doc(
             ('s3:GetLifecycleConfiguration', 'P-1', 'DENIED'), ('s3:ListBucket', 'P-1', 'ALLOWED')))
         self.assertEqual(findings, [])
         self.assertIn('s3:GetBucketPolicy@P-1', unobserved)
@@ -1914,7 +1938,7 @@ class EffectiveReconciliation(unittest.TestCase):
         self.assertEqual(findings, ['E-1 s3:ListBucket@P-1: the matrix grants it but the role was DENIED'])
 
     def test_e2_the_gap_is_closed_in_the_role_but_the_matrix_still_declares_it(self):
-        findings, _ = ipc.reconcile_effective(MATRIX, self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'ALLOWED')))
+        findings, _ = ipc.reconcile_effective(matrix_before_g6(), self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'ALLOWED')))
         self.assertEqual(len(findings), 1)
         self.assertTrue(findings[0].startswith('E-2 s3:GetLifecycleConfiguration@P-1'))
 
@@ -1945,7 +1969,7 @@ class EffectiveReconciliation(unittest.TestCase):
         self.assertEqual(sorted(findings), ['E-5 ecr:BatchGetImage@P-4a: in the claimed scope and not observed',
                                             'E-5 s3:GetObject@P-2: in the claimed scope and not observed'])
         findings, _ = ipc.reconcile_effective(MATRIX, self.full(skip=('s3:GetLifecycleConfiguration@P-1',)))
-        self.assertEqual(len(findings), 1)  # the declared-absent action must be probed too
+        self.assertEqual(len(findings), 1)  # lifecycle must be probed along with the other granted reads
         self.assertTrue(findings[0].startswith('E-5 s3:GetLifecycleConfiguration@P-1'))
 
     def test_a_full_scope_does_not_require_a_write_to_be_probed(self):
@@ -1970,7 +1994,8 @@ class EffectiveReconciliation(unittest.TestCase):
     def test_cli_exit_codes(self):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / 'obs.json'
-            cases = ((self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED')), 0),
+            cases = ((self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'ALLOWED')), 0),
+                     (self.doc(('s3:GetLifecycleConfiguration', 'P-1', 'DENIED')), 1),
                      (self.full(), 0),
                      (self.full(skip=('s3:GetObject@P-2',)), 1),        # partial: not a pass
                      (self.doc(('s3:ListBucket', 'P-1', 'DENIED')), 1),
