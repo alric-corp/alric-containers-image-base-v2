@@ -168,14 +168,21 @@ jobs:
           # build backend) and installed with --no-index --no-deps. pip check proves the closure.
           # Not covered: the install still needs PyPI reachable; pip comes from setup-python.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
+          base="$RUNNER_TEMP/ki08"
+          # Only the protected hosted package is importable from the checkout.
+          mkdir "$base/modules"
+          ln -s "$GITHUB_WORKSPACE/hosted" "$base/modules/hosted"
           cd "$GITHUB_WORKSPACE"
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/build-tooling.txt
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps --no-build-isolation .
-          python -m pip check
+          python -I -m pip check
 
       - name: Plan the scenarios (no AWS call)
         timeout-minutes: 2
@@ -184,7 +191,7 @@ jobs:
           base="$RUNNER_TEMP/ki08"
           python_bin="$(command -v python)"
           cd "$base/run" || exit 1
-          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 PYTHONPATH="$GITHUB_WORKSPACE" \
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 PYTHONPATH="$base/modules" \
             "$python_bin" -P -s -m hosted.s3_conformance plan \
             --window "$DISPATCH_WINDOW" --base-prefix "runs/${DISPATCH_WINDOW}/"
 
@@ -310,7 +317,7 @@ jobs:
           rc=0
           env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true \
             AWS_CONFIG_FILE="$base/identity/aws-config" AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials" \
-            PYTHONPATH="$GITHUB_WORKSPACE" \
+            PYTHONPATH="$base/modules" \
             "$python_bin" -P -s -m hosted.s3_conformance run --profile distroless-v2-pipeline \
             --account "$(cat "$base/config/account")" --region "$(cat "$base/config/region")" \
             --session-name "kiro-ki08-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" \

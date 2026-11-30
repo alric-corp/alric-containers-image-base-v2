@@ -179,10 +179,13 @@ jobs:
           # only, no resolution), as ki08-s3-conformance.yml; this job installs no package of the repository.
           # Not covered: the install still needs PyPI reachable; pip comes from setup-python.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           cd "$GITHUB_WORKSPACE"
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt
-          python -m pip check
+          python -I -m pip check
 
       - name: Prepare the web identity profile
         timeout-minutes: 2

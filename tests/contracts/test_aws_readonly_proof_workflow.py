@@ -543,7 +543,7 @@ class WorkflowPinsTest(unittest.TestCase):
     def test_the_sdk_is_the_hash_locked_one(self):
         run = _step('Install the pinned AWS SDK')['run']
         self.assertIn('--require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt', run)
-        self.assertIn('python -m pip check', run)
+        self.assertIn('python -I -m pip check', run)
 
 
 def _denied_message(action, tail):
