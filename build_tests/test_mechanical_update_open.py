@@ -297,6 +297,21 @@ class OpenTests(unittest.TestCase):
         out = run(api)
         self.assertEqual((out['result'], out['reasons'][0]['code'], len(api.pulls)), ('OPEN_INCOMPLETE', 'PULL_CLOSED_FOR_BRANCH', 1), out)
 
+    def test_a_resumed_run_with_a_legitimate_ref_and_no_pull_rereads_the_base_before_the_post(self):
+        branch = 'mechanical/nodejs24-24.1.1'
+        api = FakeApi()
+        api.fail['create_pull'] = elig.Hold('API_TIMEOUT', 'POST pulls')
+        self.assertEqual(run(api)['result'], 'OPEN_INCOMPLETE')
+        head = api.refs[branch]
+        api.fail.clear()
+        original = api.commit_tree  # the develop moves while the resumed run reads the commit it already has
+        api.commit_tree = lambda sha: (setattr(api, 'develop', 'c' * 40), original(sha))[1]
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code'], out['head_sha']), ('HOLD', 'BASE_CHANGED', head), out)
+        self.assertEqual((api.pulls, api.refs), ([], {branch: head}))  # zero pulls created in this attempt, ref preserved
+        self.assertNotIn('pull', [c[0] for c in api.calls[-12:]])
+        self.assertEqual(opener.EXIT['HOLD'], 2)
+
     def test_a_lost_answer_to_the_ref_creation_is_reconciled(self):
         branch = 'mechanical/nodejs24-24.1.1'
         api = FakeApi()
