@@ -36,6 +36,12 @@ O root HOM mantém gates para retenção S3 e lifecycle ECR fixos em `false`. Os
 
 O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
 
+### Seleção de originais históricos no S3
+
+A fundação distribuída tem `records_lifecycle_profile = "NONE"` no módulo de prontidão. O inventário do root continua com 69 endereços. A configuração preparada para `D59-R3-v1` abrange somente `v2/HOM/approvals/`, `v2/HOM/evidence/` e `v2/HOM/receipts/`. Cada regra exige ao mesmo tempo o prefixo e a tag `factory-hom-retire=r3-mature-v1`. Depois que o reconciliador comprova 90 dias completos desde o evento de aposentadoria e marca uma versão exata, o S3 pode expirá-la de forma assíncrona. A configuração usa um dia para expiração da versão corrente e um dia após a passagem a não corrente.
+
+A ativação exige a decisão sobre `DenyLifecycleConfiguration`, a releitura independente da policy do bucket, a prova de maturidade no runtime e a revisão do inventário incluindo `aws_s3_bucket_lifecycle_configuration.mature_historical_records[0]`. Só então o Owner pode revisar o plano de ativação e seu digest. O teste com provider simulado exercita a seleção e o perfil padrão. [Decisão IAM R-3](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7286819535)
+
 ## Bootstrap do state
 
 O bucket de backend precisa existir antes de inicializar `infra/hom/`. Para bootstrap, use um `backend_override.tf` local e ignorado pelo Git para selecionar backend local em `infra/bootstrap-hom/`; planeje e crie o bucket somente sob o processo de aprovação do owner. Após a criação, aguarde a propagação do versionamento S3 (15 minutos), remova o override local e inicialize novamente com migração para `bootstrap-hom/terraform.tfstate`. O root `infra/hom/` usa então `hom/terraform.tfstate`. Não versionar o override nem estados.

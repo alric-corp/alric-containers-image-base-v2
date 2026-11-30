@@ -38,6 +38,39 @@ module "records_bucket" {
   tags                = merge(local.tags, { Purpose = "records" })
 }
 
+# R-3 marks only individually verified versions, after 90 complete days
+# from the retirement event. S3 then collects eligible versions asynchronously.
+resource "aws_s3_bucket_lifecycle_configuration" "mature_historical_records" {
+  count  = module.retention_readiness.records_lifecycle_profile == "D59-R3-v1" ? 1 : 0
+  bucket = module.records_bucket.name
+
+  dynamic "rule" {
+    for_each = toset(["approvals", "evidence", "receipts"])
+    content {
+      id     = "hom-r3-mature-${rule.value}"
+      status = "Enabled"
+      filter {
+        and {
+          prefix = "v2/HOM/${rule.value}/"
+          tags   = { factory-hom-retire = "r3-mature-v1" }
+        }
+      }
+      expiration {
+        days = 1
+      }
+      noncurrent_version_expiration {
+        noncurrent_days = 1
+      }
+    }
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+
+  depends_on = [module.records_bucket]
+}
+
 module "conformance_bucket" {
   source = "../modules/s3-bucket"
 

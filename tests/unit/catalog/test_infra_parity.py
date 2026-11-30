@@ -748,6 +748,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertEqual(declaration.findall(hom), [
             ('data', 'aws_caller_identity', 'current'), ('module', 'retention_readiness', ''),
             ('module', 'records_bucket', ''),
+            ('resource', 'aws_s3_bucket_lifecycle_configuration', 'mature_historical_records'),
             ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
         ])
@@ -1132,6 +1133,15 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertNotIn('countNumber=3', main + json.dumps(document))
         bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
         self.assertNotIn('factory-hom-retire', bucket_module)
+
+    def test_hom_historical_lifecycle_has_no_delete_marker_or_unfiltered_rule(self):
+        main = hcl_code((INFRA / 'hom' / 'main.tf').read_text(encoding='ascii'))
+        declaration = 'resource "aws_s3_bucket_lifecycle_configuration" "mature_historical_records" {'
+        self.assertEqual(main.count(declaration), 1)
+        block = main.split(declaration, 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('expired_object_delete_marker', block)
+        self.assertNotRegex(block, r'filter\s*\{\s*\}')
+        self.assertIn('module.retention_readiness.records_lifecycle_profile == "D59-R3-v1" ? 1 : 0', block)
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
