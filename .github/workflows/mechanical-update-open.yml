@@ -1,0 +1,303 @@
+# Opening of the mechanical update of a route A recipe (#218, D19-R1), third cut. Dispatch only; no schedule.
+# The caller is the #179 cycle schedule (the "healthy automatic event": the evaluation that published a PIN_UPDATE_REQUEST
+# dispatches this workflow with the identities below) or, as the recovery path, a person with the very same inputs.
+# It has no AWS, no OIDC token and no role.
+#
+# Two jobs, one credential, never mixed (decision 7270493726 of the #218: the same PAT and the same Environment as the merge,
+# two separate jobs):
+#   produce  reads only: contents and actions, with the token of this run. It receives no secret. It checks out the develop at
+#            the SHA the API shows (the code of the producer, the generator, the policy and the package builder), downloads the
+#            PIN request ZIP as DATA, binds it to the dispatch (the ZIP digest, the run and attempt of the evaluation, the ID and
+#            digest of the DECISION ZIP, which is another artifact), and runs the producer, the generator v3 and the builder
+#            from the trusted folder, in processes without any token. It publishes the closed package as an OUTPUT.
+#   open     the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It uses no action and
+#            checks nothing out, and it runs no artifact: it takes the package from the OUTPUT of the produce job of the same
+#            run and gets the opener, the eligibility module, the merge module and the policy again from the protected SHA
+#            through the contents API, each one compared with its git object id. The opener writes with the Git data API only.
+# Nothing here merges: the pull request it opens is judged by mechanical-update.yml (verify, then merge), dispatched with the PR
+# number the receipt carries.
+# The open job is OFF by default: it runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly `true`, and only
+# from the develop; the first step compares the value and the ref byte by byte, and every later step needs its output.
+name: Factory - Atualização mecânica (abertura)
+run-name: mechanical update open ${{ inputs.unit }} ${{ inputs.key }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: Unit of the route A request (for example nodejs22)
+        required: true
+        type: string
+      key:
+        description: Key of the request in pin-update-request.json (64 lowercase hex)
+        required: true
+        type: string
+      decision_run:
+        description: Run id of the cycle schedule evaluation that published the request
+        required: true
+        type: string
+      decision_attempt:
+        description: Attempt of that run
+        required: true
+        type: string
+      decision_artifact_id:
+        description: Artifact id of the DECISION ZIP of that run (not the request ZIP)
+        required: true
+        type: string
+      decision_artifact_sha256:
+        description: SHA-256 of the DECISION ZIP
+        required: true
+        type: string
+      request_artifact_id:
+        description: Artifact id of the PIN request ZIP (cycle-schedule-pin-requests)
+        required: true
+        type: string
+      request_artifact_sha256:
+        description: SHA-256 of the PIN request ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-v2-mechanical-update-open
+  cancel-in-progress: false
+
+jobs:
+  produce:
+    name: Produce
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.produce.outputs.result }}
+      package: ${{ steps.produce.outputs.package }}
+      package_sha256: ${{ steps.produce.outputs.package_sha256 }}
+      trusted_sha: ${{ steps.base.outputs.sha }}
+      version: ${{ steps.produce.outputs.version }}
+    steps:
+      - name: Check dispatch origin and the identities
+        env:
+          REF: ${{ github.ref }}
+          UNIT: ${{ inputs.unit }}
+          KEY: ${{ inputs.key }}
+          RUN: ${{ inputs.decision_run }}
+          ATTEMPT: ${{ inputs.decision_attempt }}
+          DECISION_ID: ${{ inputs.decision_artifact_id }}
+          DECISION_SHA256: ${{ inputs.decision_artifact_sha256 }}
+          REQUEST_ID: ${{ inputs.request_artifact_id }}
+          REQUEST_SHA256: ${{ inputs.request_artifact_sha256 }}
+        run: |
+          set -eu
+          [ "$REF" = "refs/heads/develop" ] || { echo "::error::dispatch only from the develop"; exit 2; }
+          case "$UNIT" in ''|*[!a-z0-9]*) echo "::error::unit is not a catalog name"; exit 2;; esac
+          for n in "$RUN" "$ATTEMPT" "$DECISION_ID" "$REQUEST_ID"; do
+            case "$n" in ''|*[!0123456789]*) echo "::error::an id is not a number"; exit 2;; esac
+          done
+          for h in "$KEY" "$DECISION_SHA256" "$REQUEST_SHA256"; do
+            case "$h" in *[!0123456789abcdef]*|'') echo "::error::a digest or key is not lowercase hex"; exit 2;; esac
+            [ "${#h}" -eq 64 ] || { echo "::error::a digest or key is not 64 characters"; exit 2; }
+          done
+          [ "$DECISION_ID" != "$REQUEST_ID" ] || { echo "::error::the decision ZIP and the request ZIP are different artifacts"; exit 2; }
+
+      - name: Observe the protected base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sha="$(gh api "repos/${REPO}/git/ref/heads/develop" --jq .object.sha)"
+          case "$sha" in *[!0123456789abcdef]*|'') echo "::error::the develop ref is not a commit"; exit 2;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::the develop ref is not a commit"; exit 2; }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the trusted code (the develop at the observed SHA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Read the request and the decision artifacts as data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REQUEST_ID: ${{ inputs.request_artifact_id }}
+          DECISION_ID: ${{ inputs.decision_artifact_id }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/request"
+          gh api "repos/${REPO}/actions/artifacts/${REQUEST_ID}" > "$RUNNER_TEMP/request/request-meta.json"
+          gh api "repos/${REPO}/actions/artifacts/${DECISION_ID}" > "$RUNNER_TEMP/request/decision-meta.json"
+          gh api "repos/${REPO}/actions/artifacts/${REQUEST_ID}/zip" > "$RUNNER_TEMP/request/request.zip"
+
+      - name: Select the request this run serves
+        id: request
+        env:
+          REPO: ${{ github.repository }}
+          UNIT: ${{ inputs.unit }}
+          KEY: ${{ inputs.key }}
+          RUN: ${{ inputs.decision_run }}
+          ATTEMPT: ${{ inputs.decision_attempt }}
+          DECISION_ID: ${{ inputs.decision_artifact_id }}
+          DECISION_SHA256: ${{ inputs.decision_artifact_sha256 }}
+          REQUEST_SHA256: ${{ inputs.request_artifact_sha256 }}
+        run: |
+          set -u
+          major="${UNIT#nodejs}"
+          python3 -B trusted/pipeline/scripts/mechanical_update_request.py --zip "$RUNNER_TEMP/request/request.zip" --zip-sha256 "$REQUEST_SHA256" \
+            --request-artifact-meta "$RUNNER_TEMP/request/request-meta.json" --decision-artifact-meta "$RUNNER_TEMP/request/decision-meta.json" \
+            --policy trusted/pipeline/mechanical-update/D19.json --recipe "trusted/pipeline/melange/image-base-nodejs-${major}.yaml" \
+            --repository "$REPO" --decision-run "$RUN" --decision-attempt "$ATTEMPT" --decision-artifact-id "$DECISION_ID" \
+            --decision-artifact-sha256 "$DECISION_SHA256" --unit "$UNIT" --key "$KEY" --out "$RUNNER_TEMP/request/plan.json" \
+            | tee "$RUNNER_TEMP/request/selection.json" || true
+          [ -s "$RUNNER_TEMP/request/plan.json" ] || { echo "::notice::the request was not selected; nothing is produced"; echo "selected=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "selected=true" >> "$GITHUB_OUTPUT"
+
+      - name: Produce the closed package
+        id: produce
+        if: ${{ steps.request.outputs.selected == 'true' }}
+        env:
+          TRUSTED_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -u
+          python3 -B trusted/pipeline/scripts/mechanical_update_produce.py --plan "$RUNNER_TEMP/request/plan.json" --trusted-dir trusted \
+            --work-dir "$RUNNER_TEMP/work" --policy trusted/pipeline/mechanical-update/D19.json --base-sha "$TRUSTED_SHA" \
+            --out-dir "$RUNNER_TEMP/package" | tee "$RUNNER_TEMP/produce-receipt.json" || true
+          python3 -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
+            "$RUNNER_TEMP/produce-receipt.json" "$RUNNER_TEMP/package" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the package and the evidence of the production
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-mechanical-update-open-package-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/package
+            ${{ runner.temp }}/request/selection.json
+            ${{ runner.temp }}/produce-receipt.json
+            ${{ runner.temp }}/work/out
+          if-no-files-found: ignore
+          retention-days: 90
+
+  open:
+    name: Open
+    needs: produce
+    if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.produce.outputs.result == 'PRODUCED' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: factory-mechanical-update
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm the activation and the ref exactly
+        id: guard
+        env:
+          ENABLED: ${{ vars.MECHANICAL_UPDATE_ENABLED }}
+          REF: ${{ github.ref }}
+        run: |
+          set -eu
+          if [ "$ENABLED" = "true" ] && [ "$REF" = "refs/heads/develop" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::the mechanical open is not enabled for this ref"
+          fi
+
+      - name: Fetch the opener, the eligibility module, the merge module and the policy from the protected SHA
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TRUSTED_SHA: ${{ needs.produce.outputs.trusted_sha }}
+        run: |
+          set -eu
+          case "$TRUSTED_SHA" in *[!0123456789abcdef]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
+          [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
+          mkdir -p "$RUNNER_TEMP/exec"
+          for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/mechanical-update/D19.json; do
+            name="$(basename "$f")"
+            gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
+            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/exec/${name}"
+            got="$(git hash-object "$RUNNER_TEMP/exec/${name}")"
+            [ "$got" = "$want" ] || { echo "::error::${name} is not the object of the protected SHA"; exit 2; }
+          done
+
+      - name: Write the package of this run
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          PACKAGE: ${{ needs.produce.outputs.package }}
+        run: |
+          set -eu
+          printf '%s' "$PACKAGE" > "$RUNNER_TEMP/exec/package.json"
+
+      - name: Open the pull request of the package
+        id: open
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
+          PACKAGE_SHA256: ${{ needs.produce.outputs.package_sha256 }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          TRUSTED_SHA: ${{ needs.produce.outputs.trusted_sha }}
+        run: |
+          set -u
+          rc=0
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py" --package "$RUNNER_TEMP/exec/package.json" --package-sha256 "$PACKAGE_SHA256" \
+            --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" > "$RUNNER_TEMP/exec/open-result.json" || rc=$?
+          echo "exit=${rc}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Write the receipt that binds the key to the pull request
+        id: receipt
+        if: ${{ always() && steps.guard.outputs.enabled == 'true' }}
+        env:
+          EXIT_CODE: ${{ steps.open.outputs.exit }}
+          UNIT: ${{ inputs.unit }}
+          KEY: ${{ inputs.key }}
+          DECISION_RUN: ${{ inputs.decision_run }}
+          DECISION_ATTEMPT: ${{ inputs.decision_attempt }}
+          DECISION_ID: ${{ inputs.decision_artifact_id }}
+          DECISION_SHA256: ${{ inputs.decision_artifact_sha256 }}
+          REQUEST_ID: ${{ inputs.request_artifact_id }}
+          REQUEST_SHA256: ${{ inputs.request_artifact_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRUSTED_SHA: ${{ needs.produce.outputs.trusted_sha }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/receipt"
+          python3 - <<'PY' > "$RUNNER_TEMP/receipt/open-receipt.json"
+          import json, os
+          path = os.path.join(os.environ['RUNNER_TEMP'], 'exec', 'open-result.json')
+          try:
+              result = json.loads(open(path).read().splitlines()[-1])
+          except (OSError, ValueError, IndexError):
+              result = {'result': 'HOLD', 'reasons': [{'code': 'OPEN_RESULT_MISSING', 'detail': ''}]}
+          env = os.environ
+          print(json.dumps({'receipt': 'mechanical-update-open', 'schema_version': 1, 'result': result.get('result'), 'reasons': result.get('reasons', []),
+                            'unit': env['UNIT'], 'key': env['KEY'], 'version': result.get('version'), 'pr': result.get('pr'), 'branch': result.get('branch'),
+                            'head_sha': result.get('head_sha'), 'base_sha': result.get('base_sha'), 'package_sha256': result.get('package_sha256'),
+                            'exit': env['EXIT_CODE'], 'run_id': env['RUN_ID'], 'run_attempt': env['RUN_ATTEMPT'], 'trusted_sha': env['TRUSTED_SHA'],
+                            'decision': {'run': env['DECISION_RUN'], 'attempt': env['DECISION_ATTEMPT'], 'artifact_id': env['DECISION_ID'], 'artifact_sha256': env['DECISION_SHA256']},
+                            'request': {'artifact_id': env['REQUEST_ID'], 'artifact_sha256': env['REQUEST_SHA256']}}, sort_keys=True))
+          PY
+          cat "$RUNNER_TEMP/receipt/open-receipt.json" >> "$GITHUB_STEP_SUMMARY"
+          case "$EXIT_CODE" in 0) ;; *) echo "::error::the opener ended with exit ${EXIT_CODE} (2 = HOLD, 3 = OPEN_INCOMPLETE)"; exit 1;; esac
+
+      - name: Upload the receipt
+        if: ${{ always() && steps.guard.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-mechanical-update-open-receipt-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt/open-receipt.json
+          if-no-files-found: error
+          retention-days: 90

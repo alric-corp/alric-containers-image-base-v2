@@ -43,12 +43,12 @@ def read_regular(path):
     return target.read_bytes()
 
 
-def build_package(contract_raw, produced_dir, policy_raw, base_sha, *, reader=read_regular):
+def build_package(contract_raw, produced_dir, policy_raw, base_sha, *, reader=read_regular, observed_path='NOT_OBSERVED'):
     """The closed package for one contract and one produced folder; a ``Hold`` for anything that does not agree."""
     policy = load_policy(policy_raw)
     spec = policy['contract']
     contract = contract_mod.parse(contract_raw)
-    checked = contract_mod.check(contract, spec=spec, trust_commit=base_sha)
+    checked = contract_mod.check(contract, spec=spec, trust_commit=base_sha, observed_path=observed_path)
     unit, version, release_dir = checked['unit'], checked['version'], checked['release_dir']
     produced = Path(produced_dir) / f'v{version}'
     names = {p.name for p in produced.iterdir()} if produced.is_dir() and not produced.is_symlink() else set()
