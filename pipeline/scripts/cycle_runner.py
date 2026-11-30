@@ -283,6 +283,8 @@ SCHEDULE_POST_STEP = 'Dispatch through the cycle runner'
 PIN_POST_STEP = 'Dispatch mechanical PINs '
 PIN_UNSENT_STEP = 'Record PINs stopped before POST '
 PIN_WORKFLOW = 'mechanical-update-open.yml'
+# The protected cycle-schedule.yml at #324 (1b096c2b) and #307 (ea45d10d) had no PIN sender.
+PRE_PIN_SCHEDULE_SHA256 = '3306fb5c80cc793934ad74a9317643aa03d2ac1a81e6dabaefdac5df47e1f6f1'
 # The governed build stays closed until the reviewed first-writer preflight is present in the evaluated commit.
 # #237, PR #312: reviewed first publish workflow and both implementations it extracts from GITHUB_SHA.
 # A cherry-pick with identical bytes is sufficient. Changing the gate requires reviewing its new content.
@@ -2368,18 +2370,37 @@ class ScheduledPins(ScheduledDispatch):
         limit = MAX_EVIDENCE_BYTES if member == 'cycle-schedule-decision.json' else 256 * 1024
         return _artifact_json(self.fetcher, row, member, limit=limit, regular=True)
 
+    def schedule_predates_pin_sender(self, sha):
+        if sha not in self.pre_pin_workflows:
+            try:
+                data = self.schedule.ContentsAt(self.reader, REPOSITORY, sha).read(SCHEDULE_PATH)
+            except self.schedule.Stop as error:
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the workflow blob at the historical cron SHA could not be verified') from error
+            self.pre_pin_workflows[sha] = data is not None and hashlib.sha256(data).hexdigest() == PRE_PIN_SCHEDULE_SHA256
+        return self.pre_pin_workflows[sha]
+
     def pin_sender_keys(self, run, keys=None):
-        """The possible POST keys of this cron's a1. Only a later successful marker in that same job can exonerate a key."""
+        """Read the first attempt's possible POSTs, explicit skips, and authenticated no-POST markers."""
         prior, own_step = set(), False
-        jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
-        if not jobs:
-            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the first attempt has no job history')
+        if run['id'] != self.run and self.pre_pin_workflows.get(run['head_sha']):
+            return prior
+        try:
+            jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+        except Hold:
+            if run['id'] != self.run and self.schedule_predates_pin_sender(run['head_sha']):
+                return prior
+            raise
+        if sum(job.get('name') == 'Dispatch the eligible DEV cycle' for job in jobs) > 1:
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the first attempt does not identify one sender job')
         sender_seen = False
         for job in jobs:
             if job.get('run_attempt') != 1 or job.get('head_sha') != run['head_sha'] or job.get('run_id', run['id']) != run['id']:
                 raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the job history does not belong to the listed first attempt')
-            if job.get('conclusion') == 'skipped':
-                if job.get('name') == 'Dispatch the eligible DEV cycle' and job.get('status') == 'completed':
+            if (job.get('status'), job.get('conclusion')) == ('completed', 'skipped'):
+                if job.get('name') == 'Dispatch the eligible DEV cycle':
+                    if any(isinstance(step, dict) and str(step.get('name', '')).startswith(PIN_POST_STEP.rstrip()) and
+                           (step.get('status'), step.get('conclusion')) != ('completed', 'skipped') for step in (job.get('steps') or [])):
+                        raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the skipped job contains a PIN step that was not skipped')
                     sender_seen = True
                 continue
             steps = job.get('steps')
@@ -2394,7 +2415,7 @@ class ScheduledPins(ScheduledDispatch):
                             and stopped == sorted(set(stopped)) and set(stopped) <= submitted:
                         submitted.difference_update(stopped)
                     continue
-                if not name.startswith(PIN_POST_STEP.rstrip()):
+                if name != PIN_POST_STEP.rstrip() and not name.startswith(PIN_POST_STEP):
                     continue
                 if job.get('name') != 'Dispatch the eligible DEV cycle':
                     raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the PIN step belongs to an unexpected job')
@@ -2409,8 +2430,8 @@ class ScheduledPins(ScheduledDispatch):
                     own_step = run['run_attempt'] == 1 and (keys is None or submitted == set(keys))
             if submitted:
                 prior.update(submitted)
-        if run['id'] != self.run and run['status'] != 'completed' and not sender_seen:
-            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'another active cron has not yet identified its sender step')
+        if not sender_seen and not (run['id'] != self.run and self.schedule_predates_pin_sender(run['head_sha'])):
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the sender or its explicit skip was not read at a proven workflow identity')
         if run['id'] == self.run and keys is not None and not own_step:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the current first attempt does not publish the authenticated keys in its step')
         return prior
@@ -2554,6 +2575,7 @@ class ScheduledPins(ScheduledDispatch):
                 or env.get('CYCLE_DEV_SCHEDULE_ENABLED') != 'true':
             raise _schedule_hold('SCHEDULE_NOT_AUTHORIZED', 'only the enabled first cron attempt may send a PIN request')
         self.repository_id = env.get('GITHUB_REPOSITORY_ID')
+        self.pre_pin_workflows = {self.sha: False}
         self.reader = self.schedule.CountingReader(self.reader, self.schedule.SCHEDULE_AUTHORIZED['max_requests'])
 
     def history_view(self, **options):

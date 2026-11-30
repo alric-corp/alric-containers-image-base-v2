@@ -4951,9 +4951,70 @@ class PinDeliveryTests(unittest.TestCase):
         code, output = self.invoke()
         self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 2, 2))
 
+    def test_terminal_failure_with_truncated_steps_or_missing_sender_job_cannot_clear_an_uncertain_submission(self):
+        self.mode = 'unknown'
+        self.assertEqual((self.invoke()[0], len(self.posts)), (3, 2))
+        self.github.runs[self.parent].update(conclusion='failure')
+        self.steps[self.parent] = [{'name': 'Set up job', 'status': 'completed', 'conclusion': 'success'}]
+        self.admit(self.parent + 1)
+        self.mode = 'ack'
+        code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (3, 2), output)
+        self.assertIn('PIN_HISTORY_UNKNOWN', output)
+        original = self.github.shape_jobs
+        def without_sender(run, jobs):
+            if run['id'] == self.parent:
+                return [dict(jobs[0], name='Evaluate the cycle schedule', steps=[{'name': 'Evaluate'}])]
+            return original(run, jobs)
+        with unittest.mock.patch.object(self.github, 'shape_jobs', without_sender):
+            code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (3, 2), output)
+        self.assertIn('PIN_HISTORY_UNKNOWN', output)
+
+    def test_an_explicitly_skipped_job_and_a_skipped_sender_step_allow_the_next_cron(self):
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
+        second = self.parent + 1
+        add_run(self.github, second, 'cycle-schedule.yml', 'schedule', SHA, self.created, event='schedule')
+        original = self.github.shape_jobs
+        def skipped_job(run, jobs):
+            if run['id'] == second:
+                return [dict(jobs[0], name='Dispatch the eligible DEV cycle', status='completed', conclusion='skipped', steps=[])]
+            return original(run, jobs)
+        with unittest.mock.patch.object(self.github, 'shape_jobs', skipped_job):
+            self.admit(second + 1)
+            code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+
+    def test_two_historical_runs_without_a_sender_need_one_verified_pre_sender_blob_at_their_sha(self):
+        import base64
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
+        for offset in (1, 2):
+            add_run(self.github, self.parent + offset, 'cycle-schedule.yml', 'schedule', OTHER_SHA, self.created, event='schedule')
+            self.steps[self.parent + offset] = [{'name': 'Evaluate'}]
+        self.admit(self.parent + 3)  # the contents API has not served a known blob yet
+        get, reads = self.github.get, []
+        data = b'name: legacy schedule\n'
+        blob = hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()
+        body = {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(data).decode(), 'size': len(data), 'sha': blob}
+        def with_blob(path, query):
+            if path == f'/repos/{R}/contents/{runner.SCHEDULE_PATH}':
+                reads.append(query)
+                return 200, body
+            return get(path, query)
+        with unittest.mock.patch.object(self.github, 'get', with_blob):
+            code, output = self.invoke()
+            self.assertEqual((code, self.posts), (3, []), output)  # intact Git blob, unrecognized workflow bytes
+            with unittest.mock.patch.object(runner, 'PRE_PIN_SCHEDULE_SHA256', hashlib.sha256(data).hexdigest()):
+                with unittest.mock.patch.dict(body, sha='0' * 40):
+                    code, output = self.invoke()
+                    self.assertEqual((code, self.posts), (3, []), output)  # recognized bytes with incorrect Git blob identity
+                reads.clear()
+                code, output = self.invoke()
+        self.assertEqual((code, len(self.posts), reads), (0, 2, [{'ref': OTHER_SHA}]), output)
+
     def test_an_older_parent_cannot_repeat_a_newer_parents_uncertain_submission(self):
         earlier = self.root, self.env, self.did, self.rid
-        self.steps[self.parent] = [{'name': 'Evaluate'}]
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
         self.admit(self.parent + 1)
         self.mode = 'unknown'
         self.assertEqual((self.invoke()[0], len(self.posts)), (3, 2))
@@ -4995,11 +5056,11 @@ class PinDeliveryTests(unittest.TestCase):
         self.assertEqual(self.posts, [])
 
     def test_a_partial_checkpoint_resumes_over_400_parents_and_only_the_unseen_request_can_post(self):
-        self.steps[self.parent] = [{'name': 'Evaluate'}]
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
         for offset in range(1, 425):
             parent = self.parent + offset
             add_run(self.github, parent, 'cycle-schedule.yml', 'schedule', SHA, self.created, event='schedule')
-            self.steps[parent] = [{'name': 'Evaluate'}]
+            self.steps[parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'status': 'completed', 'conclusion': 'skipped'}]
         # A possible POST beyond the first bounded scan must survive into the completed prefix.
         self.steps[self.parent + 400] = [{'name': runner.PIN_POST_STEP + self.pins[0]['key'], 'status': 'completed', 'conclusion': 'failure'}]
         partial = self.parent + 425
