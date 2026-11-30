@@ -190,7 +190,7 @@ Fluxo: `detector (#215) → seletor (#216) → gerador (#255) → PR mecânico (
 
 Interface:
 - `prepare_mechanical_pr_contract(definition, *, trust, candidate_root)`;
-- CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`, e quer dizer apenas "consistente com a raiz de confiança informada pelo chamador" (`trust_binding: CALLER_ASSERTED`).
+- CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`, e quer dizer apenas "consistente com a raiz de confiança informada pelo chamador" (`trust_binding: CALLER_ASSERTED`). A opção `--acquisitions FILE` recebe os registros de aquisição do produtor (`docs/engineering/produtor-release-node.md`). Sem ela, `ACQUISITION_PATH` é `NOT_OBSERVED`.
 
 ### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v3`
 
@@ -282,5 +282,14 @@ O contrato `factory-recipe-generator-d19-v3`, com `schema_version` 3, vale tamb�
 Mudanças da reserva única dos P3 (7178406469, PR B). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
 - **Conjunto de gates:** documentado no §5.1 e fixado em teste, com `ACQUISITION_PATH`.
 - **CLI:** em HOLD, `--format lock-json` e `--format provenance-json` também imprimem só a elegibilidade e saem com 1. Nenhum formato imprime receita, lock ou proveniência de uma liberação em HOLD.
+
+Mudanças da reserva do produtor (7270287992). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
+- **`PINS`.** O comentário não afirma mais a data "2026-11-10" nem "security release". Esse texto era fixo e falso para qualquer versão que não a 24.22.3, e nenhuma entrada do gerador prova data nem rótulo de segurança. As linhas de dados não mudam. O `PINS` histórico da 24.22.3 difere do gerado só nas duas primeiras linhas de comentário, como o da 22.23.5 já diferia.
+- **`--acquisitions FILE`.** Recebe uma lista JSON de registros (`requested_url`, `observed_urls`, `received_sha256`, `collector`), conferidos de novo pelo passo 10 contra os digests verificados e a política de URLs.
+  - Com os registros de todos os URLs de artefato (manifesto, assinatura e tarballs), `ACQUISITION_PATH` vale `RECORDED_BY_COLLECTOR`.
+  - Com um registro parcial ou sem a opção, vale `NOT_OBSERVED`.
+  - Um arquivo que não é lista dá `MALFORMED_INPUT`, e um campo desconhecido dá `UNKNOWN_FIELD`.
+  - No caminho mecânico, o contrato segue `NOT_OBSERVED` até o consumidor do #273 aceitar `RECORDED_BY_COLLECTOR` (condição de integração da reserva).
+- **`crypto.verify_manifest_signature(latest=True)`.** Roda o `verify-release.sh` do commit de confiança no próprio modo `--latest`, sem `PINS`, para o produtor descobrir o signatário entre as chaves fixadas. O caminho do gerador não muda.
 - **Bit de execução:** o modo de cada script do diretório da release (`100755` ou `100644`), lido do commit de confiança, é comparado com o candidato. Num script auxiliar ou no README, a diferença é `STRUCTURAL_CHANGE_REVIEW_REQUIRED` (HOLD). No `verify-release.sh`, é `TRUST_ANCHOR_CHANGED_BY_CANDIDATE` (REFUSED).
 - **Código em execução:** além do `.py` e do `__pycache__`, entra todo arquivo do pacote com sufixo que o interpretador carrega: `.pyc` fora do `__pycache__` e módulos de extensão (`.so`, `.abi3.so`, `.pyd`), que o import prefere a um `.py` de mesmo nome. Um a mais ou diferente do commit de confiança dá `GENERATOR_CODE_NOT_FROM_TRUST` (HOLD).
