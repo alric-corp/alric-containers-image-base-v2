@@ -44,8 +44,8 @@ env:
 
 jobs:
   recover:
-    if: &protected ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
-    permissions: &permissions
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
       contents: read
       actions: read
       id-token: write
@@ -54,13 +54,11 @@ jobs:
     outputs:
       operation: ${{ steps.recover.outputs.operation }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - &python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.15'
       - id: recover
@@ -70,13 +68,21 @@ jobs:
 
   read-back:
     needs: recover
-    if: *protected
-    permissions: *permissions
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
-      - *checkout
-      - *python
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
       - env:
           RECOVERY_OPERATION: ${{ needs.recover.outputs.operation }}
           GH_TOKEN: ${{ github.token }}
