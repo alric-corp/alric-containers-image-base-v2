@@ -127,11 +127,8 @@ def bind_sbom(unit, report, sbom):
                 raise Refused(f'the SBOM file {path} of {member} is not the one the build attested for the digest of the release')
 
 
-def entry_of(unit, report, sbom, sbom_digest, now=None):
-    """The entry of ``unit``: from the report of the independent read and the bytes of the SBOM artifact; Refused otherwise.
-
-    ``sbom_digest`` is the digest the listing of the artifact gave; it is mandatory. ``now`` (the clock by default) refuses an independent read
-    dated more than a day ahead of it."""
+def report_evidence(unit, report):
+    """Return the independent read, release and build evidence of a proven DEV promotion, before binding a build SBOM."""
     members = sorted(baseline._members(unit))
     if not isinstance(report, dict) or report.get('record') not in baseline.RECORD_KINDS or report.get('schema_version') != 1 \
             or report.get('environment') != 'DEV':
@@ -176,34 +173,136 @@ def entry_of(unit, report, sbom, sbom_digest, now=None):
             raise Refused('the observed promotion is not a PROMOTED of exactly this unit')
         stable = {}
         for item in units[0].get('members', []):
-            if not isinstance(item, dict) or item.get('hold') is not None or item.get('candidate_digest') != digests.get(item.get('member')):
+            if not isinstance(item, dict) or item.get('member') not in members or item['member'] in stable \
+                    or item.get('hold') is not None or item.get('candidate_digest') != digests[item['member']]:
                 raise Refused('a promoted member is not the digest of the release, or has a hold')
             stable[item['member']] = item.get('stable_digest')
+    if stable != digests:
+        raise Refused('the stable of the unit is not the digest of the release')
+    operation = report.get('operation')
+    if not isinstance(operation, str) or not re.fullmatch(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*', operation) \
+            or not isinstance(report.get('operation_sha'), str) or not baseline.SHA.fullmatch(report['operation_sha']):
+        raise Refused('the independent read lacks the identity of a promotion')
+    observing = report['record'] == 'independent-promotion-observation-dev'
+    required = {'caller_matches_configured_account_and_role', 'source_github_origin_sha_attempt_workflow',
+                'operation_github_origin_sha_attempt_workflow', 'approval_binds_release', 'collection_interval', 'receipt_links:' + unit}
+    if observing:
+        required.update(('operation_develop_origin', 'positive_execution_evidence', 'closing_evidence', 'job_conclusion_matches_attestation'))
+    required.add(('event_links:' if observing else 'derived_completed_event:') + unit)
+    required.update(('promoted_state:' if observing else 'state_links:') + member for member in members)
+    if not required <= names:
+        raise Refused('the independent read lacks proof of origin, approval, receipt, completed event or state')
+    for subject in (rows[0]['subject'].replace('/releases/', '/approvals/', 1), f'v2/DEV/receipts/{unit}/{operation}.json',
+                    f'v2/DEV/evidence/{unit}/{operation}/COMPLETED.json', *(f'v2/DEV/state/{m}.json' for m in members)):
+        _object_digest(report, subject)
     completed = report.get('completed_at')
     stamp = completed[:19] + 'Z' if isinstance(completed, str) and re.fullmatch(r'[0-9T:-]{19}(\.[0-9]{1,6})?\+00:00', completed) \
         and baseline.epoch_of(completed[:19] + 'Z') is not None else None
     collector = report.get('collector')
     if stamp is None or not isinstance(collector, dict) or not isinstance(collector.get('run'), str):
         raise Refused('the independent read has no instant or collector run')
+    if not baseline.RELEASE.fullmatch(collector['run']) or not isinstance(collector.get('sha'), str) or not baseline.SHA.fullmatch(collector['sha']):
+        raise Refused('the independent read has invalid collector identity')
+    return {'unit': unit, 'release': release, 'build_run': int(found[1]), 'build_sha': source,
+            'release_record': {'object_sha256': rows[0]['sha256']},
+            'independent_read': {'record': report['record'], 'collector_run': collector['run'], 'completed_at': stamp,
+                                 'members': dict(sorted(digests.items())), 'stable': dict(sorted(stable.items()))}}
+
+
+def entry_of(unit, report, sbom, sbom_digest, now=None):
+    """Bind the independent DEV read to the exact build SBOM and materialize the catalog entry."""
+    entry = report_evidence(unit, report)
     attested = hashlib.sha256(sbom).hexdigest()
     if sbom_digest is None or sbom_digest != 'sha256:' + attested:
         raise Refused('the SBOM does not hash to the digest given for it (the digest of its listing is mandatory)')
     bind_sbom(unit, report, sbom)
     try:
-        packages = necessity.baseline_packages(sbom, 'sha256:' + attested, members, route.factory_packages())
+        packages = necessity.baseline_packages(sbom, 'sha256:' + attested, sorted(baseline._members(unit)), route.factory_packages())
     except necessity.Unread as error:
         raise Refused(f'the SBOM is not the baseline of the unit: {error.data.get("reason", error.code)}') from error
     listed = [{'package': name, 'arch': arch, 'version': version} for (name, arch), version in sorted(packages.items())]
-    entry = {'unit': unit, 'release': release, 'build_run': int(found[1]), 'build_sha': source,
-             'release_record': {'object_sha256': rows[0]['sha256']},
-             'independent_read': {'record': report['record'], 'collector_run': collector['run'], 'completed_at': stamp,
-                                  'members': dict(sorted(digests.items())), 'stable': dict(sorted(stable.items()))},
-             'sbom': {'sha256': attested, 'packages_sha256': baseline.packages_hash(listed), 'packages': listed}}
+    entry['sbom'] = {'sha256': attested, 'packages_sha256': baseline.packages_hash(listed), 'packages': listed}
     try:
         baseline.validate_entry(unit, entry, route.factory_packages(), time.time() if now is None else now)
     except baseline.Invalid as error:
         raise Refused(f'the entry made is not a baseline: {error}') from error
     return entry
+
+
+def _object_digest(observation, name):
+    rows = [row for row in observation['reads'] if isinstance(row, dict) and row.get('service') == 's3'
+            and row.get('operation') == 'GetObject' and row.get('subject') == name]
+    if len(rows) != 1 or rows[0].get('result') != 'FOUND' or not isinstance(rows[0].get('sha256'), str) \
+            or not baseline.HEX64.fullmatch(rows[0]['sha256']):
+        raise Refused(f'the collector does not prove the durable object {name}')
+    return rows[0]['sha256']
+
+
+def renewed(unit, catalog, prior_report, sbom, archive, run, artifact, now=None):
+    """Reproduce the protected baseline and renew it with a later collector of the very same promoted release.
+
+    Run and artifact are the unmodified responses for the collector attempt and its artifact from the GitHub API.
+    The former SBOM and report are the preserved evidence reviewed alongside the catalog. Return a candidate entry.
+    """
+    now = time.time() if now is None else now
+    old = baseline.strict_json(catalog)
+    if not isinstance(old, dict) or not isinstance(old.get('baselines'), list) \
+            or not all(isinstance(item, dict) and isinstance(item.get('unit'), str) for item in old['baselines']):
+        raise Refused('the protected catalog is unreadable')
+    previous = [item for item in old['baselines'] if item['unit'] == unit]
+    if len(previous) != 1:
+        raise Refused('renewal requires an existing protected entry of the unit')
+    loaded = baseline.load(catalog, [item['unit'] for item in old['baselines']], route.factory_packages(), now)
+    if loaded['errors']:
+        raise Refused('the protected catalog has invalid entries')
+    previous = previous[0]
+    digest = 'sha256:' + previous['sbom']['sha256']
+    if entry_of(unit, prior_report, sbom, digest, now) != previous:
+        raise Refused('the preserved evidence does not reproduce the protected entry')
+    report = _report(archive)
+    if not all(isinstance(value, dict) for value in (report, run, artifact)):
+        raise Refused('the report or GitHub metadata is not an object')
+    repository, head, source = run.get('repository'), run.get('head_repository'), artifact.get('workflow_run')
+    if not all(isinstance(value, dict) for value in (repository, head, source)) or not isinstance(repository.get('owner'), dict):
+        raise Refused('the collector has no repository or owner identity')
+    repo_id, owner_id = repository.get('id'), repository['owner'].get('id')
+    run_id, attempt, sha = run.get('id'), run.get('run_attempt'), run.get('head_sha')
+    collector = f'r{run_id}-a{attempt}'
+    if not (type(repo_id) is int and repo_id > 0 and type(owner_id) is int and owner_id > 0
+            and repository.get('full_name') == _sibling('cycle_actions_adapter').REPOSITORY
+            and head.get('full_name') == repository['full_name'] and head.get('id') == repo_id
+            and type(run_id) is int and type(attempt) is int and baseline.RELEASE.fullmatch(collector)
+            and run.get('event') == 'workflow_dispatch' and run.get('head_branch') == 'develop'
+            and run.get('path') == '.github/workflows/independent-read-dev.yml' and run.get('status') == 'completed'
+            and run.get('conclusion') == 'success' and isinstance(sha, str) and baseline.SHA.fullmatch(sha)
+            and report.get('collector') == {'run': collector, 'sha': sha}
+            and type(artifact.get('id')) is int and artifact['id'] > 0 and artifact.get('name') == f'factory-v2-dev-independent-read-reports-{collector}'
+            and source.get('id') == run_id and source.get('head_sha') == sha and source.get('head_branch') == 'develop'
+            and source.get('repository_id') == source.get('head_repository_id') == repo_id
+            and artifact.get('size_in_bytes') == len(archive) and artifact.get('digest') == 'sha256:' + hashlib.sha256(archive).hexdigest()):
+        raise Refused('the report archive is not bound to the successful develop collector attempt and its listed digest')
+    candidate = entry_of(unit, report, sbom, digest, now)
+    if any(candidate[k] != previous[k] for k in ('release', 'build_run', 'build_sha', 'release_record', 'sbom')):
+        raise Refused('renewal must preserve the release record, build and SBOM')
+    started, ended = baseline.epoch_of(run.get('run_started_at')), baseline.epoch_of(run.get('updated_at'))
+    completed = baseline.epoch_of(candidate['independent_read']['completed_at'])
+    if collector == previous['independent_read']['collector_run'] or completed <= loaded['entries'][unit]['completed'] \
+            or started is None or ended is None or not started <= completed <= min(ended, now) \
+            or (now - completed) // 86400 > min(loaded['max_age_days'], DEFAULT_MAX_AGE_DAYS):
+        raise Refused('the report is not a fresh independent observation within the new collector attempt')
+    operation = report.get('operation')
+    if not isinstance(operation, str) or not re.fullmatch(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*', operation) \
+            or not isinstance(report.get('operation_sha'), str) or not baseline.SHA.fullmatch(report['operation_sha']) \
+            or (operation, report['operation_sha']) != (prior_report.get('operation'), prior_report.get('operation_sha')):
+        raise Refused('the operation differs from the prior observed promotion')
+    release = candidate['release']
+    objects = [f'v2/DEV/releases/{repo_id}-{owner_id}/{release}.json', f'v2/DEV/approvals/{repo_id}-{owner_id}/{release}.json',
+               f'v2/DEV/receipts/{unit}/{operation}.json', f'v2/DEV/evidence/{unit}/{operation}/COMPLETED.json']
+    for name in objects + [f'v2/DEV/state/{member}.json' for member in sorted(baseline._members(unit))]:
+        current = _object_digest(report, name)
+        if name in objects and _object_digest(prior_report, name) != current:
+            raise Refused(f'immutable promotion evidence changed: {name}')
+    return candidate
 
 
 def merged(existing, entry, max_age_days=None):
@@ -256,6 +355,9 @@ def main(argv=None):
     make.add_argument('--report', required=True)
     make.add_argument('--sbom', required=True)
     make.add_argument('--sbom-digest', required=True)
+    renew = commands.add_parser('renew', help='emit a candidate for the same release from a fresh independent read and preserved SBOM')
+    for name in ('file', 'unit', 'prior-report', 'sbom', 'report', 'run-json', 'artifact-json'):
+        renew.add_argument('--' + name, required=True)
     put = commands.add_parser('merge')
     put.add_argument('--file', required=True)
     put.add_argument('--entry', required=True)
@@ -267,6 +369,12 @@ def main(argv=None):
     try:
         if arguments.command == 'verify':
             print(verified(Path(arguments.file).read_bytes(), Path(arguments.evidence)))
+        elif arguments.command == 'renew':
+            entry = renewed(arguments.unit, Path(arguments.file).read_bytes(), _report(_read(arguments.prior_report, REPORT_LIMIT)),
+                            _read(arguments.sbom, SBOM_LIMIT), _read(arguments.report, REPORT_LIMIT),
+                            baseline.strict_json(_read(arguments.run_json, REPORT_LIMIT)),
+                            baseline.strict_json(_read(arguments.artifact_json, REPORT_LIMIT)))
+            print(json.dumps(entry, indent=2, ensure_ascii=True))
         elif arguments.command == 'entry':
             entry = entry_of(arguments.unit, _report(_read(arguments.report, REPORT_LIMIT)), _read(arguments.sbom, SBOM_LIMIT),
                              arguments.sbom_digest)

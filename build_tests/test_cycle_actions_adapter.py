@@ -1693,6 +1693,19 @@ class ExecuteGuardTests(unittest.TestCase):
                          (outcome, 0, 'ALLOWED'), result['reason'])
         self.assertEqual(spy.dispatched, [])
 
+    def test_a_governed_authorization_expires_while_the_create_once_journal_is_being_written(self):
+        world, spy = World(self.dispatch), SpyTransport()
+        current = [1000]
+        class DelayedJournal(MemoryJournal):
+            def begin(self, key, record):
+                created = super().begin(key, record)
+                current[0] = 1001
+                return created
+        def authorize(dispatch):
+            return {'authorized': True, 'key': dispatch['key'], 'valid_from': 995, 'valid_until': 1001}
+        result = world.execute(spy, authorize=authorize, journal=DelayedJournal(), clock=lambda: current[0])
+        self.stopped(result, 'NOT_AUTHORIZED', spy)
+
     def test_the_authorizer_must_authorize_exactly_this_dispatch(self):
         answers = [lambda d: {'authorized': False, 'key': d['key']}, lambda d: True,
                    lambda d: {'authorized': 'true', 'key': d['key']}, lambda d: {'authorized': True},

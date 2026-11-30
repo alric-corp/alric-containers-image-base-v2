@@ -39,8 +39,9 @@ def step(text, name):
 
 def main(mode):
     env = os.environ
-    workflow = 'approve-policy-hom' if mode == 'approve' else 'promote-hom'
-    require(mode in ('approve', 'copy', 'verify') and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    recovery = mode in ('recover', 'read-recovery')
+    workflow = 'recover-hom' if recovery else 'approve-policy-hom' if mode == 'approve' else 'promote-hom'
+    require(mode in ('approve', 'copy', 'verify', 'recover', 'read-recovery') and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and env.get('GITHUB_REF') == 'refs/heads/develop' and env.get('GITHUB_REF_PROTECTED') == 'true'
             and env.get('GITHUB_WORKFLOW_REF') ==
                 f'alric-corp/alric-containers-image-base-v2/.github/workflows/{workflow}.yml@refs/heads/develop',
@@ -54,14 +55,16 @@ def main(mode):
             'HOLD: HOM policy disabled')
     require(pin.is_file() and hashlib.sha256(raw).hexdigest() == pin.read_text().strip(), 'HOLD: #41 inventory')
     foundation = json.loads(raw)
-    window = foundation['window'] if mode == 'approve' else env['DISPATCH_WINDOW']
-    require(re.fullmatch('[a-z0-9][a-z0-9-]{2,62}', window) and window == foundation['window'], 'invalid window')
+    expected_window = foundation['recovery_execution']['window'] if recovery else foundation['window']
+    window = expected_window if mode == 'approve' else env['DISPATCH_WINDOW']
+    require(re.fullmatch('[a-z0-9][a-z0-9-]{2,62}', window) and window == expected_window, 'invalid window')
     # No token or installation until the protected gate and inputs have been checked.
-    for key in ('RELEASE', 'DEV_APPROVAL_RUN', 'DEV_READ_RUN' if mode == 'approve' else 'HOM_APPROVAL_RUN'):
+    run_fields = [] if recovery else ['DEV_APPROVAL_RUN', 'DEV_READ_RUN' if mode == 'approve' else 'HOM_APPROVAL_RUN']
+    for key in ['RELEASE', *run_fields]:
         require(re.fullmatch('r[1-9][0-9]*-a[1-9][0-9]*', env[key]), 'invalid run or release')
-    ops = env['DEV_OPERATIONS'].split()
+    ops = [env['SOURCE_OP']] if recovery else env['DEV_OPERATIONS'].split()
     require(len(ops) == 1 and re.fullmatch('op-promote-r[1-9][0-9]*-a[1-9][0-9]*', ops[0]),
-            'invalid DEV operation')
+            'invalid source operation')
     text = (ROOT / '.github/workflows/promote-dev.yml').read_text()
     with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as folder:
         area = Path(folder)
@@ -80,7 +83,9 @@ def main(mode):
         python = Path(env['RUNNER_TEMP']) / 'factory-v2/venv/bin/python'
         # Retry attempts of the same hosted run keep one operation binding across fresh sessions.
         run = 'r' + env['GITHUB_RUN_ID'] + '-a' + env['GITHUB_RUN_ATTEMPT']
-        if mode == 'copy':
+        if recovery:
+            op = env.get('RECOVERY_OPERATION') or 'op-recover-r' + env['GITHUB_RUN_ID'] + '-a1'
+        elif mode == 'copy':
             op = 'op-promote-r' + env['GITHUB_RUN_ID'] + '-a1'
         elif mode == 'approve':
             op = 'op-promote-' + run
@@ -88,21 +93,23 @@ def main(mode):
             op = env['OPERATION']
         public = Path(env['RUNNER_TEMP']) / 'factory-v2/hom-reports'
         common = ['--release', env['RELEASE'], '--operation', op, '--window', window,
-                  '--dev-approval-run', env['DEV_APPROVAL_RUN'],
                   '--foundation', str(foundation_file)]
-        if mode == 'approve':
-            common += ['--dev-read-run', env['DEV_READ_RUN'], '--output-dir', str(public)]
+        if recovery:
+            common += ['--source-op', ops[0], '--reason', env['RECOVERY_REASON']]
         else:
-            common += ['--hom-approval-run', env['HOM_APPROVAL_RUN']]
-        for d in ops:
-            common.extend(['--dev-operation', d])
+            common += ['--dev-operation', ops[0], '--dev-approval-run', env['DEV_APPROVAL_RUN']]
+            if mode == 'approve':
+                common += ['--dev-read-run', env['DEV_READ_RUN'], '--output-dir', str(public)]
+            else:
+                common += ['--hom-approval-run', env['HOM_APPROVAL_RUN']]
 
         def invoke(command, *extra):
             with tempfile.TemporaryDirectory(dir=area) as private:
                 base = Path(private)
                 aws = configparser.RawConfigParser()
                 lines = ['schema_version = 1']
-                for label, region in (('DEV', 'us-east-1'), ('HOM', 'sa-east-1')):
+                environments = [('HOM', 'sa-east-1')] if recovery else [('DEV', 'us-east-1'), ('HOM', 'sa-east-1')]
+                for label, region in environments:
                     profile = 'factory-v2-' + label.lower() + '-operator'
                     tok = base / (label + '.jwt')
                     prefix = 'FACTORY_V2_' + label + '_'
@@ -129,14 +136,25 @@ def main(mode):
                 active = {k: v for k, v in env.items() if not k.startswith(('AWS_', 'ACTIONS_ID_TOKEN_'))}
                 active.update(AWS_CONFIG_FILE=str(base / 'profiles'), AWS_SHARED_CREDENTIALS_FILE=str(base / 'empty'),
                               AWS_EC2_METADATA_DISABLED='true')
-                cmd = [python, '-I', ROOT / 'pipeline/scripts/promote_hom.py', command, '--config', config, *common, *extra]
+                entrypoint = 'pipeline/hom/recovery_dispatch.py' if recovery else 'pipeline/scripts/promote_hom.py'
+                cmd = [python, '-I', ROOT / entrypoint, command, '--config', config, *common, *extra]
                 result = subprocess.run(cmd, env=active, stdout=subprocess.PIPE, check=False, text=True)
                 report = json.loads(result.stdout)
                 print(json.dumps(report, sort_keys=True), flush=True)
                 require(result.returncode == 0, 'HOLD: see sanitized promotion outcome')
                 return report
 
-        if mode == 'copy':
+        if mode == 'recover':
+            invoke(mode)
+            with open(env['GITHUB_OUTPUT'], 'a') as output:
+                output.write(f'operation={op}\n')
+        elif mode == 'read-recovery':
+            report = invoke(mode)
+            require(report['result'] == 'RECOVERED', 'independent recovery reading incomplete')
+            report.update(record='hom-recovery-attestation', schema_version=1, revision=actual, run=run)
+            public.mkdir()
+            (public / 'recovery.json').write_text(json.dumps(report, sort_keys=True) + '\n')
+        elif mode == 'copy':
             plan = invoke('plan')['plan_sha256']
             invoke('execute', '--plan-sha256', plan)
             with open(env['GITHUB_OUTPUT'], 'a') as output:
