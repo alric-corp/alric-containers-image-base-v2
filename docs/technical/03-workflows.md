@@ -744,8 +744,10 @@ nova avaliação (`pipeline/reevaluation.json`). As releases da cadeia de 11/11 
 no commit do baseline seria `FACTS_NOT_READ` (`POLICY_ABSENT`), um `HOLD` vermelho por falta de um arquivo que não existia (foi o achado da avaliação real com as
 entradas de go1-25, java21 e python3-14). Um 404 desse arquivo num commit de baseline é lido como **nenhum pedido** somente quando o commit é **provado
 ancestral** do que introduziu o arquivo (`REEVALUATION_INTRODUCED`, uma requisição de comparação, uma vez por commit); o arquivo do head, a ausência em qualquer outro commit,
-um arquivo que existe e não se lê e uma comparação que não se lê continuam estritos (`HOLD`): a resposta tem de ser HTTP 200 e o corpo tem de concordar com o
-`status` (`ahead` exige `ahead_by` maior que zero e `behind_by` zero, `identical` exige os dois zerados), e uma falha de transporte é `COMPARISON_NOT_READ`. Entra em `does_not_prove`.
+um arquivo que existe e não se lê e uma comparação que não se lê continuam estritos (`HOLD`): a resposta tem de ser HTTP 200, tem de ser **sobre os dois commits pedidos** (`base_commit` e `merge_base_commit` são o commit do baseline, e `url` e `html_url`
+terminam na comparação pedida) e o corpo tem de concordar com o `status`: só `ahead` (`ahead_by` maior que zero, `behind_by` zero, e o commit do baseline não é o
+próprio introdutor) prova um ancestral; `identical` é o próprio introdutor, que **tem** o arquivo, e para qualquer outro commit contradiz o pedido. Uma resposta que
+contradiz o pedido ou a si mesma, e uma falha de transporte, são `COMPARISON_NOT_READ`. Entra em `does_not_prove`.
 
 **Quando cada entrada vence, e o que fazer antes.** A idade de uma entrada conta da leitura independente (`independent_read.completed_at`) e o limite
 são 80 dias (a menor entre o `max_age_days` do arquivo e o `max_baseline_age_days` do avaliador): a entrada vale até o dia 80 e **no dia 81 é
@@ -754,7 +756,10 @@ são 80 dias (a menor entre o `max_age_days` do arquivo e o `max_baseline_age_da
 unidade tem evidência, não é "par velho" em `structural_cleared`). Sem o par, o dia 81 seria o `STRUCTURAL_PAIR_UNKNOWN` vermelho e derrubaria o cron
 de todas as unidades. **Dez dias antes** (dia 70) o log traz um `::warning::` verde (`baselines_aging`, com `source: EVIDENCE` e `expires_in_days`): é o dia
 de renovar. **O aviso não acaba no dia 81:** em **todo run**, enquanto a entrada continuar vencida, o log traz um `::warning::` verde (a idade e o limite) e o
-veredito traz a lista `baselines_expired` (unidade, release, idade e limite); o resumo diário (#220) não lê o veredito do agendamento. **Renovar** é uma **nova leitura independente por D54** (um dispatch único de `independent-read-dev.yml`, em modo de observação, com registro
+veredito traz a lista `baselines_expired` (unidade, release, idade e limite); o resumo diário (#220) não lê o veredito do agendamento. O aviso (de vencimento e de antecedência) sai também em um run **vermelho** por outra causa (um ciclo
+preso, um CI que não está verde), antes do erro, com o mesmo código de saída; e a lista traz a unidade cuja entrada está vencida **mesmo com um ciclo dela em andamento**
+ou com outro `HOLD` (a idade da entrada não é a decisão sobre o ciclo), exceto a unidade que um registro legível decidiu. O par permanente nunca é "par velho"
+enquanto a unidade tem entrada no arquivo. **Renovar** é uma **nova leitura independente por D54** (um dispatch único de `independent-read-dev.yml`, em modo de observação, com registro
 prévio) mais o produtor offline: enquanto o SBOM do build estiver vivo o produtor usa o artifact; depois que ele expira, usa o **mesmo SBOM**, que é imutável
 e está guardado em `build_tests/baseline_real/<unidade>/sbom.zip` (o `sbom.sha256` da entrada não muda). A entrada nova entra por PR revisado, com o relatório
 novo nos fixtures e o `verify` passando: **toda** entrada do arquivo exige os fixtures e o `verify` na CI. Se o `stable` da unidade mudou, a entrada nova é da
