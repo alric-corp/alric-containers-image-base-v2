@@ -3991,6 +3991,37 @@ class GovernedManualResumeTests(ResumeCase):
         self.assertEqual(record['governed_origin']['decision'], token)
         self.assertEqual(len(github.dispatches), before)
 
+    def test_a_historical_resume_rebuilds_dev_result_from_existing_runs_and_zips_with_no_new_post(self):
+        from unittest.mock import patch
+        github, complete = GovernedRecoveryTests().run_failure('no failure', 'failure')
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        service, key = runner.ScheduledDispatch.from_token(token, SHA, github, github, time.time)
+        old = int(time.time()) - 2 * 86400
+        stamp = lambda at: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))
+        service.evaluated_at, service.expires_at = old, old + 12 * 3600
+        complete['schedule_decision'] = service.intent({'key': key, 'unit': 'alpha', 'window': stamp(old - old % 86400)})
+        for index, entry in enumerate(complete['stages']):
+            github.runs[entry['run_id']].update(created_at=stamp(old + index + 1), run_started_at=stamp(old + index + 1))
+        expected = complete['dev_result']
+        complete['stages'].pop()  # the last dispatch is absent from the record but its run and ZIP already exist
+        complete.update(outcome='HOLD', hold={'stage': 'independent_read', 'code': 'RUN_NOT_READ'})
+        complete.pop('dev_result')
+        add_cycle_run(github, complete, created=stamp(old), updated=stamp(old+60))
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        count = len(github.dispatches)
+        fetched = []
+        download = github.artifact_zip
+        def get_zip(repo, identifier):
+            fetched.append(identifier)
+            return download(repo, identifier)
+        github.artifact_zip = get_zip
+        with patch.object(runner, 'historical_schedule_intent', return_value=(service, complete['schedule_decision'])):
+            status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['outcome'], len(github.dispatches)), (0, 'COMPLETE', count), err)
+        self.assertEqual([entry['origin'] for entry in record['stages']], ['INHERITED'] * 7)
+        self.assertEqual(record['dev_result'], expected)
+        self.assertTrue({expected['independent_evidence']['artifact_id'], expected['build_evidence']['artifact_id']} <= set(fetched))
+
     def test_after_a_proven_build_a_manual_resume_with_governed_origin_requires_the_first_writers_own_binding(self):
         from unittest.mock import patch
         github, original = self.first(prepare=lambda g: reject_at(g, 2), register=False)
@@ -4243,7 +4274,7 @@ class ScheduledDispatchTests(unittest.TestCase):
         token = self.service.token_prefix + self.selected['key']
         with patch.object(runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
             status, _, err, record, _ = CommandTests().invoke(self.github, env=environment(run_id=str(self.child)), extra=['--decision', token])
-        self.assertEqual((status, record['hold']['code'], self.github.dispatches), (3, 'NOT_AUTHORIZED', []), err)
+        self.assertEqual((status, record['hold']['code'], self.github.dispatches), (3, 'GOVERNED_DECISION_EXPIRED', []), err)
         self.assertEqual((len(seen), len(self.posts)), (3, 1))
 
     def test_governed_smoke_retry_does_not_send_after_the_backoff_crosses_expiry(self):
@@ -4265,9 +4296,36 @@ class ScheduledDispatchTests(unittest.TestCase):
             cycle.record['schedule_decision'] = self.service.intent(self.selected)
             cycle.schedule_origin = self.service
             record = cycle.run()
-        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('NOT_AUTHORIZED', 'consumer_smoke'))
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('GOVERNED_DECISION_EXPIRED', 'consumer_smoke'))
         self.assertGreaterEqual(current[0], self.service.expires_at)
         self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:4]))
+
+    def test_first_post_of_each_later_stage_is_refused_when_the_previous_stage_ends_after_expiry(self):
+        for target, previous in zip(CHAIN_ORDER[1:], CHAIN_ORDER):
+            with self.subTest(target=target):
+                github = FakeGitHub(polls=0)
+                current = [int(time.time())]
+                self.service.selection()
+                self.service.evaluated_at, self.service.expires_at = current[0] - 60, current[0] + 1
+                self.service.clock = lambda: current[0]
+                after = github.after
+                def finish(run, inputs, workflow, units):
+                    after(run, inputs, workflow, units)
+                    if workflow == previous:
+                        current[0] += 2
+                github.after = finish
+                with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                    cycle = make_cycle(github, ('alpha',), tmp)
+                    cycle.clock = self.service.clock
+                    cycle.schedule_origin = self.service
+                    cycle.record['schedule_decision'] = self.service.intent(self.selected)
+                    record = cycle.run()
+                self.assertEqual((record['hold']['code'], record['hold']['stage']), ('GOVERNED_DECISION_EXPIRED', STAGE_OF[target]))
+                self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:CHAIN_ORDER.index(target)]))
+                evidence = record['hold']['evidence']
+                self.assertEqual((evidence['next_stage'], evidence['exclusive_deadline'], evidence['resume_from']),
+                                 (STAGE_OF[target], self.service.expires_at, RUN_ID))
+                self.assertEqual(evidence['required_for_new_dispatch'], 'FRESH_POSITIVE_DECISION_AFTER_RECONCILIATION')
 
     def test_late_receipt_proves_only_its_terminal_child_and_without_another_post(self):
         self.mode = 'ack'

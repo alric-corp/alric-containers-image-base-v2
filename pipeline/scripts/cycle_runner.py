@@ -1043,7 +1043,8 @@ class Cycle:
             if recovery_writer:
                 self.recovery_origin.rollout(writer=stage)
             answer = self.authorize(step)
-            if origin and answer and (stage == 'build' or recovery_writer or attempt_number > 1 or waits):
+            # Inherited runs never reach this method. Every new governed workflow request needs a current decision.
+            if origin and answer:
                 origin.revalidate()
                 return dict(answer, valid_from=origin.evaluated_at, valid_until=origin.expires_at)
             return answer
@@ -1077,6 +1078,12 @@ class Cycle:
             self.record['stages'].append(entry)
         self.flush()
         identity = result['identity']
+        if result['outcome'] == 'NOT_AUTHORIZED' and origin and origin.clock() >= origin.expires_at:
+            raise Hold('GOVERNED_DECISION_EXPIRED', 'the decision expired before this stage was sent; reconcile prior effects and obtain a fresh positive decision for any new dispatch',
+                       stage, units, evidence={'decision': self.record['schedule_decision']['decision'],
+                           'evaluated_at': origin.evaluated_at, 'exclusive_deadline': origin.expires_at,
+                           'next_stage': stage, 'resume_from': self.run_id, 'required_for_new_dispatch':
+                           'FRESH_POSITIVE_DECISION_AFTER_RECONCILIATION'})
         if result['outcome'] not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or identity is None:
             raise Hold(result['outcome'] or 'NOT_DISPATCHED', result['reason'] or 'the dispatch was not settled',
                        stage, units, dispatch['correlation']['expected_display_title'],
