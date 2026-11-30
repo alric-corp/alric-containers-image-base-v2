@@ -56,6 +56,8 @@ ECR_ACTIONS = ('BatchCheckLayerAvailability', 'BatchGetImage', 'CompleteLayerUpl
 BUCKET_ACTIONS = ('GetBucketPolicy', 'GetBucketVersioning', 'GetLifecycleConfiguration',
                   'GetBucketObjectLockConfiguration', 'GetEncryptionConfiguration', 'ListBucket', 'ListBucketVersions')
 SPACES = ('approvals', 'evidence', 'receipts', 'releases', 'state')
+RETIREMENT_SPACES = ('approvals', 'evidence', 'receipts')
+RETIREMENT_TAG_ACTIONS = ('GetObjectTagging', 'GetObjectVersionTagging', 'PutObjectTagging', 'PutObjectVersionTagging')
 
 
 def permission_pairs(account, region, repositories, bucket):
@@ -75,6 +77,8 @@ def permission_pairs(account, region, repositories, bucket):
     pairs.update(('s3:GetObject', r) for r in resources)
     pairs.update(('s3:' + a, r) for a in ('GetObjectVersion', 'PutObject')
                  for r in resources if not r.endswith('/state/*'))
+    pairs.update(('s3:' + action, f'arn:aws:s3:::{bucket}/v2/HOM/{space}/*')
+                 for action in RETIREMENT_TAG_ACTIONS for space in RETIREMENT_SPACES)
     state = f'arn:aws:s3:::{bucket}/v2/HOM/state/'
     pairs.update(('s3:PutObject', state + name + '.json') for name in (*repositories, 'promotion-lock'))
     return pairs
