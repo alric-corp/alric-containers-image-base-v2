@@ -1177,6 +1177,69 @@ class HomBlockV12(unittest.TestCase):
         self.assertTrue(all(key.endswith(tuple(f'@H-{n}' for n in range(1, 7))) for key in ipc.excess(matrix)['approve_hom']))
 
 
+class HomRecoveryOwnerTransition(unittest.TestCase):
+    def setUp(self):
+        self.base = mutant()
+        self.staged = mutant()
+        # Fixture only. A real admission cites the reviewed decision on issue #234.
+        self.staged['rules'][ipc.RECOVERY_TRANSITION] = {
+            'issue_234_comment': 1_000_001, 'function': 'recover_hom',
+            'writes': ['ecr:PutImage@H-6', 's3:PutObject@H-3', 's3:PutObject@H-4']}
+        self.consumed = mutant()
+        for key in self.staged['rules'][ipc.RECOVERY_TRANSITION]['writes']:
+            self.consumed['rules']['exclusive_writes'][key].append('recover_hom')
+
+    def test_the_reviewed_base_may_admit_only_the_three_owner_edges(self):
+        self.assertEqual(ipc.verify(self.staged, self.base, WORKFLOWS), [])
+        self.assertEqual(ipc.verify(self.consumed, self.staged, WORKFLOWS), [])
+        self.assertEqual(len(messages(ipc.verify(self.consumed, self.base, WORKFLOWS), 'V-10')), 3)
+        self.assertEqual(ipc.effective_rules(self.consumed['rules'], self.staged['rules'])['exclusive_writes'],
+                         self.base['rules']['exclusive_writes'])
+
+    def test_an_admission_created_or_retained_by_the_consumer_does_not_authorize_it(self):
+        candidate = copy.deepcopy(self.consumed)
+        candidate['rules'][ipc.RECOVERY_TRANSITION] = self.staged['rules'][ipc.RECOVERY_TRANSITION]
+        for base in (self.base, self.staged):
+            self.assertIn('V-10', ids(ipc.verify(candidate, base, WORKFLOWS)))
+
+    def test_partial_wider_different_owner_and_extra_resource_all_fail(self):
+        for key, owners in (('s3:PutObject@H-3', ['approve_hom', 'promote_hom']),
+                            ('s3:PutObject@H-4', ['recover_hom']),
+                            ('ecr:PutImage@H-6', ['promote_hom', 'recover_hom', 'sign']),
+                            ('s3:PutObject@P-3', ['recover_hom']),
+                            ('ecr:InitiateLayerUpload@H-6', ['promote_hom', 'recover_hom']),
+                            ('s3:PutObject@H-99', ['recover_hom'])):
+            with self.subTest(key=key, owners=owners):
+                candidate = copy.deepcopy(self.consumed)
+                candidate['rules']['exclusive_writes'][key] = owners
+                self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, WORKFLOWS)))
+
+    def test_different_or_incomplete_decisions_and_replaced_decision_fail(self):
+        staged = self.staged['rules'][ipc.RECOVERY_TRANSITION]
+        for bad in (None, {}, dict(staged, issue_234_comment=True), dict(staged, function='sign'),
+                    dict(staged, writes=staged['writes'][:-1]), dict(staged, writes=staged['writes'] * 2)):
+            candidate = copy.deepcopy(self.staged)
+            candidate['rules'][ipc.RECOVERY_TRANSITION] = bad
+            with self.subTest(bad=bad):
+                self.assertIn('V-10', ids(ipc.verify(candidate, self.base, WORKFLOWS)))
+                self.assertIn('V-10', ids(ipc.verify(self.consumed, candidate, WORKFLOWS)))
+        candidate = copy.deepcopy(self.staged)
+        candidate['rules'][ipc.RECOVERY_TRANSITION]['issue_234_comment'] += 1
+        self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, WORKFLOWS)))
+
+    def test_consuming_the_record_does_not_also_authorize_use_or_installation(self):
+        candidate = copy.deepcopy(self.consumed)
+        candidate['functions'].append({'id': 'recover_hom', 'env': 'HOM', 'status': 'PENDENTE',
+            'read_only': False, 'needs': {}, 'workflows': [],
+            'planned_needs': {'H-3': ['s3:PutObject'], 'H-4': ['s3:PutObject'], 'H-6': ['ecr:PutImage']}})
+        self.assertEqual(len(messages(ipc.verify(candidate, self.staged, WORKFLOWS), 'V-4 recover_hom')), 3)
+        self.assertEqual(ipc.verify(candidate, self.consumed, WORKFLOWS), [])
+        early = dict(WORKFLOWS, **{'recover-hom.yml': DISPATCH})
+        self.assertTrue(messages(ipc.verify(candidate, self.consumed, early),
+                                 'V-12 recover-hom.yml: installed in the workflows folder before the HOM role was read back'))
+        self.assertFalse(ipc.hom_provisioned(candidate))
+
+
 class RulesAgainstTheBase(unittest.TestCase):
     def test_a_write_key_declared_only_by_the_change_is_refused(self):
         # P3-1 of the second review of 277: the owner of a new write is not taken from the change that adds it.
