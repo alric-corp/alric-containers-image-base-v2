@@ -840,7 +840,7 @@ class OidcTokenCallSiteTests(unittest.TestCase):
             if 'oidc_token.py"' in script:
                 for forbidden in ('set +e', '|| true', '|| :'):
                     self.assertNotIn(forbidden, script, step['name'])
-        self.assertEqual(fetches, 5)
+        self.assertEqual(fetches, 6)  # the S3 records preflight (#237) is the sixth
 
     def test_the_embedded_client_keeps_the_limits(self):
         self.assertIn('ATTEMPTS = 3\n', OIDC_SOURCE)
