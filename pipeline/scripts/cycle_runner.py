@@ -2533,10 +2533,15 @@ class ScheduledPins(ScheduledDispatch):
         title = f'mechanical update open {unit} {key}'
         children = []
         for run in self.workflow_runs(PIN_WORKFLOW, 'workflow_dispatch'):
-            if not re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', run['display_title']):
-                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'a consumer run does not identify its unit and request key')
-            if run['display_title'] == title:
+            name = run['display_title']
+            if name == title:
                 children.append(run)
+                continue
+            suffix = name.rsplit(' ', 1)[-1]
+            if name.startswith('mechanical update open ') and _full(adapter.SHA256, suffix) and suffix != key:
+                continue
+            if suffix == key or not re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', name):
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'a consumer run does not identify its unit and request key')
         if len(children) == 1:
             return self.child_result(children[0], pin, 'ALREADY_OBSERVED')
         if self.prior is None and not children:
@@ -2563,6 +2568,7 @@ class ScheduledPins(ScheduledDispatch):
             raise _schedule_hold('PIN_REQUEST_MISMATCH', 'this request is no longer in the authenticated decision')
         if not self.journal.begin(key, inputs):
             raise _schedule_hold('PIN_PRIOR_SUBMISSION_UNKNOWN', 'this runner already attempted this key')
+        self.reserved.add(key)
         self.revalidate()
         began = int(self.clock())
         self.tried.add(key)
@@ -2589,7 +2595,7 @@ class ScheduledPins(ScheduledDispatch):
         folder = Path(env['RUNNER_TEMP']) / 'cycle-pin-submission'
         folder.mkdir(exist_ok=True)
         self.journal = adapter.FileJournal(folder)
-        self.tried = set()
+        self.reserved, self.tried = set(), set()
         self.pins = []
         keys = env.get('PIN_KEYS', '').split()
         if keys != sorted(set(keys)) or not all(_full(adapter.SHA256, k) for k in keys):
@@ -2600,7 +2606,7 @@ class ScheduledPins(ScheduledDispatch):
             # The protected prepare step's keys may attest to an early refusal even if a ZIP was unreadable.
             # They never authorize a POST. A previous local attempt or transport entry cannot be exonerated.
             covered = keys or sorted(p['key'] for p in self.pins)
-            unsent = [k for k in covered if k not in self.tried and self.journal.read(k)[0] is None]
+            unsent = [k for k in covered if k not in self.tried and (k in self.reserved or self.journal.read(k)[0] is None)]
             _outputs(env, unsubmitted_pin_keys=' '.join(unsent))
 
     def deliver(self, args, env, transport, sleep, keys):

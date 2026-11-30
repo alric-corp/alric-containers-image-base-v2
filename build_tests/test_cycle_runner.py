@@ -4961,8 +4961,32 @@ class PinDeliveryTests(unittest.TestCase):
 
     def test_unrelated_malformed_title_cannot_block_a_different_authenticated_unit_and_key(self):
         add_run(self.github, 9999, runner.PIN_WORKFLOW, 'mechanical update open bad-unit malformed-key', SHA, self.created)
+        add_run(self.github, 9998, runner.PIN_WORKFLOW, 'mechanical update open node js99 ' + 'b' * 64, SHA, self.created)
         code, output = self.invoke()
         self.assertEqual((code, len(self.posts)), (0, 2), output)
+
+    def test_ambiguous_unit_with_this_exact_key_holds_only_that_key(self):
+        key = self.pins[0]['key']
+        add_run(self.github, 9998, runner.PIN_WORKFLOW, 'mechanical update open node js99 ' + key, SHA, self.created)
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_HISTORY_UNKNOWN'), len(self.posts)), (3, 1, 1))
+        self.assertEqual(self.posts[0]['body']['inputs']['key'], self.pins[1]['key'])
+
+    def test_only_a_reservation_created_here_can_prove_expiry_before_transport(self):
+        first, second = [p['key'] for p in self.pins]
+        folder = self.root / 'cycle-pin-submission'
+        folder.mkdir()
+        self.assertTrue(adapter.FileJournal(folder).begin(first, {}))
+        begin = adapter.FileJournal.begin
+        def expired(journal, key, value):
+            ok = begin(journal, key, value)
+            if ok:
+                self.now += self.schedule.SCHEDULE_INTERVAL_MINUTES * 60
+            return ok
+        with unittest.mock.patch.object(adapter.FileJournal, 'begin', expired):
+            code, output = self.invoke()
+        self.assertEqual((code, self.posts, (self.root / 'outputs').read_text().strip()), (3, [], 'unsubmitted_pin_keys=' + second))
+        self.assertIn('SCHEDULE_DECISION_NOT_ACTIONABLE', output)
 
     def test_only_individually_proven_unsent_keys_are_released_after_a_transient_read_failure(self):
         get = self.github.get
