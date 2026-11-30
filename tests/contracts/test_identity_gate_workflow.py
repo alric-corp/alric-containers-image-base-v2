@@ -35,14 +35,15 @@ CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
 
 
-def _gate():
-    spec = importlib.util.spec_from_file_location('identity_gate_contract', SCRIPT)
+def load_script(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-gate = _gate()
+gate = load_script('identity_gate_contract', SCRIPT)
+cycle_facts = load_script('cycle_facts', ROOT / 'pipeline/scripts/cycle_facts.py')
 
 
 def code_lines(text):
@@ -511,11 +512,10 @@ class TheCodeowners(unittest.TestCase):
                 self.assertNotIn(path, seen, 'cyclic apko include')
                 seen.add(path)
                 paths.append(path)
-                text = (ROOT / path).read_text(encoding='utf-8')
-                include = re.search(r'^include: ([\w./-]+)$', text, re.MULTILINE)
-                if not include:
+                include, _ = cycle_facts.recipe((ROOT / path).read_bytes(), path)
+                if include is None:
                     break
-                path = 'pipeline/' + include.group(1)
+                path = 'pipeline/' + include
             for path in paths:
                 with self.subTest(path=path):
                     self.assertEqual(Path(path).as_posix(), path)
