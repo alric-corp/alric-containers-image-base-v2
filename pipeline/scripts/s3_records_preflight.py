@@ -441,7 +441,11 @@ def main(argv, environ=os.environ, client=None, now=None, guard=None):
     if target is None:
         print('::error::o arquivo de configuração não traz um ambiente DEV, uma conta, um perfil e um bucket na forma esperada')
         return EXIT_USAGE
-    account, bucket, profile = target
+    return check_target(*target, args.foundation, args.out, client=client, now=now, guard=guard)
+
+
+def check_target(account, bucket, profile, foundation, out, *, client=None, now=None, guard=None):
+    """Run the shared guarded DEV check with the writer's credentials and retain its sanitized report."""
     guard = guard or Guard()
     when = now or datetime.now(timezone.utc)
     try:
@@ -449,8 +453,8 @@ def main(argv, environ=os.environ, client=None, now=None, guard=None):
             install(guard)
             client = _boto3_client(profile)
         port = S3Port(client, bucket, account)
-        report = run_preflight(port, Target(bucket, REGION, args.env), now=when,
-                               versioning_enabled_at=read_foundation(args.foundation))
+        report = run_preflight(port, Target(bucket, REGION, 'DEV'), now=when,
+                               versioning_enabled_at=read_foundation(foundation))
     except Exception as error:  # noqa: BLE001 -- fechado: só o tipo, nunca o texto (pode trazer um identificador)
         print(f'::error::o preflight não rodou ({type(error).__name__})')
         return EXIT_GUARD if guard.refused else EXIT_HOLD
@@ -458,8 +462,8 @@ def main(argv, environ=os.environ, client=None, now=None, guard=None):
     if bucket in text or account in text or 'arn:aws' in text:
         print('::error::um identificador restou no relatório; nada é gravado')
         return EXIT_HOLD
-    os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, 's3-records-preflight.json'), 'w', encoding='utf-8') as handle:
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, 's3-records-preflight.json'), 'w', encoding='utf-8') as handle:
         handle.write(text)
     print(f"s3 records preflight: {report.decision}, holds {','.join(report.holds) or '-'}, "
           f'evidence_sha256 {report.evidence_sha256}')
