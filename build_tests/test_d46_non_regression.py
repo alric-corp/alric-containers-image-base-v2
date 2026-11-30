@@ -1172,5 +1172,220 @@ class CaptureTests(unittest.TestCase):
                 d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
 
 
+class OriginalsDerivationTests(unittest.TestCase):
+    """verificar --originais (#320 review, P2 of 7293940980 and 7293942714): the sources must be the cut of the
+    preserved capture, derived again whole by recortar's own derivation, not only the two APKINDEX. A benign change
+    to any derived cut, resealed in MANIFEST, is refused; only the declared EXCECOES.json stays outside."""
+
+    capture = CaptureTests.capture
+    selection = CaptureTests.selection
+
+    def cut(self, name: str) -> tuple[Path, Path]:
+        capture = self.capture(Path(name) / "capture")
+        out = Path(name) / "sources"
+        d46.recortar(capture, ROOT, out, UNIT)
+        return capture, out
+
+    def refused(self, change, pattern: str) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)  # the intact cut passes
+            change(out)
+            d46.write_manifest(out)
+            with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)
+
+    def test_the_closure_secfixes_are_the_cut_of_the_captured_secdb(self) -> None:
+        def drop_a_fix(doc):
+            del doc["zlib"][next(iter(doc["zlib"]))]
+        self.refused(edit_json("wolfi/secdb-closure.json", drop_a_fix),
+                     r"^wolfi/secdb-closure\.json: not the cut of the preserved original$")
+
+    def test_the_node_advisories_are_the_cut_of_the_captured_index(self) -> None:
+        def drop_an_entry(doc):
+            del doc[next(iter(doc))]
+        self.refused(edit_json("nodejs/security-wg-core.json", drop_an_entry),
+                     r"^nodejs/security-wg-core\.json: not the cut of the preserved original$")
+
+    def test_the_inventory_is_the_derived_one(self) -> None:
+        def extra(root: Path) -> None:
+            body = b"{}"
+            (root / "cna/CVE-2026-00001.json").write_bytes(body)
+            doc = json.loads((root / "ORIGENS.json").read_text())  # with an origin of its own, as a forger would
+            doc["files"]["cna/CVE-2026-00001.json"] = {**doc["files"]["cna/CVE-2026-27171.json"],
+                                                      "original_sha256": hashlib.sha256(body).hexdigest()}
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(extra, r"not the cut of the preserved capture: missing \[\], extra \['cna/CVE-2026-00001\.json'\]")
+
+        def missing(root: Path) -> None:
+            (root / "zlib").rename(root.parent / "zlib-moved")
+            doc = json.loads((root / "ORIGENS.json").read_text())  # and from ORIGENS.json, as a forger would
+            doc["files"] = {rel: o for rel, o in doc["files"].items() if not rel.startswith("zlib/")}
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(missing, r"missing \['zlib/[^']+\.patch'\], extra \[\]")
+
+    def test_origens_is_derived_too(self) -> None:
+        def later(root: Path) -> None:
+            doc = json.loads((root / "ORIGENS.json").read_text())
+            doc["files"]["wolfi/secdb-closure.json"]["captured_at"] = "2026-11-25T03:15:01.000000Z"
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(later, r"^ORIGENS\.json: not the cut of the preserved original$")
+
+    def test_declared_exceptions_keep_their_own_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            (out / d46.EXCEPTIONS).write_text("[]\n")
+            d46.write_manifest(out)
+            d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)
+
+    def test_the_machine_receipt_refuses_a_cut_that_is_not_derived(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            evidence = Path(name) / "non-regression.json"
+            evidence.write_bytes(d46.recalcular(d46.Sources(out), ROOT, UNIT))
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--originais", str(capture), "--json")
+            self.assertEqual((code, json.loads(line)["code"]), (0, "reproduced"))
+            edit_json("wolfi/secdb-closure.json", lambda d: d["zlib"].clear())(out)
+            d46.write_manifest(out)
+            evidence.write_bytes(d46.recalcular(d46.Sources(out), ROOT, UNIT))  # a coherent forged pair
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--json")
+            self.assertEqual((code, json.loads(line)["code"]), (0, "reproduced"))  # without originals: no proof
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--originais", str(capture), "--json")
+            doc = json.loads(line)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"))
+            self.assertEqual(doc["differences"], ["wolfi/secdb-closure.json: not the cut of the preserved original"])
+
+
+class ReleaseDataConfinementTests(unittest.TestCase):
+    """REPO_ROOT is a candidate tree read as data (#320 review, P2 of 7293942714): its PINS and assessment.json are
+    read confined to it by the trusted resolver, never through a symbolic link at any component, and the release
+    is one of its real canonical v<x.y.z> directories of the unit's line, never a path built from another version."""
+
+    RELEASE = "pipeline/release/nodejs24"
+
+    def candidate(self, name: str) -> Path:
+        root = Path(name) / "candidate"
+        (root / self.RELEASE / "coverage").mkdir(parents=True)
+        shutil.copytree(ROOT / self.RELEASE / "v24.22.3", root / self.RELEASE / "v24.22.3")
+        shutil.copy(ROOT / self.RELEASE / "coverage/assessment.json", root / self.RELEASE / "coverage/assessment.json")
+        return root
+
+    def outside(self, name: str) -> Path:
+        """A copy of the same data outside the candidate: anything read from it is a read the root does not own."""
+        out = Path(name) / "outside"
+        shutil.copytree(ROOT / self.RELEASE / "v24.22.3", out / "v24.22.3")
+        (out / "coverage").mkdir()
+        shutil.copy(ROOT / self.RELEASE / "coverage/assessment.json", out / "coverage/assessment.json")
+        return out
+
+    def test_the_intact_candidate_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            self.assertEqual(d46.release_version(root, UNIT, None), "24.22.3")
+            self.assertEqual(d46.release_inputs(root, UNIT, "24.22.3"), d46.release_inputs(ROOT, UNIT, "24.22.3"))
+            code, out = run("verificar", str(SOURCES), str(root), str(EVIDENCE), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+    def refused(self, change, pattern: str) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            change(root, self.outside(name))
+            with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                d46.release_inputs(root, UNIT, d46.release_version(root, UNIT, "24.22.3"))
+            code, out = run("verificar", str(SOURCES), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"), doc)
+            self.assertRegex(doc["differences"][0], pattern)
+
+    def test_no_link_at_the_assessment(self) -> None:
+        def link(root: Path, outside: Path) -> None:
+            (root / self.RELEASE / "coverage/assessment.json").unlink()
+            (root / self.RELEASE / "coverage/assessment.json").symlink_to(outside / "coverage/assessment.json")
+        self.refused(link, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/coverage/assessment\.json'")
+
+    def test_no_link_at_an_intermediate_component(self) -> None:
+        def link(root: Path, outside: Path) -> None:
+            shutil.rmtree(root / self.RELEASE / "coverage")
+            (root / self.RELEASE / "coverage").symlink_to(outside / "coverage", target_is_directory=True)
+        self.refused(link, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/coverage'")
+
+    def test_no_link_at_the_pins_nor_at_the_release_directory(self) -> None:
+        def link_pins(root: Path, outside: Path) -> None:
+            (root / self.RELEASE / "v24.22.3/PINS").unlink()
+            (root / self.RELEASE / "v24.22.3/PINS").symlink_to(outside / "v24.22.3/PINS")
+        self.refused(link_pins, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/v24\.22\.3/PINS'")
+
+        def link_release(root: Path, outside: Path) -> None:
+            shutil.copytree(root / "pipeline/release", outside.parent / "outside-release")
+            shutil.rmtree(root / "pipeline/release")
+            (root / "pipeline/release").symlink_to(outside.parent / "outside-release", target_is_directory=True)
+        self.refused(link_release, r"^release data: .*crosses a symbolic link at 'pipeline/release'")
+
+    def test_the_version_is_one_of_the_release_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, outside = self.candidate(name), self.outside(name)
+            (outside / "v24.22.9").mkdir()
+            (outside / "v24.22.9/PINS").write_text("version 24.22.9\n")
+            (root / self.RELEASE / "v24.22.9").symlink_to(outside / "v24.22.9", target_is_directory=True)
+            for odd in ("v24.22.03", "v22.23.5", "v24.22"):  # not canonical, another line, not x.y.z
+                shutil.copytree(ROOT / self.RELEASE / "v24.22.3", root / self.RELEASE / odd)
+            self.assertEqual(d46.release_versions(root, UNIT), ["24.22.3"])
+            self.assertEqual(d46.release_version(root, UNIT, None), "24.22.3")
+            for version in ("24.22.9", "24.22.03", "22.23.5", "24.22", "../../outside/v24.22.9"):
+                with self.subTest(version=version):
+                    with self.assertRaisesRegex(d46.EvidenceError, "is not a release directory of nodejs24"):
+                        d46.release_version(root, UNIT, version)
+                    with self.assertRaisesRegex(d46.EvidenceError, "is not a release directory of nodejs24"):
+                        d46.release_inputs(root, UNIT, version)
+
+    def test_sources_and_evidence_inside_the_candidate_are_confined_too(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, outside = self.candidate(name), self.outside(name)
+            inside = root / self.RELEASE / "coverage"
+            for base in (inside, outside / "coverage"):
+                shutil.copytree(SOURCES, base / "d46-sources")
+                shutil.copy(EVIDENCE, base / "non-regression.json")
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(inside / "non-regression.json"), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+            # A final link to the evidence inside the candidate.
+            (inside / "non-regression.json").unlink()
+            (inside / "non-regression.json").symlink_to(outside / "coverage/non-regression.json")
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(inside / "non-regression.json"))
+            self.assertEqual(code, 1)
+            self.assertRegex(out, r"^RESULT FAIL sources: release data: .*non-regression\.json")
+            # An evidence outside REPO_ROOT is the caller's own choice.
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(outside / "coverage/non-regression.json"))
+            self.assertEqual((code, out.startswith("RESULT PASS")), (0, True), out)
+            # Sources reached through a link inside the candidate.
+            (inside / "linked").symlink_to(outside / "coverage", target_is_directory=True)
+            code, out = run("verificar", str(inside / "linked/d46-sources"), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+            self.assertRegex(doc["differences"][0], r"^release data: .*crosses a symbolic link at '[^']*/linked'")
+
+    def test_a_final_link_to_the_evidence_is_never_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            link = Path(name) / "non-regression.json"
+            link.symlink_to(EVIDENCE)
+            code, out = run("verificar", str(SOURCES), str(ROOT), str(link))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, f"RESULT FAIL sources: {link} is not a regular file (a symbolic link is never followed)\n")
+
+
+class MissingManifestTests(unittest.TestCase):
+    """A sources directory without MANIFEST is an input failure of the sources (#320 review, P3 of 7293942714)."""
+
+    def test_a_missing_manifest_is_a_sources_failure(self) -> None:
+        tmp, root = copy_sources()
+        with tmp:
+            (root / "MANIFEST").unlink()
+            code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"))
+            self.assertEqual(doc["differences"], ["no MANIFEST at the root of the sources"])
+            code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE))
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: no MANIFEST at the root of the sources\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

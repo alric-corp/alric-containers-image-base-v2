@@ -21,8 +21,13 @@ Modes:
   recalcular SOURCES_DIR REPO_ROOT [--unit U]
       Offline. Print non-regression.json (schema 2 of the generator #255) recalculated from the sources.
   verificar SOURCES_DIR REPO_ROOT EVIDENCE [--unit U] [--originais CAPTURE_DIR]
-      Offline. Check the sources, recalculate and compare bytes with EVIDENCE. With --originais, also check
-      that every cut matches its preserved original and verify the APKINDEX signatures again.
+      Offline. Check the sources, recalculate and compare bytes with EVIDENCE. With --originais, the whole cut
+      is derived again from the preserved capture by recortar's own derivation (APKINDEX signatures verified
+      again, every selection redone) and compared file by file and as an inventory; only the declared
+      EXCECOES.json stays outside it, under its own policy.
+  REPO_ROOT may be a candidate tree, read as data only: its PINS and coverage/assessment.json, and SOURCES_DIR or
+  EVIDENCE when they lie inside it, are read confined to it (pipeline/recipe_generator/resolver of the trusted
+  checkout: no symbolic link at any component), and the release must be one of its real v<x.y.z> directories.
   decisoes SOURCES_DIR REPO_ROOT [--unit U]
       Offline. Print the decision of every Wolfi fix, with its basis (EXCEPTED for a declared exception).
   frescor SOURCES_DIR CAPTURE_DIR [--unit U]
@@ -165,6 +170,7 @@ SOURCE_HOSTS = frozenset({"packages.wolfi.dev", "cveawg.mitre.org", "api.osv.dev
 
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _NUM_RE = re.compile(r"\A[0-9]+(\.[0-9]+)*\Z")
+_CANONICAL_RE = re.compile(r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")  # a release directory v<x.y.z>
 _INSTANT_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z\Z")
 
 
@@ -200,16 +206,86 @@ def unit_policy(unit: str) -> dict:
     return UNITS[unit]
 
 
+def _candidate_reader():
+    """The protected resolver of the trusted checkout: what reads the tree under evaluation (REPO_ROOT, data only),
+    component by component, never through a symbolic link."""
+    return _trusted_module("pipeline.recipe_generator.resolver")
+
+
+def release_file(repo: Path, rel: str) -> bytes:
+    """A file of the release data under REPO_ROOT, confined to it: every component checked with lstat, none a
+    symbolic link, a regular file at the end, opened without following a final link (resolver.read_candidate)."""
+    resolver = _candidate_reader()
+    try:
+        data = resolver.read_candidate(repo, rel)
+    except resolver.CandidatePathError as exc:
+        raise EvidenceError(f"release data: {exc}") from None
+    if data is None:
+        raise EvidenceError(f"release data: {rel} is absent")
+    return data
+
+
+def candidate_input(repo: Path, path: Path, directory: bool) -> None:
+    """SOURCES_DIR or EVIDENCE given inside REPO_ROOT (the candidate's own coverage/) is confined to it like the
+    release data: no symbolic link from REPO_ROOT down to it. A path outside REPO_ROOT is the caller's own choice."""
+    try:
+        rel = Path(os.path.abspath(path)).relative_to(os.path.abspath(repo)).as_posix()
+    except ValueError:
+        return
+    resolver = _candidate_reader()
+    try:
+        (resolver.candidate_directory if directory else resolver.candidate_path)(repo, rel)
+    except resolver.CandidatePathError as exc:
+        raise EvidenceError(f"release data: {exc}") from None
+
+
+def evidence_bytes(path: Path) -> bytes | None:
+    """The evidence file, opened without following a final symbolic link; None when it is not a regular file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def release_versions(repo: Path, unit: str) -> list[str]:
+    """The releases of the unit: the real v<x.y.z> directories of its release directory, canonical and of its Node
+    line (no symbolic link at any component, as resolver.candidate_directory), oldest first."""
+    policy = unit_policy(unit)
+    resolver = _candidate_reader()
+    try:
+        base = resolver.candidate_directory(repo, policy["release_dir"])
+    except resolver.CandidatePathError as exc:
+        raise EvidenceError(f"release data: {exc}") from None
+    if base is None:
+        raise EvidenceError(f"release data: {policy['release_dir']} is absent")
+    with os.scandir(base) as entries:
+        names = [e.name[1:] for e in entries if e.name.startswith("v") and e.is_dir(follow_symlinks=False)
+                 and _CANONICAL_RE.fullmatch(e.name[1:]) and e.name[1:].split(".")[0] == policy["node_line"]]
+    return sorted(names, key=num)
+
+
 def release_version(repo: Path, unit: str, version: str | None) -> str:
-    """The release of the unit, from its PINS (the newest vX.Y.Z directory, or the one asked)."""
-    base = repo / unit_policy(unit)["release_dir"]
-    names = sorted((num(p.name[1:]), p.name[1:]) for p in base.iterdir()
-                   if p.is_dir() and not p.is_symlink() and p.name.startswith("v") and num(p.name[1:]))
+    """The release of the unit, from its PINS: the newest release directory, or the one asked, which must be one of
+    them (never a path built from a version the enumeration does not hold)."""
+    policy = unit_policy(unit)
+    names = release_versions(repo, unit)
     if version is None:
         if not names:
-            raise EvidenceError(f"no release directory in {base}")
-        version = names[-1][1]
-    pins = (base / f"v{version}" / "PINS").read_text()
+            raise EvidenceError(f"release data: no release directory in {policy['release_dir']}")
+        version = names[-1]
+    elif version not in names:
+        raise EvidenceError(f"release data: {version!r} is not a release directory of {unit} "
+                            f"(a real v<x.y.z> directory of line {policy['node_line']})")
+    pins = release_file(repo, f"{policy['release_dir']}/v{version}/PINS").decode()
     declared = re.findall(r"^version (\S+)$", pins, re.M)
     if declared != [version]:
         raise EvidenceError(f"PINS of v{version} declares {declared}")
@@ -218,10 +294,12 @@ def release_version(repo: Path, unit: str, version: str | None) -> str:
 
 def release_inputs(repo: Path, unit: str, version: str) -> tuple[dict, dict]:
     policy = unit_policy(unit)
-    pins = (repo / policy["release_dir"] / f"v{version}" / "PINS").read_text()
+    if version not in release_versions(repo, unit):
+        raise EvidenceError(f"release data: {version!r} is not a release directory of {unit}")
+    pins = release_file(repo, f"{policy['release_dir']}/v{version}/PINS").decode()
     binaries = {f[1]: f[2] for f in (l.split() for l in pins.splitlines()) if f and f[0] == "binary"}
     subjects = {arch: binaries[melange] for arch, melange in SUBJECT_ARCH.items()}
-    assessment = json.loads((repo / policy["assessment"]).read_text())
+    assessment = json.loads(release_file(repo, policy["assessment"]))
     if {s["architecture"]: s["node_sha256"] for s in assessment["subjects"]} != subjects:
         raise EvidenceError("the coverage assessment is not bound to the bin/node of PINS")
     inventories = {s["architecture"]: s["inventory"] for s in assessment["subjects"]}
@@ -403,18 +481,27 @@ class Capture:
 
 
 def recortar(capture_dir: Path, repo: Path, out: Path, unit: str) -> None:
-    policy = unit_policy(unit)
-    capture = Capture(capture_dir)
-    version = capture.doc.get("unit") == unit and capture.doc.get("release") or None
-    if not version or release_version(repo, unit, version) != version:
-        raise EvidenceError("the capture does not name this unit and a release of its PINS")
+    files = derive_cut(Capture(capture_dir), repo, unit)
     out.mkdir(parents=True, exist_ok=False)
-    origins: dict[str, dict] = {}
-
-    def put(rel: str, data: bytes, label: str, cut: str, extra: dict | None = None) -> None:
+    for rel, data in files.items():
         target = out / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    write_manifest(out)
+
+
+def derive_cut(capture: "Capture", repo: Path, unit: str) -> dict[str, bytes]:
+    """Every file of the cut (ORIGENS.json included, MANIFEST not) as bytes, derived from a checked capture. The one
+    derivation of recortar and of verificar --originais: a cut is checked by deriving it again, never piecewise."""
+    policy = unit_policy(unit)
+    version = capture.doc.get("unit") == unit and capture.doc.get("release") or None
+    if not version or release_version(repo, unit, version) != version:
+        raise EvidenceError("the capture does not name this unit and a release of its PINS")
+    files: dict[str, bytes] = {}
+    origins: dict[str, dict] = {}
+
+    def put(rel: str, data: bytes, label: str, cut: str, extra: dict | None = None) -> None:
+        files[rel] = data
         origins[rel] = {**capture.origin(label, cut), **(extra or {})}
 
     raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
@@ -465,8 +552,8 @@ def recortar(capture_dir: Path, repo: Path, out: Path, unit: str) -> None:
         if how[0] == "patch":
             commit = how[1].rsplit("/", 1)[1].removesuffix(".patch")
             put(how[1], capture.body(f"zlib-{commit}"), f"zlib-{commit}", "full file")
-    (out / "ORIGENS.json").write_bytes(dump({"unit": unit, "release": version, "files": origins}))
-    write_manifest(out)
+    files["ORIGENS.json"] = dump({"unit": unit, "release": version, "files": origins})
+    return files
 
 
 def alias_cves(doc: dict) -> set[str]:
@@ -507,7 +594,10 @@ class Sources:
             raise EvidenceError(f"{root} is not a real directory")
         self.root = root
         manifest_path = root / "MANIFEST"
-        info = os.lstat(manifest_path)
+        try:
+            info = os.lstat(manifest_path)
+        except FileNotFoundError:
+            raise EvidenceError("no MANIFEST at the root of the sources") from None
         if not stat.S_ISREG(info.st_mode):
             raise EvidenceError("MANIFEST is not a regular file at the root of the sources")
         manifest = manifest_path.read_bytes()
@@ -1402,19 +1492,20 @@ def recalcular(src: Sources, repo: Path, unit: str) -> bytes:
 
 
 def check_originals(src: Sources, capture_dir: Path, repo: Path, unit: str) -> None:
-    """Every cut against its preserved original, and the APKINDEX signatures verified again."""
-    capture = Capture(capture_dir)
-    by_url = {r["url"]: r for r in capture.by_label.values()}
-    for rel, origin in src.origins["files"].items():
-        record = by_url.get(origin["url"])
-        if record is None or record["sha256"] != origin["original_sha256"]:
-            raise EvidenceError(f"{rel}: the preserved original differs from ORIGENS.json")
-    raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
-    signatures, selected = _wolfi_selection(raw, unit_policy(unit)["closure"])
-    for arch in WOLFI_ARCHES:
-        rel = f"wolfi/apkindex-{arch}.txt"
-        if src.text(rel) != "\n".join(selected[arch]) or src.origins["files"][rel]["signature"] != signatures[arch]:
-            raise EvidenceError(f"{rel}: not the cut of the signed original")
+    """The sources are the cut of the preserved capture: the whole cut is derived again by recortar's own
+    derivation (APKINDEX signatures verified again with the trusted key, every selection redone: the closure
+    secfixes, the Node advisories, the records, the copies, ORIGENS.json) and compared file by file and as an
+    inventory. The only file outside the derivation is the declared EXCECOES.json, which keeps its own policy
+    (reviewed by PR, bound by MANIFEST, each exception checked against its captured record by decide)."""
+    expected = derive_cut(Capture(capture_dir), repo, unit)
+    present = {p.relative_to(src.root).as_posix() for p in src.root.rglob("*")
+               if p.is_file() and p.relative_to(src.root).as_posix() not in ("MANIFEST", EXCEPTIONS)}
+    if present != set(expected):
+        raise EvidenceError(f"the sources are not the cut of the preserved capture: "
+                            f"missing {sorted(set(expected) - present)}, extra {sorted(present - set(expected))}")
+    for rel in sorted(expected):
+        if src.bytes(rel) != expected[rel]:
+            raise EvidenceError(f"{rel}: not the cut of the preserved original")
 
 
 def frescor(src: Sources, capture_dir: Path, repo: Path, unit: str) -> list[str]:
@@ -1460,6 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
             recortar(args.capture, args.repo, args.out, args.unit)
             print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
             return 0
+        candidate_input(args.repo, args.sources, directory=True)
         src = Sources(args.sources)
         if args.mode == "decisoes":
             sys.stdout.write(dump(decide(src, args.repo, args.unit)).decode())
@@ -1474,7 +1566,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.originais is not None:
             check_originals(src, args.originais, args.repo, args.unit)
-        if args.evidence.read_bytes() != recalculated:
+        candidate_input(args.repo, args.evidence, directory=False)
+        evidence = evidence_bytes(args.evidence)
+        if evidence is None:
+            args.evidence.lstat()  # absent: the FileNotFoundError of before, one RESULT line
+            raise EvidenceError(f"{args.evidence} is not a regular file (a symbolic link is never followed)")
+        if evidence != recalculated:
             print("RESULT FAIL evidence-differs: the recalculation does not reproduce the evidence bytes")
             return 1
         print(f"RESULT PASS sha256={sha256(recalculated)} sources_manifest_sha256={src.manifest_sha256}")
@@ -1498,6 +1595,8 @@ def _verificar_json(args) -> int:
         for label, path, code in (("sources", args.sources, "sources-missing"), ("evidence", args.evidence, "evidence-missing")):
             if path.is_symlink() or not path.exists():
                 raise _Missing(code, f"{label} {path} is absent")
+        candidate_input(args.repo, args.sources, directory=True)
+        candidate_input(args.repo, args.evidence, directory=False)
         src = Sources(args.sources)
         doc.update(version=src.origins.get("release"), sources_manifest_sha256=src.manifest_sha256)
         result = decide(src, args.repo, args.unit)
@@ -1507,7 +1606,7 @@ def _verificar_json(args) -> int:
         evidence = json.loads(recalculated)
         doc.update(evidence_sha256=sha256(recalculated), unfixed_known_cves=evidence["unfixed_known_cves"],
                    regressions=sorted({r["id"] for r in result["rows"] if r["decision"] == "REGRESSION"}))
-        if args.evidence.is_symlink() or not args.evidence.is_file() or args.evidence.read_bytes() != recalculated:
+        if evidence_bytes(args.evidence) != recalculated:
             doc.update(code="differs", differences=["the recalculation does not reproduce the evidence bytes"])
         else:
             doc.update(result="PASS", code="reproduced")
