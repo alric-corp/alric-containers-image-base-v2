@@ -22,7 +22,8 @@ on:
         required: true
         type: string
 
-permissions: {}
+permissions:
+  contents: none
 concurrency:
   group: factory-v2-destination-HOM
   cancel-in-progress: false
