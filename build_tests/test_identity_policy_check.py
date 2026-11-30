@@ -64,7 +64,7 @@ class CleanBase(unittest.TestCase):
 
     def test_matrix_has_one_role_and_every_requested_function(self):
         wanted = {'detection', 'planning', 'pr_creation', 'independent_verification', 'auto_merge',
-                  'build_publish', 'sign', 'approve_dev', 'promote_dev', 'approve_hom', 'promote_hom',
+                  'build_publish', 'sign', 'approve_dev', 'promote_dev', 'approve_hom', 'promote_hom', 'recover_hom',
                   'independent_read', 'retry_remediate', 'terraform_plan', 'terraform_apply',
                   's3_records_preflight_read'}
         self.assertEqual(MATRIX['role']['count'], 1)
@@ -1130,7 +1130,8 @@ class HomBlockV12(unittest.TestCase):
         matrix = mutant()
         matrix['role_hom']['status'] = 'READ_BACK'
         matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
-        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml')):
+        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml'),
+                           ('recover_hom', 'recover-hom.yml')):
             item = function(matrix, name)
             item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
             del item['planned_workflows']
@@ -1138,7 +1139,7 @@ class HomBlockV12(unittest.TestCase):
             matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
                                         'id_token': True, 'assumes_role': True})
         texts = dict(WORKFLOWS)
-        for file in ('approve-policy-hom.yml', 'promote-hom.yml'):
+        for file in ('approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'):
             texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
                            '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
         self.assertEqual(ipc.verify(matrix, MATRIX, texts), [])
@@ -1151,7 +1152,8 @@ class HomBlockV12(unittest.TestCase):
         matrix['role_hom']['status'] = 'READ_BACK'
         if read_back is not None:
             matrix['role_hom']['read_back'] = read_back
-        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml')):
+        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml'),
+                           ('recover_hom', 'recover-hom.yml')):
             item = function(matrix, name)
             item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
             del item['planned_workflows']
@@ -1159,7 +1161,7 @@ class HomBlockV12(unittest.TestCase):
             matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
                                         'id_token': True, 'assumes_role': True})
         texts = dict(WORKFLOWS)
-        for file in ('approve-policy-hom.yml', 'promote-hom.yml'):
+        for file in ('approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'):
             texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
                            '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
         return matrix, texts
@@ -1196,6 +1198,13 @@ class HomBlockV12(unittest.TestCase):
         matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
         self.assertFalse(ipc.hom_provisioned(matrix))
         self.assertEqual(ipc.check_hom_block(matrix, WORKFLOWS), [])
+
+    def test_recovery_operates_only_in_hom_and_never_uploads_layers(self):
+        planned = function(MATRIX, 'recover_hom')['planned_needs']
+        self.assertEqual(set(planned), {'H-1', 'H-2', 'H-3', 'H-4', 'H-5', 'H-6'})
+        self.assertEqual(set(planned['H-6']), {'ecr:GetDownloadUrlForLayer', 'ecr:PutImage'})
+        self.assertEqual(planned['H-3'], ['s3:PutObject'])
+        self.assertEqual(set(planned['H-4']), {'s3:GetObject', 's3:PutObject'})
 
     def test_the_hom_functions_read_dev_only(self):
         for name in ('approve_hom', 'promote_hom'):
