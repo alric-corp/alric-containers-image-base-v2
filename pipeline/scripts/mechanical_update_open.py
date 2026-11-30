@@ -279,6 +279,9 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             if pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
                 raise Hold('PULL_EXISTS_DIFFERENTLY', f'o PR #{pull["number"]} não é o desta atualização')
         else:
+            # the first visible write of a resumed run is this POST: the base must still be the develop's, ref or no ref
+            if api.develop_sha() != base:
+                raise Hold('BASE_CHANGED', 'a develop avançou antes do PR; a ref existente é preservada e nenhum PR é criado')
             pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version), body_of(unit, version, base)), 'OPENED'
             if pull['head_ref'] != branch or pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
                 raise Hold('OPEN_READBACK_DIFFERS', 'o PR aberto não tem o head, o ramo e o estado decididos')
