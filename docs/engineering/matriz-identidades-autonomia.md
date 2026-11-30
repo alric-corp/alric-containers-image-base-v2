@@ -89,6 +89,15 @@ O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `
 
 **Isolamento por ambiente (V-12).** Uma classe pertence ao ambiente da role que a declara; uma função de DEV nunca exige classe de HOM; uma função de HOM só lê DEV (nenhuma escrita em classe de DEV). Cada role tem uma só inline e não administra IAM (D57); o IAM, e não o código, impede que um job com a role DEV toque HOM e o contrário (controle C-6). O que o verificador não vê: a trust real de HOM.
 
+### 3.2 Admissão da função de recovery nas três escritas HOM
+
+Esta proposta depende da decisão da coordenação e da dupla revisão independente da base protegida. O identificador do comentário em #234 aponta para o registro da decisão. Os revisores conferem sua autenticidade e seu escopo. O verificador offline confere a forma do identificador e as três associações exatas.
+
+1. A revisão do verificador introduz a validação da transição, com a matriz e a role nas condições vigentes.
+2. Após a decisão registrada, o PR de admissão insere somente `rules.hom_recovery_owner_transition`, com `issue_234_comment` inteiro do registro, `function` igual a `recover_hom` e a lista ordenada `writes` com `ecr:PutImage@H-6`, `s3:PutObject@H-3` e `s3:PutObject@H-4`. Os donos existentes e os usos das funções permanecem vigentes nesta etapa.
+3. Com a admissão já presente na base que julga o PR, outro PR remove o registro e acrescenta `recover_hom` às três listas de donos, preservando cada dono anterior e toda outra lista. A V-4 julga os usos pelos donos da **base**, inclusive nesta transição.
+4. Com os três donos integrados, o plano de recovery pode consumir as três associações. A instalação dos três workflows requer o read-back real da role D57. A V-12 também examina os três nomes físicos quando o candidato já materializou todos os vínculos.
+
 ## 4. Atual × necessário e lacunas reais (item 3)
 
 Para DEV, toda ação listada em `needs` está concedida por uma classe da inline documentada (V-3 do verificador). **Há uma lacuna de permissão faltante em DEV, G-6**, que o V-3 não apanha porque a ação fica fora de `needs` (campo `not_granted`). O que existe:
