@@ -19,7 +19,7 @@ do gerador) e que os gates a jusante passaram: ``downstream_gates_required`` seg
 import hashlib
 import re
 
-from mechanical_update_eligibility import Hold, strict_json
+from mechanical_update_eligibility import VERSION, Hold, strict_json
 
 CONTRACT = 'factory-recipe-generator-d19-v3'
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -51,7 +51,6 @@ PASS_GATES = {'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 
 # is not accepted, and neither is any other state.
 INFORMATIONAL = {'ACQUISITION_PATH': 'NOT_OBSERVED'}
 TRUST_BINDING = 'CALLER_ASSERTED'
-VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 KINDS_ALLOWED = {'melange_recipe', 'release_pins', 'apko_config'}
 
 
