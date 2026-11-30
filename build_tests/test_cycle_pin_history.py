@@ -57,6 +57,7 @@ class GitHub:
         self.sender(identifier, keys)
         service = runner.ScheduledPins(SHA, identifier, 1, 1, 'd' * 64, self, self, lambda: 0)
         service.repository_id = '123'
+        service.pre_pin_workflows = {SHA: False}
         service.reader = service.schedule.CountingReader(self, limit)
         service.reader.charge(charged)
         return service
@@ -285,6 +286,86 @@ class PinHistoryTests(unittest.TestCase):
         view = history.advance(gh.current(20))
         self.assertFalse(view.complete)
         self.assertEqual(view.children('nodejs22', OLD_KEY), [200001])
+
+    def test_reversed_head_cannot_hide_a_higher_prior_sender(self):
+        gh = self.github
+        service = gh.current(19)
+        gh.sender(gh.run(history.SCHEDULE, 20), [OLD_KEY])
+        read = gh.get
+        def reversed_page(path, query):
+            status, body = read(path, query)
+            if path.endswith(f'workflows/{history.SCHEDULE}/runs'):
+                body['workflow_runs'].reverse()
+            return status, body
+        gh.get = reversed_page
+        view = history.advance(service)
+        self.assertFalse(view.complete)
+        self.assertEqual(view.document['streams'][history.SCHEDULE]['cursor'], 18)
+        self.assertEqual(gh.posts, [])
+
+    def test_all_rows_including_the_archived_part_and_adjacent_pages_have_distinct_ordered_identities(self):
+        for defect in ('older page overlaps', 'same identity on distinct pages', 'order below cursor'):
+            with self.subTest(defect=defect):
+                gh = GitHub()
+                for number in range(1, 120):
+                    gh.run(history.SCHEDULE, number, event='workflow_dispatch')
+                service = gh.current(120)
+                read = gh.get
+                def overlapping_page(path, query):
+                    status, body = read(path, query)
+                    if path.endswith(f'workflows/{history.SCHEDULE}/runs') and query['page'] == 2:
+                        rows = body['workflow_runs']
+                        if defect == 'older page overlaps':
+                            rows[0]['run_number'] = 21  # page 1 ends with 21
+                        elif defect == 'same identity on distinct pages':
+                            rows[-1]['id'] = 100120
+                        else:
+                            rows[-1], rows[-2] = rows[-2], rows[-1]
+                    return status, body
+                gh.get = overlapping_page
+                view = history.advance(service)
+                self.assertFalse(view.complete)
+                self.assertEqual(gh.posts, [])
+
+    def test_invalid_latest_generation_preserves_authenticated_predecessor_and_replays_every_new_sender(self):
+        gh = self.github
+        gh.run(history.SCHEDULE, 19)
+        first = gh.current(20)
+        gh.save(first, history.advance(first).document)
+        gh.run(history.SCHEDULE, 20)
+        gh.denied.add('runs/100019/attempts/1/jobs')  # genesis cannot substitute for the valid predecessor
+        second = gh.current(21)
+        gh.sender(second.run, [OLD_KEY])
+        rejected = gh.save(second, history.advance(second).document)
+        gh.steps[second.run][-1]['conclusion'] = 'cancelled'
+        second.reader = second.schedule.CountingReader(gh, 400)
+        second.reader.charge(rejected[2])
+        with self.assertRaises(history.HistoryError):
+            history.advance(second, keys=[OLD_KEY], current_artifact=rejected)
+        gh.run(history.SCHEDULE, 21)
+        for number in (22, 23):
+            service = gh.current(number)
+            view = history.advance(service)
+            self.assertTrue(view.complete, view.reason)
+            self.assertTrue(view.prior(OLD_KEY))
+            self.assertEqual(view.document['streams'][history.SCHEDULE]['cursor'], number - 1)
+            gh.save(service, view.document)
+            gh.run(history.SCHEDULE, number)
+
+    def test_terminal_failed_rendered_title_with_no_canonical_key_is_unrelated_but_ambiguity_holds(self):
+        for title, status, conclusion, expected in (
+                ('mechanical update open node js99 wrong-key', 'completed', 'failure', True),
+                ('mechanical update open node js99 wrong-key', 'in_progress', None, False),
+                ('mechanical update open node js99 ' + OLD_KEY + ' wrong-key', 'completed', 'failure', False),
+                ('mechanical-update-open.yml', 'completed', 'failure', False)):
+            with self.subTest(title=title, status=status):
+                gh = GitHub()
+                gh.run(history.CONSUMER, 1, title=title, status=status)
+                gh.runs[history.CONSUMER][1]['conclusion'] = conclusion
+                view = history.advance(gh.current(19))
+                self.assertEqual(view.complete, expected)
+                self.assertEqual(view.children('nodejs22', NEW_KEY), [])
+                self.assertEqual(view.document['streams'][history.CONSUMER]['cursor'], int(expected))
 
     def test_byte_mismatch_jobs_repository_and_charged_count_cannot_authorize(self):
         for corruption in ('bytes', 'jobs', 'repository', 'reads', 'sha'):
