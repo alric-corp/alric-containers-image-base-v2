@@ -99,7 +99,71 @@ class RealPlanTests(Base):
         self.assertEqual(V.increment_artifacts(CREATED), sorted(NEW))
         catalog = json.loads((INFRA / 'catalog' / 'artifacts.json').read_text(encoding='utf-8'))
         self.assertTrue(set(NEW) <= set(catalog))
-        self.assertTrue(set(CREATED) <= set(V.vp.expected_addresses('dev')))
+        self.assertTrue(set(CREATED) <= set(V.increment_contract(CREATED)))
+        planned = [change['address'] for change in REAL['resource_changes'] if change['mode'] == 'managed']
+        self.assertCountEqual(planned, V.increment_contract(CREATED))
+        current = [address + '[0]' if address.endswith('.aws_ecr_lifecycle_policy.this') else address
+                   for address in planned]
+        self.assertCountEqual(current, V.vp.expected_addresses('dev'))
+
+
+class LifecycleAddressLayoutTests(Base):
+    def indexed_plan(self):
+        # Project the real D11 fixture to the state after the ECR module's count migration.
+        plan = self.plan()
+        prior = V.vp._state_resources(plan['prior_state']['values']['root_module'])
+        for resource in [*prior, *plan['resource_changes']]:
+            if resource['type'] == 'aws_ecr_lifecycle_policy':
+                resource['address'] += '[0]'
+                resource['index'] = 0
+        return plan
+
+    def indexed_created(self):
+        return [address + '[0]' if address.endswith('.aws_ecr_lifecycle_policy.this') else address
+                for address in CREATED]
+
+    def test_the_manifest_pins_the_layout_for_the_entire_plan_and_prior_state(self):
+        indexed = self.indexed_plan()
+        created = self.indexed_created()
+        self.assertEqual(self.run_verifier(indexed, created)['result'], 'PASS')
+        self.assertRefused(indexed, 'prior_state_is_the_catalog_before', 'managed_address_set', created=CREATED)
+        self.assertRefused(self.plan(), 'prior_state_is_the_catalog_before', 'managed_address_set', created=created)
+
+        prior = V.vp._state_resources(indexed['prior_state']['values']['root_module'])
+        policy = next(r for r in prior if r['address'] == EXISTING_LIFECYCLE + '[0]')
+        policy['address'] = EXISTING_LIFECYCLE
+        self.assertRefused(indexed, 'prior_state_is_the_catalog_before', created=created)
+
+    def test_every_indexed_address_and_action_remains_exact(self):
+        created = self.indexed_created()
+        expected = NEW_LIFECYCLE + '[0]'
+        for wrong in (NEW_LIFECYCLE, NEW_LIFECYCLE + '[1]', EXISTING_LIFECYCLE + '[0]',
+                      NEW_LIFECYCLE.replace('go1-27', 'python3-16') + '[0]'):
+            with self.subTest(address=wrong):
+                plan = self.indexed_plan()
+                change_of(plan, expected)['address'] = wrong
+                self.assertRefused(plan, 'managed_address_set', 'creations_are_exactly_the_list', created=created)
+        plan = self.indexed_plan()
+        plan['resource_changes'].remove(change_of(plan, expected))
+        self.assertRefused(plan, 'managed_address_set', 'creations_are_exactly_the_list', created=created)
+        plan = self.indexed_plan()
+        change_of(plan, expected)['previous_address'] = NEW_LIFECYCLE
+        self.assertRefused(plan, f'action {expected}', created=created)
+        plan = self.indexed_plan()
+        change_of(plan, expected)['change']['actions'] = ['delete', 'create']
+        self.assertRefused(plan, f'action {expected}', 'no_update_delete_replace', created=created)
+
+    def test_creation_manifest_refuses_mixed_layouts_and_aliases_of_the_same_policy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = Path(folder) / 'created.txt'
+            indexed = self.indexed_created()
+            manifest.write_text('\n'.join(indexed) + '\n', encoding='ascii')
+            self.assertEqual(V.read_created(manifest), indexed)
+            mixed = [NEW_LIFECYCLE + '[0]' if address == NEW_LIFECYCLE else address for address in CREATED]
+            for invalid in (mixed, [*CREATED, NEW_LIFECYCLE + '[0]']):
+                manifest.write_text('\n'.join(invalid) + '\n', encoding='ascii')
+                with self.assertRaises(V.VerificationError):
+                    V.read_created(manifest)
 
 
 class ActionRefusalTests(Base):
