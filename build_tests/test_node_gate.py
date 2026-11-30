@@ -1047,9 +1047,17 @@ class RawMeasurementTests(unittest.TestCase):
     def test_every_check_runs_before_any_container(self):
         other = node_tarball(self.VERSION, 'arm64', raw_elf(183, b'other'))
         self.paths['arm64'].write_bytes(other)
-        with self.fake_run(), self.assertRaisesRegex(ValueError, 'não é o do PINS'):
+        with self.fake_run(), self.assertRaisesRegex(ValueError, 'o tarball não é o do PINS'):
             self.medir()
         self.assertEqual(self.calls, [])
+        # The tarball the PINS names, but a PINS whose arm64 binary is another: refused before any container too.
+        pins = self.pins.read_text().replace(gate.sha(self.binaries['arm64']), gate.sha(b'another binary'))
+        self.pins.write_text(pins.replace(gate.sha(self.tarballs['arm64']), gate.sha(other)))
+        with self.fake_run(), self.assertRaisesRegex(ValueError, 'arm64: bin/node não é o do PINS'):
+            self.medir('out-binary')
+        self.assertEqual(self.calls, [])
+        self.pins.write_text(pins_text(self.VERSION, {f'node-v{self.VERSION}-linux-{gate.PLATFORMS[a]}.tar.xz': self.tarballs[a]
+                                                       for a in gate.ARCHES}, self.binaries))
         self.paths['arm64'].write_bytes(self.tarballs['arm64'])
         link = self.dir / 'link.tar.xz'
         link.symlink_to(self.paths['amd64'])
