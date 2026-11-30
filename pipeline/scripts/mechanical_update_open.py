@@ -9,7 +9,8 @@ modo que o abridor não acrescenta confiança; se gerar bytes errados, o verific
 O que ele faz, nesta ordem, e o que é HOLD (nada visível escrito além de objetos git sem ref):
 
 1. valida o pacote contra a política: a unidade e a versão, o SHA base, e os arquivos, que são exatamente a receita, os três
-   da pasta de release da versão nova e, só para uma unidade de rota ativa, o par apko, cada um com o SHA-256 declarado;
+   da pasta de release da versão nova e, só para uma unidade de rota ativa, os dois do par apko, todos obrigatórios, cada um com
+   o SHA-256 declarado; a versão começa pelo major da unidade;
 2. confere que a ``develop`` ainda está no SHA base do pacote;
 3. cria os blobs e a árvore sobre a base (objetos endereçados por conteúdo: repetir não muda nada);
 4. a ref é só ``mechanical/<unidade>-<versão>``. Se ela já existe com o mesmo commit-pai e a mesma árvore, o resultado é o do
@@ -38,6 +39,7 @@ FILE_KEYS = {'path', 'sha256', 'content_b64'}
 MAX_BYTES = 256 * 1024
 EXIT = {'OPENED': 0, 'EXISTING': 0, 'NOOP': 0, 'HOLD': 2, 'OPEN_INCOMPLETE': 3}
 CREDENTIAL_ENV = 'FACTORY_MECHANICAL_UPDATE_PAT'
+TRANSIENT = ('API_TIMEOUT', 'API_INVALID_RESPONSE', 'API_SERVER_ERROR', 'API_UNAVAILABLE')
 RUN_CONTEXT_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
 
 
@@ -134,17 +136,17 @@ class OpenApi(GitHubApi):
     def create_ref(self, name, sha):
         return self._json('git/refs', {'ref': f'refs/heads/{name}', 'sha': self._sha(sha)})
 
-    def open_pull_for(self, branch):
-        """The open pull requests whose head is this branch of this repository (at most one is expected)."""
+    def pulls_for(self, branch):
+        """Every pull request, open or closed, whose head is this branch of this repository (at most one is expected)."""
         owner = self.repository.split('/')[0]
-        found = self._call(f'pulls?state=open&head={owner}:{branch}&per_page=5')
-        return [{'number': p['number'], 'head_sha': p['head']['sha'], 'base_ref': p['base']['ref'], 'draft': p['draft'],
-                 'head_ref': p['head']['ref']} for p in found]
+        found = self._call(f'pulls?state=all&head={owner}:{branch}&per_page=10')
+        return [{'number': p['number'], 'state': p['state'], 'head_sha': p['head']['sha'], 'base_ref': p['base']['ref'],
+                 'base_sha': p['base']['sha'], 'draft': p['draft'], 'head_ref': p['head']['ref']} for p in found]
 
     def create_pull(self, branch, base_ref, title, body):
         data = self._json('pulls', {'title': title, 'head': branch, 'base': base_ref, 'body': body, 'draft': False})
-        return {'number': data['number'], 'head_sha': data['head']['sha'], 'base_ref': data['base']['ref'],
-                'head_ref': data['head']['ref'], 'draft': data['draft']}
+        return {'number': data['number'], 'state': data['state'], 'head_sha': data['head']['sha'], 'base_ref': data['base']['ref'],
+                'base_sha': data['base']['sha'], 'head_ref': data['head']['ref'], 'draft': data['draft']}
 
 
 def strict_package(raw):
@@ -166,8 +168,12 @@ def validate_package(package, policy):
         raise Hold('PACKAGE_OUTSIDE_POLICY', f'unidade {unit}')
     proposal = {'unit': unit, 'new_version': version}
     recipe = spec['recipe'].replace('{major}', major)
-    mandatory = {recipe} | release_paths(policy, proposal)
-    allowed = mandatory | apko_paths(policy, proposal)
+    if not version.startswith(f'{major}.'):
+        raise Hold('VERSION_NOT_OF_THE_UNIT', f'{version} não pertence à linha {major} de {unit}')
+    # the whole set of the unit: the recipe, the release folder and, for an active route, both apko files (bytes equal to the
+    # base's are simply absent from the diff of the pull request)
+    mandatory = {recipe} | release_paths(policy, proposal) | apko_paths(policy, proposal)
+    allowed = mandatory
     seen, files = set(), {}
     for entry in package['files']:
         if not isinstance(entry, dict) or set(entry) != FILE_KEYS or not isinstance(entry['path'], str):
@@ -193,10 +199,26 @@ def validate_package(package, policy):
     return unit, version, files
 
 
+def reconcile_ref(api, out, branch, commit):
+    """The answer to the ref creation was lost or refused: read the ref back. The commit there means it was persisted
+    (OPEN_INCOMPLETE, repeating completes it); none means nothing visible was written; any other answer is reported as unknown."""
+    try:
+        found = api.get_ref(branch)
+    except Exception:  # an unreadable answer is an unknown state, never a clean HOLD
+        out['result'] = 'OPEN_INCOMPLETE'
+        out['reasons'].append({'code': 'REF_STATE_UNKNOWN', 'detail': f'{branch}: a releitura da ref também falhou'})
+        return
+    if found == commit:
+        out['result'] = 'OPEN_INCOMPLETE'
+    elif found is not None:
+        out['result'] = 'OPEN_INCOMPLETE'
+        out['reasons'].append({'code': 'REF_STATE_UNKNOWN', 'detail': f'{branch} aponta para outro commit que o criado'})
+
+
 def execute_open(package, policy_raw, api, *, expected_package_sha256, run_context):
     """OPENED, EXISTING, HOLD or OPEN_INCOMPLETE; never raises."""
     out = {'result': 'HOLD', 'reasons': []}
-    ref_created = False
+    ref_written = ref_there = ref_attempted = False  # this run created the ref / it was already there / its creation was sent
     try:
         if not isinstance(expected_package_sha256, str) or not SHA256.fullmatch(expected_package_sha256):
             raise Hold('PACKAGE_INVALID', 'SHA-256 do pacote ausente')
@@ -222,6 +244,8 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             return out
         if version_tuple(version) < version_tuple(current):
             raise Hold('VERSION_NOT_NEWER', f'a base já pina {current}; {version} é um retrocesso')
+        if any(p['state'] != 'open' for p in api.pulls_for(branch)):
+            raise Hold('PULL_CLOSED_FOR_BRANCH', f'{branch} já teve um PR encerrado; reabrir é decisão humana, não uma repetição')
         entries = [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': api.create_blob(content)}
                    for path, content in sorted(files.items())]
         tree = api.create_tree(base, entries)
@@ -232,33 +256,47 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             if found['tree'] != tree or found['parents'] != [base]:
                 raise Hold('BRANCH_EXISTS_DIFFERENTLY', f'{branch} existe com outra árvore ou outra base; a ref não é reescrita')
             commit = existing
+            ref_there = True
         else:
             commit = api.create_commit(message_of(unit, version), tree, base)
+            out['head_sha'] = commit
+            # the first visible write: the base must still be the develop, or nothing visible is written
+            if api.develop_sha() != base:
+                raise Hold('BASE_CHANGED', 'a develop avançou antes da primeira escrita visível')
+            ref_attempted = True  # from here a lost answer may hide a persisted ref
             api.create_ref(branch, commit)
-            ref_created = True
+            ref_written = True
             if api.get_ref(branch) != commit:
                 raise Hold('OPEN_READBACK_DIFFERS', 'a ref lida de volta não é o commit criado')
         out['head_sha'] = commit
-        pulls = api.open_pull_for(branch)
+        pulls = api.pulls_for(branch)
+        if any(p['state'] != 'open' for p in pulls):
+            raise Hold('PULL_CLOSED_FOR_BRANCH', f'{branch} tem um PR encerrado')
         if len(pulls) > 1:
             raise Hold('PULL_AMBIGUOUS', f'{len(pulls)} PRs abertos para {branch}')
         if pulls:
-            pull = pulls[0]
+            pull, result = pulls[0], 'EXISTING'
             if pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
                 raise Hold('PULL_EXISTS_DIFFERENTLY', f'o PR #{pull["number"]} não é o desta atualização')
-            out.update(result='EXISTING', pr=pull['number'])
-            return out
-        pull = api.create_pull(branch, policy['base_ref'], title_of(unit, version), body_of(unit, version, base))
-        if pull['head_ref'] != branch or pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
-            raise Hold('OPEN_READBACK_DIFFERS', 'o PR aberto não tem o head, o ramo e o estado decididos')
-        out.update(result='OPENED', pr=pull['number'])
+        else:
+            pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version), body_of(unit, version, base)), 'OPENED'
+            if pull['head_ref'] != branch or pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
+                raise Hold('OPEN_READBACK_DIFFERS', 'o PR aberto não tem o head, o ramo e o estado decididos')
+        out['pr'] = pull['number']
+        if pull['base_sha'] != base or api.develop_sha() != base:
+            raise Hold('BASE_ADVANCED_AFTER_WRITE', f'a base do PR #{pull["number"]} não é mais a develop; o resultado não é anunciado')
+        out['result'] = result
     except Hold as hold:
         out['reasons'].append({'code': hold.code, 'detail': hold.detail})
-        if ref_created or (out.get('head_sha') and hold.code in ('API_TIMEOUT', 'API_INVALID_RESPONSE', 'API_SERVER_ERROR', 'API_UNAVAILABLE')):
+        if ref_attempted and not ref_written:
+            reconcile_ref(api, out, branch, out.get('head_sha'))
+        elif ref_written or 'pr' in out or (ref_there and hold.code in TRANSIENT):
             out['result'] = 'OPEN_INCOMPLETE'
     except Exception as exc:  # fail closed
         out['reasons'].append({'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__})
-        if ref_created:
+        if ref_attempted and not ref_written:
+            reconcile_ref(api, out, branch, out.get('head_sha'))
+        elif ref_written or 'pr' in out:
             out['result'] = 'OPEN_INCOMPLETE'
     return out
 

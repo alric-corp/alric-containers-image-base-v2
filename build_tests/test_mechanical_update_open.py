@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 sys.path.insert(0, str(ROOT / 'build_tests'))
 import mechanical_update_eligibility as elig  # noqa: E402
 import mechanical_update_open as opener  # noqa: E402
-from test_mechanical_update_eligibility import BASE, NEW, OLD, POLICY, recipe, release_files  # noqa: E402
+from test_mechanical_update_eligibility import BASE, POLICY, recipe, release_files  # noqa: E402
+
+OLD, NEW = '24.1.0', '24.1.1'  # the version of a unit starts with its major: the opener refuses another line
 
 TREE, COMMIT = 'e' * 40, 'f' * 40
 CTX = {'repository': 'owner/repo', 'run_id': '1', 'run_attempt': '1', 'workflow_ref': 'owner/repo/.github/workflows/x.yml@refs/heads/develop',
@@ -24,8 +26,10 @@ def b64(data):
     return base64.b64encode(data if isinstance(data, bytes) else data.encode()).decode()
 
 
-def make_package(unit='nodejs24', old=OLD, new=NEW, apko=False):
+def make_package(unit='nodejs24', old=None, new=None, apko=None):
     major = unit[-2:]
+    new = new or f'{major}.1.1'
+    apko = (unit == 'nodejs22') if apko is None else apko
     raw = {f'pipeline/melange/image-base-nodejs-{major}.yaml': recipe(new, major).encode(), **release_files(unit, new)}
     if apko:
         for suffix in ('.yaml', '-dev.yaml'):
@@ -41,8 +45,9 @@ def digest(package):
 class FakeApi:
     """One develop, no branch, no PR; records every call and builds deterministic object ids."""
 
-    def __init__(self, unit='nodejs24', current=OLD):
-        self.unit, self.current = unit, current
+    def __init__(self, unit='nodejs24', current=None):
+        self.unit, self.current = unit, current or f'{unit[-2:]}.1.0'
+        self.on_call = {}
         self.develop = BASE
         self.refs, self.commits, self.pulls = {}, {}, []
         self.calls = []
@@ -54,6 +59,9 @@ class FakeApi:
 
     def develop_sha(self):
         self.calls.append(('develop',))
+        hook = self.on_call.pop('develop', None)
+        if hook:
+            hook()
         return self.develop
 
     def file_at(self, sha, path):
@@ -84,18 +92,19 @@ class FakeApi:
         return self.refs.get(name)
 
     def create_ref(self, name, sha):
-        self._maybe('create_ref')
         self.calls.append(('create_ref', name, sha))
         self.refs[name] = sha
+        self._maybe('create_ref')  # a failure here is a lost answer: the ref was persisted
 
-    def open_pull_for(self, branch):
-        self.calls.append(('open_pull_for', branch))
+    def pulls_for(self, branch):
+        self.calls.append(('pulls_for', branch))
         return copy.deepcopy([p for p in self.pulls if p['head_ref'] == branch])
 
     def create_pull(self, branch, base_ref, title, body):
         self._maybe('create_pull')
         self.calls.append(('pull', branch, base_ref, title))
-        pull = {'number': 400 + len(self.pulls), 'head_sha': self.refs[branch], 'base_ref': base_ref, 'head_ref': branch, 'draft': False}
+        pull = {'number': 400 + len(self.pulls), 'state': 'open', 'head_sha': self.refs[branch], 'base_ref': base_ref, 'base_sha': self.develop,
+                'head_ref': branch, 'draft': False}
         self.pulls.append(pull)
         return dict(pull)
 
@@ -118,8 +127,8 @@ class OpenTests(unittest.TestCase):
     def test_a_package_is_opened_as_one_commit_on_the_base_with_the_fixed_branch(self):
         api = FakeApi()
         out = run(api)
-        self.assertEqual((out['result'], out['pr'], out['branch'], out['base_sha']), ('OPENED', 400, 'mechanical/nodejs24-1.2.4', BASE), out)
-        self.assertEqual(api.refs, {'mechanical/nodejs24-1.2.4': out['head_sha']})
+        self.assertEqual((out['result'], out['pr'], out['branch'], out['base_sha']), ('OPENED', 400, 'mechanical/nodejs24-24.1.1', BASE), out)
+        self.assertEqual(api.refs, {'mechanical/nodejs24-24.1.1': out['head_sha']})
         commit = next(c for c in api.calls if c[0] == 'commit')
         self.assertEqual(commit[3], BASE)
         self.assertNotIn('Co-authored-by', commit[1])
@@ -149,14 +158,14 @@ class OpenTests(unittest.TestCase):
         self.assertEqual((out['result'], out['reasons'], out.get('current_version')), ('NOOP', [], NEW), out)
         self.assertEqual(api.writes(), [])
         self.assertEqual(opener.EXIT['NOOP'], 0)
-        self.held(FakeApi(current='1.2.9'), 'VERSION_NOT_NEWER')
-        self.held(FakeApi(current='1.10.0'), 'VERSION_NOT_NEWER')  # numbers, not text
-        out = run(FakeApi(current='1.2.9'), make_package(new='1.10.0'))
+        self.held(FakeApi(current='24.1.9'), 'VERSION_NOT_NEWER')
+        self.held(FakeApi(current='24.10.0'), 'VERSION_NOT_NEWER')  # numbers, not text
+        out = run(FakeApi(current='24.1.9'), make_package(new='24.10.0'))
         self.assertEqual(out['result'], 'OPENED', out)
 
     def test_a_branch_that_exists_with_another_tree_or_base_is_a_hold_and_is_not_rewritten(self):
         tree = run(FakeApi())['tree']
-        branch, other = 'mechanical/nodejs24-1.2.4', 'c' * 40
+        branch, other = 'mechanical/nodejs24-24.1.1', 'c' * 40
         for label, commit in (('another tree', {'tree': '1' * 40, 'parents': [BASE]}), ('another base', {'tree': tree, 'parents': ['d' * 40]}),
                               ('two parents', {'tree': tree, 'parents': [BASE, 'd' * 40]}), ('no parent', {'tree': tree, 'parents': []})):
             with self.subTest(case=label):
@@ -177,7 +186,7 @@ class OpenTests(unittest.TestCase):
         api.fail['create_pull'] = elig.Hold('API_TIMEOUT', 'POST pulls')
         out = run(api)
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('OPEN_INCOMPLETE', 'API_TIMEOUT'), out)
-        head = api.refs['mechanical/nodejs24-1.2.4']
+        head = api.refs['mechanical/nodejs24-24.1.1']
         api.fail.clear()
         again = run(api)
         self.assertEqual((again['result'], again['head_sha']), ('OPENED', head), again)
@@ -188,7 +197,7 @@ class OpenTests(unittest.TestCase):
         api.fail['create_commit'] = elig.Hold('API_SERVER_ERROR', 'POST commits')
         self.assertEqual(run(api)['result'], 'HOLD')
         api = FakeApi()
-        api.fail['create_ref'] = elig.Hold('API_REFUSED', 'POST refs')
+        api.create_ref = lambda name, sha: (_ for _ in ()).throw(elig.Hold('API_REFUSED', 'POST refs'))  # refused: nothing persisted
         self.assertEqual(run(api)['result'], 'HOLD')
         self.assertEqual(api.refs, {})
 
@@ -213,7 +222,9 @@ class OpenTests(unittest.TestCase):
             return p
         cases = {
             'a unit outside the contract': (lambda p: p.update(unit='go1-26'), 'PACKAGE_OUTSIDE_POLICY'),
-            'a version with a leading zero': (lambda p: p.update(version='1.2.04'), 'PACKAGE_INVALID'),
+            'a version with a leading zero': (lambda p: p.update(version='24.2.04'), 'PACKAGE_INVALID'),
+            'a version of another line of Node': (lambda p: p.update(version='25.1.1'), 'VERSION_NOT_OF_THE_UNIT'),
+            'a version that only starts with the major': (lambda p: p.update(version='240.1.1'), 'VERSION_NOT_OF_THE_UNIT'),
             'a base that is not a sha': (lambda p: p.update(base_sha='short'), 'PACKAGE_INVALID'),
             'an extra key': (lambda p: p.update(extra=1), 'PACKAGE_INVALID'),
             'no files': (lambda p: p.update(files=[]), 'PACKAGE_INVALID'),
@@ -238,11 +249,118 @@ class OpenTests(unittest.TestCase):
         out = opener.execute_open('x', POLICY, FakeApi(), expected_package_sha256='0' * 64, run_context=CTX)
         self.assertEqual(out['result'], 'HOLD')
 
-    def test_the_apko_pair_is_required_to_be_exactly_the_pair_for_an_active_route(self):
+    def test_an_active_route_needs_the_whole_set_including_both_apko_files(self):
         api = FakeApi('nodejs22')
         self.assertEqual(run(api, make_package('nodejs22', apko=True))['result'], 'OPENED')
-        api = FakeApi('nodejs22')
-        self.assertEqual(run(api, make_package('nodejs22', apko=False))['result'], 'OPENED')  # the pair is optional: it may stay as it is
+        pair = ['pipeline/frameworks/nodejs22.yaml', 'pipeline/frameworks/nodejs22-dev.yaml']
+        for label, drop in (('no apko file', pair), ('only the dev one', pair[:1]), ('only the base one', pair[1:])):
+            with self.subTest(case=label):
+                package = make_package('nodejs22', apko=True)
+                package['files'] = [f for f in package['files'] if f['path'] not in drop]
+                api = FakeApi('nodejs22')
+                out = run(api, package)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'PACKAGE_OUTSIDE_POLICY'), out)
+                self.assertEqual(api.calls, [])  # before the first call of any kind
+
+    def test_a_version_of_another_line_is_a_hold_before_any_call(self):
+        for unit, version in (('nodejs24', '22.23.5'), ('nodejs22', '24.22.3'), ('nodejs24', '25.0.0')):
+            with self.subTest(unit=unit, version=version):
+                api = FakeApi(unit)
+                out = run(api, make_package(unit, new=version))
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'VERSION_NOT_OF_THE_UNIT'), out)
+                self.assertEqual(api.calls, [])
+
+    def test_a_closed_pull_for_the_branch_is_a_hold_and_never_a_second_pull(self):
+        api = FakeApi()
+        first = run(api)
+        api.pulls[0]['state'] = 'closed'
+        writes = len(api.writes())
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'PULL_CLOSED_FOR_BRANCH'), out)
+        self.assertEqual((len(api.writes()), len(api.pulls), api.refs), (writes, 1, {first['branch']: first['head_sha']}))
+        api.refs.clear()  # the branch was deleted after the close: still not a new pull for the same update
+        self.assertEqual(run(api)['reasons'][0]['code'], 'PULL_CLOSED_FOR_BRANCH')
+        self.assertEqual((len(api.pulls), api.refs), (1, {}))
+        api.pulls.append(dict(api.pulls[0], number=999, state='open'))  # a closed one and an open one: the closed one decides
+        self.assertEqual(run(api)['reasons'][0]['code'], 'PULL_CLOSED_FOR_BRANCH')
+
+    def test_a_pull_closed_between_the_check_and_the_ref_is_not_followed_by_a_second_one(self):
+        api = FakeApi()
+        real, seen = api.pulls_for, []
+        def pulls_for(branch):
+            seen.append(1)
+            if len(seen) == 2:  # somebody opened and closed a pull while this run was writing
+                api.pulls.append({'number': 9, 'state': 'closed', 'head_sha': api.refs[branch], 'base_ref': 'develop', 'base_sha': BASE,
+                                  'head_ref': branch, 'draft': False})
+            return real(branch)
+        api.pulls_for = pulls_for
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code'], len(api.pulls)), ('OPEN_INCOMPLETE', 'PULL_CLOSED_FOR_BRANCH', 1), out)
+
+    def test_a_lost_answer_to_the_ref_creation_is_reconciled(self):
+        branch = 'mechanical/nodejs24-24.1.1'
+        api = FakeApi()
+        api.fail['create_ref'] = elig.Hold('API_TIMEOUT', 'POST refs')  # persisted, answer lost
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code'], bool(api.refs.get(branch))), ('OPEN_INCOMPLETE', 'API_TIMEOUT', True), out)
+        self.assertEqual(opener.EXIT['OPEN_INCOMPLETE'], 3)
+        api.fail.clear()
+        self.assertEqual(run(api)['result'], 'OPENED')  # repeating completes it
+        api = FakeApi()  # the same timeout, but the ref was not persisted: nothing visible, a plain HOLD
+        api.fail['create_ref'] = elig.Hold('API_TIMEOUT', 'POST refs')
+        api.create_ref = lambda name, sha: (_ for _ in ()).throw(api.fail['create_ref'])
+        out = run(api)
+        self.assertEqual((out['result'], api.refs), ('HOLD', {}), out)
+        api = FakeApi()  # the answer is lost and the read-back fails too: the state is reported as unknown
+        api.fail['create_ref'] = elig.Hold('API_TIMEOUT', 'POST refs')
+        real_get = api.get_ref
+        calls = []
+        def get_ref(name):
+            calls.append(name)
+            if len(calls) > 1:
+                raise elig.Hold('API_TIMEOUT', 'GET ref')
+            return real_get(name)
+        api.get_ref = get_ref
+        out = run(api)
+        self.assertEqual(out['result'], 'OPEN_INCOMPLETE', out)
+        self.assertIn('REF_STATE_UNKNOWN', [r['code'] for r in out['reasons']])
+        api = FakeApi()  # the answer is an unreadable one
+        api.fail['create_ref'] = elig.Hold('API_INVALID_RESPONSE', 'POST refs')
+        self.assertEqual(run(api)['result'], 'OPEN_INCOMPLETE')
+        api = FakeApi()  # a 4xx refusal that persisted nothing stays a HOLD
+        api.fail['create_ref'] = elig.Hold('API_REFUSED', 'POST refs')
+        api.create_ref = lambda name, sha: (_ for _ in ()).throw(api.fail['create_ref'])
+        self.assertEqual((run(api)['result'], api.refs), ('HOLD', {}))
+
+    def test_a_develop_that_advances_during_the_open_is_never_announced_as_opened(self):
+        api = FakeApi()  # before the first visible write: HOLD, no ref, no pull
+        original = api.create_commit
+        api.create_commit = lambda *a: (setattr(api, 'develop', 'c' * 40), original(*a))[1]
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code'], api.refs, api.pulls), ('HOLD', 'BASE_CHANGED', {}, []), out)
+        self.assertEqual(api.writes(), [('commit',) + api.writes()[0][1:]])  # the commit object has no ref: invisible
+        api = FakeApi()  # after the pull: the effects exist and the result says so
+        original = api.create_pull
+        api.create_pull = lambda *a: (lambda pull: (setattr(api, 'develop', 'c' * 40), pull)[1])(original(*a))
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code'], out['pr']), ('OPEN_INCOMPLETE', 'BASE_ADVANCED_AFTER_WRITE', 400), out)
+        api = FakeApi()  # the pull of an earlier run on a base that is not the develop's any more
+        run(api)
+        api.pulls[0]['base_sha'] = 'a' * 40
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('OPEN_INCOMPLETE', 'BASE_ADVANCED_AFTER_WRITE'), out)
+        api = FakeApi()  # the base moves while an existing pull is read back: not EXISTING
+        run(api)
+        seen = []
+        original_develop = api.develop_sha
+        def develop():
+            seen.append(1)
+            if len(seen) == 2:
+                api.develop = 'c' * 40
+            return original_develop()
+        api.develop_sha = develop
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('OPEN_INCOMPLETE', 'BASE_ADVANCED_AFTER_WRITE'), out)
 
     def test_the_code_must_have_been_fetched_at_the_base_of_the_package(self):
         api = FakeApi()
@@ -363,10 +481,17 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'API_INVALID_RESPONSE')
 
     def test_the_pull_is_opened_not_as_a_draft_into_the_given_branch(self):
-        api, runner = self.api(jp({'number': 7, 'head': {'sha': 'a' * 40, 'ref': 'mechanical/u-1.0.0'}, 'base': {'ref': 'develop'}, 'draft': False}))
-        self.assertEqual(api.create_pull('mechanical/u-1.0.0', 'develop', 't', 'b'), {'number': 7, 'head_sha': 'a' * 40, 'base_ref': 'develop',
-                                                                                    'head_ref': 'mechanical/u-1.0.0', 'draft': False})
+        api, runner = self.api(jp({'number': 7, 'state': 'open', 'head': {'sha': 'a' * 40, 'ref': 'mechanical/u-1.0.0'}, 'base': {'ref': 'develop', 'sha': 'b' * 40}, 'draft': False}))
+        self.assertEqual(api.create_pull('mechanical/u-1.0.0', 'develop', 't', 'b'), {'number': 7, 'state': 'open', 'head_sha': 'a' * 40, 'base_ref': 'develop',
+                                                                                    'base_sha': 'b' * 40, 'head_ref': 'mechanical/u-1.0.0', 'draft': False})
         self.assertEqual(json.loads(runner.calls[0][1]['input']), {'title': 't', 'head': 'mechanical/u-1.0.0', 'base': 'develop', 'body': 'b', 'draft': False})
+
+    def test_the_pulls_of_a_branch_are_listed_in_every_state_with_their_base(self):
+        api, runner = self.api(jp([{'number': 3, 'state': 'closed', 'head': {'sha': 'a' * 40, 'ref': 'mechanical/u-1.0.0'},
+                                    'base': {'ref': 'develop', 'sha': 'b' * 40}, 'draft': False}]))
+        found = api.pulls_for('mechanical/u-1.0.0')
+        self.assertEqual((found[0]['state'], found[0]['base_sha']), ('closed', 'b' * 40))
+        self.assertIn('state=all', ' '.join(runner.calls[0][0]))
 
     def test_the_file_of_the_base_is_read_as_base64_text(self):
         api, runner = self.api(jp({'type': 'file', 'encoding': 'base64', 'content': b64('hello\n')}))
