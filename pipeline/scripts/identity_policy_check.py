@@ -33,7 +33,7 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
        ``.github/actions``) cannot assume the role out of sight of the workflow scan;
   V-12 the HOM role block (D57: one role per account, external to the IaC): its classes belong to HOM, a
        DEV function never needs a HOM class, a HOM function only reads DEV, planned HOM needs are checked
-       like needs, and while the role is ``NAO_PROVISIONADA`` the planned workflows are not installed.
+       like needs, and the three privileged HOM entrypoints require the read-back even after the plan is materialized.
 
 Isolation by code verification alone is NOT a guarantee while the same role allows the
 operation: the report lists, per function, the actions the role grants beyond what it needs
@@ -41,7 +41,8 @@ operation: the report lists, per function, the actions the role grants beyond wh
 
 The rules (forbidden sets, write prefixes, exclusive writes, untrusted triggers) are judged against the
 BASE ref (``--base-ref``), never trusted from the change under review: ``compare_rules`` (V-10) fails when a
-candidate removes a forbidden item or widens an exclusive-write owner list. The rules applied are the base's
+candidate removes a forbidden item or widens an exclusive-write owner list outside the single exact,
+previously staged HOM recovery transition. The rules applied are the base's
 rules plus what the candidate ADDS to the restrictive lists; the owners of the writes (``exclusive_writes``)
 are the base's only, so a write key declared only by the change is refused (V-4) until a change that adds the
 key and no use of it has landed. The result is never looser than the verifier of the base.
@@ -68,8 +69,8 @@ this file passes the step with 0 violations, and nothing but the review and the 
 Three consequences, all by design of this cut: (1) a PR that only loosens this code is not refused, and the next
 PR, judged by the loosened code on the new base, can then pass a weakening (a chain of two PRs); (2) the first
 step of the two-PR path to a new write key (the key and its owners, with no use) is inert for the verifier and only
-the review sees it; (3) widening the owner of an EXISTING key has no path without editing this file (V-10 refuses
-it in the matrix). It also does not stop a PR from removing the step (GitHub runs the ci.yml of the PR). The
+the review sees it; (3) the sole named change to existing owners is recover_hom on its three reviewed HOM
+resources. It requires a decision staged in an earlier protected base, consumed once, before V-4 permits use. It also does not stop a PR from removing the step (GitHub runs the ci.yml of the PR). The
 closure of both is the protected gate of D60 5 (a delivery of its own, not implemented here): code run only from the
 protected base, and the identity tests of the base run against the verifier of the PR.
 
@@ -92,6 +93,15 @@ import sys
 MATRIX = 'pipeline/identity/matriz-identidades-autonomia.json'
 WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
+HOM_ENTRYPOINTS = {'approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'}
+RECOVERY_TRANSITION = 'hom_recovery_owner_transition'
+# Decision of the coordinator on #234, limited to RECOVERY_WRITES. Staging requires this pin in the judging base.
+HOM_RECOVERY_DECISION = 7286780924
+RECOVERY_WRITES = {
+    's3:PutObject@H-3': ['approve_hom', 'promote_hom'],
+    's3:PutObject@H-4': ['promote_hom'],
+    'ecr:PutImage@H-6': ['promote_hom'],
+}
 # The only classes that may carry a destructive action (forbidden_in_production) are the conformance test classes
 # of CL-10 4.8 that ``rules.destructive_exempt_classes`` names, and only ``conformance_tests`` may use them. The name
 # pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
@@ -680,6 +690,8 @@ def check_hom_block(matrix, workflow_texts):
     provisioned = hom_provisioned(matrix)
     installed = {item['file'] for item in matrix['workflows']}
     on_disk = set(workflow_texts or ())
+    # These entrypoints still require the role when a candidate removes or materializes its plan.
+    guarded_names = set(HOM_ENTRYPOINTS)
     seen = set()
     for function in matrix['functions']:
         planned = function.get('planned_workflows', [])
@@ -693,12 +705,14 @@ def check_hom_block(matrix, workflow_texts):
             seen.add(name)
             if name in installed:
                 findings.append(f'V-12 {name}: planned and also installed in the matrix')
-            if not provisioned and name in on_disk:
-                findings.append(f'V-12 {name}: installed in the workflows folder before the HOM role was read back')
+            guarded_names.add(name)
             if entry.get('installed') is not False:
                 findings.append(f'V-12 {name}: a planned workflow must be marked installed false')
             if sorted(entry.get('triggers', [])) != ['workflow_dispatch']:
                 findings.append(f'V-12 {name}: a planned privileged workflow runs only by workflow_dispatch')
+    if not provisioned:
+        findings += [f'V-12 {name}: installed in the workflows folder before the HOM role was read back'
+                     for name in sorted(guarded_names & on_disk)]
     return findings
 
 
@@ -825,6 +839,30 @@ def reconcile_effective(matrix, document):
     return findings, sorted(known - set(results))
 
 
+def valid_recovery_transition(record, owners):
+    """The sole staged transition, including its exact predecessor and a reference to the recorded decision.
+
+    Reviewers authenticate the referenced decision on issue #234. A comment number is not authorization
+    by itself: only a record already in the protected base can authorize the next change of owners.
+    """
+    return (isinstance(record, dict) and set(record) == {'issue_234_comment', 'function', 'writes'}
+            and type(HOM_RECOVERY_DECISION) is int and HOM_RECOVERY_DECISION >= 1_000_000
+            and type(record['issue_234_comment']) is int and record['issue_234_comment'] == HOM_RECOVERY_DECISION
+            and record['function'] == 'recover_hom' and record['writes'] == sorted(RECOVERY_WRITES)
+            and all(owners.get(key) == previous for key, previous in RECOVERY_WRITES.items()))
+
+
+def consumes_recovery_transition(candidate, base):
+    """Only the reviewed three-edge change can consume the record. V-4 still uses the base's owners."""
+    old = base.get('exclusive_writes', {})
+    if RECOVERY_TRANSITION in candidate or not valid_recovery_transition(base.get(RECOVERY_TRANSITION), old):
+        return False
+    expected = dict(old)
+    for key, previous in RECOVERY_WRITES.items():
+        expected[key] = sorted([*previous, 'recover_hom'])
+    return candidate.get('exclusive_writes') == expected
+
+
 def compare_rules(candidate, base):
     """The candidate may not weaken the rules of the base (V-10)."""
     findings = []
@@ -833,11 +871,19 @@ def compare_rules(candidate, base):
         removed = set(base.get(key, [])) - set(candidate.get(key, []))
         if removed:
             findings.append(f'V-10 rules.{key}: candidate removes {sorted(removed)}')
-    for key, owners in base.get('exclusive_writes', {}).items():
+    old = base.get('exclusive_writes', {})
+    if RECOVERY_TRANSITION in candidate:
+        record = candidate[RECOVERY_TRANSITION]
+        if not valid_recovery_transition(record, old) or candidate.get('exclusive_writes') != old:
+            findings.append('V-10 HOM recovery: staging requires the exact owners, writes, function and decision reference')
+        if RECOVERY_TRANSITION in base and record != base[RECOVERY_TRANSITION]:
+            findings.append('V-10 HOM recovery: the staged decision cannot be replaced in place')
+    consumes = consumes_recovery_transition(candidate, base)
+    for key, owners in old.items():
         wider = set(candidate.get('exclusive_writes', {}).get(key, [])) - set(owners)
         if key not in candidate.get('exclusive_writes', {}):
             findings.append(f'V-10 rules.exclusive_writes: candidate drops {key}')
-        elif wider:
+        elif wider and not consumes:
             findings.append(f'V-10 rules.exclusive_writes {key}: candidate adds owners {sorted(wider)}')
     return findings
 
