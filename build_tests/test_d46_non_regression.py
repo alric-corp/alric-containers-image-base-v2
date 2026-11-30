@@ -1363,6 +1363,88 @@ class ReleaseDataConfinementTests(unittest.TestCase):
             self.assertEqual((code, doc["code"]), (1, "sources"), doc)
             self.assertRegex(doc["differences"][0], r"^release data: .*crosses a symbolic link at '[^']*/linked'")
 
+    def escape(self, name: str) -> tuple[Path, Path, Path]:
+        """A candidate whose coverage/ holds only a link to outside/deep, and, next to the link's target, a complete
+        and reproducible pair (sources and evidence) OUTSIDE the root: what coverage/link/../<x> really reaches."""
+        root, outside = self.candidate(name), self.outside(name)
+        (outside / "deep").mkdir()
+        shutil.copytree(SOURCES, outside / "d46-sources")
+        shutil.copy(EVIDENCE, outside / "non-regression.json")
+        inside = root / self.RELEASE / "coverage"
+        (inside / "link").symlink_to(outside / "deep", target_is_directory=True)
+        return root, inside, outside
+
+    def test_a_parent_component_never_takes_the_read_out_of_the_root(self) -> None:
+        """#320 review 7294509367: the attack link/../ on both inputs. The operating system reaches the outside
+        pair through the spelling; the check refuses the '..' before any read, in both output modes."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            sources, evidence = inside / "link/../d46-sources", inside / "link/../non-regression.json"
+            self.assertTrue(sources.is_dir() and evidence.is_file())  # the spelling does reach outside
+            self.assertEqual(os.path.realpath(sources), os.path.realpath(outside / "d46-sources"))
+            for given in ((sources, EVIDENCE), (SOURCES, evidence), (sources, evidence)):
+                with self.subTest(given=[str(g).removeprefix(str(root)) for g in given]):
+                    code, out = run("verificar", str(given[0]), str(root), str(given[1]), "--json")
+                    doc = json.loads(out)
+                    self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"), doc)
+                    self.assertRegex(doc["differences"][0], r"^release data: .* has a parent component \('\.\.'\) inside REPO_ROOT$")
+                    code, out = run("verificar", str(given[0]), str(root), str(given[1]))
+                    self.assertEqual(code, 1)
+                    self.assertRegex(out, r"^RESULT FAIL sources: release data: .* has a parent component")
+
+    def test_a_parent_component_is_refused_even_through_an_ordinary_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            inside = root / self.RELEASE / "coverage"
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            (inside / "plain").mkdir()
+            code, out = run("verificar", str(inside / "plain/../d46-sources"), str(root), str(EVIDENCE), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (1, "sources"))
+            self.assertIn("has a parent component", json.loads(out)["differences"][0])
+
+    def test_the_reader_opens_the_path_the_resolver_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            inside = root / self.RELEASE / "coverage"
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            resolver = d46._candidate_reader()
+            checked = [("dir", resolver.candidate_directory(root, f"{self.RELEASE}/coverage/d46-sources")),
+                       ("file", resolver.candidate_path(root, f"{self.RELEASE}/coverage/non-regression.json"))]
+            alias = Path(name) / "alias"  # a second spelling of the root: what is read is never the spelling
+            alias.symlink_to(root, target_is_directory=True)
+            opened, real_sources, real_bytes = [], d46.Sources, d46.evidence_bytes
+            for repo, base in ((root, inside), (alias, alias / self.RELEASE / "coverage")):
+                for mode in ((), ("--json",)):
+                    opened.clear()
+                    with mock.patch.object(d46, "Sources", side_effect=lambda p: opened.append(("dir", p)) or real_sources(p)), \
+                            mock.patch.object(d46, "evidence_bytes", side_effect=lambda p: opened.append(("file", p)) or real_bytes(p)):
+                        code, out = run("verificar", str(base / "d46-sources"), str(repo), str(base / "non-regression.json"), *mode)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(opened, checked)
+
+    def test_a_root_reached_through_an_alias_is_checked_all_the_same(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            alias = Path(name) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            # REPO_ROOT and the input spelled through different names of the same root: the inner link is still seen.
+            for repo, base in ((alias, inside), (root, alias / self.RELEASE / "coverage")):
+                code, out = run("verificar", str(base / "linked/d46-sources"), str(repo), str(EVIDENCE), "--json")
+                doc = json.loads(out)
+                self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+                self.assertRegex(doc["differences"][0], r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+                code, out = run("verificar", str(base / "link/../d46-sources"), str(repo), str(EVIDENCE), "--json")
+                self.assertIn("has a parent component", json.loads(out)["differences"][0])
+
+    def test_outside_paths_stay_the_callers_even_with_a_parent_component(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, _, outside = self.escape(name)
+            code, out = run("verificar", str(outside / "deep/../d46-sources"), str(root),
+                            str(outside / "deep/../non-regression.json"), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
     def test_a_final_link_to_the_evidence_is_never_followed(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             link = Path(name) / "non-regression.json"

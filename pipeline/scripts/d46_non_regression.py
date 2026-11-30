@@ -225,18 +225,33 @@ def release_file(repo: Path, rel: str) -> bytes:
     return data
 
 
-def candidate_input(repo: Path, path: Path, directory: bool) -> None:
-    """SOURCES_DIR or EVIDENCE given inside REPO_ROOT (the candidate's own coverage/) is confined to it like the
-    release data: no symbolic link from REPO_ROOT down to it. A path outside REPO_ROOT is the caller's own choice."""
-    try:
-        rel = Path(os.path.abspath(path)).relative_to(os.path.abspath(repo)).as_posix()
-    except ValueError:
-        return
-    resolver = _candidate_reader()
-    try:
-        (resolver.candidate_directory if directory else resolver.candidate_path)(repo, rel)
-    except resolver.CandidatePathError as exc:
-        raise EvidenceError(f"release data: {exc}") from None
+def candidate_input(repo: Path, path: Path, directory: bool) -> Path:
+    """The path to read for SOURCES_DIR or EVIDENCE: the one the resolver checked, never the spelling received.
+
+    The spelling is walked component by component, as given ('..' kept). From the first directory that really is
+    REPO_ROOT or lies inside it (whatever spelling reached it: the root, an alias of it), every remaining component
+    is checked literally, before any normalisation: a '..' is refused, none may be a symbolic link (the trusted
+    resolver, like the release data), and the final one is never resolved. A path that never enters REPO_ROOT is the
+    caller's own choice and is returned as given (its reader still never follows a final link)."""
+    literal = Path(os.getcwd(), path).parts  # absolute, '..' kept: Path drops only '.' and repeated slashes
+    real_root = Path(os.path.realpath(repo))
+    for i in range(1, len(literal)):  # every proper prefix: the final component is never resolved
+        where = Path(os.path.realpath(Path(*literal[:i])))
+        if not where.is_relative_to(real_root):
+            continue
+        below = literal[i:]
+        if ".." in below:
+            raise EvidenceError(f"release data: {path} has a parent component ('..') inside REPO_ROOT")
+        rel = Path(where.relative_to(real_root), *below).as_posix()
+        resolver = _candidate_reader()
+        try:
+            checked = (resolver.candidate_directory if directory else resolver.candidate_path)(repo, rel)
+        except resolver.CandidatePathError as exc:
+            raise EvidenceError(f"release data: {exc}") from None
+        if checked is None:
+            raise EvidenceError(f"release data: {rel} is absent")
+        return checked
+    return path
 
 
 def evidence_bytes(path: Path) -> bytes | None:
@@ -1551,8 +1566,7 @@ def main(argv: list[str] | None = None) -> int:
             recortar(args.capture, args.repo, args.out, args.unit)
             print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
             return 0
-        candidate_input(args.repo, args.sources, directory=True)
-        src = Sources(args.sources)
+        src = Sources(candidate_input(args.repo, args.sources, directory=True))
         if args.mode == "decisoes":
             sys.stdout.write(dump(decide(src, args.repo, args.unit)).decode())
             return 0
@@ -1566,10 +1580,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.originais is not None:
             check_originals(src, args.originais, args.repo, args.unit)
-        candidate_input(args.repo, args.evidence, directory=False)
-        evidence = evidence_bytes(args.evidence)
-        if evidence is None:
+        if not os.path.lexists(args.evidence):
             args.evidence.lstat()  # absent: the FileNotFoundError of before, one RESULT line
+        evidence = evidence_bytes(candidate_input(args.repo, args.evidence, directory=False))
+        if evidence is None:
             raise EvidenceError(f"{args.evidence} is not a regular file (a symbolic link is never followed)")
         if evidence != recalculated:
             print("RESULT FAIL evidence-differs: the recalculation does not reproduce the evidence bytes")
@@ -1595,9 +1609,9 @@ def _verificar_json(args) -> int:
         for label, path, code in (("sources", args.sources, "sources-missing"), ("evidence", args.evidence, "evidence-missing")):
             if path.is_symlink() or not path.exists():
                 raise _Missing(code, f"{label} {path} is absent")
-        candidate_input(args.repo, args.sources, directory=True)
-        candidate_input(args.repo, args.evidence, directory=False)
-        src = Sources(args.sources)
+        sources = candidate_input(args.repo, args.sources, directory=True)
+        evidence_path = candidate_input(args.repo, args.evidence, directory=False)
+        src = Sources(sources)
         doc.update(version=src.origins.get("release"), sources_manifest_sha256=src.manifest_sha256)
         result = decide(src, args.repo, args.unit)
         recalculated = recalcular(src, args.repo, args.unit)
@@ -1606,7 +1620,7 @@ def _verificar_json(args) -> int:
         evidence = json.loads(recalculated)
         doc.update(evidence_sha256=sha256(recalculated), unfixed_known_cves=evidence["unfixed_known_cves"],
                    regressions=sorted({r["id"] for r in result["rows"] if r["decision"] == "REGRESSION"}))
-        if evidence_bytes(args.evidence) != recalculated:
+        if evidence_bytes(evidence_path) != recalculated:
             doc.update(code="differs", differences=["the recalculation does not reproduce the evidence bytes"])
         else:
             doc.update(result="PASS", code="reproduced")
