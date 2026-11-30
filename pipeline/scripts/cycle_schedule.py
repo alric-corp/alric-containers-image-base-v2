@@ -908,9 +908,93 @@ def _require_selection(condition, reason):
         raise ValueError(reason)
 
 
-def _selected_row(row, window, baselines, at, now):
+# #217/7178322462 and #36/7280570290 record this unit as out of support pending the Owner's D32 decision.
+SUPPORT_DEFERRED = {'go1-25': '#36/7280570290'}
+
+
+def _official_read(reading, url, limit, at, now):
+    stamp = adapter._epoch(reading['read_at'])
+    _require_selection(reading['source'] == url and stamp is not None and at <= stamp <= now
+                       and type(reading['bytes']) is int and 0 < reading['bytes'] <= limit
+                       and baseline_evidence.HEX64.fullmatch(reading['sha256']), 'incomplete official reading or wrong source')
+
+
+def _vendor_evidence(item, approved, at, now):
+    package = item['package']
+    pin, available = necessity._stable(item['pinned']), necessity._stable(item['available'])
+    _require_selection(pin is not None and available is not None and len(item['reads']) == 2, 'vendor versions or readings are missing')
+    if package in necessity.DOTNET_PACKAGES:
+        channel = f'{pin[0]}.{pin[1]}'
+        sdk = necessity.DOTNET_PACKAGES[package] == 'sdk'
+        line = channel + (f'.{pin[2] // 100}xx' if sdk else '')
+        _require_selection(item['vendor'] == 'Microsoft' and item['line'] == line and pin[:2] == available[:2]
+                           and (not sdk or pin[2] // 100 == available[2] // 100)
+                           and item['verification'] == 'two official channels agree (Microsoft and dotnet/core)'
+                           and item['signature_not_verified'] == 'the PKCS#7 signature named in the file of the Microsoft channel is not verified here',
+                           'missing Microsoft channel agreement or wrong release line')
+        sources = ((url.format(channel=channel), necessity.RELEASES_LIMIT) for url in (necessity.DOTNET_MICROSOFT, necessity.DOTNET_REPOSITORY))
+    elif package in necessity.NODE_PACKAGES:
+        major = necessity.NODE_PACKAGES[package][0]
+        _require_selection(item['vendor'] == 'Node.js' and item['line'] == str(major) and pin[0] == available[0] == major
+                           and item['verification'] == 'OpenPGP signature of SHASUMS256.txt against the pinned keys'
+                           and item['verified_signer'] in approved['origin']['signers'], 'unapproved Node signer, verification or major')
+        sources = ((necessity.NODE_MANIFEST.format(major=major), necessity.MANIFEST_LIMIT),
+                   (necessity.NODE_SIGNATURE.format(major=major), necessity.SIGNATURE_LIMIT))
+    else:
+        raise ValueError('no official reader for the route package')
+    for reading, (url, limit) in zip(item['reads'], sources):
+        _official_read(reading, url, limit, at, now)
+
+
+def _selection_origins(origins, read):
+    raw = read(ORIGINS_PATH)
+    declaration = route.parse_declaration(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    _require_selection(origins['declaration'] == {'path': ORIGINS_PATH, 'sha256': digest, 'units': {
+        unit: {'origin': source, 'packages': sorted(pkgs)} for unit, (source, pkgs) in declaration.items()}},
+        'route declaration differs from this checkout')
+    routes = [unit for unit, (origin, _) in declaration.items() if origin == route.ROTA]
+    evidence, approved = load_origins_evidence(read, digest, routes, {u: pkgs for u, (_, pkgs) in declaration.items()})
+    _require_selection(evidence == origins['evidence'], 'route approval or pins differ from this checkout')
+    return declaration, approved
+
+
+def _bound_inventory(row, baselines, protected, now):
+    baseline, unit = row['baseline'], row['unit']
+    sbom = row['necessity'].get('baseline_sbom')
+    if baseline.get('source') != 'EVIDENCE' and not baseline.get('sbom_evidence') and (sbom or {}).get('source') != 'EVIDENCE':
+        return
+    entry = protected['entries'][unit]
+    limit = baselines['effective_max_age_days']
+    _require_selection(type(limit) is int and 0 < limit <= min(protected['max_age_days'], DEFAULT_MAX_BASELINE_AGE_DAYS)
+                       and baselines['state'] == 'OK' and baselines['units'][unit]['state'] == 'USED'
+                       and baselines['units'][unit]['release'] == entry['release'] and 0 <= (now - entry['completed']) // DAY_SECONDS <= limit
+                       and baseline['build_sha'] == entry['build_sha'], 'retained build SBOM has expired or differs from the protected release')
+    _, expected = Evaluation.evidence_packages(entry)
+    if baseline.get('source') == 'EVIDENCE':
+        _require_selection((sbom == expected or sbom is None and row['necessity'].get('state') == 'NOT_CONSULTED')
+                           and baseline['independent_read'] == entry['collector_run']
+                           and baseline['release_record_sha256'] == entry['release_record']['object_sha256']
+                           and baseline['build_run'] == entry['build_run'] and baseline['sbom_sha256'] == entry['sbom']['sha256']
+                           and baseline['release'] == entry['release'] and row['waiting_since'] == entry['completed_at'],
+                           'SBOM or independent read does not identify the protected baseline of this unit')
+    else:
+        attempt = baseline_evidence.RELEASE.fullmatch(entry['release'])[2]
+        _require_selection(baseline['sbom_evidence'] == entry['release'] and sbom == {**expected, 'replaces': necessity.SBOM_ARTIFACT.format(attempt=attempt),
+                                    'completed_at': entry['completed_at'], 'max_age_days': limit},
+                           'SBOM does not identify the protected build of this COMPLETE')
+    return entry
+
+
+def _selected_row(row, window, baselines, at, now, declaration, approved, protected):
     """Reconstruct the eligible row's reasons, version, action and keys from its evidence."""
     unit, current, previous = row['unit'], row['basis'], row['baseline']['basis']
+    _require_selection(unit not in SUPPORT_DEFERRED, 'an automatic action is deferred until the support decision')
+    routed = route.classify([unit, unit + '-dev'], declaration)[0]
+    expected = {k: routed[k] for k in ('origin', 'packages', 'gates')}
+    if routed['origin'] == route.ROTA:
+        expected['evidence'] = evidence_summary(approved[unit])
+    _require_selection(row['route'] == expected, 'the row differs from the approved route of this unit')
     for basis in (current, previous):
         _require_selection(set(basis) == set(BASIS) and all(baseline_evidence.HEX64.fullmatch(v) for v in basis.values()),
                            'incomplete basis of an eligible unit')
@@ -921,39 +1005,36 @@ def _selected_row(row, window, baselines, at, now):
                            and type(limit) is int and 0 < limit <= DEFAULT_MAX_BASELINE_AGE_DAYS
                            and 0 <= int((now - adapter._epoch(row['waiting_since'])) // DAY_SECONDS) <= limit,
                            'baseline evidence has expired or disagrees with the selected release')
+    inventory = _bound_inventory(row, baselines, protected, now)
     reasons = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != previous[name]]
     key_basis, pins = current, []
     second = row['necessity']
     if reasons:
         _require_selection(second['state'] == 'NOT_CONSULTED', 'unexpected second source for a changed basis')
     else:
-        sbom = second['baseline_sbom']
-        if sbom.get('source') == 'EVIDENCE' and row['baseline'].get('source') != 'EVIDENCE':
-            entry = baselines['units'][unit]
-            completed = adapter._epoch(sbom.get('completed_at'))
-            _require_selection(baselines['state'] == 'OK' and entry['state'] == 'USED' and entry['release'] == sbom['release']
-                               and completed is not None and 0 <= now - completed
-                               and type(sbom['max_age_days']) is int and 0 < sbom['max_age_days'] == baselines['effective_max_age_days']
-                               <= DEFAULT_MAX_BASELINE_AGE_DAYS and (now - completed) // DAY_SECONDS <= sbom['max_age_days'],
-                               'retained build SBOM has expired or differs from the protected release')
         wolfi, upstream = second['wolfi'], second['upstream']
         reads = wolfi['reads']
         _require_selection([r['arch'] for r in reads] == list(necessity.ARCHES), 'incomplete Wolfi source readings')
         for reading in reads:
+            _official_read(reading, necessity.WOLFI_INDEX_URL.format(arch=reading['arch']), necessity.INDEX_LIMIT, at, now)
             read_at = adapter._epoch(reading['read_at'])
             newest = adapter._epoch(reading['newest_package_built_at'])
             _require_selection(reading['signature'] == 'VERIFIED' and reading['source'] == necessity.WOLFI_INDEX_URL.format(arch=reading['arch'])
                                and at <= read_at <= now and -DAY_SECONDS <= now - newest <= necessity.INDEX_MAX_AGE_DAYS * DAY_SECONDS,
                                'Wolfi reading is stale or unverified')
         count = wolfi['changed_count']
-        _require_selection(type(count) is int and 0 <= count <= wolfi['checked_packages']
+        _require_selection(wolfi['checked_packages'] == second['baseline_sbom']['packages'] and wolfi['changed_listed_up_to'] == necessity.CHANGES_LISTED
+                           and type(count) is int and 0 <= count <= wolfi['checked_packages']
                            and len(wolfi['changed']) == min(count, necessity.CHANGES_LISTED), 'inconsistent Wolfi change count')
         for change in wolfi['changed']:
-            _require_selection(change['arch'] in necessity.ARCHES and necessity.compare_versions(change['available'], change['baseline']) > 0,
+            _require_selection(change['arch'] in necessity.ARCHES
+                               and (inventory is None or inventory['packages'].get((change['package'], change['arch'])) == change['baseline'])
+                               and necessity.compare_versions(change['available'], change['baseline']) > 0,
                                'Wolfi change is not newer than the baseline')
         _require_selection(isinstance(upstream, list) and [i['package'] for i in upstream] == row['route']['packages'],
                            'upstream packages differ from the declared route')
         for item in upstream:
+            _vendor_evidence(item, approved[unit], at, now)
             _require_selection(item['pinned'] == row['route']['evidence']['pinned_versions'][item['package']],
                                'upstream observation differs from the pinned route version')
             newer = necessity.compare_versions(item['available'], item['pinned']) > 0
@@ -1044,10 +1125,13 @@ def _scheduled_actions(record, sha, run_id, attempt, now):
                   'deferred', 'pin_updates', 'pin_updates_not_actionable')
         _require_selection(verdict['decision'] != 'HOLD' and all(verdict[k] == rebuilt[k] for k in fields),
                            'verdict is HOLD or differs from its unit decisions')
+        read = facts._reader(Path(__file__).resolve().parents[2])
+        declaration, approved = _selection_origins(record['origins'], read)
+        protected = baseline_evidence.load(read(baseline_evidence.PATH), [row['unit'] for row in rows], route.factory_packages(), now)
         cycles, requests = [], []
         for row in rows:
             if row['decision'] == 'ELIGIBLE':
-                cycle, pin = _selected_row(row, window, record['baselines'], at, now)
+                cycle, pin = _selected_row(row, window, record['baselines'], at, now, declaration, approved, protected)
                 if cycle is not None:
                     cycles.append(cycle)
                 if pin is not None:
@@ -1056,7 +1140,7 @@ def _scheduled_actions(record, sha, run_id, attempt, now):
         _require_selection(len(cycles) == selected and
                            ((active['state'], active['code']) == ('OK', None) or (active['state'] == 'DEFERRED' and not cycles)), 'cycle selection disagrees with the destination or slot budget')
         return cycles, requests
-    except (KeyError, TypeError, AttributeError, OverflowError, IndexError, necessity.Unread) as error:
+    except (KeyError, TypeError, AttributeError, OverflowError, IndexError, OSError, Stop, route.Refused, baseline_evidence.Unread, necessity.Unread) as error:
         raise ValueError('malformed schedule decision') from error
 
 
@@ -1348,13 +1432,12 @@ class Evaluation:
             raise outcome
         return outcome
 
-    @staticmethod
-    def _governed_preflight_refusal(document, row, read):
+    def _governed_preflight_refusal(self, document, row, read):
         hold = read['hold'] or {}
         title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
         cycle = read['cycle']
         continuity, finops = document.get('continuity'), document.get('finops')
-        return (read['outcome'] == 'HOLD' and row['conclusion'] == 'failure' and row['head_branch'] == 'develop'
+        identified = (read['outcome'] == 'HOLD' and row['conclusion'] == 'failure' and row['head_branch'] == 'develop'
                 and row['event'] == 'workflow_dispatch' and title is not None and title.lastindex == 4
                 and title[4] == hold.get('decision') and title[2] == row['head_sha'] == cycle['source_sha']
                 and len(cycle['units']) == 1 and cycle['op_id'] == runner.cycle_op_id(cycle['run_id'], cycle['attempt'])
@@ -1363,10 +1446,16 @@ class Evaluation:
                 and read['build_sha'] is None and not read['advances'] and not read['entries'] and document.get('decisions') == []
                 and 'schedule_decision' not in document and 'resumed_from' not in document
                 and hold.get('stage') == 'schedule' and hold.get('code') == 'GOVERNED_ADMISSION_REFUSED'
-                and hold.get('cause') in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
-                                          'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
                 and type(hold.get('dispatches')) is int and hold['dispatches'] == 0
                 and hold.get('detail') == 'governed admission refused before the first effect')
+
+        if not identified:
+            return False
+        if hold.get('cause') == 'SCHEDULE_DISPATCH_RECEIPT_PENDING':
+            return runner.confirm_late_schedule_receipt(self.reader, self.fetcher, token=title[4], sha=cycle['source_sha'],
+                                                        unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
+        return hold.get('cause') in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
+                                     'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
 
     def _classify(self, row):
         run, attempt = row['id'], row['run_attempt']
@@ -1831,6 +1920,8 @@ class Evaluation:
             # the basis is the same: the second source decides (what the officials say is new under an unchanged commit)
             second = self.second_source(unit, row, read)
             row['necessity'] = second
+            if state[0] == 'COMPLETE' and second['baseline_sbom'].get('source') == 'EVIDENCE':
+                row['baseline']['sbom_evidence'] = second['baseline_sbom']['release']
             if not second['reasons']:
                 row.update(decision='NO_CHANGE', code='NO_CHANGE', proves=list(PROVES) + list(PROVES_SECOND_SOURCE),
                            does_not_prove=list(DOES_NOT_PROVE) + (list(baseline_evidence.DOES_NOT_PROVE) if state[0] == 'EVIDENCE' else []))
@@ -1984,6 +2075,9 @@ class Evaluation:
                            key=lambda item: (item.get('waiting_since') or '', item['unit'])):
             if blockers:
                 unit.update(decision='HOLD', code=blockers[0], data={'blockers': list(blockers)}, reasons=[], dedup_key=None)
+            elif unit['unit'] in SUPPORT_DEFERRED:
+                unit.update(decision='DEFERRED', code='SUPPORT_DECISION_PENDING', action=None, pin_update=None, dedup_key=None,
+                            data={'reference': SUPPORT_DEFERRED[unit['unit']], 'would_be_eligible_for': list(unit['reasons'])}, reasons=[])
             elif unit.get('action') == 'PIN_UPDATE_REQUEST':
                 continue          # a request to move a pin starts no cycle: it takes no active-unit slot and waits for no run in flight
             elif deferrals:   # a run is alive in the destination: this unit would start, later; nothing is dispatched now
@@ -2123,8 +2217,7 @@ def _summary(record, environ):
             f"{pin['package']} {pin['pinned']} -> {pin['available']}" for pin in item['packages']))
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
-        lines += ['', 'Green on purpose: no unit is ELIGIBLE and a run is in flight for the deferred units above. Nothing was '
-                      'started for them and they were not decided; the next evaluation decides them.']
+        lines += ['', 'The next evaluation will reconsider the deferred units listed above.']
     if record['verdict']['decision'] == 'STRUCTURAL_ONLY':
         lines += ['', 'Green on purpose: no unit is ELIGIBLE and the only HOLDs are the known structural blocks above '
                       f"({', '.join(STRUCTURAL_CODES)}). This is not NO_CHANGE for those units."]
@@ -2232,7 +2325,10 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             for hold in verdict['indeterminate']})), file=sys.stderr)
         return 3
     waiting = [item for item in verdict['deferred'] if item['code'] == 'BUDGET_ACTIVE_UNITS']
-    running = [item for item in verdict['deferred'] if item['code'] != 'BUDGET_ACTIVE_UNITS']
+    support = [item['unit'] for item in verdict['deferred'] if item['code'] == 'SUPPORT_DECISION_PENDING']
+    running = [item for item in verdict['deferred'] if item['code'] not in ('BUDGET_ACTIVE_UNITS', 'SUPPORT_DECISION_PENDING')]
+    if support:
+        print('::notice::automatic action awaits the Owner support decision: ' + ', '.join(sorted(support)), flush=True)
     if running:
         print('::notice::deferred, a run is in flight: ' + ', '.join(
             sorted(f"{item['unit']} {item['code']}" for item in running)), flush=True)

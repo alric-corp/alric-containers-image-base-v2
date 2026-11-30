@@ -276,6 +276,20 @@ class ProducerTests(unittest.TestCase):
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'stable_links:go1-26']), 'lacks the checks stable_links:go1-26')
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'release_source_sha']), 'lacks the checks release_source_sha')
 
+    def test_report_evidence_binds_exact_members_and_terminal_promotion_before_reading_an_sbom(self):
+        expected = real_entry()
+        expected.pop('sbom')
+        self.assertEqual(produce.report_evidence('go1-26', REPORT), expected)
+        for change in (lambda r: r['promotion']['units'][0]['members'].append(r['promotion']['units'][0]['members'][0]),
+                       lambda r: r['promotion']['units'][0]['members'].pop(),
+                       lambda r: r['checks'].remove(next(x for x in r['checks'] if x['check'] == 'receipt_links:go1-26')),
+                       lambda r: r['reads'].remove(next(x for x in r['reads'] if x['subject'].endswith('/COMPLETED.json'))),
+                       lambda r: r['collector'].update(sha='malformed')):
+            report = copy.deepcopy(REPORT)
+            change(report)
+            with self.assertRaises(produce.Refused):
+                produce.report_evidence('go1-26', report)
+
     def test_the_instant_and_the_collector_of_the_read_are_of_the_form(self):
         for value in ('2026-11-22T15:03:45+02:00', '2026-11-22T15:03:45', '2026-11-22T15:03:45Z', '2026-13-22T15:03:45+00:00', None, 5):
             with self.subTest(completed_at=value):

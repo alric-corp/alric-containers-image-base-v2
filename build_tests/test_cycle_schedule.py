@@ -260,7 +260,7 @@ class Source:
 
     @staticmethod
     def verify(manifest, signature, release_root):
-        return 'C' * 40
+        return '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356'
 
 
 class Sim:
@@ -545,6 +545,13 @@ class RealRunsTests(unittest.TestCase):
                 kind, state, starts = result(record, current)
                 self.assertEqual((kind, state), ('REFUSAL', 'COMPLETE'))
                 self.assertNotIn(run, starts)
+        waiting = copy.deepcopy(record)
+        waiting['hold']['cause'] = 'SCHEDULE_DISPATCH_RECEIPT_PENDING'
+        for acknowledged in (False, True):
+            with unittest.mock.patch.object(schedule.runner, 'confirm_late_schedule_receipt', return_value=acknowledged, create=True) as confirm:
+                expected = ('REFUSAL', 'COMPLETE') if acknowledged else ('HOLD', 'OPEN_HOLD')
+                self.assertEqual(result(waiting, NOW)[:2], expected)
+                self.assertEqual(confirm.call_args.kwargs, {'token': token, 'sha': HEAD, 'unit': unit, 'child': run, 'attempt': 1})
         for change in (lambda r: r['hold'].update(decision=token[:-1] + 'c'), lambda r: r['hold'].update(dispatches=1),
                        lambda r: r['hold'].update(cause='SCHEDULE_PRIOR_INTENT_UNKNOWN'),
                        lambda r: r['hold'].update(cause='SCHEDULE_ARTIFACT_ABSENT'), lambda r: r.update(schedule_decision={}),
@@ -4265,7 +4272,7 @@ class SecondSourceTests(unittest.TestCase):
     def test_a_node_route_reads_the_signed_manifest_and_is_a_hold_when_it_is_not_verified(self):
         ev, unit = self.unit(self.route_sim('nodejs22'), 'nodejs22')
         self.assertEqual((unit['decision'], [(i['pinned'], i['available'], i['newer'], i['verified_signer']) for i in unit['necessity']['upstream']]),
-                         ('NO_CHANGE', [('22.23.5', '22.23.5', False, 'C' * 40)]))
+                         ('NO_CHANGE', [('22.23.5', '22.23.5', False, '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356')]))
         newer = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))[1]
         self.assertEqual((newer['decision'], newer['reasons']), ('ELIGIBLE', ['UPSTREAM_CHANGED']))
         ev = evaluation(self.route_sim('nodejs22'), ('nodejs22',))
@@ -4992,16 +4999,63 @@ class ScheduledSelectionTests(unittest.TestCase):
                     self.assertEqual(selected, {'action': 'PIN_UPDATE_REQUEST', 'window': None, **pin})
 
     def test_expiry_of_a_protected_sbom_is_checked_again_before_effects(self):
-        record = self.route_record(wolfi=True)
+        entry = RepositoryBaselineTests().entries()['entries']['java21']
+        edge = entry['completed'] + 81 * 86400
+        row, _ = RepositoryBaselineTests().retained_build('java21', now=edge - 30)
+        detail = {'state': 'OK', 'effective_max_age_days': 80, 'units': {'java21': {'state': 'USED', 'release': entry['release']}}}
+        protected = {'entries': {'java21': entry}, 'max_age_days': 80}
+        schedule._bound_inventory(row, detail, protected, edge - 1)
+        with self.assertRaisesRegex(ValueError, 'retained build SBOM'):
+            schedule._bound_inventory(row, detail, protected, edge)
+
+    def test_official_reads_signer_and_declared_route_must_agree_for_pin_requests(self):
+        microsoft = self.route_record()
+        node = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
+                        source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        cases = ((microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads'], []),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'verification'], 'UNVERIFIED'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 1, 'reads', 0, 'source'], 'https://example.org/releases'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads', 1, 'sha256'], 'bad digest'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads', 0, 'read_at'], stamp(NOW - 1)),
+                 (microsoft, ['origins', 'evidence', 'units', 'dotnet10', 'versions', 'factory-aspnet-10'], '10.0.1'),
+                 (node, ['units', 0, 'necessity', 'upstream', 0, 'verified_signer'], 'C' * 40),
+                 (node, ['units', 0, 'necessity', 'upstream', 0, 'reads', 1, 'bytes'], 0),
+                 (node, ['units', 0, 'route', 'origin'], 'wolfi'),
+                 (node, ['origins', 'declaration', 'units', 'nodejs22', 'packages'], []))
+        for original, path, value in cases:
+            record = copy.deepcopy(original)
+            item = record
+            for part in path[:-1]:
+                item = item[part]
+            item[path[-1]] = value
+            for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
+                with self.subTest(path=path, consumer=consumer.__name__), self.assertRaises(ValueError):
+                    consumer(record, **self.expected)
+
+    def test_evidence_sbom_cannot_be_swapped_between_two_catalog_releases(self):
+        case = RepositoryBaselineTests()
+        protected = case.entries()
+        entry = protected['entries']['nodejs24']
+        now = entry['completed'] + 3600
+        record = evaluate(Sim().only(), ('nodejs24',), local=(ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)),
+                          source=case.index_source(entry, now), now=now)
         row = record['units'][0]
-        unit = row['unit']
-        release = 'r45000000000-a1'
-        record['baselines'].update(state='OK', effective_max_age_days=80, units={unit: {'state': 'USED', 'release': release, 'age_days': 80}})
-        row['necessity']['baseline_sbom'].update(source='EVIDENCE', release=release, completed_at=stamp(NOW - 81 * 86400 + 30), max_age_days=80)
-        for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
-            self.assertTrue(consumer(record, **self.expected))
-            with self.assertRaisesRegex(ValueError, 'retained build SBOM'):
-                consumer(record, **dict(self.expected, now=NOW + 31))
+        schedule._bound_inventory(row, record['baselines'], protected, now)
+        _, row['necessity']['baseline_sbom'] = schedule.Evaluation.evidence_packages(protected['entries']['go1-26'])
+        with self.assertRaisesRegex(ValueError, 'SBOM or independent read'):
+            schedule._bound_inventory(row, record['baselines'], protected, now)
+
+    def test_out_of_support_action_yields_the_only_slot_to_a_healthy_unit(self):
+        sim = GateTests().eligible()
+        run = 45299999998
+        record = derived(REAL['records']['45295882505'], run, unit='go1-25', build_sha=OLD)
+        sim.add_run(run, 'go1-25', OLD, record, conclusion='success', created=NOW - 10 * 86400)
+        framework = 'pipeline/frameworks/go1-25.yaml'
+        sim.contents[OLD, framework] = (ROOT / framework).read_bytes() + b'# older'
+        record = evaluate(sim, ('go1-25', 'python3-13'), sha=NEW, params=self.limits)
+        self.assertEqual(unit_of(record, 'go1-25')['code'], 'SUPPORT_DECISION_PENDING')
+        self.assertEqual(record['verdict']['eligible'], ['python3-13'])
+        self.assertEqual(record['budget']['active_units']['selected'], 1)
 
     def test_a_pin_for_another_unit_is_kept_and_a_quiet_verdict_has_no_action(self):
         record = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
