@@ -197,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         "--acquisitions",
         default=None,
         help="JSON list of acquisition records (requested_url, observed_urls, received_sha256, collector) from "
-        "the producer (pipeline/scripts/release_evidence.py montar); without it ACQUISITION_PATH is NOT_OBSERVED",
+        "the producer (pipeline/recipe_generator/release_evidence.py montar); without it ACQUISITION_PATH is NOT_OBSERVED",
     )
     parser.add_argument(
         "--format",

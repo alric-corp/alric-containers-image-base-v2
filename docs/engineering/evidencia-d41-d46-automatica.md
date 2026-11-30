@@ -145,7 +145,7 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
 
 ### 2.5 O que falta, cada parte com reserva própria
 
-1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/scripts/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
+1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
 2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2).
 3. **Prova de fechamento da D41 e gate da nodejs24** (sessão 6, D41 (3)).
 4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.

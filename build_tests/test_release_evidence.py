@@ -1,4 +1,4 @@
-"""Tests of the producer of the release material of a Node.js unit (#255): pipeline/scripts/release_evidence.py.
+"""Tests of the producer of the release material of a Node.js unit (#255): pipeline/recipe_generator/release_evidence.py.
 
 Run without network or AWS (from the repository root):
     PYTHONPATH=. <python3.15> -B -m unittest -v build_tests.test_release_evidence
@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-SCRIPT = ROOT / "pipeline" / "scripts" / "release_evidence.py"
+SCRIPT = ROOT / "pipeline" / "recipe_generator" / "release_evidence.py"
 _spec = importlib.util.spec_from_file_location("release_evidence", SCRIPT)
 rel = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rel)

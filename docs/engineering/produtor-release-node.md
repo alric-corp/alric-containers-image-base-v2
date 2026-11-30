@@ -1,4 +1,4 @@
-# Produtor de release Node (`pipeline/scripts/release_evidence.py`)
+# Produtor de release Node (`pipeline/recipe_generator/release_evidence.py`)
 
 Reserva: #255, coordenação 7270287992 (Claude C / OP 3). Insumo: levantamento da coordenação de 30/11.
 
