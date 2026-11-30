@@ -46,7 +46,7 @@ A unidade `nodejs22`, rota ativa, está registrada no `origins.json`:
 
 Para a 22.23.5, com a rota ativa, o gerador reproduz **byte a byte** `pipeline/melange/image-base-nodejs-22.yaml`, `pipeline/frameworks/nodejs22.yaml` e `nodejs22-dev.yaml` (`tests/contracts/test_recipe_generator_node22.py`).
 
-**Gerar não é autorizar (diretiva §5).** Na árvore real, a receita é gerada, mas o resultado é `HOLD D46_EVIDENCE_ABSENT` e o contrato não leva artefato, até existir evidência D46 aprovada da 22. A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
+**Gerar não é autorizar (diretiva §5).** Na árvore real, o contrato não leva artefato enquanto houver HOLD. Até a evidência D46 da 22.23.5 entrar (#293, algoritmo 3 no #295), o resultado era `HOLD D46_EVIDENCE_ABSENT`. Desde então é `HOLD CVE_REGRESSION_D46_HOLD`, porque a evidência aprovada lista regressões (§3.2). A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
 
 ---
 
@@ -112,7 +112,7 @@ flowchart TD
 | Proibição de YAML/shell arbitrário ou payload de IA | `_check_fields`, `FORBIDDEN_UNTRUSTED_KEYS` e `FORBIDDEN_EVIDENCE_ORIGINS`. | `UNKNOWN_FIELD`, `UNTRUSTED_AI_INPUT` (`REFUSED`) |
 | Proibição de bypass de TRUST, SCAN, D41 ou D46 | `GateEnforcementPolicy` exige os quatro. | `GATE_BYPASS_REFUSED` (`REFUSED`) |
 | URL declarada fora da política | `_validate_https_url`: `https`, host exato, sem credenciais, porta, query, fragmento ou travessia, igual ao padrão oficial. Erro de parsing (porta não numérica ou fora de faixa, IPv6 malformado) também é recusa estruturada (P3). | `UNAUTHORIZED_URL` (`REFUSED`) |
-| Percurso de aquisição (P2-3) | A URL autorizada não prova o percurso. Sem registro, cada artefato fica `NOT_OBSERVED`. Um `AcquisitionRecord` de coletor tem cada salto conferido contra a política e o prefixo `/dist/v`, o último salto igual à URL pedida e o SHA-256 recebido igual ao verificado. Mesmo assim fica `RECORDED_BY_COLLECTOR`, nunca `PASS`. | `UNAUTHORIZED_REDIRECT`, `CHECKSUM_MISMATCH` (`REFUSED`) |
+| Percurso de aquisição (P2-3) | A URL autorizada não prova o percurso. Sem registro, cada artefato fica `NOT_OBSERVED`. Um `AcquisitionRecord` de coletor tem cada salto conferido contra a política e o prefixo `/dist/v`, o último salto igual à URL pedida e o SHA-256 recebido igual ao verificado. Mesmo assim fica `RECORDED_BY_COLLECTOR`, nunca `PASS`. A regra do percurso (`check_observed_path`) e a da versão (`check_release_version`) são funções do `renderer.py` que o produtor de release também chama. | `UNAUTHORIZED_REDIRECT`, `CHECKSUM_MISMATCH` (`REFUSED`) |
 | Arquitetura obrigatória ausente | `required_architectures` na definição e no manifesto. | `MISSING_ARCHITECTURE_HOLD` (`HOLD`) |
 | Assinatura obrigatória ausente ou não verificável | Manifesto, assinatura e signatário ausentes, ou ferramentas GnuPG ausentes, ou verificador sem resposta. | `SIGNATURE_UNPROVABLE_HOLD`, `SIGNATURE_VERIFIER_UNAVAILABLE` (`HOLD`) |
 | Assinatura inválida, chave expirada ou revogada, subpacote crítico desconhecido (P2-1) | `verify-release.sh` (GnuPG e gpgv) recusa `BADSIG`, `NO_PUBKEY`, `EXPKEYSIG`, `REVKEYSIG`, `EXPSIG` e `ERRSIG`, signatário expirado ou revogado, signatário diferente do `PINS` e rejeição do gpgv. O GnuPG transforma subpacote ou notação crítica desconhecida em `BADSIG`. O detalhe começa com o código do verificador, por exemplo `[signature-not-acceptable]`. | `INVALID_SIGNATURE` (`REFUSED`) |
@@ -138,7 +138,13 @@ flowchart TD
 
 ### 3.2 Estado atual da nodejs24
 
-Com o commit de confiança igual a esta árvore, a receita e o `PINS` são reproduzidos byte a byte (`48644910…`). O resultado é **HOLD `D46_EVIDENCE_ABSENT`**, porque não existe evidência D46 aprovada para a nodejs24 (`pipeline/release/nodejs24/coverage/non-regression.json`).
+Com o commit de confiança igual a esta árvore (lido na `develop` `fb719d4`, em 30/11), a nodejs24 24.22.3 e a nodejs22 22.23.5 ficam em **HOLD `CVE_REGRESSION_D46_HOLD`**, e o contrato não leva artefato.
+- A evidência D46 aprovada (#271 e #293, algoritmo 3 no #295, em `pipeline/release/<unidade>/coverage/non-regression.json`) lista regressões.
+- Os gates verificáveis passam: assinatura, checksums, `PINS`, evidência D41, templates, arquiteturas, dependências, URLs de origem e árvore candidata.
+- `ACQUISITION_PATH` fica `NOT_OBSERVED` sem `--acquisitions`.
+- Antes dessa evidência, o resultado era `HOLD D46_EVIDENCE_ABSENT`.
+
+A receita aprovada é reproduzida byte a byte (`48644910…`) pelos testes de equivalência, com uma evidência D46 só de teste no commit de confiança. Do `PINS` gerado, as linhas normativas são iguais às do `PINS` oficial; o comentário mudou no #308 (§3.3).
 
 Para chegar a `ELIGIBLE`, a evidência entra por PR revisado, no esquema 2 abaixo, e só depois passa a valer como commit de confiança. O recálculo e a verificação dela são da reserva própria da evidência D46 (#255, 7123193620, §4 e §6):
 
@@ -172,8 +178,8 @@ O mesmo vale para a avaliação D41 de uma versão nova: os sujeitos mudam, ent�
 - A verificação de expiração e revogação usa o instante em que o verificador roda e o que os `.asc` fixados contêm. Uma revogação publicada depois não chega sozinha.
 - O GnuPG (2.2 e 2.4) aceita a variante S+L de uma assinatura Ed25519 (maleabilidade). Ela assina os mesmos bytes do manifesto com a mesma chave. O SHA-256 da assinatura fica fora do lock: na proveniência ele é só o recibo dos bytes recebidos (`signature_receipt_sha256`), nunca a identidade da release.
 - O gerador comprova de qual commit veio a confiança, mas não sabe se esse commit é protegido. O contrato diz isso em `trust_binding: CALLER_ASSERTED`; o vínculo é do consumidor (seção 5.2).
-- A primeira adoção não passa pelo caminho mecânico: a `develop` ainda não tem o `origins.json` do gerador. O registro entra pela integração revisada do #257, e só depois um commit da `develop` serve como raiz.
-- O cabeçalho de comentário do `PINS` gerado fixa a data e o tipo da v24.22.3 (`format_pins_text`). As linhas normativas (`version`, `signer`, `tarball`, `binary`) não dependem disso.
+- A primeira adoção não passou pelo caminho mecânico: o registro (`origins.json`) entrou pela integração revisada do #257, e só depois um commit da `develop` passou a servir como raiz.
+- O cabeçalho de comentário do `PINS` gerado (`format_pins_text`) nomeia a versão, a unidade e a pasta oficial, sem data nem rótulo de segurança: nenhuma entrada do gerador prova esses dados (#308). Por isso o `PINS` histórico da 24.22.3, escrito à mão, difere do gerado em duas linhas de comentário. As linhas normativas (`version`, `signer`, `tarball`, `binary`) são iguais.
 
 ---
 
@@ -190,7 +196,7 @@ Fluxo: `detector (#215) → seletor (#216) → gerador (#255) → PR mecânico (
 
 Interface:
 - `prepare_mechanical_pr_contract(definition, *, trust, candidate_root)`;
-- CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`, e quer dizer apenas "consistente com a raiz de confiança informada pelo chamador" (`trust_binding: CALLER_ASSERTED`).
+- CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`, e quer dizer apenas "consistente com a raiz de confiança informada pelo chamador" (`trust_binding: CALLER_ASSERTED`). A opção `--acquisitions FILE` recebe os registros de aquisição do produtor (`docs/engineering/produtor-release-node.md`). Sem ela, `ACQUISITION_PATH` é `NOT_OBSERVED`.
 
 ### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v3`
 
@@ -282,5 +288,14 @@ O contrato `factory-recipe-generator-d19-v3`, com `schema_version` 3, vale tamb�
 Mudanças da reserva única dos P3 (7178406469, PR B). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
 - **Conjunto de gates:** documentado no §5.1 e fixado em teste, com `ACQUISITION_PATH`.
 - **CLI:** em HOLD, `--format lock-json` e `--format provenance-json` também imprimem só a elegibilidade e saem com 1. Nenhum formato imprime receita, lock ou proveniência de uma liberação em HOLD.
+
+Mudanças da reserva do produtor (7270287992). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
+- **`PINS`.** O comentário não afirma mais a data "2026-11-10" nem "security release". Esse texto era fixo e falso para qualquer versão que não a 24.22.3, e nenhuma entrada do gerador prova data nem rótulo de segurança. As linhas de dados não mudam. O `PINS` histórico da 24.22.3 difere do gerado só nas duas primeiras linhas de comentário, como o da 22.23.5 já diferia.
+- **`--acquisitions FILE`.** Recebe uma lista JSON de registros (`requested_url`, `observed_urls`, `received_sha256`, `collector`), conferidos de novo pelo passo 10 contra os digests verificados e a política de URLs.
+  - Com os registros de todos os URLs de artefato (manifesto, assinatura e tarballs), `ACQUISITION_PATH` vale `RECORDED_BY_COLLECTOR`.
+  - Com um registro parcial ou sem a opção, vale `NOT_OBSERVED`.
+  - Um arquivo que não é lista dá `MALFORMED_INPUT`, e um campo desconhecido dá `UNKNOWN_FIELD`.
+  - No caminho mecânico, o contrato segue `NOT_OBSERVED` até o consumidor do #273 aceitar `RECORDED_BY_COLLECTOR` (condição de integração da reserva).
+- **`crypto.verify_manifest_signature(latest=True)`.** Roda o `verify-release.sh` do commit de confiança no próprio modo `--latest`, sem `PINS`, para o produtor descobrir o signatário entre as chaves fixadas. O caminho do gerador não muda.
 - **Bit de execução:** o modo de cada script do diretório da release (`100755` ou `100644`), lido do commit de confiança, é comparado com o candidato. Num script auxiliar ou no README, a diferença é `STRUCTURAL_CHANGE_REVIEW_REQUIRED` (HOLD). No `verify-release.sh`, é `TRUST_ANCHOR_CHANGED_BY_CANDIDATE` (REFUSED).
 - **Código em execução:** além do `.py` e do `__pycache__`, entra todo arquivo do pacote com sufixo que o interpretador carrega: `.pyc` fora do `__pycache__` e módulos de extensão (`.so`, `.abi3.so`, `.pyd`), que o import prefere a um `.py` de mesmo nome. Um a mais ou diferente do commit de confiança dá `GENERATOR_CODE_NOT_FROM_TRUST` (HOLD).
