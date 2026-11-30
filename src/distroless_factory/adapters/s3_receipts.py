@@ -130,6 +130,7 @@ class _Call:
     accepted: bool | None = False
     version_id: str | None = None
     precondition_error: StorageError | None = None
+    sealed: dict | None = None
 
     def fail(self, error_type: type[PortError], operation: str, key: str,
              condition: str, cause: Exception | None = None) -> None:
@@ -201,6 +202,8 @@ class _Call:
         grouped = {}
         for version in self.enumerate(prefix):
             grouped.setdefault(version.key, []).append(version)
+        if self.sealed and self.sealed.keys() - grouped.keys():
+            self.fail(RecordIntegrityError, 'list_versions', prefix, 'sealed HOM record is missing')
         result = []
         for key in sorted(grouped):
             try:
@@ -213,6 +216,8 @@ class _Call:
                     or versions[0].version_id == 'null':
                 self.fail(RecordIntegrityError, 'list_versions', key,
                           'history requires one non-null object version and no delete marker')
+            if self.sealed and key in self.sealed and self.sealed[key][0] != versions[0].version_id:
+                self.fail(RecordIntegrityError, 'list_versions', key, 'sealed HOM version differs')
             result.append(versions[0])
         return tuple(result)
 
@@ -223,6 +228,8 @@ class _Call:
             self.remote_error('get_version', version.key, error)
         if not isinstance(body, bytes):
             self.fail(Indeterminate, 'get_version', version.key, 'body is not bytes')
+        if self.sealed and version.key in self.sealed and sha256(body).hexdigest() != self.sealed[version.key][1]:
+            self.fail(RecordIntegrityError, 'get_version', version.key, 'sealed HOM content differs')
         decoder = decode_receipt if version.key.split('/')[2] == 'receipts' else decode_evidence
         try:
             record = decoder(body)
@@ -274,9 +281,16 @@ class _Call:
 class S3TerminalReceipts:
     """TerminalReceipts over an injected ReceiptTransport (G2 §8.1)."""
 
-    def __init__(self, transport: ReceiptTransport, *, hom_expiration=None) -> None:
+    def __init__(self, transport: ReceiptTransport, *, hom_expiration=None, hom_sealed=None) -> None:
+        if hom_expiration is not None and hom_sealed is not None:
+            raise ValueError('HOM history must use one retention authority')
+        self._hom_sealed = hom_sealed
         self._transport = transport
         self._hom_expiration = hom_expiration
+
+    def _call(self, method, environment, prefix):
+        sealed = self._hom_sealed(prefix) if environment is Environment.HOM and self._hom_sealed else None
+        return _Call(method, self._transport, sealed=sealed)
 
     def _expiration(self, environment, prefix):
         if environment is Environment.HOM and self._hom_expiration is not None:
@@ -337,18 +351,18 @@ class S3TerminalReceipts:
         key = _record_key(receipt)
         if key in self._expiration(receipt.environment, key):
             raise RecordConflict('HOM operation already used by an expired receipt')
-        return _Call('create', self._transport).create(key, body)
+        return self._call('create', receipt.environment, key).create(key, body)
 
     def read(self, environment: Environment, unit: UnitId,
              op_id: OperationId) -> TerminalReceipt | None:
         key = _receipt_key(environment, unit, op_id)
-        call = _Call('read', self._transport)
+        call = self._call('read', environment, key)
         receipts = self._receipts(call, key, self._expiration(environment, key))
         return receipts[0] if receipts else None
 
     def history(self, environment: Environment, unit: UnitId) -> tuple[TerminalReceipt, ...]:
         prefix = _unit_prefix(environment, unit, 'receipts')
-        call = _Call('history', self._transport)
+        call = self._call('history', environment, prefix)
         return self._receipts(call, prefix, self._expiration(environment, prefix))
 
     def record(self, evidence: DerivedEvidence) -> CreateOutcome:
@@ -356,12 +370,12 @@ class S3TerminalReceipts:
         key = _record_key(evidence)
         if key in self._expiration(evidence.environment, key):
             raise RecordConflict('HOM operation already used by expired evidence')
-        return _Call('record', self._transport).create(key, body)
+        return self._call('record', evidence.environment, key).create(key, body)
 
     def evidence(self, environment: Environment, unit: UnitId,
                  op_id: OperationId) -> tuple[DerivedEvidence, ...]:
         prefix = _evidence_prefix(environment, unit, op_id)
-        call = _Call('evidence', self._transport)
+        call = self._call('evidence', environment, prefix)
         records = [call.read_version(version)[0] for version in call.inspect(prefix)]
         order = {kind: index for index, kind in enumerate(EvidenceKind)}
         return tuple(sorted(records, key=lambda record: order[record.kind]))

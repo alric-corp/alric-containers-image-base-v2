@@ -32,7 +32,7 @@ from distroless_factory.lifecycle.model import Environment, Operation, TerminalS
 from approval_runs import corroborate
 from oci import ClosureReader, publish
 from retention import RetentionLedger, assert_kept, tag_manifest
-from storage import Journal, canonical, foundation_preflight
+from storage import Journal, RecoveryWrites, canonical, foundation_preflight
 
 DEV, HOM = Environment.DEV, Environment.HOM
 
@@ -86,11 +86,15 @@ def approval_composition(invocation, *, endpoints):
 
 
 class Endpoint:
-    def __init__(self, config, release_artifacts):
+    def __init__(self, config, release_artifacts, *, recovery_authorized=None):
         from distroless_factory.drivers import ecr, s3
         self.config = config
         self.drivers = pipeline_drivers()
         self.session = self.drivers.open_session(config.profile, config.region)
+        self.recovery_writes = None
+        if recovery_authorized is not None:
+            require(config.environment is HOM and callable(recovery_authorized), 'invalid recovery write guard')
+            self.recovery_writes = RecoveryWrites(self.session, recovery_authorized)
         ident = composition.judge_identity(self.drivers.caller_identity(self.session, config.region), config)
         require(ident.result is composition.PreflightResult.MATCH, 'STS account or assumed role differs')
         self.s3 = s3.new_s3_client(self.session, config.region)
@@ -99,7 +103,12 @@ class Endpoint:
         self.records = PromotionRecords(self.transport, config.environment)
         self.artifacts = tuple(release_artifacts)
         registry = registry_backend(self.drivers, self.session, config, self.artifacts).port
-        self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport), registry)
+        sealed = None
+        if config.environment is HOM:
+            ledger = RetentionLedger(self.transport)
+            sealed = lambda prefix: ledger.load().sealed(prefix)
+        self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport, hom_sealed=sealed),
+                                registry)
 
     def check_repositories(self, artifacts):
         checked = self.view.registry.check_destination(self.config.environment, artifacts)
@@ -314,7 +323,11 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
     artifacts = tuple(image.artifact for image in release.images)
     scope_artifacts = tuple(getattr(reader, 'artifacts', ()) or artifacts)
     foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
-    journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account)
+    send_guard = getattr(writer, 'recovery_writes', None)
+    require(isinstance(send_guard, RecoveryWrites),
+            'HOM recovery requires a writer guarded at the AWS send boundary')
+    journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account,
+                      recovery_writes=send_guard)
     write_ledger = RetentionLedger(writer.transport, before_write=check_window)
     read_ledger = RetentionLedger(reader.transport)
     op = str(operation.op_id)
