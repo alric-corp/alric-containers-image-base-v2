@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -35,6 +36,8 @@ import tempfile
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.parse
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -383,49 +386,73 @@ class ProducerCase(unittest.TestCase):
         return code, doc
 
     def fake_network(self, bodies_by_url: dict[str, bytes], *, fail: set[str] = frozenset(),
-                     redirect: dict[str, list[str]] | None = None):
-        """(requests, patch): the patch replaces fetch._build, the collector's opener, by a fake one (no network);
-        the real collector and the producer's redirect handler run. ``redirect`` maps a requested URL to the full
-        targets it is redirected to, in order, each passed to the handler as urllib would. Each request records
-        its URL, its method and the allowed hosts at that instant."""
+                     redirect: dict[str, list[str]] | None = None,
+                     responses: dict[str, list[tuple[int, list[str]]]] | None = None):
+        """(requests, patch): the patch replaces only the HTTPS transport (urllib.request.HTTPSHandler, which
+        fetch._build installs) by canned responses, with no network. The rest is real: fetch._build's opener,
+        urllib's error processor and redirect entry points (http_error_30x, which parse, recompose and join the
+        Location header before redirect_request), the producer's handler and the collector.
+
+        ``redirect`` maps a requested URL to the targets it is sent to in order, each as one 302 with one
+        Location; ``responses`` gives, per URL, the 3xx answers of its successive visits as (code, Location
+        values). A visit with nothing left is a 200 with the URL's body. Each request records its URL, its method
+        and the allowed hosts at that instant."""
         requests: list[tuple[str, str, frozenset]] = []
+        pending: dict[str, list[tuple[int, list[str]]]] = {}
+        for start, hops in (redirect or {}).items():
+            chain = [start] + list(hops)
+            for here, target in zip(chain, chain[1:]):
+                pending.setdefault(here, []).append((302, [target]))
+        for url, answers in (responses or {}).items():
+            pending.setdefault(url, []).extend(answers)
 
-        class Response:
-            def __init__(self, url: str, body: bytes) -> None:
-                self.url, self.body, self.status = url, body, 200
-                self.headers = {"content-type": "application/octet-stream", "content-length": str(len(body))}
+        class Served:
+            """What urllib's processors and the collector read from an http.client.HTTPResponse."""
 
-            def read(self, size: int = -1) -> bytes:
-                return self.body if size < 0 else self.body[:size]
+            def __init__(self, url: str, code: int, reason: str, locations=(), body: bytes = b"") -> None:
+                self.url, self.code, self.status, self.msg, self.reason = url, code, code, reason, reason
+                self.headers = http.client.HTTPMessage()
+                for location in locations:
+                    self.headers["Location"] = location
+                if code == 200:
+                    self.headers["Content-Type"] = "application/octet-stream"
+                    self.headers["Content-Length"] = str(len(body))
+                self._body = io.BytesIO(body)
+
+            def info(self):
+                return self.headers
 
             def geturl(self) -> str:
-                return self.url.split("#", 1)[0]  # urllib keeps the fragment out of the request URL
+                return self.url
+
+            def read(self, size: int = -1) -> bytes:
+                return self._body.read(size)
+
+            def close(self) -> None:
+                self._body.close()
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *exc) -> bool:
+                self.close()
                 return False
 
-        test = self
+        class Transport(urllib.request.BaseHandler):
+            def __init__(self, context=None) -> None:
+                self.context = context
 
-        def fake_build(redirects):
-            class Opener:
-                def open(self, request, timeout=None):
-                    url = request.full_url
-                    requests.append((url, request.get_method(), frozenset(fetch.ALLOWED_HOSTS)))
-                    if url in fail:
-                        error = urllib.error.HTTPError(url, 404, "Not Found", None, None)
-                        test.addCleanup(error.close)  # the collector keeps only its text; close its empty body
-                        raise error
-                    final = url
-                    for target in (redirect or {}).get(url, []):  # the handlers' checks, as urllib calls them
-                        redirects.redirect_request(request, None, 302, "Found", {}, target)
-                        final = target
-                    return Response(final, bodies_by_url[url])
-            return Opener()
+            def https_open(self, request):
+                url = request.full_url
+                requests.append((url, request.get_method(), frozenset(fetch.ALLOWED_HOSTS)))
+                if url in fail:
+                    return Served(url, 404, "Not Found")
+                if pending.get(url):
+                    code, locations = pending[url].pop(0)
+                    return Served(url, code, "Found", locations)
+                return Served(url, 200, "OK", body=bodies_by_url.get(url, b"served elsewhere\n"))
 
-        return requests, mock.patch.object(fetch, "_build", fake_build)
+        return requests, mock.patch.object(urllib.request, "HTTPSHandler", Transport)
 
     def served(self) -> dict[str, bytes]:
         return {url: self.bodies[label] for label, (_, url) in URLS.items()}
@@ -790,30 +817,98 @@ class OfflineCaptureTests(ProducerCase):
         self.assertEqual(capture.bodies, self.bodies)
         self.assertEqual(capture.hops, {label: [url] for label, (_, url) in URLS.items()})
 
-    def test_adquirir_checks_every_full_redirect_target_before_the_collector_strips_it(self) -> None:
-        # The collector keeps only the public form of a URL (no query, no fragment) in coleta.json; the producer's
-        # handler checks the full target first, so a target the generator would refuse is never followed.
+    def test_adquirir_checks_the_location_header_as_sent_and_records_no_part_of_a_refused_url(self) -> None:
+        # urllib's http_error_302 parses, recomposes, quotes and joins Location before redirect_request: an empty
+        # "?" or "#" disappears there. The producer checks the header as the server sent it, and a refusal names the
+        # label, the hop and a reason only, so a signed query or credentials reach neither coleta.json nor stdout.
         arm = URLS["tarball-arm64"][1]
-        for name, target, reason in (
-                ("a query", arm + "?X-Amz-Signature=1", "must not contain query string or fragment"),
-                ("a fragment", arm + "#part", "must not contain query string or fragment"),
-                ("an empty query", arm + "?", "must not contain query string or fragment"),
-                ("outside the release prefix", "https://nodejs.org/download/release/v24.99.1/" + TARBALL["arm64"],
-                 "leaves the authorized /dist/v prefix"),
-                ("a traversal", "https://nodejs.org/dist/v24.99.1/../v24.99.0/" + TARBALL["arm64"],
-                 "forbidden path traversal")):
+        self.assertEqual(urllib.parse.urlunparse(urllib.parse.urlparse(arm + "?")), arm)  # what urllib would pass on
+        self.assertEqual(urllib.parse.urlunparse(urllib.parse.urlparse(arm + "#")), arm)
+        secret = "S3CR3T-SIGNATURE-VALUE"
+        cases = [  # (name, 3xx answers of the canonical URL, reason, secrets that must appear nowhere)
+            ("a signed query", [(302, [arm + f"?X-Amz-Signature={secret}"])], "query-or-fragment", [secret, "X-Amz"]),
+            ("a signed query of two parameters", [(302, [arm + f"?X-Amz-Signature={secret}&X-Amz-Credential=AKIAEXAMPLEKEY"])],
+             "unsafe-characters", [secret, "AKIAEXAMPLEKEY", "X-Amz"]),  # "&" is one of the generator's unsafe characters
+            ("a fragment", [(302, [arm + f"#{secret}"])], "query-or-fragment", [secret]),
+            ("an empty query", [(302, [arm + "?"])], "query-or-fragment", []),
+            ("an empty fragment", [(302, [arm + "#"])], "query-or-fragment", []),
+            ("credentials", [(302, [arm.replace("https://", f"https://user:{secret}@")])], "credentials-or-port",
+             [secret, "user:"]),
+            ("another port", [(302, [arm.replace("nodejs.org", "nodejs.org:8443")])], "credentials-or-port", []),
+            ("another host", [(302, [f"https://{secret.lower()}.example/dist/v24.99.1/" + TARBALL["arm64"]])], "host",
+             [secret.lower()]),
+            ("http", [(302, [arm.replace("https://", "http://")])], "scheme", []),
+            ("a relative Location", [(302, ["/dist/v24.99.1/mirror/" + TARBALL["arm64"]])], "scheme", []),
+            ("outside the release prefix", [(302, ["https://nodejs.org/download/release/v24.99.1/" + TARBALL["arm64"]])],
+             "path-prefix", []),
+            ("a traversal", [(302, ["https://nodejs.org/dist/v24.99.1/../v24.99.0/" + TARBALL["arm64"]])],
+             "path-traversal", []),
+            ("two Location headers", [(302, [ARM64_HOP, arm])], "location-header", []),
+            ("no Location header", [(302, [])], "location-header", []),
+            ("301 with a query", [(301, [arm + f"?{secret}"])], "query-or-fragment", [secret]),
+            ("303 with a query", [(303, [arm + f"?{secret}"])], "query-or-fragment", [secret]),
+            ("307 with a query", [(307, [arm + f"?{secret}"])], "query-or-fragment", [secret]),
+            ("308 with a query", [(308, [arm + f"?{secret}"])], "query-or-fragment", [secret]),
+            ("the second hop", [(302, [ARM64_HOP])], "query-or-fragment", [secret]),
+        ]
+        for name, answers, reason, secrets in cases:
             with self.subTest(name):
-                requests, patch = self.fake_network(self.served(), redirect={arm: [target]})
+                responses = {arm: answers}
+                hop = 1
+                if name == "the second hop":
+                    responses[ARM64_HOP] = [(302, [arm + f"?{secret}"])]
+                    hop = 2
+                requests, patch = self.fake_network(self.served(), responses=responses)
                 out = self.fresh("acquired")
                 with patch:
-                    result = self.adquirir(out)
-                self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-arm64 path capture: "
-                                                f"tarball-arm64.observed_urls[1]: hop '{target}' ")
-                self.assertIn(reason, result[1])
-                record = capture_record(json.loads((out / "coleta.json").read_bytes()), "tarball-arm64")
-                self.assertEqual((record["outcome"], record["redirects"]), ("host_not_allowed", []))
+                    code, line = self.adquirir(out)
+                self.assertEqual((code, line), (1, f"RESULT FAIL acquisition: tarball-arm64 path hop {hop} refused ({reason})"))
+                coleta = (out / "coleta.json").read_bytes()
+                for value in secrets:
+                    self.assertNotIn(value, line)
+                    self.assertNotIn(value.encode(), coleta)
+                record = capture_record(json.loads(coleta), "tarball-arm64")
+                self.assertEqual((record["outcome"], record["error"]),
+                                 ("host_not_allowed", f"HostNotAllowed: tarball-arm64 hop {hop} refused ({reason})"))
+                self.assertEqual(record["redirects"], [{"status": 302, "to": ARM64_HOP}] if hop == 2 else [])
                 self.assertFalse((out / "files" / "tarball-arm64").exists())
                 self.assert_fail_prefix(self.montar(out), "RESULT FAIL capture: tarball-arm64 was not an observed")
+
+    def test_the_text_urllib_passes_on_must_be_the_text_that_was_checked(self) -> None:
+        # A Location that urllib would change while quoting (a space, a non-ASCII byte) passes nowhere: either the
+        # generator's rule refuses the header, or the handler sees another text reach redirect_request.
+        arm = URLS["tarball-arm64"][1]
+        # The generator's hop rule admits both texts; urllib quotes them (%20, %F6), so they never reach the collector.
+        for name, location, reason in (("a space", ARM64_HOP.replace("mirror", "mir ror"), "normalized"),
+                                       ("a non-ASCII byte", ARM64_HOP.replace("mirror", "mirr\u00f6r"), "normalized")):
+            with self.subTest(name):
+                requests, patch = self.fake_network(self.served(), responses={arm: [(302, [location])]})
+                with patch:
+                    code, line = self.adquirir(self.fresh("acquired"))
+                self.assertEqual((code, line), (1, f"RESULT FAIL acquisition: tarball-arm64 path hop 1 refused ({reason})"))
+        with mock.patch.object(rel.ReleasePolicy, "hop_refusal", lambda *args: None):  # the header check alone off
+            requests, patch = self.fake_network(self.served(), responses={arm: [(302, [arm + "?"])]})
+            with patch:
+                self.assertEqual(self.adquirir(self.fresh("acquired")),
+                                 (1, "RESULT FAIL acquisition: tarball-arm64 path hop 1 refused (normalized)"))
+
+    def test_refusal_reasons_are_fixed_words(self) -> None:
+        secret = "S3CR3T"
+        for url, reason in (
+                (URLS["tarball-arm64"][1] + f"?sig={secret}", "query-or-fragment"),
+                (URLS["tarball-arm64"][1].replace("https://", f"https://u:{secret}@"), "credentials-or-port"),
+                (f"https://{secret}.example/dist/v24.99.1/x", "host"),
+                (f"ftp://nodejs.org/dist/v24.99.1/{secret}", "scheme"),
+                (f"https://nodejs.org/other/{secret}", "path-prefix"),
+                (f"https://nodejs.org/dist/v24.99.1/../{secret}", "path-traversal"),
+                (f"https://nodejs.org/dist/v24.99.1/{secret};x", "unsafe-characters"),
+                (f"https://[{secret}/dist/v24.99.1/x", "unparseable"),
+                # The URL is taken out of the message before matching: its own text never picks the reason.
+                ("https://nodejs.org/other/must not contain query string or fragment", "path-prefix")):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.policy.hop_refusal("tarball-arm64", url, 1), reason)
+        self.assertIsNone(self.policy.hop_refusal("tarball-arm64", ARM64_HOP, 1))
+        self.assertEqual(rel.refusal_reason("anything else"), "refused")
 
     def test_adquirir_refuses_a_path_that_does_not_end_on_the_canonical_url(self) -> None:
         arm = URLS["tarball-arm64"][1]
@@ -823,17 +918,22 @@ class OfflineCaptureTests(ProducerCase):
             result = self.adquirir(out)
         self.assert_fail(result, f"RESULT FAIL acquisition: tarball-arm64 path capture: tarball-arm64: final hop "
                                  f"'{ARM64_HOP}' differs from canonical URL '{arm}'")
-        self.assertEqual(len(requests), 5)
+        self.assertEqual([url for url, _, _ in requests][-2:], [arm, ARM64_HOP])
 
     def test_adquirir_keeps_an_admitted_redirect_as_montar_reads_it(self) -> None:
         arm = URLS["tarball-arm64"][1]
-        requests, patch = self.fake_network(self.served(), redirect={arm: ARM64_HOPS})
-        out = self.fresh("acquired")
-        with patch:
-            self.assertEqual(self.adquirir(out), (0, f"RESULT PASS captured into {out}"))
-        record = capture_record(json.loads((out / "coleta.json").read_bytes()), "tarball-arm64")
-        self.assertEqual(([hop["to"] for hop in record["redirects"]], record["final_url"]), (ARM64_HOPS, arm))
-        self.assertEqual(rel.Capture(out, self.policy).hops["tarball-arm64"], [arm] + ARM64_HOPS)
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                requests, patch = self.fake_network(self.served(), responses={arm: [(code, [ARM64_HOP])],
+                                                                             ARM64_HOP: [(code, [arm])]})
+                out = self.fresh("acquired")
+                with patch:
+                    self.assertEqual(self.adquirir(out), (0, f"RESULT PASS captured into {out}"))
+                self.assertEqual([url for url, _, _ in requests][-3:], [arm, ARM64_HOP, arm])
+                record = capture_record(json.loads((out / "coleta.json").read_bytes()), "tarball-arm64")
+                self.assertEqual((record["redirects"], record["final_url"]),
+                                 ([{"status": code, "to": ARM64_HOP}, {"status": code, "to": arm}], arm))
+                self.assertEqual(rel.Capture(out, self.policy).hops["tarball-arm64"], [arm] + ARM64_HOPS)
 
     def test_adquirir_fails_with_acquisition_when_a_get_fails(self) -> None:
         original = fetch.ALLOWED_HOSTS
@@ -853,10 +953,9 @@ class OfflineCaptureTests(ProducerCase):
         requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [evil]})
         with patch:
             result = self.adquirir(self.fresh("acquired"))
-        self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-amd64 path capture: "
-                                        f"tarball-amd64.observed_urls[1]: hop '{evil}' points to an "
-                                        "unauthorized destination")
+        self.assert_fail(result, "RESULT FAIL acquisition: tarball-amd64 path hop 1 refused (host)")
         # The collector's own host check still holds behind the producer's handler (defence in depth).
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [evil]})
         with mock.patch.object(rel.ReleasePolicy, "check_hop", lambda *args: None), patch:
             result = self.adquirir(self.fresh("acquired"))
         self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "
@@ -869,9 +968,8 @@ class OfflineCaptureTests(ProducerCase):
         requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [other]})
         with patch:
             result = self.adquirir(self.fresh("acquired"))
-        self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-amd64 path capture: "
-                                        f"tarball-amd64.observed_urls[1]: hop '{other}' points to an "
-                                        "unauthorized destination")
+        self.assert_fail(result, "RESULT FAIL acquisition: tarball-amd64 path hop 1 refused (host)")
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [other]})
         with mock.patch.object(rel.ReleasePolicy, "check_hop", lambda *args: None), patch:
             result = self.adquirir(self.fresh("acquired"))
         self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "

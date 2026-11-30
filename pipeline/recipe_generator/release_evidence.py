@@ -77,6 +77,30 @@ _MANIFEST_LINE_RE = re.compile(r"\A([0-9a-f]{64})  (\S+)\Z")
 OUTPUT_FILES = ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig")
 
 
+# Reasons a redirect target is refused for, matched on the generator's hop message with the URL taken out. Only the
+# reason is ever printed or recorded at acquisition: never any part of a refused URL (a signed query, credentials).
+_REFUSAL_REASONS = (
+    ("query string or fragment", "query-or-fragment"),
+    ("credentials or explicit port", "credentials-or-port"),
+    ("must use https scheme", "scheme"),
+    ("is not in authorized hosts", "host"),
+    ("invalid host authority", "host"),
+    ("path traversal or double slash", "path-traversal"),
+    ("leaves the authorized", "path-prefix"),
+    ("cannot be parsed", "unparseable"),
+    ("malformed or unsafe URL", "unsafe-characters"),
+)
+
+
+def refusal_reason(message: str) -> str:
+    """One reason of _REFUSAL_REASONS for a generator hop message whose URL was already taken out, else
+    "refused": a fixed word, whatever the message holds."""
+    for fragment, reason in _REFUSAL_REASONS:
+        if fragment in message:
+            return reason
+    return "refused"
+
+
 class ProducerError(Exception):
     """The capture, the trust or the material does not hold; code names the failing check."""
 
@@ -148,6 +172,14 @@ class ReleasePolicy:
         except RecipeGenerationError as exc:
             raise ProducerError("capture", exc.message) from exc
 
+    def hop_refusal(self, label: str, url, index: int) -> str | None:
+        """None when ``url`` is an authorized hop of ``label``, else the reason, with nothing of the URL."""
+        try:
+            self.check_hop(label, url, index)
+        except ProducerError as exc:
+            return refusal_reason(str(exc).replace(str(url), ""))
+        return None
+
     def check_observed(self, label: str, observed: list) -> None:
         """A whole observed path by the generator's rule (renderer.check_observed_path): every hop authorized
         and the last one the canonical URL. The producer never records a path the generator refuses."""
@@ -187,7 +219,7 @@ def adquirir(policy: ReleasePolicy, out: Path) -> None:
             current.update(label=label, handler=None)
             record, body = collector.get(label, kind, url)
             refused = getattr(current["handler"], "refused", None)
-            if refused:  # in full: the collector keeps only the first 300 characters of an error
+            if refused:  # label, hop and reason; the collector's record holds the same, nothing of the URL
                 failures.append(f"{label} path {refused}")
                 continue
             if body is None:
@@ -208,22 +240,43 @@ def adquirir(policy: ReleasePolicy, out: Path) -> None:
 
 
 class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
-    """The collector's redirect handler with the Node rule first: each target is checked in full, query and
-    fragment included, before the collector keeps only its public form (fetch.public_url) in coleta.json.
-    The collector stays the one of #215; this is the producer's own opener configuration."""
+    """The collector's redirect handler with the Node rule first. The collector stays the one of #215; this is
+    the producer's own opener configuration.
+
+    Each target is checked as the server sent it: the Location header, exactly one, before urllib parses,
+    recomposes, quotes and joins it (http_error_302, which can drop an empty "?" or "#"). urllib must then hand
+    redirect_request that same text, so the path the collector records is the one the server sent and the rule
+    passed. A refusal names the label, the hop and a fixed reason, never the URL: a signed query or credentials
+    of a refused target reach neither coleta.json nor stdout."""
 
     def __init__(self, inner, policy: ReleasePolicy, label: str, refusal) -> None:
         super().__init__()
         self.inner, self.policy, self.label, self.refusal = inner, policy, label, refusal
-        self.followed, self.refused = 0, None
+        self.followed, self.refused, self.sent = 0, None, None
+
+    def _refuse(self, fp, reason: str):
+        self.refused = f"hop {self.followed} refused ({reason})"
+        if fp is not None:
+            fp.close()
+        raise self.refusal(f"{self.label} {self.refused}")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        self.followed += 1
+        locations = headers.get_all("location") or []
+        if len(locations) != 1:
+            self._refuse(fp, "location-header")
+        reason = self.policy.hop_refusal(self.label, locations[0], self.followed)
+        if reason is not None:
+            self._refuse(fp, reason)
+        self.sent = locations[0]
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    # The base class binds these names to its own http_error_302; each must reach the override.
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self.followed += 1
-        try:
-            self.policy.check_hop(self.label, newurl, self.followed)
-        except ProducerError as exc:
-            self.refused = str(exc)
-            raise self.refusal(self.refused) from exc
+        if newurl != self.sent:  # urllib's parse, quote and join changed the text that was checked
+            self._refuse(fp, "normalized")
         return self.inner.redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -420,8 +473,9 @@ def verificar(capture_dir: Path, produced: Path, policy: ReleasePolicy, scope: s
     """Differences between PRODUCED and a new assembly of the same capture (empty: reproduced), and the assembly.
 
     scope "tudo": PRODUCED is an OUT of montar, compared file by file, nothing more and nothing less.
-    scope "release": PRODUCED is a unit's release directory (a candidate's pipeline/release/<unit>), read as data;
-    only v<version>/ is compared, and it must hold exactly PINS, SHASUMS256.txt and SHASUMS256.txt.sig."""
+    scope "release": PRODUCED is the root of a candidate checkout, read as data; only <release_dir>/v<version>/ of
+    the trusted registry is compared (candidate_release: every component from that root down, no link), and it
+    must hold exactly PINS, SHASUMS256.txt and SHASUMS256.txt.sig."""
     full = montar(capture_dir, None, policy)
     if scope == "release":
         expected = {rel: data for rel, data in full.items() if rel.startswith(f"v{policy.version}/")}

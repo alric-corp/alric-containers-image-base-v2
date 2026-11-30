@@ -58,7 +58,12 @@ O produtor não analisa OpenPGP.
 O produtor aplica a regra do passo 10 do gerador (`renderer.check_observed_path`): ela começa no URL pedido, cada salto é um URL `https` autorizado sob o prefixo, sem query, fragmento, porta ou credenciais, sem `..`, `%2e` ou `//`, e o último salto é o URL canônico pedido. O prefixo é `/dist/v` para os quatro artefatos. O índice, que não é artefato do gerador, só pode ficar no próprio caminho (`/dist/index.json`).
 
 Essa regra é aplicada em três pontos, para que o produtor nunca entregue um registro que o gerador recuse:
-1. **No `adquirir`, a cada redirecionamento,** sobre o destino completo. O coletor do #215 guarda no `coleta.json` só a forma pública do URL, sem query nem fragmento: a conferência vem antes, por um tratador de redirecionamento do próprio produtor, montado sobre o abridor do coletor. O coletor não muda, e o host continua conferido por ele também.
+1. **No `adquirir`, a cada redirecionamento, sobre o cabeçalho `Location` como o servidor mandou.**
+   - O `http_error_30x` do `urllib` analisa, recompõe, cita e junta o `Location` antes de chamar o `redirect_request`, e nessa passagem um `?` ou `#` vazio some. Por isso o tratador de redirecionamento do próprio produtor, montado sobre o abridor do coletor, confere o cabeçalho antes, para 301, 302, 303, 307 e 308.
+   - Exige exatamente um `Location`, absoluto.
+   - O texto que o `urllib` entrega depois tem de ser o mesmo que foi conferido (senão `normalized`). Assim, o percurso que o coletor grava é o que o servidor mandou.
+   - O coletor não muda, e o host continua conferido por ele também.
+   - **Uma recusa nunca leva o URL.** A linha do `RESULT` e o `error` do `coleta.json` dizem só o rótulo, o salto e um motivo fixo: `query-or-fragment`, `credentials-or-port`, `scheme`, `host`, `path-prefix`, `path-traversal`, `unsafe-characters`, `unparseable`, `location-header` ou `normalized`. Uma query assinada ou credenciais de um destino recusado não chegam à captura nem ao log.
 2. **No `adquirir`, depois de cada GET,** sobre o percurso inteiro registrado, antes de salvar a captura.
 3. **No `montar` e no `verificar`,** sobre o percurso lido do `coleta.json`.
 
@@ -80,7 +85,7 @@ Todas são determinísticas para uma captura e um commit de confiança.
 
 - `version`: a versão não é `x.y.z` canônico da linha maior da unidade.
 - `capture`: a captura nomeia outra unidade ou release; um rótulo falta ou sobra; um URL difere do da política; o percurso não cumpre a regra do §3.1 (a mensagem é a do gerador); o URL final não é o último salto; um corpo difere do SHA-256 do `coleta.json`; um arquivo é link ou está fora de `files/`.
-- `acquisition` (só no `adquirir`): um GET falhou, um destino de redirecionamento foi recusado pela regra do §3.1 (`<rótulo> path capture: …`) ou o percurso não terminou no URL canônico.
+- `acquisition` (só no `adquirir`): um GET falhou; um redirecionamento foi recusado pela regra do §3.1 (`<rótulo> path hop <n> refused (<motivo>)`, sem o URL); ou o percurso não terminou no URL canônico.
 - `produced` e `produced-missing` (só no `verificar`): a saída ou a candidata tem um link simbólico, uma entrada que não é arquivo regular, ou não tem a pasta da versão.
 - `index`: a versão não está no índice, ou está duas vezes.
 - `manifest`: linha malformada ou repetida.
