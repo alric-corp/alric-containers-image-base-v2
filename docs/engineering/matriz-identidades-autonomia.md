@@ -61,7 +61,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Aprovação HOM | HOM | molde `approve-policy-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: role HOM não provisionada; o plano está em `planned_needs` (H-1, H-2, H-3, H-5 mais a leitura de DEV) | não |
 | Promoção HOM | HOM | molde `promote-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: idem; plano com H-1 a H-6 e a leitura de DEV (o job de cópia lê DEV com a role DEV e escreve em HOM com a role HOM) | não |
 | Leitura independente | DEV | `independent-read-dev` | P-1, P-2, P-4a (leitura) | sim |
-| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 e P-2, só leitura, **mais `s3:GetLifecycleConfiguration` (API `GetBucketLifecycleConfiguration`), necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
+| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 (`s3:ListBucket` para `HeadBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy`), **mais `s3:GetLifecycleConfiguration` (API `GetBucketLifecycleConfiguration`), necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
 | RETRY e REMEDIATE | DEV | nenhum próprio; **carregada por `promote-dev`** (`carried_by`, V-11: as ações dela ficam dentro das de `promote_dev`); só o `--resume` roda no `promote-dev`; `reconcile --mode repair` é CLI sem workflow e roda os gates de destino (`GetBucketPolicy`) | P-1 (inclui `GetBucketPolicy`), P-2, P-3, P-4a | não |
 | Testes de conformidade (KI-08, KI-10, KI-11) | DEV | `ki08-…`, `ki10-…`, `ki11-…` | TS, TE | não |
 | `terraform plan` e `terraform apply` | DEV | nenhum | **fora da role** (ver §4, G-2) | plan sim, apply não |
