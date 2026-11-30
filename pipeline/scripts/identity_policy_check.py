@@ -284,7 +284,8 @@ def on_hidden_forms(text):
     if any(re.match(r'^\s*(?:-\s+)?\?(?:\s|$)', line) for line in block):
         found.append('a ? (complex) key in on')
     if any(re.search(r'"[^"\n]*\\[xuU]', line) for line in block):
-        found.append('an escape (\\x, \\u, \\U) inside quotes in on')
+        found.append('an escape (\\x, \\u, \\U) inside double quotes in on (refused even in an input value, because the line reader '
+                     'cannot tell a trigger from a value there: write the text with single quotes or move it out of the on block)')
     return found
 
 
@@ -549,7 +550,8 @@ def check_workflows(matrix, rules, workflow_texts):
             for form in on_hidden_forms(text):
                 findings.append(f'V-6 {name}: {form}: the line reader would not see a trigger there')
             if mentions_pull_request_target(text):
-                findings.append(f'V-6 {name}: the word pull_request_target appears outside a comment')
+                findings.append(f'V-6 {name}: the word pull_request_target appears outside a comment (in a trigger, a name or a '
+                                f'run line): rewrite the mention, or put the workflow in the exception map of the base')
         # The pin is checked for EVERY workflow the base names, whatever triggers the line reader saw.
         if name in allowed_target:
             digest = hashlib.sha256(text.encode('utf-8')).hexdigest()

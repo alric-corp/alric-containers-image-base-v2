@@ -168,21 +168,28 @@ jobs:
           # build backend) and installed with --no-index --no-deps. pip check proves the closure.
           # Not covered: the install still needs PyPI reachable; pip comes from setup-python.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
+          base="$RUNNER_TEMP/ki10"
+          # Only the protected hosted package is importable from the checkout.
+          mkdir "$base/modules"
+          ln -s "$GITHUB_WORKSPACE/hosted" "$base/modules/hosted"
           cd "$GITHUB_WORKSPACE"
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/build-tooling.txt
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps -r pipeline/requirements/aws-sdk.txt
-          python -m pip install --disable-pip-version-check --no-input \
+          python -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps --no-build-isolation .
-          python -m pip check
+          python -I -m pip check
 
       - name: Check the configuration and the catalog
         timeout-minutes: 5
         run: |
           # No client, no request: the usage rules of the harness and its self-check of the test images.
           base="$RUNNER_TEMP/ki10"
-          cd "$GITHUB_WORKSPACE" || exit 1
+          cd "$base/modules" || exit 1
           python -E -s -m hosted.ecr_conformance.run_conformance --check-config \
             --account "$(cat "$base/config/account")" --role-arn "$(cat "$base/config/role_arn")" \
             --session-name "$(cat "$base/config/session_name")" --region "$(cat "$base/config/region")" \
@@ -214,7 +221,7 @@ jobs:
           # trap on EXIT (a SIGKILL, the last stage of a cancellation, cannot run it).
           trap 'rm -f -- "$base/identity/oidc-token"' EXIT
           python3 -I "$GITHUB_WORKSPACE/hosted/ecr_conformance/oidc_token.py" "$base/identity/oidc-token"
-          cd "$GITHUB_WORKSPACE" || exit 1
+          cd "$base/modules" || exit 1
           rc=0
           env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 AWS_EC2_METADATA_DISABLED=true \
             AWS_CONFIG_FILE="$base/identity/aws-config" AWS_SHARED_CREDENTIALS_FILE="$base/identity/no-credentials" \
