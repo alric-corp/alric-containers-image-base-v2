@@ -93,7 +93,7 @@ class ReadBackTests(unittest.TestCase):
             self.assertEqual(report['images'], {image.artifact: image.digest for image in target.images})
             self.assertEqual(set(report['receipts']), {str(unit) for unit in target.units})
             wrong = Operation(op.op_id, op.environment, op.release, op.units, 'different reason')
-            with self.assertRaisesRegex(PromotionHold, 'reason differs'):
+            with self.assertRaisesRegex(PromotionHold, 'reason or baseline differs'):
                 read_back(endpoint, wrong, source, target, root / 'again', {})
             state = endpoint.view.states.read(Environment.HOM, target.images[0].artifact)
             endpoint.view.states.write(replace(state, watermark=None))

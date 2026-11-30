@@ -1,6 +1,5 @@
 """Run KI-28 inside the protected HOM workflow with a reviewed execution window."""
 import argparse
-from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -17,19 +16,17 @@ from distroless_factory import composition
 from distroless_factory.adapters.file_policies import FilePolicies
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.adapters.release_codec import decode_release
-from distroless_factory.adapters.state_codec import decode_state
 from distroless_factory.catalog.units import catalog_artifacts
 from distroless_factory.drivers.clock import SystemClock
 from distroless_factory.drivers.policy_files import PolicyDirectory
 from distroless_factory.lifecycle.hom_promotion import PromotionHold, require
 from distroless_factory.lifecycle.identity import OperationAction, OperationId, ReleaseId, ReleaseRef
 from distroless_factory.lifecycle.model import Environment, Operation
-from distroless_factory.lifecycle.rules import recovery_target, states_after_success
 
 from approval_runs import _get
 from retention import RetentionLedger
-from runtime import Endpoint, recover, recovery_admission
-from storage import canonical, foundation_preflight
+from runtime import Endpoint, confirmed_recovery, recover, recovery_admission
+from storage import foundation_preflight
 
 HOM = Environment.HOM
 WORKFLOW = '.github/workflows/recover-hom.yml'
@@ -81,21 +78,8 @@ def read_back(endpoint, operation, source, release, root, foundation):
     recovery_admission(snapshot, endpoint, release, source, root,
                        verify_marks=foundation.get('retention_profile') == 'D59-v1')
     endpoint.gates(release, root, op_id)
-    intent = snapshot.intents[str(op_id)]
-    require(intent['reason'] == operation.reason, 'post-recovery reason differs from the sealed intent')
-    baseline = {artifact: decode_state(canonical(value)) for artifact, value in intent['baseline'].items()}
-    require(baseline.keys() == {image.artifact for image in release.images},
-            'recovery baseline differs from the release')
-    hashes = {}
-    for observed in endpoint.view.observe(release, HOM):
-        receipt = endpoint.view.receipts.read(HOM, observed.unit, op_id)
-        require(receipt and recovery_target(release, observed.unit, HOM, (receipt,), op_id=op_id),
-                'recovery receipt differs from the release')
-        events = endpoint.view.receipts.evidence(HOM, observed.unit, op_id)
-        before = replace(observed, states=tuple(baseline[state.artifact] for state in observed.states))
-        expected = states_after_success(operation, release, before, receipt=receipt, evidence=tuple(events))
-        require(observed.states == expected, 'post-recovery state differs from the sealed baseline and receipt')
-        hashes[str(receipt.unit)] = hashlib.sha256(encode_receipt(receipt)).hexdigest()
+    receipts = confirmed_recovery(endpoint, operation, release, snapshot.intents[str(op_id)])
+    hashes = {str(receipt.unit): hashlib.sha256(encode_receipt(receipt)).hexdigest() for receipt in receipts}
     return {'result': 'RECOVERED', 'release': str(release.ref.release_id), 'source_op': str(source),
             'operation': str(op_id), 'receipts': hashes,
             'images': {image.artifact: image.digest for image in release.images}}
