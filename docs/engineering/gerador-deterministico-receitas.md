@@ -46,7 +46,7 @@ A unidade `nodejs22`, rota ativa, está registrada no `origins.json`:
 
 Para a 22.23.5, com a rota ativa, o gerador reproduz **byte a byte** `pipeline/melange/image-base-nodejs-22.yaml`, `pipeline/frameworks/nodejs22.yaml` e `nodejs22-dev.yaml` (`tests/contracts/test_recipe_generator_node22.py`).
 
-**Gerar não é autorizar (diretiva §5).** Na árvore real, a receita é gerada, mas o resultado é `HOLD D46_EVIDENCE_ABSENT` e o contrato não leva artefato, até existir evidência D46 aprovada da 22. A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
+**Gerar não é autorizar (diretiva §5).** Na árvore real, o contrato não leva artefato enquanto houver HOLD. Até a evidência D46 da 22.23.5 entrar (#293, algoritmo 3 no #295), o resultado era `HOLD D46_EVIDENCE_ABSENT`. Desde então é `HOLD CVE_REGRESSION_D46_HOLD`, porque a evidência aprovada lista regressões (§3.2). A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
 
 ---
 
@@ -138,7 +138,13 @@ flowchart TD
 
 ### 3.2 Estado atual da nodejs24
 
-Com o commit de confiança igual a esta árvore, a receita e o `PINS` são reproduzidos byte a byte (`48644910…`). O resultado é **HOLD `D46_EVIDENCE_ABSENT`**, porque não existe evidência D46 aprovada para a nodejs24 (`pipeline/release/nodejs24/coverage/non-regression.json`).
+Com o commit de confiança igual a esta árvore (lido na `develop` `fb719d4`, em 30/11), a nodejs24 24.22.3 e a nodejs22 22.23.5 ficam em **HOLD `CVE_REGRESSION_D46_HOLD`**, e o contrato não leva artefato.
+- A evidência D46 aprovada (#271 e #293, algoritmo 3 no #295, em `pipeline/release/<unidade>/coverage/non-regression.json`) lista regressões.
+- Os gates verificáveis passam: assinatura, checksums, `PINS`, evidência D41, templates, arquiteturas, dependências, URLs de origem e árvore candidata.
+- `ACQUISITION_PATH` fica `NOT_OBSERVED` sem `--acquisitions`.
+- Antes dessa evidência, o resultado era `HOLD D46_EVIDENCE_ABSENT`.
+
+A receita aprovada é reproduzida byte a byte (`48644910…`) pelos testes de equivalência, com uma evidência D46 só de teste no commit de confiança. Do `PINS` gerado, as linhas normativas são iguais às do `PINS` oficial; o comentário mudou no #308 (§3.3).
 
 Para chegar a `ELIGIBLE`, a evidência entra por PR revisado, no esquema 2 abaixo, e só depois passa a valer como commit de confiança. O recálculo e a verificação dela são da reserva própria da evidência D46 (#255, 7123193620, §4 e §6):
 
@@ -172,8 +178,8 @@ O mesmo vale para a avaliação D41 de uma versão nova: os sujeitos mudam, ent�
 - A verificação de expiração e revogação usa o instante em que o verificador roda e o que os `.asc` fixados contêm. Uma revogação publicada depois não chega sozinha.
 - O GnuPG (2.2 e 2.4) aceita a variante S+L de uma assinatura Ed25519 (maleabilidade). Ela assina os mesmos bytes do manifesto com a mesma chave. O SHA-256 da assinatura fica fora do lock: na proveniência ele é só o recibo dos bytes recebidos (`signature_receipt_sha256`), nunca a identidade da release.
 - O gerador comprova de qual commit veio a confiança, mas não sabe se esse commit é protegido. O contrato diz isso em `trust_binding: CALLER_ASSERTED`; o vínculo é do consumidor (seção 5.2).
-- A primeira adoção não passa pelo caminho mecânico: a `develop` ainda não tem o `origins.json` do gerador. O registro entra pela integração revisada do #257, e só depois um commit da `develop` serve como raiz.
-- O cabeçalho de comentário do `PINS` gerado fixa a data e o tipo da v24.22.3 (`format_pins_text`). As linhas normativas (`version`, `signer`, `tarball`, `binary`) não dependem disso.
+- A primeira adoção não passou pelo caminho mecânico: o registro (`origins.json`) entrou pela integração revisada do #257, e só depois um commit da `develop` passou a servir como raiz.
+- O cabeçalho de comentário do `PINS` gerado (`format_pins_text`) nomeia a versão, a unidade e a pasta oficial, sem data nem rótulo de segurança: nenhuma entrada do gerador prova esses dados (#308). Por isso o `PINS` histórico da 24.22.3, escrito à mão, difere do gerado em duas linhas de comentário. As linhas normativas (`version`, `signer`, `tarball`, `binary`) são iguais.
 
 ---
 
