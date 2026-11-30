@@ -142,7 +142,7 @@ def _historical_candidate(service, row):
 def _load(service, current):
     if current is not None:
         return _snapshot(service, _get(service, f'artifacts/{current[0]}'), current)
-    page, total, rejected = 1, None, None
+    page, total = 1, None
     while service.reader.limit - service.reader.made >= RESERVE:
         body = _get(service, 'artifacts', name=ARTIFACT, page=page, per_page=PAGE)
         count, rows = body.get('total_count'), body.get('artifacts')
@@ -153,16 +153,15 @@ def _load(service, current):
             _require(service.reader.limit - service.reader.made >= RESERVE, 'checkpoint discovery reached the read allowance')
             try:
                 document = _historical_candidate(service, row)
-            except Exception as error:
+            except Exception:
                 # The runner's ZIP and job readers also raise Hold on incomplete evidence.
                 # No field of a rejected generation, including its cursor, can advance the ledger.
-                rejected = error
                 continue
             if document is not None:
                 return document
         if page * PAGE >= total:
-            if rejected is not None:
-                raise HistoryError('no authenticated predecessor in checkpoint discovery') from rejected
+            # With no authenticated generation the only available starting point is the original
+            # floor. Both streams still have to prove every new row; a backlog yields a partial.
             return _new(service)
         page += 1
     raise HistoryError('checkpoint discovery reached the read allowance')
@@ -257,6 +256,50 @@ def _sender_keys(service, run, keys):
     return result
 
 
+def _unrelated_title(title, failed):
+    prefix = 'mechanical update open '
+    if not title.startswith(prefix) or not title.isprintable() or title.endswith(('...', '…')):
+        return False
+    fields = title[len(prefix):].split(' ')
+    # The shortest canonical arguments are one unit character, a space, and the 64-hex key.
+    # A short, rendered nonhex final field rules out any canonical key or its visible prefix.
+    # Multiple words need a terminal failure because their field boundary is ambiguous in flight.
+    return (len(title[len(prefix):].encode('utf-8')) < 66 and len(fields) >= 2 and all(fields)
+            and (len(fields) == 2 or failed) and not re.fullmatch('[0-9a-f]+', fields[-1]))
+
+
+def _refused_before_open(service, run):
+    # A later failure cannot exonerate a previous attempt. This exceptional read applies only
+    # when the producer rejected the inputs in the sole attempt and the opener explicitly skipped.
+    if run['run_attempt'] != 1 or (run['status'], run['conclusion']) != ('completed', 'failure'):
+        return False
+    try:
+        jobs = service.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+    except Exception as error:
+        raise HistoryError(f"cannot read the refusal of consumer {run['id']}") from error
+    names = [job.get('name') for job in jobs]
+    if len(names) != 2 or 'Produce' not in names or 'Open' not in names:
+        return False
+    for job in jobs:
+        if not _number(job.get('run_id')) or not _number(job.get('run_attempt')) or (
+                job['run_id'], job['run_attempt'], job.get('head_sha'), job.get('status')) != (
+                run['id'], 1, run['head_sha'], 'completed'):
+            return False
+    produce = next(job for job in jobs if job['name'] == 'Produce')
+    opener = next(job for job in jobs if job['name'] == 'Open')
+    if produce.get('conclusion') != 'failure' or opener.get('conclusion') != 'skipped':
+        return False
+    skipped = opener.get('steps')
+    if skipped is not None and (not isinstance(skipped, list) or any(not isinstance(s, dict) or
+            (s.get('status'), s.get('conclusion')) != ('completed', 'skipped') for s in skipped)):
+        return False
+    steps = produce.get('steps')
+    if not isinstance(steps, list):
+        return False
+    gate = [s for s in steps if isinstance(s, dict) and s.get('name') == 'Check dispatch origin and the identities']
+    return len(gate) == 1 and (gate[0].get('status'), gate[0].get('conclusion')) == ('completed', 'failure')
+
+
 def _scan(service, view, workflow, keys):
     span = view.document['streams'][workflow]
     tail = Tail(service, workflow, span)
@@ -276,14 +319,13 @@ def _scan(service, view, workflow, keys):
                     children.sort()
             else:
                 title = run['display_title']
-                # The protected run-name renders the key last. A terminal failed request with
-                # an explicitly rendered multi-word input and no 64-hex token anywhere cannot
-                # identify any canonical request. A provisional or ambiguous title stays open.
-                failed_request = (stable and run['conclusion'] == 'failure' and
-                                  re.fullmatch(r'mechanical update open [A-Za-z0-9_-]+(?: [A-Za-z0-9_-]+){2,}', title)
-                                  and not re.search(r'[0-9a-fA-F]{64}', title))
-                _require(re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', title) or failed_request,
-                         f'consumer {identifier} has no identifiable key or final request title')
+                failed = stable and run['conclusion'] == 'failure'
+                if not _unrelated_title(title, failed):
+                    _require(not re.search(r'[0-9a-fA-F]{64}', title) and _refused_before_open(service, run),
+                             f'consumer {identifier} has no identifiable key or proven pre-open refusal')
+                    # The jobs prove this attempt only. Keep a non-final title in the live tail:
+                    # a later rerun can reach a different result and must be observed again.
+                    stable = False
         if workflow == SCHEDULE and eligible and run['event'] == 'schedule':
             own = identifier == service.run
             stable = not own and (run['status'] == 'completed' or run['run_attempt'] > 1)

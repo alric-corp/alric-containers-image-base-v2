@@ -352,9 +352,53 @@ class PinHistoryTests(unittest.TestCase):
             gh.save(service, view.document)
             gh.run(history.SCHEDULE, number)
 
+    def test_rejected_only_generation_rebuilds_from_the_floor_in_two_fresh_crons(self):
+        gh = self.github
+        first = gh.current(19, keys=[OLD_KEY])
+        rejected = history.advance(first).document
+        rejected['senders'] = {'100018': [NEW_KEY]}  # data from the cancelled upload has no authority
+        gh.save(first, rejected)
+        gh.steps[first.run][-1]['conclusion'] = 'cancelled'
+        gh.run(history.SCHEDULE, 19)
+        for number in (20, 21):
+            view = history.advance(gh.current(number, keys=[OLD_KEY]))
+            self.assertTrue(view.complete, view.reason)
+            self.assertTrue(view.prior(OLD_KEY))
+            self.assertFalse(view.prior(NEW_KEY))
+            gh.run(history.SCHEDULE, number)
+        self.assertEqual(gh.posts, [])
+
+    def test_rebuild_after_first_cancelled_upload_keeps_a_partial_prefix_and_refuses_a_missing_run(self):
+        gh = self.github
+        first = gh.current(19, keys=[OLD_KEY])
+        gh.save(first, history.advance(first).document)
+        gh.steps[first.run][-1]['conclusion'] = 'cancelled'
+        gh.run(history.SCHEDULE, 19)
+        for number in range(20, 70):
+            gh.run(history.SCHEDULE, number)
+        fresh = gh.current(70, limit=32)
+        partial = history.advance(fresh)
+        self.assertFalse(partial.complete)
+        self.assertTrue(partial.prior(OLD_KEY))
+        cursor = partial.document['streams'][history.SCHEDULE]['cursor']
+        self.assertGreater(cursor, 18)
+        self.assertLess(cursor, 69)
+        gh.save(fresh, partial.document)
+        gh.run(history.SCHEDULE, 70)
+        healed = history.advance(gh.current(71))
+        self.assertTrue(healed.complete, healed.reason)
+        del gh.runs[history.SCHEDULE][cursor + 1]
+        gap = history.advance(gh.current(72))
+        self.assertFalse(gap.complete)
+        self.assertEqual(gh.posts, [])
+
     def test_terminal_failed_rendered_title_with_no_canonical_key_is_unrelated_but_ambiguity_holds(self):
         for title, status, conclusion, expected in (
                 ('mechanical update open node js99 wrong-key', 'completed', 'failure', True),
+                ('mechanical update open Node.js 22 wrong-key', 'completed', 'failure', True),
+                ('mechanical update open Nødé@22 (x) wrong:key!', 'completed', 'failure', True),
+                ('mechanical update open Node.js 22 wrong…', 'completed', 'failure', False),
+                ('mechanical update open nodejs22 ' + '3' * 63, 'completed', 'failure', False),
                 ('mechanical update open node js99 wrong-key', 'in_progress', None, False),
                 ('mechanical update open node js99 ' + OLD_KEY + ' wrong-key', 'completed', 'failure', False),
                 ('mechanical-update-open.yml', 'completed', 'failure', False)):
@@ -366,6 +410,51 @@ class PinHistoryTests(unittest.TestCase):
                 self.assertEqual(view.complete, expected)
                 self.assertEqual(view.children('nodejs22', NEW_KEY), [])
                 self.assertEqual(view.document['streams'][history.CONSUMER]['cursor'], int(expected))
+
+    def test_unclear_title_requires_exact_terminal_attempt_with_input_gate_failure_and_explicit_opener_skip(self):
+        for defect in ('none', 'wrong SHA', 'wrong run', 'rerun', 'wrong attempt', 'gate succeeded',
+                       'open ran', 'open step ran', 'missing job', 'canonical key visible'):
+            with self.subTest(defect=defect):
+                gh = GitHub()
+                title = 'mechanical update open node js99 ' + OLD_KEY + ' …' if defect == 'canonical key visible' else 'workflow name'
+                child = gh.run(history.CONSUMER, 1, title=title, attempt=2 if defect == 'rerun' else 1)
+                gh.runs[history.CONSUMER][1]['conclusion'] = 'failure'
+                job = dict(run_id=child, run_attempt=1, head_sha=SHA, status='completed')
+                gate = dict(name='Check dispatch origin and the identities', status='completed', conclusion='failure')
+                produce = dict(job, id=71, name='Produce', conclusion='failure', steps=[gate])
+                opener = dict(job, id=72, name='Open', conclusion='skipped')
+                jobs = [produce, opener]
+                if defect == 'wrong SHA':
+                    produce['head_sha'] = '0' * 40
+                elif defect == 'wrong run':
+                    opener['run_id'] = child + 1
+                elif defect == 'wrong attempt':
+                    opener['run_attempt'] = 2
+                elif defect == 'gate succeeded':
+                    gate['conclusion'] = 'success'
+                elif defect == 'open ran':
+                    opener['conclusion'] = 'failure'
+                elif defect == 'open step ran':
+                    opener['steps'] = [dict(name='Open the pull request of the package', status='completed', conclusion='success')]
+                elif defect == 'missing job':
+                    jobs.pop()
+                read = gh.get
+                def observed(path, query):
+                    if path.endswith(f'/runs/{child}/attempts/1/jobs'):
+                        return 200, {'total_count': len(jobs), 'jobs': jobs}
+                    return read(path, query)
+                gh.get = observed
+                service = gh.current(19)
+                result = history.advance(service)
+                self.assertEqual(result.complete, defect == 'none')
+                self.assertEqual(result.document['streams'][history.CONSUMER]['cursor'], 0)
+                if defect == 'none':
+                    # The failed first attempt is no permanent exemption for a later rerun.
+                    gh.save(service, result.document)
+                    gh.run(history.SCHEDULE, 19)
+                    gh.runs[history.CONSUMER][1].update(run_attempt=2, status='in_progress', conclusion=None)
+                    self.assertFalse(history.advance(gh.current(20)).complete)
+                self.assertEqual(gh.posts, [])
 
     def test_byte_mismatch_jobs_repository_and_charged_count_cannot_authorize(self):
         for corruption in ('bytes', 'jobs', 'repository', 'reads', 'sha'):
