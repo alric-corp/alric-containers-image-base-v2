@@ -28,7 +28,7 @@ run "hom_resources_match_the_catalog" {
 
   assert {
     condition = (
-      length(module.image_base_repository) == 18 &&
+      length(module.image_base_repository) == 24 &&
       toset(keys(module.image_base_repository)) == toset(local.artifacts)
     )
     error_message = "HOM has one image-base repository per catalog artifact."
@@ -144,7 +144,7 @@ run "hom_resources_match_the_catalog" {
 
   assert {
     condition = (
-      length(output.repositories.image_base) == 18 &&
+      length(output.repositories.image_base) == 24 &&
       output.repositories.image_base["go1-25"] == "image-base-go1-25" &&
       output.repositories.conformance == "distroless-v2-conformance"
     )
@@ -159,7 +159,7 @@ run "hom_resources_match_the_catalog" {
       output.repository_prefix == "image-base-" &&
       output.lock_key == "v2/HOM/state/promotion-lock.json" &&
       output.plans_prefix == "v2/HOM/evidence/copy-plans/" &&
-      length(output.repository_arns) == 18 &&
+      length(output.repository_arns) == 24 &&
       output.repository_arns["go1-25"] == "arn:aws:ecr:sa-east-1:248908662184:repository/image-base-go1-25" &&
       output.policy_deny_sids == [
         "DenyInsecureTransport",

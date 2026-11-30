@@ -15,7 +15,7 @@ Esta entrega prepara a fundação HOM da V2 sem aplicar recursos AWS e sem criar
 
 - Bucket de registros: `248908662184-distroless-v2-records-hom`
 - Buckets de conformidade: `248908662184-distroless-v2-conformance-hom` e `248908662184-distroless-v2-conformance-unversioned-hom`
-- Repositórios: `image-base-<artefato>` para os 18 artefatos do catálogo e `distroless-v2-conformance`
+- Repositórios: `image-base-<artefato>` para os 24 artefatos do catálogo e `distroless-v2-conformance`
 - Políticas de lifecycle ECR existentes no catálogo da V2
 - Prefixos de registros: `v2/HOM/receipts/*`, `v2/HOM/evidence/*`, `v2/HOM/releases/*`, `v2/HOM/approvals/*` e `v2/HOM/evidence/copy-plans/*`
 
@@ -23,7 +23,7 @@ Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`,
 
 ## Criptografia aprovada
 
-- **RD-08(a): SSE-S3/AES256, sem KMS.** Os buckets S3 usam criptografia SSE-S3 padrão e bloqueiam SSE-C sem exigir cabeçalho de criptografia explícito nas escritas. Os 18 repositórios image-base e o repositório de conformidade usam `AES256`, sem chave KMS. O root HOM não declara recursos, grants, policies ou permissões KMS.
+- **RD-08(a): SSE-S3/AES256, sem KMS.** Os buckets S3 usam criptografia SSE-S3 padrão e bloqueiam SSE-C sem exigir cabeçalho de criptografia explícito nas escritas. Os 24 repositórios image-base e o repositório de conformidade usam `AES256`, sem chave KMS. O root HOM não declara recursos, grants, policies ou permissões KMS.
 
 ## Estado das decisões e gates de retenção
 

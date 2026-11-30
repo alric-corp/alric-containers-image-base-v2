@@ -9,6 +9,7 @@ Run from the repository root:
 """
 import contextlib
 import copy
+import hashlib
 import io
 import importlib.util
 import json
@@ -289,6 +290,292 @@ class WorkflowMutants(unittest.TestCase):
         texts = dict(WORKFLOWS)
         texts['sign-dev.yml'] += '\n    environment: x\n'
         self.assertIn('V-5', ids(ipc.verify(MATRIX, MATRIX, texts)))
+
+    def _env_findings(self, text, matrix=None, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        found = ipc.verify(matrix or MATRIX, matrix or MATRIX, texts)
+        return [item for item in found if f'V-5 {name}: declares an environment' in item]
+
+    def test_environment_in_a_workflow_without_oidc_is_allowed(self):
+        text = 'name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(text))
+
+    def test_environment_with_id_token_at_workflow_level(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  id-token: write\njobs:\n  m:\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_id_token_at_job_level(self):
+        text = ('on:\n  workflow_dispatch:\njobs:\n  m:\n    permissions:\n      id-token: write\n'
+                '    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_write_all(self):
+        text = 'on:\n  workflow_dispatch:\npermissions: write-all\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_a_reusable_workflow(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: ./.github/workflows/other.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_role_assumption(self):
+        text = ('on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+                '    steps:\n      - run: echo $AWS_ROLE_ARN\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_environment_with_matrix_saying_oidc(self):
+        for key in ('id_token', 'assumes_role'):
+            matrix = mutant()
+            next(item for item in matrix['workflows'] if item['file'] == 'cycle-facts.yml')[key] = True
+            text = 'on:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+            self.assertTrue(self._env_findings(text, matrix), key)
+
+    HEAD = 'on:\n  workflow_dispatch:\n'
+
+    def _with_block(self, block, level):
+        if level == 'workflow':
+            return self.HEAD + block + 'jobs:\n  m:\n    environment: e\n'
+        indented = ''.join('    ' + line + '\n' for line in block.splitlines())
+        return self.HEAD + 'jobs:\n  m:\n' + indented + '    environment: e\n'
+
+    def test_hidden_id_token_forms_in_the_second_position_are_capable(self):
+        forms = {
+            'escaped key': 'permissions:\n  contents: read\n  "id-\\x74oken": write\n',
+            'quoted key': 'permissions:\n  contents: read\n  "id-token": write\n',
+            'complex key': 'permissions:\n  contents: read\n  ? id-token\n  : write\n',
+            'flow value in the block': 'permissions:\n  contents: read\n  id-token: {x: write}\n',
+        }
+        for level in ('workflow', 'job'):
+            for label, block in forms.items():
+                with self.subTest(level=level, form=label):
+                    self.assertTrue(self._env_findings(self._with_block(block, level)))
+
+    def test_plain_read_or_none_permissions_are_not_capable(self):
+        for level in ('workflow', 'job'):
+            block = 'permissions:\n  contents: read\n  actions: none\n  checks: read\n'
+            with self.subTest(level=level):
+                self.assertEqual([], self._env_findings(self._with_block(block, level)))
+
+    def test_write_of_a_known_key_other_than_id_token_is_not_capable(self):
+        for key in ('actions', 'contents', 'pull-requests'):
+            for level in ('workflow', 'job'):
+                with self.subTest(key=key, level=level):
+                    self.assertEqual([], self._env_findings(self._with_block(f'permissions:\n  {key}: write\n', level)))
+
+    def test_id_token_write_an_unknown_key_or_value_is_capable(self):
+        for block in ('  id-token: write\n', '  idtoken: read\n', '  contents: admin\n', '  id-token: maybe\n'):
+            for level in ('workflow', 'job'):
+                with self.subTest(block=block, level=level):
+                    self.assertTrue(self._env_findings(self._with_block('permissions:\n' + block, level)))
+
+    def test_a_dotted_path_to_a_local_reusable_workflow(self):
+        for path in ('./.github/./workflows/o.yml', './.github//workflows/o.yml'):
+            with self.subTest(path=path):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses: ' + path + '\n    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
+    def test_run_is_exempt_only_as_the_run_of_a_step(self):
+        for label, text in {
+            'job named run in flow form with an escaped id-token': 'jobs:\n  run: {runs-on: x, permissions: {"id-\\x74oken": write}, steps: []}\n',
+            'job named run in block form': 'jobs:\n  run:\n    "permis\\x73ions":\n      contents: read\n',
+            'env key run with a tag': 'env:\n  run: !!str x\n',
+            'step run with a tag': 'jobs:\n  m:\n    steps:\n      - run: !!str x\n',
+            'step run with an alias': 'jobs:\n  m:\n    steps:\n      - run: *x\n',
+            'step run with a flow map': 'jobs:\n  m:\n    steps:\n      - run: {a: &b 1}\n',
+            'run key of a mapping nested in a step': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: !!str x\n',
+        }.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_a_backslash_in_double_quotes_does_not_end_the_string_before_a_hash(self):
+        line = 'm: {runs-on: x, a: "q\\" # ", permissions: {"id-\\x74oken": write}}\n'
+        job = self.HEAD + 'jobs:\n  ' + line + '  n:\n    environment: e\n'
+        workflow = self.HEAD + line.replace('m: ', '', 1).replace('{runs-on: x, ', 'a: "q\\" # ", ', 1).replace(
+            ', permissions: {"id-\\x74oken": write}}', '\nb: {"id-\\x74oken": write}')
+        self.assertTrue(self._unsupported(job))
+        self.assertTrue(self._unsupported(workflow))
+
+    def test_marks_inside_quotes_are_not_forms(self):
+        text = (self.HEAD + 'name: "Check: *all* &x !y"\nA: ["a, *b", \'c: &d\']\nB: don\'t *b\n'
+                'jobs:\n  m:\n    steps:\n      - name: "x: *y"\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unterminated_quote_does_not_hide_the_rest_of_the_line(self):
+        self.assertTrue(self._unsupported(self.HEAD + 'a: x "b: *c\n'))
+
+    def test_an_apostrophe_and_a_hash_without_space_hide_nothing(self):
+        self.assertTrue(self._unsupported(self.HEAD + "a: don't b: *c can't\n"))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: [x#y, *z]\n'))
+
+    def test_comment_and_quote_rules_of_the_line_splitter(self):
+        split = ipc._split_line
+        self.assertEqual(('a: b ', 'a: b ', False), split('a: b # c'))
+        self.assertEqual(('a: "b # c"', 'a: "QQQQQ"', False), split('a: "b # c"'))
+        self.assertEqual(('a: \'it\'\'s # x\'', 'a: \'QQQQQQQQQ\'', False), split("a: 'it''s # x'"))
+        self.assertEqual(("a: don't # x"[:9], "a: don't # x"[:9], False), split("a: don't # x"))
+        self.assertEqual('a: "q\\\\"', split('a: "q\\\\" # c')[0].rstrip())
+        self.assertEqual('a: "q\\" # "', split('a: "q\\" # "')[0])
+
+    def test_indicator_forms_for_the_run_of_a_step_in_both_item_forms(self):
+        for indicator in ('|', '>', '|-', '>-', '|+', '>+', '|2', '>2', '|2-', '>-2', '|+2'):
+            for shape in ('      - run: {i}\n          *x &y !z\n', '      - name: n\n        run: {i}\n          *x &y !z\n'):
+                with self.subTest(indicator=indicator, shape=shape[:24]):
+                    text = self.HEAD + 'jobs:\n  m:\n    steps:\n' + shape.format(i=indicator)
+                    self.assertEqual([], self._unsupported(text))
+
+    def test_exact_positions_of_the_steps_block_and_its_items(self):
+        bad = '"k\\x41": 1'
+        cases = {
+            'a deeper dash item under with': 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          - run: ' + bad + '\n',
+            'a sibling key ends the steps block': 'jobs:\n  m:\n    steps:\n      - name: n\n    env:\n      x:\n        run: ' + bad + '\n',
+            'a key at the indent of the step dash ends the scalar': ('jobs:\n  m:\n    steps:\n      - run: |\n          x\n      - name: ' + bad + '\n'),
+            'a key at the indent of the step key ends the scalar': ('jobs:\n  m:\n    steps:\n      - name: n\n        run: |\n          x\n        ' + bad + '\n'),
+            'steps with an inline flow value is not a steps block': 'jobs:\n  m:\n    steps: [a]\n      - run: ' + bad + '\n',
+            'a key that only ends in steps': 'jobs:\n  m:\n    other_steps:\n      - run: ' + bad + '\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_marks_after_a_flow_key_marker_or_glued_to_a_colon(self):
+        for text in ('env: {? &p permissions : read, ? &t id-token : read}\n', 'm: {runs-on: x, ? *p : {? *t : write}}\n',
+                     'a: !!str x\n', 'a:!!str x\n', 'a: {b:*c}\n', 'a: [? !t x]\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_an_open_quote_in_the_shell_of_a_step_is_not_a_form(self):
+        text = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo "hi\n      - name: n\n        run: echo "a\n'
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_quote_that_does_not_close_on_its_line_is_refused(self):
+        for text in ('jobs:\n  m: {runs-on: x, a: "one\n    two", permissions: {"id-\\x74oken": write}}\n',
+                     "jobs:\n  m: {a: 'one\n    two # x'}\n", 'a: "x\n'):
+            with self.subTest(text=text):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+        self.assertEqual([], self._unsupported(self.HEAD + "a: don't\nb: \"x\"\n"))
+
+    def test_marks_inside_quotes_of_every_kind_and_a_quote_right_after_a_colon(self):
+        for text in ('A: "!x"\n', "A: '&x'\n", 'A: "*x"\n', 'A: {"a":"!b"}\n'):
+            with self.subTest(text=text):
+                self.assertEqual([], self._unsupported(self.HEAD + text))
+        self.assertTrue(self._unsupported(self.HEAD + 'a: {"k":"b # ", "id-\\x74oken": write}\n'))
+
+    def test_quoted_steps_and_block_scalar_indicators(self):
+        for key in ("steps", '"steps"', "'steps'"):
+            for indicator in ('|', '|-', '|+', '>', '>2', '|2-'):
+                with self.subTest(key=key, indicator=indicator):
+                    text = (self.HEAD + 'jobs:\n  m:\n    ' + key + ':\n      - run: ' + indicator
+                            + '\n          echo *x &y !z \\\\x\n')
+                    self.assertEqual([], self._unsupported(text))
+
+    def test_a_run_key_at_the_wrong_place_is_read_like_any_other(self):
+        nested = 'jobs:\n  m:\n    steps:\n      - name: n\n        with:\n          run: "k\\x41": 1\n'
+        after = 'jobs:\n  m:\n    steps:\n      - name: n\n  z:\n    q:\n      w:\n        run: "k\\x41": 1\n'
+        before = 'jobs:\n  m:\n    run: "k\\x41": 1\n'
+        for label, text in {'nested in a step': nested, 'after the steps block': after, 'no steps block': before}.items():
+            with self.subTest(case=label):
+                self.assertTrue(self._unsupported(self.HEAD + text))
+
+    def test_the_run_of_a_step_in_the_two_item_forms_is_exempt(self):
+        text = (self.HEAD + 'jobs:\n  m:\n    steps:\n      - name: n\n        run: echo *x &y !z\n'
+                '      - run: |\n          echo *x &y !z \\x\n        name: n\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_an_unknown_key_in_a_job_block_after_a_clean_workflow_block(self):
+        for block in ('      contents: read\n      idtoken: read\n', '      contents: read\n      id-token: {x: y}\n'):
+            with self.subTest(block=block):
+                text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n' + block
+                        + '    environment: e\n')
+                self.assertTrue(self._env_findings(text))
+
+    def test_a_dotted_path_with_the_value_on_the_next_line(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/./workflows/o.yml\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_unsupported_forms_outside_run_scripts_are_refused_inside_them_are_not(self):
+        inside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - run: echo *x &y !z \\x\n      -   run: echo *x &y\n        name: n\n      - run: |\n          echo *x &y !z \\x\n'
+        self.assertEqual([], self._unsupported(inside))
+        outside = self.HEAD + 'jobs:\n  m:\n    steps:\n      - uses: a/b@' + 'a' * 40 + '\n        with:\n          script: |\n            x\n        env: *e\n'
+        self.assertTrue(self._unsupported(outside))
+
+    def test_an_escaped_job_header_after_an_innocent_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    "permis\\x73ions":\n      "id-\\x74oken": write\n'
+                '    environment: e\n')
+        self.assertTrue(self._unsupported(text))
+        self.assertTrue(self._env_findings(text) or self._unsupported(text))
+
+    def test_an_empty_permissions_block_is_capable(self):
+        text = self.HEAD + 'permissions:\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_permissions_forms_that_already_work(self):
+        forms = ('permissions: write-all\n', 'permissions: {id-token: write}\n', 'permissions :\n  id-token: write\n',
+                 'permissions: *anchor\n', 'permissions:\n  id-token:\n    write\n')
+        for block in forms:
+            with self.subTest(block=block):
+                self.assertTrue(self._env_findings(self._with_block(block, 'workflow')))
+
+    def test_crlf_workflow_with_id_token(self):
+        text = self._with_block('permissions:\n  id-token: write\n', 'workflow').replace('\n', '\r\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_reusable_workflow_with_the_value_on_the_next_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    uses:\n      ./.github/workflows/o.yml\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+
+    def test_external_reusable_workflow_pinned_by_sha(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n'
+                '    uses: org/repo/.github/workflows/o.yml@' + 'a' * 40 + '\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def _unsupported(self, text, name='cycle-facts.yml'):
+        texts = dict(WORKFLOWS)
+        texts[name] = text
+        return [item for item in ipc.verify(MATRIX, MATRIX, texts) if f'V-6 {name}: unsupported YAML form' in item]
+
+    def test_every_unsupported_yaml_form_is_refused_in_the_workflow_and_in_the_job(self):
+        forms = {
+            'tag': '!!str permissions:\n  id-token: write\n',
+            'anchor': '&p permissions:\n  "id-token": write\n',
+            'alias': 'permissions: *p\n',
+            'complex key': '? permissions\n: {id-token: write}\n',
+            'escaped key': '"permis\\x73ions":\n  "id-\\x74oken": write\n',
+            'escaped unicode key': '"permis\\u0073ions":\n  contents: read\n',
+            'single tag in a value': 'permissions:\n  contents: !!str read\n',
+        }
+        for label, block in forms.items():
+            for level in ('workflow', 'job'):
+                with self.subTest(form=label, level=level):
+                    text = self._with_block(block, level)
+                    self.assertTrue(self._unsupported(text))
+                    self.assertTrue(self._env_findings(text) or self._unsupported(text))
+
+    def test_marks_in_comments_and_block_scalars_are_not_forms(self):
+        text = (self.HEAD + 'permissions:\n  contents: read  # n: *alias, &anchor, !tag, \"\\\\x\": 1\njobs:\n  m:\n    steps:\n'
+                '      - run: |\n          if ! grep -q "*" f; then echo "a" && b; fi\n          &x *y !z\n'
+                '      - if: ${{ !cancelled() }}\n        run: echo ok\n')
+        self.assertEqual([], self._unsupported(text))
+
+    def test_a_comment_inside_a_permissions_block_does_not_hide_an_unreadable_line(self):
+        text = self.HEAD + 'permissions:\n  contents: read\n  # note\n  "id-token": write\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
+        clean = self.HEAD + 'permissions:\n  contents: read\n  # note\njobs:\n  m:\n    environment: e\n'
+        self.assertEqual([], self._env_findings(clean))
+
+    def test_a_job_block_hidden_after_a_clean_workflow_block(self):
+        text = (self.HEAD + 'permissions:\n  contents: read\njobs:\n  m:\n    permissions:\n      contents: read\n'
+                '      "id-token": write\n    environment: e\n')
+        self.assertTrue(self._env_findings(text))
+
+    def test_the_real_workflows_have_no_unsupported_form(self):
+        for name, text in WORKFLOWS.items():
+            with self.subTest(workflow=name):
+                self.assertEqual([], ipc.unsupported_forms(text))
+
+    def test_environment_fails_closed_when_triggers_cannot_be_read(self):
+        text = 'permissions:\n  contents: read\njobs:\n  m:\n    environment: e\n'
+        self.assertTrue(self._env_findings(text))
 
     def test_write_all_permissions_with_role_variable_in_ci(self):
         texts = dict(WORKFLOWS)
@@ -918,9 +1205,12 @@ class RulesAgainstTheBase(unittest.TestCase):
         self.assertIn('iam', effective['forbidden_services'])      # removal ignored
         self.assertIn('zz', effective['forbidden_services'])       # addition applied (restrictive list)
         self.assertEqual(effective['exclusive_writes'], base['exclusive_writes'])  # owners: the base's only
-        self.assertEqual(ipc.effective_rules(base, base), {**base, **{key: sorted(base[key]) for key in (
-            'write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
-            'untrusted_triggers', 'production_classes')}})
+        again = ipc.effective_rules(base, base)
+        for key in ('write_action_prefixes', 'forbidden_services', 'forbidden_actions', 'forbidden_in_production',
+                    'untrusted_triggers', 'production_classes'):
+            self.assertEqual(again[key], sorted(base[key]), key)
+        self.assertEqual(again['exclusive_writes'], base['exclusive_writes'])
+        self.assertEqual(again['pull_request_target_allowed'], base['pull_request_target_allowed'])
 
     def test_a_candidate_that_weakens_is_judged_by_the_rules_of_the_base(self):
         matrix = mutant()
@@ -939,62 +1229,94 @@ class RulesAgainstTheBase(unittest.TestCase):
 
 
 class DestructiveOnlyInTestClasses(unittest.TestCase):
-    """P3-2 of the second review of 277 and P3-1 of the first: a class outside production_classes was unrestricted."""
+    """The destructive-action exemption is a map class -> actions from the base (P3-2 of both reviews of 277 and
+    P3-2 of the last review): not a name pattern, not a whole class, and only conformance_tests may use it."""
 
-    def test_the_test_classes_that_carry_destructive_actions_are_exactly_the_conformance_ones(self):
+    def test_the_exemption_is_exactly_the_destructive_actions_of_the_conformance_classes(self):
         destructive = set(MATRIX['rules']['forbidden_in_production'])
-        carriers = sorted(item['id'] for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
-                          if destructive & set(item['actions']))
-        self.assertEqual(carriers, ['TE-1w', 'TE-3', 'TS-2'])
-        self.assertEqual(MATRIX['rules']['destructive_exempt_classes'], carriers)
+        carried = {item['id']: sorted(destructive & set(item['actions']))
+                   for role in (MATRIX['role'], MATRIX['role_hom']) for item in role['classes']
+                   if destructive & set(item['actions'])}
+        self.assertEqual(sorted(carried), ['TE-1w', 'TE-3', 'TS-2'])
+        self.assertEqual(MATRIX['rules']['destructive_exempt_actions'], carried)
         self.assertEqual(ipc.check_role(MATRIX, MATRIX['rules']), [])
 
-    def test_a_new_class_outside_production_classes_with_a_destructive_action_is_refused(self):
+    def test_the_exemption_is_per_action_not_per_class(self):
+        # TS-2 may delete objects; it may not put a bucket policy, and neither may TE-3 delete a bucket policy.
+        for class_id, action in (('TS-2', 's3:PutBucketPolicy'), ('TS-2', 'ecr:DeleteRepository'),
+                                 ('TE-3', 's3:PutBucketVersioning'), ('TE-1w', 'ecr:DeleteRepository'),
+                                 ('TE-1w', 's3:DeleteObject')):
+            matrix = mutant()
+            klass(matrix, class_id)['actions'].append(action)
+            self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {class_id}: destructive action {action}'),
+                            (class_id, action))
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {class_id}: destructive action {action}'))
+
+    def test_a_new_class_outside_the_exemption_with_a_destructive_action_is_refused(self):
         for action in ('s3:DeleteObject', 's3:PutBucketPolicy', 'ecr:DeleteRepository', 'ecr:BatchDeleteImage'):
             matrix = mutant()
             matrix['role']['classes'].append({'id': 'Z-1', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 Z-1: destructive action'), action)
 
-    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_list_is(self):
-        # P3-2 of the second review: TS-9 by name used to pass. The exempt set is the base's.
+    def test_the_name_of_a_class_is_not_an_exemption_only_the_base_map_is(self):
         for name in ('TS-9', 'TE-9', 'TX-1', 'T-1'):
             matrix = mutant()
             matrix['role']['classes'].append({'id': name, 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
             self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {name}'), name)
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {name}'), name)
 
-    def test_a_candidate_that_adds_a_class_to_the_exempt_list_is_refused_by_v10(self):
+    def test_a_candidate_that_widens_the_exemption_is_refused_by_v10_and_the_base_map_is_applied(self):
         matrix = mutant()
         matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
-        matrix['rules']['destructive_exempt_classes'].append('TS-9')
+        matrix['rules']['destructive_exempt_actions']['TS-9'] = ['s3:DeleteObject']
         found = ipc.verify(matrix, MATRIX)
-        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_classes: candidate adds ['TS-9']"))
-        self.assertTrue(messages(found, 'V-1 TS-9'))   # and the base list is the one applied
-
-    def test_the_exempt_set_of_a_base_that_predates_the_key_is_derived_from_its_test_classes(self):
-        old_base = mutant()
-        del old_base['rules']['destructive_exempt_classes']
-        self.assertEqual(ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)['destructive_exempt_classes'],
-                         ['TE-1w', 'TE-3', 'TS-2'])
-        self.assertEqual(ipc.verify(mutant(), old_base), [])  # the real matrix passes against a base without the key
+        self.assertTrue(messages(found, 'V-10 rules.destructive_exempt_actions: candidate adds the class TS-9'))
+        self.assertTrue(messages(found, 'V-1 TS-9'))
         matrix = mutant()
-        matrix['role']['classes'].append({'id': 'TS-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:DeleteObject']})
-        matrix['rules']['destructive_exempt_classes'].append('TS-9')
-        self.assertTrue(messages(ipc.verify(matrix, old_base), 'V-10 rules.destructive_exempt_classes'))
+        matrix['rules']['destructive_exempt_actions']['TS-2'].append('s3:PutBucketPolicy')
+        klass(matrix, 'TS-2')['actions'].append('s3:PutBucketPolicy')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, "V-10 rules.destructive_exempt_actions TS-2: candidate adds ['s3:PutBucketPolicy']"))
+        self.assertTrue(messages(found, 'V-1 TS-2: destructive action s3:PutBucketPolicy'))
+
+    def test_a_base_that_names_only_classes_or_nothing_has_its_exemption_derived(self):
+        only_classes = mutant()
+        del only_classes['rules']['destructive_exempt_actions']
+        only_classes['rules']['destructive_exempt_classes'] = ['TE-1w', 'TE-3', 'TS-2']
+        nothing = mutant()
+        del nothing['rules']['destructive_exempt_actions']
+        for old_base in (only_classes, nothing):
+            effective = ipc.effective_rules(mutant()['rules'], old_base['rules'], old_base)
+            self.assertEqual(effective['destructive_exempt_actions'], MATRIX['rules']['destructive_exempt_actions'])
+            self.assertEqual(ipc.verify(mutant(), old_base), [])
+        matrix = mutant()
+        matrix['rules']['destructive_exempt_actions']['TS-2'].append('s3:PutBucketPolicy')
+        self.assertTrue(messages(ipc.verify(matrix, nothing), 'V-10 rules.destructive_exempt_actions TS-2'))
 
     def test_only_conformance_tests_may_use_an_exempt_class(self):
-        # P3-2 of both reviews: in two PRs a publishing function could be given a class that deletes repositories.
         matrix = mutant()
         function(matrix, 'build_publish')['needs']['TE-3'] = ['ecr:DeleteRepository']
-        found = ipc.verify(matrix, MATRIX)
-        self.assertTrue(messages(found, 'V-4 build_publish: uses the destructive test class TE-3'))
-        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])  # conformance_tests itself is fine
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 build_publish: uses the destructive test class TE-3'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])
 
-    def test_the_exempt_list_is_the_base_s_even_when_the_candidate_drops_it(self):
+    def test_conformance_tests_is_excused_from_an_owner_only_on_an_exempt_class(self):
+        # P3-2 of the first last review: in one PR conformance_tests got a new, non-test class with writes and no owner.
         matrix = mutant()
-        del matrix['rules']['destructive_exempt_classes']
-        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])  # TS-2 and friends stay exempt by the base
-        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))  # with no base there is no exemption
+        matrix['role']['classes'].append({'id': 'TS-7', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        function(matrix, 'conformance_tests')['needs']['TS-7'] = ['s3:PutObject']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 conformance_tests: write s3:PutObject@TS-7 has no declared owner'))
+        matrix = mutant()
+        matrix['role']['classes'].append({'id': 'P-9', 'sid': 'New', 'resource_class': 'x', 'actions': ['s3:PutObject']})
+        function(matrix, 'conformance_tests')['needs']['P-9'] = ['s3:PutObject']
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 conformance_tests: write s3:PutObject@P-9 has no declared owner'))
+        self.assertEqual(messages(ipc.verify(mutant(), MATRIX), 'V-4'), [])   # the real classes TS-2, TE-1w, TE-3 stay excused
+
+    def test_the_exempt_map_is_the_base_s_even_when_the_candidate_drops_the_key(self):
+        # The test of the first round that the rewrite by action had dropped (P3-4 of the review of 289).
+        matrix = mutant()
+        del matrix['rules']['destructive_exempt_actions']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])          # TS-2 and friends stay exempt by the base
+        self.assertTrue(messages(ipc.check_role(matrix, matrix['rules']), 'V-1 TS-2'))   # with no base there is no exemption
 
     def test_production_and_hom_classes_stay_refused(self):
         for target in ('P-3', 'H-6'):
@@ -1002,24 +1324,462 @@ class DestructiveOnlyInTestClasses(unittest.TestCase):
             (klass(matrix, target) if target.startswith('P') else hom(matrix, target))['actions'].append('s3:DeleteObject')
             self.assertTrue(messages(ipc.check_role(matrix, MATRIX['rules']), f'V-1 {target}: destructive'), target)
 
-    def test_the_matrix_carries_the_write_prefixes_of_start_restore_replicate_and_import(self):
+    def test_the_matrix_carries_every_write_prefix_that_was_found_to_pass_as_a_read(self):
         prefixes = MATRIX['rules']['write_action_prefixes']
-        for name in ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride'):
+        names = ('Start', 'Restore', 'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride',
+                 'Write', 'Reset', 'Enable', 'Apply', 'Revoke', 'Associate', 'Dissociate', 'Submit', 'Register')
+        for name in names:
             self.assertIn(name, prefixes)
-            self.assertTrue(ipc.is_write(f's3:{name}Something', prefixes))
-        for action in ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
-                       'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention',
-                       's3:ObjectOwnerOverrideToBucketOwner'):
+        actions = ('ecr:StartImageScan', 's3:RestoreObject', 's3:ReplicateObject', 'ecr:ImportRepository',
+                   'ecr:BatchImportUpstreamImage', 's3:BypassGovernanceRetention', 's3:ObjectOwnerOverrideToBucketOwner',
+                   's3:WriteGetObjectResponse', 's3:ResetSomething', 's3:EnableSomething', 'ecr:ApplySomething',
+                   's3:RevokeSomething', 's3:AssociateAccessGrantsIdentityCenter', 's3:DissociateAccessGrantsIdentityCenter',
+                   's3:SubmitMultiRegionAccessPointRoutes', 'ecr:RegisterPullTimeUpdateExclusion')
+        for action in actions:
+            self.assertTrue(ipc.is_write(action, prefixes), action)
             matrix = mutant()
-            function(matrix, 'detection')['needs']['P-4a'] = ['ecr:BatchGetImage']
             matrix['role']['classes'].append({'id': 'Z-2', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
             function(matrix, 'detection')['needs']['Z-2'] = [action]
             self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 detection: read-only function requires write'), action)
 
+    def test_no_real_action_of_the_matrix_is_reclassified_as_a_write_by_the_new_prefixes(self):
+        prefixes = MATRIX['rules']['write_action_prefixes']
+        for role in (MATRIX['role'], MATRIX['role_hom']):
+            for item in role['classes']:
+                for action in item['actions']:
+                    if action.split(':', 1)[1].startswith(('Write', 'Reset', 'Enable', 'Apply', 'Revoke', 'Associate',
+                                                          'Dissociate', 'Submit', 'Register', 'Start', 'Restore',
+                                                          'Replicate', 'Import', 'BatchImport', 'Bypass', 'ObjectOwnerOverride')):
+                        self.fail(f'{action} in {item["id"]} would now count as a write')
+        self.assertEqual(ipc.verify(MATRIX), [])
+
     def test_a_candidate_that_drops_a_new_prefix_is_a_weakening(self):
+        for name in ('Restore', 'Write', 'Register'):
+            matrix = mutant()
+            matrix['rules']['write_action_prefixes'].remove(name)
+            self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), 'V-10 rules.write_action_prefixes'), name)
+
+
+class ProtectedGateRules(unittest.TestCase):
+    """V-6 and ``rules.pull_request_target_allowed``: the one named pull_request_target file of the protected gate
+    (D60 5) is a name PLUS the SHA-256 of its exact content, both read from the base only."""
+
+    GATE = ('name: gate\non:\n  pull_request_target:\n    branches: [develop]\npermissions:\n  contents: read\n'
+            '  pull-requests: read\njobs:\n  gate:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n')
+
+    @staticmethod
+    def digest(text):
+        return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    def tree(self, text=None, pinned=None, file='identity-gate.yml', pin=True):
+        """A candidate tree with the gate file ``text`` and a base that pins ``pinned`` (default: the clean GATE)."""
         matrix = mutant()
-        matrix['rules']['write_action_prefixes'].remove('Restore')
-        self.assertTrue(messages(ipc.compare_rules(matrix['rules'], MATRIX['rules']), 'V-10 rules.write_action_prefixes'))
+        matrix['functions'] = [dict(item) for item in matrix['functions']]
+        matrix['workflows'] = [item for item in matrix['workflows'] if item['file'] != file]   # the matrix may already install it
+        function(matrix, 'identity_gate')['workflows'] = [file]
+        matrix['workflows'].append({'file': file, 'function': 'identity_gate', 'triggers': ['pull_request_target'],
+                                    'id_token': False, 'assumes_role': False})
+        base = mutant()
+        pins = {file: [self.digest(self.GATE if pinned is None else pinned)]} if pin else {}
+        base['rules']['pull_request_target_allowed'] = pins
+        matrix['rules']['pull_request_target_allowed'] = dict(pins)
+        texts = dict(WORKFLOWS)
+        texts[file] = self.GATE if text is None else text
+        return matrix, base, texts
+
+    def found(self, text, pinned=None):
+        matrix, base, texts = self.tree(text, pinned=pinned)
+        return ipc.verify(matrix, base, texts)
+
+    def test_the_named_file_with_the_pinned_content_passes(self):
+        matrix, base, texts = self.tree()
+        self.assertEqual(ipc.verify(matrix, base, texts), [])
+
+    def test_without_the_name_in_the_base_it_is_refused(self):
+        matrix, base, texts = self.tree(pin=False)
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: uses pull_request_target'))
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the matrix declares pull_request_target outside'))
+
+    def test_any_other_content_of_the_pinned_name_is_refused_even_the_forms_a_list_of_texts_missed(self):
+        # P2 of the second review of 289: contents write, the merge commit of the PR, a cache by key, secrets by index,
+        # the head by index, a different case of the owner of an action, and a step that runs a script of the repo.
+        changes = ('  contents: read\n', '  contents: write\n'), \
+                  ('    steps:\n', '    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n'
+                                    '        with:\n          ref: ${{ github.event.pull_request.merge_commit_sha }}\n'), \
+                  ('    steps:\n', '    steps:\n      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n'
+                                    '        with:\n          cache: pip\n'), \
+                  ('      - run: echo ok\n', "      - run: echo ${{ secrets['X'] }}\n"), \
+                  ('      - run: echo ok\n', '      - run: echo ${{ toJSON(secrets) }}\n'), \
+                  ('      - run: echo ok\n', "      - run: echo ${{ github['event']['pull_request']['head']['sha'] }}\n"), \
+                  ('      - run: echo ok\n', '      - uses: Actions/Cache@3d3c42e5aac5ba805825da76410c181273ba90b1\n'), \
+                  ('      - run: echo ok\n', '      - run: python3 pipeline/scripts/anything.py\n'), \
+                  ('      - run: echo ok\n', '      - run: echo ok\n      # a comment is content too\n'), \
+                  ('runs-on: ubuntu-24.04', 'runs-on: self-hosted'), \
+                  ('name: gate\n', 'name: gate\nenv:\n  PYTHONPATH: x\n'), \
+                  ('echo ok\n', 'echo ok\n\n')
+        for old, new in changes:
+            self.assertEqual(self.GATE.count(old), 1, old)
+            found = self.found(self.GATE.replace(old, new))
+            self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'), (old, new))
+
+    def test_the_pin_is_of_bytes_not_of_text_a_changed_line_ending_is_another_content(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / 'a.yml').write_bytes(self.GATE.replace('\n', '\r\n').encode())
+            text = ipc._read_workflows(scratch)['a.yml']
+            self.assertIn('\r\n', text)
+            self.assertNotEqual(self.digest(text), self.digest(self.GATE))
+        self.assertTrue(messages(self.found(self.GATE.replace('\n', '\r\n')), 'V-6 identity-gate.yml: the content'))
+
+    def test_a_candidate_that_pins_its_own_content_changes_nothing_the_base_applies(self):
+        # The inert first step: a candidate that adds a name or a digest to the key is not judged by it.
+        evil = self.GATE.replace('  contents: read\n', '  contents: write\n')
+        matrix, base, texts = self.tree(evil, pinned=self.GATE)
+        matrix['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(self.GATE), self.digest(evil)],
+                                                         'other.yml': ['0' * 64]}
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'))
+        self.assertEqual(messages(found, 'V-10 rules.pull_request_target_allowed'), [])       # not a violation: it is inert
+        notes = ipc.inert_additions(matrix['rules'], ipc.effective_rules(matrix['rules'], base['rules'], base))
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any('identity-gate.yml' in item and self.digest(evil) in item for item in notes))
+        self.assertTrue(any('other.yml' in item and 'the name' in item for item in notes))
+
+    def test_changing_the_gate_takes_two_prs_the_first_adds_a_digest_and_changes_no_file(self):
+        new = self.GATE.replace('echo ok', 'echo changed')
+        matrix, base, texts = self.tree()                                  # PR 1: the file is the old one, the key lists both
+        matrix['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(self.GATE), self.digest(new)]}
+        self.assertEqual(ipc.verify(matrix, base, texts), [])
+        base['rules']['pull_request_target_allowed'] = matrix['rules']['pull_request_target_allowed']   # PR 1 landed
+        matrix2, base2, texts2 = self.tree(new)                            # PR 2: the new content, the key drops the old digest
+        matrix2['rules']['pull_request_target_allowed'] = {'identity-gate.yml': [self.digest(new)]}
+        base2['rules']['pull_request_target_allowed'] = base['rules']['pull_request_target_allowed']
+        self.assertEqual(ipc.verify(matrix2, base2, texts2), [])
+        matrix3, base3, texts3 = self.tree(new)                            # the new content in one PR with the old base
+        self.assertTrue(messages(ipc.verify(matrix3, base3, texts3), 'V-6 identity-gate.yml: the content'))
+
+    def test_a_bare_list_of_names_pins_nothing(self):
+        matrix, base, texts = self.tree()
+        base['rules']['pull_request_target_allowed'] = ['identity-gate.yml']
+        matrix['rules']['pull_request_target_allowed'] = ['identity-gate.yml']
+        found = ipc.verify(matrix, base, texts)
+        self.assertTrue(messages(found, 'V-6 identity-gate.yml: the content'))
+        self.assertEqual(ipc.effective_rules(matrix['rules'], base['rules'])['pull_request_target_allowed'], {'identity-gate.yml': []})
+
+    def test_another_file_with_pull_request_target_is_refused_even_when_the_gate_is_pinned(self):
+        matrix, base, texts = self.tree()
+        texts['other.yml'] = self.GATE
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 other.yml: uses pull_request_target'))
+
+    def test_the_gate_runs_only_by_pull_request_target(self):
+        text = self.GATE.replace('on:\n  pull_request_target:\n    branches: [develop]\n',
+                                 'on:\n  pull_request_target:\n  pull_request:\n  workflow_dispatch:\n')
+        matrix, base, texts = self.tree(text, pinned=text)
+        matrix['workflows'][-1]['triggers'] = ['pull_request', 'pull_request_target', 'workflow_dispatch']
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate runs only by'))
+
+    def test_the_gate_has_no_token_and_no_role_even_when_the_content_is_pinned(self):
+        for extra in ('  id-token: write\n', '  contents: read\n  id-token: write\n'):
+            text = self.GATE.replace('  pull-requests: read\n', extra)
+            matrix, base, texts = self.tree(text, pinned=text)
+            matrix['workflows'][-1]['id_token'] = True
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the protected gate has no id-token'), extra)
+
+    def test_on_top_of_the_pin_the_gate_may_not_use_a_secret_a_cache_or_the_head_of_the_pr(self):
+        for line, what in (('      - run: echo ${{ secrets.TOKEN }}\n', 'a secret'),
+                           ('      - uses: actions/cache@v4\n', 'a cache'),
+                           ('      - run: echo ${{ github.head_ref }}\n', 'the head ref of the PR'),
+                           ('      - run: echo ${{ github.event.pull_request.head.sha }}\n', 'the head of the PR'),
+                           ('      - run: git fetch origin refs/pull/1/head\n', 'a pull request ref')):
+            text = self.GATE + line
+            matrix, base, texts = self.tree(text, pinned=text)
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), f'V-6 identity-gate.yml: the protected gate may not use {what}'), line)
+
+    def test_a_comment_that_names_the_forbidden_things_is_not_a_use_when_the_content_is_pinned(self):
+        text = self.GATE + '      # secrets.X and actions/cache and github.head_ref\n'
+        matrix, base, texts = self.tree(text, pinned=text)
+        self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])
+
+    # An `on` the line reader cannot read (P2 of the second review of 289): the same pwn request, four valid YAML forms.
+    HIDDEN_ON = {
+        'space before the colon': ('on:\n', 'on :\n'),
+        'flow list on the next line': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'on:\n  [pull_request_target]\n'),
+        'flow map on the next line': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'on:\n  {pull_request_target: {branches: [develop]}}\n'),
+        'alias': ('on:\n  pull_request_target:\n    branches: [develop]\n', 'x-events: &events [pull_request_target]\non: *events\n'),
+    }
+    PWN = ('  contents: read\n', '  contents: write\n')
+
+    def hidden(self, how):
+        old, new = self.HIDDEN_ON[how]
+        text = self.GATE.replace(old, new)
+        self.assertNotEqual(text, self.GATE, how)
+        return text
+
+    def test_the_pin_is_checked_whatever_the_line_reader_saw_of_the_triggers(self):
+        # (a) the digest is checked for every workflow the base names: the pwn request in a hidden `on` is another content
+        for how in self.HIDDEN_ON:
+            text = self.hidden(how).replace(*self.PWN)
+            matrix, base, texts = self.tree(text, pinned=self.GATE)
+            matrix['workflows'][-1]['triggers'] = []
+            self.assertNotIn('pull_request_target', ipc.scan_workflow(text)['triggers'], how)       # the reader does not see it
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the content'), how)
+
+    def test_an_on_with_no_readable_trigger_is_refused_in_every_workflow(self):
+        # (b) fail closed: zero triggers (or an alias) is a violation, even when the matrix declares zero and the
+        # content is the pinned one, and for a workflow that is not the gate
+        for how in self.HIDDEN_ON:
+            text = self.hidden(how)
+            matrix, base, texts = self.tree(text, pinned=text)
+            matrix['workflows'][-1]['triggers'] = []
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the triggers (on) cannot be read'), how)
+            matrix, base, texts = self.tree(pin=False)
+            texts['hidden.yml'] = text
+            matrix['workflows'].append({'file': 'hidden.yml', 'function': 'identity_gate', 'triggers': [], 'id_token': False,
+                                        'assumes_role': False})
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 hidden.yml: the triggers (on) cannot be read'), how)
+
+    def test_the_readable_forms_of_on_are_not_refused_and_the_real_workflows_have_triggers(self):
+        for text, expected in (('on: push\n', ['push']), ('on: [push, pull_request]\n', ['pull_request', 'push']),
+                               ('on:\n  push:\n  workflow_dispatch:\n', ['push', 'workflow_dispatch']),
+                               ('on:\n  - push\n', ['push']), ('"on":\n  schedule:\n', ['schedule'])):
+            scanned = ipc.scan_workflow(f'name: x\n{text}jobs: {{}}\n')
+            self.assertEqual((scanned['triggers'], ipc.on_unreadable(f'name: x\n{text}')), (expected, False), text)
+        for name, body in WORKFLOWS.items():
+            scanned = ipc.scan_workflow(body)
+            self.assertTrue(scanned['triggers'] and not ipc.on_unreadable(body), name)
+
+    # Round 4 (P3 of the reviews of 289): forms of `on` the line reader reads only in part, in a workflow the base does not name.
+    def other(self, text):
+        matrix, base, texts = self.tree(pin=False)
+        del texts['identity-gate.yml']
+        matrix['workflows'] = [item for item in matrix['workflows'] if item['file'] != 'identity-gate.yml']
+        function(matrix, 'identity_gate')['workflows'] = []
+        texts['other.yml'] = text
+        matrix['workflows'].append({'file': 'other.yml', 'function': 'identity_gate', 'triggers': ipc.scan_workflow(text)['triggers'],
+                                    'id_token': False, 'assumes_role': False})
+        function(matrix, 'identity_gate')['workflows'] = ['other.yml']
+        return ipc.verify(matrix, base, texts)
+
+    PARTIAL = {
+        'a flow list that does not close on the line': 'on: [push,\n  pull_request_target]\n',
+        'a flow map that does not close on the line': 'on: {push: {},\n  pull_request_target: {}}\n',
+        'a ? key next to a visible trigger': 'on:\n  push:\n  ? pull_request_target\n  : {}\n',
+        'a tagged key': 'on:\n  push:\n  !!str pull_request_target:\n',
+        'an anchored key': 'on:\n  push:\n  &a pull_request_target:\n',
+        'an escape in a key': 'on:\n  push:\n  "pull_request_\\x74arget":\n',
+        'an escape in a flow list that closes': 'on: ["push", "pull_request_\\u0074arget"]\n',
+        'an escape in a list item': 'on:\n  - push\n  - "pull_request_\\x74arget"\n',
+        'a quoted on key with a flow list that does not close': '"on": [push,\n  pull_request_target]\n',
+        'a single-quoted on key with a ? key': "'on':\n  push:\n  ? pull_request_target\n  : {}\n",
+    }
+
+    def workflow(self, on):
+        return f'name: x\n{on}permissions:\n  contents: read\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n'
+
+    def test_a_trigger_hidden_in_a_form_the_reader_reads_in_part_is_refused_outside_the_named_gate(self):
+        for how, on in self.PARTIAL.items():
+            found = self.other(self.workflow(on))
+            self.assertTrue(messages(found, 'V-6 other.yml'), how)
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['a flow list that does not close on the line'])),
+                                 'V-6 other.yml: a flow value of on that does not close'))
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['a ? key next to a visible trigger'])),
+                                 'V-6 other.yml: a ? (complex) key in on'))
+        for how in ('a quoted on key with a flow list that does not close', 'a single-quoted on key with a ? key'):
+            self.assertTrue(messages(self.other(self.workflow(self.PARTIAL[how])), 'V-6 other.yml: a '), how)
+        for how in ('a quoted on key with a flow list that does not close',):
+            self.assertTrue(messages(self.other(self.workflow(self.PARTIAL[how])), 'V-6 other.yml: a flow value'), how)
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a key'])),
+                                 'V-6 other.yml: an escape'))
+        self.assertTrue(messages(self.other(self.workflow(self.PARTIAL['an escape in a flow list that closes'])),
+                                 'V-6 other.yml: an escape'))
+
+    def test_the_word_pull_request_target_outside_a_comment_is_refused_outside_the_named_gate(self):
+        for line in ('      - run: echo pull_request_target\n', '      - run: echo ok # pull_request_target\n    x: !tag pull_request_target\n'):
+            found = self.other(self.workflow('on:\n  push:\n') + line)
+            self.assertTrue(messages(found, 'V-6 other.yml: the word pull_request_target'), line)
+        found = self.other(self.workflow('on:\n  push:\n') + '      # pull_request_target in a comment\n')
+        self.assertEqual(messages(found, 'V-6 other.yml'), [])
+        found = self.other(self.workflow('on:\n  push:\n') + '      - run: echo ok # pull_request_target\n')
+        self.assertEqual(messages(found, 'V-6 other.yml'), [])
+
+    def test_the_legitimate_forms_of_on_are_not_refused(self):
+        for on in ('on: push\n', 'on: [push, pull_request]\n', 'on: {push: {}}\n', '"on": [push]\n',
+                   'on:\n  push:\n    branches: [develop,\n      main]\n    paths:\n      - "a/**"\n  workflow_dispatch:\n',
+                   'on:\n  schedule:\n    - cron: "0 6 * * *"\n', 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        description: "a \\"b\\""\n'):
+            self.assertEqual(ipc.on_hidden_forms(self.workflow(on)), [], on)
+            self.assertFalse(ipc.mentions_pull_request_target(self.workflow(on)), on)
+
+    # P3 reservation of the gate (#234): the forms that hide a trigger are closed by the rule of #292 for the whole file, and each
+    # one has a test that says WHICH rule closes it. Escaped line breaks inside double quotes, and an anchor with an escape defined
+    # outside the on block (reviews 7177257836 and 7177208858).
+    HIDDEN_BY_ESCAPED_LINE_BREAK = {
+        'a list item': 'on:\n  - push\n  - "pull_request_\\\n    target"\n',
+        'a list item, another point of the name': 'on:\n  - push\n  - "pull_re\\\n    quest_target"\n',
+        'a key': 'on:\n  push:\n  "pull_request\\\n    _target":\n',
+        'a flow list that closes on its first line': 'on: ["push", "pull_request_\\\n  target"]\n',
+        'a description of an input': 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        description: "a \\\n          b"\n',
+    }
+    HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON = {
+        'an anchor in env used as a key': 'env:\n  N: &n "pull_request_\\x74arget"\non:\n  push:\n  *n : {}\n',
+        'an anchor at the top used in a flow list': 'x-names: &n "pull_request_\\x74arget"\non: [push, *n]\n',
+        'an anchor merged with a key': 'x-base: &b {a: 1}\non:\n  push:\n    <<: *b\n',
+        'an anchor in a job env': 'jobs_env: &e {K: "pull_request_\\u0074arget"}\non:\n  push:\n  *e : {}\n',
+    }
+
+    def test_the_forms_that_hide_a_trigger_are_closed_by_the_rule_of_the_whole_file_of_292(self):
+        for how, on in self.HIDDEN_BY_ESCAPED_LINE_BREAK.items():
+            text = self.workflow(on)
+            self.assertIn('a quote that does not close on its line', ipc.unsupported_forms(text), how)      # the rule of 292
+            self.assertTrue(messages(self.other(text), 'V-6 other.yml: unsupported YAML form, a quote that does not close'), how)
+        for how, on in self.HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON.items():
+            text = self.workflow(on)
+            forms = ipc.unsupported_forms(text)
+            self.assertTrue('a YAML anchor' in forms and ('a YAML alias' in forms), (how, forms))             # the rule of 292
+            found = self.other(text)
+            self.assertTrue(messages(found, 'V-6 other.yml: unsupported YAML form, a YAML anchor'), how)
+            self.assertTrue(messages(found, 'V-6 other.yml: unsupported YAML form, a YAML alias'), how)
+        # the on block rules of this gate do not see the anchor outside the block: the whole-file rule is what closes it
+        self.assertEqual(ipc.on_hidden_forms(self.workflow(self.HIDDEN_BY_AN_ANCHOR_OUTSIDE_ON['an anchor in env used as a key'])), [])
+        # and the named gate is NOT refused for them: it is judged by its digest (R12-03 and J06 of the reviews of 4b3f982)
+        for extra in ('x: &a b\n', 'y: !!str c\n', 'z: *a\n', '? k\n: v\n'):
+            text = self.GATE.replace('name: gate\n', 'name: gate\n' + extra)
+            matrix, base, texts = self.tree(text, pinned=text)
+            found = ipc.verify(matrix, base, texts)
+            self.assertEqual(messages(found, 'V-6 identity-gate.yml: unsupported YAML form'), [], extra)
+            self.assertEqual(messages(found, 'V-6'), [], extra)
+            under_another_name = self.other(text.replace('pull_request_target', 'workflow_dispatch'))
+            self.assertTrue(messages(under_another_name, 'V-6 other.yml: unsupported YAML form'), extra)
+
+    def test_a_legitimate_escape_in_an_input_of_the_on_block_is_refused_with_a_message_that_explains_it(self):
+        # P3 of the reviews of 289 and 290: `default: "\x41"` in an input is refused (fail closed), and the message says why and what to do
+        refused = self.workflow('on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: "\\x41"\n')
+        found = self.other(refused)
+        message = messages(found, 'V-6 other.yml: an escape')
+        self.assertTrue(message)
+        self.assertIn('refused even in an input value', message[0])
+        self.assertIn('single quotes', message[0])
+        self.assertIn('move it out of the on block', message[0])
+        # what the message says to do works: single quotes (no escapes there) and the same text outside the on block
+        for ok in ('on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: \'\\x41\'\n',
+                   'on:\n  workflow_dispatch:\n', 'on:\n  workflow_dispatch:\n    inputs:\n      x:\n        default: "plain"\n'):
+            self.assertEqual(ipc.on_hidden_forms(self.workflow(ok)), [], ok)
+        # an escape outside the on block is not an on block form (the unsupported forms rule only looks at keys there)
+        self.assertEqual(ipc.on_hidden_forms(self.workflow('on:\n  push:\nenv:\n  X: "\\x41"\n')), [])
+
+    def test_the_word_violation_says_how_to_fix_it(self):
+        found = self.other(self.workflow('on:\n  push:\n') + '      - run: echo pull_request_target\n')
+        message = messages(found, 'V-6 other.yml: the word pull_request_target')
+        self.assertTrue(message)
+        self.assertIn('rewrite the mention', message[0])
+        self.assertIn('exception map', message[0])
+        self.assertIn('in a trigger, a name or a run line', message[0])
+
+    def test_marks_inside_quotes_and_the_exempt_run_are_not_unsupported_forms(self):
+        # mutants R10-07, D09, D11 and D13 of the reviews of 292: each has an input that tells it from the original
+        for line in ('name: "a, !t"', 'name: "x: !!str y"', "name: '[!t]'", 'name: "a, *b"', "name: 'x: &c y'"):          # R10-07
+            self.assertEqual(ipc.unsupported_forms(f'{line}\n'), [], line)
+        steps = 'jobs:\n  j:\n    steps:\n      - run: echo a, *b ; echo x: !t ; echo [&c] ; echo ? ; echo a: *d\n'
+        self.assertEqual(ipc.unsupported_forms(steps), [])                                                          # D09: the inline run
+        self.assertEqual(ipc.unsupported_forms(steps.replace('- run:', '- name: n\n        run:')), [])
+        for line in ('"a: !t": 1', "'b, *c': 2", '"[&d]": 3', "'x: *e': 4"):                                       # D11: a quote at column 0
+            self.assertEqual(ipc.unsupported_forms(f'{line}\n'), [], line)
+        for header in ('"steps":', "'steps':", 'steps:'):                                                          # D13: steps between quotes
+            quoted = f'jobs:\n  j:\n    {header}\n      - run: echo a, *b\n'
+            self.assertEqual(ipc.unsupported_forms(quoted), [], header)
+        # the same marks OUTSIDE quotes and outside an exempt run are still refused
+        self.assertIn('a YAML tag', ipc.unsupported_forms('name: x, !t\nk: [!t]\n'))
+        self.assertIn('a YAML alias', ipc.unsupported_forms('k: [a, *b]\n'))
+        self.assertIn('a YAML anchor', ipc.unsupported_forms('k: {a: &c 1}\n'))
+        self.assertIn('a YAML alias', ipc.unsupported_forms('jobs:\n  j:\n    nosteps:\n      - run: echo a, *b\n'))
+
+    def test_the_named_gate_is_not_judged_by_the_word_rules_its_digest_holds_it(self):
+        matrix, base, texts = self.tree()
+        self.assertEqual(messages(ipc.verify(matrix, base, texts), 'V-6'), [])       # it names the trigger and is pinned
+
+    def test_an_anchor_a_tag_a_block_scalar_and_a_quoted_on_are_unreadable(self):
+        # mutants R02, R03, R04 and R09 of the reviews of 289: each branch of on_unreadable needs its own case
+        for on in ('on: &events [push]\n', 'on: !!seq [push]\n', 'on: |\n  push\n', 'on: >\n  push\n', 'on: *events\n',
+                   '"on": *events\n', "'on': &events [push]\n", '"on": !!seq [push]\n', "'on': |\n  push\n"):
+            self.assertTrue(ipc.on_unreadable(self.workflow(on)), on)
+            matrix, base, texts = self.tree(pin=False)
+            texts['hidden.yml'] = self.workflow(on)
+            matrix['workflows'].append({'file': 'hidden.yml', 'function': 'identity_gate', 'triggers': ipc.scan_workflow(texts['hidden.yml'])['triggers'],
+                                        'id_token': False, 'assumes_role': False})
+            self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 hidden.yml: the triggers (on) cannot be read'), on)
+        for on in ('on: push\n', '"on": push\n', 'on: [push]\n', 'on:\n  push:\n'):
+            self.assertFalse(ipc.on_unreadable(self.workflow(on)), on)
+
+    def test_pull_request_target_without_a_workflow_on_disk_but_in_the_matrix(self):
+        matrix, base, texts = self.tree(pin=False)
+        del texts['identity-gate.yml']
+        self.assertTrue(messages(ipc.verify(matrix, base, texts), 'V-6 identity-gate.yml: the matrix declares pull_request_target'))
+
+
+class BaseMatrixOption(unittest.TestCase):
+    """``--base-matrix FILE``: the protected gate has the PR as plain data, so the base rules come from a file."""
+
+    def tree(self, root, matrix):
+        (root / ipc.MATRIX).parent.mkdir(parents=True, exist_ok=True)
+        (root / ipc.MATRIX).write_text(json.dumps(matrix), encoding='utf-8')
+        (root / ipc.WORKFLOWS).mkdir(parents=True, exist_ok=True)
+        for name, body in WORKFLOWS.items():
+            (root / ipc.WORKFLOWS / name).write_text(body, encoding='utf-8')
+
+    def test_exit_codes_with_a_base_matrix_file(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root, base_file = Path(scratch) / 'pr', Path(scratch) / 'base.json'
+            base_file.write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.tree(root, MATRIX)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 0)
+            weak = mutant()
+            weak['rules']['untrusted_triggers'].remove('push')
+            self.tree(root, weak)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 1)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'missing.json')]), 2)
+            base_file.write_text('{', encoding='utf-8')
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(base_file)]), 2)
+
+    def test_the_cli_prints_the_inert_first_step_and_still_exits_zero(self):
+        # P3 of the reviews of 289: the CI prints one INFO per addition the candidate makes to the pin; nothing tested the print.
+        with tempfile.TemporaryDirectory() as scratch:
+            root, base_file = Path(scratch) / 'pr', Path(scratch) / 'base.json'
+            base_file.write_text(json.dumps(MATRIX), encoding='utf-8')
+            added = mutant()
+            added['rules']['pull_request_target_allowed'] = {'identity-gate.yml': ['a' * 64]}
+            self.tree(root, added)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = ipc.main(['--repo-root', str(root), '--base-matrix', str(base_file)])
+            self.assertEqual(code, 0)
+            self.assertIn('INFO inert first step: rules.pull_request_target_allowed identity-gate.yml', out.getvalue())
+            self.assertIn('inert until the base has it', out.getvalue())
+            clean = io.StringIO()
+            self.tree(root, MATRIX)
+            with contextlib.redirect_stdout(clean), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ipc.main(['--repo-root', str(root), '--base-matrix', str(base_file)]), 0)
+            self.assertNotIn('INFO inert first step', clean.getvalue())
+
+    def test_base_ref_and_base_matrix_are_exclusive(self):
+        # With a ref that EXISTS: without the exclusivity the check would run and pass (exit 0), so exit 2 proves it.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'pr'
+            self.tree(root, MATRIX)
+            git = ['git', '-C', str(root), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false']
+            subprocess.run(['git', 'init', '-q', str(root)], check=True, capture_output=True)
+            subprocess.run(git + ['add', '.'], check=True, capture_output=True)
+            subprocess.run(git + ['commit', '-q', '-m', 'base'], check=True, capture_output=True)
+            (Path(scratch) / 'b.json').write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'HEAD']), 0)
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'b.json')]), 0)
+            self.assertEqual(run(['--repo-root', str(root), '--base-ref', 'HEAD', '--base-matrix', str(Path(scratch) / 'b.json')]), 2)
+
+    def test_the_pr_tree_is_not_a_git_repository_and_the_check_does_not_need_one(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'pr'
+            self.tree(root, MATRIX)
+            (Path(scratch) / 'b.json').write_text(json.dumps(MATRIX), encoding='utf-8')
+            self.assertFalse((root / '.git').exists())
+            self.assertEqual(run(['--repo-root', str(root), '--base-matrix', str(Path(scratch) / 'b.json')]), 0)
 
 
 class HomTrustPinned(unittest.TestCase):

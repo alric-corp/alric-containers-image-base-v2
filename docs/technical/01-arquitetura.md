@@ -19,7 +19,7 @@ pacotes de domínio:
 
 | Camada | Caminho | Papel | Pode fazer I/O? |
 | --- | --- | --- | --- |
-| Domínio do catálogo | `catalog/` (`model.py`, `units.py`) | As nove Release Units, seus 18 artefatos e a validação atômica de uma seleção (`validate_selection`) | Não |
+| Domínio do catálogo | `catalog/` (`model.py`, `units.py`) | As doze Release Units, seus 24 artefatos e a validação atômica de uma seleção (`validate_selection`) | Não |
 | Domínio do ciclo de vida | `lifecycle/` (`identity.py`, `model.py`, `ports.py`, `rules.py`, `usecases.py`) | Identidades, modelo (Release, Approval, Gate, Eligibility), as portas, as regras puras e os casos de uso `plan`, `promote` e `reconcile` | Não. Só chama portas |
 | Adapters | `adapters/` | Implementam as portas e os codecs sem tocar o sistema: JSON canônico dos registros no S3, leitura do índice e do registro ECR, o `ArtifactVerifier`, a política de scan (`scan_policy.py`), a política de confiança (`trust_policy.py`) e os componentes de saúde (`health_*.py`) | Não. Recebem um transporte injetado |
 | Drivers | `drivers/` | O I/O concreto atrás dos transportes: S3 e ECR por `boto3`, STS, arquivos de política, relógio do sistema, processos do `cosign` e do `trivy`, leitura do GitHub | Sim, cada módulo só com o que o teste lhe concede |

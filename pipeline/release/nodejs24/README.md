@@ -5,13 +5,14 @@ num APK da Factory (`pipeline/melange/image-base-nodejs-24.yaml`). Nenhuma image
 `pipeline/frameworks/nodejs24.yaml` e `nodejs24-dev.yaml` continuam com o `nodejs-24` do Wolfi, e a troca
 da unidade é outra decisão.
 
-Versão fixada: 24.22.3, release de segurança de 2026-11-10 e a mais nova da linha 24 em
-`https://nodejs.org/dist/index.json`, lido em 2026-11-19. O Wolfi tem o `nodejs-24 24.22.3-r2`, da mesma
-versão do Node.
+Versão fixada: a do `PINS` que a receita nomeia (o diretório `v<versão>/`); a atualização de versão entra só por PR
+mecânico (D19), que não edita este arquivo. Primeira versão fixada: 24.22.3, release de segurança de 2026-11-10 e a mais
+nova da linha 24 em `https://nodejs.org/dist/index.json`, lido em 2026-11-19. O Wolfi tinha o `nodejs-24 24.22.3-r2`, da
+mesma versão do Node.
 
 ## Âncora de confiança
 
-Fixada aqui, em `keys/` e em `v24.22.3/`. Muda só por PR revisado.
+Fixada aqui, em `keys/` e em `v<versão>/`. Muda só por PR revisado.
 
 - Manifest oficial: `https://nodejs.org/dist/v<versão>/SHASUMS256.txt`, com a assinatura OpenPGP destacada
   `https://nodejs.org/dist/v<versão>/SHASUMS256.txt.sig`. Os dois estão em `v24.22.3/`, byte a byte como

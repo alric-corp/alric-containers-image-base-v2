@@ -20,15 +20,19 @@ o check obrigatório passou no head; head e base são os vigentes. O que não co
 corte 2 a produz com ``verify-release.sh``), a ausência de CVE (D46 e D41 entram como campos obrigatórios da
 evidência, não são calculados aqui) e o que acontece depois do merge.
 """
+import base64
+import binascii
 import hashlib
 import json
 import re
 from urllib.parse import urlsplit
 
 HEX64 = re.compile(r'[0-9a-f]{64}')
-VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+# no leading zero: 1.2.04 is not a version the vendor publishes, and it must not compare as 1.2.4
+NUMBER = r'(?:0|[1-9][0-9]*)'
+VERSION = re.compile(NUMBER + r'\.' + NUMBER + r'\.' + NUMBER)
 KINDS = {
-    'version': re.compile(r'  version: "(?P<v>[0-9]+\.[0-9]+\.[0-9]+)"'),
+    'version': re.compile(r'  version: "(?P<v>' + NUMBER + r'\.' + NUMBER + r'\.' + NUMBER + ')"'),
     'epoch': re.compile(r'  epoch: [0-9]+'),
     'url': re.compile(r'  url: (?P<u>https://[^\s"\'#]+)'),
     'uri': re.compile(r'      uri: (?P<u>https://[^\s"\'#]+)'),
@@ -37,12 +41,19 @@ KINDS = {
     'comment': re.compile(r'\s*#.*'),
 }
 ARCH_OF_URI = (('-linux-x64.tar.xz', 'x86_64'), ('-linux-arm64.tar.xz', 'aarch64'))
+# The prefixes a policy must always forbid, whatever else it lists: the workflows, the verifier and the executor, the
+# identity matrix, the policy itself, the release folders and the tests. A policy that drops one is not a policy.
+FORBIDDEN_FLOOR = {'.github/', 'infra/', 'policies/', 'pipeline/identity/', 'pipeline/mechanical-update/', 'pipeline/scripts/',
+                   'pipeline/release/', 'tests/', 'build_tests/'}
 POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'required_checks_app', 'authors',
-               'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'paths'}
+               'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'contract', 'paths'}
 CHANGE_CLASS = 'version_update'
 # CR, VT, FF, FS, GS, RS, NEL, LS and PS also end a line for str.splitlines and for some YAML readers.
 FOREIGN_TERMINATORS = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
 SHA1 = re.compile(r'[0-9a-f]{40}')
+RECIPE_ENTRY = {'path', 'status', 'mode_before', 'mode_after', 'binary', 'truncated', 'before', 'after', 'before_blob', 'after_blob'}
+RELEASE_ENTRY = {'path', 'status', 'mode_before', 'mode_after', 'after_b64', 'after_blob'}
+RELEASE_NAMES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
 
 
 class Hold(Exception):
@@ -92,10 +103,27 @@ def load_policy(raw):
           and all(type(policy[k]) is int and policy[k] > 0 for k in ('max_files', 'max_commits', 'max_file_bytes'))
           and isinstance(policy['required_checks_app'], str) and policy['required_checks_app']
           and isinstance(policy['authors'], list) and all(type(a) is int and a > 0 for a in policy['authors'])
-          and isinstance(policy['forbidden_prefixes'], list) and isinstance(policy['paths'], dict)
+          and isinstance(policy['forbidden_prefixes'], list)
+          and all(isinstance(p, str) and p.endswith('/') for p in policy['forbidden_prefixes'])
+          and FORBIDDEN_FLOOR <= set(policy['forbidden_prefixes']) and isinstance(policy['paths'], dict)
           and policy['paths'])
     if not ok:
         raise Hold('POLICY_INVALID', 'política fora do contrato')
+    spec = policy['contract']
+    if (not isinstance(spec, dict) or set(spec) != {'name', 'generator_versions', 'family', 'units', 'route_active_units', 'recipe', 'release_dir',
+                                                  'frameworks_dir'}
+            or spec['name'] != 'factory-recipe-generator-d19-v3' or not isinstance(spec['generator_versions'], list)
+            or not spec['generator_versions'] or not all(isinstance(v, str) and VERSION.fullmatch(v) for v in spec['generator_versions'])
+            or not isinstance(spec['family'], str) or not isinstance(spec['units'], dict) or not spec['units']
+            or not all(isinstance(u, str) and isinstance(m, str) and m.isdigit() for u, m in spec['units'].items())
+            or not isinstance(spec['route_active_units'], list) or not all(isinstance(u, str) for u in spec['route_active_units'])
+            or len(set(spec['route_active_units'])) != len(spec['route_active_units'])
+            or not set(spec['route_active_units']) <= set(spec['units'])
+            or spec['recipe'].count('{major}') != 1 or spec['release_dir'].count('{major}') != 1
+            or spec['release_dir'].count('{version}') != 1 or not spec['release_dir'].endswith('/')
+            or not isinstance(spec['frameworks_dir'], str) or not spec['frameworks_dir'].endswith('/')
+            or any(spec[k].startswith(p) for k in ('recipe', 'release_dir') for p in policy['forbidden_prefixes'] if p != 'pipeline/release/')):
+        raise Hold('POLICY_INVALID', 'contrato do gerador fora do contrato da política')
     expanded = {}
     for template, rule in policy['paths'].items():
         if (not isinstance(rule, dict) or set(rule) != {'units', 'parser', 'hosts', 'kinds'}
@@ -157,13 +185,13 @@ def check_file(policy, entry, proposal):
     rule = policy['paths'][path]
     if entry['status'] != 'modified' or entry['mode_before'] != '100644' or entry['mode_after'] != '100644':
         raise Hold('FILE_NOT_MODIFIED_IN_PLACE', f'{path}: {entry["status"]}')
-    if entry['binary'] or entry['truncated']:
+    if entry['binary'] is not False or entry['truncated'] is not False:
         raise Hold('FILE_NOT_TEXT_OR_TRUNCATED', path)
     before, after = entry['before'], entry['after']
     for text, oid in ((before, entry['before_blob']), (after, entry['after_blob'])):
         if not (isinstance(text, str) and blob_oid(text) == oid):
             raise Hold('BLOB_MISMATCH', f'{path}: o conteúdo não é o objeto do repositório')
-    if max(len(before), len(after)) > policy['max_file_bytes']:
+    if max(len(before.encode('utf-8')), len(after.encode('utf-8'))) > policy['max_file_bytes']:
         raise Hold('FILE_TOO_LARGE', path)
     old, new = proposal['old_version'], proposal['new_version']
     old_lines, new_lines = lines_of(before, path), lines_of(after, path)
@@ -184,6 +212,48 @@ def check_file(policy, entry, proposal):
     if not changed:
         raise Hold('FILE_UNCHANGED', path)
     return pins(after)
+
+
+def release_paths(policy, proposal):
+    """The exact files of the release folder of the new version a mechanical update may add."""
+    spec = policy['contract']
+    major = spec['units'].get(proposal['unit'])
+    if major is None:
+        raise Hold('UNIT_MISMATCH', f'{proposal["unit"]} não é uma unidade do contrato do gerador')
+    folder = spec['release_dir'].replace('{major}', major).replace('{version}', proposal['new_version'])
+    return {folder + name for name in RELEASE_NAMES}
+
+
+def route_active(policy, unit):
+    """Whether the policy lists the unit as one whose official route is in use (the generator then emits its apko pair)."""
+    return unit in policy['contract']['route_active_units']
+
+
+def apko_paths(policy, proposal):
+    """The two apko configurations of the unit, only when the policy says its route is active; otherwise none."""
+    spec = policy['contract']
+    if not route_active(policy, proposal['unit']):
+        return set()
+    return {spec['frameworks_dir'] + proposal['unit'] + suffix for suffix in ('.yaml', '-dev.yaml')}
+
+
+def check_release_file(policy, entry, expected, *, rewritable=False):
+    """A file the PR adds to the release folder: its bytes must be the ones the contract pins (a signature has no pin)."""
+    path = entry['path']
+    ok = (entry['status'] == 'added' and entry['mode_before'] is None) or (
+        rewritable and entry['status'] == 'modified' and entry['mode_before'] == '100644')
+    if not ok or entry['mode_after'] != '100644':
+        raise Hold('FILE_NOT_ADDED_AS_REGULAR', path)
+    try:
+        data = base64.b64decode(entry['after_b64'], validate=True) if isinstance(entry['after_b64'], str) else None
+    except (binascii.Error, ValueError):
+        data = None
+    if data is None or not data or len(data) > policy['max_file_bytes']:
+        raise Hold('FILE_TOO_LARGE', path)
+    if hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != entry['after_blob']:
+        raise Hold('BLOB_MISMATCH', f'{path}: o conteúdo não é o objeto do repositório')
+    if expected is not None and sha256(data) != expected:
+        raise Hold('RELEASE_FILE_NOT_THE_CONTRACT', path)
 
 
 def check_evidence(evidence, proposal):
@@ -233,6 +303,40 @@ def check_checks(policy, checks, head_sha):
             raise Hold('CI_FAILED', f'{c.get("name")}: {c.get("conclusion")}')
 
 
+COMMIT_KEYS = {'sha', 'author_id', 'committer_id', 'message', 'parents', 'files'}
+CO_AUTHOR = re.compile(r'(?im)^\s*co-authored-by\s*:')
+
+
+def check_commits(policy, details, expected, allowed_paths, head_sha):
+    """Every commit of the PR, not only its final diff: a commit added and reverted still goes into the history.
+
+    Each commit is by the automation account (author and committer), has one parent, names no co-author, and touches
+    only files the mechanical update may touch. The final diff cannot show a forbidden file that a later commit
+    reverted; the commit that added it can."""
+    if not isinstance(details, list) or len(details) != expected or not details:
+        raise Hold('COMMITS_INCOMPLETE', 'os commits lidos não são os do PR')
+    if not isinstance(details[-1], dict) or details[-1].get('sha') != head_sha:
+        raise Hold('COMMITS_NOT_THE_HEAD', 'o último commit lido não é o head do PR')
+    seen = set()
+    for commit in details:
+        if not isinstance(commit, dict) or set(commit) != COMMIT_KEYS:
+            raise Hold('FACTS_INVALID', 'commit fora do contrato')
+        sha = commit['sha']
+        if not isinstance(sha, str) or not SHA1.fullmatch(sha) or sha in seen:
+            raise Hold('FACTS_INVALID', 'SHA de commit inválido ou repetido')
+        seen.add(sha)
+        if type(commit['parents']) is not int or commit['parents'] != 1:
+            raise Hold('COMMIT_NOT_LINEAR', f'{sha[:12]}: {commit["parents"]!r} pais')
+        for key in ('author_id', 'committer_id'):
+            if type(commit[key]) is not int or commit[key] not in policy['authors']:
+                raise Hold('COMMIT_AUTHOR_NOT_ALLOWED', f'{sha[:12]}: {key}')
+        if not isinstance(commit['message'], str) or CO_AUTHOR.search(commit['message']):
+            raise Hold('COMMIT_HAS_CO_AUTHOR', sha[:12])
+        if (not isinstance(commit['files'], list) or not all(isinstance(f, str) for f in commit['files'])
+                or not commit['files'] or not set(commit['files']) <= allowed_paths):
+            raise Hold('COMMIT_TOUCHES_OUTSIDE_THE_UPDATE', f'{sha[:12]}: arquivos fora dos que a atualização pode tocar')
+
+
 def check_pr(policy, pr):
     keys = {'number', 'state', 'draft', 'merged', 'base_ref', 'head_sha', 'base_sha', 'develop_sha',
             'head_repo_id', 'base_repo_id', 'author_id', 'changed_files', 'commits'}
@@ -262,7 +366,8 @@ def decide(policy_raw, facts_raw):
     try:
         policy = load_policy(policy_raw)
         facts = strict_json(facts_raw, 'fatos')
-        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'checks', 'proposal', 'evidence'}:
+        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'commit_details', 'checks', 'proposal', 'evidence', 'contract_files',
+                                                         'contract_optional'}:
             raise Hold('FACTS_INVALID', 'fatos fora do contrato')
         pr = facts['pr']
         check_pr(policy, pr)
@@ -274,11 +379,20 @@ def decide(policy_raw, facts_raw):
             raise Hold('CHANGE_CLASS_NOT_SUPPORTED', str(proposal['change_class']))
         if not version_tuple(proposal['new_version']) > version_tuple(proposal['old_version']):
             raise Hold('VERSION_NOT_NEWER', f'{proposal["old_version"]} -> {proposal["new_version"]}')
+        contract_files = facts['contract_files']
+        if (not isinstance(contract_files, dict) or not contract_files
+                or not all(isinstance(k, str) and (v is None or (isinstance(v, str) and HEX64.fullmatch(v)))
+                           for k, v in contract_files.items())):
+            raise Hold('FACTS_INVALID', 'contract_files fora do contrato')
+        apko = apko_paths(policy, proposal)
+        optional = facts['contract_optional']
+        if not isinstance(optional, list) or not all(isinstance(p, str) for p in optional) or not set(optional) <= apko:
+            raise Hold('FACTS_INVALID', 'contract_optional só pode nomear as configurações apko da unidade')
+        allowed_release = release_paths(policy, proposal) | apko
         files = facts['files']
-        if not isinstance(files, list) or not files or len(files) > policy['max_files'] \
-                or not all(isinstance(f, dict) and set(f) == {'path', 'status', 'mode_before', 'mode_after', 'binary',
-                                                              'truncated', 'before', 'after', 'before_blob', 'after_blob'}
-                        for f in files):
+        # the limit is per kind of PR: the recipe and the three release files, plus the apko pair of a route-active unit
+        if (not isinstance(files, list) or not files or len(files) > policy['max_files'] + len(apko)
+                or not all(isinstance(f, dict) and set(f) in (RECIPE_ENTRY, RELEASE_ENTRY) for f in files)):
             raise Hold('FILES_INVALID', 'lista de arquivos vazia, grande ou fora do contrato')
         if pr['changed_files'] != len(files):
             raise Hold('FILES_INCOMPLETE', f'o PR altera {pr["changed_files"]} arquivos e os fatos trazem {len(files)}')
@@ -286,17 +400,32 @@ def decide(policy_raw, facts_raw):
         if len(set(paths)) != len(paths):
             raise Hold('FILES_INVALID', 'caminho repetido')
         for path in paths:
-            if not isinstance(path, str) or any(path.startswith(p) for p in policy['forbidden_prefixes']):
+            if not isinstance(path, str):
                 raise Hold('FORBIDDEN_PATH', str(path))
+            if path in allowed_release:
+                continue
+            if any(path.startswith(p) for p in policy['forbidden_prefixes']):
+                raise Hold('FORBIDDEN_PATH', path)
             if path not in policy['paths']:
                 raise Hold('OUTSIDE_ALLOWLIST', path)
             if policy['paths'][path]['unit'] != proposal['unit']:
                 raise Hold('UNIT_MISMATCH', path)
+        if set(paths) - set(contract_files) or not set(contract_files) - set(paths) <= set(optional):
+            raise Hold('FILES_NOT_THE_CONTRACT', 'o PR e o contrato do gerador não têm os mesmos arquivos')
+        check_commits(policy, facts['commit_details'], pr['commits'],
+                      allowed_release | {policy['contract']['recipe'].replace('{major}', policy['contract']['units'][proposal['unit']])}, pr['head_sha'])
         check_evidence(facts['evidence'], proposal)
         for entry in files:
+            if entry['path'] in allowed_release:
+                check_release_file(policy, entry, contract_files[entry['path']], rewritable=entry['path'] in apko)
+                continue
+            if set(entry) != RECIPE_ENTRY:
+                raise Hold('FILES_INVALID', f'{entry["path"]}: a receita não traz texto antes e depois')
             new_pins = check_file(policy, entry, proposal)
             if new_pins['version'] != [proposal['new_version']] or pins(entry['before'])['version'] != [proposal['old_version']]:
                 raise Hold('VERSION_MISMATCH', entry['path'])
+            if contract_files[entry['path']] is None or sha256(entry['after'].encode('utf-8')) != contract_files[entry['path']]:
+                raise Hold('RECIPE_NOT_THE_CONTRACT', entry['path'])
             if new_pins['tarball'] != facts['evidence']['tarball_sha256'] \
                     or new_pins['binary'] != facts['evidence']['binary_sha256']:
                 raise Hold('HASH_MISMATCH', entry['path'])

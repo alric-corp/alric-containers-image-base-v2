@@ -1,0 +1,17 @@
+# CPython 3.13.18 (2026-10-25): the official source release, the version of the current image.
+# Source: https://www.python.org/ftp/python/3.13.18/ ; the python.org API (release 1169) lists the
+# same SHA-256 for the tarball, read on 2026-11-20.
+#
+# "tarball" is the file the recipe fetches. "bundle" is the official Sigstore bundle next to it,
+# kept here byte for byte; its message digest is the tarball hash, and verify-release.sh checks
+# its signature with the identity and issuer pinned in ../SIGNER. "patches-commit" and "patch" are
+# the Wolfi patches the recipe applies, from wolfi-dev/os at that commit (python-3.13/).
+version 3.13.18
+tarball Python-3.13.18.tar.xz abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68
+bundle Python-3.13.18.tar.xz.sigstore cca3dcf0d3be739380ff0d0694b6ab96160d9bdbda29984bea723e548d514ca8
+patches-commit 3c6d2d762066a5534149f1b726054cecf6ca71cf
+patch 0001-gh-146207-Add-support-for-OpenSSL-4.0.0-alpha1-14621.patch 0358cef2bc606a40f938aacb3353e7a1f4fb4bb55f19223865aebac451f3dbb2
+patch 0002-gh-148600-Add-Modules-_ssl_data_40.h-data-148601.patch 2ebbfbc5c471ed5f2f67f0e8effa4395917a35f073a5d584a319f452085f889c
+patch 0003-gh-148292-Update-_ssl._SSLSocket-for-OpenSSL-4-14910.patch 7ea72631d79bb904249101e25c419a0ef84bfecd1217c89251365d3eee58205f
+patch 0005-3.13-gh-156369-Update-OpenSSL-error-ID-data-GH-15638.patch cc426fb4ddae14cbce8e352c5023b6e02a5f81d19bb1e5a7aa2831aeccddb01d
+patch 0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch caf3cdb5dbc81914cea09a358a0e12a148093621dc9e80a3e72f3f657ab7ea8f

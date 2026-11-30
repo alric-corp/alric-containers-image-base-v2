@@ -565,7 +565,7 @@ class CatalogParityTests(unittest.TestCase):
     def test_py04_repository_names_follow_the_ecr_rules(self):
         names = [f'image-base-{artifact}' for artifact in load_json(INFRA / 'catalog' / 'artifacts.json')]
         names.append('distroless-v2-conformance')
-        self.assertEqual(len(names), 19)
+        self.assertEqual(len(names), 25)
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(2 <= len(name) <= 256)
@@ -577,7 +577,7 @@ class CatalogParityTests(unittest.TestCase):
         bootstrap_hom = (INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(
             encoding='ascii')
         hom = (INFRA / 'hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 57), (bootstrap, 6), (bootstrap_hom, 6), (hom, 57)):
+        for text, count in ((dev, 69), (bootstrap, 6), (bootstrap_hom, 6), (hom, 69)):
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -678,7 +678,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         verifier = (INFRA / 'tools' / 'verify_plan.py').read_text(encoding='ascii')
         self.assertIn("ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')", verifier)
         self.assertIn("'no_kms_resources_or_permissions'", verifier)
-        self.assertEqual(len(contract_addresses('hom')), 57)
+        self.assertEqual(len(contract_addresses('hom')), 69)
         self.assertEqual(len(contract_addresses('bootstrap-hom')), 6)
 
     def test_providers_backends_and_module_versions_are_the_contract_text(self):
@@ -1282,7 +1282,8 @@ class PlanVerifierTests(unittest.TestCase):
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
         # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
-        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 57), ('hom', 57)):
+        # D11 adds six repositories and their lifecycle policies to each data root.
+        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 69), ('hom', 69)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -1299,8 +1300,8 @@ class PlanVerifierTests(unittest.TestCase):
                     expected_policies = {
                         'bootstrap': 1,
                         'bootstrap-hom': 1,
-                        'dev': 22,
-                        'hom': 22,
+                        'dev': 28,
+                        'hom': 28,
                     }[root]
                     self.assertEqual(sum(check.startswith('policy ') for check in checks), expected_policies)
                     self.assertEqual(sum(check == 'no_iam_resources' for check in checks), 1)
@@ -1673,21 +1674,32 @@ if __name__ == '__main__':
 # --- #132: an update of the DEV repositories output that only adds the created repositories ---
 
 NEW_ARTIFACTS = ('python3-13-dev', 'python3-14-dev')
+# D11 (#211): the six artifacts of go1-27, nodejs26 and python3-15. Their plan creates only the
+# repository and the lifecycle policy of each (D17: only new resources of these six repositories).
+D11_ARTIFACTS = ('go1-27', 'go1-27-dev', 'nodejs26', 'nodejs26-dev', 'python3-15', 'python3-15-dev')
 
 
-def catalog_artifacts():
+def artifacts_file():
+    """The artifacts as infra/catalog/artifacts.json lists them.
+
+    It has a name of its own: under the name ``catalog_artifacts`` it replaced, in this module, the
+    function of the package imported at the top, and PY-01 and PY-02 compared the file with itself
+    (D17, P2, on #211)."""
     return json.loads((INFRA / 'catalog' / 'artifacts.json').read_text(encoding='utf-8'))
 
 
-def catalog_growth_plan(new=NEW_ARTIFACTS):
+def catalog_growth_plan(new=NEW_ARTIFACTS, extra_outputs=None):
     """The expected plan of #122 (P6 of 6775109423): the repository and lifecycle of each new
     artifact created, every other address no-op, roles deleted, and repositories updated from the
-    value the prior state holds to the same value plus one entry per new artifact."""
-    created = {f'module.image_base_repository["{artifact}"].{kind}.this' for artifact in new
-               for kind in ('aws_ecr_repository', 'aws_ecr_lifecycle_policy')}
+    value the prior state holds to the same value plus one entry per new artifact.
+
+    ``extra_outputs`` replaces the roles deletion of #122: D11 comes after that apply, so its plan
+    has no roles output (``{}``)."""
+    created = {f'module.image_base_repository["{artifact}"].{resource}' for artifact in new
+               for resource in ('aws_ecr_repository.this', 'aws_ecr_lifecycle_policy.this[0]')}
     plan = synthetic_plan('dev', [address for address in contract_addresses('dev') if address not in created],
-                          extra_outputs={'roles': ['delete']})
-    artifacts = catalog_artifacts()
+                          extra_outputs={'roles': ['delete']} if extra_outputs is None else extra_outputs)
+    artifacts = artifacts_file()
     before = {'image_base': {a: f'image-base-{a}' for a in artifacts if a not in new},
               'conformance': 'distroless-v2-conformance'}
     after = {'image_base': {a: f'image-base-{a}' for a in artifacts}, 'conformance': 'distroless-v2-conformance'}
@@ -1717,6 +1729,39 @@ class OutputUpdateTests(unittest.TestCase):
         self.assertEqual(report['result'], 'PASS')
         detail = next(check['detail'] for check in report['checks'] if check['check'] == 'output repositories')
         self.assertIn("['python3-13-dev', 'python3-14-dev'] added", detail)
+
+    def test_the_expected_plan_of_d11_passes(self):
+        # D17 (#211): twelve creations, the repository and the lifecycle policy of each of the six
+        # repositories, every other address no-op, and the repositories output gaining six entries.
+        plan = catalog_growth_plan(D11_ARTIFACTS, extra_outputs={})
+        created = sorted(change['address'] for change in plan['resource_changes']
+                         if change['change']['actions'] == ['create'])
+        self.assertEqual(created, sorted(f'module.image_base_repository["{artifact}"].{resource}'
+                                         for artifact in D11_ARTIFACTS
+                                         for resource in ('aws_ecr_lifecycle_policy.this[0]', 'aws_ecr_repository.this')))
+        self.assertEqual({tuple(change['change']['actions']) for change in plan['resource_changes']
+                          if change['address'] not in created}, {('no-op',)})
+        self.assertEqual({name for name, change in plan['output_changes'].items() if change['actions'] != ['no-op']},
+                         {'repositories'})
+        report = VERIFIER.verify('dev', plan)
+        self.assertEqual((failed_checks(report), report['result']), ([], 'PASS'))
+        detail = next(check['detail'] for check in report['checks'] if check['check'] == 'output repositories')
+        self.assertIn(f'{list(D11_ARTIFACTS)} added', detail)
+
+    def test_the_d11_plan_fails_with_any_change_beyond_the_six_repositories(self):
+        for address in ('module.image_base_repository["go1-26"].aws_ecr_repository.this',
+                        'module.image_base_repository["python3-14-dev"].aws_ecr_lifecycle_policy.this[0]'):
+            for actions in (['update'], ['delete'], ['delete', 'create']):
+                with self.subTest(address=address, actions=actions):
+                    plan = catalog_growth_plan(D11_ARTIFACTS, extra_outputs={})
+                    change_of(plan, address)['change']['actions'] = actions
+                    self.assertEqual(VERIFIER.verify('dev', plan)['result'], 'FAIL')
+        # One of the six missing from the plan is not the D11 plan either.
+        partial = catalog_growth_plan(D11_ARTIFACTS[:-1], extra_outputs={})
+        self.assertNotEqual(
+            sorted(change['address'] for change in partial['resource_changes'] if change['change']['actions'] == ['create']),
+            sorted(change['address'] for change in catalog_growth_plan(D11_ARTIFACTS, extra_outputs={})['resource_changes']
+                   if change['change']['actions'] == ['create']))
 
     def test_one_new_artifact_passes_too(self):
         self.assertEqual(failed_checks(VERIFIER.verify('dev', catalog_growth_plan(('python3-14-dev',)))), [])

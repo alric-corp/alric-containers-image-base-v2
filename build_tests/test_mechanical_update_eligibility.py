@@ -5,6 +5,7 @@ versão e hashes próprios. Nenhum caso lê a versão viva de uma receita do rep
 da receita não pode reprovar estes testes. Só um teste lê as receitas vivas, e só para provar que o leitor de
 pins ainda as entende, sem fixar versão. Cada HOLD fixa o código do motivo, não só a decisão.
 """
+import base64
 import copy
 import hashlib
 import json
@@ -20,6 +21,7 @@ import mechanical_update_eligibility as elig  # noqa: E402
 AUTHOR = 4242
 _policy = json.loads((ROOT / 'pipeline/mechanical-update/D19.json').read_bytes())
 _policy['authors'] = [AUTHOR]
+_policy['max_files'] = 8  # production needs 4; the tests add files to see which rule refuses them
 POLICY = json.dumps(_policy).encode()
 HEAD, BASE = 'a' * 40, 'b' * 40
 CHECK = 'Suite and architecture tests (Python 3.15)'
@@ -91,14 +93,37 @@ def entry(path, before, after):
             'before_blob': elig.blob_oid(before), 'after_blob': elig.blob_oid(after)}
 
 
+def release_entry(path, data):
+    raw = data if isinstance(data, bytes) else data.encode()
+    return {'path': path, 'status': 'added', 'mode_before': None, 'mode_after': '100644',
+            'after_b64': base64.b64encode(raw).decode(), 'after_blob': hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()}
+
+
+def release_files(unit, version):
+    major = unit[-2:]
+    folder = f'pipeline/release/nodejs{major}/v{version}/'
+    return {folder + 'PINS': f'pins {unit} {version}\n'.encode(), folder + 'SHASUMS256.txt': f'manifest {version}\n'.encode(),
+            folder + 'SHASUMS256.txt.sig': b'\x89signature\x00' + version.encode()}
+
+
 def update(unit='nodejs24', old=OLD, new=NEW):
     major = unit[-2:]
     tar, binary = hashes(new)
+    recipe_after = recipe(new, major)
+    release = release_files(unit, new)
+    contract_files = {f'pipeline/melange/image-base-nodejs-{major}.yaml': hashlib.sha256(recipe_after.encode()).hexdigest()}
+    for path, data in release.items():
+        contract_files[path] = None if path.endswith('.sig') else hashlib.sha256(data).hexdigest()
     return {
         'pr': {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
                'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7,
-               'author_id': AUTHOR, 'changed_files': 1, 'commits': 1},
-        'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe(new, major))],
+               'author_id': AUTHOR, 'changed_files': 4, 'commits': 1},
+        'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe_after)]
+                 + [release_entry(path, data) for path, data in release.items()],
+        'commit_details': [{'sha': HEAD, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': f'chore: update {unit} to {new}\n',
+                            'parents': 1, 'files': sorted(contract_files)}],
+        'contract_files': contract_files,
+        'contract_optional': [],
         'checks': [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}],
         'proposal': {'unit': unit, 'old_version': old, 'new_version': new, 'change_class': 'version_update'},
         'evidence': {'version': new, 'tarball_sha256': tar, 'binary_sha256': binary,
@@ -123,6 +148,8 @@ def sync(facts):
         for key in ('before', 'after'):
             if isinstance(e, dict) and isinstance(e.get(key), str):
                 e[key + '_blob'] = elig.blob_oid(e[key])
+        if isinstance(e, dict) and isinstance(e.get('after'), str) and e.get('path') in facts.get('contract_files', {}):
+            facts['contract_files'][e['path']] = hashlib.sha256(e['after'].encode()).hexdigest()
 
 
 def decide(facts, policy=POLICY):
@@ -130,8 +157,8 @@ def decide(facts, policy=POLICY):
 
 
 class EligibleTests(unittest.TestCase):
-    def test_the_recipe_part_of_an_update_is_eligible_in_isolation(self):
-        """Only the recipe file: the release folder of a real update is the corte 2, so scenario 1 of D19-R1 is not reachable yet."""
+    def test_a_complete_update_of_each_node_unit_is_eligible(self):
+        """The recipe and the release folder of the new version (PINS, manifest, signature): the files of a real update."""
         for unit, old, new in (('nodejs24', '1.2.3', '1.2.4'), ('nodejs22', '2.3.4', '2.3.5')):
             with self.subTest(unit=unit):
                 result = decide(update(unit, old, new))
@@ -241,6 +268,7 @@ class HoldTests(unittest.TestCase):
         lenient = json.loads(POLICY)
         lenient['authors'] = [1]
         facts = update()
+        facts['commit_details'][0].update(author_id=1, committer_id=1)
         facts['pr']['author_id'] = True
         result = decide(facts, json.dumps(lenient).encode())
         self.assertEqual((result['decision'], result['reasons'][0]['code']), ('HOLD', 'AUTHOR_NOT_ALLOWED'))
@@ -273,6 +301,324 @@ class HoldTests(unittest.TestCase):
         for slug in ('some-other-app', None, ''):
             with self.subTest(slug=slug):
                 self.case(lambda f, slug=slug: f['checks'][0].update(app_slug=slug), 'CI_INCONCLUSIVE')
+
+    def release_path(self, facts, name):
+        return next(e['path'] for e in facts['files'] if e['path'].endswith('/' + name))
+
+    def release_entry_of(self, facts, name):
+        return next(e for e in facts['files'] if e['path'].endswith('/' + name))
+
+    def test_the_release_folder_files_are_exactly_the_three_of_the_new_version(self):
+        """Corte 2: nothing else of pipeline/release/ is a mechanical change (coverage, keys, verifier, old versions)."""
+        for rel in ('coverage/assessment.json', 'keys/PINNED', 'verify-release.sh', 'derive-binary-hash.sh', 'check-recipe-pins.sh',
+                    'README.md', 'v1.2.3/PINS', 'v1.2.4/SHASUMS256.txt.asc', 'v1.2.4/PINS.bak', 'v1.2.4/sub/PINS', 'v1.2.5/PINS'):
+            with self.subTest(rel=rel):
+                def extra(f, rel=rel):
+                    f['files'].append(release_entry(f'pipeline/release/nodejs24/{rel}', b'x'))
+                self.case(extra, 'FORBIDDEN_PATH')
+        self.case(lambda f: f['files'].append(release_entry('pipeline/release/nodejs22/v1.2.4/PINS', b'x')), 'FORBIDDEN_PATH')
+
+    def test_a_pr_that_lacks_a_file_of_the_contract_or_adds_one_it_lacks_is_held(self):
+        for name in ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'):
+            with self.subTest(missing=name):
+                self.case(lambda f, n=name: f['files'].remove(self.release_entry_of(f, n)), 'FILES_NOT_THE_CONTRACT')
+        self.case(lambda f: f['contract_files'].update({'pipeline/release/nodejs24/v1.2.4/extra': None}), 'FILES_NOT_THE_CONTRACT')
+        self.case(lambda f: f['contract_files'].pop(self.release_path(f, 'PINS')), 'FILES_NOT_THE_CONTRACT')
+
+    def test_the_release_files_must_be_the_bytes_the_contract_pins(self):
+        for name in ('PINS', 'SHASUMS256.txt'):
+            with self.subTest(name=name):
+                def tamper(f, n=name):
+                    e = self.release_entry_of(f, n)
+                    raw = base64.b64decode(e['after_b64']) + b'extra'
+                    e['after_b64'] = base64.b64encode(raw).decode()
+                    e['after_blob'] = hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()
+                self.case(tamper, 'RELEASE_FILE_NOT_THE_CONTRACT')
+        def other_pin(f):
+            f['contract_files'][self.release_path(f, 'PINS')] = fake('another pins')
+        self.case(other_pin, 'RELEASE_FILE_NOT_THE_CONTRACT')
+
+    def test_the_signature_is_candidate_data_with_no_pin_but_it_must_be_a_real_added_file(self):
+        def other_signature(f):
+            e = self.release_entry_of(f, 'SHASUMS256.txt.sig')
+            raw = b'another signature file'
+            e['after_b64'] = base64.b64encode(raw).decode()
+            e['after_blob'] = hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest()
+        facts = update()
+        other_signature(facts)
+        self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
+        def empty(f):
+            e = self.release_entry_of(f, 'SHASUMS256.txt.sig')
+            e['after_b64'] = ''
+            e['after_blob'] = hashlib.sha1(b'blob 0\0').hexdigest()
+        self.case(empty, 'FILE_TOO_LARGE')
+
+    def test_a_release_file_must_be_added_as_a_regular_file_with_its_own_blob(self):
+        for change, code in ((lambda e: e.update(status='modified'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(status='removed'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(status='renamed'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_before='100644'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='100755'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='120000'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(after_b64='not base64!'), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_b64=None), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_b64=base64.b64encode(b'x' * 200000).decode()), 'FILE_TOO_LARGE'),
+                             (lambda e: e.update(after_blob='0' * 40), 'BLOB_MISMATCH'),
+                             (lambda e: e.update(after_blob=None), 'BLOB_MISMATCH')):
+            for name in ('PINS', 'SHASUMS256.txt.sig'):
+                with self.subTest(code=code, name=name):
+                    facts = update()
+                    change(self.release_entry_of(facts, name))
+                    result = decide(facts)
+                    self.assertEqual((result['decision'], result['reasons'][0]['code']), ('HOLD', code), result)
+
+    def test_a_release_entry_with_the_shape_of_a_recipe_or_the_reverse_is_held(self):
+        facts = update()
+        e = self.release_entry_of(facts, 'PINS')
+        e.update(before=None, after='x', binary=False, truncated=False, before_blob='0' * 40)
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+        facts = update()
+        facts['files'][0]['after_b64'] = 'eA=='
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+        facts = update()
+        facts['files'][0] = release_entry(facts['files'][0]['path'], b'x')
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_INVALID')
+
+    def test_the_recipe_must_be_the_bytes_the_contract_pins(self):
+        facts = update()
+        facts['contract_files'][facts['files'][0]['path']] = fake('another recipe')
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RECIPE_NOT_THE_CONTRACT')
+        facts = update()
+        facts['contract_files'][facts['files'][0]['path']] = None
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RECIPE_NOT_THE_CONTRACT')
+
+    def test_the_contract_files_must_be_a_map_of_paths_to_hashes_or_nothing(self):
+        for value in (None, [], 'x', {}, {'a': 'short'}, {'a': 1}, {'a': 'F' * 64}):
+            with self.subTest(value=value):
+                facts = update()
+                facts['contract_files'] = value
+                self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID')
+
+    def test_a_proposal_for_a_unit_the_generator_contract_does_not_cover_is_held(self):
+        facts = update()
+        facts['proposal']['unit'] = 'go1-26'
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'UNIT_MISMATCH')
+
+    def apko_pair(self, facts, changed):
+        """The two apko configurations of an active route: in the PR (changed) or left as they are and listed as optional."""
+        names = [f'pipeline/frameworks/{facts["proposal"]["unit"]}.yaml', f'pipeline/frameworks/{facts["proposal"]["unit"]}-dev.yaml']
+        for name in names:
+            data = f'apko {name}\n'.encode()
+            facts['contract_files'][name] = hashlib.sha256(data).hexdigest()
+            if changed:
+                entry = release_entry(name, data)
+                entry.update(status='modified', mode_before='100644')
+                facts['files'].append(entry)
+            else:
+                facts['contract_optional'].append(name)
+        facts['pr']['changed_files'] = len(facts['files'])
+        return names
+
+    def test_the_apko_pair_may_be_changed_by_the_pr_or_left_as_the_contract_says(self):
+        for changed in (True, False):
+            with self.subTest(changed=changed):
+                facts = update('nodejs22')
+                self.apko_pair(facts, changed)
+                result = decide(facts)
+                self.assertEqual((result['decision'], result['reasons']), ('ELIGIBLE', []), result)
+
+    def test_an_apko_file_must_be_the_bytes_the_contract_pins_whether_added_or_modified(self):
+        facts = update('nodejs22')
+        names = self.apko_pair(facts, True)
+        entry = next(e for e in facts['files'] if e['path'] == names[0])
+        raw = b'tampered'
+        entry.update(after_b64=base64.b64encode(raw).decode(), after_blob=hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest())
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'RELEASE_FILE_NOT_THE_CONTRACT')
+        for change, code in ((lambda e: e.update(status='removed'), 'FILE_NOT_ADDED_AS_REGULAR'), (lambda e: e.update(mode_before='100755'), 'FILE_NOT_ADDED_AS_REGULAR'),
+                             (lambda e: e.update(mode_after='120000'), 'FILE_NOT_ADDED_AS_REGULAR')):
+            facts = update('nodejs22')
+            names = self.apko_pair(facts, True)
+            change(next(e for e in facts['files'] if e['path'] == names[1]))
+            self.assertEqual(decide(facts)['reasons'][0]['code'], code)
+
+    def test_a_file_the_contract_names_may_be_missing_from_the_pr_only_if_it_is_a_declared_apko_file(self):
+        facts = update('nodejs22')
+        names = self.apko_pair(facts, False)
+        facts['contract_optional'].remove(names[0])
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FILES_NOT_THE_CONTRACT')
+        facts = update()
+        facts['contract_optional'] = [self.release_path(facts, 'PINS')]  # a release file is never optional
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID')
+        for bad in (['pipeline/melange/x.yaml'], [7], [['x']], [{'a': 1}], 'x', None, {'a': 1}):
+            facts = update()
+            facts['contract_optional'] = bad
+            self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID', bad)
+
+    def test_an_apko_file_of_another_unit_in_the_pr_is_held(self):
+        facts = update('nodejs22')
+        facts['files'].append(release_entry('pipeline/frameworks/nodejs24.yaml', b'x'))
+        facts['contract_files']['pipeline/frameworks/nodejs24.yaml'] = hashlib.sha256(b'x').hexdigest()
+        facts['pr']['changed_files'] = len(facts['files'])
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'OUTSIDE_ALLOWLIST')
+
+    def test_a_unit_whose_route_is_not_active_has_no_apko_pair(self):
+        """nodejs24 is not in route_active_units: its apko files are not a mechanical update, in the PR or as optional."""
+        facts = update('nodejs24')
+        facts['files'].append(release_entry('pipeline/frameworks/nodejs24.yaml', b'x'))
+        facts['contract_files']['pipeline/frameworks/nodejs24.yaml'] = hashlib.sha256(b'x').hexdigest()
+        facts['pr']['changed_files'] = len(facts['files'])
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'OUTSIDE_ALLOWLIST')
+        facts = update('nodejs24')
+        facts['contract_optional'] = ['pipeline/frameworks/nodejs24.yaml']
+        self.assertEqual(decide(facts)['reasons'][0]['code'], 'FACTS_INVALID')
+
+    def test_the_file_limit_is_per_kind_of_pr(self):
+        """Production: the recipe and three release files (4); an active route adds its pair (6)."""
+        production = json.loads(POLICY)
+        production['max_files'] = 4
+        raw = json.dumps(production).encode()
+        facts = update('nodejs24')
+        self.assertEqual(decide(facts, raw)['decision'], 'ELIGIBLE')
+        facts = update('nodejs22')
+        self.apko_pair(facts, True)
+        self.assertEqual(len(facts['files']), 6)
+        self.assertEqual(decide(facts, raw)['decision'], 'ELIGIBLE')
+        facts = update('nodejs24')
+        facts['files'].append(release_entry('pipeline/release/nodejs24/v1.2.4/EXTRA', b'x'))
+        facts['pr']['changed_files'] = len(facts['files'])
+        self.assertEqual(decide(facts, raw)['reasons'][0]['code'], 'FILES_INVALID')
+        facts = update('nodejs22')
+        self.apko_pair(facts, True)
+        facts['files'].append(release_entry('pipeline/release/nodejs22/v1.2.4/EXTRA', b'x'))
+        facts['pr']['changed_files'] = len(facts['files'])
+        self.assertEqual(decide(facts, raw)['reasons'][0]['code'], 'FILES_INVALID')
+
+    def test_every_commit_of_the_pr_is_by_the_automation_account_alone(self):
+        """The final diff cannot show a commit that was added and reverted, a co-author or a merge commit."""
+        for label, change, code in (
+                ('author', lambda c: c.update(author_id=AUTHOR + 1), 'COMMIT_AUTHOR_NOT_ALLOWED'),
+                ('committer', lambda c: c.update(committer_id=AUTHOR + 1), 'COMMIT_AUTHOR_NOT_ALLOWED'),
+                ('no author id', lambda c: c.update(author_id=None), 'COMMIT_AUTHOR_NOT_ALLOWED'),
+                ('boolean author', lambda c: c.update(author_id=True), 'COMMIT_AUTHOR_NOT_ALLOWED'),
+                ('co-author', lambda c: c.update(message='update\n\nCo-authored-by: Someone <a@example.invalid>\n'), 'COMMIT_HAS_CO_AUTHOR'),
+                ('co-author in another case', lambda c: c.update(message='update\n\nco-AUTHORED-by : x\n'), 'COMMIT_HAS_CO_AUTHOR'),
+                ('merge commit', lambda c: c.update(parents=2), 'COMMIT_NOT_LINEAR'),
+                ('root commit', lambda c: c.update(parents=0), 'COMMIT_NOT_LINEAR'),
+                ('a file outside the update', lambda c: c.update(files=['pipeline/scripts/mechanical_update_merge.py']), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
+                ('a forbidden file beside the allowed ones', lambda c: c.update(files=c['files'] + ['.github/workflows/ci.yml']), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
+                ('no file', lambda c: c.update(files=[]), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
+                ('files not a list', lambda c: c.update(files='x'), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
+                ('message not text', lambda c: c.update(message=None), 'COMMIT_HAS_CO_AUTHOR'),
+                ('bad sha', lambda c: c.update(sha='short'), 'COMMITS_NOT_THE_HEAD'),
+                ('extra key', lambda c: c.update(extra=1), 'FACTS_INVALID')):
+            with self.subTest(case=label):
+                self.case(lambda f, ch=change: ch(f['commit_details'][0]), code)
+
+    def test_the_last_commit_read_is_the_head_of_the_pr(self):
+        """P3: commit details read for another head do not describe this PR."""
+        for sha in ('d' * 40, 'a' * 39, None, 7):
+            with self.subTest(sha=sha):
+                self.case(lambda f, s=sha: f['commit_details'][0].update(sha=s), 'COMMITS_NOT_THE_HEAD')
+        self.case(lambda f: f['commit_details'].__setitem__(0, 'x'), 'COMMITS_NOT_THE_HEAD')
+        def head_first(f):
+            f['pr']['commits'] = 2
+            f['commit_details'].append(dict(f['commit_details'][0], sha='d' * 40))
+        self.case(head_first, 'COMMITS_NOT_THE_HEAD')  # the head is the last commit, not the first
+
+    def test_the_commits_read_are_the_commits_of_the_pr(self):
+        self.case(lambda f: f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40)), 'COMMITS_INCOMPLETE')
+        self.case(lambda f: f['commit_details'].clear(), 'COMMITS_INCOMPLETE')
+        self.case(lambda f: f.update(commit_details='x'), 'COMMITS_INCOMPLETE')
+        two = lambda f: (f['pr'].update(commits=2), f['commit_details'].append(dict(f['commit_details'][0])))
+        self.case(two, 'FACTS_INVALID')  # the same commit twice
+        def added_and_reverted(f):
+            f['pr']['commits'] = 2
+            f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40, files=['.github/workflows/ci.yml']))
+        self.case(added_and_reverted, 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE')
+        def fine(f):
+            f['pr']['commits'] = 2
+            f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40))
+        facts = update()
+        fine(facts)
+        self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
+
+    def test_a_version_with_a_leading_zero_is_not_a_version(self):
+        for bad in ('1.2.04', '01.2.3', '1.02.3'):
+            facts = update()
+            facts['proposal']['new_version'] = bad
+            self.assertEqual(decide(facts)['reasons'][0]['code'], 'VERSION_INVALID', bad)
+        with self.assertRaises(elig.Hold):
+            elig.version_tuple('1.2.04')
+        self.assertEqual(elig.version_tuple('1.20.0'), (1, 20, 0))
+        text = recipe('1.2.4').replace('version: "1.2.4"', 'version: "1.2.04"')
+        self.assertFalse(elig.KINDS['version'].fullmatch(text.splitlines()[text.splitlines().index('  version: "1.2.04"')]))
+
+    def test_binary_and_truncated_are_exactly_false(self):
+        for key in ('binary', 'truncated'):
+            for value in (0, '', None, [], {}, 'false'):
+                with self.subTest(key=key, value=value):
+                    self.case(lambda f, k=key, v=value: self.entry(f).update({k: v}), 'FILE_NOT_TEXT_OR_TRUNCATED')
+
+    def test_the_size_limit_counts_bytes_not_characters(self):
+        small = json.loads(POLICY)
+        facts = update()
+        e = self.entry(facts)
+        size = max(len(e['before'].encode()), len(e['after'].encode()))
+        small['max_file_bytes'] = size
+        self.assertEqual(decide(facts, json.dumps(small).encode())['decision'], 'ELIGIBLE')
+        small['max_file_bytes'] = size - 1
+        self.assertEqual(decide(facts, json.dumps(small).encode())['reasons'][0]['code'], 'FILE_TOO_LARGE')
+        wide = update()
+        w = self.entry(wide)
+        for key in ('before', 'after'):  # the same number of characters, three times the bytes, in a comment line
+            w[key] = w[key].replace('# This is not a Wolfi package, and no image uses it.', '# ' + '\u00e9' * 40)
+            w[key + '_blob'] = elig.blob_oid(w[key])
+        chars = max(len(w['before']), len(w['after']))
+        small['max_file_bytes'] = chars
+        self.assertEqual(decide(wide, json.dumps(small).encode())['reasons'][0]['code'], 'FILE_TOO_LARGE')
+
+    def test_the_policy_cannot_drop_a_forbidden_prefix(self):
+        for prefix in sorted(elig.FORBIDDEN_FLOOR):
+            with self.subTest(prefix=prefix):
+                policy = json.loads(POLICY)
+                policy['forbidden_prefixes'].remove(prefix)
+                with self.assertRaises(elig.Hold) as caught:
+                    elig.load_policy(json.dumps(policy).encode())
+                self.assertEqual(caught.exception.code, 'POLICY_INVALID')
+        policy = json.loads(POLICY)
+        policy['forbidden_prefixes'].append('extra/')
+        elig.load_policy(json.dumps(policy).encode())  # more is fine
+        for bad in ([7], ['no-slash'], 'x', None):
+            policy = json.loads(POLICY)
+            policy['forbidden_prefixes'] = bad
+            with self.assertRaises(elig.Hold):
+                elig.load_policy(json.dumps(policy).encode())
+
+    def test_the_route_active_units_of_the_policy_are_a_list_of_units_of_the_contract(self):
+        for bad in ('nodejs22', ['nodejs22', 'nodejs22'], ['go1-26'], [22], None, {'nodejs22': 1}, [['nodejs22']], [{'a': 1}], [None], [['a'], ['a']]):
+            with self.subTest(bad=bad):
+                policy = json.loads(POLICY)
+                policy['contract']['route_active_units'] = bad
+                with self.assertRaises(elig.Hold) as caught:
+                    elig.load_policy(json.dumps(policy).encode())
+                self.assertEqual(caught.exception.code, 'POLICY_INVALID')
+        policy = json.loads(POLICY)
+        del policy['contract']['route_active_units']
+        with self.assertRaises(elig.Hold):
+            elig.load_policy(json.dumps(policy).encode())
+        policy = json.loads(POLICY)
+        policy['contract']['route_active_units'] = []
+        loaded = elig.load_policy(json.dumps(policy).encode())
+        self.assertEqual(elig.apko_paths(loaded, {'unit': 'nodejs22'}), set())
+
+    def test_a_release_file_is_only_ever_added(self):
+        """E01: PINS, the manifest and the signature of a new version are new files; only the apko pair is rewritten."""
+        for name in ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'):
+            with self.subTest(name=name):
+                def modified(f, n=name):
+                    e = next(x for x in f['files'] if x['path'] == self.release_path(f, n))
+                    e.update(status='modified', mode_before='100644')
+                self.case(modified, 'FILE_NOT_ADDED_AS_REGULAR')
 
     def test_a_proposal_for_another_unit_is_held(self):
         self.case(lambda f: f['proposal'].update(unit='nodejs22'), 'UNIT_MISMATCH')
@@ -340,7 +686,7 @@ class HoldTests(unittest.TestCase):
 
     def test_versions_that_do_not_match_are_held(self):
         for change, code in (
-                (lambda f: f['proposal'].update(new_version='1.2.9'), 'EVIDENCE_INVALID'),
+                (lambda f: f['proposal'].update(new_version='1.2.9'), 'FORBIDDEN_PATH'),
                 (lambda f: f['proposal'].update(new_version=f['proposal']['old_version']), 'VERSION_NOT_NEWER'),
                 (lambda f: f['proposal'].update(new_version='1.2.2'), 'VERSION_NOT_NEWER'),
                 (lambda f: f['proposal'].update(new_version='1.0'), 'VERSION_INVALID'),
@@ -449,8 +795,8 @@ class HoldTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.case(change, code)
         facts = update()
-        facts['files'] = [{**facts['files'][0], 'path': f'pipeline/melange/x{i}.yaml'} for i in range(5)]
-        facts['pr']['changed_files'] = 5
+        facts['files'] = [{**facts['files'][0], 'path': f'pipeline/melange/x{i}.yaml'} for i in range(9)]
+        facts['pr']['changed_files'] = 9
         self.hold(facts, 'FILES_INVALID')
 
     def test_facts_that_cannot_be_read_strictly_are_held(self):

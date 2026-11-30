@@ -722,7 +722,7 @@ UNCHANGED = {
     'one unit promoted':
         '363011b53dcf41b6cdaf0effa213e3d7807be6b9185b9755207c8f95dac0026d',
     'the fixture the CLI wrote':
-        'b3f363e8490a432b446645e6a15ecc1c6638a80044fb6b42377e9db055b66623',
+        '7323e17dbc73e174a52fa88ef4c9f6d7d78af8b302a735f2216214eadd64704f',
     'nothing to do':
         '6bd8f0c3132a266c67a7b4b568249de2f5f981a7398cb0dd4873d3b5f863c2a3',
     'a blocked plan':
