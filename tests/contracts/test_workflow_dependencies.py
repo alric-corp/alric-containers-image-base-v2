@@ -372,8 +372,10 @@ class TokenContractTests(unittest.TestCase):
         # approve-policy-dev.yml (#219): one token per invocation of approve-by-policy (ready, approve); the
         # token of the pre-fetch is written by the step shared with promote-dev, counted there.
         # approve-dev.yml (one token) was retired by #219, slice 1b-2: a name of the map must be a file.
-        expected = {'promote-dev.yml': 5, 'release-register-dev.yml': 2, 'inspect-dev.yml': 3,
-                    'approve-policy-dev.yml': 2,
+        # #237: the S3 records preflight writes one more token in each of promote-dev, release-register-dev
+        # and approve-policy-dev (its own profile, before any other AWS call of the job).
+        expected = {'promote-dev.yml': 6, 'release-register-dev.yml': 3, 'inspect-dev.yml': 3,
+                    'approve-policy-dev.yml': 3,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
                     'consumer-smoke-dev.yml': 1, 'aws-readonly-proof.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
