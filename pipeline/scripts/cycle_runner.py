@@ -274,7 +274,24 @@ RECORD_FILE = 'cycle-record.json'
 RECORD_ARTIFACT = 'cycle-dev-record-r{run}-a{attempt}'
 CYCLE_WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
 RESUME_INPUT = re.compile(r'([1-9][0-9]{0,18})(?:-a([1-9][0-9]{0,18}))?')
-CYCLE_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]*) at ([0-9a-f]{40})(?: resume ([1-9][0-9]*(?:-a[1-9][0-9]*)?))?')
+SCHEDULE_ID = r'[1-9][0-9]{0,18}'
+DECISION_TOKEN = rf'r{SCHEDULE_ID}-a{SCHEDULE_ID}\.{SCHEDULE_ID}\.{adapter.SHA256}\.{adapter.SHA256}'
+CYCLE_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]*) at ([0-9a-f]{40})'
+                         rf'(?:(?: resume ([1-9][0-9]*(?:-a[1-9][0-9]*)?))|(?: decision ({DECISION_TOKEN})))?')
+SCHEDULE_PATH = '.github/workflows/cycle-schedule.yml'
+SCHEDULE_POST_STEP = 'Dispatch through the cycle runner'
+# The governed build stays closed until the reviewed first-writer preflight is present in the evaluated commit.
+# #237, PR #312: reviewed first publish workflow and both implementations it extracts from GITHUB_SHA.
+# A cherry-pick with identical bytes is sufficient. Changing the gate requires reviewing its new content.
+PREFLIGHT_FILES = {
+    '.github/workflows/build-scan-publish-dev.yml': 'ec61d3768288fbf90219cff4ada56a791d361206965db4599d2d2c51aab09961',
+    'pipeline/scripts/s3_records_preflight.py': '1a9175d32944bd3df1aabdbc497ca26aff3b4dd13a245197f724931b2a238b4c',
+    'pipeline/scripts/s3_records_publish_preflight.py': 'e49b846977343bbe91b70c33bbc9919baa175c4cf2da15a819330f06252c3001',
+}
+# GitHub Actions permits a rerun within 30 days of creation and execution for up to 35 days including waits.
+# https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
+# https://docs.github.com/en/actions/reference/limits
+PRODUCER_LOOKBACK_DAYS = 65
 RESUMABLE_CONCLUSIONS = ('success', 'failure', 'cancelled', 'timed_out')
 # The outcomes of the adapter after which nothing was sent (the adapter returns them before the request leaves).
 # Any other outcome (DISPATCHED, DISPATCHED_UNREAD, RECONCILED_BY_LISTING, AMBIGUOUS, an unknown one) may have
@@ -1005,9 +1022,11 @@ class Cycle:
         context = {'execute': True, 'workflows': str(self.workflows), 'holding_groups': [OWN_GROUP],
                    'acknowledged_prior_runs': sorted(acknowledged), 'polls': SETTLE_POLLS}
         notes = ListingNotes(self.reader, self.repository, self.clock)
+        governed = 'schedule_decision' in self.record
+        journal = adapter.RetryJournal(self.journal, acknowledged) if governed and acknowledged else self.journal
 
         def execute():
-            return adapter.execute(dispatch, self.transport, notes, context, self.authorize, self.journal, self.clock,
+            return adapter.execute(dispatch, self.transport, notes, context, self.authorize, journal, self.clock,
                                    lambda: self.sleep(SETTLE_SECONDS))
         result = execute()
         readings, waits = [], 0
@@ -1030,7 +1049,10 @@ class Cycle:
         if retried:
             entry['retried_runs'] = [dict(item) for item in retried]
         self.dispatched += 1
-        self.record['stages'].append(entry)
+        if governed and retried and self.record['stages'] and self.record['stages'][-1]['run_id'] == retried[-1]['run_id']:
+            self.record['stages'][-1] = entry
+        else:
+            self.record['stages'].append(entry)
         self.flush()
         identity = result['identity']
         if result['outcome'] not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or identity is None:
@@ -1049,6 +1071,8 @@ class Cycle:
         entry['conclusion'] = observation['conclusion']
         self.flush()
         if observation['conclusion'] != 'success':
+            if governed:
+                return self._failed(stage, units, inputs, entry, observation['run'], observation, dispatch)
             raise Hold('RUN_NOT_SUCCESS', f"the run ended {observation['conclusion']}", stage, units)
         self.proven.add((stage, tuple(units)))
         self._log(f"{stage} {' '.join(units)}: run {identity['run_id']} success")
@@ -1294,6 +1318,8 @@ class Cycle:
 
     def _keep(self, stage, units, entry, run, observation):
         """Keep the run found in the record, so the next resume sees it."""
+        if entry is not None and self.record['stages'] and self.record['stages'][-1] is entry:
+            return
         if entry is not None:
             kept = dict(entry, origin='CARRIED')
             if observation is not None and observation.get('state') == 'COMPLETED':
@@ -1484,6 +1510,9 @@ class Cycle:
                  'reason': decision.reason, 'failure_class': decision.failure_class, 'action': decision.action,
                  'attempt': attempts, 'cause': code, 'cause_basis': judged['basis'], 'jobs': judged['jobs']}
         refusal = self.may_redispatch(stage, decision) if decision.outcome in (retry.RETRY, retry.REMEDIATE) else None
+        if 'schedule_decision' in self.record and (observation['conclusion'] == 'cancelled' or code == 'INTERRUPTED_OPERATION'
+                or any(job.get('conclusion') == 'cancelled' for job in observation['jobs'])):
+            refusal = ('GOVERNED_CANCELLED', 'the service cannot rule out a deliberate cancellation; no automatic retry')
         row = {'stage': stage, 'units': list(units), 'run_id': run['id'], 'attempt': attempts, 'conclusion':
                observation['conclusion'], 'code': code, 'basis': judged['basis'], 'effect': effect,
                'failure_class': decision.failure_class, 'policy': decision.outcome, 'reason': decision.reason,
@@ -1502,7 +1531,8 @@ class Cycle:
                 return self._dispatch(stage, units, inputs, acknowledged={item['run_id'] for item in retried},
                                       retried=retried, attempt_number=attempts + 1)
             except Hold:
-                if len(self.record['stages']) == before:   # the dispatch stopped before it left its own entry
+                if len(self.record['stages']) == before and ('schedule_decision' not in self.record
+                        or self.record['stages'][-1] is entry):  # the dispatch stopped before it left its own entry
                     self._keep(stage, units, entry, run, observation)
                 raise
         if refusal is not None:
@@ -1613,7 +1643,7 @@ class Cycle:
                        'build', self.names)
         self.build_sha = self.record['continuity']['build_sha'] = build['run']['head_sha']
         release, evidence = f'r{run}-a{attempt}', run_url(self.repository, run)
-        digests = self._build_digests(build, run, attempt)
+        digests, artifact = self._build_digests(build, run, attempt)
 
         signed = {}
         for unit in self.names:
@@ -1636,7 +1666,7 @@ class Cycle:
                 'window': window, 'config_sha256': config, 'release': release, 'unit': unit})
             smoke[unit] = f"r{observed['run']['id']}-a{observed['run']['run_attempt']}"
 
-        self.dispatch('approve', self.names, {
+        approval = self.dispatch('approve', self.names, {
             'release': release, 'units': ' '.join(self.names),
             'smoke_runs': ' '.join(f'{unit}={smoke[unit]}' for unit in self.names),
             'window': window, 'config_sha256': config})
@@ -1646,10 +1676,20 @@ class Cycle:
             'release': release, 'window': window, 'config_sha256': config})
         operation = f"op-promote-r{promotion['run']['id']}-a{promotion['run']['run_attempt']}"
 
-        self.dispatch('independent_read', self.names, {
+        independent = self.dispatch('independent_read', self.names, {
             'window': window, 'config_sha256': config, 'release': release, 'source_sha': self.build_sha,
             'units': ' '.join(self.names), 'operation': operation, 'operation_sha': promotion['run']['head_sha'],
             'observe_promotion': True})
+        if 'schedule_decision' in self.record:
+            observations = {'approve': approval, 'promote': promotion, 'independent_read': independent}
+            self.record['dev_result'] = {
+                'release': release, 'source_sha': self.build_sha, 'units': list(self.names), 'digests': digests,
+                'build_evidence': {'run_id': run, 'attempt': attempt, 'artifact_id': artifact['id'],
+                                   'name': artifact['name'], 'digest': artifact['digest'],
+                                   'member_files': {member: f'{member}.json' for member in digests}},
+                'stages': {stage: {'workflow': STAGE_WORKFLOW[stage], 'run_id': seen['run']['id'],
+                                   'attempt': seen['run']['run_attempt'], 'head_sha': seen['run']['head_sha']}
+                           for stage, seen in observations.items()}}
 
     def _build_digests(self, build, run, attempt):
         name = f'{EVIDENCE_PREFIX}{attempt}'
@@ -1658,7 +1698,7 @@ class Cycle:
             raise Hold('EVIDENCE_NOT_FOUND', f'the run has not exactly one live artifact {name}', 'build', self.names)
         try:
             data = self.fetcher.artifact_zip(self.repository, found[0]['id'])
-            return read_evidence(data, found[0].get('digest'), self._members(self.names))
+            return read_evidence(data, found[0].get('digest'), self._members(self.names)), found[0]
         except (OSError, HTTPException) as error:  # a fetcher that did not turn its transport failure into a HOLD
             raise Hold('ARTIFACT_TRANSPORT', f'the artifact was not downloaded: {type(error).__name__}',
                        'build', self.names) from error
@@ -1666,6 +1706,352 @@ class Cycle:
             hold.stage, hold.units = 'build', self.names
             raise
 
+
+# ---- admission of a cycle selected by the schedule ----------------------------------------------
+
+def _schedule_hold(code, detail):
+    return Hold(code, detail, 'schedule')
+
+
+def _artifact_json(fetcher, row, member):
+    data = fetcher.artifact_zip(REPOSITORY, row['id'])
+    if len(data) > MAX_EVIDENCE_BYTES or row.get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest():
+        raise _schedule_hold('SCHEDULE_ARTIFACT_DIGEST', 'the downloaded ZIP does not match the digest of its listing')
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            if len(entries) != 1 or entries[0].filename != member or entries[0].file_size > MAX_EVIDENCE_BYTES:
+                raise ValueError(member)
+            document = _sibling('route_select').strict_json(archive.read(entries[0]))
+        if not isinstance(document, dict):
+            raise ValueError(member)
+        return document
+    except (ValueError, zipfile.BadZipFile, RuntimeError, OSError, KeyError) as error:
+        raise _schedule_hold('SCHEDULE_ARTIFACT_NOT_READ', f'the artifact is not one readable {member}') from error
+
+
+def _handoff_file(path, document):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(adapter.canonical(document))
+
+
+def _outputs(environ, **values):
+    if environ.get('GITHUB_OUTPUT'):
+        with open(environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            for name, value in values.items():
+                output.write(f'{name}={value}\n')
+
+
+class ScheduledDispatch:
+    """The immutable evaluator artifact, its service-visible intent and the one cycle they name."""
+
+    def __init__(self, sha, run, attempt, artifact, digest, reader, fetcher, clock):
+        self.sha, self.run, self.attempt = sha, int(run), int(attempt)
+        self.artifact, self.digest = int(artifact), digest
+        if min(self.run, self.attempt, self.artifact) < 1 or not _full(adapter.SHA, sha) or not _full(adapter.SHA256, digest):
+            raise Refused('invalid decision origin or artifact digest')
+        self.reader, self.fetcher, self.clock = reader, fetcher, clock
+        self.schedule = _sibling('cycle_schedule')
+        self.repository = REPOSITORY
+        self.prefix = f'r{self.run}-a{self.attempt}'
+        self.token_prefix = f'{self.prefix}.{self.artifact}.{self.digest}.'
+
+    def listing(self, path, query, field):
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/{path}', query, field)
+        if state != 'OK':
+            raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', f'the {field} listing was not read to its end')
+        return rows
+
+    def artifacts(self, run):
+        return self.listing(f'runs/{run}/artifacts', {}, 'artifacts')
+
+    def document(self, name, member, artifact_id=None, digest=None):
+        found = [r for r in self.artifacts(self.run) if r.get('name') == name]
+        if not found:
+            raise _schedule_hold('SCHEDULE_ARTIFACT_ABSENT', f'the artifact {name} is absent')
+        if len(found) != 1:
+            raise _schedule_hold('SCHEDULE_ARTIFACT_IDENTITY', f'the artifact {name} is not unique')
+        row = found[0]
+        origin = adapter._object(row.get('workflow_run'))
+        if row.get('expired') is not False or origin.get('id') != self.run or origin.get('head_sha') != self.sha \
+                or (artifact_id is not None and row['id'] != artifact_id) or (digest is not None and row.get('digest') != 'sha256:' + digest):
+            raise _schedule_hold('SCHEDULE_ARTIFACT_IDENTITY', f'the artifact {name} has another origin, id or digest, or expired')
+        return _artifact_json(self.fetcher, row, member)
+
+    def producer(self, event=None):
+        state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/runs/{self.run}/attempts/{self.attempt}')
+        run, reason = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, 'unreadable run')
+        if not run or run['id'] != self.run or run['run_attempt'] != self.attempt or run['path'] != SCHEDULE_PATH \
+                or run['head_branch'] != 'develop' or run['head_sha'] != self.sha or run['event'] not in ('schedule', 'workflow_dispatch') \
+                or (event and run['event'] != event):
+            raise _schedule_hold('SCHEDULE_ORIGIN', reason or 'the decision producer differs from the requested schedule attempt')
+        return run
+
+    def selection(self, event=None):
+        run = self.producer(event)
+        record = self.document('cycle-schedule-decision-' + self.prefix, 'cycle-schedule-decision.json', self.artifact, self.digest)
+        if adapter._object(record.get('trigger')).get('event') != run['event']:
+            raise _schedule_hold('SCHEDULE_ORIGIN', 'the decision event differs from the observed producer')
+        context = dict(sha=self.sha, run_id=self.run, attempt=self.attempt, now=int(self.clock()))
+        try:
+            selected = self.schedule.scheduled_selection(record, **context)
+            pins = self.schedule.scheduled_pin_requests(record, **context)
+        except ValueError as error:
+            raise _schedule_hold('SCHEDULE_DECISION_NOT_ACTIONABLE', str(error)[:200]) from error
+        self.cycle_limit = record['budget']['cycle_runs_per_day']['limit']
+        return selected, pins
+
+    def request(self, selection):
+        token = self.token_prefix + selection['key']
+        unit = selection['unit']
+        return {'repository': REPOSITORY, 'workflow': WORKFLOW_FILE, 'workflow_path': CYCLE_WORKFLOW_PATH,
+                'ref': 'develop', 'source_sha': self.sha, 'workflow_sha': self.sha,
+                'correlation': {'expected_display_title': f'cycle DEV {unit} at {self.sha} decision {token}'},
+                'request': {'method': 'POST', 'path': f'/repos/{REPOSITORY}/actions/workflows/{WORKFLOW_FILE}/dispatches',
+                            'body': {'ref': 'develop', 'inputs': {'sha': self.sha, 'units': unit, 'decision': token}}}}
+
+    def cycles_since(self, since):
+        rows = self.listing(f'workflows/{WORKFLOW_FILE}/runs',
+                            {'branch': 'develop', 'event': 'workflow_dispatch', 'created': '>=' + since}, 'workflow_runs')
+        found = []
+        for row in rows:
+            run, reason = adapter._run_facts(row, REPOSITORY)
+            title = CYCLE_TITLE.fullmatch(' '.join(run['display_title'].split())) if run else None
+            created = adapter._epoch(run['created_at']) if run else None
+            if not title or created is None or run['path'].split('@', 1)[0] != CYCLE_WORKFLOW_PATH \
+                    or run['head_branch'] != 'develop' or run['event'] != 'workflow_dispatch':
+                raise _schedule_hold('SCHEDULE_CHILD_HISTORY_NOT_READ', reason or 'a cycle run had a different identity')
+            if created >= adapter._epoch(since):
+                found.append((run, title, created))
+        return found
+
+    def matching_children(self, selection):
+        return [run for run, title, created in self.cycles_since(selection['window'])
+                if title[4] and title[4].endswith('.' + selection['key'])]
+
+    def live(self, selection, except_child=None):
+        if adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
+            raise _schedule_hold('SCHEDULE_DEVELOP_MOVED', 'develop no longer points to the evaluated commit')
+        # Reuse the evaluator's exact latest-push-CI rule, including a newer pending run.
+        ci = self.schedule.Evaluation.ci(self)
+        if ci['state'] != 'OK':
+            raise _schedule_hold(ci['code'], 'the push CI of the evaluated commit is no longer green')
+        try:
+            workflows = adapter.Workflows(Path(__file__).resolve().parents[2] / '.github/workflows')
+            paths = set(workflows.sharing(OWN_GROUP)) | set(workflows.sharing(adapter.DESTINATION_GROUP.format(destination='DEV')))
+        except (adapter.ShapeError, OSError, UnicodeError) as error:
+            raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the managed destination groups could not be read') from error
+        if CYCLE_WORKFLOW_PATH not in paths:
+            raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the cycle workflow no longer declares its managed group')
+        busy = adapter.destination_state(self.reader, REPOSITORY, {'workflows': paths})
+        if busy['state'] == 'UNKNOWN' or any(row['id'] != except_child for row in busy['active']):
+            raise _schedule_hold('SCHEDULE_DESTINATION_NOT_FREE', 'the managed destination is busy or unreadable')
+        # Evaluation counts every cycle-dev workflow_dispatch on develop created in the last rolling 24 hours.
+        since = int(self.clock()) - self.schedule.DAY_SECONDS
+        window = adapter._epoch(selection['window'])
+        rows = self.cycles_since(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(min(since, window))))
+        count = sum(created >= since for _, _, created in rows)
+        if count + (1 if except_child is None else 0) > self.cycle_limit:
+            raise _schedule_hold('BUDGET_CYCLE_RUNS', 'the selected cycle would exceed the rolling daily run budget')
+        children = [run for run, title, created in rows if created >= window and title[4] and title[4].endswith('.' + selection['key'])]
+        if any(child['id'] != except_child for child in children) or (except_child is not None and len(children) != 1):
+            raise _schedule_hold('SCHEDULE_DUPLICATE', 'the same cycle key is already present or the executing child could not be correlated')
+
+    def other_intent(self, selection, completing=False):
+        """Search all retained producers; updated_at can exclude a run only if it ended before this key's window."""
+        since = adapter._epoch(selection['window'])
+        pattern = re.compile(rf'cycle-schedule-intent-({adapter.SHA256})-r({SCHEDULE_ID})-a({SCHEDULE_ID})')
+        seen_self = False
+        earliest = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since - PRODUCER_LOOKBACK_DAYS * 86400))
+        for row in self.listing('workflows/cycle-schedule.yml/runs', {'branch': 'develop', 'created': '>=' + earliest}, 'workflow_runs'):
+            run = row['id']
+            ended = adapter._epoch(row.get('updated_at'))
+            if ended is not None and ended < since and row.get('status') == 'completed' and run != self.run:
+                continue
+            if row.get('path') != SCHEDULE_PATH or row.get('head_branch') != 'develop' or row.get('event') not in ('workflow_dispatch', 'schedule') \
+                    or adapter._object(row.get('repository')).get('full_name') != REPOSITORY or not _whole(row.get('run_attempt')):
+                raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'a candidate decision producer has incomplete identity')
+            attempts_with_intent = set()
+            for item in self.artifacts(run):
+                match = pattern.fullmatch(str(item.get('name')))
+                if not match:
+                    continue
+                owner, attempt = int(match[2]), int(match[3])
+                if owner != run or adapter._object(item.get('workflow_run')).get('id') != run:
+                    raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'the intent belongs to a different producer')
+                if attempt in attempts_with_intent:
+                    raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'one producer attempt published multiple cycle intents')
+                attempts_with_intent.add(attempt)
+                if match[1] == selection['key'] and not (completing and (owner, attempt) == (self.run, self.attempt)):
+                    return True
+            if run == self.run:
+                seen_self = row['run_attempt'] == self.attempt
+            for attempt in range(1, row['run_attempt'] + 1):
+                if attempt in attempts_with_intent or (run, attempt) == (self.run, self.attempt):
+                    continue
+                jobs = self.listing(f'runs/{run}/attempts/{attempt}/jobs', {}, 'jobs')
+                if not jobs:
+                    raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'the prior attempt has no job evidence')
+                for job in jobs:
+                    if job.get('run_attempt') != attempt or job.get('head_sha') != row.get('head_sha') or not isinstance(job.get('steps'), list) \
+                            or not all(isinstance(step, dict) for step in job['steps']):
+                        raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'the prior attempt jobs were not read')
+                    if job.get('name') == 'Dispatch the eligible DEV cycle' and job.get('conclusion') == 'success' \
+                            and not any(step.get('name') == SCHEDULE_POST_STEP for step in job['steps']):
+                        raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'a completed sender omits its submission step')
+                    if any(step.get('name') == SCHEDULE_POST_STEP and step.get('status') != 'queued' and step.get('conclusion') != 'skipped'
+                           for step in job['steps']):
+                        raise _schedule_hold('SCHEDULE_PRIOR_INTENT_UNKNOWN', 'a prior sender may have run and its immutable intent is absent')
+        if not seen_self:
+            raise _schedule_hold('SCHEDULE_HISTORY_NOT_READ', 'the history does not contain the current producer attempt')
+        return False
+
+    def intent(self, selection):
+        return {'schema_version': 1, 'record': 'cycle-schedule-dispatch-intent', 'repository': REPOSITORY,
+                'workflow': WORKFLOW_FILE, 'sha': self.sha, 'decision': self.token_prefix + selection['key'],
+                'unit': selection['unit'], 'window': selection['window'], 'key': selection['key']}
+
+    def intent_name(self, key):
+        return f'cycle-schedule-intent-{key}-{self.prefix}'
+
+    def receipt_name(self, key):
+        return f'cycle-schedule-dispatch-{key}-{self.prefix}'
+
+    def receipt(self, selection, child):
+        return {'schema_version': 1, 'record': 'cycle-schedule-dispatch-receipt', 'intent': self.intent(selection),
+                'child': {'workflow': WORKFLOW_FILE, 'id': child, 'attempt': 1, 'sha': self.sha}}
+
+    @classmethod
+    def from_token(cls, token, sha, reader, fetcher, clock):
+        if not _full(DECISION_TOKEN, token):
+            raise Refused('invalid schedule decision identity')
+        origin, artifact, digest, key = token.split('.')
+        run, attempt = origin[1:].split('-a')
+        return cls(sha, run, attempt, artifact, digest, reader, fetcher, clock), key
+
+    def already_sent(self, selected, completing):
+        children = self.matching_children(selected)
+        previous = self.other_intent(selected, completing)
+        if not children and not previous:
+            return False
+        if len(children) == 1:
+            child = children[0]
+            title = CYCLE_TITLE.fullmatch(child['display_title'])
+            earlier, key = self.from_token(title[4], child['head_sha'], self.reader, self.fetcher, self.clock)
+            earlier.producer()
+            intent = earlier.document(earlier.intent_name(key), 'intent.json')
+            receipt = earlier.document(earlier.receipt_name(key), 'dispatch-receipt.json')
+            if title[1] == selected['unit'] and title[2] == child['head_sha'] and intent == earlier.intent(selected) \
+                    and receipt == earlier.receipt(selected, child['id']):
+                return True
+        raise _schedule_hold('SCHEDULE_PRIOR_INTENT_UNKNOWN', 'a previous dispatch may have reached the service; no second request is allowed')
+
+    def handle(self, args, env, transport, sleep):
+        try:
+            context = self.schedule.read_context(env, self.sha)
+        except self.schedule.Refused as error:
+            raise _schedule_hold('SCHEDULE_NOT_AUTHORIZED', str(error)) from error
+        if context['run_id'] != str(self.run) or context['attempt'] != str(self.attempt) \
+                or (context['event'] == 'schedule' and env.get('CYCLE_DEV_SCHEDULE_ENABLED') != 'true') \
+                or (context['event'] == 'workflow_dispatch' and env.get('EXECUTE_SELECTED') != 'true'):
+            raise _schedule_hold('SCHEDULE_NOT_AUTHORIZED', 'this schedule attempt was not enabled for governed execution')
+        selected, pins = self.selection(context['event'])
+        if args.prepare_intent:
+            if args.intent_artifact_id or args.intent_artifact_sha256 or args.receipt_out:
+                raise Refused('prepare-intent and send are separate entries')
+            if pins:
+                _handoff_file(Path(args.prepare_intent).with_name('pin-update-request.json'), {
+                    'schema_version': 1, 'record': 'cycle-schedule-pin-requests', 'repository': REPOSITORY, 'sha': self.sha,
+                    'decision_run': self.run, 'decision_attempt': self.attempt, 'artifact_id': self.artifact,
+                    'artifact_sha256': self.digest, 'requests': pins})
+            _outputs(env, pin_requests=str(bool(pins)).lower())
+        elif not (args.receipt_out and args.intent_artifact_id and _full(adapter.SHA256, args.intent_artifact_sha256)):
+            raise Refused('a send needs its intent artifact id, ZIP digest and receipt output')
+        if not selected or selected['action'] != 'CYCLE':
+            _outputs(env, action='PIN_UPDATE_REQUEST' if pins else 'NONE', key='', intent_name='')
+            return
+        key = selected['key']
+        if self.already_sent(selected, not args.prepare_intent):
+            _outputs(env, action='ALREADY_DISPATCHED', key=key, intent_name='')
+            return
+        self.live(selected)
+        if args.prepare_intent:
+            _handoff_file(args.prepare_intent, self.intent(selected))
+            _outputs(env, action='CYCLE', key=key, intent_name=self.intent_name(key))
+            return
+        saved = self.document(self.intent_name(key), 'intent.json', args.intent_artifact_id, args.intent_artifact_sha256)
+        if saved != self.intent(selected):
+            raise _schedule_hold('SCHEDULE_INTENT_MISMATCH', 'the uploaded intent differs from the selected cycle')
+        # Repeat the read after all discovery and before the exclusive local attempt. The service-visible
+        # intent covers loss of the runner; the create-only journal covers re-entry in this attempt.
+        latest, _ = self.selection(context['event'])
+        if latest != selected:
+            raise _schedule_hold('SCHEDULE_SELECTION_CHANGED', 'the selection changed before submission')
+        self.live(selected)
+        folder = Path(env['RUNNER_TEMP']) / 'cycle-schedule-submission'
+        folder.mkdir(exist_ok=True)
+        journal = adapter.FileJournal(folder)
+        began = int(self.clock())
+        if not journal.begin(key, saved):
+            raise _schedule_hold('SCHEDULE_PRIOR_INTENT_UNKNOWN', 'this attempt already tried to submit the selected cycle')
+        dispatch = self.request(selected)
+        try:
+            response = adapter._response(transport.dispatch(dispatch['request']), REPOSITORY)
+        except (OSError, adapter.ClientError):
+            response = adapter._response({}, REPOSITORY)
+        attempt = {'known': [], 'not_before': began, 'not_after': int(self.clock()),
+                   'actor': None if response['status'] == 200 and response['run_id'] else 'github-actions[bot]'}
+        result, _, _, observation, _ = adapter._settle(
+            dispatch, self.reader, attempt, response, SETTLE_POLLS, lambda: sleep(SETTLE_SECONDS), created_since=selected['window'])
+        if result not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or not observation or observation['state'] not in ('IN_FLIGHT', 'COMPLETED'):
+            raise _schedule_hold('SCHEDULE_POST_UNCONFIRMED', 'the selected cycle was not confirmed; reconcile without resending')
+        child = observation['run']['id']
+        confirmed = self.receipt(selected, child)
+        journal.finish(key, confirmed)
+        _handoff_file(args.receipt_out, confirmed)
+        _outputs(env, child_receipt='true', receipt_name=self.receipt_name(key))
+        print(f'::notice::selected cycle {selected["unit"]} confirmed in run {child} ({result})', flush=True)
+
+    def rollout(self, checkout=None):
+        root = checkout or Path(__file__).resolve().parents[2]
+        try:
+            for name, expected in PREFLIGHT_FILES.items():
+                if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+                    raise ValueError(name)
+        except (OSError, ValueError) as error:
+            raise _schedule_hold('GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'the protected checkout lacks the reviewed first-writer binding') from error
+        records = _sibling('s3_records_preflight')
+        enabled = records.read_foundation(root / 'pipeline/s3-records-foundation-dev.json')
+        if enabled is None or self.clock() - enabled.timestamp() < records.MIN_VERSIONING_AGE.total_seconds():
+            raise _schedule_hold('GOVERNED_PREFLIGHT_FOUNDATION', 'the DEV versioning foundation is absent, too recent or in the future')
+        # The admitted publish workflow captures, retains and confirms the live result under the writer credentials.
+        # Missing lifecycle read permission (G-6) is a HOLD in that workflow before any publish.
+
+    def consumer(self, key, unit, context, wait=False, sleep=time.sleep):
+        self.rollout()
+        selected, _ = self.selection()
+        if not selected or (selected['action'], selected['key'], selected['unit']) != ('CYCLE', key, unit) or int(context['attempt']) != 1:
+            raise _schedule_hold('SCHEDULE_CHILD_IDENTITY', 'the cycle is not the single selected unit in its first attempt')
+        if self.document(self.intent_name(key), 'intent.json') != self.intent(selected):
+            raise _schedule_hold('SCHEDULE_INTENT_MISMATCH', 'the producer intent does not bind this decision')
+        child = int(context['run_id'])
+        for index in range(SETTLE_POLLS if wait else 1):
+            try:
+                saved = self.document(self.receipt_name(key), 'dispatch-receipt.json')
+                break
+            except Hold as hold:
+                if not wait or hold.code != 'SCHEDULE_ARTIFACT_ABSENT' or index == SETTLE_POLLS - 1:
+                    raise
+                sleep(SETTLE_SECONDS)
+        if saved != self.receipt(selected, child):
+            raise _schedule_hold('SCHEDULE_CHILD_IDENTITY', 'the decision producer did not confirm this child run')
+        self.live(selected, except_child=child)
+        observed = adapter.observe_run(self.reader, REPOSITORY, child, 1, adapter._expect(self.request(selected)))
+        if observed['state'] != 'IN_FLIGHT':
+            raise _schedule_hold('SCHEDULE_CHILD_IDENTITY', 'the cycle is not the in-flight run of this decision')
+        return self.intent(selected)
 
 # ---- command line ------------------------------------------------------------------------------
 
@@ -1683,7 +2069,9 @@ def _summary(record, environ):
     lines += [f"- {entry['stage']} ({' '.join(entry['units'])}): run {entry['run_id']} {entry['conclusion']}"
               for entry in record['stages']]
     if record['hold']:
-        lines += ['', f"HOLD at {record['hold']['stage']}: {record['hold']['code']}"]
+        hold = record['hold']
+        reason = f" ({hold['cause']})" if 'cause' in hold else ''
+        lines += ['', f"HOLD at {hold['stage']}: {hold['code']}{reason}"]
     with open(path, 'a', encoding='utf-8') as stream:
         stream.write('\n'.join(lines) + '\n')
 
@@ -1703,18 +2091,46 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
     run.add_argument('--poll-seconds', type=int, default=POLL_SECONDS)
     run.add_argument('--deadline-minutes', type=int, default=DEADLINE_MINUTES)
     run.add_argument('--from-run', dest='resume_run', default=None, help='the cycle run to resume, <run id> or <run id>-a<attempt>')
+    run.add_argument('--decision', default='', help='the originating schedule decision for this governed cycle')
     run.add_argument('--finops-params', default=None, help='JSON file with the FinOps parameters of #238 (budget check and '
                      'alert); without it the consumption of the cycle is measured and reported, nothing is checked')
+    scheduled = commands.add_parser('dispatch-scheduled')
+    for name in ('sha', 'decision-run', 'decision-attempt', 'artifact-id', 'artifact-sha256'):
+        scheduled.add_argument('--' + name, required=True)
+    scheduled.add_argument('--prepare-intent')
+    scheduled.add_argument('--intent-artifact-id', type=int)
+    scheduled.add_argument('--intent-artifact-sha256')
+    scheduled.add_argument('--receipt-out')
     arguments = parser.parse_args(argv)
+    if arguments.command == 'dispatch-scheduled':
+        try:
+            service = ScheduledDispatch(arguments.sha, arguments.decision_run, arguments.decision_attempt, arguments.artifact_id,
+                                        arguments.artifact_sha256, reader or RateReader(), fetcher or HttpFetcher(), clock)
+            service.handle(arguments, environ, transport or adapter.HttpTransport(), sleep)
+        except (Hold, Refused, ValueError, OSError, KeyError) as error:
+            code = error.code if isinstance(error, Hold) else 'SCHEDULE_INPUT_OR_EVIDENCE'
+            print(f'::error::governed dispatch HOLD: {code}', file=sys.stderr, flush=True)
+            if environ.get('GITHUB_STEP_SUMMARY'):
+                with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                    summary.write(f'Governed dispatch HOLD: {code}\n')
+            return 3
+        return 0
     limits = finops_params = None
+    governed_config_error = False
     try:
         if arguments.finops_params is not None:
             try:
                 finops_params = cycle_finops.load_params(Path(arguments.finops_params).read_text(encoding='utf-8'))
                 limits = retry.RetryLimits(max_attempts=finops_params.limits['max_attempts'],
                                            max_duration_seconds=finops_params.limits['max_duration_seconds'])
+                if arguments.decision and (limits.max_attempts > retry.DEFAULT_LIMITS.max_attempts
+                        or limits.max_duration_seconds > retry.DEFAULT_LIMITS.max_duration_seconds
+                        or finops_params.on_threshold != 'report' or finops_params.alert_percents != (50, 75, 90)):
+                    governed_config_error = True
             except (OSError, UnicodeError, cycle_finops.ParamsError, ValueError) as error:
-                raise Refused(f'the FinOps parameters are not usable: {error}') from error
+                if not arguments.decision:
+                    raise Refused(f'the FinOps parameters are not usable: {error}') from error
+                governed_config_error = True
         context = read_context(environ, arguments.sha)
         values, masked = read_variables(environ)
         _mask(masked)
@@ -1733,6 +2149,9 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
             folder.mkdir(parents=True, exist_ok=True)
     except Refused as error:
         print(f'::error::the cycle is refused: {error}', file=sys.stderr)
+        if arguments.decision and environ.get('GITHUB_STEP_SUMMARY'):
+            with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                summary.write('Governed cycle HOLD before the first effect: inputs or configuration refused.\n')
         return 2
     authorizer = make_authorizer(context, lambda: cycle.shas())
     cycle = Cycle(
@@ -1745,6 +2164,33 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
         deadline_minutes=arguments.deadline_minutes, out=out_dir, resume=arguments.resume_run,
         config_of=lambda cycle_window_: config_sha256(promote_text, cycle_window_, values),
         limits=limits, finops_params=finops_params)
+    if arguments.decision:
+        try:
+            if arguments.resume_run:
+                raise Hold('GOVERNED_RESUME_CONFLICT', 'a governed decision and a manual resume cannot be combined', 'resume')
+            if governed_config_error:
+                raise _schedule_hold('GOVERNED_FINOPS_PARAMS', 'the governed FinOps parameters did not pass validation')
+            service, key = ScheduledDispatch.from_token(arguments.decision, arguments.sha, cycle.reader, cycle.fetcher, clock)
+            if len(cycle.names) != 1:
+                raise Refused('the governed cycle must select exactly one unit')
+            def admission(wait=False):
+                return service.consumer(key, cycle.names[0], context, wait, sleep)
+            def authorize(dispatch):
+                if dispatch.get('workflow') == adapter.BUILD_WORKFLOW:
+                    admission()
+                return authorizer(dispatch)
+            cycle.authorize = authorize
+            cycle.record['schedule_decision'] = admission(wait=True)
+        except (Hold, Refused, OSError, ValueError, KeyError) as error:
+            reason = error.code if isinstance(error, Hold) else 'SCHEDULE_CHILD_IDENTITY'
+            stage, code = ('resume', reason) if reason == 'GOVERNED_RESUME_CONFLICT' else ('schedule', 'GOVERNED_ADMISSION_REFUSED')
+            token = arguments.decision if _full(DECISION_TOKEN, arguments.decision) else None
+            cycle.record.update(outcome='HOLD', hold={'stage': stage, 'code': code, 'cause': reason, 'decision': token,
+                'dispatches': 0, 'detail': 'governed admission refused before the first effect'})
+            cycle.flush()
+            _summary(cycle.record, environ)
+            print(f'::error::cycle HOLD before the first effect: {code} ({reason})', file=sys.stderr)
+            return 3
     record = cycle.run()
     _summary(record, environ)
     if record['outcome'] == 'HOLD':
