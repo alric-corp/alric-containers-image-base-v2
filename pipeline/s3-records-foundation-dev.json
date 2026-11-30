@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "environment": "DEV",
+  "versioning_enabled_at": "2026-11-07T04:55:37Z",
+  "source": "CloudTrail PutBucketVersioning (Enabled), verified from bucket creation through the administrative read-back on 2026-11-30. Receipt and canonical event digest: https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286894110."
+}

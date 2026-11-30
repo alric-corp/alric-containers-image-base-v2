@@ -1,6 +1,6 @@
 # Preflight automático do S3 de registros (#237)
 
-Documento curto da fatia `pipeline/scripts/s3_records_preflight.py`. Não é contrato, não edita a CL-09 nem a CL-10 e não autoriza AWS, schedule, HOM ou mudança de permissões. Fontes: CL-10 §4.3 (política do bucket de registros, D-A5), CL-09 §6.1, §6.5 e §10.3 item 2, CL-11 (cliente guardado de uma tentativa).
+Documento curto de `pipeline/scripts/s3_records_preflight.py`. Não é contrato (o contrato é a CL-09 §10.3 item 2, emendada em 2026-11-24 pela #237) e não autoriza AWS, schedule, HOM ou mudança de permissões. Fontes: CL-10 §4.3 (política do bucket de registros, D-A5), CL-09 §6.1, §6.5 e §10.3 item 2, CL-11 (cliente guardado de uma tentativa).
 
 ## O que confere
 
@@ -22,7 +22,13 @@ Se a identidade falha, nada mais é lido: um bucket que não é o esperado não 
 
 ## Interface para o orquestrador
 
-`require_pass(port, target, now=, versioning_enabled_at=)` devolve o `Report` em `PASS` e levanta `PreflightHold` (com o relatório) em `HOLD`. O orquestrador da #179 chama antes da primeira escrita do ciclo e grava o relatório; esse uso é item posterior e este arquivo não edita o orquestrador, o `drivers/s3.py` nem arquivos da #239. A porta real (cliente S3 guardado, `ExpectedBucketOwner`, tradução de 404 para `BucketAbsent`, de 401/403 para `ReadAccessDenied`, de perda de resposta e tempo para `ReadTimeout`, de `NoSuchLifecycleConfiguration` e `NoSuchBucketPolicy` para `None`) também é item posterior.
+`require_pass(port, target, now=, versioning_enabled_at=)` devolve o `Report` em `PASS` e levanta `PreflightHold` (com o relatório) em `HOLD`. O orquestrador da #179 chama antes da primeira escrita do ciclo e grava o relatório; esse uso é item posterior e este arquivo não edita o orquestrador, o `drivers/s3.py` nem arquivos da #239.
+
+## Porta real e linha de comando
+
+`S3Port` implementa a porta sobre um cliente S3: `ExpectedBucketOwner` em toda leitura; 404 e `NoSuchBucket` viram `BucketAbsent`, 401/403 e credencial vencida viram `ReadAccessDenied`, `RequestTimeout`, 504 e os tipos de tempo esgotado do botocore viram `ReadTimeout`, `NoSuchLifecycleConfiguration` e `NoSuchBucketPolicy` viram `None`; o que não se entende volta como está e o `_read` o trata como `INCONCLUSIVE`. O cliente de produção tem uma guarda `before-call` (instalada no `Session.create_client`, antes de qualquer cliente) que recusa tudo fora de `HeadBucket`, `GetBucketVersioning`, `GetBucketLifecycleConfiguration`, `GetBucketPolicy` e `AssumeRoleWithWebIdentity`.
+
+`main` (`--config`, `--foundation`, `--out`, `--env DEV`) lê a conta, o bucket e o perfil do `dev.toml` do próprio workflow, o instante de habilitação do versionamento de `pipeline/s3-records-foundation-dev.json` (campo vazio, ausente ou fora da forma: `None`, e a conferência de 15 minutos dá `HOLD`; o valor nunca é inferido) e grava `s3-records-preflight.json`. Saídas: 0 `PASS`, 1 `HOLD`, 2 configuração fora da forma, 3 a guarda recusou uma operação (um defeito, nunca um resultado). Os três workflows que escrevem registros no DEV (`release-register-dev`, `approve-policy-dev`, `promote-dev`) o rodam num passo próprio antes de qualquer outra chamada AWS e param o job em qualquer saída diferente de 0.
 
 ## Ações de leitura que o preflight chama (declaradas para a matriz da #234)
 
@@ -30,25 +36,23 @@ Se a identidade falha, nada mais é lido: um bucket que não é o esperado não 
 |---|---|---|
 | `head_bucket` | `s3:ListBucket` | `HeadBucket` |
 | `get_bucket_versioning` | `s3:GetBucketVersioning` | `GetBucketVersioning` |
-| `get_bucket_lifecycle` | `s3:GetBucketLifecycleConfiguration` | `GetBucketLifecycleConfiguration` |
+| `get_bucket_lifecycle` | `s3:GetLifecycleConfiguration` | `GetBucketLifecycleConfiguration` |
 | `get_bucket_policy` | `s3:GetBucketPolicy` | `GetBucketPolicy` |
 
-**Lacuna a decidir fora desta fatia.** A classe de produção da CL-10 §4.7 concede à role `s3:ListBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no bucket de registros, mas **não** `s3:GetBucketLifecycleConfiguration`. Com a role como está, a leitura de retenção devolve 403 e o preflight dá `HOLD` (`ACCESS_DENIED`), de propósito: não há `PASS` sem a conferência de retenção. Para o `PASS` ser possível, o Owner decide entre (a) emenda da CL-10 §4.7 incluindo a ação, ou (b) dispensar a leitura de lifecycle e confiar só no `Deny` de `PutLifecycleConfiguration` (que não prova que não havia regra anterior). Esta fatia implementa a leitura e não escolhe.
+A API `GetBucketLifecycleConfiguration` exige a ação IAM `s3:GetLifecycleConfiguration` no bucket de registros DEV. O statement `RecordsBucket` da inline passou a concedê-la em 30/11/2026, com releitura imediata por um usuário IAM com chave permanente. A confirmação administrativa exige releitura após consistência por sessão temporária SSO na conta DEV. A primeira execução D54 elegível mede o acesso da role de pipeline. O resultado `DENIED` da Prova A registra a situação anterior ao ajuste. Cada execução do preflight mede a leitura novamente e um 403 produz `HOLD` com o motivo `ACCESS_DENIED`. [Prova A](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7163274949) · [procedência e releitura pendente](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7287014382)
 
 ## O que não cobre
 
 - Não simula IAM. A permissão é a de cada leitura ter sido concedida; um 403 é `HOLD`. Não prova nada sobre as permissões de escrita.
 - A política é conferida por conteúdo, não por efeito combinado com outras políticas, SCP ou ACL; quem altera a política pode retirar os guardas (CL-10 §3.5). Object Lock não é conferido (adiado em DEV, D-A5).
-- O instante de habilitação do versionamento não é lido do S3, porque a API não o expõe. Vem do registro da janela. Mede o prazo contratado, não a propagação real.
+- O instante de habilitação do versionamento não é lido do S3, porque a API não o expõe. Vem de `pipeline/s3-records-foundation-dev.json`, revisado como código e preenchido com evidência (o evento `PutBucketVersioning` do CloudTrail lido pela Prova A, ou a resposta do Owner). Mede o prazo contratado, não a propagação real.
 - É uma foto, não um bloqueio: leituras em instantes distintos e sem atomicidade. Uma alteração feita entre a leitura e a primeira escrita não é detectada; a serialização do DEV (CL-09 §10.6) não exclui escritores externos.
 - HOM e recovery estão fora: têm requisitos próprios, ainda sem contrato para este preflight.
 
-## Proposta de emenda da CL-09 §10.3 item 2 (sem editar o contrato)
+## Emenda da CL-09 §10.3 item 2 (aplicada em 2026-11-24)
 
-Texto atual: "O versionamento do bucket de registros foi habilitado há pelo menos 15 minutos". Proposta de redação, para o integrador decidir:
-
-> 2. O preflight automático do bucket de registros (`s3_records_preflight`) devolveu `PASS` antes da primeira escrita da janela: bucket e região esperados, versionamento `Enabled` habilitado há pelo menos 15 minutos (instante vindo do registro da janela), nenhuma regra de expiração, e os seis guardas da política da CL-10 §4.3. Qualquer outro resultado, inclusive leitura negada, tempo esgotado ou resposta inconclusiva, é `NO_GO`. O relatório do preflight, com o seu SHA-256, entra no registro da janela.
+O texto da emenda está na CL-09 §10.3; o item 2 passou de "o versionamento foi habilitado há pelo menos 15 minutos" (conferido por pessoa) para o `PASS` deste preflight, com as ações de leitura e a identidade declaradas ali.
 
 ## Testes
 
-`build_tests/test_s3_records_preflight.py`: offline, com porta de teste, `unittest`, Python 3.12 e 3.15, sem skip. Cobre `Enabled`, `Suspended`, nunca habilitado, bucket ausente, `AccessDenied`, tempo esgotado e resposta inconclusiva em cada leitura, cada guarda faltando ou alterado, o limite exato de 15 minutos e a ausência de nome de bucket na evidência.
+`build_tests/test_s3_records_preflight.py` (a decisão) e `build_tests/test_s3_records_preflight_port.py` (a porta real, a guarda, os arquivos de entrada e o `main`, com cliente de teste) e `tests/contracts/test_s3_records_preflight_wiring.py` (o passo nos três workflows): offline, com porta de teste, `unittest`, Python 3.12 e 3.15, sem skip. Cobre `Enabled`, `Suspended`, nunca habilitado, bucket ausente, `AccessDenied`, tempo esgotado e resposta inconclusiva em cada leitura, cada guarda faltando ou alterado, o limite exato de 15 minutos e a ausência de nome de bucket na evidência.

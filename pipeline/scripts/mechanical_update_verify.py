@@ -50,6 +50,7 @@ class ReadApi(GitHubApi):
         return {'number': data['number'], 'state': data['state'], 'draft': data['draft'], 'merged': data['merged'],
                 'base_ref': data['base']['ref'], 'head_sha': data['head']['sha'], 'base_sha': data['base']['sha'],
                 'head_repo_id': (data['head'].get('repo') or {}).get('id'), 'base_repo_id': data['base']['repo']['id'],
+                'head_ref': data['head']['ref'],
                 'author_id': (data.get('user') or {}).get('id'), 'changed_files': data['changed_files'],
                 'commits': data['commits']}
 
@@ -224,7 +225,8 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
         raise Hold('MOVED_DURING_VERIFICATION', 'o head, a base ou a develop mudaram durante a verificação')
     pr = {'number': start['number'], 'state': start['state'], 'draft': start['draft'], 'merged': start['merged'],
           'base_ref': start['base_ref'], 'head_sha': start['head_sha'], 'base_sha': start['base_sha'], 'develop_sha': develop,
-          'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'author_id': start['author_id'],
+          'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'head_ref': start['head_ref'],
+          'author_id': start['author_id'],
           'changed_files': start['changed_files'], 'commits': start['commits']}
     return {'pr': pr, 'files': entries, 'commit_details': commit_details,
             'checks': api.check_runs(start['head_sha']), 'proposal': proposal,

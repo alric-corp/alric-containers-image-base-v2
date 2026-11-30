@@ -61,6 +61,11 @@ INVENTORY = re.compile(
     r'Leitores no grupo \([^)]*\): (?P<readers>[^.]+)\. '
     r'Leitores fora do grupo \([^)]*\): (?P<outside_readers>[^.]+)\. '
     r'\*\*Fora\*\* do grupo: (?P<outside>[^—]+?) — ')
+HOM_INVENTORY = re.compile(
+    r'\*\*Inventário HOM com `id-token: write` \((planejado|instalado)\):\*\* '
+    r'no grupo `([^`]+)`, os workflows ([^.]+)\.')
+HOM_TOKEN_JOBS = {'approve-policy-hom': {'approve'}, 'promote-hom': {'copy', 'read-back'},
+                  'recover-hom': {'recover', 'read-back'}}
 NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The inventory of 2026-11-08 as §10.6 states it; it only guards the reading of the text.
 # The readers in the group (only reads, serialized with the writers) since the amendment of
@@ -95,6 +100,18 @@ def contract_inventory(text):
             raise AssertionError(f'the {part} list of §10.6 is not a list of names: {segment!r}')
         lists.append(re.findall(r'`([^`]+)`', segment))
     return found[0]['group'], lists[0], lists[1], lists[2], lists[3]
+
+
+def hom_inventory(text):
+    """Read the separate HOM destination and its installation status from CL-09 §10.6."""
+    sections = SECTION.findall(text)
+    found = HOM_INVENTORY.findall(text)
+    if len(sections) != 1 or len(found) != 1 or HOM_INVENTORY.findall(sections[0]) != found:
+        raise AssertionError('§10.6 must state the HOM inventory once')
+    status, group, segment = found[0]
+    if not NAMES.fullmatch(segment):
+        raise AssertionError('the HOM inventory must list workflow names')
+    return status, group, re.findall(r'`([^`]+)`', segment)
 
 
 def _code(text):
@@ -156,10 +173,18 @@ def inventory_problems(directory, contract_text):
     group, writers_listed, outside, readers, outside_readers = contract_inventory(contract_text)
     inside = writers_listed + readers   # both lists are in the group
     writers, problems = workflow_writers(directory)
-    listed = set(inside) | set(outside) | set(outside_readers)
+    status, hom_group, hom_names = hom_inventory(contract_text)
+    installed_hom = set(hom_names) if status == 'instalado' else set()
+    listed = set(inside) | set(outside) | set(outside_readers) | installed_hom
     problems += [f'{name}: listed in §10.6, but no workflow of that name obtains the token'
                  for name in sorted(listed - set(writers))]
     problems += [f'{name}: obtains the token, but is not listed in §10.6' for name in sorted(set(writers) - listed)]
+    for name in sorted(set(writers) & installed_hom):
+        if set(writers[name]) != HOM_TOKEN_JOBS.get(name):
+            problems.append(f'{name}: jobs that obtain the token differ from the HOM inventory')
+        for job, groups in sorted(writers[name].items()):
+            if groups != {hom_group}:
+                problems.append(f'{name}: job {job} must obtain the token only in the group {hom_group}')
     for name in sorted(set(writers) & set(inside)):
         problems += [f'{name}: job {job} obtains the token outside the group {group}'
                      for job, groups in sorted(writers[name].items()) if group not in groups]
@@ -181,6 +206,17 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual((group, *map(tuple, lists)), STATED)
         names = [name for names in lists for name in names]
         self.assertEqual(len(names), len(set(names)), 'a workflow is in two lists of §10.6')
+
+    def test_the_contract_names_the_three_hom_workflows_and_their_destination(self):
+        text = CONTRACT.read_text(encoding='utf-8')
+        _, group, names = hom_inventory(text)
+        self.assertEqual(group, 'factory-v2-destination-HOM')
+        self.assertEqual(names, ['approve-policy-hom', 'promote-hom', 'recover-hom'])
+        sentence = HOM_INVENTORY.search(text).group(0)
+        absent = text.replace(sentence, '')
+        for broken in (absent, text + sentence, absent + '\n' + sentence):
+            with self.subTest(length=len(broken)), self.assertRaises(AssertionError):
+                hom_inventory(broken)
 
     def test_an_inventory_not_stated_once_in_the_one_10_6_is_refused(self):
         text = CONTRACT.read_text(encoding='utf-8')
@@ -223,11 +259,37 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(inventory_problems(WORKFLOWS, self.contract), [])
         writers, _ = workflow_writers(WORKFLOWS)
         _, inside, outside, readers, outside_readers = contract_inventory(self.contract)
-        self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers))
-        self.assertEqual({job for jobs in writers.values() for job in jobs},
-                         {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
-                          'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
-                           'readonly-proof'})
+        status, _, hom_names = hom_inventory(self.contract)
+        installed = hom_names if status == 'instalado' else []
+        self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers + installed))
+        jobs = {job for jobs in writers.values() for job in jobs}
+        expected = {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
+                    'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
+                    'readonly-proof'}
+        if installed:
+            expected.update({'approve', 'copy', 'recover', 'read-back'})
+        self.assertEqual(jobs, expected)
+
+    def test_all_hom_templates_serialize_every_oidc_job_on_their_destination(self):
+        # Exercise both inventory states with the actual KI-27/28 templates without installing a workflow.
+        status, group, names = hom_inventory(self.contract)
+        installed = self.contract.replace(f'({status}):** no grupo `{group}`',
+                                          f'(instalado):** no grupo `{group}`')
+        planned = installed.replace(f'(instalado):** no grupo `{group}`', f'(planejado):** no grupo `{group}`')
+        for name in names:
+            shutil.copyfile(ROOT / 'pipeline' / 'hom' / (name + '.yml'), self.copy / (name + '.yml'))
+        self.assertEqual(inventory_problems(self.copy, installed), [])
+        self.assertEqual(inventory_problems(self.copy, planned), [
+            f'{name}: obtains the token, but is not listed in §10.6' for name in sorted(names)])
+        path = self.copy / 'recover-hom.yml'
+        text = path.read_text(encoding='utf-8')
+        path.write_text(text.replace('      id-token: write', '      id-token: none', 1), encoding='utf-8')
+        self.assertEqual(inventory_problems(self.copy, installed), [
+            'recover-hom: jobs that obtain the token differ from the HOM inventory'])
+        path.write_text(text, encoding='utf-8')
+        self.edit('recover-hom.yml', '  group: ' + group, '  group: factory-v2-destination-DEV')
+        self.assertEqual(inventory_problems(self.copy, installed), [
+            f'recover-hom: job {job} must obtain the token only in the group {group}' for job in ('read-back', 'recover')])
 
     def test_a_listed_writer_that_disappears_fails(self):
         (self.copy / 'sign-dev.yml').unlink()

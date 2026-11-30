@@ -17,8 +17,9 @@ from distroless_factory.lifecycle import approval_policy
 from distroless_factory.lifecycle.identity import OperationId
 
 from approval_runs import ApprovalRun, _get, corroborate
-from runtime import DEV, HOM, approval_composition, approved
-from storage import canonical, foundation_preflight
+from runtime import DEV, HOM, approval_composition, approved, release_identity
+from retention import RetentionLedger
+from storage import Journal, canonical, foundation_preflight
 
 
 def current_start(producer, attempt, revision, get=_get):
@@ -57,6 +58,9 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
     corroborate(dev_run, DEV, release, original.sha256, source_approval)
     dev.check_repositories(tuple(i.artifact for i in release.images))
     foundation_preflight(hom.config, foundation, hom.s3, hom.ecr, hom.artifacts, now)
+    ledger = RetentionLedger(hom.transport)
+    identity = release_identity(release.ref)
+    require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
     args.output_dir.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as directory:
         work = Path(directory)
@@ -89,9 +93,13 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
                 and first['release']['release_sha256'] == original.sha256, 'Part B has not admitted the release')
         stage = work / 'dev'
         dev.collect(release, stage)
-        with dev.layouts(release, stage):
-            report = invoke([])
-        persisted = hom.records.original(release.ref, approval=True)
+        cfg = hom.config
+        journal = Journal(hom.s3, hom.transport, bucket=cfg.records.bucket, account=cfg.account)
+        with journal.exclusive():
+            require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
+            with dev.layouts(release, stage):
+                report = invoke([])
+            persisted = hom.records.original(release.ref, approval=True)
         require(persisted is not None and dev.records.original(release.ref) == original
                 and dev.records.original(release.ref, approval=True) == doc, 'versioned authority changed')
         proof = ApprovalRun(str(op.run), os.environ['GITHUB_SHA'], '', report, evidence, approved_at)
