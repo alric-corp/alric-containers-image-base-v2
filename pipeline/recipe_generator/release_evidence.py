@@ -16,7 +16,7 @@ Modes (each prints one RESULT line: PASS or FAIL <code>: <reason>):
       architecture. Hosts are widened, for this process only, to the family's allowed hosts (nodejs.org).
   montar CAPTURE OUT --unit U --trust-commit SHA [--trust-git-dir DIR]
       Offline. Checks the capture (every body against its SHA-256, the requested URLs exactly the ones of the
-      policy, every hop on an allowed host), discovers the signer among the pinned keys with the trusted
+      policy, every observed path by the generator's own rule, renderer.check_observed_path), discovers the signer among the pinned keys with the trusted
       verify-release.sh (--latest), checks each tarball against the signed manifest, extracts bin/node of each
       architecture (ELF machine checked) and writes, under OUT:
         v<version>/PINS                 the bytes the generator emits (pins_checker.format_pins_text), verified
@@ -27,8 +27,14 @@ Modes (each prints one RESULT line: PASS or FAIL <code>: <reason>):
         subjects.json                   architecture, ELF machine and SHA-256 of each bin/node;
         PRODUCAO.json                   what was produced from what: the capture, the index entry, the digests.
       Every file is deterministic for one capture and one trust commit.
-  verificar CAPTURE PRODUCED --unit U --trust-commit SHA [--trust-git-dir DIR]
-      Offline. Runs montar again into a temporary directory and compares every file, byte for byte.
+  verificar CAPTURE PRODUCED --unit U --trust-commit SHA [--trust-git-dir DIR] [--escopo tudo|release] [--json]
+      Offline. Runs montar again in memory and compares every file, byte for byte. With --escopo release,
+      PRODUCED is the root of a candidate checkout, read as data: only <release_dir>/v<version>/ of the trusted
+      registry is compared, and every component from that root down is checked (resolver.candidate_directory,
+      resolver.read_candidate): nothing behind a symbolic link is read.
+
+The version, from --version or from the capture, is checked in every mode, before any URL is built, by the
+generator's own rule (renderer.check_release_version): canonical x.y.z of the unit's major line.
 
 What it does not do: it measures no inventory (process.versions needs the binary to run; node_gate measures it
 on the built image), decides no D41/D46 (d46_non_regression.py), opens no PR and moves no release.
@@ -47,6 +53,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import urllib.request
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]  # the protected checkout this code runs from
@@ -56,14 +63,15 @@ if str(REPO_ROOT) not in sys.path:
 from pipeline.recipe_generator.crypto import verify_manifest_signature  # noqa: E402
 from pipeline.recipe_generator.models import RecipeGenerationError, TrustPolicy  # noqa: E402
 from pipeline.recipe_generator.pins_checker import format_pins_text  # noqa: E402
-from pipeline.recipe_generator.resolver import load_trust_policy  # noqa: E402
+from pipeline.recipe_generator.renderer import _validate_hop, check_observed_path, check_release_version  # noqa: E402
+from pipeline.recipe_generator.resolver import (  # noqa: E402
+    CandidatePathError, candidate_directory, load_trust_policy, read_candidate)
 
 PRODUCER = {"name": "release_evidence", "version": "1"}
 INDEX_URL_TEMPLATE = "https://{host}/dist/index.json"
 ELF_MACHINE = {"amd64": 62, "arm64": 183}  # x86_64 and aarch64
 MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_TARBALL_BYTES = 64 * 1024 * 1024  # the collector's own limit
-_VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 _SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _MANIFEST_LINE_RE = re.compile(r"\A([0-9a-f]{64})  (\S+)\Z")
 OUTPUT_FILES = ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig")
@@ -91,12 +99,17 @@ class ReleasePolicy:
     """The URLs and names of one release, from the trust commit's registry; never from the capture."""
 
     def __init__(self, trust: TrustPolicy, version: str) -> None:
-        if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
-            raise ProducerError("version", f"'{version}' is not x.y.z")
         family = trust.origins["families"][trust.family]
+        unit = family["units"][trust.unit]
+        try:  # the generator's own rule, before any URL: canonical x.y.z of this unit's major line
+            check_release_version(version, unit=trust.unit, major=unit["major"])
+        except RecipeGenerationError as exc:
+            raise ProducerError("version", exc.message) from exc
         self.trust = trust
         self.version = version
-        self.hosts = frozenset(family["allowed_hosts"])
+        self.release_dir = unit["release_dir"]
+        self.allowed_hosts = tuple(family["allowed_hosts"])
+        self.hosts = frozenset(self.allowed_hosts)
         self.path_prefix = family.get("redirect_path_prefix", "/dist/v")
         if len(self.hosts) != 1:
             raise ProducerError("policy", f"expected one allowed host, the registry lists {sorted(self.hosts)}")
@@ -121,6 +134,29 @@ class ReleasePolicy:
         out.update({f"tarball-{arch}": ("tarball", t["url"]) for arch, t in self.tarballs.items()})
         return out
 
+    def hop_prefix(self, label: str) -> str:
+        """The path every hop of ``label`` must stay under: the generator's prefix for the four artifacts; the
+        index, which is no artifact of the generator, only its own path."""
+        return urlsplit(self.index_url).path if label == "index" else self.path_prefix
+
+    def check_hop(self, label: str, url, index: int) -> None:
+        """Hop ``index`` of the observed path of ``label`` (0 is the requested URL), in full (query and fragment
+        included), by the generator's hop rule."""
+        try:
+            _validate_hop(url, allowed_hosts=self.allowed_hosts, path_prefix=self.hop_prefix(label),
+                          context=f"{label}.observed_urls[{index}]")
+        except RecipeGenerationError as exc:
+            raise ProducerError("capture", exc.message) from exc
+
+    def check_observed(self, label: str, observed: list) -> None:
+        """A whole observed path by the generator's rule (renderer.check_observed_path): every hop authorized
+        and the last one the canonical URL. The producer never records a path the generator refuses."""
+        try:
+            check_observed_path(self.labels()[label][1], observed, allowed_hosts=self.allowed_hosts,
+                                path_prefix=self.hop_prefix(label), context=label)
+        except RecipeGenerationError as exc:
+            raise ProducerError("capture", exc.message) from exc
+
 
 def trust_policy(args) -> TrustPolicy:
     git_dir = Path(args.trust_git_dir).resolve() if args.trust_git_dir else REPO_ROOT
@@ -139,18 +175,56 @@ def adquirir(policy: ReleasePolicy, out: Path) -> None:
     previous = fetch.ALLOWED_HOSTS
     fetch.ALLOWED_HOSTS = frozenset(policy.hosts)  # this process only, the family's hosts alone; every hop checked
     try:
-        collector = fetch.Collector(str(out), max_bytes=MAX_TARBALL_BYTES)
+        current: dict = {}
+
+        def opener(redirects):  # the collector's own opener, with the producer's redirect handler in front
+            current["handler"] = _PolicyRedirects(redirects, policy, current["label"], fetch.HostNotAllowed)
+            return fetch._build(current["handler"])
+
+        collector = fetch.Collector(str(out), max_bytes=MAX_TARBALL_BYTES, opener_factory=opener)
         failures = []
         for label, (kind, url) in policy.labels().items():
+            current.update(label=label, handler=None)
             record, body = collector.get(label, kind, url)
+            refused = getattr(current["handler"], "refused", None)
+            if refused:  # in full: the collector keeps only the first 300 characters of an error
+                failures.append(f"{label} path {refused}")
+                continue
             if body is None:
                 failures.append(f"{label} {record.get('outcome')} {record.get('error', '')}".strip())
+                continue
+            try:  # the whole recorded path, as montar will read it, before the capture is saved
+                policy.check_observed(label, [url] + [hop["to"] for hop in record.get("redirects") or []])
+                if record.get("final_url") != url:
+                    raise ProducerError("capture", f"final URL {record.get('final_url')} is not {url}")
+            except ProducerError as exc:
+                failures.append(f"{label} path {exc}")
         collector.save({"unit": policy.trust.unit, "release": policy.version, "producer": PRODUCER,
                         "trust_commit": policy.trust.trust_commit})
     finally:
         fetch.ALLOWED_HOSTS = previous
     if failures:
         raise ProducerError("acquisition", "; ".join(failures))
+
+
+class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
+    """The collector's redirect handler with the Node rule first: each target is checked in full, query and
+    fragment included, before the collector keeps only its public form (fetch.public_url) in coleta.json.
+    The collector stays the one of #215; this is the producer's own opener configuration."""
+
+    def __init__(self, inner, policy: ReleasePolicy, label: str, refusal) -> None:
+        super().__init__()
+        self.inner, self.policy, self.label, self.refusal = inner, policy, label, refusal
+        self.followed, self.refused = 0, None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.followed += 1
+        try:
+            self.policy.check_hop(self.label, newurl, self.followed)
+        except ProducerError as exc:
+            self.refused = str(exc)
+            raise self.refusal(self.refused) from exc
+        return self.inner.redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class Capture:
@@ -182,16 +256,13 @@ class Capture:
                 raise ProducerError("capture", f"{label} was not an observed successful GET")
             if (record.get("kind"), record.get("url")) != (kind, url):
                 raise ProducerError("capture", f"{label} requested {record.get('url')}, the policy names {url}")
-            hops = [url] + [hop.get("to") for hop in record.get("redirects") or []]
-            for hop in hops + [record.get("final_url")]:
-                parts = urlsplit(hop or "")
-                if (parts.scheme != "https" or parts.hostname not in policy.hosts or parts.query or parts.fragment
-                        or parts.username or parts.password or parts.port not in (None, 443)):
-                    raise ProducerError("capture", f"{label}: hop {hop} is outside the allowed hosts")
+            redirects = record.get("redirects") or []
+            if not isinstance(redirects, list) or not all(isinstance(hop, dict) for hop in redirects):
+                raise ProducerError("capture", f"{label}: redirects is not a list of hops")
+            hops = [url] + [hop.get("to") for hop in redirects]
+            policy.check_observed(label, hops)  # the generator's rule: every hop, and the canonical URL last
             if record.get("final_url") != hops[-1]:
                 raise ProducerError("capture", f"{label}: final URL {record.get('final_url')} is not the last hop")
-            if label != "index" and not urlsplit(hops[-1]).path.startswith(policy.path_prefix + policy.version + "/"):
-                raise ProducerError("capture", f"{label}: served from {hops[-1]}, outside the release path")
             body = self._read(record.get("file"))
             if sha256(body) != record.get("sha256") or len(body) != record.get("bytes"):
                 raise ProducerError("capture", f"{label}: body differs from coleta.json")
@@ -351,13 +422,15 @@ def verificar(capture_dir: Path, produced: Path, policy: ReleasePolicy, scope: s
     scope "tudo": PRODUCED is an OUT of montar, compared file by file, nothing more and nothing less.
     scope "release": PRODUCED is a unit's release directory (a candidate's pipeline/release/<unit>), read as data;
     only v<version>/ is compared, and it must hold exactly PINS, SHASUMS256.txt and SHASUMS256.txt.sig."""
-    expected = montar(capture_dir, None, policy)
+    full = montar(capture_dir, None, policy)
     if scope == "release":
-        expected = {rel: data for rel, data in expected.items() if rel.startswith(f"v{policy.version}/")}
-        produced = produced / f"v{policy.version}"
-        prefix = f"v{policy.version}/"
-    else:
-        prefix = ""
+        expected = {rel: data for rel, data in full.items() if rel.startswith(f"v{policy.version}/")}
+        present = candidate_release(produced, policy)
+        diffs = [f"{rel}: {'missing' if rel not in present else 'differs'}" for rel in sorted(expected)
+                 if present.get(rel) != expected[rel]]
+        diffs += [f"{rel}: not produced by this capture" for rel in sorted(set(present) - set(expected))]
+        return diffs, full
+    expected, prefix = full, ""
     if produced.is_symlink() or not produced.is_dir():
         raise ProducerError("produced-missing", f"{produced} is not a directory")
     present = set()
@@ -374,7 +447,33 @@ def verificar(capture_dir: Path, produced: Path, policy: ReleasePolicy, scope: s
     diffs = [f"{rel}: {'missing' if rel not in present else 'differs'}" for rel in sorted(expected)
              if rel not in present or (base / rel).read_bytes() != expected[rel]]
     diffs += [f"{rel}: not produced by this capture" for rel in sorted(present - set(expected))]
-    return diffs, expected
+    return diffs, full
+
+
+def candidate_release(root: Path, policy: ReleasePolicy) -> dict[str, bytes | None]:
+    """The entries of <release_dir>/v<version>/ in a candidate checkout ``root``, read as data with the
+    generator's candidate readers: every component from the root down must be a directory or a regular file,
+    never a symbolic link, and every file is opened without following one. A subdirectory is listed (value
+    None) so that it shows as a difference."""
+    rel_dir = f"{policy.release_dir}/v{policy.version}"
+    try:
+        directory = candidate_directory(root, rel_dir)
+        if directory is None:
+            raise ProducerError("produced-missing", f"{rel_dir} is absent from the candidate")
+        present: dict[str, bytes | None] = {}
+        for name in sorted(os.listdir(directory)):
+            mode = os.lstat(directory / name).st_mode
+            key = f"v{policy.version}/{name}"
+            if stat.S_ISDIR(mode):
+                present[key + "/"] = None
+            else:
+                data = read_candidate(root, f"{rel_dir}/{name}")
+                if data is None:
+                    raise ProducerError("produced", f"{rel_dir}/{name} disappeared while it was read")
+                present[key] = data
+        return present
+    except CandidatePathError as exc:
+        raise ProducerError("produced", str(exc)) from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -442,8 +541,7 @@ def _verificar_json(args) -> int:
         doc["version"] = policy.version
         diffs, expected = verificar(args.capture, args.produced, policy, args.escopo)
         doc.update(pins_sha256=sha256(expected[f"v{policy.version}/PINS"]), differences=diffs,
-                   producao_sha256=sha256(montar(args.capture, None, policy)["PRODUCAO.json"]) if args.escopo == "release"
-                   else sha256(expected["PRODUCAO.json"]),
+                   producao_sha256=sha256(expected["PRODUCAO.json"]),
                    result="FAIL" if diffs else "PASS", code="differs" if diffs else "reproduced")
     except ProducerError as exc:
         doc.update(code=exc.code, differences=[str(exc)])

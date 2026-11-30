@@ -48,6 +48,7 @@ _spec.loader.exec_module(rel)
 from pipeline.recipe_generator.crypto import SignatureVerification  # noqa: E402
 from pipeline.recipe_generator.models import AcquisitionRecord, RecipeGenerationError  # noqa: E402
 from pipeline.recipe_generator.pins_checker import format_pins_text  # noqa: E402
+from pipeline.recipe_generator.renderer import check_observed_path  # noqa: E402
 from pipeline.recipe_generator.resolver import load_trust_policy  # noqa: E402
 from tools.wolfi_monitor import __version__ as COLLECTOR_VERSION  # noqa: E402
 from tools.wolfi_monitor import fetch  # noqa: E402
@@ -57,7 +58,7 @@ VERSION = "24.99.1"
 ORIGINS = "pipeline/recipe_generator/origins.json"
 KEYS = "pipeline/release/nodejs24/keys"
 VERIFIER = "pipeline/release/nodejs24/verify-release.sh"
-TRUST_SOURCES = ("pipeline/recipe_generator", "pipeline/release/nodejs24")
+TRUST_SOURCES = ("pipeline/recipe_generator", "pipeline/release/nodejs24", "pipeline/release/nodejs22")
 PRODUCER = {"name": "release_evidence", "version": "1"}
 
 PLATFORM = {"amd64": "x64", "arm64": "arm64"}
@@ -72,7 +73,10 @@ URLS = {
     "tarball-amd64": ("tarball", RELEASE_URL + TARBALL["amd64"]),
     "tarball-arm64": ("tarball", RELEASE_URL + TARBALL["arm64"]),
 }
-ARM64_HOP = RELEASE_URL + "mirror/" + TARBALL["arm64"]  # a redirect inside the release path, on the allowed host
+ARM64_HOP = RELEASE_URL + "mirror/" + TARBALL["arm64"]  # a hop inside the release path, on the allowed host
+# The arm64 tarball of every fixture capture is redirected to ARM64_HOP and back to its canonical URL: the only kind
+# of redirect the generator's acquisition rule admits (every hop authorized, the canonical URL last).
+ARM64_HOPS = [ARM64_HOP, URLS["tarball-arm64"][1]]
 OUTPUT = {f"v{VERSION}/PINS", f"v{VERSION}/SHASUMS256.txt", f"v{VERSION}/SHASUMS256.txt.sig",
           "acquisitions.json", "subjects.json", "PRODUCAO.json"}
 JSON_KEYS = ["code", "differences", "pins_sha256", "producao_sha256", "producer", "result", "unit", "version"]
@@ -240,7 +244,7 @@ def write_capture(root: Path, bodies: dict[str, bytes], *, commit: str, unit: st
     for position, (label, (kind, url)) in enumerate(URLS.items()):
         body = bodies[label]
         (files / label).write_bytes(body)
-        hops = [ARM64_HOP] if label == "tarball-arm64" else []
+        hops = ARM64_HOPS if label == "tarball-arm64" else []
         records.append({
             "label": label, "kind": kind, "method": "GET", "url": url, "meta": {},
             "started_at": f"2026-11-30T12:00:{position:02d}.000000Z", "outcome": "ok", "status": 200,
@@ -379,9 +383,11 @@ class ProducerCase(unittest.TestCase):
         return code, doc
 
     def fake_network(self, bodies_by_url: dict[str, bytes], *, fail: set[str] = frozenset(),
-                     redirect: dict[str, str] | None = None):
-        """(requests, patch): the patch makes fetch.Collector the real collector with a fake opener (no network);
-        each request records its URL, its method and the allowed hosts at that instant."""
+                     redirect: dict[str, list[str]] | None = None):
+        """(requests, patch): the patch replaces fetch._build, the collector's opener, by a fake one (no network);
+        the real collector and the producer's redirect handler run. ``redirect`` maps a requested URL to the full
+        targets it is redirected to, in order, each passed to the handler as urllib would. Each request records
+        its URL, its method and the allowed hosts at that instant."""
         requests: list[tuple[str, str, frozenset]] = []
 
         class Response:
@@ -393,7 +399,7 @@ class ProducerCase(unittest.TestCase):
                 return self.body if size < 0 else self.body[:size]
 
             def geturl(self) -> str:
-                return self.url
+                return self.url.split("#", 1)[0]  # urllib keeps the fragment out of the request URL
 
             def __enter__(self):
                 return self
@@ -403,7 +409,7 @@ class ProducerCase(unittest.TestCase):
 
         test = self
 
-        def opener_factory(redirects):
+        def fake_build(redirects):
             class Opener:
                 def open(self, request, timeout=None):
                     url = request.full_url
@@ -412,17 +418,14 @@ class ProducerCase(unittest.TestCase):
                         error = urllib.error.HTTPError(url, 404, "Not Found", None, None)
                         test.addCleanup(error.close)  # the collector keeps only its text; close its empty body
                         raise error
-                    if redirect and url in redirect:  # the collector's own redirect check, as urllib would call it
-                        redirects.redirect_request(request, None, 302, "Found", {}, redirect[url])
-                    return Response(url, bodies_by_url[url])
+                    final = url
+                    for target in (redirect or {}).get(url, []):  # the handlers' checks, as urllib calls them
+                        redirects.redirect_request(request, None, 302, "Found", {}, target)
+                        final = target
+                    return Response(final, bodies_by_url[url])
             return Opener()
 
-        real = fetch.Collector
-
-        def collector(out_dir, **kwargs):
-            return real(out_dir, opener_factory=opener_factory, **kwargs)
-
-        return requests, mock.patch.object(fetch, "Collector", collector)
+        return requests, mock.patch.object(fetch, "_build", fake_build)
 
     def served(self) -> dict[str, bytes]:
         return {url: self.bodies[label] for label, (_, url) in URLS.items()}
@@ -453,7 +456,40 @@ class OfflineCaptureTests(ProducerCase):
         with self.assertRaises(rel.ProducerError) as ctx:
             rel.ReleasePolicy(self.trust, "24.99")
         self.assertEqual(ctx.exception.code, "version")
-        self.assert_fail(self.montar(self.capture(release="24.99")), "RESULT FAIL version: '24.99' is not x.y.z")
+        self.assert_fail(self.montar(self.capture(release="24.99")),
+                         "RESULT FAIL version: upstream_version '24.99' is not a canonical x.y.z semantic version")
+
+    def test_the_version_is_canonical_and_of_the_unit_line_in_every_mode(self) -> None:
+        # The generator's own rule (renderer.check_release_version), applied before any URL is built.
+        trust22 = load_trust_policy(git_dir=self.repo, trust_commit=self.commit, unit="nodejs22")
+        other_line = "does not belong to unit"
+        cases = [(self.trust, "22.23.5", other_line), (self.trust, "26.0.0", other_line), (self.trust, "4.99.1", other_line),
+                 (trust22, "24.22.3", other_line), (trust22, "2.23.5", other_line)]
+        cases += [(self.trust, bad, "is not a canonical x.y.z") for bad in (
+            "024.99.1", "24.099.1", "24.99.01", "v24.99.1", "24.99", "24.99.1.0", "24.99.1-rc.1", " 24.99.1",
+            "24.99.1\n", "２４.99.1", "", None, 24)]
+        for trust, version, reason in cases:
+            with self.subTest(unit=trust.unit, version=version):
+                with self.assertRaises(rel.ProducerError) as ctx:
+                    rel.ReleasePolicy(trust, version)
+                self.assertEqual(ctx.exception.code, "version")
+                self.assertIn(reason, str(ctx.exception))
+        self.assertEqual(rel.ReleasePolicy(trust22, "22.23.5").manifest_url, "https://nodejs.org/dist/v22.23.5/SHASUMS256.txt")
+        self.assertEqual(rel.ReleasePolicy(trust22, "22.23.5").release_dir, "pipeline/release/nodejs22")
+        for unit, version in (("nodejs24", "22.23.5"), ("nodejs22", "24.22.3"), ("nodejs24", "024.99.1")):
+            with self.subTest(mode="adquirir", unit=unit, version=version):
+                requests, patch = self.fake_network(self.served())
+                with patch:
+                    result = self.run_main("adquirir", self.fresh("acquired"), "--version", version,
+                                           *self.trust_args(unit=unit))
+                self.assert_fail_prefix(result, "RESULT FAIL version: upstream_version ")
+                self.assertEqual(requests, [])  # refused before any URL is built, so before any GET
+        capture = self.capture(release="22.23.5")  # a capture of the nodejs24 unit that names another line
+        self.assert_fail_prefix(self.montar(capture), "RESULT FAIL version: upstream_version '22.23.5' does not belong")
+        self.assert_fail_prefix(self.verificar(capture, self.fresh("out")),
+                                "RESULT FAIL version: upstream_version '22.23.5' does not belong")
+        code, doc = self.verificar_json(capture, self.fresh("out"))
+        self.assertEqual((code, doc["result"], doc["code"], doc["version"]), (1, "FAIL", "version", None))
 
     def test_capture_labels_must_be_exactly_the_policy_labels(self) -> None:
         wanted = "['index', 'manifest', 'signature', 'tarball-amd64', 'tarball-arm64']"
@@ -501,9 +537,10 @@ class OfflineCaptureTests(ProducerCase):
             self.assert_fail(result, f"RESULT FAIL capture: tarball-arm64 requested {URLS['tarball-arm64'][1]}, "
                                      f"the policy names {URLS['tarball-arm64'][1]}")
 
-    def test_every_hop_stays_on_the_allowed_host_and_in_the_release_path(self) -> None:
-        evil = "https://evil.example/dist/v24.99.1/" + TARBALL["arm64"]
-        mirror = "https://mirror.example/dist/v24.99.1/SHASUMS256.txt"
+    def test_every_observed_path_follows_the_generator_rule(self) -> None:
+        """Capture refuses exactly what the generator's acquisition step refuses (renderer.check_observed_path):
+        the message is the generator's own, computed here from the same observed path."""
+        canonical = {label: url for label, (_, url) in URLS.items()}
 
         def redirect(label, hops, final=None):
             def edit(doc):
@@ -512,35 +549,63 @@ class OfflineCaptureTests(ProducerCase):
                 record["final_url"] = final if final is not None else (hops[-1] if hops else record["url"])
             return edit
 
-        cases = [
-            ("redirect to another host", redirect("tarball-arm64", [evil]),
-             f"RESULT FAIL capture: tarball-arm64: hop {evil} is outside the allowed hosts"),
-            ("final URL on another host", redirect("manifest", [], mirror),
-             f"RESULT FAIL capture: manifest: hop {mirror} is outside the allowed hosts"),
-            ("redirect to http", redirect("tarball-arm64", ["http://nodejs.org/dist/v24.99.1/" + TARBALL["arm64"]]),
-             f"RESULT FAIL capture: tarball-arm64: hop http://nodejs.org/dist/v24.99.1/{TARBALL['arm64']} is outside "
-             "the allowed hosts"),
-            ("redirect with a query", redirect("tarball-arm64", [ARM64_HOP + "?token=1"]),
-             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP}?token=1 is outside the allowed hosts"),
-            ("redirect with userinfo", redirect("tarball-arm64", [ARM64_HOP.replace("https://", "https://u@")]),
-             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP.replace('https://', 'https://u@')} is outside "
-             "the allowed hosts"),
-            ("redirect to another port", redirect("tarball-arm64", [ARM64_HOP.replace("nodejs.org", "nodejs.org:8443")]),
-             f"RESULT FAIL capture: tarball-arm64: hop {ARM64_HOP.replace('nodejs.org', 'nodejs.org:8443')} is outside "
-             "the allowed hosts"),
-            ("final URL is not the last hop", redirect("tarball-arm64", [ARM64_HOP], URLS["tarball-arm64"][1]),
-             f"RESULT FAIL capture: tarball-arm64: final URL {URLS['tarball-arm64'][1]} is not the last hop"),
-            ("served outside the release path",
-             redirect("signature", ["https://nodejs.org/download/release/v24.99.1/SHASUMS256.txt.sig"]),
-             "RESULT FAIL capture: signature: served from https://nodejs.org/download/release/v24.99.1/"
-             "SHASUMS256.txt.sig, outside the release path"),
-            ("served from another release", redirect("manifest", ["https://nodejs.org/dist/v24.99.0/SHASUMS256.txt"]),
-             "RESULT FAIL capture: manifest: served from https://nodejs.org/dist/v24.99.0/SHASUMS256.txt, "
-             "outside the release path"),
+        arm = canonical["tarball-arm64"]
+        cases = [  # (name, label, hops, reason the generator gives)
+            ("ends on a mirror path of the release", "tarball-arm64", [ARM64_HOP], "differs from canonical URL"),
+            ("ends on another release", "manifest", ["https://nodejs.org/dist/v24.99.0/SHASUMS256.txt"],
+             "differs from canonical URL"),
+            ("another host", "tarball-arm64", ["https://evil.example/dist/v24.99.1/" + TARBALL["arm64"], arm],
+             "is not in authorized hosts"),
+            ("another host of the collector", "tarball-amd64", ["https://github.com/" + TARBALL["amd64"]],
+             "is not in authorized hosts"),
+            ("http", "tarball-arm64", [arm.replace("https://", "http://"), arm], "must use https scheme"),
+            ("a query", "tarball-arm64", [ARM64_HOP + "?token=1", arm], "must not contain query string or fragment"),
+            ("a fragment", "tarball-arm64", [ARM64_HOP + "#x", arm], "must not contain query string or fragment"),
+            ("an empty query", "signature", [canonical["signature"] + "?"], "must not contain query string or fragment"),
+            ("userinfo", "tarball-arm64", [ARM64_HOP.replace("https://", "https://u@"), arm],
+             "must not contain credentials or explicit port"),
+            ("another port", "tarball-arm64", [ARM64_HOP.replace("nodejs.org", "nodejs.org:8443"), arm],
+             "must not contain credentials or explicit port"),
+            ("the default port spelled out", "tarball-arm64", [ARM64_HOP.replace("nodejs.org", "nodejs.org:443"), arm],
+             "must not contain credentials or explicit port"),
+            ("outside the release prefix", "signature",
+             ["https://nodejs.org/download/release/v24.99.1/SHASUMS256.txt.sig", canonical["signature"]],
+             "leaves the authorized /dist/v prefix"),
+            ("a traversal", "tarball-arm64", ["https://nodejs.org/dist/v24.99.1/../v24.99.0/" + TARBALL["arm64"], arm],
+             "forbidden path traversal"),
+            ("an encoded traversal", "tarball-arm64", ["https://nodejs.org/dist/v24.99.1/%2E%2E/x", arm],
+             "forbidden path traversal"),
+            ("a double slash", "tarball-arm64", ["https://nodejs.org/dist/v24.99.1//" + TARBALL["arm64"], arm],
+             "double slash"),
+            ("the index leaves its own path", "index", ["https://nodejs.org/dist/v24.99.1/index.json", canonical["index"]],
+             "leaves the authorized /dist/index.json prefix"),
+            ("the index ends elsewhere", "index", ["https://nodejs.org/dist/index.json.bak"], "differs from canonical URL"),
         ]
-        for name, edit, expected in cases:
+        for name, label, hops, reason in cases:
             with self.subTest(name):
-                self.assert_fail(self.montar(self.capture(edit=edit)), expected)
+                prefix = "/dist/index.json" if label == "index" else "/dist/v"
+                with self.assertRaises(RecipeGenerationError) as generator:
+                    check_observed_path(canonical[label], [canonical[label]] + hops, allowed_hosts=("nodejs.org",),
+                                        path_prefix=prefix, context=label)
+                self.assertIn(reason, generator.exception.message)
+                self.assert_fail(self.montar(self.capture(edit=redirect(label, hops))),
+                                 f"RESULT FAIL capture: {generator.exception.message}")
+        with self.subTest("final URL is not the last hop"):
+            self.assert_fail(self.montar(self.capture(edit=redirect("tarball-arm64", ARM64_HOPS, ARM64_HOP))),
+                             f"RESULT FAIL capture: tarball-arm64: final URL {ARM64_HOP} is not the last hop")
+        with self.subTest("final URL on another host without a redirect"):
+            mirror = "https://mirror.example/dist/v24.99.1/SHASUMS256.txt"
+            self.assert_fail(self.montar(self.capture(edit=redirect("manifest", [], mirror))),
+                             f"RESULT FAIL capture: manifest: final URL {mirror} is not the last hop")
+        with self.subTest("redirects that are not hops"):
+            self.assert_fail(self.montar(self.capture(edit=lambda doc: capture_record(doc, "manifest").update(
+                redirects=["https://nodejs.org/dist/v24.99.1/SHASUMS256.txt"]))),
+                "RESULT FAIL capture: manifest: redirects is not a list of hops")
+        with self.subTest("accepted: a hop inside the release and back to the canonical URL"):
+            capture = rel.Capture(self.capture(), self.policy)
+            self.assertEqual(capture.hops["tarball-arm64"], [arm] + ARM64_HOPS)
+            check_observed_path(arm, capture.hops["tarball-arm64"], allowed_hosts=("nodejs.org",), path_prefix="/dist/v",
+                                context="the generator accepts it too")
 
     def test_every_body_must_match_coleta_json(self) -> None:
         with self.subTest("body changed after the capture"):
@@ -725,6 +790,51 @@ class OfflineCaptureTests(ProducerCase):
         self.assertEqual(capture.bodies, self.bodies)
         self.assertEqual(capture.hops, {label: [url] for label, (_, url) in URLS.items()})
 
+    def test_adquirir_checks_every_full_redirect_target_before_the_collector_strips_it(self) -> None:
+        # The collector keeps only the public form of a URL (no query, no fragment) in coleta.json; the producer's
+        # handler checks the full target first, so a target the generator would refuse is never followed.
+        arm = URLS["tarball-arm64"][1]
+        for name, target, reason in (
+                ("a query", arm + "?X-Amz-Signature=1", "must not contain query string or fragment"),
+                ("a fragment", arm + "#part", "must not contain query string or fragment"),
+                ("an empty query", arm + "?", "must not contain query string or fragment"),
+                ("outside the release prefix", "https://nodejs.org/download/release/v24.99.1/" + TARBALL["arm64"],
+                 "leaves the authorized /dist/v prefix"),
+                ("a traversal", "https://nodejs.org/dist/v24.99.1/../v24.99.0/" + TARBALL["arm64"],
+                 "forbidden path traversal")):
+            with self.subTest(name):
+                requests, patch = self.fake_network(self.served(), redirect={arm: [target]})
+                out = self.fresh("acquired")
+                with patch:
+                    result = self.adquirir(out)
+                self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-arm64 path capture: "
+                                                f"tarball-arm64.observed_urls[1]: hop '{target}' ")
+                self.assertIn(reason, result[1])
+                record = capture_record(json.loads((out / "coleta.json").read_bytes()), "tarball-arm64")
+                self.assertEqual((record["outcome"], record["redirects"]), ("host_not_allowed", []))
+                self.assertFalse((out / "files" / "tarball-arm64").exists())
+                self.assert_fail_prefix(self.montar(out), "RESULT FAIL capture: tarball-arm64 was not an observed")
+
+    def test_adquirir_refuses_a_path_that_does_not_end_on_the_canonical_url(self) -> None:
+        arm = URLS["tarball-arm64"][1]
+        requests, patch = self.fake_network(self.served(), redirect={arm: [ARM64_HOP]})
+        out = self.fresh("acquired")
+        with patch:
+            result = self.adquirir(out)
+        self.assert_fail(result, f"RESULT FAIL acquisition: tarball-arm64 path capture: tarball-arm64: final hop "
+                                 f"'{ARM64_HOP}' differs from canonical URL '{arm}'")
+        self.assertEqual(len(requests), 5)
+
+    def test_adquirir_keeps_an_admitted_redirect_as_montar_reads_it(self) -> None:
+        arm = URLS["tarball-arm64"][1]
+        requests, patch = self.fake_network(self.served(), redirect={arm: ARM64_HOPS})
+        out = self.fresh("acquired")
+        with patch:
+            self.assertEqual(self.adquirir(out), (0, f"RESULT PASS captured into {out}"))
+        record = capture_record(json.loads((out / "coleta.json").read_bytes()), "tarball-arm64")
+        self.assertEqual(([hop["to"] for hop in record["redirects"]], record["final_url"]), (ARM64_HOPS, arm))
+        self.assertEqual(rel.Capture(out, self.policy).hops["tarball-arm64"], [arm] + ARM64_HOPS)
+
     def test_adquirir_fails_with_acquisition_when_a_get_fails(self) -> None:
         original = fetch.ALLOWED_HOSTS
         requests, patch = self.fake_network(self.served(), fail={URLS["signature"][1]})
@@ -740,8 +850,14 @@ class OfflineCaptureTests(ProducerCase):
 
     def test_adquirir_widens_only_the_family_host(self) -> None:
         evil = "https://evil.example/" + TARBALL["amd64"]
-        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: evil})
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [evil]})
         with patch:
+            result = self.adquirir(self.fresh("acquired"))
+        self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-amd64 path capture: "
+                                        f"tarball-amd64.observed_urls[1]: hop '{evil}' points to an "
+                                        "unauthorized destination")
+        # The collector's own host check still holds behind the producer's handler (defence in depth).
+        with mock.patch.object(rel.ReleasePolicy, "check_hop", lambda *args: None), patch:
             result = self.adquirir(self.fresh("acquired"))
         self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "
                                  f"URL fora da lista: {evil}")
@@ -750,8 +866,13 @@ class OfflineCaptureTests(ProducerCase):
         # The collector of #215 allows github.com for the Wolfi monitor; during the acquisition only the family's
         # host is allowed, so the redirect is refused at acquisition, not later at montar.
         other = "https://github.com/" + TARBALL["amd64"]
-        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: other})
+        requests, patch = self.fake_network(self.served(), redirect={URLS["tarball-amd64"][1]: [other]})
         with patch:
+            result = self.adquirir(self.fresh("acquired"))
+        self.assert_fail_prefix(result, f"RESULT FAIL acquisition: tarball-amd64 path capture: "
+                                        f"tarball-amd64.observed_urls[1]: hop '{other}' points to an "
+                                        "unauthorized destination")
+        with mock.patch.object(rel.ReleasePolicy, "check_hop", lambda *args: None), patch:
             result = self.adquirir(self.fresh("acquired"))
         self.assert_fail(result, f"RESULT FAIL acquisition: tarball-amd64 host_not_allowed HostNotAllowed: "
                                  f"URL fora da lista: {other}")
@@ -847,7 +968,7 @@ class SignedProducerTests(ProducerCase):
             {"requested_url": URLS[label][1], "observed_urls": [URLS[label][1]] + hops,
              "received_sha256": sha(self.bodies[label]), "collector": collector}
             for label, hops in (("manifest", []), ("signature", []), ("tarball-amd64", []),
-                                ("tarball-arm64", [ARM64_HOP]))
+                                ("tarball-arm64", ARM64_HOPS))
         ])
         self.assertNotIn(URLS["index"][1], json.dumps(acquisitions))
         for position, item in enumerate(acquisitions):  # the generator's --acquisitions reads them
@@ -947,27 +1068,32 @@ class SignedProducerTests(ProducerCase):
     def test_verificar_escopo_release_compares_only_the_version_directory(self) -> None:
         capture, out = self.produce()
         pins_sha, producao_sha = sha((out / f"v{VERSION}/PINS").read_bytes()), sha((out / "PRODUCAO.json").read_bytes())
+        unit_dir = "pipeline/release/nodejs24"
 
-        def release_dir(extra: dict[str, bytes] | None = None, drop: str | None = None) -> Path:
-            root = self.fresh("release")
-            shutil.copytree(out / f"v{VERSION}", root / f"v{VERSION}")
-            for rel_path, data in {"keys/PINNED": b"# not compared\n", "v24.22.3/PINS": b"other release\n",
-                                   "README.md": b"not compared\n", **(extra or {})}.items():
+        def candidate(extra: dict[str, bytes] | None = None, drop: str | None = None) -> Path:
+            """A candidate checkout root: the unit's release directory holds the produced v<version>/ and more."""
+            root = self.fresh("candidate")
+            shutil.copytree(out / f"v{VERSION}", root / unit_dir / f"v{VERSION}")
+            for rel_path, data in {f"{unit_dir}/keys/PINNED": b"# not compared\n", f"{unit_dir}/v24.22.3/PINS": b"other\n",
+                                   f"{unit_dir}/README.md": b"not compared\n", "README.md": b"not compared\n",
+                                   **(extra or {})}.items():
                 (root / rel_path).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel_path).write_bytes(data)
             if drop:
                 (root / drop).unlink()
             return root
 
-        code, doc = self.verificar_json(capture, release_dir(), "--escopo", "release")
+        code, doc = self.verificar_json(capture, candidate(), "--escopo", "release")
         self.assertEqual((code, doc["result"], doc["code"], doc["differences"], doc["pins_sha256"],
                           doc["producao_sha256"]), (0, "PASS", "reproduced", [], pins_sha, producao_sha))
-        self.assertEqual(self.verificar(capture, release_dir(), "--escopo", "release"), (0, "RESULT PASS reproduced"))
+        self.assertEqual(self.verificar(capture, candidate(), "--escopo", "release"), (0, "RESULT PASS reproduced"))
         cases = [
-            ("an extra file inside v<version>", release_dir({f"v{VERSION}/NOTES": b"x"}),
+            ("an extra file inside v<version>", candidate({f"{unit_dir}/v{VERSION}/NOTES": b"x"}),
              [f"v{VERSION}/NOTES: not produced by this capture"]),
-            ("PINS changed", release_dir({f"v{VERSION}/PINS": b"version 24.99.1\n"}), [f"v{VERSION}/PINS: differs"]),
-            ("signature missing", release_dir(drop=f"v{VERSION}/SHASUMS256.txt.sig"),
+            ("a directory inside v<version>", candidate({f"{unit_dir}/v{VERSION}/sub/PINS": b"x"}),
+             [f"v{VERSION}/sub/: not produced by this capture"]),
+            ("PINS changed", candidate({f"{unit_dir}/v{VERSION}/PINS": b"version 24.99.1\n"}), [f"v{VERSION}/PINS: differs"]),
+            ("signature missing", candidate(drop=f"{unit_dir}/v{VERSION}/SHASUMS256.txt.sig"),
              [f"v{VERSION}/SHASUMS256.txt.sig: missing"]),
         ]
         for name, produced, differences in cases:
@@ -975,14 +1101,135 @@ class SignedProducerTests(ProducerCase):
                 code, doc = self.verificar_json(capture, produced, "--escopo", "release")
                 self.assertEqual((code, doc["code"], doc["differences"]), (1, "differs", differences))
         with self.subTest("no v<version> directory"):
-            root = self.fresh("release")
-            root.mkdir()
+            root = self.fresh("candidate")
+            (root / unit_dir).mkdir(parents=True)
             code, doc = self.verificar_json(capture, root, "--escopo", "release")
+            self.assertEqual((code, doc["code"], doc["differences"]),
+                             (1, "produced-missing", [f"produced-missing: {unit_dir}/v{VERSION} is absent from the candidate"]))
+        with self.subTest("the unit directory given instead of the candidate root"):
+            code, doc = self.verificar_json(capture, candidate() / unit_dir, "--escopo", "release")
             self.assertEqual((code, doc["code"]), (1, "produced-missing"))
-        with self.subTest("an OUT of montar is not a release directory in scope tudo terms"):
-            code, doc = self.verificar_json(capture, release_dir(), "--escopo", "tudo")
-            self.assertEqual((code, doc["code"]), (1, "differs"))
-            self.assertIn("acquisitions.json: missing", doc["differences"])
+        with self.subTest("an OUT of montar is not a candidate root"):
+            code, doc = self.verificar_json(capture, out, "--escopo", "release")
+            self.assertEqual((code, doc["code"]), (1, "produced-missing"))
+
+    def test_verificar_escopo_release_reads_nothing_behind_a_link_of_the_candidate(self) -> None:
+        # Each component from the candidate root down to the files is the candidate's: a link anywhere is refused,
+        # even when it points to the exact produced bytes (before #308's corrective, a link at the unit directory or
+        # above was followed and the comparison ran on bytes outside the tree under examination).
+        capture, out = self.produce()
+        outside = self.fresh("outside")
+        shutil.copytree(out / f"v{VERSION}", outside / "pipeline/release/nodejs24" / f"v{VERSION}")
+        target = outside / "pipeline/release/nodejs24" / f"v{VERSION}"
+
+        def linked(component: str, to: Path) -> Path:
+            root = self.fresh("candidate")
+            (root / component).parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(to, root / component)
+            return root
+
+        cases = [
+            ("pipeline", outside / "pipeline"),
+            ("pipeline/release", outside / "pipeline/release"),
+            ("pipeline/release/nodejs24", outside / "pipeline/release/nodejs24"),
+            (f"pipeline/release/nodejs24/v{VERSION}", target),
+        ]
+        for component, to in cases:
+            with self.subTest(link=component):
+                root = linked(component, to)
+                self.assertEqual((root / "pipeline/release/nodejs24" / f"v{VERSION}" / "PINS").read_bytes(),
+                                 (out / f"v{VERSION}" / "PINS").read_bytes())  # the link leads to the right bytes
+                code, doc = self.verificar_json(capture, root, "--escopo", "release")
+                self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "produced"))
+                self.assertEqual(doc["differences"], [f"produced: 'pipeline/release/nodejs24/v{VERSION}' crosses a "
+                                                      f"symbolic link at '{component}'"])
+                self.assert_fail_prefix(self.verificar(capture, root, "--escopo", "release"), "RESULT FAIL produced: ")
+        for name in ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig"):
+            with self.subTest(link=f"v<version>/{name}"):
+                root = self.fresh("candidate")
+                shutil.copytree(out / f"v{VERSION}", root / "pipeline/release/nodejs24" / f"v{VERSION}")
+                (root / "pipeline/release/nodejs24" / f"v{VERSION}" / name).unlink()
+                os.symlink(target / name, root / "pipeline/release/nodejs24" / f"v{VERSION}" / name)
+                code, doc = self.verificar_json(capture, root, "--escopo", "release")
+                self.assertEqual((code, doc["code"], doc["differences"]), (1, "produced", [
+                    f"produced: 'pipeline/release/nodejs24/v{VERSION}/{name}' crosses a symbolic link at "
+                    f"'pipeline/release/nodejs24/v{VERSION}/{name}'"]))
+        with self.subTest("a link to a directory inside v<version>"):
+            root = self.fresh("candidate")
+            shutil.copytree(out / f"v{VERSION}", root / "pipeline/release/nodejs24" / f"v{VERSION}")
+            os.symlink(outside, root / "pipeline/release/nodejs24" / f"v{VERSION}" / "more")
+            code, doc = self.verificar_json(capture, root, "--escopo", "release")
+            self.assertEqual((code, doc["code"]), (1, "produced"))
+
+    def test_the_producer_acquisitions_go_through_the_generator_cli(self) -> None:
+        """Producer -> the generator's real CLI (pipeline/recipe_generator/cli.py --acquisitions): the file montar
+        writes is accepted (RECORDED_BY_COLLECTOR, never verified), and every adulterated acquisition is refused
+        by both sides: the producer refuses the capture, the generator refuses the record."""
+        capture, out = self.produce()  # the arm64 tarball goes to a mirror path of the release and back
+        root = self.fresh("candidate")
+        shutil.copytree(self.repo, root, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(out / f"v{VERSION}", root / "pipeline/release/nodejs24" / f"v{VERSION}")
+        records = json.loads((out / "acquisitions.json").read_bytes())
+        self.assertEqual(records[3]["observed_urls"], [URLS["tarball-arm64"][1]] + ARM64_HOPS)
+
+        def cli(acquisitions: Path) -> tuple[int, dict]:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(ROOT / "pipeline" / "recipe_generator" / "cli.py"), "--repo-root", str(root),
+                 "--trust-git-dir", str(self.repo), "--trust-commit", self.commit, "--unit", UNIT, "--version", VERSION,
+                 "--format", "contract-json", "--acquisitions", str(acquisitions)],
+                capture_output=True, text=True, timeout=300, check=False)
+            self.assertTrue(proc.stdout, proc.stderr[-3000:])
+            return proc.returncode, json.loads(proc.stdout)
+
+        def refused(acquisitions: Path) -> str:
+            code, contract = cli(acquisitions)
+            eligibility = contract["eligibility"]
+            self.assertEqual((code, eligibility["status"], eligibility["refused"], contract["artifacts"]),
+                             (1, "REFUSED", True, []), contract)
+            return eligibility["reason_code"]
+
+        code, contract = cli(out / "acquisitions.json")
+        eligibility = contract["eligibility"]
+        self.assertEqual((eligibility["gates"]["ACQUISITION_PATH"], eligibility["gates_verified"]["ACQUISITION_PATH"]),
+                         ("RECORDED_BY_COLLECTOR", False), contract)
+
+        arm = URLS["tarball-arm64"][1]
+        adulterated = [
+            ("ends on a mirror path", [arm, ARM64_HOP], "UNAUTHORIZED_REDIRECT"),
+            ("a hop with a query", [arm, ARM64_HOP + "?token=1", arm], "UNAUTHORIZED_REDIRECT"),
+            ("a hop with a fragment", [arm, ARM64_HOP + "#x", arm], "UNAUTHORIZED_REDIRECT"),
+            ("a hop outside /dist/v", [arm, "https://nodejs.org/download/release/v24.99.1/" + TARBALL["arm64"], arm],
+             "UNAUTHORIZED_REDIRECT"),
+            ("a hop on another host", [arm, "https://evil.example/dist/v24.99.1/" + TARBALL["arm64"], arm],
+             "UNAUTHORIZED_REDIRECT"),
+            ("a hop on another port", [arm, ARM64_HOP.replace("nodejs.org", "nodejs.org:8443"), arm],
+             "UNAUTHORIZED_REDIRECT"),
+            ("a traversal", [arm, "https://nodejs.org/dist/v24.99.1/../v24.99.0/" + TARBALL["arm64"], arm],
+             "UNAUTHORIZED_REDIRECT"),
+        ]
+        for name, observed, reason_code in adulterated:
+            with self.subTest(name):
+                hops = observed[1:]
+
+                def edit(doc, hops=hops):
+                    record = capture_record(doc, "tarball-arm64")
+                    record["redirects"] = [{"status": 302, "to": hop} for hop in hops]
+                    record["final_url"] = hops[-1]
+
+                self.assert_fail_prefix(self.montar(self.capture(edit=edit)), "RESULT FAIL capture: tarball-arm64")
+                tampered = self.fresh("acquisitions")
+                tampered.write_text(json.dumps(records[:3] + [{**records[3], "observed_urls": observed}]))
+                self.assertEqual(refused(tampered), reason_code)
+        with self.subTest("other bytes than the verified ones"):
+            tampered = self.fresh("acquisitions")
+            tampered.write_text(json.dumps(records[:3] + [{**records[3], "received_sha256": "0" * 64}]))
+            self.assertEqual(refused(tampered), "CHECKSUM_MISMATCH")
+        with self.subTest("a record the producer never writes: the index"):
+            tampered = self.fresh("acquisitions")
+            index = {**records[0], "requested_url": URLS["index"][1], "observed_urls": [URLS["index"][1]],
+                     "received_sha256": sha(INDEX)}
+            tampered.write_text(json.dumps(records + [index]))
+            self.assertEqual(refused(tampered), "UNAUTHORIZED_URL")
 
     # --- refusals of montar --------------------------------------------------------------------------------------
 

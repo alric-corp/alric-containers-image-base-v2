@@ -14,15 +14,20 @@ Cada modo imprime uma única linha `RESULT PASS` ou `RESULT FAIL <código>: <mot
 
 | Modo | Rede | O que faz |
 |---|---|---|
-| `adquirir OUT --unit U --version X --trust-commit SHA` | só GET, só nos hosts da política (`nodejs.org`) | Usa o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`): só `https`, cada redirecionamento conferido, e início, fim e SHA-256 de cada corpo no `coleta.json`. Busca o índice de releases, o `SHASUMS256.txt`, a assinatura e o tarball de cada arquitetura exigida. |
+| `adquirir OUT --unit U --version X --trust-commit SHA` | só GET, só nos hosts da política (`nodejs.org`) | Usa o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`): só `https`, e início, fim e SHA-256 de cada corpo no `coleta.json`. Cada destino de redirecionamento é conferido **por inteiro**, com query e fragmento, pela regra de salto do gerador, antes que o coletor guarde só a forma pública dele (§3.1). Busca o índice de releases, o `SHASUMS256.txt`, a assinatura e o tarball de cada arquitetura exigida. |
 | `montar CAPTURA OUT --unit U --trust-commit SHA` | não | Confere a captura, a assinatura, os tarballs e o `bin/node` de cada arquitetura. Escreve as saídas do §4. |
 | `verificar CAPTURA PRODUZIDO --unit U --trust-commit SHA [--escopo tudo\|release] [--json]` | não | Monta de novo em memória e compara os bytes. |
 
 Os URLs vêm dos templates da família no registro do gerador (`origins.json`), lidos do commit de confiança. A versão vem do argumento (`adquirir`) e da captura (`montar` e `verificar`), nunca do código.
 
+**A versão é conferida em todos os modos, antes de montar qualquer URL,** pela regra do próprio gerador (`renderer.check_release_version`, a mesma do passo 3 dele): `x.y.z` canônico, sem zero à esquerda, sem `v`, sem sufixo nem espaço, e da linha maior da unidade (`major` do registro). Por exemplo, a `nodejs22` recusa `24.22.3`, e a `nodejs24` recusa `22.23.5`. A recusa é `version`, e o `adquirir` não faz nenhum GET.
+
 **Escopos do `verificar`:**
 - `tudo`: compara a saída do `montar` inteira, nada a mais e nada a menos.
-- `release`: compara só `v<versão>/` de uma pasta de release de unidade, lida como dado. Por exemplo, o `pipeline/release/<unidade>` de uma candidata. A pasta precisa ter exatamente os três arquivos.
+- `release`: `PRODUZIDO` é a **raiz de um checkout candidato**, lida como dado. Só `<release_dir>/v<versão>/` é comparado, com o `release_dir` do registro confiável (por exemplo, `pipeline/release/nodejs24/v24.22.3/`), e a pasta precisa ter exatamente os três arquivos.
+  - Cada componente, da raiz até os arquivos, é conferido com `lstat` pelos leitores de candidata do gerador (`resolver.candidate_directory` e `resolver.read_candidate`): um link simbólico em `pipeline`, em `pipeline/release`, na pasta da unidade, na pasta da versão ou num arquivo é recusado (`produced`), mesmo quando aponta para os bytes certos. Nada atrás de um link é lido.
+  - Uma subpasta dentro de `v<versão>/` aparece como diferença.
+  - A raiz é escolhida pelo chamador confiável (o job), não pela candidata.
 
 **Saída `--json`:** é para o verificador da #218 (Claude A). Uma única linha, com as chaves ordenadas:
 
@@ -48,6 +53,17 @@ A assinatura é conferida pelo próprio `verify-release.sh` (GnuPG e `gpgv`), em
 
 O produtor não analisa OpenPGP.
 
+### 3.1 Percurso de aquisição
+
+O produtor aplica a regra do passo 10 do gerador (`renderer.check_observed_path`): ela começa no URL pedido, cada salto é um URL `https` autorizado sob o prefixo, sem query, fragmento, porta ou credenciais, sem `..`, `%2e` ou `//`, e o último salto é o URL canônico pedido. O prefixo é `/dist/v` para os quatro artefatos. O índice, que não é artefato do gerador, só pode ficar no próprio caminho (`/dist/index.json`).
+
+Essa regra é aplicada em três pontos, para que o produtor nunca entregue um registro que o gerador recuse:
+1. **No `adquirir`, a cada redirecionamento,** sobre o destino completo. O coletor do #215 guarda no `coleta.json` só a forma pública do URL, sem query nem fragmento: a conferência vem antes, por um tratador de redirecionamento do próprio produtor, montado sobre o abridor do coletor. O coletor não muda, e o host continua conferido por ele também.
+2. **No `adquirir`, depois de cada GET,** sobre o percurso inteiro registrado, antes de salvar a captura.
+3. **No `montar` e no `verificar`,** sobre o percurso lido do `coleta.json`.
+
+Um redirecionamento só é aceito quando volta ao URL canônico. O `nodejs.org` não redireciona esses URLs, e os controles não tiveram nenhum salto.
+
 ## 4. Saídas do `montar`
 
 Todas são determinísticas para uma captura e um commit de confiança.
@@ -62,7 +78,10 @@ Todas são determinísticas para uma captura e um commit de confiança.
 
 ## 5. Recusas (código do `RESULT FAIL`)
 
-- `capture`: a captura nomeia outra unidade ou release; um rótulo falta ou sobra; um URL difere do da política; um salto ou o URL final está fora dos hosts permitidos ou fora do caminho da release; um corpo difere do SHA-256 do `coleta.json`; um arquivo é link ou está fora de `files/`.
+- `version`: a versão não é `x.y.z` canônico da linha maior da unidade.
+- `capture`: a captura nomeia outra unidade ou release; um rótulo falta ou sobra; um URL difere do da política; o percurso não cumpre a regra do §3.1 (a mensagem é a do gerador); o URL final não é o último salto; um corpo difere do SHA-256 do `coleta.json`; um arquivo é link ou está fora de `files/`.
+- `acquisition` (só no `adquirir`): um GET falhou, um destino de redirecionamento foi recusado pela regra do §3.1 (`<rótulo> path capture: …`) ou o percurso não terminou no URL canônico.
+- `produced` e `produced-missing` (só no `verificar`): a saída ou a candidata tem um link simbólico, uma entrada que não é arquivo regular, ou não tem a pasta da versão.
 - `index`: a versão não está no índice, ou está duas vezes.
 - `manifest`: linha malformada ou repetida.
 - `signature`: o verificador recusou. O motivo traz o código dele, por exemplo `bad-signature`, `no-public-key` ou `signer-not-pinned`.
@@ -77,7 +96,7 @@ Todas são determinísticas para uma captura e um commit de confiança.
   - Sem a opção, o contrato é o de antes. No caminho mecânico, ele continua `NOT_OBSERVED` até o consumidor da Claude A aceitar `RECORDED_BY_COLLECTOR`: é a condição de integração da reserva.
 - **No job `verify` da #218, condição da Claude A:**
   - o `adquirir` e o `montar` rodam do checkout protegido; os registros nunca vêm da candidata;
-  - o `verificar --escopo release --json` confere os três arquivos da candidata.
+  - o `verificar --escopo release --json`, com a raiz do checkout candidato como `PRODUZIDO`, confere os três arquivos da candidata.
 - **`coverage_evidence`:** a classe é desenho conjunto com a Claude A, na #218. O produtor entrega os arquivos de release; a evidência D46 segue no `d46_non_regression.py`.
 
 ## 7. Controles com as releases fixadas (30/11/2026)
