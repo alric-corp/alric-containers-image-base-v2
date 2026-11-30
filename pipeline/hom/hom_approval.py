@@ -58,9 +58,9 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
     corroborate(dev_run, DEV, release, original.sha256, source_approval)
     dev.check_repositories(tuple(i.artifact for i in release.images))
     foundation_preflight(hom.config, foundation, hom.s3, hom.ecr, hom.artifacts, now)
-    ledger = RetentionLedger(hom.transport)
+    ledger = RetentionLedger.for_endpoint(hom)
     identity = release_identity(release.ref)
-    require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
+    require(identity not in ledger.load_for(foundation).retired, 'HOM approval belongs to a retired release')
     args.output_dir.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as directory:
         work = Path(directory)
@@ -96,7 +96,7 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
         cfg = hom.config
         journal = Journal(hom.s3, hom.transport, bucket=cfg.records.bucket, account=cfg.account)
         with journal.exclusive():
-            require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
+            require(identity not in ledger.load_for(foundation).retired, 'HOM approval belongs to a retired release')
             with dev.layouts(release, stage):
                 report = invoke([])
             persisted = hom.records.original(release.ref, approval=True)

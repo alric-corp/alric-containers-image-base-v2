@@ -740,6 +740,60 @@ class ComposedPromotionTests(unittest.TestCase):
                 self.assertEqual(self.destination.tags[repo][KEEP_TAG + '-' + member[7:]], member)
         self.assertEqual(store.objects(signal['records']), signal['records'])
 
+    def test_r3_only_matures_records_in_authorized_recovery_or_its_replay(self):
+        from dataclasses import replace
+        from datetime import timedelta
+        from build_tests.test_hom_retirement_maturity import VersionClient, VersionedBucket
+        from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import MATURE_TAG, R3_PROFILE, RetentionLedger
+
+        target = self.endpoints[1]
+        target.transport.bucket = bucket = VersionedBucket()
+        client = VersionClient(bucket, {'Bucket': target.config.records.bucket,
+                                        'ExpectedBucketOwner': target.config.account})
+        for method in ('head_object', 'get_object_tagging', 'put_object_tagging'):
+            setattr(target.s3, method, getattr(client, method))
+        repo_prefix = target.config.registry.repository_prefix
+        self.destination.aliases = {repo_prefix + img.artifact for img in self.release.images}
+        self.opts['foundation']['retention_profile'] = R3_PROFILE
+        ledger = RetentionLedger.for_endpoint(target)
+        target.view = replace(target.view, receipts=S3TerminalReceipts(target.transport,
+                              hom_history=lambda prefix: ledger.load().history_bindings(prefix)))
+        a, b, c, d = self.promote_series()
+        self.assertFalse(bucket.tags)
+        self.assertFalse(ledger.load().matured)
+        release, original = b
+        operation = Operation(OperationId.parse('op-recover-r705-a1'), HOM, release.ref, release.units, 'model')
+        with tempfile.TemporaryDirectory() as folder:
+            params = dict(writer=target, reader=target, operation=operation, release=release, original_op=original,
+                          clock=self.opts['clock'], foundation=self.opts['foundation'], root=Path(folder) / 'first',
+                          execution='r705-a1')
+            bucket.now += timedelta(days=89)
+            receipts = self.runtime.recover(**params, authorize=lambda *_: True)
+            self.assertFalse(bucket.tags)
+            bucket.now += timedelta(days=2)
+            params.update(root=Path(folder) / 'replay', execution='r705-a2')
+            with self.assertRaisesRegex(PromotionHold, 'not authorized'):
+                self.runtime.recover(**params, authorize=lambda *_: False)
+            self.assertFalse(bucket.tags)
+            self.assertEqual(self.runtime.recover(**params, authorize=lambda *_: True), receipts)
+            mature = ledger.load()
+            self.assertEqual(set(mature.matured), {self.runtime.release_identity(a[0].ref)})
+            keys = mature.completed[str(a[1])]
+            self.assertEqual({(key, version): [MATURE_TAG] for key, (version, _) in keys.items()}, bucket.tags)
+            for key in keys:
+                bucket.delete_object(key)
+                del bucket.versions[key]
+            self.assertEqual(self.runtime.recover(**(params | {'root': Path(folder) / 'expired'}),
+                                                  authorize=lambda *_: True), receipts)
+            self.assertEqual(mature.sequence, ledger.load().sequence)
+            current = mature.windows[next(iter(mature.windows))]
+            self.assertEqual(current, [str(item[1]) for item in (b, d, c)])
+            for item in (b, c, d):
+                self.assertEqual(ledger.objects(mature.completed[str(item[1])]), mature.completed[str(item[1])])
+
     def test_false_coverage_and_foreign_approval_do_not_copy(self):
         from dataclasses import replace
         evidence = json.loads(self.proofs[DEV].evidence)
@@ -796,7 +850,7 @@ class ComposedPromotionTests(unittest.TestCase):
               patch.object(hom_approval, 'foundation_preflight'),
               patch.object(hom_approval, 'approval_composition', composed)):
             with patch.object(hom_approval.RetentionLedger, 'load', return_value=SimpleNamespace(
-                    retired={self.runtime.release_identity(self.release.ref)})):
+                    retired={self.runtime.release_identity(self.release.ref)}, matured={})):
                 with self.assertRaisesRegex(PromotionHold, 'retired release'):
                     issue()
             self.assertIsNone(hom.records.original(self.release.ref, approval=True))
@@ -987,6 +1041,43 @@ class FoundationTests(unittest.TestCase):
         self.f.update(retention_profile='D59-v1', retention_ledger_prefix='v2/HOM/releases/retention-ledger/')
         from identity import canonical_hash
         self.f['s3_control_hashes']['lifecycle'] = canonical_hash([{'ID':'expired'}])
+        with self.assertRaisesRegex(PromotionHold, 'S3 lifecycle selectors'):
+            self.check()
+
+    def test_r3_requires_exact_scoped_mature_version_rules_even_when_hashes_match(self):
+        from identity import canonical_hash
+        from retention import LEDGER_PREFIX, R3_PROFILE, ecr_rules, s3_rules
+
+        self.f.update(retention_profile=R3_PROFILE, retention_ledger_prefix=LEDGER_PREFIX)
+        self.s3.get_bucket_lifecycle_configuration.side_effect = None
+        self.ecr.get_lifecycle_policy.side_effect = None
+        self.ecr.get_lifecycle_policy.return_value = {'lifecyclePolicyText': json.dumps(ecr_rules())}
+        repo, = self.ecr.describe_repositories.return_value['repositories']
+        repo.update(imageTagMutability='IMMUTABLE_WITH_EXCLUSION',
+                    imageTagMutabilityExclusionFilters=[{'filterType': 'WILDCARD', 'filter': 'stable'}])
+        self.f['repository_control_hashes']['go'] = canonical_hash({
+            'lifecycle': ecr_rules(), 'encryption': repo['encryptionConfiguration']})
+        def rules_config(rules):
+            self.s3.get_bucket_lifecycle_configuration.return_value = {'Rules': rules}
+            self.f['s3_control_hashes']['lifecycle'] = canonical_hash(rules)
+        expected = s3_rules()
+        self.assertEqual({rule['Filter']['And']['Prefix'] for rule in expected},
+                         {'v2/HOM/receipts/', 'v2/HOM/evidence/', 'v2/HOM/approvals/'})
+        rules_config(expected[::-1])
+        self.check()
+        rule, *rest = expected
+        for change in ({'Filter': {'Prefix': 'v2/HOM/'}}, {'Status': 'Disabled'},
+                       {'Expiration': {'ExpiredObjectDeleteMarker': True}},
+                       {'NoncurrentVersionExpiration': {'NoncurrentDays': 90}}):
+            rules_config([rule | change, *rest])
+            with self.subTest(change=change), self.assertRaisesRegex(PromotionHold, 'S3 lifecycle selectors'):
+                self.check()
+        for invalid in (rest, expected + [rule], []):
+            rules_config(invalid)
+            with self.assertRaisesRegex(PromotionHold, 'S3 lifecycle selectors'):
+                self.check()
+        rules_config(expected)
+        self.f['retention_profile'] = 'D59-v1'
         with self.assertRaisesRegex(PromotionHold, 'S3 lifecycle selectors'):
             self.check()
 
