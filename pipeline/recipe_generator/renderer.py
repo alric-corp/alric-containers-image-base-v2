@@ -144,6 +144,50 @@ def _validate_hop(hop: str, *, allowed_hosts: tuple[str, ...], path_prefix: str,
         )
 
 
+def check_observed_path(
+    requested_url: str,
+    observed_urls,
+    *,
+    allowed_hosts: tuple[str, ...],
+    path_prefix: str,
+    context: str,
+) -> None:
+    """The acquisition path rule (step 10), shared with the release producer of #255 so that the producer never
+    records a path this step refuses: the observed URLs start with the requested one, every hop is an
+    authorized https URL under ``path_prefix`` (no query, fragment, port or credentials), and the last hop is
+    the requested, canonical URL."""
+    if not observed_urls or observed_urls[0] != requested_url:
+        raise RecipeGenerationError(
+            "MALFORMED_INPUT",
+            f"{context}: observed_urls must start with the requested URL",
+        )
+    for hop_idx, hop in enumerate(observed_urls):
+        _validate_hop(hop, allowed_hosts=allowed_hosts, path_prefix=path_prefix,
+                      context=f"{context}.observed_urls[{hop_idx}]")
+    if observed_urls[-1] != requested_url:
+        raise RecipeGenerationError(
+            "UNAUTHORIZED_REDIRECT",
+            f"{context}: final hop '{observed_urls[-1]}' differs from canonical URL "
+            f"'{requested_url}'",
+        )
+
+
+def check_release_version(version, *, unit: str, major: str) -> str:
+    """A canonical x.y.z of the unit's major line (step 3), shared with the release producer of #255, which
+    applies it before building any URL."""
+    if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+        raise RecipeGenerationError(
+            "INVALID_VERSION",
+            f"upstream_version '{version}' is not a canonical x.y.z semantic version",
+        )
+    if not version.startswith(f"{major}."):
+        raise RecipeGenerationError(
+            "INVALID_VERSION",
+            f"upstream_version '{version}' does not belong to unit '{unit}' (major {major})",
+        )
+    return version
+
+
 def _parse_manifest_checksums(manifest_bytes: bytes) -> dict[str, str]:
     try:
         text = manifest_bytes.decode("utf-8")
@@ -696,18 +740,8 @@ def generate_recipe(
             gates["CANDIDATE_TREE"] = GATE_PASS
 
     # 3. Version and epoch validation.
-    version = definition.upstream_version
-    if not _SEMVER_RE.fullmatch(version):
-        raise RecipeGenerationError(
-            "INVALID_VERSION",
-            f"upstream_version '{version}' is not a canonical x.y.z semantic version",
-        )
     major = unit_policy["major"]
-    if not version.startswith(f"{major}."):
-        raise RecipeGenerationError(
-            "INVALID_VERSION",
-            f"upstream_version '{version}' does not belong to unit '{definition.unit}' (major {major})",
-        )
+    version = check_release_version(definition.upstream_version, unit=definition.unit, major=major)
     if definition.epoch < 0:
         raise RecipeGenerationError(
             "MALFORMED_INPUT",
@@ -942,20 +976,8 @@ def generate_recipe(
         if record.requested_url in seen_requests:
             raise RecipeGenerationError("MALFORMED_INPUT", f"{context}: duplicate record for {record.requested_url}")
         seen_requests.add(record.requested_url)
-        if not record.observed_urls or record.observed_urls[0] != record.requested_url:
-            raise RecipeGenerationError(
-                "MALFORMED_INPUT",
-                f"{context}: observed_urls must start with the requested URL",
-            )
-        for hop_idx, hop in enumerate(record.observed_urls):
-            _validate_hop(hop, allowed_hosts=allowed_hosts, path_prefix=path_prefix,
-                          context=f"{context}.observed_urls[{hop_idx}]")
-        if record.observed_urls[-1] != record.requested_url:
-            raise RecipeGenerationError(
-                "UNAUTHORIZED_REDIRECT",
-                f"{context}: final hop '{record.observed_urls[-1]}' differs from canonical URL "
-                f"'{record.requested_url}'",
-            )
+        check_observed_path(record.requested_url, record.observed_urls, allowed_hosts=allowed_hosts,
+                            path_prefix=path_prefix, context=context)
         if not _SHA256_RE.fullmatch(record.received_sha256):
             raise RecipeGenerationError("MALFORMED_INPUT", f"{context}: received_sha256 is not a SHA-256")
         if record.received_sha256 != verified_digests[record.requested_url]:
