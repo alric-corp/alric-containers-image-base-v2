@@ -119,35 +119,53 @@ def _snapshot(service, row, current=None, attempt=None):
     return document
 
 
+def _historical_candidate(service, row):
+    _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool,
+             'unexpected checkpoint discovery result')
+    if row['expired']:
+        return None
+    origin = row.get('workflow_run')
+    _require(isinstance(origin, dict) and _number(origin.get('id')), 'unknown checkpoint origin')
+    _require(isinstance(origin.get('head_branch'), str) and _number(origin.get('head_repository_id')),
+             'checkpoint discovery cannot classify the branch or repository')
+    if origin['head_branch'] != 'develop' or str(origin['head_repository_id']) != service.repository_id:
+        return None
+    attempt = _get(service, f"runs/{origin['id']}/attempts/1")
+    facts, _ = service.schedule.adapter._run_facts(attempt, service.repository)
+    _require(facts and (facts['id'], facts['run_attempt'], facts['head_sha']) == (origin['id'], 1, origin.get('head_sha')),
+             'checkpoint discovery cannot identify its first attempt')
+    if facts['path'] != f'.github/workflows/{SCHEDULE}' or facts['event'] != 'schedule':
+        return None
+    return _snapshot(service, row, attempt=attempt)
+
+
 def _load(service, current):
     if current is not None:
         return _snapshot(service, _get(service, f'artifacts/{current[0]}'), current)
-    body = _get(service, 'artifacts', name=ARTIFACT, page=1, per_page=PAGE)
-    count, rows = body.get('total_count'), body.get('artifacts')
-    _require(_number(count, 0) and isinstance(rows, list) and len(rows) == min(PAGE, count), 'invalid checkpoint discovery page')
-    # An unrelated branch can publish the same literal artifact name. It cannot supply the cursor.
-    for row in rows:
-        _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool,
-                 'unexpected checkpoint discovery result')
-        origin = row.get('workflow_run')
-        if row['expired']:
-            continue
-        _require(isinstance(origin, dict) and _number(origin.get('id')), 'unknown checkpoint origin')
-        _require(isinstance(origin.get('head_branch'), str) and _number(origin.get('head_repository_id')),
-                 'checkpoint discovery cannot classify the branch or repository')
-        if origin['head_branch'] != 'develop' or str(origin['head_repository_id']) != service.repository_id:
-            continue
-        attempt = _get(service, f"runs/{origin['id']}/attempts/1")
-        facts, _ = service.schedule.adapter._run_facts(attempt, service.repository)
-        _require(facts and (facts['id'], facts['run_attempt'], facts['head_sha']) == (origin['id'], 1, origin.get('head_sha')),
-                 'checkpoint discovery cannot identify its first attempt')
-        if facts['path'] != f'.github/workflows/{SCHEDULE}' or facts['event'] != 'schedule':
-            continue
-        return _snapshot(service, row, attempt=attempt)
-    # An expired generation carries no readable bytes. Genesis can recover only by proving
-    # every run from the original floors again. Never take an expired artifact's cursor.
-    _require(count <= PAGE or all(r['expired'] for r in rows), 'checkpoint discovery exceeded the visible page')
-    return _new(service)
+    page, total, rejected = 1, None, None
+    while service.reader.limit - service.reader.made >= RESERVE:
+        body = _get(service, 'artifacts', name=ARTIFACT, page=page, per_page=PAGE)
+        count, rows = body.get('total_count'), body.get('artifacts')
+        _require(_number(count, 0) and (total is None or count == total) and isinstance(rows, list)
+                 and len(rows) == min(PAGE, max(0, count - PAGE * (page - 1))), 'invalid checkpoint discovery page')
+        total = count
+        for row in rows:
+            _require(service.reader.limit - service.reader.made >= RESERVE, 'checkpoint discovery reached the read allowance')
+            try:
+                document = _historical_candidate(service, row)
+            except Exception as error:
+                # The runner's ZIP and job readers also raise Hold on incomplete evidence.
+                # No field of a rejected generation, including its cursor, can advance the ledger.
+                rejected = error
+                continue
+            if document is not None:
+                return document
+        if page * PAGE >= total:
+            if rejected is not None:
+                raise HistoryError('no authenticated predecessor in checkpoint discovery') from rejected
+            return _new(service)
+        page += 1
+    raise HistoryError('checkpoint discovery reached the read allowance')
 
 
 class View:
@@ -180,9 +198,11 @@ class Tail:
         self.service, self.workflow = service, workflow
         self.endpoint = f'workflows/{workflow}/runs'
         self.count = None
+        self.identifiers = set()
+        self.bounds = {}
         self.first = self.page(1)
         if self.first:
-            self.high = _run(service, self.first[0], workflow)['run_number']
+            self.high = self.first[0]['run_number']
         else:
             self.high = 0
         _require(self.high >= span['tip'], f'{workflow} lost a previously observed run number')
@@ -196,11 +216,25 @@ class Tail:
                  f'{self.workflow} page is incomplete')
         _require(self.count is None or self.count == count, f'{self.workflow} changed during pagination')
         self.count = count
-        return rows
+        runs = [_run(self.service, row, self.workflow) for row in rows]
+        # Inspect even the rows below the sealed cursor. An unordered head can hide a *newer*
+        # sender behind the first row, and a repeated run ID cannot represent two numbers.
+        previous = None
+        for run in runs:
+            number, identifier = run['run_number'], run['id']
+            _require(previous is None or previous > number, f'{self.workflow} page order is contradictory')
+            _require(identifier not in self.identifiers, f'{self.workflow} repeated a run identity')
+            self.identifiers.add(identifier)
+            previous = number
+        if runs:
+            newest, oldest = runs[0]['run_number'], runs[-1]['run_number']
+            for other, (first, last) in self.bounds.items():
+                _require(last > newest if other < index else oldest > first, f'{self.workflow} pages overlap')
+            self.bounds[index] = newest, oldest
+        return runs
 
     def after(self, cursor):
         index, rows = 0, []
-        identifiers = set()
         for number in range(cursor + 1, self.high + 1):
             offset = self.high - number
             page, slot = divmod(offset, PAGE)
@@ -208,10 +242,8 @@ class Tail:
                 index = page + 1
                 rows = self.first if index == 1 else self.page(index)
             _require(slot < len(rows), f'{self.workflow} lacks run number {number}')
-            run = _run(self.service, rows[slot], self.workflow)
+            run = rows[slot]
             _require(run['run_number'] == number, f'{self.workflow} has a gap at run number {number}')
-            _require(run['id'] not in identifiers, f'{self.workflow} repeated a run identity')
-            identifiers.add(run['id'])
             yield run
 
 
@@ -243,7 +275,14 @@ def _scan(service, view, workflow, keys):
                     children.append(identifier)
                     children.sort()
             else:
-                _require(re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', run['display_title']),
+                title = run['display_title']
+                # The protected run-name renders the key last. A terminal failed request with
+                # an explicitly rendered multi-word input and no 64-hex token anywhere cannot
+                # identify any canonical request. A provisional or ambiguous title stays open.
+                failed_request = (stable and run['conclusion'] == 'failure' and
+                                  re.fullmatch(r'mechanical update open [A-Za-z0-9_-]+(?: [A-Za-z0-9_-]+){2,}', title)
+                                  and not re.search(r'[0-9a-fA-F]{64}', title))
+                _require(re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', title) or failed_request,
                          f'consumer {identifier} has no identifiable key or final request title')
         if workflow == SCHEDULE and eligible and run['event'] == 'schedule':
             own = identifier == service.run
