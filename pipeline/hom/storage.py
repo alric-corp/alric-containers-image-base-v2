@@ -1,10 +1,14 @@
 """Conditional destination lock, immutable plan and independent bucket/repository read-back."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta
+from base64 import b64encode
+from hashlib import sha256
 import json
 import re
 import uuid
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 from distroless_factory.adapters.destination import check_records_bucket, gates_passed
 from distroless_factory.adapters.s3_receipts import _Call, StorageError
@@ -32,8 +36,40 @@ def optional(call, absent, **params):
         raise
 
 
+class RecoveryWrites:
+    """Guard the signed request for every actual recovery write, including SDK resends."""
+
+    def __init__(self, session, authorized):
+        self.authorized = authorized
+        self.release_proof = ContextVar('recovery_release_proof', default=None)
+        # Register before constructing any direct client or adapter transport.
+        for event in ('before-send.s3.PutObject', 'before-send.ecr.PutImage'):
+            session.events.register(event, self.before_send)
+
+    def before_send(self, request, event_name, **kwargs):
+        proof = self.release_proof.get()
+        if (proof is not None and event_name == 'before-send.s3.PutObject'
+                and urlsplit(request.url).path.endswith('/' + LOCK)
+                and (request.headers.get('If-Match'), request.headers.get('x-amz-checksum-sha256')) == proof):
+            return
+        require(self.authorized() is True, 'HOM recovery authorization changed before send')
+
+    @contextmanager
+    def releasing(self, etag, nonce):
+        # Narrow exception for clearing this executor's lock by CAS after admission
+        # has closed. Never used for acquiring or taking over an active lock.
+        body = canonical({'state': 'idle', 'nonce': nonce})
+        checksum = b64encode(sha256(body).digest())
+        token = self.release_proof.set((etag.encode('ascii'), checksum))
+        try:
+            yield {'ChecksumSHA256': checksum.decode('ascii')}
+        finally:
+            self.release_proof.reset(token)
+
+
 class Journal:
-    def __init__(self, client, transport, *, bucket, account):
+    def __init__(self, client, transport, *, bucket, account, recovery_writes=None):
+        self.recovery_writes = recovery_writes
         self.client = client
         self.transport = transport
         self.scope = {'Bucket': bucket, 'ExpectedBucketOwner': account}
@@ -101,8 +137,10 @@ class Journal:
         # A retry requires independent proof of termination and quiescence of the prior writer.
         # On an ambiguous transport error or process loss, retain the lock for reconciliation.
         def release():
-            self.client.put_object(Key=LOCK, Body=canonical({'state': 'idle', 'nonce': nonce}),
-                                   IfMatch=etag, **self.scope)
+            proof = self.recovery_writes.releasing(etag, nonce) if self.recovery_writes else nullcontext({})
+            with proof as checksum:
+                self.client.put_object(Key=LOCK, Body=canonical({'state': 'idle', 'nonce': nonce}),
+                                       IfMatch=etag, **self.scope, **checksum)
         try:
             yield
         except PromotionHold:

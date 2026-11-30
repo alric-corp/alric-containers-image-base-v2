@@ -1,0 +1,198 @@
+# Mechanical update of a route A recipe (#218, D19-R1), second cut. Manual dispatch of one pull request; no schedule.
+# The #179 orchestrator is the future caller. It has no AWS, no OIDC token and no role.
+#
+# Two jobs, two credentials, never mixed:
+#   verify  reads only: contents, pull-requests and checks, with the token of this run. It receives no secret. It
+#           checks out the develop at the SHA the API shows (the code of the generator, the policy and the verifier)
+#           and the pull request tree as DATA in another folder; nothing of that tree is imported or executed, and
+#           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD,
+#           and the decision names this run, this attempt, this workflow and the trusted SHA.
+#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It uses no
+#           action and checks nothing out, and it runs no artifact: it takes the decision from the OUTPUT of the verify
+#           job of the same run (a job output cannot come from another run) and gets the executor and the policy again
+#           from the protected SHA through the contents API, comparing each file with its git object id. It refuses a
+#           decision of another run, attempt or workflow, or whose trusted code is not the decided base, then re-reads
+#           the pull request, the base, the develop and the checks, and merges pinned to the decided head.
+# The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
+# `true`, and only from the develop. The comparison of the expression is case-insensitive, so the job guard is not
+# trusted alone: the first step compares the value and the ref byte by byte, and every later step needs its output.
+# The PAT lives only in the Environment `factory-mechanical-update`, restricted by the Owner to the branch develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
+# The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
+# (docs/engineering/integracao-automatica-d19-r1.md, the configuration of the Owner).
+name: Factory - Atualização mecânica (manual)
+run-name: mechanical update PR ${{ inputs.pr }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request that updates a route A recipe (the generator opens it; this run decides and merges it)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-v2-mechanical-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      result: ${{ steps.decide.outputs.result }}
+      decision: ${{ steps.decide.outputs.decision }}
+      decision_sha256: ${{ steps.decide.outputs.decision_sha256 }}
+      trusted_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - name: Check dispatch origin and the pull request number
+        env:
+          REF: ${{ github.ref }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -eu
+          [ "$REF" = "refs/heads/develop" ] || { echo "::error::dispatch only from the develop"; exit 2; }
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr must be a number"; exit 2;; esac
+
+      - name: Observe the protected base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          sha="$(gh api "repos/${REPO}/git/ref/heads/develop" --jq .object.sha)"
+          case "$sha" in *[!0-9a-f]*|'') echo "::error::the develop ref is not a commit"; exit 2;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::the develop ref is not a commit"; exit 2; }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the trusted code (the develop at the observed SHA)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Observe the head of the pull request
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -eu
+          sha="$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)"
+          case "$sha" in *[!0-9a-f]*|'') echo "::error::the pull request head is not a commit"; exit 2;; esac
+          [ "${#sha}" -eq 40 ] || { echo "::error::the pull request head is not a commit"; exit 2; }
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pull request tree as data, pinned to that head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.head.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Verify the pull request
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          TRUSTED_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -u
+          python3 -B trusted/pipeline/scripts/mechanical_update_verify.py --repository "$REPO" --pr "$PR" \
+            --trusted-dir trusted --candidate-dir candidate \
+            --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || true
+          [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
+            "$RUNNER_TEMP/decision/decision.json" >> "$GITHUB_OUTPUT"
+          echo "decision_sha256=$(cat "$RUNNER_TEMP/decision/decision.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the decision
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-mechanical-update-decision-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/decision
+          retention-days: 90
+
+  merge:
+    name: Merge
+    needs: verify
+    if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.verify.outputs.result == 'ELIGIBLE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: factory-mechanical-update
+    permissions:
+      contents: read
+    steps:
+      - name: Confirm the activation and the ref exactly
+        id: guard
+        env:
+          ENABLED: ${{ vars.MECHANICAL_UPDATE_ENABLED }}
+          REF: ${{ github.ref }}
+        run: |
+          set -eu
+          if [ "$ENABLED" = "true" ] && [ "$REF" = "refs/heads/develop" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::the mechanical merge is not enabled for this ref"
+          fi
+
+      - name: Fetch the executor and the policy from the protected SHA
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}
+        run: |
+          set -eu
+          case "$TRUSTED_SHA" in *[!0-9a-f]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
+          [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
+          mkdir -p "$RUNNER_TEMP/exec"
+          for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/mechanical-update/D19.json; do
+            name="$(basename "$f")"
+            gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
+            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/exec/${name}"
+            got="$(git hash-object "$RUNNER_TEMP/exec/${name}")"
+            [ "$got" = "$want" ] || { echo "::error::${name} is not the object of the protected SHA"; exit 2; }
+          done
+
+      - name: Write the decision of this run
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          DECISION: ${{ needs.verify.outputs.decision }}
+        run: |
+          set -eu
+          printf '%s' "$DECISION" > "$RUNNER_TEMP/exec/decision.json"
+
+      - name: Merge the decided pull request
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
+          DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}
+        run: |
+          set -u
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision "$RUNNER_TEMP/exec/decision.json" \
+            --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"

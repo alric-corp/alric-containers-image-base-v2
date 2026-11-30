@@ -29,6 +29,25 @@ A análise comprova que a estrutura de pipeline, flags de instalação, permiss�
 
 Nenhuma linha de shell arbitrário ou estrutura YAML livre precisa ser gerada dinamicamente fora dos placeholders estritos do template aprovado.
 
+**Regras dos placeholders:**
+- Todo placeholder que carrega versão, hash, URL, dependência, repositório ou chave é obrigatório no template aprovado.
+- Os só descritivos (`unit`, `major` e `wolfi_package`, que aparecem apenas em comentários e na descrição) podem ficar de fora. O template da Node 22 não cita a unidade nem o pacote do Wolfi.
+- `runtime_dependency` só é oferecido quando a unidade autoriza **exatamente uma** dependência de runtime:
+  - sem nenhuma (Node 22), um template que o cite falha fechado (`TEMPLATE_ERROR`, placeholder não declarado);
+  - com mais de uma, falha fechado em vez de renderizar só a primeira.
+
+### 1.3 Família Node 22 (D60 §2)
+
+A unidade `nodejs22`, rota ativa, está registrada no `origins.json`:
+- **Âncoras:** `pipeline/release/nodejs22/keys/PINNED`, as 2 impressões digitais primárias e o `verify-release.sh`, idêntico ao da 24.
+- **Evidências aprovadas:** a avaliação D41 `coverage/assessment.json` e o caminho da evidência D46.
+- **Dependências de runtime autorizadas:** nenhuma, como na receita de produção.
+- **Templates:** o de Melange é próprio (`templates/nodejs22.melange.yaml.tmpl`, identidade `nodejs-official-binary-active` 1.0.0), e os de apko são os mesmos da 24.
+
+Para a 22.23.5, com a rota ativa, o gerador reproduz **byte a byte** `pipeline/melange/image-base-nodejs-22.yaml`, `pipeline/frameworks/nodejs22.yaml` e `nodejs22-dev.yaml` (`tests/contracts/test_recipe_generator_node22.py`).
+
+**Gerar não é autorizar (diretiva §5).** Na árvore real, a receita é gerada, mas o resultado é `HOLD D46_EVIDENCE_ABSENT` e o contrato não leva artefato, até existir evidência D46 aprovada da 22. A baseline D46 de uma rota já ativa está com a coordenação (INICIO 7152300239).
+
 ---
 
 ## 2. Arquitetura do Gerador Determinístico (`pipeline/recipe_generator/`)
@@ -72,7 +91,7 @@ flowchart TD
     K --> S["Assinatura: verify-release.sh (GnuPG e gpgv) do commit de confiança"]
     S --> D["Evidência D41 aprovada e vinculada aos bin/node; D46 aprovada e vinculada à release"]
     D --> M["Renderização Melange e Apko com os templates aprovados e conferência de PINS"]
-    M --> E["Gates: PASS, HOLD ou REQUIRED_DOWNSTREAM; ELIGIBLE só com todos os gates do gerador em PASS"]
+    M --> E["Gates: PASS, DECLARED, HOLD ou REQUIRED_DOWNSTREAM; ELIGIBLE só com os gates do gerador em PASS (TRUST_ROOT e GENERATOR_CODE em DECLARED)"]
 ```
 
 ---
@@ -100,20 +119,22 @@ flowchart TD
 | Divergência de checksum | Tarballs da definição contra o manifesto, que só conta depois de verificado. | `CHECKSUM_MISMATCH`, `INVALID_CHECKSUM` (`REFUSED`) |
 | Dependências não previstas | Comparação exata com a política do commit de confiança. | `UNAUTHORIZED_DEPENDENCY` (`REFUSED`) |
 | Evidência D41 (P2-2) | A avaliação do candidato precisa ter os mesmos bytes da aprovada no commit de confiança. A aprovada precisa ter o escopo da família e exatamente um sujeito por arquitetura, igual ao `bin/node` do `PINS`, com inventário. O veredito D41 em si não é do gerador. | `D41_BASELINE_ABSENT`, `D41_ASSESSMENT_ABSENT`, `D41_ASSESSMENT_NOT_APPROVED`, `D41_SCOPE_MISMATCH`, `D41_SUBJECT_MISMATCH`, `D41_INVENTORY_ABSENT`, `COVERAGE_REQUIRED_HOLD` (`HOLD`) |
-| Não regressão D46 (P2-2 e P2-1 da rodada 2) | Evidência aprovada no commit de confiança, com os mesmos bytes no candidato, no esquema 2 (§3.2), vinculada a unidade, versão e `bin/node`. A baseline identifica os pacotes do Wolfi em uso: nome, origem e versão `x-rN` de cada um, a entrada do APKINDEX (`C:` e SHA-256 do índice) nas duas arquiteturas, e o primeiro pacote é o da política da unidade. Uma lista de correções vazia só vale com `empty_reason`. Uma correção da baseline ausente no candidato, ou listada como não corrigida, é regressão. | `D46_EVIDENCE_ABSENT`, `D46_EVIDENCE_NOT_APPROVED`, `D46_EVIDENCE_NOT_BOUND`, `D46_BASELINE_UNIDENTIFIED`, `D46_EVIDENCE_MALFORMED`, `CVE_REGRESSION_D46_HOLD` (`HOLD`) |
+| Não regressão D46 (P2-2 e P2-1 da rodada 2) | Evidência aprovada no commit de confiança, com os mesmos bytes no candidato, no esquema 2 (§3.2), vinculada a unidade, versão e `bin/node`. A baseline identifica os pacotes do Wolfi em uso: nome, origem e versão `x-rN` de cada um, a entrada do APKINDEX (`C:` e SHA-256 do índice) nas duas arquiteturas, e o primeiro pacote é o da política da unidade. Uma lista de correções vazia só vale com `empty_reason`. Uma correção da baseline ausente no candidato, ou listada como não corrigida, é regressão. Uma CVE que está em `candidate_fixed_cves` e em `unfixed_known_cves` conta como não corrigida: `unfixed_known_cves` vence. Isso acontece quando a mesma CVE foi corrigida em duas origens do Wolfi e só uma tem prova. | `D46_EVIDENCE_ABSENT`, `D46_EVIDENCE_NOT_APPROVED`, `D46_EVIDENCE_NOT_BOUND`, `D46_BASELINE_UNIDENTIFIED`, `D46_EVIDENCE_MALFORMED`, `CVE_REGRESSION_D46_HOLD` (`HOLD`) |
 
 ### 3.1 Estados dos gates
 
-- `PASS`: verificado pelo gerador. São os gates de elegibilidade: `TRUST_ROOT`, `GENERATOR_CODE`, `CANDIDATE_TREE`, `ORIGIN_URLS`, `ARCHITECTURES`, `DEPENDENCIES`, `SIGNATURE`, `CHECKSUMS`, `TEMPLATES`, `PINS_CHECK`, `D41_EVIDENCE` e `D46_NON_REGRESSION`.
+- `PASS`: verificado pelo gerador. São os gates de elegibilidade: `CANDIDATE_TREE`, `ORIGIN_URLS`, `ARCHITECTURES`, `DEPENDENCIES`, `SIGNATURE`, `CHECKSUMS`, `TEMPLATES`, `PINS_CHECK`, `D41_EVIDENCE` e `D46_NON_REGRESSION`.
+- `DECLARED` (v3): `TRUST_ROOT` e `GENERATOR_CODE`. O gerador os confere contra o commit de confiança que o chamador nomeia, mas não pode provar que esse commit é a base protegida, então nunca os conta como verificados. O vínculo fica em `downstream_gates_required` como `TRUST_BINDING`, satisfeito só pelo wrapper da #218.
 - `HOLD`: evidência obrigatória ausente, não aprovada ou divergente.
 - `REQUIRED_DOWNSTREAM`: o gerador não verifica; uma etapa posterior nomeada tem de verificar.
   - `TRUST` e `SCAN`: pipeline de build e publicação.
   - `D41_VERDICT`: gate D41 sobre a imagem construída. Na nodejs24, os 21 componentes ainda são `unresolved_v1`, e o resultado seria INCONCLUSIVE.
   - `BINARY_HASHES`: o `bin/node` vem do `PINS` (`derive-binary-hash.sh`) e a receita o confere no build.
   - `BUILD_FETCH`: o `expected-sha256` do `fetch` do Melange.
+  - `TRUST_BINDING` (v3): o wrapper da #218 autentica o commit de confiança como a base protegida e executa o gerador desse commit.
 - `NOT_OBSERVED` e `RECORDED_BY_COLLECTOR`: informativos, nunca contam como verificação.
 
-`gates_verified` só tem `true` para `PASS`. `ELIGIBLE` quer dizer "elegível para PR mecânico", com `downstream_gates_required` pendente.
+`gates_verified` só tem `true` para `PASS`, nunca para `DECLARED`. `ELIGIBLE` quer dizer "elegível para PR mecânico", com `downstream_gates_required` pendente.
 
 ### 3.2 Estado atual da nodejs24
 
@@ -171,13 +192,13 @@ Interface:
 - `prepare_mechanical_pr_contract(definition, *, trust, candidate_root)`;
 - CLI: `python -m pipeline.recipe_generator.cli --repo-root <árvore candidata> --trust-git-dir <repositório> --trust-commit <SHA protegido> --unit nodejs24 --format contract-json`. O código de saída é 0 só quando o resultado é `ELIGIBLE`, e quer dizer apenas "consistente com a raiz de confiança informada pelo chamador" (`trust_binding: CALLER_ASSERTED`).
 
-### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v2`
+### 5.1 Estrutura do Payload `factory-recipe-generator-d19-v3`
 
 ```json
 {
-  "schema_version": 2,
-  "contract": "factory-recipe-generator-d19-v2",
-  "generator_version": "1.2.0",
+  "schema_version": 3,
+  "contract": "factory-recipe-generator-d19-v3",
+  "generator_version": "2.0.0",
   "family": "nodejs",
   "unit": "nodejs24",
   "upstream_version": "24.22.3",
@@ -189,9 +210,9 @@ Interface:
     "status": "ELIGIBLE | HOLD | REFUSED",
     "eligible": true,
     "reason_code": "ELIGIBLE",
-    "gates": {"SIGNATURE": "PASS", "D46_NON_REGRESSION": "PASS", "TRUST": "REQUIRED_DOWNSTREAM", "...": "..."},
-    "gates_verified": {"SIGNATURE": true, "TRUST": false, "SCAN": false, "...": "..."},
-    "downstream_gates_required": ["BINARY_HASHES", "BUILD_FETCH", "D41_VERDICT", "SCAN", "TRUST"]
+    "gates": {"TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED", "SIGNATURE": "PASS", "D46_NON_REGRESSION": "PASS", "TRUST": "REQUIRED_DOWNSTREAM", "...": "..."},
+    "gates_verified": {"TRUST_ROOT": false, "GENERATOR_CODE": false, "SIGNATURE": true, "TRUST": false, "SCAN": false, "...": "..."},
+    "downstream_gates_required": ["BINARY_HASHES", "BUILD_FETCH", "D41_VERDICT", "SCAN", "TRUST", "TRUST_BINDING"]
   },
   "template_identity": "<identidade do conjunto de templates aprovado>",
   "artifacts": [
@@ -212,6 +233,17 @@ Interface:
 }
 ```
 
+**O conjunto de gates é fixo: 19 nomes, sempre os mesmos, em `ELIGIBLE`, `HOLD` ou `REFUSED`.** Só os estados mudam. Os testes `test_the_v3_contract_carries_exactly_the_documented_gates` fixam o conjunto no contrato da nodejs24 e no da nodejs22.
+
+| Gate | Classe | Estado numa liberação `ELIGIBLE` |
+|---|---|---|
+| `TRUST_ROOT`, `GENERATOR_CODE` | elegibilidade, declarados | `DECLARED` (`gates_verified` falso). O vínculo com a base protegida é do wrapper da #218 (`TRUST_BINDING`) |
+| `CANDIDATE_TREE`, `ORIGIN_URLS`, `ARCHITECTURES`, `DEPENDENCIES`, `SIGNATURE`, `CHECKSUMS`, `TEMPLATES`, `PINS_CHECK`, `D41_EVIDENCE`, `D46_NON_REGRESSION` | elegibilidade, verificados | `PASS` |
+| `ACQUISITION_PATH` | informativo, fora da elegibilidade | `NOT_OBSERVED`, ou `RECORDED_BY_COLLECTOR` quando o coletor registrou a aquisição. O consumidor do #273 aceita só `NOT_OBSERVED` (decisão do recibo 7172092570), e o gate nunca conta como aprovado |
+| `BINARY_HASHES`, `BUILD_FETCH`, `D41_VERDICT`, `SCAN`, `TRUST`, `TRUST_BINDING` | a jusante | `REQUIRED_DOWNSTREAM`, também em `downstream_gates_required` |
+
+`gates_verified` só é verdadeiro para `PASS`.
+
 ### 5.2 Garantias e obrigações na interface com a #218
 
 1. **Sem `ELIGIBLE`, sem PR.** `artifacts` vem vazio, `release_lock` e `provenance_report` vêm `null`, e `eligibility.reason_code` diz o motivo. `HOLD` exige evidência ou revisão; `REFUSED` é recusa.
@@ -222,6 +254,33 @@ Interface:
    - não importa módulos internos do gerador.
 
    Um candidato que altera o gerador cai em `STRUCTURAL_CHANGE_REVIEW_REQUIRED`, e o gate `GENERATOR_CODE` mostra se o código que rodou é o do commit, mas só a execução a partir do commit protegido garante as recusas;
-   - o verificador da #218 compara `artifacts[].sha256` e `release_lock.lock_sha256` com os blobs do PR. Esses dois são determinísticos entre ambientes. O `provenance_report` também registra as versões do GnuPG que verificaram a assinatura (`signature_verifier.gnupg_versions`), então o `provenance_sha256` só se repete no mesmo ambiente e não serve para essa comparação.
+   - o verificador da #218 compara `artifacts[].sha256` com os blobs do PR, cujo diff é exatamente `artifacts[].path`. O `release_lock` não é arquivo do PR: o `lock_sha256` se confere regenerando o contrato a partir do commit protegido (P3-8). Os dois são determinísticos entre ambientes. O `provenance_report` também registra as versões do GnuPG que verificaram a assinatura (`signature_verifier.gnupg_versions`), então o `provenance_sha256` só se repete no mesmo ambiente e não serve para essa comparação.
 4. **ELIGIBLE não é PASS de TRUST, SCAN ou veredito D41**, nem autorização de merge, build ou promoção. Esses gates continuam em `downstream_gates_required` até o build e a publicação os executarem. Merge e promoção seguem a #218, a #219 e a #179.
 5. **Evidências D41/D46** (`pipeline/release/<unidade>/coverage/`) não entram na classe "atualização de versão" da #218. Entram por classe própria (`coverage_evidence`, coordenação 7123193620, §3 e §6).
+
+### 5.3 Mudanças desde a v2 (decisão 7158208433)
+
+O contrato `factory-recipe-generator-d19-v3`, com `schema_version` 3, vale também para `release_lock` e `provenance_report`. O consumidor (#273) aceita só a v3.
+
+- **Removido:** `release_lock.signature_sha256`. A assinatura muda de bytes sem mudar o signatário (Ed25519 S+L), e o lock só fixa o que é determinístico.
+- **Renomeado:** `provenance_report.signature_sha256` passou a `signature_receipt_sha256`.
+- **Acrescentado:**
+  - `trust_binding` (`CALLER_ASSERTED`) e `trust_root.binding`;
+  - o estado `DECLARED` (`TRUST_ROOT` e `GENERATOR_CODE`);
+  - os gates `GENERATOR_CODE` e `TRUST_BINDING` (este, em `downstream_gates_required`).
+- **Ligação D41 por hash** (7151443314, 7151527210 §3): a avaliação pode ter sujeitos de outras versões. Por arquitetura, exatamente um sujeito precisa ter o `node_sha256` do `bin/node` do `PINS` candidato, e a `version` dele, quando existir, é a do candidato.
+- **Recusas novas:**
+  - `schema_version` da evidência D46 que não é o inteiro 2 (`2.0`, `true`, `"2"`);
+  - epoch fora de 0 a 99 ou booleano;
+  - assinatura criada mais de 300 s no futuro (o tempo vem do próprio GnuPG, `gpg --list-packets`; não há parser próprio).
+- **HOLD em vez de recusa:** `gpg` ou `gpgv` presentes, mas que não iniciam (biblioteca ausente), dão `SIGNATURE_VERIFIER_UNAVAILABLE`.
+- **Comparações:**
+  - os scripts e o README do diretório da release (`derive-binary-hash.sh`, `check-recipe-pins.sh`, `README.md`) alterados, acrescentados ou removidos pelo candidato são mudança estrutural (HOLD);
+  - no código em execução, todo arquivo de `__pycache__` precisa ser um `.pyc` do interpretador cujo código é igual ao do fonte confiável compilado; um arquivo `.py` a mais também diverge.
+- **CLI:** `--format yaml` em HOLD não imprime receita, só a elegibilidade.
+
+Mudanças da reserva única dos P3 (7178406469, PR B). O contrato continua `factory-recipe-generator-d19-v3`, sem campo novo:
+- **Conjunto de gates:** documentado no §5.1 e fixado em teste, com `ACQUISITION_PATH`.
+- **CLI:** em HOLD, `--format lock-json` e `--format provenance-json` também imprimem só a elegibilidade e saem com 1. Nenhum formato imprime receita, lock ou proveniência de uma liberação em HOLD.
+- **Bit de execução:** o modo de cada script do diretório da release (`100755` ou `100644`), lido do commit de confiança, é comparado com o candidato. Num script auxiliar ou no README, a diferença é `STRUCTURAL_CHANGE_REVIEW_REQUIRED` (HOLD). No `verify-release.sh`, é `TRUST_ANCHOR_CHANGED_BY_CANDIDATE` (REFUSED).
+- **Código em execução:** além do `.py` e do `__pycache__`, entra todo arquivo do pacote com sufixo que o interpretador carrega: `.pyc` fora do `__pycache__` e módulos de extensão (`.so`, `.abi3.so`, `.pyd`), que o import prefere a um `.py` de mesmo nome. Um a mais ou diferente do commit de confiança dá `GENERATOR_CODE_NOT_FROM_TRUST` (HOLD).

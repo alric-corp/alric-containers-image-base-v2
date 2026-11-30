@@ -54,6 +54,7 @@ def _trust_commit(tmp: Path, extra: dict[str, bytes]) -> tuple[Path, str]:
                 target = tmp / path.relative_to(ROOT)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(path.read_bytes())
+                shutil.copymode(path, target)  # the execute bit too, as a git checkout of the same commit
     for rel, data in extra.items():
         (tmp / rel).write_bytes(data)
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "--no-gpg-sign", "-m", "trust"]):
@@ -114,11 +115,15 @@ class RecipeGeneratorNode24ContractTests(unittest.TestCase):
         assert result.release_lock is not None
         check = verify_recipe_pins(result.melange_recipe_yaml, result.release_lock.pins_text)
         self.assertTrue(check.passed, check.output)
-        # The checkout as it is: same bytes, HOLD because nodejs24 has no approved D46 evidence.
+        # The checkout as it is: same bytes, HOLD by the real D46 evidence of nodejs24 (#271), which holds the
+        # Wolfi fixes the official 24.22.3 does not prove.
         real = generate_recipe(self.definition, trust=self.trust_real, candidate_root=ROOT)
         self.assertEqual(real.melange_recipe_bytes, self.original_recipe)
         self.assertEqual(real.eligibility.status, "HOLD")
-        self.assertEqual(real.eligibility.reason_code, "D46_EVIDENCE_ABSENT")
+        self.assertEqual(real.eligibility.reason_code, "CVE_REGRESSION_D46_HOLD")
+        held = json.loads((ROOT / NON_REGRESSION).read_text(encoding="utf-8"))["unfixed_known_cves"]
+        self.assertTrue(held)
+        self.assertIn(str(sorted(held)), real.eligibility.detail)
 
     @requires_gnupg
     def test_hold_and_refusal_contracts_for_218_consumer(self) -> None:

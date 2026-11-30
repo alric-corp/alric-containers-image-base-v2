@@ -1,0 +1,14 @@
+# Go 1.26.11, the official Linux toolchains for the alternative route of go1-26 (VERSION: time 2026-11-02T20:36:21Z).
+# The same version as Wolfi's go-1.26 1.26.11-r0 in the stable go1-26-dev image.
+# Read on 2026-11-19 from https://go.dev/dl/?mode=json&include=all (field sha256 of each file); each value is
+# also the content of https://dl.google.com/go/<file>.sha256. See README.md.
+#
+# "tarball" lines must equal the official checksum of the file. "binary" lines are the SHA-256 of bin/go and
+# bin/gofmt inside each checked tarball; the recipe checks them again when it builds.
+version 1.26.11
+tarball go1.26.11.linux-amd64.tar.gz 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+tarball go1.26.11.linux-arm64.tar.gz 6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+binary x86_64 bin/go 95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d
+binary x86_64 bin/gofmt cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5
+binary aarch64 bin/go 2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb
+binary aarch64 bin/gofmt 241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05

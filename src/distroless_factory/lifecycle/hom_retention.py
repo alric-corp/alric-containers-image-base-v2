@@ -185,6 +185,10 @@ class Retention:
             require(False, 'unknown HOM retention event')
         self.sequence += 1
 
+    def sealed(self, prefix):
+        return {key: binding for records in self.completed.values()
+                for key, binding in records.items() if key.startswith(prefix)}
+
     def expiration(self, prefix):
         """Exact, independently read ledger bindings for the receipt adapter."""
         return {key: binding for signal in self.retired.values()

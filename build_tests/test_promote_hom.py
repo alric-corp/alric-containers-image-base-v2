@@ -430,7 +430,8 @@ class ComposedPromotionTests(unittest.TestCase):
             def collect_release(release, root, store=reg):
                 return {i.artifact: collect(store, root / i.artifact / i.digest, i.digest) for i in release.images}
             self.endpoints.append(SimpleNamespace(view=view, records=records, transport=transport, config=cfg, ecr=reg,
-                                  s3=ConditionalBucket(), gates=Mock(), collect=collect_release, check_repositories=Mock()))
+                                  s3=ConditionalBucket(), gates=Mock(), collect=collect_release, check_repositories=Mock(),
+                                  recovery_writes=runtime.RecoveryWrites(Mock(), lambda: True) if env is HOM else None))
         def transfer(client, account, repo, layout, graph):
             self.assertTrue(repo.startswith(client.repo))
             publish(client, account, client.repo, layout, graph)

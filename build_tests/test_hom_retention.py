@@ -160,6 +160,39 @@ class RetentionPersistenceTests(unittest.TestCase):
                 with self.assertRaises(RecordIntegrityError):
                     adapter.read(Environment.HOM, old.unit, old.op_id)
 
+    def test_no_expiration_requires_every_sealed_receipt_and_its_original_bytes(self):
+        old = replace(RECEIPT, environment=Environment.HOM)
+        adapter = S3TerminalReceipts(self.transport)
+        adapter.create(old)
+        key = f'v2/HOM/receipts/{old.unit}/{old.op_id}.json'
+        snap = Retention()
+        item = sample(1)
+        snap.reserve(item)
+        snap.complete(item.op, self.reader.objects([key]))
+        for n in range(2, 5):
+            new = sample(n)
+            snap.reserve(new)
+            snap.complete(new.op, {f'v2/HOM/evidence/test{n}': [str(n), 'f' * 64]})
+        snap.retire(snap.signal(item.op))
+        guarded = S3TerminalReceipts(self.transport, hom_sealed=snap.sealed)
+        self.assertEqual(guarded.history(Environment.HOM, old.unit), (old,))
+        version, checksum = snap.completed[item.op][key]
+        for invalid in (['different', checksum], [version, 'f' * 64]):
+            snap.completed[item.op][key] = invalid
+            with self.assertRaises(RecordIntegrityError):
+                guarded.read(Environment.HOM, old.unit, old.op_id)
+        snap.completed[item.op][key] = [version, checksum]
+        self.bucket.delete_object(key)
+        with self.assertRaises(RecordIntegrityError):
+            guarded.history(Environment.HOM, old.unit)
+        del self.bucket.versions[key]
+        for read in (lambda: guarded.read(Environment.HOM, old.unit, old.op_id),
+                     lambda: guarded.history(Environment.HOM, old.unit),
+                     lambda: guarded.create(old)):
+            with self.assertRaisesRegex(RecordIntegrityError, 'sealed HOM record is missing'):
+                read()
+        self.assertNotIn(key, self.bucket.versions)
+
     def test_ledger_readback_requires_the_version_returned_by_create(self):
         from unittest.mock import patch
         create = self.transport.put_if_absent
@@ -228,3 +261,79 @@ class SelectorsTests(unittest.TestCase):
         registry.batch_get_image = get_image
         tag_manifest(registry, registry, registry.account, registry.repo, digest, expire=False)
         self.assertEqual(registry.tags[registry.repo][KEEP_TAG + '-' + digest[7:]], digest)
+
+
+class RecoverySendTests(unittest.TestCase):
+    def setUp(self):
+        from tests.unit.drivers.aws_offline import OfflineTestCase
+        harness = OfflineTestCase()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        self.session = harness.session()
+
+    def test_clock_expires_after_adapter_fetch_and_before_signed_put_image(self):
+        from distroless_factory.adapters.ecr_registry import EcrImageRegistry, RegistryDestination
+        from distroless_factory.drivers import ecr
+        from storage import RecoveryWrites
+        from tests.unit.drivers import test_ecr_driver as wire
+        import json
+        opened = True
+        seen = []
+        RecoveryWrites(self.session, lambda: opened)
+        client = ecr.new_ecr_client(self.session, wire.REGION)
+        tx = ecr.Boto3EcrTransport(client, region=wire.REGION)
+        registry = EcrImageRegistry((RegistryDestination(Environment.HOM, wire.ACCOUNT, wire.REGION,
+                                                          (('go1-26', wire.REPO),), tx),))
+        digest = fixtures.sha(wire.MANIFEST.encode())
+        def fetch_then_close(request, event_name, **kwargs):
+            nonlocal opened
+            seen.append(event_name)
+            opened = False
+            body = {'images': [{'registryId': wire.ACCOUNT, 'repositoryName': wire.REPO,
+                                'imageId': {'imageDigest': digest}, 'imageManifestMediaType': wire.OCI_INDEX,
+                                'imageManifest': wire.MANIFEST}], 'failures': []}
+            return wire.canned(200, json.dumps(body).encode(), wire.JSON_HEADERS)
+        client.meta.events.register('before-send.ecr', fetch_then_close)
+        with self.assertRaisesRegex(PromotionHold, 'before send'):
+            registry.write_stable(Environment.HOM, wire.candidate('go1-26', digest))
+        self.assertEqual(seen, ['before-send.ecr.BatchGetImage'])
+
+    def test_clock_expires_after_receipt_version_listing_before_s3_put(self):
+        from distroless_factory.drivers import s3
+        from storage import RecoveryWrites
+        from tests.unit.drivers import aws_offline as wire
+        opened = True
+        seen = []
+        RecoveryWrites(self.session, lambda: opened)
+        client = s3.new_s3_client(self.session, wire.REGION)
+        tx = s3.S3Transport(client, bucket=wire.BUCKET, expected_owner=wire.OWNER, region=wire.REGION)
+        def list_then_close(request, event_name, **kwargs):
+            nonlocal opened
+            seen.append(event_name)
+            opened = False
+            return wire.canned_response(200, wire.list_versions_xml(is_truncated=False))
+        client.meta.events.register('before-send.s3', list_then_close)
+        with self.assertRaisesRegex(PromotionHold, 'before send'):
+            S3TerminalReceipts(tx).create(replace(RECEIPT, environment=Environment.HOM))
+        self.assertEqual(seen, ['before-send.s3.ListObjectVersions'])
+
+    def test_closed_s3_send_allows_only_lock_release_with_its_confirmed_etag(self):
+        from distroless_factory.drivers import s3
+        from storage import LOCK, RecoveryWrites, canonical
+        from tests.unit.drivers.aws_offline import BUCKET, CannedResponder, REGION
+        gate = RecoveryWrites(self.session, lambda: False)
+        client = s3.new_s3_client(self.session, REGION)
+        wire = CannedResponder().respond(200).register(client)
+        nonce = '1' * 32
+        params = dict(Bucket=BUCKET, Key=LOCK, Body=canonical({'state': 'idle', 'nonce': nonce}), IfMatch='"held"')
+        with self.assertRaisesRegex(PromotionHold, 'before send'):
+            client.put_object(**params)
+        with gate.releasing('"held"', nonce) as checksum:
+            params.update(checksum)
+            for changed in ({'IfMatch': '"another"'}, {'Key': 'v2/HOM/state/go.json'}, {'ChecksumSHA256': 'AAA='}):
+                with self.assertRaisesRegex(PromotionHold, 'before send'):
+                    client.put_object(**(params | changed))
+            client.put_object(**params)
+        with self.assertRaisesRegex(PromotionHold, 'before send'):
+            client.put_object(**params)
+        self.assertEqual(wire.sent, 1)
