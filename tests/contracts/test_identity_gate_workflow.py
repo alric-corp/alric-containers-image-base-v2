@@ -599,7 +599,7 @@ class TheCodeowners(unittest.TestCase):
                          '92937ff6073ae1c296e01b02587de9466a49e25c4239fd7f0ea54566ea078aca')
         successor = current.replace(cancel_group, b'')
         self.assertEqual(pinned['identity-gate.yml'],
-                         [hashlib.sha256(data).hexdigest() for data in (current, successor)])
+                         sorted(hashlib.sha256(data).hexdigest() for data in (current, successor)))
 
     def test_every_real_protected_file_on_disk_is_covered(self):
         for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):

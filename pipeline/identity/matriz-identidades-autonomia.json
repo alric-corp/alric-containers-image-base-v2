@@ -14,7 +14,7 @@
       "TE-3": ["ecr:BatchDeleteImage", "ecr:CreateRepository", "ecr:DeleteRepository"],
       "TS-2": ["s3:DeleteObject", "s3:DeleteObjectVersion"]
     },
-    "pull_request_target_allowed": {"identity-gate.yml": ["92937ff6073ae1c296e01b02587de9466a49e25c4239fd7f0ea54566ea078aca", "43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9"]},
+    "pull_request_target_allowed": {"identity-gate.yml": ["43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9", "92937ff6073ae1c296e01b02587de9466a49e25c4239fd7f0ea54566ea078aca"]},
     "forbidden_services": ["iam", "kms", "organizations", "secretsmanager", "ssm"],
     "forbidden_actions": ["sts:AssumeRole", "sts:TagSession", "sts:SetSourceIdentity"],
     "forbidden_in_production": [
