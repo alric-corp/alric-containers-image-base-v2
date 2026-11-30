@@ -39,7 +39,7 @@ Se a identidade falha, nada mais é lido: um bucket que não é o esperado não 
 | `get_bucket_lifecycle` | `s3:GetLifecycleConfiguration` | `GetBucketLifecycleConfiguration` |
 | `get_bucket_policy` | `s3:GetBucketPolicy` | `GetBucketPolicy` |
 
-**O nome da ação.** O nome IAM da leitura de lifecycle é `s3:GetLifecycleConfiguration`; `s3:GetBucketLifecycleConfiguration` é o nome da API e não é uma ação IAM (a CL-10 §4.7 e a F46 usam o nome IAM, e a primeira versão deste documento usava o da API). A classe de produção da CL-10 §4.7 concede à role `s3:ListBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no bucket de registros; se ela concede `s3:GetLifecycleConfiguration` é a lacuna G-6 da #234, que a Prova A hospedada (#207) mede (permitida com configuração, permitida sem configuração, ou negada). Com a ação ausente a leitura de retenção devolve 403 e o preflight dá `HOLD` (`ACCESS_DENIED`), de propósito: não há `PASS` sem a conferência de retenção, e ligar o preflight às escritas sem a ação pararia a cadeia DEV. A alteração de IAM, se for preciso, é do Worker G e do Owner; este arquivo não a escreve.
+A API `GetBucketLifecycleConfiguration` exige a ação IAM `s3:GetLifecycleConfiguration` no bucket de registros DEV. O statement `RecordsBucket` da inline passou a concedê-la em 30/11/2026, com read-back administrativo. O resultado `DENIED` da Prova A registra a situação anterior ao ajuste. Cada execução do preflight mede a leitura novamente e um 403 produz `HOLD` com o motivo `ACCESS_DENIED`. [Prova A](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7163274949) · [aplicação e read-back](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286953728)
 
 ## O que não cobre
 
