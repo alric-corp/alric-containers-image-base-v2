@@ -281,6 +281,7 @@ CYCLE_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]*) at ([0-9a-f]{40})'
 SCHEDULE_PATH = '.github/workflows/cycle-schedule.yml'
 SCHEDULE_POST_STEP = 'Dispatch through the cycle runner'
 PIN_POST_STEP = 'Dispatch mechanical PINs '
+PIN_UNSENT_STEP = 'Record PINs stopped before POST '
 PIN_WORKFLOW = 'mechanical-update-open.yml'
 # At the merge of #324 (1b096c2b), cycle-schedule had allocated 18 runs and contained no PIN sender.
 # This lower bound predates the first possible submission. Run numbers expose holes after that point.
@@ -1874,14 +1875,15 @@ def _schedule_hold(code, detail):
     return Hold(code, detail, 'schedule')
 
 
-def _artifact_json(fetcher, row, member):
+def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=False):
     data = fetcher.artifact_zip(REPOSITORY, row['id'])
-    if len(data) > MAX_EVIDENCE_BYTES or row.get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest():
+    if len(data) > limit or row.get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest():
         raise _schedule_hold('SCHEDULE_ARTIFACT_DIGEST', 'the downloaded ZIP does not match the digest of its listing')
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
-            if len(entries) != 1 or entries[0].filename != member or entries[0].file_size > MAX_EVIDENCE_BYTES:
+            if len(entries) != 1 or entries[0].filename != member or entries[0].file_size > limit \
+                    or (regular and entries[0].external_attr >> 28 not in (0, 8)):
                 raise ValueError(member)
             document = _sibling('route_select').strict_json(archive.read(entries[0]))
         if not isinstance(document, dict):
@@ -2348,6 +2350,28 @@ class ScheduledPins(ScheduledDispatch):
                 return rows
         raise _schedule_hold('PIN_HISTORY_UNKNOWN', f'the {field} listing is incomplete, changed, or reached a read limit')
 
+    def document(self, name, member, artifact_id=None, digest=None):
+        return self.pin_document(self.run, self.sha, name, member, artifact_id, digest)
+
+    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None):
+        found = [row for row in self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if row.get('name') == name]
+        if len(found) != 1:
+            raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the named artifact of the attempt is absent or ambiguous')
+        row = found[0]
+        origin = adapter._object(row.get('workflow_run'))
+        if row.get('expired') is not False or not _whole(origin.get('id')) or (origin['id'], origin.get('head_sha'), origin.get('head_branch')) != (
+                run, sha, 'develop') or any(not _whole(origin[field]) or str(origin[field]) != self.repository_id
+                                           for field in ('repository_id', 'head_repository_id') if field in origin) \
+                or (artifact_id is not None and row['id'] != artifact_id) or not _full(DIGEST, row.get('digest')) \
+                or (digest is not None and row['digest'] != 'sha256:' + digest):
+            raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the artifact differs from its expected identity, digest, repository or branch')
+        try:
+            self.reader.charge(2)  # authenticated API redirect and storage GET
+        except self.schedule.BudgetExceeded as error:
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the artifact would exceed the read budget') from error
+        limit = MAX_EVIDENCE_BYTES if member == 'cycle-schedule-decision.json' else 256 * 1024
+        return _artifact_json(self.fetcher, row, member, limit=limit, regular=True)
+
     def workflow_runs(self, workflow, event):
         rows = self.pages(f'workflows/{workflow}/runs', {'branch': 'develop', 'event': event}, 'workflow_runs')
         runs = []
@@ -2371,10 +2395,10 @@ class ScheduledPins(ScheduledDispatch):
                 raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the schedule workflow sequence is unreadable')
             sequence[number] = row
         current = next((n for n, row in sequence.items() if row['id'] == self.run), None)
-        if current is None or current <= first \
-                or current - first > len(sequence) or any(n not in sequence for n in range(first + 1, current + 1)):
-            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the schedule history from the pre-sender run to this run is incomplete')
-        for number in range(current, first, -1):
+        last = max(sequence, default=first)
+        if current is None or current <= first or last - first > len(sequence) or any(n not in sequence for n in range(first + 1, last + 1)):
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the visible schedule history after the pre-sender run is incomplete')
+        for number in range(last, first, -1):
             run, _ = adapter._run_facts(sequence[number], REPOSITORY)
             if not run or run['path'] != SCHEDULE_PATH:
                 raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the schedule run identity is unreadable')
@@ -2383,49 +2407,138 @@ class ScheduledPins(ScheduledDispatch):
             jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
             if not jobs:
                 raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the first attempt has no job history')
+            sender_seen = False
             for job in jobs:
                 if job.get('run_attempt') != 1 or job.get('head_sha') != run['head_sha'] or job.get('run_id', run['id']) != run['id']:
                     raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the job history does not belong to the listed first attempt')
                 if job.get('conclusion') == 'skipped':
+                    if job.get('name') == 'Dispatch the eligible DEV cycle' and job.get('status') == 'completed':
+                        sender_seen = True
                     continue
                 steps = job.get('steps')
                 if not isinstance(steps, list) or not steps or not all(isinstance(adapter._object(s).get('name'), str) for s in steps):
                     raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the run has an unreadable step history')
+                submitted, sender_number = None, None
                 for step in steps:
                     name = step['name']
+                    if name.startswith(PIN_UNSENT_STEP) and submitted and (step.get('status'), step.get('conclusion')) == ('completed', 'success'):
+                        stopped = name.removeprefix(PIN_UNSENT_STEP).split(' ')
+                        if _whole(sender_number) and _whole(step.get('number')) and step['number'] > sender_number \
+                                and stopped == sorted(set(stopped)) and set(stopped) <= submitted:
+                            submitted.difference_update(stopped)
+                        continue
                     if not name.startswith(PIN_POST_STEP.rstrip()):
                         continue
                     if job.get('name') != 'Dispatch the eligible DEV cycle':
                         raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the PIN step belongs to an unexpected job')
+                    sender_seen = True
                     if (step.get('status'), step.get('conclusion')) == ('completed', 'skipped'):
                         continue
-                    submitted = name.removeprefix(PIN_POST_STEP).split(' ')
-                    if submitted != sorted(set(submitted)) or not all(_full(adapter.SHA256, k) for k in submitted):
+                    names = name.removeprefix(PIN_POST_STEP).split(' ')
+                    if submitted is not None or names != sorted(set(names)) or not all(_full(adapter.SHA256, k) for k in names):
                         raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the sender step does not identify its keys')
+                    submitted, sender_number = set(names), step.get('number')
                     if run['id'] == self.run:
-                        own_step = run['run_attempt'] == 1 and submitted == sorted(keys)
-                    else:
-                        prior.update(submitted)
+                        own_step = run['run_attempt'] == 1 and submitted == set(keys)
+                if run['id'] != self.run and submitted:
+                    prior.update(submitted)
+            if run['id'] != self.run and run['status'] != 'completed' and not sender_seen:
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'another active cron has not yet identified its sender step')
             if own_step and set(keys) <= prior:
                 break  # every key is positively accounted for; older jobs cannot enable a new POST
         if not own_step:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the current first attempt does not publish the authenticated keys in its step')
         return prior
 
+    def receipt_origin(self, receipt, child, pin):
+        """Authenticate the two source ZIPs of this receipt, including an earlier cron at another SHA."""
+        decision, request = receipt['decision'], receipt['request']
+        if not isinstance(decision, dict) or not isinstance(request, dict):
+            raise ValueError('invalid origin')
+        run, attempt, did, rid = (decision.get('run'), decision.get('attempt'), decision.get('artifact_id'), request.get('artifact_id'))
+        if not all(_full(SCHEDULE_ID, value) for value in (run, attempt, did, rid)) or did == rid \
+                or not all(_full(adapter.SHA256, pair.get('artifact_sha256')) for pair in (decision, request)):
+            raise ValueError('invalid origin identities')
+        run, attempt, did, rid = map(int, (run, attempt, did, rid))
+        ddigest, rdigest = decision['artifact_sha256'], request['artifact_sha256']
+        created = adapter._epoch(child['created_at'])
+        if created is None:
+            raise ValueError('unknown child creation time')
+        if (run, attempt, did, ddigest, rid, rdigest) == self.pin_origin:
+            if self.evaluated_at > created:
+                raise ValueError('source decision postdates consumer')
+            return  # this invocation has already verified both immutable ZIPs and their selection
+        state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}')
+        parent, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
+        if not parent or (parent['id'], parent['run_attempt'], parent['path'], parent['event'], parent['head_branch']) != (
+                run, attempt, SCHEDULE_PATH, 'schedule', 'develop'):
+            raise ValueError('unproven source schedule')
+        sha = parent['head_sha']
+        prefix = f'r{run}-a{attempt}'
+        record = self.pin_document(run, sha, 'cycle-schedule-decision-' + prefix, 'cycle-schedule-decision.json', did, ddigest)
+        when = adapter._epoch(record['evaluation']['evaluated_at'])
+        if record['trigger']['event'] != 'schedule' or when is None or when > created:
+            raise ValueError('unproven chronology')
+        # A historical decision proves what it selected then. This read does not authorize a new write.
+        pins = self.schedule.scheduled_pin_requests(record, sha=sha, run_id=run, attempt=attempt, now=when)
+        envelope = self.pin_document(run, sha, 'cycle-schedule-pin-requests-' + prefix, 'pin-update-request.json', rid, rdigest)
+        wanted = dict(self.pin_envelope(pins), sha=sha, decision_run=run, decision_attempt=attempt, artifact_id=did, artifact_sha256=ddigest)
+        if adapter.canonical(envelope) != adapter.canonical(wanted) or not any(
+                (p['unit'], p['key']) == (pin['unit'], pin['key']) for p in pins):
+            raise ValueError('source decision does not bind this key')
+
+    def child_result(self, child, pin, transport_result):
+        evidence = {'child_run': child['id'], 'child_attempt': child['run_attempt']}
+        if child['status'] in adapter.ACTIVE_STATUSES:
+            return dict(evidence, result=transport_result)
+        try:
+            if child['status'] != 'completed' or not _whole(child['run_attempt']):
+                raise ValueError('unknown consumer status')
+            name = f"factory-v2-mechanical-update-open-receipt-r{child['id']}-a{child['run_attempt']}"
+            doc = self.pin_document(child['id'], child['head_sha'], name, 'open-receipt.json')
+            result = doc.get('result')
+            exits = {'OPENED': '0', 'EXISTING': '0', 'NOOP': '0', 'HOLD': '2', 'OPEN_INCOMPLETE': '3'}
+            if doc.get('receipt') != 'mechanical-update-open' or type(doc.get('schema_version')) is not int or doc['schema_version'] != 1 \
+                    or (doc.get('unit'), doc.get('key'), doc.get('run_id'), doc.get('run_attempt')) != (
+                        pin['unit'], pin['key'], str(child['id']), str(child['run_attempt'])) \
+                    or result not in exits or doc.get('exit') != exits[result] or not isinstance(doc.get('reasons'), list) \
+                    or not all(isinstance(reason, dict) and _full(r'[A-Z0-9_]+', reason.get('code')) and isinstance(reason.get('detail'), str)
+                               for reason in doc['reasons']):
+                raise ValueError('invalid consumer identity or result')
+            self.receipt_origin(doc, child, pin)
+            version = pin['pins'][0]['available']
+            branch = f"mechanical/{pin['unit']}-{version}"
+            pr = doc['pr']
+            if result in ('HOLD', 'OPEN_INCOMPLETE'):
+                if child['conclusion'] != 'failure' or doc.get('version') not in (None, version) or doc['branch'] not in (None, branch) \
+                        or (pr is not None and (result != 'OPEN_INCOMPLETE' or not _whole(pr) or doc['branch'] != branch)):
+                    raise ValueError('invalid held consumer')
+                evidence.update(consumer_result=result, pr=pr, branch=doc['branch'])
+            else:
+                if child['conclusion'] != 'success' or doc['reasons'] or doc.get('version') != version or doc.get('branch') != branch \
+                        or not _full(adapter.SHA, doc.get('base_sha')) or doc.get('trusted_sha') != doc['base_sha'] \
+                        or not _full(adapter.SHA256, doc.get('package_sha256')):
+                    raise ValueError('invalid successful consumer')
+                if (result == 'NOOP' and (pr is not None or doc.get('head_sha') is not None)) or (
+                        result != 'NOOP' and (not _whole(pr) or not _full(adapter.SHA, doc.get('head_sha')))):
+                    raise ValueError('invalid PR identity')
+                return dict(evidence, result=result, pr=pr, branch=branch, version=version)
+        except (Hold, ValueError, KeyError, TypeError, OSError, HTTPException) as error:
+            raise Hold('PIN_CONSUMER_RECEIPT_UNKNOWN', 'the completed consumer lacks a proven nominal receipt and request origin',
+                       'schedule', evidence=evidence) from error
+        raise Hold('PIN_CONSUMER_HOLD', 'the mechanical receipt requires recovery', 'schedule', evidence=evidence)
+
     def send_pin(self, pin, args, env, transport, sleep):
         key, unit = pin['key'], pin['unit']
         title = f'mechanical update open {unit} {key}'
         children = []
         for run in self.workflow_runs(PIN_WORKFLOW, 'workflow_dispatch'):
-            if not re.fullmatch(rf'mechanical update open [a-z0-9]+ {adapter.SHA256}', run['display_title']):
+            if not re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', run['display_title']):
                 raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'a consumer run does not identify its unit and request key')
             if run['display_title'] == title:
                 children.append(run)
         if len(children) == 1:
-            child = children[0]
-            if child['status'] not in adapter.ACTIVE_STATUSES and (child['status'], child['conclusion']) != ('completed', 'success'):
-                raise Hold('PIN_CONSUMER_HOLD', 'the existing consumer needs recovery', 'schedule', evidence={'child_run': child['id']})
-            return 'ALREADY_OBSERVED', child['id']
+            return self.child_result(children[0], pin, 'ALREADY_OBSERVED')
         if self.prior is None and not children:
             self.prior = self.prior_pin_keys([request['key'] for request in self.pins])
         if children or key in self.prior:
@@ -2439,10 +2552,6 @@ class ScheduledPins(ScheduledDispatch):
                                 'body': {'ref': 'develop', 'inputs': inputs}}}
         if adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
             raise _schedule_hold('SCHEDULE_DEVELOP_MOVED', 'develop no longer points to the evaluated commit')
-        folder = Path(env['RUNNER_TEMP']) / 'cycle-pin-submission'
-        folder.mkdir(exist_ok=True)
-        if not adapter.FileJournal(folder).begin(key, inputs):
-            raise _schedule_hold('PIN_PRIOR_SUBMISSION_UNKNOWN', 'this runner already attempted this key')
         if self.reader.limit - self.reader.made < 3:  # the ACK needs at least the attempt, jobs and artifacts GETs
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the read budget cannot cover the consumer read-back')
         try:
@@ -2452,8 +2561,11 @@ class ScheduledPins(ScheduledDispatch):
             raise _schedule_hold('SCHEDULE_DECISION_NOT_ACTIONABLE', str(error)[:200]) from error
         if pin not in current:
             raise _schedule_hold('PIN_REQUEST_MISMATCH', 'this request is no longer in the authenticated decision')
+        if not self.journal.begin(key, inputs):
+            raise _schedule_hold('PIN_PRIOR_SUBMISSION_UNKNOWN', 'this runner already attempted this key')
         self.revalidate()
         began = int(self.clock())
+        self.tried.add(key)
         try:
             answer = adapter._response(transport.dispatch(dispatch['request']), REPOSITORY)
         except (OSError, HTTPException, adapter.ClientError):
@@ -2464,7 +2576,7 @@ class ScheduledPins(ScheduledDispatch):
                                                        lambda: sleep(SETTLE_SECONDS), created_since=self.snapshot['evaluation']['window']['id'])
         if result not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or not observation or observation['state'] not in ('IN_FLIGHT', 'COMPLETED'):
             raise _schedule_hold('PIN_POST_UNCONFIRMED', 'the consumer was not confirmed after one POST; recover without resending')
-        return result, observation['run']['id']
+        return self.child_result(observation['run'], pin, result)
 
     def handle(self, args, env, transport, sleep):
         try:
@@ -2474,16 +2586,38 @@ class ScheduledPins(ScheduledDispatch):
         if context['event'] != 'schedule' or context['run_id'] != str(self.run) or (self.attempt, context['attempt']) != (1, '1') \
                 or env.get('CYCLE_DEV_SCHEDULE_ENABLED') != 'true':
             raise _schedule_hold('SCHEDULE_NOT_AUTHORIZED', 'only the enabled first cron attempt may send a PIN request')
+        folder = Path(env['RUNNER_TEMP']) / 'cycle-pin-submission'
+        folder.mkdir(exist_ok=True)
+        self.journal = adapter.FileJournal(folder)
+        self.tried = set()
+        self.pins = []
+        keys = env.get('PIN_KEYS', '').split()
+        if keys != sorted(set(keys)) or not all(_full(adapter.SHA256, k) for k in keys):
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the sender step does not identify canonical request keys')
+        try:
+            self.deliver(args, env, transport, sleep, keys)
+        finally:
+            # The protected prepare step's keys may attest to an early refusal even if a ZIP was unreadable.
+            # They never authorize a POST. A previous local attempt or transport entry cannot be exonerated.
+            covered = keys or sorted(p['key'] for p in self.pins)
+            unsent = [k for k in covered if k not in self.tried and self.journal.read(k)[0] is None]
+            _outputs(env, unsubmitted_pin_keys=' '.join(unsent))
+
+    def deliver(self, args, env, transport, sleep, keys):
         if args.request_artifact_id == self.artifact or not _whole(args.request_artifact_id) or not _full(adapter.SHA256, args.request_artifact_sha256):
             raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the request ZIP needs its own positive ID and SHA-256')
         self.reader = self.schedule.CountingReader(self.reader, self.schedule.SCHEDULE_AUTHORIZED['max_requests'])
-        self.reader.charge(4)   # API redirect and storage GET for each of the two immutable ZIPs
+        self.repository_id = env.get('GITHUB_REPOSITORY_ID')
         _, pins = self.selection('schedule')
+        self.pins = pins
+        if keys and keys != sorted(pin['key'] for pin in pins):
+            raise _schedule_hold('PIN_REQUEST_MISMATCH', 'the prepared step keys differ from the authenticated decision')
         document = self.document('cycle-schedule-pin-requests-' + self.prefix, 'pin-update-request.json',
                                  args.request_artifact_id, args.request_artifact_sha256)
         if not pins or adapter.canonical(document) != adapter.canonical(self.pin_envelope(pins)):
             raise _schedule_hold('PIN_REQUEST_MISMATCH', 'the uploaded requests differ from the authenticated decision')
-        self.prior, self.pins = None, pins
+        self.pin_origin = (self.run, self.attempt, self.artifact, self.digest, args.request_artifact_id, args.request_artifact_sha256)
+        self.prior = None
         policy = json.loads((Path(__file__).resolve().parents[1] / 'mechanical-update/D19.json').read_bytes())
         holds = False
         for pin in pins:
@@ -2492,7 +2626,7 @@ class ScheduledPins(ScheduledDispatch):
                 major = policy['contract']['units'].get(pin['unit'])
                 if not major or [p['package'] for p in pin['pins']] != [f'image-base-nodejs-{major}']:
                     raise _schedule_hold('PIN_OUTSIDE_MECHANICAL_POLICY', 'the mechanical consumer has no policy for these pins')
-                report['result'], report['child_run'] = self.send_pin(pin, args, env, transport, sleep)
+                report.update(self.send_pin(pin, args, env, transport, sleep))
             except Hold as error:
                 holds = True
                 report.update(result='HOLD', code=error.code, reason=error.detail, **(error.evidence or {}))

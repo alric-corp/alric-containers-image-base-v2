@@ -4814,7 +4814,8 @@ class PinDeliveryTests(unittest.TestCase):
         self.env = environment(run_id=str(run), GITHUB_EVENT_NAME='schedule', RUNNER_TEMP=str(self.root),
                                GITHUB_WORKFLOW_REF=f'{R}/{runner.SCHEDULE_PATH}@refs/heads/develop',
                                CYCLE_DEV_SCHEDULE_ENABLED='true', SCHEDULE_CRON=self.schedule.SCHEDULE_CRONS[0],
-                               GITHUB_STEP_SUMMARY=str(self.root / 'summary'))
+                               GITHUB_STEP_SUMMARY=str(self.root / 'summary'), GITHUB_OUTPUT=str(self.root / 'outputs'),
+                               GITHUB_REPOSITORY_ID='12345')
         decision = {'trigger': {'event': 'schedule'}, 'evaluation': {'evaluated_at': self.created,
                     'window': {'id': self.created[:10] + 'T00:00:00Z'}}, 'budget': {'cycle_runs_per_day': {'limit': 12}}}
         self.did = add_artifact(self.github, run, SHA, f'cycle-schedule-decision-r{run}-a1', record_zip(decision, 'cycle-schedule-decision.json'))
@@ -4822,6 +4823,25 @@ class PinDeliveryTests(unittest.TestCase):
                          'decision_run': run, 'decision_attempt': 1, 'artifact_id': self.did,
                          'artifact_sha256': self.digest(self.did), 'requests': copy.deepcopy(self.pins)}
         self.rid = add_artifact(self.github, run, SHA, f'cycle-schedule-pin-requests-r{run}-a1', record_zip(self.envelope, 'pin-update-request.json'))
+        for identifier in (self.did, self.rid):
+            self.github.artifacts[identifier]['workflow_run'].update(head_branch='develop', repository_id=12345, head_repository_id=12345)
+
+    def complete(self, identifier, pin, result='OPENED', **changes):
+        child = self.github.runs[identifier]
+        child.update(status='completed', conclusion='success' if result in ('OPENED', 'EXISTING', 'NOOP') else 'failure')
+        version = pin['pins'][0]['available']
+        doc = dict(receipt='mechanical-update-open', schema_version=1, key=pin['key'], unit=pin['unit'], version=version,
+                   result=result, reasons=[], pr=None if result in ('NOOP', 'HOLD') else 373,
+                   branch=f"mechanical/{pin['unit']}-{version}", head_sha=None if result == 'NOOP' else OTHER_SHA,
+                   trusted_sha=SHA, package_sha256='9' * 64, base_sha=SHA, run_id=str(identifier), run_attempt=str(child['run_attempt']),
+                   exit={'NOOP':'0', 'OPENED':'0', 'EXISTING':'0', 'OPEN_INCOMPLETE':'3', 'HOLD':'2'}[result],
+                   decision={'run':self.env['GITHUB_RUN_ID'], 'attempt':'1', 'artifact_id':str(self.did), 'artifact_sha256':self.digest(self.did)},
+                   request={'artifact_id':str(self.rid), 'artifact_sha256':self.digest(self.rid)})
+        doc.update(changes)
+        name = f"factory-v2-mechanical-update-open-receipt-r{identifier}-a{child['run_attempt']}"
+        artifact = add_artifact(self.github, identifier, child['head_sha'], name, record_zip(doc, 'open-receipt.json'))
+        self.github.artifacts[artifact]['workflow_run'].update(head_branch='develop', repository_id=12345, head_repository_id=12345)
+        return artifact
 
     def digest(self, identifier):
         return self.github.artifacts[identifier]['digest'][7:]
@@ -4878,6 +4898,104 @@ class PinDeliveryTests(unittest.TestCase):
         self.admit(self.parent + 1)
         code, output = self.invoke()
         self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 2, 2))
+
+    def test_an_older_parent_cannot_repeat_a_newer_parents_uncertain_submission(self):
+        earlier = self.root, self.env, self.did, self.rid
+        self.steps[self.parent] = [{'name': 'Evaluate'}]
+        self.admit(self.parent + 1)
+        self.mode = 'unknown'
+        self.assertEqual((self.invoke()[0], len(self.posts)), (3, 2))
+        self.root, self.env, self.did, self.rid = earlier
+        self.steps[self.parent] = copy.deepcopy(self.steps[self.parent + 1])
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 2, 2))
+
+    def test_pending_later_parent_without_rendered_keys_keeps_the_sender_closed(self):
+        later = self.parent + 1
+        add_run(self.github, later, 'cycle-schedule.yml', 'schedule', SHA, self.created, event='schedule', status='queued')
+        self.steps[later] = [{'name': 'Evaluate', 'status': 'in_progress'}]
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_HISTORY_UNKNOWN'), self.posts), (3, 2, []))
+
+    def test_a_successful_old_consumer_without_its_receipt_cannot_resolve_a_key(self):
+        self.assertEqual(self.invoke()[0], 0)
+        for run in self.github.runs.values():
+            if run['workflow'] == runner.PIN_WORKFLOW:
+                run.update(status='completed', conclusion='success', head_sha=OTHER_SHA)
+        self.admit(self.parent + 1)
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_CONSUMER_RECEIPT_UNKNOWN'), len(self.posts)), (3, 2, 2))
+
+    def test_completed_keys_require_the_old_parents_two_zips_and_return_the_proven_pr_or_noop(self):
+        self.assertEqual(self.invoke()[0], 0)
+        old_request, old_decision = self.rid, self.did
+        self.complete(46390000001, self.pins[0], 'OPENED')
+        self.complete(46390000002, self.pins[1], 'NOOP')
+        self.admit(self.parent + 1)
+        code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('"pr":373', output)
+        self.assertIn('"result":"OPENED"', output)
+        self.assertIn('"result":"NOOP"', output)
+        for artifact_id in (old_request, old_decision):
+            with unittest.mock.patch.dict(self.github.artifacts[artifact_id]['workflow_run'], head_branch='other'):
+                code, output = self.invoke()
+            self.assertEqual((code, output.count('PIN_CONSUMER_RECEIPT_UNKNOWN'), len(self.posts)), (3, 2, 2))
+
+    def test_a_mismatched_receipt_or_an_incomplete_open_never_confirms_the_pr(self):
+        self.assertEqual(self.invoke()[0], 0)
+        self.complete(46390000001, self.pins[0], 'EXISTING', branch='mechanical/other')
+        self.complete(46390000002, self.pins[1], 'OPEN_INCOMPLETE')
+        self.admit(self.parent + 1)
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_CONSUMER_RECEIPT_UNKNOWN'), output.count('PIN_CONSUMER_HOLD'), len(self.posts)),
+                         (3, 1, 1, 2))
+
+    def test_first_dispatch_requires_both_zips_to_have_develop_and_the_same_repository(self):
+        for identifier in (self.did, self.rid):
+            for field, value in (('head_branch', 'other'), ('repository_id', 1), ('head_repository_id', 2)):
+                with unittest.mock.patch.dict(self.github.artifacts[identifier]['workflow_run'], {field: value}):
+                    code, output = self.invoke()
+                self.assertEqual((code, self.posts), (3, []))
+                self.assertIn('PIN_ARTIFACT_IDENTITY', output)
+
+    def test_unrelated_malformed_title_cannot_block_a_different_authenticated_unit_and_key(self):
+        add_run(self.github, 9999, runner.PIN_WORKFLOW, 'mechanical update open bad-unit malformed-key', SHA, self.created)
+        code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+
+    def test_only_individually_proven_unsent_keys_are_released_after_a_transient_read_failure(self):
+        get = self.github.get
+        def transient(path, query):
+            if self.posts and path.endswith(f'/{runner.PIN_WORKFLOW}/runs'):
+                return 404, {}
+            return get(path, query)
+        self.mode = 'unknown'
+        with unittest.mock.patch.object(self.github, 'get', transient):
+            code, output = self.invoke()
+        self.assertEqual((code, len(self.posts)), (3, 1), output)
+        safe_key = self.pins[1]['key']
+        self.assertEqual((self.root / 'outputs').read_text().strip(), 'unsubmitted_pin_keys=' + safe_key)
+        step = self.steps[self.parent][0]
+        step.update(number=3, status='completed', conclusion='failure')
+        marker = dict(name=runner.PIN_UNSENT_STEP + safe_key, number=4, status='completed', conclusion='success')
+        self.steps[self.parent].append(marker)
+        self.admit(self.parent + 1)
+        self.mode = 'ack'
+        for changes in ({'number': 2}, {'conclusion': 'failure'}):
+            with unittest.mock.patch.dict(marker, changes):
+                code, output = self.invoke()
+                self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 2, 1))
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 1, 2))
+        self.assertEqual(self.posts[-1]['body']['inputs']['key'], safe_key)
+
+    def test_early_unreadable_decision_can_only_attest_unsent_keys_from_the_prepared_step(self):
+        keys = ' '.join(sorted(p['key'] for p in self.pins))
+        self.env['PIN_KEYS'] = keys
+        del self.github.artifacts[self.did]['workflow_run']['head_branch']
+        code, output = self.invoke()
+        self.assertEqual((code, self.posts, (self.root / 'outputs').read_text().strip()), (3, [], 'unsubmitted_pin_keys=' + keys))
 
     def test_wrong_digest_swapped_ids_and_modified_envelope_do_not_post(self):
         for fields in ({'request_artifact_sha256': '0' * 64}, {'request_artifact_id': self.did},
