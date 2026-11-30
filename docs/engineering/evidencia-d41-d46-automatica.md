@@ -114,16 +114,22 @@ O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
 - **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
 - **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
-- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte. Com `--originais`, também contra a captura preservada, verificando de novo a assinatura.
+- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte.
+  - **Com `--originais`,** o recorte inteiro é derivado de novo da captura preservada, pela mesma derivação do `recortar`: a assinatura dos APKINDEX conferida de novo e cada seleção refeita (as correções da closure, os avisos do Node, os registros, as cópias e o `ORIGENS.json`). A comparação é arquivo a arquivo e também do inventário. Só o `EXCECOES.json` declarado fica fora, com a política própria. Sem `--originais`, a autenticidade das fontes não é provada: um par fontes e evidência forjado e coerente sai `reproduced`.
   - **Com `--json`,** para o verificador da #218, sai uma única linha JSON de chaves ordenadas: `algorithm`, `code`, `differences`, `evidence_sha256`, `regressions`, `result`, `sources_manifest_sha256`, `unfixed_known_cves`, `unit` e `version`.
   - O código de saída é 0 só com `result` `PASS` e `code` `reproduced`, isto é, quando a evidência é exatamente o recálculo das fontes.
   - **`reproduced` não quer dizer "sem regressão".** As listas `regressions` (as decisões `REGRESSION`) e `unfixed_known_cves` vêm junto, e a regressão continua sendo HOLD pelo contrato D46 do gerador.
-  - Os outros códigos são `differs`, `evidence-missing`, `sources-missing`, `sources` (fonte adulterada, `MANIFEST` ou `ORIGENS`) e `internal`.
+  - Os outros códigos são `differs`, `evidence-missing`, `sources-missing`, `sources` e `internal`. O `sources` cobre a fonte adulterada, o `MANIFEST` ausente ou divergente, o `ORIGENS`, o recorte que não é o da captura e os dados de release recusados.
 - **`decisoes`:** a decisão de cada correção, com a base.
 - **`frescor`:** compara a evidência com uma captura mais nova (entradas assinadas do APKINDEX e correções do secdb). Qualquer diferença dá `RESULT STALE`.
 
 **Código e chave vêm do checkout da ferramenta (`TRUST_ROOT`), nunca do `REPO_ROOT`.**
 - O `REPO_ROOT` pode ser uma candidata lida como dado: o `PINS` e o `coverage/assessment.json` dela.
+- **A leitura da candidata é confinada à raiz** pelo `pipeline/recipe_generator/resolver` do checkout confiável (`candidate_directory` e `read_candidate`).
+  - Nenhum componente pode ser link simbólico, e o arquivo final é aberto sem seguir link.
+  - A release precisa ser um dos diretórios reais `v<x.y.z>` canônicos da linha da unidade. Uma versão vinda do `ORIGENS.json` que não esteja na enumeração é recusada antes de qualquer leitura.
+  - O mesmo vale para `SOURCES_DIR` e `EVIDENCE` quando estão dentro do `REPO_ROOT`. Um caminho fora dele é escolha do chamador.
+  - A evidência nunca é lida através de link.
 - O coletor e o leitor de APKINDEX (`tools/wolfi_monitor`) e a chave fixada do Wolfi (`pipeline/melange/keys/`) são sempre os do checkout protegido em que a ferramenta roda.
 - Um módulo carregado de fora desse checkout é recusado.
 - Uma candidata que traga o próprio `tools/wolfi_monitor` e a própria chave não muda nada: o código dela não roda, e a chave dela não é lida (teste `TrustedCheckoutTests`).
