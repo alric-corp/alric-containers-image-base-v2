@@ -225,24 +225,43 @@ def release_file(repo: Path, rel: str) -> bytes:
     return data
 
 
+def _below_root(real: Path, root_id: tuple[int, int]) -> Path | None:
+    """The part of the real path below REPO_ROOT, or None when no directory on it (itself included) is REPO_ROOT.
+    The root is recognised by identity (device and inode), never by name: two names the system gives to one root
+    (a symbolic link, a bind mount, a spelling of another case) are the same root."""
+    parts = real.parts
+    for j in range(1, len(parts) + 1):
+        try:
+            info = os.stat(Path(*parts[:j]))
+        except OSError:
+            return None
+        if (info.st_dev, info.st_ino) == root_id:
+            return Path(*parts[j:])
+    return None
+
+
 def candidate_input(repo: Path, path: Path, directory: bool) -> Path:
     """The path to read for SOURCES_DIR or EVIDENCE: the one the resolver checked, never the spelling received.
 
-    The spelling is walked component by component, as given ('..' kept). From the first directory that really is
-    REPO_ROOT or lies inside it (whatever spelling reached it: the root, an alias of it), every remaining component
-    is checked literally, before any normalisation: a '..' is refused, none may be a symbolic link (the trusted
-    resolver, like the release data), and the final one is never resolved. A path that never enters REPO_ROOT is the
-    caller's own choice and is returned as given (its reader still never follows a final link)."""
+    The spelling is walked component by component, as given ('..' kept). From the first directory that is REPO_ROOT
+    or lies inside it, recognised by identity whatever name reached it, every remaining component is checked
+    literally, before any normalisation: a '..' is refused, none may be a symbolic link (the trusted resolver, like
+    the release data), and the final one is never resolved. A path that never enters REPO_ROOT is the caller's own
+    choice and is returned as given (its reader still never follows a final link)."""
+    try:
+        info = os.stat(repo)
+    except OSError as exc:
+        raise EvidenceError(f"release data: REPO_ROOT {repo} cannot be read ({exc.strerror})") from None
+    root_id = (info.st_dev, info.st_ino)
     literal = Path(os.getcwd(), path).parts  # absolute, '..' kept: Path drops only '.' and repeated slashes
-    real_root = Path(os.path.realpath(repo))
     for i in range(1, len(literal)):  # every proper prefix: the final component is never resolved
-        where = Path(os.path.realpath(Path(*literal[:i])))
-        if not where.is_relative_to(real_root):
+        inside = _below_root(Path(os.path.realpath(Path(*literal[:i]))), root_id)
+        if inside is None:
             continue
         below = literal[i:]
         if ".." in below:
             raise EvidenceError(f"release data: {path} has a parent component ('..') inside REPO_ROOT")
-        rel = Path(where.relative_to(real_root), *below).as_posix()
+        rel = Path(inside, *below).as_posix()
         resolver = _candidate_reader()
         try:
             checked = (resolver.candidate_directory if directory else resolver.candidate_path)(repo, rel)
@@ -255,9 +274,10 @@ def candidate_input(repo: Path, path: Path, directory: bool) -> Path:
 
 
 def evidence_bytes(path: Path) -> bytes | None:
-    """The evidence file, opened without following a final symbolic link; None when it is not a regular file."""
+    """The evidence file, opened without following a final symbolic link and without blocking (a FIFO with no writer
+    never holds the receipt back); None when it is not a regular file."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return None
     try:
@@ -1620,7 +1640,10 @@ def _verificar_json(args) -> int:
         evidence = json.loads(recalculated)
         doc.update(evidence_sha256=sha256(recalculated), unfixed_known_cves=evidence["unfixed_known_cves"],
                    regressions=sorted({r["id"] for r in result["rows"] if r["decision"] == "REGRESSION"}))
-        if evidence_bytes(evidence_path) != recalculated:
+        given = evidence_bytes(evidence_path)
+        if given is None:
+            raise EvidenceError(f"{args.evidence} is not a regular file (a symbolic link is never followed)")
+        if given != recalculated:
             doc.update(code="differs", differences=["the recalculation does not reproduce the evidence bytes"])
         else:
             doc.update(result="PASS", code="reproduced")

@@ -1438,6 +1438,63 @@ class ReleaseDataConfinementTests(unittest.TestCase):
                 code, out = run("verificar", str(base / "link/../d46-sources"), str(repo), str(EVIDENCE), "--json")
                 self.assertIn("has a parent component", json.loads(out)["differences"][0])
 
+    def test_the_root_is_recognised_by_identity_not_by_name(self) -> None:
+        """#320 review 7294543979: one root under two names that realpath does not unify (a bind mount, a spelling of
+        another case on a case-insensitive volume), simulated with a link and a realpath that unifies nothing. The root
+        is recognised by device and inode: the inner link is seen whichever name each argument uses."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            alias = Path(name) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            abspath = os.path.abspath
+            with mock.patch("os.path.realpath", lambda path, *_, **__: abspath(path)):
+                for repo, base in ((alias, inside), (root, alias / self.RELEASE / "coverage")):
+                    with self.subTest(repo=repo.name, inputs=base.parts[-5]):
+                        code, out = run("verificar", str(base / "linked/d46-sources"), str(repo), str(EVIDENCE), "--json")
+                        doc = json.loads(out)
+                        self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+                        self.assertRegex(doc["differences"][0],
+                                         r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+                        code, out = run("verificar", str(base / "d46-sources"), str(repo), str(base / "non-regression.json"), "--json")
+                        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))  # the control, same names
+
+    def test_special_files_as_evidence_end_in_a_receipt_without_blocking(self) -> None:
+        """#320 review 7294543979, P3: a FIFO with no writer, a socket and a device given as EVIDENCE end in one
+        receipt with the sources code, in both output modes, never in a blocked open."""
+        import socket
+        import threading
+        with tempfile.TemporaryDirectory() as name:
+            fifo, sock = Path(name) / "fifo.json", Path(name) / "sock.json"
+            os.mkfifo(fifo)
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(sock))
+            try:
+                for special in (fifo, sock, Path(os.devnull)):
+                    for mode in (("--json",), ()):
+                        with self.subTest(special=special.name, mode=mode):
+                            result = []
+                            worker = threading.Thread(target=lambda: result.append(
+                                run("verificar", str(SOURCES), str(ROOT), str(special), *mode)), daemon=True)
+                            worker.start()
+                            worker.join(30)
+                            if worker.is_alive():  # blocked in the open: release it with a writer, then fail
+                                threading.Thread(target=lambda: os.close(os.open(fifo, os.O_WRONLY)), daemon=True).start()
+                                worker.join(10)
+                                self.fail(f"the open of {special.name} blocked the receipt")
+                            code, out = result[0]
+                            self.assertEqual(code, 1, out)
+                            if mode:
+                                doc = json.loads(out)
+                                self.assertEqual((doc["result"], doc["code"]), ("FAIL", "sources"), doc)
+                                self.assertEqual(doc["differences"], [f"{special} is not a regular file (a symbolic link is never followed)"])
+                            else:
+                                self.assertEqual(out, f"RESULT FAIL sources: {special} is not a regular file (a symbolic link is never followed)\n")
+            finally:
+                server.close()
+
     def test_outside_paths_stay_the_callers_even_with_a_parent_component(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             root, _, outside = self.escape(name)

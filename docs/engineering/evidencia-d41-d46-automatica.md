@@ -128,12 +128,13 @@ O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **A leitura da candidata é confinada à raiz** pelo `pipeline/recipe_generator/resolver` do checkout confiável (`candidate_directory` e `read_candidate`).
   - Nenhum componente pode ser link simbólico, e o arquivo final é aberto sem seguir link.
   - A release precisa ser um dos diretórios reais `v<x.y.z>` canônicos da linha da unidade. Uma versão vinda do `ORIGENS.json` que não esteja na enumeração é recusada antes de qualquer leitura.
-  - O mesmo vale para `SOURCES_DIR` e `EVIDENCE` dentro do `REPO_ROOT`. O caminho é percorrido componente a componente, como foi escrito, e o confinamento começa no primeiro diretório que é a raiz ou fica dentro dela, por qualquer grafia:
+  - O mesmo vale para `SOURCES_DIR` e `EVIDENCE` dentro do `REPO_ROOT`. O caminho é percorrido componente a componente, como foi escrito, e o confinamento começa no primeiro diretório que é a raiz ou fica dentro dela. A raiz é reconhecida pela identidade (dispositivo e inode), não pelo nome: um link, um bind mount ou uma grafia de outra caixa são a mesma raiz.
     - dali em diante, cada componente é conferido literalmente, antes de qualquer normalização;
     - um `..` é recusado;
     - o último componente nunca é resolvido;
     - o leitor abre exatamente o caminho que o resolver conferiu, nunca a grafia recebida.
   - Um caminho que não entra no `REPO_ROOT` é escolha do chamador.
+  - A evidência é aberta sem seguir link e sem bloquear. FIFO, socket ou dispositivo dão recusa com o código `sources` nos dois modos, sem travar o recibo.
   - A evidência nunca é lida através de link.
 - O coletor e o leitor de APKINDEX (`tools/wolfi_monitor`) e a chave fixada do Wolfi (`pipeline/melange/keys/`) são sempre os do checkout protegido em que a ferramenta roda.
 - Um módulo carregado de fora desse checkout é recusado.
