@@ -256,6 +256,16 @@ class ConcurrencyTests(unittest.TestCase):
 
 
 class AdministrativeTests(unittest.TestCase):
+    def test_retirement_tagging_is_exactly_the_three_historical_prefixes(self):
+        repo = 'arn:aws:ecr:sa-east-1:222222222222:repository/image-base-go'
+        bucket = 'synthetic-records'
+        resources = {f'arn:aws:s3:::{bucket}/v2/HOM/{space}/*' for space in ('receipts', 'approvals', 'evidence')}
+        actions = {'s3:GetObjectTagging', 's3:GetObjectVersionTagging',
+                   's3:PutObjectTagging', 's3:PutObjectVersionTagging'}
+        pairs = permission_pairs('222222222222', 'sa-east-1', {'go': repo}, bucket)
+        self.assertEqual({(action, resource) for action, resource in pairs if 'Tag' in action},
+                         {(action, resource) for action in actions for resource in resources})
+
     def test_wrong_sso_account_and_principal_refused(self):
         ident = {'Account': '111111111111', 'Arn': 'arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_x/test'}
         with self.assertRaisesRegex(IdentityHold, 'WRONG_ACCOUNT'):
