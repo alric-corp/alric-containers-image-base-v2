@@ -976,6 +976,13 @@ class HomBlockV12(unittest.TestCase):
                          (1, 'HOM', True, 'NAO_PROVISIONADA', 'D57'))
         self.assertEqual(ipc.check_hom_block(MATRIX, WORKFLOWS), [])
 
+    def test_the_foundation_reads_object_lock_and_encryption_on_the_hom_bucket(self):
+        required = {'s3:GetBucketObjectLockConfiguration', 's3:GetEncryptionConfiguration'}
+        self.assertLessEqual(required, set(hom(MATRIX, 'H-1')['actions']))
+        for name in ('approve_hom', 'promote_hom'):
+            with self.subTest(function=name):
+                self.assertLessEqual(required, set(function(MATRIX, name)['planned_needs']['H-1']))
+
     def test_the_hom_classes_have_no_dev_resource_and_no_destructive_or_iam_action(self):
         for item in MATRIX['role_hom']['classes']:
             self.assertEqual(item['env'], 'HOM')
