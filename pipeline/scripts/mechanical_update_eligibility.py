@@ -339,7 +339,7 @@ def check_commits(policy, details, expected, allowed_paths, head_sha):
 
 def check_pr(policy, pr):
     keys = {'number', 'state', 'draft', 'merged', 'base_ref', 'head_sha', 'base_sha', 'develop_sha',
-            'head_repo_id', 'base_repo_id', 'author_id', 'changed_files', 'commits'}
+            'head_repo_id', 'base_repo_id', 'head_ref', 'author_id', 'changed_files', 'commits'}
     if not isinstance(pr, dict) or set(pr) != keys:
         raise Hold('FACTS_INVALID', 'PR fora do contrato')
     sha = re.compile(r'[0-9a-f]{40}')
@@ -412,6 +412,9 @@ def decide(policy_raw, facts_raw):
                 raise Hold('UNIT_MISMATCH', path)
         if set(paths) - set(contract_files) or not set(contract_files) - set(paths) <= set(optional):
             raise Hold('FILES_NOT_THE_CONTRACT', 'o PR e o contrato do gerador não têm os mesmos arquivos')
+        # the opener (#218) creates exactly this branch and no other; a PR from any other head is not its work
+        if pr['head_ref'] != f'mechanical/{proposal["unit"]}-{proposal["new_version"]}':
+            raise Hold('HEAD_REF_NOT_THE_OPENER', f'o head do PR é {pr["head_ref"]!r}')
         check_commits(policy, facts['commit_details'], pr['commits'],
                       allowed_release | {policy['contract']['recipe'].replace('{major}', policy['contract']['units'][proposal['unit']])}, pr['head_sha'])
         check_evidence(facts['evidence'], proposal)
