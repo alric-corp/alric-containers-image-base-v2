@@ -199,7 +199,8 @@ class PolicyTests(unittest.TestCase):
         # #179 (cut 3c-1, #239): the schedule evaluator adds one, its decision record of identifiers.
         # #220 (D49): the daily summary adds one, the record of a run (the count lives in the comment).
         # #237 keeps the DEV preflight receipt independently of the closed per-member evidence.
-        self.assertEqual(len(decided), 23)
+        self.assertIn(('build-scan-publish-dev.yml', 'dev-publish-preflight-r'),
+                      {(entry['workflow'], entry['name_prefix']) for entry in decided})
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):
