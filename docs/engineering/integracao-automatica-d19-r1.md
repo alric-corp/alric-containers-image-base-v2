@@ -86,7 +86,7 @@ Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escri
 
 ## O que a garantia não cobre
 
-- **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v2`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
+- **A verdade da evidência.** Os hashes oficiais e a assinatura são **evidência de quem chama**: o corte 1 não os verifica, só confere que o PR é igual a eles. O corte 2 os produz com o gerador da #255 (`factory-recipe-generator-d19-v3`) executado a partir do SHA protegido, e compara os bytes do PR com `artifacts[].sha256`.
 - **D41 e D46 como cálculo.** São campos obrigatórios da evidência, não são calculados aqui: o verificador recusa a ausência e o estado desconhecido, mas não decide se há CVE.
 - **A proteção da `develop`.** O merge respeita a proteção atual (um check obrigatório, branch atualizada, `enforce_admins` desligado). Este corte não a altera; ela é a barreira final, e só vale para uma credencial que não a contorne (seção acima).
 - **O que acontece depois do merge.** A CI de push e a continuação da Factory dependem de a identidade do merge não ser o `GITHUB_TOKEN` (que não dispara novos workflows). O merge usa a Fine-grained PAT (D19-R2); não há GitHub App.
@@ -107,6 +107,14 @@ Os seis P3 operacionais do corte 1 e os P3 das revisões do corte 2, fechados em
 - **Par apko e limite de arquivos.** A política lista as unidades de rota ativa (`contract.route_active_units`, hoje só `nodejs22`). O `verify` passa `--route-active` ao gerador só para elas; o consumidor exige o par apko exato dessas unidades e nenhum das outras; o limite é por tipo de PR: `max_files` (a receita e os três arquivos da pasta de release) mais os dois do par, só para uma unidade de rota ativa. Trocar a lista é mudança de política, em caminho protegido, e acompanha a troca da rota de uma unidade.
 - **Verificador e política.** `binary` e `truncated` valem só `false`; uma versão com zero à esquerda (`1.2.04`) não é versão; `max_file_bytes` conta bytes, não caracteres; a política não pode deixar de proibir os prefixos do piso (workflows, verificador e executor, matriz de identidades, a própria política, pastas de release, testes).
 - **Workflow.** Os SHAs observados na API são conferidos por `case` e comprimento, não por `grep` de linha (um valor de duas linhas com um SHA bom passava); os passos de guarda são executados nos testes, inclusive o guarda de ref do `verify`.
+
+## Corte 2c: o que mudou depois do 2b (reserva 7192179557, só código)
+
+- **Sem retrocesso de versão no release do Node.** `tests/contracts/test_node_release_no_rollback.py` roda na CI de todo PR, de qualquer autor: as pastas `v<versão>` são versões da linha da unidade (três números, sem zero à esquerda), a receita nomeia a pasta mais nova da linha, e, contra o commit pai, a pasta mais nova já fixada não some, a receita não anda para trás e uma pasta nova é maior que todas as anteriores.
+- **O par apko é um modelo fechado.** `tests/contracts/test_apko_pair_closed_model.py`: cada arquivo do par das unidades de `route_active_units` tem, fora de linhas em branco e de comentários, exatamente as linhas do modelo da variante. Uma chave nova de `environment`, `entrypoint`, `accounts`, `repositories`, um pacote a mais, tag ou âncora falha.
+- **Executor:** um PUT 2xx sem `merged: true` é `MERGE_OUTCOME_UNKNOWN`; `mergeable_state` `unknown` é relido até três vezes antes de `PR_NOT_CLEAN`.
+- **Verificador e consumidor:** os commits são lidos antes da releitura final e o último é o head (`COMMITS_NOT_THE_HEAD`); `route_active_units` que não é lista de textos é `POLICY_INVALID`; o `VERSION` do consumidor é o do verificador, sem zero à esquerda.
+- **Workflow:** os dígitos hexadecimais são escritos por extenso nos três `case`; o passo de busca do `merge` tem teste que o executa.
 
 ## Prova hospedada (D19-R1 §5, do Conductor e do Owner)
 

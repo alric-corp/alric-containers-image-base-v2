@@ -120,7 +120,7 @@ def update(unit='nodejs24', old=OLD, new=NEW):
                'author_id': AUTHOR, 'changed_files': 4, 'commits': 1},
         'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe_after)]
                  + [release_entry(path, data) for path, data in release.items()],
-        'commit_details': [{'sha': 'c' * 40, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': f'chore: update {unit} to {new}\n',
+        'commit_details': [{'sha': HEAD, 'author_id': AUTHOR, 'committer_id': AUTHOR, 'message': f'chore: update {unit} to {new}\n',
                             'parents': 1, 'files': sorted(contract_files)}],
         'contract_files': contract_files,
         'contract_optional': [],
@@ -509,24 +509,35 @@ class HoldTests(unittest.TestCase):
                 ('no file', lambda c: c.update(files=[]), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
                 ('files not a list', lambda c: c.update(files='x'), 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE'),
                 ('message not text', lambda c: c.update(message=None), 'COMMIT_HAS_CO_AUTHOR'),
-                ('bad sha', lambda c: c.update(sha='short'), 'FACTS_INVALID'),
+                ('bad sha', lambda c: c.update(sha='short'), 'COMMITS_NOT_THE_HEAD'),
                 ('extra key', lambda c: c.update(extra=1), 'FACTS_INVALID')):
             with self.subTest(case=label):
                 self.case(lambda f, ch=change: ch(f['commit_details'][0]), code)
 
+    def test_the_last_commit_read_is_the_head_of_the_pr(self):
+        """P3: commit details read for another head do not describe this PR."""
+        for sha in ('d' * 40, 'a' * 39, None, 7):
+            with self.subTest(sha=sha):
+                self.case(lambda f, s=sha: f['commit_details'][0].update(sha=s), 'COMMITS_NOT_THE_HEAD')
+        self.case(lambda f: f['commit_details'].__setitem__(0, 'x'), 'COMMITS_NOT_THE_HEAD')
+        def head_first(f):
+            f['pr']['commits'] = 2
+            f['commit_details'].append(dict(f['commit_details'][0], sha='d' * 40))
+        self.case(head_first, 'COMMITS_NOT_THE_HEAD')  # the head is the last commit, not the first
+
     def test_the_commits_read_are_the_commits_of_the_pr(self):
-        self.case(lambda f: f['commit_details'].append(dict(f['commit_details'][0], sha='d' * 40)), 'COMMITS_INCOMPLETE')
+        self.case(lambda f: f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40)), 'COMMITS_INCOMPLETE')
         self.case(lambda f: f['commit_details'].clear(), 'COMMITS_INCOMPLETE')
         self.case(lambda f: f.update(commit_details='x'), 'COMMITS_INCOMPLETE')
         two = lambda f: (f['pr'].update(commits=2), f['commit_details'].append(dict(f['commit_details'][0])))
         self.case(two, 'FACTS_INVALID')  # the same commit twice
         def added_and_reverted(f):
             f['pr']['commits'] = 2
-            f['commit_details'].append(dict(f['commit_details'][0], sha='d' * 40, files=['.github/workflows/ci.yml']))
+            f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40, files=['.github/workflows/ci.yml']))
         self.case(added_and_reverted, 'COMMIT_TOUCHES_OUTSIDE_THE_UPDATE')
         def fine(f):
             f['pr']['commits'] = 2
-            f['commit_details'].append(dict(f['commit_details'][0], sha='d' * 40))
+            f['commit_details'].insert(0, dict(f['commit_details'][0], sha='d' * 40))
         facts = update()
         fine(facts)
         self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
@@ -584,7 +595,7 @@ class HoldTests(unittest.TestCase):
                 elig.load_policy(json.dumps(policy).encode())
 
     def test_the_route_active_units_of_the_policy_are_a_list_of_units_of_the_contract(self):
-        for bad in ('nodejs22', ['nodejs22', 'nodejs22'], ['go1-26'], [22], None, {'nodejs22': 1}):
+        for bad in ('nodejs22', ['nodejs22', 'nodejs22'], ['go1-26'], [22], None, {'nodejs22': 1}, [['nodejs22']], [{'a': 1}], [None], [['a'], ['a']]):
             with self.subTest(bad=bad):
                 policy = json.loads(POLICY)
                 policy['contract']['route_active_units'] = bad
