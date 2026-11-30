@@ -297,6 +297,7 @@ jobs:
           [[ ! -e "$repeat_dir/intent.json" ]]
           echo 'Repeated preparation verified the first child receipt and produced no new dispatch intent.' >> "$GITHUB_STEP_SUMMARY"
       - name: Publish pin update requests
+        id: pin_record
         if: "!cancelled() && steps.prepare.outputs.pin_requests == 'true'"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -304,3 +305,16 @@ jobs:
           path: ${{ runner.temp }}/cycle-handoff/pin-update-request.json
           if-no-files-found: error
           retention-days: 90
+
+      - name: Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}
+        if: "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.pin_record.outcome == 'success'"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PIN_ID: ${{ steps.pin_record.outputs.artifact-id }}
+          PIN_SHA256: ${{ steps.pin_record.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py dispatch-pin-requests \
+            --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
+            --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"
