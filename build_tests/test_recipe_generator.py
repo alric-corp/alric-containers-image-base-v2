@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -152,6 +153,9 @@ def write_tree(root: Path, files: dict[str, bytes], links: dict[str, str] | None
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        source = ROOT / rel  # the execute bit of the same path in the checkout, as a git checkout would set it
+        if source.is_file() and not source.is_symlink() and source.stat().st_mode & stat.S_IXUSR:
+            target.chmod(0o755)
     for rel, link_target in (links or {}).items():
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -408,7 +412,8 @@ class Node24EquivalenceAndDeterminismTests(TrustFixtureCase):
         real = generate_recipe(self.def_real, trust=self.trust_real, candidate_root=ROOT)
         self.assertEqual(real.melange_recipe_bytes, self.original_recipe_bytes)
         self.assertEqual(real.eligibility.status, "HOLD")
-        self.assertEqual(real.eligibility.reason_code, "D46_EVIDENCE_ABSENT")
+        # The real D46 evidence of nodejs24 (#271) holds the Wolfi fixes the official 24.22.3 does not prove.
+        self.assertEqual(real.eligibility.reason_code, "CVE_REGRESSION_D46_HOLD")
         self.assertEqual(real.eligibility.gates["D41_EVIDENCE"], "PASS")
         self.assertEqual(real.eligibility.gates["CANDIDATE_TREE"], "PASS")
 
@@ -929,8 +934,8 @@ class AdversarialAndSecurityGateTests(TrustFixtureCase):
         hold(generate_recipe(definition, trust=trust, candidate_root=root), "D41_SUBJECT_MISMATCH", "D41_EVIDENCE")
 
         # D46: absent, not approved, bound elsewhere, regression.
-        hold(generate_recipe(self.def_real, trust=self.trust_real, candidate_root=ROOT),
-             "D46_EVIDENCE_ABSENT", "D46_NON_REGRESSION")
+        trust, definition, root = self.scenario({k: v for k, v in self.files.items() if k != NON_REGRESSION})
+        hold(generate_recipe(definition, trust=trust, candidate_root=root), "D46_EVIDENCE_ABSENT", "D46_NON_REGRESSION")
         hold(self.evaluate(replace(self.def_ok, coverage_metadata=replace(cov, non_regression_sha256="1" * 64))),
              "D46_EVIDENCE_NOT_APPROVED", "D46_NON_REGRESSION")
         for name, content, code in (
@@ -1135,7 +1140,13 @@ class MechanicalPrContractAndCliTests(TrustFixtureCase):
     @requires_gnupg
     def test_contract_payload_for_218_and_d21_independence(self) -> None:
         contract = prepare_mechanical_pr_contract(self.def_ok, trust=self.trust_ok, candidate_root=self.ok_repo)
-        self.assertEqual(contract["contract"], "factory-recipe-generator-d19-v2")
+        self.assertEqual((contract["contract"], contract["schema_version"]), ("factory-recipe-generator-d19-v3", 3))
+        # v3: the trust binding is declared, never verified by the generator; the #218 wrapper must bind it.
+        self.assertEqual((contract["eligibility"]["gates"]["TRUST_ROOT"], contract["eligibility"]["gates"]["GENERATOR_CODE"]),
+                         ("DECLARED", "DECLARED"))
+        self.assertFalse(contract["eligibility"]["gates_verified"]["TRUST_ROOT"])
+        self.assertFalse(contract["eligibility"]["gates_verified"]["GENERATOR_CODE"])
+        self.assertIn("TRUST_BINDING", contract["eligibility"]["downstream_gates_required"])
         self.assertEqual(contract["generator_version"], GENERATOR_VERSION)
         self.assertTrue(contract["d21_window_independent"])
         self.assertTrue(contract["candidate_tree_checked"])
@@ -1176,7 +1187,7 @@ class MechanicalPrContractAndCliTests(TrustFixtureCase):
         hold_contract = prepare_mechanical_pr_contract(self.def_real, trust=self.trust_real, candidate_root=ROOT)
         self.assertFalse(hold_contract["eligibility"]["eligible"])
         self.assertEqual(hold_contract["eligibility"]["status"], "HOLD")
-        self.assertEqual(hold_contract["eligibility"]["reason_code"], "D46_EVIDENCE_ABSENT")
+        self.assertEqual(hold_contract["eligibility"]["reason_code"], "CVE_REGRESSION_D46_HOLD")
         self.assertEqual(hold_contract["artifacts"], [])
         self.assertIsNone(hold_contract["release_lock"])
 
@@ -1201,7 +1212,9 @@ class MechanicalPrContractAndCliTests(TrustFixtureCase):
                     self.assertEqual(run(self.ok_repo, self.ok_repo, self.ok_commit, fmt).stdout, proc.stdout)
         held = run(ROOT, self.real_repo, self.real_commit, "yaml")
         self.assertEqual(held.returncode, 1)
-        self.assertEqual(held.stdout, NODE24_RECIPE_PATH.read_text(encoding="utf-8"))
+        # P3-5: in HOLD no recipe is printed, only the eligibility.
+        self.assertEqual(json.loads(held.stdout)["status"], "HOLD")
+        self.assertNotIn("package:", held.stdout)
         no_trust = run(ROOT, self.real_repo, None, "contract-json")
         self.assertEqual(no_trust.returncode, 1)
         self.assertEqual(json.loads(no_trust.stdout)["reason_code"], "TRUST_ROOT_REQUIRED")
@@ -1243,7 +1256,7 @@ class CodexRound2Tests(TrustFixtureCase):
         repo_ok, commit_ok = self.repos.commit(with_d46(self.files))
         ok = self.run_cli(repo_ok, repo_ok, commit_ok)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        self.assertEqual(json.loads(ok.stdout)["eligibility"]["gates"]["GENERATOR_CODE"], "PASS")
+        self.assertEqual(json.loads(ok.stdout)["eligibility"]["gates"]["GENERATOR_CODE"], "DECLARED")
 
     @requires_gnupg
     def test_d46_baseline_must_identify_the_wolfi_packages_in_use(self) -> None:
@@ -1523,6 +1536,242 @@ def _malleate_ed25519(packet: bytes) -> bytes:
     assert body[:offset] == head and len(new_body) < 192
     return bytes([0xC2, len(new_body)]) + new_body
 
+
+class P3SingleRoundTests(TrustFixtureCase):
+    """The single P3 round of #257 (receipt 7151682593, INICIO 7156473908) and the D41 binding by hash."""
+
+    RELEASE = "pipeline/release/nodejs24"
+
+    @requires_gnupg
+    def test_v3_contract_lock_and_provenance(self) -> None:
+        result = self.eligible()
+        self.assertEqual((result.release_lock.schema_version, result.provenance_report.schema_version), (3, 3))
+        self.assertEqual(result.eligibility.gates["TRUST_ROOT"], "DECLARED")
+        self.assertNotIn("TRUST_ROOT", [k for k, v in result.eligibility.gates_verified.items() if v])
+        self.assertIn("TRUST_BINDING", result.eligibility.downstream_gates_required)
+
+    @requires_gnupg
+    def test_d46_schema_version_must_be_the_integer_2(self) -> None:
+        for value in (2.0, True, "2"):
+            with self.subTest(schema_version=value):
+                trust, definition, root = self.scenario(with_d46(self.files, synthetic_d46(schema_version=value)))
+                result = generate_recipe(definition, trust=trust, candidate_root=root)
+                self.assertEqual(result.eligibility.reason_code, "D46_EVIDENCE_MALFORMED")
+
+    @requires_gnupg
+    def test_epoch_must_be_a_bounded_integer(self) -> None:
+        for epoch in (-1, 100, True):
+            with self.subTest(epoch=epoch), self.assertRaises(RecipeGenerationError) as ctx:
+                self.eligible(replace(self.def_ok, epoch=epoch))
+            self.assertEqual(ctx.exception.code, "MALFORMED_INPUT")
+        self.assertEqual(self.eligible(replace(self.def_ok, epoch=99)).eligibility.status, "ELIGIBLE")
+
+    @requires_gnupg
+    def test_a_signature_created_in_the_future_is_refused(self) -> None:
+        from pipeline.recipe_generator import crypto
+        with mock.patch.object(crypto.time, "time", return_value=0):
+            with self.assertRaises(RecipeGenerationError) as ctx:
+                self.eligible()
+        self.assertEqual(ctx.exception.code, "INVALID_SIGNATURE")
+        self.assertIn("[signature-in-future]", str(ctx.exception))
+        with mock.patch.object(crypto, "signature_creation_times", return_value=None):
+            with self.assertRaises(RecipeGenerationError) as ctx:
+                self.eligible()
+        self.assertIn("[signature-time]", str(ctx.exception))
+
+    @requires_gnupg
+    def test_gnupg_tools_that_do_not_start_are_hold_not_a_rejected_signature(self) -> None:
+        from pipeline.recipe_generator import crypto
+        with tempfile.TemporaryDirectory() as name:
+            for tool in ("gpg", "gpgv"):
+                fake = Path(name) / tool
+                fake.write_text("#!/bin/sh\necho 'error while loading shared libraries' >&2\nexit 127\n")
+                fake.chmod(0o755)
+            self.assertEqual(crypto.unstartable_verifier_tools({"PATH": name}), ["gpg", "gpgv"])
+        with mock.patch.object(crypto, "unstartable_verifier_tools", return_value=["gpgv"]):
+            result = self.evaluate()
+        self.assertEqual((result.eligibility.status, result.eligibility.reason_code),
+                         ("HOLD", "SIGNATURE_VERIFIER_UNAVAILABLE"))
+
+    @requires_gnupg
+    def test_release_helpers_changed_by_the_candidate_are_a_structural_change(self) -> None:
+        files = with_d46(self.files)
+        cases = {
+            "derive_changed": {**files, f"{self.RELEASE}/derive-binary-hash.sh": files[f"{self.RELEASE}/derive-binary-hash.sh"] + b"\n"},
+            "pins_checker_changed": {**files, f"{self.RELEASE}/check-recipe-pins.sh": b"#!/bin/sh\nexit 0\n"},
+            "readme_changed": {**files, f"{self.RELEASE}/README.md": files[f"{self.RELEASE}/README.md"] + b"x"},
+            "helper_added": {**files, f"{self.RELEASE}/extra.sh": b"#!/bin/sh\n"},
+            "helper_removed": {k: v for k, v in files.items() if k != f"{self.RELEASE}/check-recipe-pins.sh"},
+        }
+        for name, tree_files in cases.items():
+            with self.subTest(case=name):
+                candidate = self.repos.tree(tree_files)
+                findings = compare_candidate_tree(candidate, self.trust_ok)
+                self.assertTrue(findings and all(f.code == "STRUCTURAL_CHANGE_REVIEW_REQUIRED" and f.status == "HOLD"
+                                                 for f in findings), findings)
+                result = self.evaluate(candidate_root=candidate)
+                self.assertEqual((result.eligibility.status, result.eligibility.reason_code),
+                                 ("HOLD", "STRUCTURAL_CHANGE_REVIEW_REQUIRED"))
+        self.assertIn(f"{self.RELEASE}/check-recipe-pins.sh", dict(self.trust_ok.release_files))
+        self.assertNotIn(VERIFIER, dict(self.trust_ok.release_files))  # an anchor of its own
+
+    def test_the_verifier_as_a_link_or_a_fifo_is_refused(self) -> None:
+        files = with_d46(self.files)
+        linked = self.repos.tree({k: v for k, v in files.items() if k != VERIFIER}, {VERIFIER: str(ROOT / VERIFIER)})
+        fifo = self.repos.tree({k: v for k, v in files.items() if k != VERIFIER})
+        os.mkfifo(fifo / VERIFIER)
+        for name, candidate in (("link", linked), ("fifo", fifo)):
+            with self.subTest(case=name):
+                findings = compare_candidate_tree(candidate, self.trust_ok)
+                self.assertEqual([(f.path, f.code, f.status) for f in findings],
+                                 [(VERIFIER, "TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED")])
+
+    def test_running_bytecode_must_be_the_compiled_trusted_source(self) -> None:
+        import importlib.util as iu
+        import py_compile
+        from pipeline.recipe_generator import renderer
+        with tempfile.TemporaryDirectory() as name:
+            pkg = Path(name)
+            (pkg / "mod.py").write_text("VALUE = 1\n")
+            cache = Path(iu.cache_from_source(str(pkg / "mod.py")))
+            py_compile.compile(str(pkg / "mod.py"), cfile=str(cache), doraise=True)
+            self.assertEqual(renderer._bytecode_divergence(pkg), [])
+            (pkg / "evil.py").write_text("VALUE = 2\n")  # a forged .pyc: other code under the name of mod
+            py_compile.compile(str(pkg / "evil.py"), cfile=str(cache), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+            (pkg / "evil.py").unlink()
+            self.assertEqual(renderer._bytecode_divergence(pkg), [f"pipeline/recipe_generator/__pycache__/{cache.name}"])
+            py_compile.compile(str(pkg / "mod.py"), cfile=str(cache), doraise=True)
+            (cache.parent / "notes.txt").write_text("x")
+            (cache.parent / "mod.cpython-11.pyc").write_bytes(b"other interpreter")  # never loaded here: skipped
+            self.assertEqual(renderer._bytecode_divergence(pkg), ["pipeline/recipe_generator/__pycache__/notes.txt"])
+
+    def test_an_extra_python_file_in_the_running_package_diverges(self) -> None:
+        from pipeline.recipe_generator import renderer
+        package = Path(renderer.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as name:
+            copy_dir = Path(name) / "recipe_generator"
+            shutil.copytree(package, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+            (copy_dir / "extra.py").write_text("")
+            (copy_dir / "__pycache__").mkdir()
+            (copy_dir / "__pycache__" / "notes.txt").write_text("x")
+            with mock.patch.object(renderer, "__file__", str(copy_dir / "renderer.py")):
+                self.assertEqual(renderer._running_code_divergence(self.trust_ok),
+                                 ["pipeline/recipe_generator/__pycache__/notes.txt", "pipeline/recipe_generator/extra.py"])
+
+    @requires_gnupg
+    def test_d41_binds_the_subject_by_the_exact_hash_of_the_candidate_bin_node(self) -> None:
+        doc = json.loads(self.files[ASSESSMENT])
+        other = copy.deepcopy(doc["subjects"][0])
+        other.update(node_sha256="0" * 64, version="24.22.2")
+
+        def scenario_with(subjects):
+            changed = {**doc, "subjects": subjects}
+            return self.scenario(with_d46({**self.files, ASSESSMENT: (json.dumps(changed, indent=2) + "\n").encode()}))
+
+        trust, definition, root = scenario_with(doc["subjects"] + [other])  # a subject of another version: fine
+        self.assertEqual(generate_recipe(definition, trust=trust, candidate_root=root).eligibility.gates["D41_EVIDENCE"],
+                         "PASS")
+        stated = [dict(s, version="24.22.3") for s in doc["subjects"]]
+        trust, definition, root = scenario_with(stated)
+        self.assertEqual(generate_recipe(definition, trust=trust, candidate_root=root).eligibility.gates["D41_EVIDENCE"],
+                         "PASS")
+        for name, subjects in (("wrong_version", [dict(s, version="24.22.2") for s in doc["subjects"]]),
+                               ("twice", doc["subjects"] + [copy.deepcopy(doc["subjects"][0])]),
+                               ("only_other", [other, doc["subjects"][1]])):
+            with self.subTest(case=name):
+                trust, definition, root = scenario_with(subjects)
+                result = generate_recipe(definition, trust=trust, candidate_root=root)
+                self.assertEqual(result.eligibility.reason_code, "D41_SUBJECT_MISMATCH")
+
+
+# The exact gate set of the v3 contract of an ELIGIBLE release (documented in §5.1 of
+# docs/engineering/gerador-deterministico-receitas.md); written out, never derived from the constants.
+V3_GATES_ELIGIBLE = {
+    "TRUST_ROOT": "DECLARED", "GENERATOR_CODE": "DECLARED", "CANDIDATE_TREE": "PASS", "ORIGIN_URLS": "PASS",
+    "ARCHITECTURES": "PASS", "DEPENDENCIES": "PASS", "SIGNATURE": "PASS", "CHECKSUMS": "PASS", "TEMPLATES": "PASS",
+    "PINS_CHECK": "PASS", "D41_EVIDENCE": "PASS", "D46_NON_REGRESSION": "PASS",
+    "ACQUISITION_PATH": "NOT_OBSERVED",
+    "BINARY_HASHES": "REQUIRED_DOWNSTREAM", "BUILD_FETCH": "REQUIRED_DOWNSTREAM", "D41_VERDICT": "REQUIRED_DOWNSTREAM",
+    "SCAN": "REQUIRED_DOWNSTREAM", "TRUST": "REQUIRED_DOWNSTREAM", "TRUST_BINDING": "REQUIRED_DOWNSTREAM",
+}
+
+
+class P3SingleReservationTests(TrustFixtureCase):
+    """PR B of the single P3 reservation of #255 (7178406469): the P3 of #291 on the generator."""
+
+    RELEASE = "pipeline/release/nodejs24"
+
+    @requires_gnupg
+    def test_the_v3_contract_carries_exactly_the_documented_gates(self) -> None:
+        contract = prepare_mechanical_pr_contract(self.def_ok, trust=self.trust_ok, candidate_root=self.ok_repo)
+        eligibility = contract["eligibility"]
+        self.assertEqual(eligibility["gates"], V3_GATES_ELIGIBLE)
+        self.assertEqual(eligibility["gates_verified"], {k: v == "PASS" for k, v in V3_GATES_ELIGIBLE.items()})
+        self.assertEqual(eligibility["downstream_gates_required"],
+                         sorted(k for k, v in V3_GATES_ELIGIBLE.items() if v == "REQUIRED_DOWNSTREAM"))
+        # A HOLD keeps the same names: only the states change.
+        held = prepare_mechanical_pr_contract(self.def_real, trust=self.trust_real, candidate_root=ROOT)
+        self.assertEqual(set(held["eligibility"]["gates"]), set(V3_GATES_ELIGIBLE))
+
+    @requires_gnupg
+    def test_in_hold_no_format_prints_a_recipe_a_lock_or_a_provenance_report(self) -> None:
+        result = self.evaluate(self.def_real, trust=self.trust_real, candidate_root=ROOT)
+        self.assertEqual(result.eligibility.status, "HOLD")
+        self.assertIsNotNone(result.release_lock)  # the HOLD comes after the lock was computed
+        for fmt in ("yaml", "lock-json", "provenance-json"):
+            with self.subTest(format=fmt):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(ROOT / "pipeline" / "recipe_generator" / "cli.py"),
+                     "--repo-root", str(ROOT), "--trust-git-dir", str(self.real_repo), "--trust-commit",
+                     self.real_commit, "--unit", "nodejs24", "--format", fmt],
+                    capture_output=True, text=True, timeout=120, check=False)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout), result.eligibility.to_dict())
+                for marker in ("lock_sha256", "provenance_sha256", "package:"):
+                    self.assertNotIn(marker, proc.stdout)
+
+    def test_the_execute_bit_of_the_release_scripts_is_compared(self) -> None:
+        modes = dict(self.trust_ok.release_modes)
+        self.assertEqual({p: modes[p] for p in (f"{self.RELEASE}/derive-binary-hash.sh", f"{self.RELEASE}/check-recipe-pins.sh",
+                                                 f"{self.RELEASE}/README.md", VERIFIER)},
+                         {f"{self.RELEASE}/derive-binary-hash.sh": True, f"{self.RELEASE}/check-recipe-pins.sh": True,
+                          f"{self.RELEASE}/README.md": False, VERIFIER: True})
+        files = with_d46(self.files)
+        self.assertEqual(compare_candidate_tree(self.repos.tree(files), self.trust_ok), [])
+        cases = {
+            "helper loses x": (f"{self.RELEASE}/derive-binary-hash.sh", 0o644, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD"),
+            "readme gains x": (f"{self.RELEASE}/README.md", 0o755, "STRUCTURAL_CHANGE_REVIEW_REQUIRED", "HOLD"),
+            "verifier loses x": (VERIFIER, 0o644, "TRUST_ANCHOR_CHANGED_BY_CANDIDATE", "REFUSED"),
+        }
+        for name, (path, mode, code, status) in cases.items():
+            with self.subTest(case=name):
+                candidate = self.repos.tree(files)
+                (candidate / path).chmod(mode)
+                findings = compare_candidate_tree(candidate, self.trust_ok)
+                self.assertEqual([(f.path, f.code, f.status, f.detail) for f in findings],
+                                 [(path, code, status, "execute bit changed by the candidate")])
+        # Another permission bit than the owner's execute bit is no change of what git records.
+        candidate = self.repos.tree(files)
+        (candidate / f"{self.RELEASE}/README.md").chmod(0o600)
+        self.assertEqual(compare_candidate_tree(candidate, self.trust_ok), [])
+
+    def test_extension_modules_and_sourceless_bytecode_in_the_running_package_diverge(self) -> None:
+        import importlib.machinery as machinery
+        from pipeline.recipe_generator import renderer
+        package = Path(renderer.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as name:
+            copy_dir = Path(name) / "recipe_generator"
+            shutil.copytree(package, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+            with mock.patch.object(renderer, "__file__", str(copy_dir / "renderer.py")):
+                self.assertEqual(renderer._running_code_divergence(self.trust_ok), [])
+                extension = "models" + machinery.EXTENSION_SUFFIXES[0]  # would be imported before models.py
+                (copy_dir / extension).write_bytes(b"\x7fELF")
+                (copy_dir / "zz.abi3.so").write_bytes(b"\x7fELF")
+                (copy_dir / "helper.pyc").write_bytes(b"sourceless bytecode")
+                (copy_dir / "templates" / "notes.txt").write_text("not loadable: not compared")
+                self.assertEqual(renderer._running_code_divergence(self.trust_ok), sorted(
+                    f"pipeline/recipe_generator/{n}" for n in (extension, "zz.abi3.so", "helper.pyc")))
 
 if __name__ == "__main__":
     unittest.main()

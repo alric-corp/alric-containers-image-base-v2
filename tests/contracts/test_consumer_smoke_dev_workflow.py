@@ -719,7 +719,7 @@ class SmokeDeclarationTests(unittest.TestCase):
 
     def test_each_python_smoke_runs_the_interpreter_and_the_version_of_its_own_unit(self):
         pythons = {folder: units for folder, units in self.found.items() if folder.startswith('python3-')}
-        self.assertEqual(sorted(pythons), ['python3-13', 'python3-14'])
+        self.assertEqual(sorted(pythons), ['python3-13', 'python3-14', 'python3-15'])
         for folder, units in pythons.items():
             minor = folder.split('-')[1]
             with self.subTest(folder=folder):

@@ -29,6 +29,7 @@ GRYPE = 'ghcr.io/anchore/grype@sha256:013e16ae96bd64108973e3e9fecec63f7ff276358d
 ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
 ELF_MACHINES = {'amd64': 62, 'arm64': 183}
 COVERAGE_LIMIT = 2 * 1024 * 1024
+MAX_SUBJECTS = 8  # the current version and a few candidates, per both architectures
 SOURCE_LIMIT = 512 * 1024
 INVENTORY_METADATA = {'node', 'modules', 'napi', 'cldr', 'unicode', 'tz'}
 PRIMARY_REPOS = {'nodejs/node', 'madler/zlib', 'openssl/openssl', 'CVEProject/cvelistV5'}
@@ -156,16 +157,24 @@ def load_coverage(path, source_revision=None):
             if fetch_coverage_source(source['url']) != body:
                 raise ValueError('fonte primária diverge dos bytes preservados')
         sources[key] = {**source, 'body': body, 'authenticated': body is not None}
-    if not isinstance(document['subjects'], list) or len(document['subjects']) != len(ARCHES):
-        raise ValueError('assessment exige um sujeito por arquitetura')
+    # A subject is the assessment of one exact executable. The assessment may carry the subjects of several
+    # versions (the evidence of a candidate version enters before its PINS does), at least one per architecture;
+    # the build and the approval use the one whose hash is the executable they measure, and none other.
+    if (not isinstance(document['subjects'], list) or len(document['subjects']) > MAX_SUBJECTS):
+        raise ValueError('assessment com sujeitos demais (no máximo ' + str(MAX_SUBJECTS) + ')')
     subjects = {}
     for subject in document['subjects']:
-        closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'})
+        closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'}
+               | ({'version'} if isinstance(subject, dict) and 'version' in subject else set()))
         arch = subject['architecture']
-        if arch not in ARCHES or arch in subjects or subject['elf_machine'] != ELF_MACHINES[arch]:
-            raise ValueError('arquitetura ELF da cobertura ausente/duplicada/divergente')
-        if not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
+        if not isinstance(arch, str) or arch not in ARCHES or subject['elf_machine'] != ELF_MACHINES[arch]:
+            raise ValueError('arquitetura ELF da cobertura ausente/divergente')
+        if not isinstance(subject['node_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', subject['node_sha256']):
             raise ValueError('hash do sujeito de cobertura inválido')
+        if 'version' in subject and (not isinstance(subject['version'], str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', subject['version'])):
+            raise ValueError('versão do sujeito de cobertura inválida')
+        if (arch, subject['node_sha256']) in subjects:
+            raise ValueError('sujeito de cobertura duplicado para a mesma arquitetura e o mesmo executável')
         inventory = subject['inventory']
         if (not isinstance(inventory, dict) or not 1 <= len(inventory) <= 64
                 or any(not isinstance(k, str) or not re.fullmatch('[a-z][a-z0-9_]{0,63}', k)
@@ -194,7 +203,9 @@ def load_coverage(path, source_revision=None):
                 raise ValueError('referência de lacuna de cobertura inválida')
         if names != inventory.keys():
             raise ValueError('conjunto avaliado difere do inventário')
-        subjects[arch] = subject
+        subjects[(arch, subject['node_sha256'])] = subject
+    if {arch for arch, _ in subjects} != set(ARCHES):
+        raise ValueError('assessment sem sujeito para alguma arquitetura')
     return {'document': document, 'sources': sources, 'subjects': subjects, 'raw': raw,
             'sha256': sha(raw), 'source_revision': source_revision}
 
@@ -301,9 +312,15 @@ def primary_version_proof(proof, component, sources):
                         'severity': 'UNKNOWN', 'source_ids': [proof['source_id']]}
 
 
-def coverage_subject(context, binary, arch, inventory, binding):
-    subject = context['subjects'][arch]
-    if sha(binary) != subject['node_sha256'] or inventory != subject['inventory']:
+def coverage_subject(context, binary, arch, inventory, binding, version=None):
+    subject = context['subjects'].get((arch, sha(binary)))
+    if subject is None:
+        raise ValueError('nenhum sujeito da cobertura tem o hash do executável medido')
+    # The label of the subject names the version its evidence was written for; when the caller gives the version
+    # it measured, a label that names another one is evidence of another release, whatever the hash says.
+    if version is not None and 'version' in subject and subject['version'] != version:
+        raise ValueError(f'o rótulo de versão do sujeito ({subject["version"]}) não é a versão medida ({version})')
+    if inventory != subject['inventory']:
         raise ValueError('sujeito/hash/inventário de cobertura diverge do executável medido')
     if binding.get('platform') != 'linux/' + arch or any(
             not re.fullmatch('sha256:[0-9a-f]{64}', binding.get(k, ''))
@@ -446,6 +463,39 @@ def pins(root):
             or any(len(r) != 3 or not re.fullmatch('[0-9a-f]{64}', r[2]) for r in binaries)):
         raise ValueError('pins de executável ausentes/duplicados/inválidos')
     return versions[0], {r[1]: r[2] for r in binaries}
+
+
+RECIPE_VERSION = re.compile(r'^  version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*(#.*)?$')
+
+
+def selected_release(recipe, release_root):
+    """The release folder the recipe names: ``v<version>`` of the ``version`` of the package of the recipe.
+
+    No version is written in this gate. A recipe with no (or no plain) version, a folder that does not exist (a new
+    version needs its folder first), a folder that is a link, or a PINS whose version is not the recipe's, is a failure
+    with the reason: the signature and the pins checked are always those of the version the recipe builds."""
+    versions = []
+    in_package = False
+    for line in Path(recipe).read_text(encoding='utf-8').splitlines():
+        if line.startswith('package:'):
+            in_package = True
+        elif line and not line[0].isspace() and not line.startswith('#'):
+            in_package = False
+        found = RECIPE_VERSION.match(line) if in_package else None
+        if found:
+            versions.append(found.group(1))
+    if len(versions) != 1:
+        raise ValueError('a receita não tem uma versão única no pacote')
+    version = versions[0]
+    selected = Path(release_root) / ('v' + version)
+    if selected.is_symlink():
+        raise ValueError(f'a pasta de release v{version} que a receita nomeia é um link')
+    if not selected.is_dir():
+        raise ValueError(f'a pasta de release v{version} que a receita nomeia não existe')
+    pinned, _ = pins(selected)
+    if pinned != version:
+        raise ValueError(f'a versão da receita ({version}) não é a dos PINS ({pinned})')
+    return selected, version
 
 
 def origin(root, out):
@@ -701,7 +751,7 @@ def scan_image(layout, member, release_root, out, database=None, require_ca=True
                     raise ValueError('inventário do processo vinculado ausente/inválido')
                 inventory = {k: v for k, v in measured.items() if k not in INVENTORY_METADATA}
                 row['inventory'] = inventory
-                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row)
+                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row, version=version)
             mount = ['-v', str(out.resolve()) + ':' + str(out.resolve())]
             run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
                  *mount, SYFT, 'scan', 'dir:' + str((dest / 'binary').resolve()),
@@ -763,10 +813,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     decision = {'result': 'INDETERMINATE', 'hardening': 'non-PIE; no fortify; corporate approval absent; R107 active'}
     try:
-        selected = RELEASE / 'v22.23.5'
+        recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
+        selected, _ = selected_release(recipe, RELEASE)
         origin(selected, out)
         if args.operation == 'build':
-            recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
             run(['bash', RELEASE / 'check-recipe-pins.sh', recipe, selected], out, 'recipe-pins')
             for arch in ARCHES.values():
                 run(['docker', 'run', '--privileged', '--rm', '-v', str(recipe.parent) + ':/work', '-w', '/work',

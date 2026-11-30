@@ -1,7 +1,7 @@
 """Static checks of the image build definitions in pipeline/frameworks/ (KI-21, #126).
 
 Nothing is built and no workflow runs here. Each definition is read line by line (no YAML), with the standard
-library only: the 18 expected definitions and no other; one include per definition, to a file that exists, the
+library only: the 24 expected definitions and no other; one include per definition, to a file that exists, the
 Java variants including distroless/java.yaml and the others distroless/runtime.yaml; busybox in every -dev variant
 and in no run variant; and the run and -dev variants of a unit listing the same language package when the run
 variant has one. No network, no AWS.
@@ -13,11 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / 'pipeline'
 FRAMEWORKS = PIPELINE / 'frameworks'
-# shortcut: lista literal dos 18 nomes; trocar por catalog_artifacts() quando o item do ponto 9 (#122) estiver integrado.
-UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs22', 'nodejs24', 'python3-13', 'python3-14')
+# lista literal, independente do catálogo do pacote: as 12 unidades da D11 (#211), 24 definições.
+UNITS = ('dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24', 'nodejs26', 'python3-13',
+         'python3-14', 'python3-15')
 IMAGES = tuple(name for unit in UNITS for name in (unit, f'{unit}-dev'))
 JAVA = frozenset({'java21', 'java25'})
-LANGUAGE = frozenset({'image-base-nodejs-22', 'nodejs-24', 'python-3.13', 'python-3.14'})
+LANGUAGE = frozenset({'image-base-nodejs-22', 'nodejs-24', 'nodejs-26', 'python-3.13', 'python-3.14', 'python-3.15'})
 _INCLUDE = re.compile(r'include: (\S+)')
 _ITEM = re.compile(r'- (\S+)')
 
@@ -54,7 +55,7 @@ def language(name):
 
 class DefinitionSetTests(unittest.TestCase):
     def test_the_18_definitions_and_no_other(self):
-        self.assertEqual(len(IMAGES), 18)
+        self.assertEqual(len(IMAGES), 24)   # the name of the test keeps the ID of the base
         self.assertEqual(sorted(path.name for path in FRAMEWORKS.iterdir()), sorted(f'{name}.yaml' for name in IMAGES))
 
 
@@ -89,10 +90,21 @@ class LanguagePackageTests(unittest.TestCase):
                 if language(unit):
                     self.assertEqual(language(f'{unit}-dev'), language(unit))
 
+    def test_the_packages_of_the_d11_definitions(self):
+        # D11 (#211): each definition is the one of its family with only the language package changed.
+        self.assertEqual({name: packages(name) for name in ('go1-27', 'go1-27-dev', 'nodejs26', 'nodejs26-dev',
+                                                             'python3-15', 'python3-15-dev')}, {
+            'go1-27': [], 'go1-27-dev': ['go-1.27', 'busybox'],
+            'nodejs26': ['nodejs-26'], 'nodejs26-dev': ['nodejs-26', 'npm', 'busybox'],
+            'python3-15': ['python-3.15'], 'python3-15-dev': ['python-3.15', 'py3.15-pip', 'busybox']})
+        for name in ('go1-27', 'go1-27-dev', 'nodejs26', 'nodejs26-dev', 'python3-15', 'python3-15-dev'):
+            with self.subTest(name=name):
+                self.assertEqual(includes(name), ['distroless/runtime.yaml'])
+
     def test_the_language_package_of_each_run_variant(self):
         # The rule above holds only if the reader finds the packages; these are the run variants that have one.
-        expected = {'nodejs22': ['image-base-nodejs-22'], 'nodejs24': ['nodejs-24'], 'python3-13': ['python-3.13'],
-                    'python3-14': ['python-3.14']}
+        expected = {'nodejs22': ['image-base-nodejs-22'], 'nodejs24': ['nodejs-24'], 'nodejs26': ['nodejs-26'],
+                    'python3-13': ['python-3.13'], 'python3-14': ['python-3.14'], 'python3-15': ['python-3.15']}
         for unit in UNITS:
             with self.subTest(unit=unit):
                 self.assertEqual(language(unit), expected.get(unit, []))

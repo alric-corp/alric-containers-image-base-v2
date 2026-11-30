@@ -25,6 +25,10 @@ module.image_base_repository["go1-26"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["go1-26"].aws_ecr_repository.this
 module.image_base_repository["go1-26-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["go1-26-dev"].aws_ecr_repository.this
+module.image_base_repository["go1-27"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27"].aws_ecr_repository.this
+module.image_base_repository["go1-27-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27-dev"].aws_ecr_repository.this
 module.image_base_repository["java21"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["java21"].aws_ecr_repository.this
 module.image_base_repository["java21-dev"].aws_ecr_lifecycle_policy.this
@@ -41,6 +45,10 @@ module.image_base_repository["nodejs24"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["nodejs24"].aws_ecr_repository.this
 module.image_base_repository["nodejs24-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["nodejs24-dev"].aws_ecr_repository.this
+module.image_base_repository["nodejs26"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26"].aws_ecr_repository.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_repository.this
 module.image_base_repository["python3-13"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-13"].aws_ecr_repository.this
 module.image_base_repository["python3-13-dev"].aws_ecr_lifecycle_policy.this
@@ -49,6 +57,10 @@ module.image_base_repository["python3-14"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-14"].aws_ecr_repository.this
 module.image_base_repository["python3-14-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-14-dev"].aws_ecr_repository.this
+module.image_base_repository["python3-15"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15"].aws_ecr_repository.this
+module.image_base_repository["python3-15-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15-dev"].aws_ecr_repository.this
 module.records_bucket.aws_s3_bucket.this
 module.records_bucket.aws_s3_bucket_ownership_controls.this
 module.records_bucket.aws_s3_bucket_policy.this
