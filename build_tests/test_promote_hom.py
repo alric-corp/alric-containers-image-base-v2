@@ -589,6 +589,45 @@ class ComposedPromotionTests(unittest.TestCase):
     def test_recovery_resumes_same_intent_after_stable_write(self):
         self.check_recovery_retry('after')
 
+    def test_expired_window_refuses_intent_and_guards_each_stable_write(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import RetentionLedger
+        (target, original_op), _ = self.promote_series(2)
+        endpoint = self.endpoints[1]
+        op = Operation(OperationId.parse('op-recover-r700-a1'), HOM, target.ref, target.units, 'offline')
+        store = RetentionLedger(endpoint.transport)
+        before = store.load().sequence
+        open_window = True
+        def close_window(*_):
+            nonlocal open_window
+            open_window = False
+        args = dict(writer=endpoint, reader=endpoint, operation=op, release=target, original_op=original_op,
+                    clock=self.opts['clock'], foundation=self.opts['foundation'], execution='r700-a1',
+                    authorize=lambda *_: open_window)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(endpoint, 'gates', side_effect=close_window):
+                with self.assertRaisesRegex(PromotionHold, 'authorization changed'):
+                    self.runtime.recover(**args, root=Path(folder) / 'expired-in-gates')
+            self.assertEqual(store.load().sequence, before)
+            open_window = True
+            write_stable = endpoint.view.registry.write_stable
+            def write_first(*params):
+                write_stable(*params)
+                close_window()
+            with patch.object(endpoint.view.registry, 'write_stable', side_effect=write_first) as write:
+                with self.assertRaisesRegex(RuntimeError, 'reconcile the destination'):
+                    self.runtime.recover(**args, root=Path(folder) / 'expired-between-members')
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(store.load().pending(), {str(op.op_id)})
+            self.assertIsNone(endpoint.view.receipts.read(HOM, target.units[0], op.op_id))
+            open_window = True
+            args['execution'] = 'r700-a2'
+            receipts = self.runtime.recover(**args, root=Path(folder) / 'new-window',
+                                            terminated=lambda previous: previous == 'r700-a1')
+            self.assertEqual(tuple(receipt.op_id for receipt in receipts), (op.op_id,))
+            self.assertFalse(store.load().pending())
+
     def test_failed_recovery_reconciles_unchanged_destination_preserving_original_target(self):
         from distroless_factory.lifecycle import rules
         from distroless_factory.lifecycle.identity import OperationId
