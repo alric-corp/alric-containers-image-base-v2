@@ -155,23 +155,26 @@ jobs:
           # This job has no AWS and no token; the CLI is here only to answer what the members of
           # the unit are, before anything is built.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel"
-          python3 -m venv "$base/buildenv"
+          python3 -I -m venv "$base/buildenv"
           # P2-02 (KI-21 J2 debt; Owner D3): the build tooling comes only from the versioned,
           # hash-locked file (the same contract as promote-dev), in this job too.
-          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/buildenv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
-          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
+          "$base/buildenv/bin/python" -I -m pip check || fail "pip check found an incomplete build tooling closure"
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
-            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            "$base/buildenv/bin/python" -I -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
             || fail "the pinned wheel build failed (CL-17 §4.1)"
           wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
           [ -f "$wheel" ] || fail "no wheel was produced"
-          python3 -m venv "$base/venv"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$base/venv"
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
 
@@ -554,15 +557,18 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           # The publish uses the signed ECR API through boto3; the direct pins are the [aws] pins of
           # pyproject.toml. No registry client, no token on disk (L-20 care, #25).
           # P2-02 (KI-21 J2 debt; Owner D3): this job has id-token: write, so the SDK and its whole
           # closure come only from the versioned, hash-locked file: exact versions, sha256 per
           # file, wheels only, no resolution; pip check proves the closure is complete.
-          python3 -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt"
-          python3 -m pip check
+          python3 -I -m pip check
 
       # KI-21 J2 debt (#94): the layouts are extracted into pipeline/ only after the install has
       # read pipeline/requirements/aws-sdk.txt from the checkout, so the artifact cannot replace
@@ -597,7 +603,7 @@ jobs:
           [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]] || { echo "::error::FACTORY_V2_DEV_ACCOUNT is not 12 digits"; exit 1; }
           echo "::add-mask::$ACCOUNT"
           identity="$(aws sts get-caller-identity --output json)"
-          observed="$(printf '%s' "$identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Account"])')"
+          observed="$(printf '%s' "$identity" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Account"])')"
           [ "$observed" = "$ACCOUNT" ] || { echo "::error::the assumed account is not FACTORY_V2_DEV_ACCOUNT"; exit 1; }
           echo "REGISTRY_ID=$ACCOUNT" >> "$GITHUB_ENV"
 
