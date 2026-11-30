@@ -132,7 +132,7 @@
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
     {"id": "s3_records_preflight_read", "env": "DEV", "read_only": true, "consumed_by": "#237", "status": "DEV INCOMPLETO: a leitura de retencao (API GetBucketLifecycleConfiguration) exige a acao IAM s3:GetLifecycleConfiguration, que a role nao concede (lacuna G-6); sem ela o preflight da #237 devolve HOLD; linha unica (dono #234)", "workflows": [],
      "not_granted": ["s3:GetLifecycleConfiguration@P-1"],
-     "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"]}},
+     "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket"]}},
     {"id": "retry_remediate", "env": "DEV", "read_only": false, "carried_by": ["promote-dev.yml"], "status": "sem workflow proprio: so o --resume roda no promote-dev; a CLI reconcile --mode repair nao tem workflow e roda os gates de destino (GetBucketPolicy); escrita igual a de promote_dev", "workflows": [],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-3": ["s3:PutObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"]}},
     {"id": "conformance_tests", "env": "DEV", "read_only": false, "status": "DEV; so por workflow_dispatch do owner", "workflows": ["ki08-s3-conformance.yml", "ki10-ecr-conformance.yml", "ki11-ecr-model-conformance.yml"],

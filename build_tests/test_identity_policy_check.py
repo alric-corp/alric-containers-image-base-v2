@@ -180,7 +180,7 @@ class FunctionMutants(unittest.TestCase):
 
     def test_write_action_in_a_read_class_of_the_s3_records_read_line(self):
         matrix = mutant()
-        function(matrix, 's3_records_preflight_read')['needs']['P-2'].append('s3:PutObject')
+        function(matrix, 's3_records_preflight_read')['needs']['P-2'] = ['s3:PutObject']
         self.assertTrue(any(item.startswith('V-9') and 'requires write' in item for item in ipc.verify(matrix, MATRIX)))
 
     def test_s3_records_read_line_not_read_only_or_not_consumed_by_237(self):
@@ -724,6 +724,19 @@ class WorkflowMutants(unittest.TestCase):
 
 class S3RecordsNotGranted(unittest.TestCase):
     """P2-1 of the review D: the lifecycle read the #237 preflight needs is a declared gap."""
+
+    def test_the_reader_and_publish_cover_only_the_bucket_reads_of_the_preflight(self):
+        script = ROOT / 'pipeline' / 'scripts' / 's3_records_preflight.py'
+        spec = importlib.util.spec_from_file_location('s3_preflight_for_identity', script)
+        preflight = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preflight)
+
+        line = function(MATRIX, 's3_records_preflight_read')
+        unavailable = 's3:GetLifecycleConfiguration'
+        self.assertEqual(line['not_granted'], [unavailable + '@P-1'])
+        granted = sorted(set(preflight.READ_ACTIONS.values()) - {unavailable})
+        self.assertEqual(line['needs'], {'P-1': granted})
+        self.assertEqual(function(MATRIX, 'build_publish')['needs']['P-1'], granted)
 
     def test_the_lifecycle_read_is_declared_as_a_gap_and_not_granted(self):
         line = function(MATRIX, 's3_records_preflight_read')
