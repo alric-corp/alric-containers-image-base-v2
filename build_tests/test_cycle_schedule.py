@@ -86,7 +86,7 @@ def real_reader():
         document['pairs'] = [pair for pair in document['pairs'] if not (pair['unit'] in EVIDENCE_UNITS and pair['code'] == 'BASELINE_EXPIRED')]
         known = {(pair['unit'], pair['code']) for pair in document['pairs']}
         for unit in EVIDENCE_UNITS:
-            if (unit, 'NO_BASELINE') not in known:
+            if unit != 'python3-13' and (unit, 'NO_BASELINE') not in known:
                 document['pairs'].append({'unit': unit, 'code': 'NO_BASELINE', 'reason': 'a unit whose baseline evidence this reader hides'})
         document['pairs'].sort(key=lambda pair: (pair['unit'], pair['code']))
         return json.dumps(document, indent=2).encode('utf-8')
@@ -128,7 +128,7 @@ NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if un
 # The units the repository baselines by evidence (pipeline/cycle-baselines.json): their NO_BASELINE pair left the table in the same change. The tests
 # above (REAL_STATE, REAL_PAIRS) are the evaluator with the evidence file empty (``real_reader``), the table as it was before: what the repository
 # carries now is told by RepositoryBaselineTests.
-EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-14')
+EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-13', 'python3-14')
 # The table of the repository: the NO_BASELINE pairs of the units with no evidence, and for each unit with evidence the standing pair of the day its
 # entry expires (BASELINE_EXPIRED), so that the expiry is a green structural block and never the red STRUCTURAL_PAIR_UNKNOWN.
 REPOSITORY_PAIRS = tuple(sorted([pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS] +
@@ -2839,7 +2839,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = '696b61720f26f9939ecf3c444b8f16e232c4e3d099027f8a6406b0f932fe8b45'
+    HASH = '9e8bfe1ce660475c416da1f728f0c33dc9674fc6b67b7ed87c69da737f43fc44'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -2855,7 +2855,7 @@ class StructuralTableTests(unittest.TestCase):
         self.assertFalse(schedule.STRUCTURAL_PATH.startswith('policies/'))        # policies/ is a closed snapshot
         real = {(unit, code) for unit, state, code in REAL_DECISION['units'] if state == 'HOLD'}
         self.assertEqual(real | {(unit, 'NO_BASELINE') for unit in FUTURE_UNITS}, set(REAL_PAIRS))   # these HOLDs and the units of the future, no others
-        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS})    # the units baselined by evidence are not NO_BASELINE
+        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS if unit != 'python3-13'})    # the units baselined by evidence are not NO_BASELINE
         self.assertEqual(pairs - set(REAL_PAIRS), {(unit, 'BASELINE_EXPIRED') for unit in EVIDENCE_UNITS})  # they carry the standing pair of their expiry
         self.assertTrue(set(pair[1] for pair in pairs) <= set(schedule.STRUCTURAL_CODES))
 
@@ -4532,17 +4532,17 @@ REAL_DIR = Path(__file__).resolve().parent / 'baseline_real'
 
 
 class RepositoryBaselineTests(unittest.TestCase):
-    """What the repository carries in pipeline/cycle-baselines.json: six real entries (the three promoted by the proofs and the three of the chain of
-    11/11), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
+    """What the repository carries in pipeline/cycle-baselines.json: seven real entries (including the COMPLETE Python 3.13 release), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
     table (the other tests read the file empty, ``real_reader``)."""
 
     RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456),
-                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-14': ('r43079769916-a1', 43079769916)}
+                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-13': ('r45294038230-a1', 45294038230), 'python3-14': ('r43079769916-a1', 43079769916)}
     SBOMS = {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
              'go1-25': '41878c2442574d9bdadbe8884a0be4ed3211d44f27461d9048b61d7547bc19bd',
              'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
              'java21': 'f1d4e65a311a4e91fbc5f8f5af09859ba2cef1a5e9094003bff3d8cef92256a8',
              'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58',
+             'python3-13': '8bfa42c8307d892d4dd7a693e80e86cdb86709ffd28eb4c405b2a7324e5e75b7',
              'python3-14': '33bc33ba9f1c6304242e793d137350e3b8419565d9c635e693a2e70648e2496b'}          # the digests the listings gave
 
     def entries(self):
@@ -4562,7 +4562,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
         return Index(built=None if now is None else now - 3600)
 
-    def test_the_file_has_exactly_the_six_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
+    def test_the_file_has_exactly_the_seven_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
         loaded = self.entries()
         self.assertEqual((list(loaded['entries']), loaded['max_age_days']), (list(EVIDENCE_UNITS), 80))
         self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()}, self.RELEASES)
@@ -4619,7 +4619,7 @@ class RepositoryBaselineTests(unittest.TestCase):
             entry = loaded['entries'][unit]
             with self.subTest(unit):
                 now = entry['completed'] + 3600
-                ev = evaluation(Sim(), (unit,), local=local, source=self.index_source(entry, now), now=now)
+                ev = evaluation(Sim().only(), (unit,), local=local, source=self.index_source(entry, now), now=now)
                 ev.catalog = list(CATALOG)
                 ev._origins({}, [])
                 row = ev.decide(unit)
@@ -4663,6 +4663,25 @@ class RepositoryBaselineTests(unittest.TestCase):
                 row = ev.decide(unit)
                 self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'), row)
                 self.assertEqual(row['baseline']['source'], 'EVIDENCE')
+
+    def test_real_python_complete_accepts_only_its_own_preserved_release_and_an_expired_entry_is_held(self):
+        unit = 'python3-13'
+        entry = self.entries()['entries'][unit]
+        now = entry['completed'] + 3600
+        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        for attempt, expected in ((1, 'NO_CHANGE'), (2, 'NECESSITY_BASELINE_NOT_READ')):
+            sim = Sim()
+            build = sim.records[45295882505]['stages'][0]
+            build['attempt'] = attempt
+            sim.artifacts[entry['build_run']] = [{'id': 14874888842, 'name': f'sbom-and-build-inputs-{attempt}',
+                                                  'expired': True, 'digest': 'sha256:' + entry['sbom']['sha256']}]
+            row = evaluate(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)['units'][0]
+            self.assertEqual(row['code'], expected, row)
+            if attempt == 1:
+                self.assertEqual((row['baseline']['run_id'], row['necessity']['baseline_sbom']['release']),
+                                 (45295882505, 'r45294038230-a1'))
+        expired = self.run_at(unit, 81)['units']
+        self.assertEqual(next(row for row in expired if row['unit'] == unit)['code'], 'BASELINE_EXPIRED')
 
     def retained_build(self, unit, *, missing=False, digest=None, created='2026-11-11T12:00:00Z', change=None, now=None):
         entry = self.entries()['entries'][unit]
@@ -4719,7 +4738,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return json.dumps(document, indent=2).encode()
             return data
         now = entry['completed'] + days * 86400 + 3600
-        return evaluation(Sim(), (unit,) + tuple(others), local=(read, schedule.facts._lister(ROOT)), source=self.index_source(entry, now), now=now).run()
+        return evaluation(Sim().only(), (unit,) + tuple(others), local=(read, schedule.facts._lister(ROOT)), source=self.index_source(entry, now), now=now).run()
 
     def test_the_day_81_the_entry_is_a_green_structural_block_and_the_other_units_are_not_touched(self):
         """The review of #299 (P3-2): on the day 81 the BASELINE_EXPIRED of an entry was the red STRUCTURAL_PAIR_UNKNOWN (no pair in the table) and the
@@ -4773,7 +4792,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         now = entry['completed'] + days * 86400 + 3600
         out, err = io.StringIO(), io.StringIO()
         local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
-        sim = Sim()
+        sim = Sim().only()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
             arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=unit)
@@ -4812,8 +4831,10 @@ class RepositoryBaselineTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
         sim = Sim()
+        previous = {row['id'] for row in sim.cycle}
         if prepare is not None:
             prepare(sim, now)
+        sim.cycle = [row for row in sim.cycle if row['id'] not in previous]
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
             arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=units)
