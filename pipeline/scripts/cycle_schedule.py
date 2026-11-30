@@ -1698,7 +1698,7 @@ class Evaluation:
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
         decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
             and not getattr(self.reader, 'exceeded', False)
-        record['verdict'] = self._verdict(record['units'], holds, table, decided)
+        record['verdict'] = self._verdict(record['units'], holds, table, decided, record['baselines'])
         return record
 
     def _expired(self, record, holds):
@@ -1792,7 +1792,7 @@ class Evaluation:
         record['units'] = units
 
     @staticmethod
-    def _verdict(units, holds, table=None, decided=True):
+    def _verdict(units, holds, table=None, decided=True, baselines=None):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
         * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
@@ -1825,12 +1825,14 @@ class Evaluation:
             else:   # a structural code for a unit the table does not know: nobody has seen this pair yet
                 indeterminate.append({'unit': hold['unit'], 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': hold['code']})
         names = {unit['unit']: unit for unit in units}
+        evidence = (baselines or {}).get('units') or {}      # the entries of the evidence file the evaluation read, whatever the unit did with them
         cleared, not_evaluated = [], []
         for unit, code in sorted(table or ()):
             if unit not in names:
                 not_evaluated.append({'unit': unit, 'code': code})
-            elif code == 'BASELINE_EXPIRED' and (names[unit].get('baseline') or {}).get('source') == 'EVIDENCE':
-                continue      # the standing pair of a unit baselined by evidence: armed for the day the entry expires, not stale
+            elif code == 'BASELINE_EXPIRED' and (unit in evidence or (names[unit].get('baseline') or {}).get('source') == 'EVIDENCE'):
+                continue      # the standing pair of a unit that has an entry of the evidence file: armed for the day the entry expires, whatever
+                              # state the unit is in today (in flight, decided by a record, expired): not stale, and never cleared
             elif decided and (names[unit]['decision'] != 'HOLD' or (names[unit]['code'] in STRUCTURAL_CODES and names[unit]['code'] != code)):
                 # the unit went past the block, or is blocked by another structural block (its next, real one): informed, not an
                 # error; the pair of the block it is in now has its own line in the table (or is the red STRUCTURAL_PAIR_UNKNOWN)
@@ -1847,14 +1849,27 @@ class Evaluation:
             decision = 'STRUCTURAL_ONLY'
         else:
             decision = 'NO_CHANGE'
-        # an entry of the baseline evidence that expired: the unit is undecided until it is renewed, and the log says it in every run
-        expired = [{'unit': unit['unit'], 'release': unit['data'].get('release'), 'baseline_age_days': unit['data'].get('baseline_age_days'),
-                    'max_age_days': unit['data'].get('max_age_days')}
-                   for unit in units if unit['decision'] == 'HOLD' and unit['code'] == 'BASELINE_EXPIRED'
-                   and unit.get('data', {}).get('source') == 'EVIDENCE']
-        aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days'],
-                  **({'source': 'EVIDENCE', 'expires_in_days': unit['baseline_expires_in_days']} if 'baseline_expires_in_days' in unit else {})}
-                 for unit in units if unit.get('baseline_aging')]
+        # an entry of the baseline evidence that expired: the unit is undecided until it is renewed, and the log says it in every run. The age of the
+        # entry is not the decision about the cycle: a unit with a cycle in flight, an open HOLD, or another HOLD of the evaluation has an entry that
+        # is just as old, so the entry the evaluation read (``baselines``) is listed for every unit evaluated, except the one a readable record decided
+        limit = (baselines or {}).get('effective_max_age_days')
+        expired, aging = [], []
+        for unit in units:
+            entry = evidence.get(unit['unit'])
+            decided_by_record = bool(unit.get('baseline')) and unit['baseline'].get('source') != 'EVIDENCE'
+            if unit['decision'] == 'HOLD' and unit['code'] == 'BASELINE_EXPIRED' and unit.get('data', {}).get('source') == 'EVIDENCE':
+                expired.append({'unit': unit['unit'], 'release': unit['data'].get('release'), 'baseline_age_days': unit['data'].get('baseline_age_days'),
+                                'max_age_days': unit['data'].get('max_age_days')})
+            elif unit.get('baseline_aging') and 'baseline_expires_in_days' in unit:
+                aging.append({'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days'], 'source': 'EVIDENCE',
+                              'expires_in_days': unit['baseline_expires_in_days']})
+            elif unit.get('baseline_aging'):
+                aging.append({'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']})
+            elif entry is not None and entry.get('state') in ('EXPIRED', 'USED', 'VALID') and not decided_by_record and isinstance(limit, int):
+                if entry['state'] == 'EXPIRED':
+                    expired.append({'unit': unit['unit'], 'release': entry.get('release'), 'baseline_age_days': entry.get('age_days'), 'max_age_days': limit})
+                elif limit - entry['age_days'] <= EVIDENCE_WARNING_DAYS:
+                    aging.append({'unit': unit['unit'], 'baseline_age_days': entry['age_days'], 'source': 'EVIDENCE', 'expires_in_days': limit - entry['age_days']})
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
                 'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
                 'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,

@@ -4784,6 +4784,51 @@ class RepositoryBaselineTests(unittest.TestCase):
                             self.assertIn('::warning::baseline evidence', out)
                         self.assertEqual(record['verdict']['decision'], 'HOLD')
 
+    def test_a_unit_whose_cycle_is_in_flight_keeps_the_expiry_of_its_entry_and_its_standing_pair(self):
+        """The first review of the corrective of #300 (P2): the evidence of a unit with a cycle in flight was never read, so its expiry left the
+        verdict and the log said the standing pair was stale and could be removed: the next evaluation that needed the entry would be the red
+        STRUCTURAL_PAIR_UNKNOWN. The age of the entry is not the decision about the cycle."""
+        def running(sim, now, unit=None):
+            sim.add_run(45299999999, unit, HEAD, status='in_progress', conclusion=None, created=now - 300)
+        for unit in EVIDENCE_UNITS:
+            for days in (60, 70, 75, 80, 81, 82, 120):
+                with self.subTest(unit=unit, days=days):
+                    code, out, err, record = self.cli_at(unit, days, lambda sim, now, unit=unit: running(sim, now, unit))
+                    row = unit_of(record, unit)
+                    self.assertEqual((code, row['decision'], row['code']), (0, 'DEFERRED', 'CYCLE_IN_FLIGHT'))      # the decision about the cycle is kept
+                    self.assertEqual(record['baselines']['units'][unit]['state'], 'EXPIRED' if days > 80 else 'VALID')
+                    verdict = record['verdict']
+                    self.assertEqual(verdict['structural_cleared'], [])                                              # the pair is armed, never stale
+                    self.assertNotIn('cleared', out)
+                    self.assertNotIn('remove the pair', out)
+                    if days > 80:
+                        self.assertEqual(verdict['baselines_expired'],
+                                         [{'unit': unit, 'release': self.RELEASES[unit][0], 'baseline_age_days': days, 'max_age_days': 80}])
+                        self.assertIn(f'::warning::baseline evidence EXPIRED', out)
+                        self.assertIn(f'{unit} {days}d (limit 80d)', out)
+                    else:
+                        self.assertEqual(verdict['baselines_expired'], [])
+                    if 70 <= days <= 80:
+                        self.assertEqual(verdict['baselines_aging'], [{'unit': unit, 'baseline_age_days': days, 'source': 'EVIDENCE', 'expires_in_days': 80 - days}])
+                        self.assertIn(f'{unit} {days}d, {80 - days}d left', out)
+                    else:
+                        self.assertEqual(verdict['baselines_aging'], [])
+
+    def test_the_entry_of_a_unit_decided_by_a_readable_record_is_not_listed_and_its_pair_is_still_armed(self):
+        """A readable COMPLETE record wins over the evidence: the entry is not what decided the unit, so its age is not said. The standing pair is still
+        needed (the record expires too), so it is never reported as stale."""
+        baselines = {'state': 'OK', 'effective_max_age_days': 80, 'units': {'a': {'state': 'EXPIRED', 'release': 'r1-a1', 'age_days': 90},
+                                                                            'b': {'state': 'EXPIRED', 'release': 'r2-a1', 'age_days': 90}}}
+        record_baseline = {'run_id': 7, 'window': 'w', 'build_sha': OLD, 'basis': {}}
+        units = [{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'baseline': record_baseline},
+                 {'unit': 'b', 'decision': 'DEFERRED', 'code': 'CYCLE_IN_FLIGHT', 'data': {'run': 1}}]
+        table = frozenset({('a', 'BASELINE_EXPIRED'), ('b', 'BASELINE_EXPIRED')})
+        verdict = schedule.Evaluation._verdict(units, [], table, True, baselines)
+        self.assertEqual(verdict['baselines_expired'], [{'unit': 'b', 'release': 'r2-a1', 'baseline_age_days': 90, 'max_age_days': 80}])
+        self.assertEqual(verdict['structural_cleared'], [])
+        without = schedule.Evaluation._verdict(units, [], table, True, {'state': 'NOT_READ'})       # no entry read: nothing to arm, as before
+        self.assertEqual((without['baselines_expired'], [item['unit'] for item in without['structural_cleared']]), ([], ['a', 'b']))
+
 
 def necessity_url(which):
     return {'microsoft': 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json',
