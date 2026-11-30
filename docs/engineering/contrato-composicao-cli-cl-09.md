@@ -978,6 +978,8 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 
 **Emenda de 2026-11-22 (D51, D54 e D57; #233, Parte B).** A tabela nomeia só o DEV porque só o DEV tem execução real. Para o HOM, esta emenda acrescenta só a aprovação por política (§10.7; CL-12 recorte DEV §3.2). Ela é ato da pipeline e não depende de registro de janela escrito pelo owner: a D51 tirou a aprovação humana do ciclo normal dos dois ambientes. O registro de janela, o atestado e o GO/NO_GO da promoção HOM são do contrato dela (#42); nada deles é definido aqui.
 
+**Janela do ciclo DEV governado (#239, D52 §4).** O orquestrador `cycle-dev.yml` deriva a janela de promoção `dev-v2-cycle-r<run>` do seu próprio run. Uma nova tentativa do mesmo run conserva a janela e gera `op-cycle-r<run>-a<tentativa>`. Na retomada comprovada de outro run, o executor recupera a janela do ciclo de origem. A janela de 24 horas que o avaliador usa para deduplicar decisões tem finalidade própria. O executor calcula `config_sha256` com o template de `dev.toml` da promoção e os valores da janela. O job de promoção renderiza o arquivo e confere seu hash antes de prosseguir. Essa igualdade comprova a integridade da configuração. A política de aprovação DEV e os GO/NO_GO autorizam a promoção.
+
 ### 10.2 Invocação única
 
 - Em cada instante, no máximo **uma** invocação da CLI contra o destino. Nenhuma outra invocação, de nenhum comando, roda em paralelo com uma escrita.
@@ -986,7 +988,7 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 
 ### 10.3 GO/NO_GO, antes da primeira escrita da janela
 
-1. O registro da janela existe e está completo (§10.1).
+1. O registro da janela existe e está completo (§10.1). Na promoção DEV governada, valem a aprovação registrada da release, os inputs pinados, o guarda de identidade do emissor e os GO/NO_GO do §10.6. Antes de iniciar a cadeia, o executor autentica a decisão do avaliador pelo SHA, run, tentativa, ID e SHA-256 do ZIP. Confere a unidade selecionada, a intenção de despacho e o recibo que identifica seu próprio run. Divergência impede o início dos estágios.
 2. O preflight automático do bucket de registros (emenda de 2026-11-24, #237, abaixo) devolveu `PASS`, entre eles com o versionamento habilitado há pelo menos 15 minutos (pesquisa infra `S3-06`, `SRV-01`).
 3. `reconcile --mode inspect` termina com 0, ou as operações pendentes estão listadas no registro.
 4. `plan` com o `op_id` do `promote`: saída 0, `plan.status` `EXECUTABLE`, vencedor igual à release do registro, `preflight.result` `MATCH`, `gates.passed` `true`, e `config_sha256` e `provenance.policies` iguais aos do registro.
@@ -1026,6 +1028,10 @@ Nada, por este contrato. A CL-09 define o registro e o GO/NO_GO de uma execuçã
 **Autor do ato (regra dura).** O atestado é um **ato automatizado da pipeline**, nunca uma assinatura pessoal do owner. O documento traz um bloco `issuer` com `actor_type = "pipeline"` e `automated = true`, e **não** carrega campo de assinatura humana (`signature`). Um leitor distingue o atestado automático de DEV de um registro de janela assinado à mão (v1..v6) por `record == "operation-attestation"` e pelo `issuer.actor_type`, sem adivinhação. O gerador recusa (saída 1) qualquer documento que não seja emitido pela pipeline ou que traga uma assinatura humana.
 
 **Autenticação do documento (regra de leitura).** Os campos de identidade vêm das **variáveis do runner do GitHub** do run (`GITHUB_REPOSITORY`, `GITHUB_REF`, `GITHUB_WORKFLOW_REF`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `GITHUB_ACTOR`), **não** dos claims do token OIDC: o gerador **nunca lê o token** e o JSON **não é assinado**. O documento, por si, **não se autentica**: bytes idênticos podem ser produzidos à mão. A regra de leitura é: o atestado só vale como **artefato do run** cujos metadados no GitHub (`path`, `head_branch`, `head_sha`, `event`, `repository`) batem com o emissor autorizado. Não há assinatura criptográfica nem persistência S3 — não as prometa.
+
+**Origem do acionamento pelo orquestrador (#239).** Na cadeia governada, a origem “orquestrador” é demonstrada pelo `cycle-record.json` do run de `cycle-dev.yml`. O campo `schedule_decision` vincula o ciclo à intenção e à decisão de `cycle-schedule.yml`. O emissor de `operation-attestation` continua sendo `.github/workflows/promote-dev.yml` na `refs/heads/develop` do repositório autorizado. O passo inicial verifica `GITHUB_WORKFLOW_REF` e o fechamento confere o emissor novamente.
+
+Para verificar um ciclo concluído, o leitor localiza o run e a tentativa de promoção em `dev_result.stages.promote`, autentica o atestado desse run e confere a release, a janela e `config_sha256`. A operação da promoção usa `op-promote-r<run>-a<tentativa>` do próprio estágio. A origem da release é `dev_result.source_sha`, o SHA do build também registrado em `continuity.build_sha`. A leitura independente liga esse SHA, a release, a operação e os digests observados em `stable`. Havendo avanço linear de `develop` somente por caminhos admitidos como inertes, o SHA de execução de um estágio posterior pode diferir do SHA de origem da release. A identidade do atestado continua sendo a do run de promoção.
 
 **Conteúdo mínimo.** O atestado (`record = "operation-attestation"`, `schema_version = 1`) contém, no mínimo:
 - **identidade da execução** (`identity`), das variáveis do runner: `repository`, `ref`, `workflow`, `run_id`, `run_attempt`, `actor` e o `sha` do código;

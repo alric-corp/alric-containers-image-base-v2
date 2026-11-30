@@ -3974,5 +3974,613 @@ class FinopsCommandTests(unittest.TestCase):
         self.assertEqual(github.dispatches, [])
 
 
+class GovernedManualResumeTests(ResumeCase):
+    def cli_resume(self, github):
+        return CommandTests().invoke(github, env=environment(run_id=self.RESUME_RUN), extra=['--from-run', RUN_ID])
+
+    def test_from_run_cannot_restart_an_initial_governed_refusal_with_zero_stages_as_a_legacy_manual_cycle(self):
+        github, original = self.first(register=False)
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        original.update(outcome='HOLD', stages=[], hold={'stage': 'schedule', 'code': 'GOVERNED_ADMISSION_REFUSED',
+                                                        'cause': 'GOVERNED_PREFLIGHT_FOUNDATION', 'decision': token, 'dispatches': 0})
+        add_cycle_run(github, original)
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        before = len(github.dispatches)
+        status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code'], record['stages']), (3, 'GOVERNED_RESUME_NOT_ADMITTED', []), err)
+        self.assertEqual(record['governed_origin']['decision'], token)
+        self.assertEqual(len(github.dispatches), before)
+
+    def test_a_historical_resume_rebuilds_dev_result_from_existing_runs_and_zips_with_no_new_post(self):
+        from unittest.mock import patch
+        github, complete = GovernedRecoveryTests().run_failure('no failure', 'failure')
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        service, key = runner.ScheduledDispatch.from_token(token, SHA, github, github, time.time)
+        old = int(time.time()) - 2 * 86400
+        stamp = lambda at: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))
+        service.evaluated_at, service.expires_at = old, old + 12 * 3600
+        complete['schedule_decision'] = service.intent({'key': key, 'unit': 'alpha', 'window': stamp(old - old % 86400)})
+        for index, entry in enumerate(complete['stages']):
+            github.runs[entry['run_id']].update(created_at=stamp(old + index + 1), run_started_at=stamp(old + index + 1))
+        expected = complete['dev_result']
+        complete['stages'].pop()  # the last dispatch is absent from the record but its run and ZIP already exist
+        complete.update(outcome='HOLD', hold={'stage': 'independent_read', 'code': 'RUN_NOT_READ'})
+        complete.pop('dev_result')
+        add_cycle_run(github, complete, created=stamp(old), updated=stamp(old+60))
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        count = len(github.dispatches)
+        fetched = []
+        download = github.artifact_zip
+        def get_zip(repo, identifier):
+            fetched.append(identifier)
+            return download(repo, identifier)
+        github.artifact_zip = get_zip
+        with patch.object(runner, 'historical_schedule_intent', return_value=(service, complete['schedule_decision'])):
+            status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['outcome'], len(github.dispatches)), (0, 'COMPLETE', count), err)
+        self.assertEqual([entry['origin'] for entry in record['stages']], ['INHERITED'] * 7)
+        self.assertEqual(record['dev_result'], expected)
+        self.assertTrue({expected['independent_evidence']['artifact_id'], expected['build_evidence']['artifact_id']} <= set(fetched))
+
+    def test_after_a_proven_build_a_manual_resume_with_governed_origin_requires_the_first_writers_own_binding(self):
+        from unittest.mock import patch
+        github, original = self.first(prepare=lambda g: reject_at(g, 2), register=False)
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        service, _ = runner.ScheduledDispatch.from_token(token, SHA, github, github, lambda: time.time())
+        original['schedule_decision'] = service.intent({'key': 'b' * 64, 'unit': 'alpha', 'window': '2026-11-30T00:00:00Z'})
+        add_cycle_run(github, original)
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        before = len(github.dispatches)
+        # Without parent proof the normal CLI refuses before any dispatch.
+        status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code']), (3, 'GOVERNED_RESUME_NOT_ADMITTED'), err)
+        self.assertEqual(len(github.dispatches), before)
+        # Isolate the next gate after a positively confirmed origin. sign-dev is a writer with no accepted preflight.
+        with patch.object(runner, 'historical_schedule_intent', return_value=(service, original['schedule_decision'])):
+            status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code']), (3, 'GOVERNED_RECOVERY_WRITER_PREFLIGHT'), err)
+        self.assertEqual(record['schedule_decision'], original['schedule_decision'])
+        self.assertEqual(len(github.dispatches), before)
+
+
+class GovernedRecoveryTests(unittest.TestCase):
+    def run_failure(self, workflow, conclusion, clear=False, *, independent=True):
+        github = FakeGitHub()
+        if independent:
+            def publish_report(run, inputs, name, units):
+                FakeGitHub.after(github, run, inputs, name, units)
+                if name != 'independent-read-dev.yml':
+                    return
+                with zipfile.ZipFile(ROOT / 'build_tests/baseline_real/independent-read-reports.zip') as archive:
+                    raw = archive.read('independent-read.json').decode()
+                fixture = json.loads(raw)
+                translations = {fixture['units'][0]: units[0], fixture['release_id']: inputs['release'], fixture['source_sha']: inputs['source_sha'],
+                                fixture['operation']: inputs['operation'], fixture['operation_sha']: inputs['operation_sha'],
+                                fixture['collector']['run']: f"r{run['id']}-a1", fixture['config_sha256']: inputs['config_sha256']}
+                digests = github.evidence(github.build_of(inputs['release']))
+                for m in fixture['members']:
+                    translations[m['digest']] = digests[m['member'].replace(fixture['units'][0], units[0])]
+                for before, after in translations.items():
+                    raw = raw.replace(before, after)
+                add_artifact(github, run['id'], run['head_sha'], f"factory-v2-dev-independent-read-reports-r{run['id']}-a1",
+                             record_zip(json.loads(raw), 'independent-read.json'))
+            github.after = publish_report
+        github.fail[(workflow, None)] = conclusion
+        def on_dispatch(world):
+            if clear and sum(item['path'].endswith(f'/{workflow}/dispatches') for item in world.dispatches) == 2:
+                world.fail.clear()
+        github.on_dispatch = on_dispatch
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cycle = make_cycle(github, ('alpha',), tmp)
+            cycle.record['schedule_decision'] = {'key': 'a' * 64}
+            record = cycle.run()
+        return github, record
+
+    def test_structured_timeout_of_smoke_retries_in_same_cycle_with_a_journal_and_no_duplicate_publish_or_promote(self):
+        github, record = self.run_failure('consumer-smoke-dev.yml', 'timed_out', clear=True)
+        self.assertEqual(record['outcome'], 'COMPLETE', record['hold'])
+        self.assertEqual([item['path'].split('/')[-2] for item in github.dispatches], list(CHAIN_ORDER[:4] + CHAIN_ORDER[3:]))
+        self.assertEqual(github.dispatches[3], github.dispatches[4])
+        smoke = record['stages'][3]
+        previous, = smoke['retried_runs']
+        self.assertNotEqual(previous['run_id'], smoke['run_id'])
+        self.assertEqual((previous['code'], previous['policy'], smoke['conclusion']), ('TIMEOUT', 'RETRY', 'success'))
+
+    def test_only_a_complete_governed_cycle_exports_the_observed_release_digests_and_stage_identities(self):
+        github, complete = self.run_failure('consumer-smoke-dev.yml', 'timed_out', clear=True)
+        result = complete['dev_result']
+        build = github.runs[complete['stages'][0]['run_id']]
+        artifact, = [item for item in github.artifacts.values() if item['workflow_run']['id'] == build['id']]
+        self.assertEqual((result['release'], result['source_sha'], result['units']), (f"r{build['id']}-a1", build['head_sha'], ['alpha']))
+        self.assertEqual(result['digests'], github.evidence(build))
+        self.assertEqual(result['build_evidence'], {'run_id': build['id'], 'attempt': 1, 'artifact_id': artifact['id'],
+             'name': 'publish-evidence-1', 'digest': artifact['digest'], 'member_files': {'alpha': 'alpha.json', 'alpha-dev': 'alpha-dev.json'}})
+        for stage, entry in zip(('approve', 'promote', 'independent_read'), complete['stages'][-3:]):
+            self.assertEqual(result['stages'][stage], {'workflow': entry['workflow'], 'run_id': entry['run_id'],
+                                                       'attempt': entry['attempt'], 'head_sha': entry['sha']})
+        _, held = self.run_failure('independent-read-dev.yml', 'cancelled')
+        self.assertEqual((held['outcome'], held['hold']['stage']), ('HOLD', 'independent_read'))
+        self.assertNotIn('dev_result', held)
+
+    def test_green_seventh_run_without_the_official_zip_is_a_hold_without_dev_result(self):
+        _, record = self.run_failure('consumer-smoke-dev.yml', 'timed_out', clear=True, independent=False)
+        self.assertEqual((record['outcome'], record['hold']['code']), ('HOLD', 'INDEPENDENT_EVIDENCE_MISSING'))
+        self.assertNotIn('dev_result', record)
+
+    def test_official_independent_zip_binds_the_collector_attempt_operation_and_stable_to_the_build(self):
+        data = (ROOT / 'build_tests/baseline_real/independent-read-reports.zip').read_bytes()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            real = json.loads(archive.read('independent-read.json'))
+        run_id = int(real['collector']['run'][1:].split('-a')[0])
+        observed = {'run': {'id': run_id, 'run_attempt': 1, 'head_sha': real['collector']['sha']}, 'artifacts': []}
+        github = FakeGitHub()
+        name = f'factory-v2-dev-independent-read-reports-r{run_id}-a1'
+        # GET /actions/runs/45036145750/artifacts: the actual ID and ZIP digest of this retained fixture.
+        identifier = 14759806592
+        github.zips[identifier] = data
+        metadata = {'id': identifier, 'name': name, 'expired': False, 'of_this_attempt': True,
+                    'digest': 'sha256:5d7d41decace46755dc8d64ba016ee39e46513a202d9d5f7b5c9128bffba18a7'}
+        observed['artifacts'] = [metadata]
+        digests = {m['member']: m['digest'] for m in real['members']}
+        def read():
+            return runner.independent_evidence(github, observed, real['units'], digests, real['release_id'], real['source_sha'],
+                                               real['operation'], real['operation_sha'], real['config_sha256'])
+        self.assertEqual(read()['stable'], digests)
+        for change in (lambda doc: doc['collector'].update(run=f'r{run_id}-a2'), lambda doc: doc.update(operation_sha='0'*40),
+                       lambda doc: doc.update(release_id='r42-a1'), lambda doc: doc['promotion']['units'][0]['members'][0].update(stable_digest='sha256:'+'0'*64)):
+            damaged = copy.deepcopy(real)
+            change(damaged)
+            blob = record_zip(damaged, 'independent-read.json')
+            github.zips[identifier], metadata['digest'] = blob, 'sha256:' + hashlib.sha256(blob).hexdigest()
+            with self.assertRaisesRegex(runner.Hold, 'INDEPENDENT_EVIDENCE_REFUSED'):
+                read()
+        github.zips[identifier] = data
+        with self.assertRaisesRegex(runner.Hold, 'INDEPENDENT_EVIDENCE_REFUSED'):
+            read()
+
+    def test_cancellation_and_uncertain_promotion_never_redispatch(self):
+        for workflow, conclusion in [('consumer-smoke-dev.yml', 'cancelled'), ('promote-dev.yml', 'timed_out')]:
+            with self.subTest(workflow=workflow):
+                github, record = self.run_failure(workflow, conclusion)
+                self.assertEqual(record['outcome'], 'HOLD')
+                self.assertEqual(sum(item['path'].endswith(f'/{workflow}/dispatches') for item in github.dispatches), 1)
+
+    def test_persistent_transient_failures_stop_at_the_policy_attempt_limit(self):
+        github, record = self.run_failure('consumer-smoke-dev.yml', 'timed_out')
+        self.assertEqual((record['outcome'], record['hold']['code']), ('HOLD', 'RETRY_NOT_AUTHORIZED'))
+        smoke = [r for r in record['stages'] if r['stage'] == 'consumer_smoke']
+        self.assertEqual((len(smoke), len(smoke[0]['retried_runs'])), (1, runner.retry.DEFAULT_LIMITS.max_attempts - 1))
+        self.assertEqual(sum(item['path'].endswith('/consumer-smoke-dev.yml/dispatches') for item in github.dispatches),
+                         runner.retry.DEFAULT_LIMITS.max_attempts)
+
+
+class ScheduledDispatchTests(unittest.TestCase):
+    # The service forms are those of real evaluator run 46352376514. Only the evaluator selection is stubbed here.
+    parent, child = 46352376514, 46352376515
+    selected = {'action': 'CYCLE', 'key': 'a' * 64, 'unit': 'alpha', 'window': '2026-11-30T00:00:00Z'}
+    now = adapter._epoch('2026-11-30T04:19:24Z')
+    created = '2026-11-30T04:19:24Z'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.github = FakeGitHub()
+        self.pins = []
+        self.posts = []
+        add_run(self.github, 8, 'ci.yml', 'CI', SHA, self.created, event='push')
+        self.admit(self.parent)
+
+    def admit(self, parent):
+        add_run(self.github, parent, 'cycle-schedule.yml', 'Schedule', SHA, self.created, event='workflow_dispatch')
+        artifact = add_artifact(self.github, parent, SHA, f'cycle-schedule-decision-r{parent}-a1',
+                                record_zip({'trigger': {'event': 'workflow_dispatch'},
+                                            'evaluation': {'run_id': str(parent), 'attempt': '1', 'sha': SHA,
+                                                           'evaluated_at': self.created, 'window': {'id': self.created[:10] + 'T00:00:00Z'}},
+                                            'budget': {'cycle_runs_per_day': {'limit': 12}}}, 'cycle-schedule-decision.json'))
+        self.service = runner.ScheduledDispatch(SHA, parent, 1, artifact, self.github.artifacts[artifact]['digest'][7:],
+                                                 self.github, self.github, lambda: self.now)
+        self.service.schedule.scheduled_selection = lambda record, **context: self.selected
+        self.service.schedule.scheduled_pin_requests = lambda record, **context: self.pins
+        self.folder = Path(self.temp.name) / str(parent)
+        self.folder.mkdir()
+        self.env = environment(run_id=str(parent), RUNNER_TEMP=str(self.folder), EXECUTE_SELECTED='true',
+                               GITHUB_OUTPUT=str(self.folder / 'outputs'),
+                               GITHUB_WORKFLOW_REF=f'{R}/{runner.SCHEDULE_PATH}@refs/heads/develop')
+        self.args = types.SimpleNamespace(prepare_intent=str(self.folder / 'intent.json'), intent_artifact_id=None,
+                                          intent_artifact_sha256=None, receipt_out=None)
+
+    def handle(self):
+        self.service.handle(self.args, self.env, self, lambda _: None)
+
+    def upload(self, name, member):
+        return add_artifact(self.github, self.service.run, SHA, name, record_zip(json.loads((self.folder / member).read_bytes()), member))
+
+    def prepare(self):
+        self.handle()
+        intent = self.upload(self.service.intent_name(self.selected['key']), 'intent.json')
+        self.args = types.SimpleNamespace(prepare_intent=None, intent_artifact_id=intent,
+                                          intent_artifact_sha256=self.github.artifacts[intent]['digest'][7:],
+                                          receipt_out=str(self.folder / 'dispatch-receipt.json'))
+
+    def dispatch(self, request):
+        self.posts.append(copy.deepcopy(request))
+        if self.mode != 'uncertain':
+            add_run(self.github, self.child, 'cycle-dev.yml', self.service.request(self.selected)['correlation']['expected_display_title'],
+                    SHA, self.created, status='in_progress')
+        if self.mode == 'ack':
+            return {'status': 200, 'body': {'workflow_run_id': self.child}}
+        raise TimeoutError()
+
+    def test_ack_and_timeout_with_a_visible_run_have_one_receipt_and_a_second_runner_only_reads(self):
+        for mode in ('ack', 'visible'):
+            with self.subTest(mode=mode):
+                if self.posts:
+                    self.setUp()
+                self.mode = mode
+                self.prepare()
+                self.handle()
+                self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+                receipt = json.loads((self.folder / 'dispatch-receipt.json').read_bytes())
+                self.assertEqual(receipt['child']['id'], self.child)
+                first = self.folder
+                self.admit(self.parent + 2)
+                self.handle()
+                self.assertNotEqual(first, self.folder)
+                self.assertFalse((self.folder / 'intent.json').exists())
+                self.assertIn('action=ALREADY_DISPATCHED', (self.folder / 'outputs').read_text())
+                self.assertEqual(len(self.posts), 1)
+
+    def test_final_live_get_crosses_age_or_utc_window_so_the_sender_never_posts(self):
+        for evaluated, boundary in [('2026-11-30T04:18:24Z', '2026-11-30T16:18:24Z'),
+                                    ('2026-11-30T23:58:12Z', '2026-12-01T00:00:00Z')]:
+            with self.subTest(boundary=boundary):
+                self.created = evaluated
+                self.now = adapter._epoch(boundary) - 1
+                self.admit(self.parent + 2)
+                self.prepare()
+                get = self.github.get
+                seen = []
+                def delayed(path, query):
+                    response = get(path, query)
+                    if path.endswith('/cycle-dev.yml/runs') and str(query.get('created', '')).startswith('>=2026-09'):
+                        seen.append(path)
+                        if len(seen) == 2:  # the last listing in the final live check
+                            self.now += 3
+                    return response
+                self.github.get = delayed
+                with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DECISION_NOT_ACTIONABLE'):
+                    self.handle()
+                self.assertEqual((len(seen), self.posts), (2, []))
+                self.setUp()
+
+    def test_expiration_on_the_final_get_in_the_consumers_second_build_authorization_dispatches_no_build(self):
+        from unittest.mock import patch
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        self.service.rollout = lambda: None
+        self.now = adapter._epoch(self.created) + self.service.schedule.SCHEDULE_INTERVAL_MINUTES * 60 - 1
+        get = self.github.get
+        seen = []
+        def delayed(path, query):
+            response = get(path, query)
+            if path.endswith(f'/runs/{self.child}/artifacts'):
+                seen.append(path)
+                if len(seen) == 3:  # consumer admission, adapter authorizer, final adapter authorizer
+                    self.now += 3
+            return response
+        self.github.get = delayed
+        token = self.service.token_prefix + self.selected['key']
+        with patch.object(runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
+            status, _, err, record, _ = CommandTests().invoke(self.github, env=environment(run_id=str(self.child)), extra=['--decision', token])
+        self.assertEqual((status, record['hold']['code'], self.github.dispatches), (3, 'GOVERNED_DECISION_EXPIRED', []), err)
+        self.assertEqual((len(seen), len(self.posts)), (3, 1))
+
+    def test_governed_smoke_retry_does_not_send_after_the_backoff_crosses_expiry(self):
+        now = int(time.time())
+        self.service.selection()
+        self.service.evaluated_at, self.service.expires_at = now - 60, now + 1
+        current = [now]
+        self.service.clock = lambda: current[0]
+        github = FakeGitHub(polls=0)
+        github.fail[('consumer-smoke-dev.yml', None)] = 'timed_out'
+        timer = Clock()
+        def sleep(seconds):
+            if any(r['conclusion'] == 'timed_out' for r in github.runs.values()):
+                current[0] += seconds
+            timer.sleep(seconds)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cycle = make_cycle(github, ('alpha',), tmp, clock=timer, sleep=sleep)
+            cycle.clock = self.service.clock
+            cycle.record['schedule_decision'] = self.service.intent(self.selected)
+            cycle.schedule_origin = self.service
+            record = cycle.run()
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('GOVERNED_DECISION_EXPIRED', 'consumer_smoke'))
+        self.assertGreaterEqual(current[0], self.service.expires_at)
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:4]))
+
+    def test_first_post_of_each_later_stage_is_refused_when_the_previous_stage_ends_after_expiry(self):
+        for target, previous in zip(CHAIN_ORDER[1:], CHAIN_ORDER):
+            with self.subTest(target=target):
+                github = FakeGitHub(polls=0)
+                current = [int(time.time())]
+                self.service.selection()
+                self.service.evaluated_at, self.service.expires_at = current[0] - 60, current[0] + 1
+                self.service.clock = lambda: current[0]
+                after = github.after
+                def finish(run, inputs, workflow, units):
+                    after(run, inputs, workflow, units)
+                    if workflow == previous:
+                        current[0] += 2
+                github.after = finish
+                with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                    cycle = make_cycle(github, ('alpha',), tmp)
+                    cycle.clock = self.service.clock
+                    cycle.schedule_origin = self.service
+                    cycle.record['schedule_decision'] = self.service.intent(self.selected)
+                    record = cycle.run()
+                self.assertEqual((record['hold']['code'], record['hold']['stage']), ('GOVERNED_DECISION_EXPIRED', STAGE_OF[target]))
+                self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:CHAIN_ORDER.index(target)]))
+                evidence = record['hold']['evidence']
+                self.assertEqual((evidence['next_stage'], evidence['exclusive_deadline'], evidence['resume_from']),
+                                 (STAGE_OF[target], self.service.expires_at, RUN_ID))
+                self.assertEqual(evidence['required_for_new_dispatch'], 'FRESH_POSITIVE_DECISION_AFTER_RECONCILIATION')
+
+    def test_late_receipt_proves_only_its_terminal_child_and_without_another_post(self):
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.service.rollout = lambda: None
+        token = self.service.token_prefix + self.selected['key']
+        ctx = context(run_id=str(self.child))
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DISPATCH_RECEIPT_PENDING'):
+            self.service.consumer(self.selected['key'], 'alpha', ctx, wait=True, sleep=lambda _: None)
+        self.github.runs[self.child].update(status='completed', conclusion='failure', updated_at=self.created)
+        from unittest.mock import patch
+        with patch.object(runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
+            def confirmed():
+                return runner.confirm_late_schedule_receipt(self.github, self.github, token=token, sha=SHA, unit='alpha', child=self.child, attempt=1)
+            self.assertFalse(confirmed())
+            id_ = self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+            self.assertTrue(confirmed())
+            self.github.zips[id_] += b'changed'
+            self.assertFalse(confirmed())
+        self.assertEqual(len(self.posts), 1)
+
+    def test_completed_or_held_manual_cycle_after_the_snapshot_invalidates_the_pending_selection(self):
+        for kind in ('COMPLETE', 'HOLD', 'UNKNOWN', 'REFUSAL', 'OTHER'):
+            with self.subTest(kind=kind):
+                self.prepare()
+                unit = 'beta' if kind == 'OTHER' else 'alpha'
+                with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                    record = make_cycle(FakeGitHub(), (unit,), tmp).run()
+                record['cycle'].update(run_id=str(self.child), op_id=runner.cycle_op_id(str(self.child), '1'))
+                if kind == 'HOLD':
+                    record.update(outcome='HOLD', hold={'stage': 'register', 'code': 'CYCLE_DEADLINE'})
+                elif kind == 'REFUSAL':
+                    record.update(outcome='HOLD', hold={'stage':'resume', 'code':'RESUME_NOT_THE_SAME_CYCLE'}, stages=[])
+                add_cycle_run(self.github, record, run_id=str(self.child), resume='123' if kind == 'REFUSAL' else None,
+                              created=self.created, updated=self.created, with_record=(kind != 'UNKNOWN'))
+                self.mode = 'uncertain'
+                with self.assertRaises(runner.Hold) as caught:
+                    self.handle()
+                if kind in ('REFUSAL', 'OTHER'):
+                    self.assertEqual((caught.exception.code, len(self.posts)), ('SCHEDULE_POST_UNCONFIRMED', 1))
+                else:
+                    self.assertEqual((caught.exception.code, len(self.posts)), (
+                        'SCHEDULE_INTERVENING_UNKNOWN' if kind == 'UNKNOWN' else 'SCHEDULE_INTERVENING_CYCLE', 0))
+                self.setUp()
+
+    def test_second_attempt_of_an_older_cycle_completed_at_the_evaluation_boundary_invalidates_the_intent(self):
+        self.prepare()
+        unit, prior = 'alpha', self.child + 1
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            complete = make_cycle(FakeGitHub(), (unit,), tmp).run()
+        complete['cycle'].update(run_id=str(prior), attempt='2')
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV {unit} at {SHA}', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2)
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a2', record_zip(complete))
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_CYCLE'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_a_later_refused_resume_attempt_does_not_hide_an_earlier_effect_after_the_decision(self):
+        prior = self.child + 100
+        self.prepare()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            complete = make_cycle(FakeGitHub(), ('alpha',), tmp).run()
+        complete['cycle'].update(run_id=str(prior))
+        refused = copy.deepcopy(complete)
+        refused.update(outcome='HOLD', stages=[], hold={'stage': 'resume', 'code': 'RESUME_ALREADY_EXISTS'})
+        refused['cycle'].update(attempt='2', op_id=runner.cycle_op_id(str(prior), '2'))
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV alpha at {SHA} resume 123', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2, conclusion='failure')
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a1', record_zip(complete))
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a2', record_zip(refused))
+        read = self.github.get
+        path = f'/repos/{R}/actions/runs/{prior}/attempts/'
+        def attempts(route, query):
+            if route in (path + '1', path + '2'):
+                attempt = int(route[-1])
+                return 200, dict(self.github.body(self.github.runs[prior]), run_attempt=attempt,
+                                 conclusion='success' if attempt == 1 else 'failure', updated_at=self.created)
+            if route == path + '2/jobs':
+                return self.github.page('jobs', [], query)
+            return read(route, query)
+        self.github.get = attempts
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_CYCLE'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_old_run_with_new_attempt_on_the_snapshot_boundary_is_not_excluded_by_creation_date(self):
+        self.prepare()
+        prior = self.child + 10
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV alpha at {SHA}', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2)
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_UNKNOWN'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+        self.github.runs[prior]['updated_at'] = '2026-11-30T04:19:23Z'
+        self.mode = 'uncertain'
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_POST_UNCONFIRMED'):
+            self.handle()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_matching_title_and_receipt_from_another_workflow_do_not_prove_previous_delivery(self):
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        self.github.runs[self.parent]['path'] = WORKFLOW_PATH.format('another-workflow.yml')
+        self.admit(self.parent + 2)
+        with self.assertRaisesRegex(runner.Hold, 'decision producer differs'):
+            self.handle()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_unknown_post_and_lost_runner_keep_hold_with_the_shared_producer_intent(self):
+        self.mode = 'uncertain'
+        self.prepare()
+        with self.assertRaisesRegex(runner.Hold, 'not confirmed'):
+            self.handle()
+        self.admit(self.parent + 2)
+        with self.assertRaisesRegex(runner.Hold, 'previous dispatch'):
+            self.handle()
+        self.assertEqual(len(self.posts), 1)
+        query = [q for path, q in self.github.reads if path.endswith('cycle-schedule.yml/runs')][-1]
+        self.assertEqual(query['created'], '>=2026-09-26T00:00:00Z')
+
+    def test_prior_day_producer_rerun_on_the_current_day_and_second_page_are_checked(self):
+        for n in range(100):
+            add_run(self.github, 100 + n, 'cycle-schedule.yml', 'Evaluate', SHA, '2026-11-01T00:00:00Z',
+                    updated='2026-11-01T00:01:00Z')
+        earlier = self.parent - 1
+        add_run(self.github, earlier, 'cycle-schedule.yml', 'Evaluate', SHA, '2026-11-05T00:00:00Z',
+                updated=self.created, attempt=2)
+        add_artifact(self.github, earlier, SHA, f"cycle-schedule-intent-{self.selected['key']}-r{earlier}-a2",
+                     record_zip({}, 'intent.json'))
+        with self.assertRaisesRegex(runner.Hold, 'previous dispatch'):
+            self.handle()
+        self.assertEqual([q['page'] for path, q in self.github.reads if path.endswith('cycle-schedule.yml/runs')], [1, 2])
+        self.assertEqual(self.posts, [])
+
+    def test_deleted_intent_after_dispatch_step_produces_hold_and_preserves_the_only_post(self):
+        self.mode = 'uncertain'
+        self.prepare()
+        with self.assertRaises(runner.Hold):
+            self.handle()
+        del self.github.artifacts[self.args.intent_artifact_id]
+        self.github.shape_jobs = lambda run, jobs: [dict(jobs[0], name='Dispatch the eligible DEV cycle', steps=[
+            {'name': runner.SCHEDULE_POST_STEP, 'status': 'completed', 'conclusion': 'failure'}])]
+        self.admit(self.parent + 2)
+        with self.assertRaisesRegex(runner.Hold, 'prior sender'):
+            self.handle()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_digest_and_moving_develop_or_busy_destination_hold_before_submission(self):
+        self.prepare()
+        self.args.intent_artifact_sha256 = '0' * 64
+        with self.assertRaisesRegex(runner.Hold, 'another origin, id or digest'):
+            self.handle()
+        self.args.intent_artifact_sha256 = self.github.artifacts[self.args.intent_artifact_id]['digest'][7:]
+        self.github.head = OTHER_SHA
+        with self.assertRaisesRegex(runner.Hold, 'develop no longer'):
+            self.handle()
+        self.github.head = SHA
+        add_run(self.github, self.child, 'cycle-dev.yml', f'cycle DEV beta at {SHA}', SHA, self.created, status='in_progress')
+        with self.assertRaisesRegex(runner.Hold, 'destination is busy'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_pins_may_coexist_with_a_cycle_or_be_the_only_output(self):
+        self.pins = [{'unit': 'beta', 'key': 'b' * 64, 'pins': ['upstream']}]
+        self.handle()
+        self.assertEqual(json.loads((self.folder / 'pin-update-request.json').read_bytes())['requests'], self.pins)
+        self.assertTrue((self.folder / 'intent.json').exists())
+        self.admit(self.parent + 2)
+        self.selected = None
+        self.handle()
+        self.assertFalse((self.folder / 'intent.json').exists())
+        self.assertIn('action=PIN_UPDATE_REQUEST', (self.folder / 'outputs').read_text())
+        self.assertEqual(self.posts, [])
+
+    def test_child_rechecks_the_parent_receipt_for_its_own_identity_and_rejects_a_copied_input(self):
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.service.rollout = lambda: None  # this test varies only the child identity
+        key = self.selected['key']
+        ctx = context(run_id=str(self.child))
+        with self.assertRaisesRegex(runner.Hold, 'absent'):
+            self.service.consumer(key, 'alpha', ctx)
+        self.upload(self.service.receipt_name(key), 'dispatch-receipt.json')
+        self.assertEqual(self.service.consumer(key, 'alpha', ctx)['key'], key)
+        for wrong_key, unit, wrong_ctx in [(key, 'alpha', context(run_id=str(self.child + 1))), ('e' * 64, 'alpha', ctx),
+                                          (key, 'beta', ctx), (key, 'alpha', context(attempt='2', run_id=str(self.child)))]:
+            with self.subTest(key=wrong_key, unit=unit, context=wrong_ctx):
+                with self.assertRaises(runner.Hold):
+                    self.service.consumer(wrong_key, unit, wrong_ctx)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_rolling_daily_quota_counts_manual_cycles_from_the_prior_utc_day_and_counts_the_child_once(self):
+        self.mode = 'ack'
+        self.prepare()
+        for n in range(11):
+            add_run(self.github, 100 + n, 'cycle-dev.yml', f'cycle DEV beta at {SHA}', SHA, '2026-11-29T05:00:00Z')
+        add_run(self.github, 98, 'cycle-dev.yml', f'cycle DEV beta at {SHA}', SHA, '2026-11-29T04:19:23Z')
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        self.service.rollout = lambda: None
+        self.service.consumer(self.selected['key'], 'alpha', context(run_id=str(self.child)))
+        add_run(self.github, 99, 'cycle-dev.yml', f'cycle DEV beta at {SHA}', SHA, '2026-11-29T04:19:24Z')
+        with self.assertRaisesRegex(runner.Hold, 'daily run budget'):
+            self.service.consumer(self.selected['key'], 'alpha', context(run_id=str(self.child)))
+        self.github.runs.pop(self.child)
+        with self.assertRaisesRegex(runner.Hold, 'daily run budget'):
+            self.service.live(self.selected)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_conflict_and_pre_effect_refusals_leave_classifiable_cli_records(self):
+        token = self.service.token_prefix + self.selected['key']
+        status, _, err, record, summary = CommandTests().invoke(self.github, extra=['--from-run', '123', '--decision', token])
+        self.assertEqual((status, record['outcome'], record['stages']), (3, 'HOLD', []), err)
+        self.assertEqual((record['hold']['stage'], record['hold']['code'], record['hold']['dispatches']),
+                         ('resume', 'GOVERNED_RESUME_CONFLICT', 0))
+        self.assertIn('GOVERNED_RESUME_CONFLICT', summary)
+        status, _, err, record, summary = CommandTests().invoke(self.github, extra=['--decision', token])
+        self.assertEqual((status, record['outcome'], record['stages']), (3, 'HOLD', []), err)
+        self.assertEqual((record['hold']['stage'], record['hold']['code'], record['hold']['dispatches'], record['hold']['decision']),
+                         ('schedule', 'GOVERNED_ADMISSION_REFUSED', 0, token))
+        self.assertEqual(runner.check_record(record)['entries'], [])
+        self.assertIn(record['hold']['cause'], summary)
+        self.assertEqual(self.github.dispatches, [])
+
+    def test_governed_finops_allows_no_financial_block_and_refuses_relaxed_policy_or_thresholds(self):
+        token = self.service.token_prefix + self.selected['key']
+        path = self.folder / 'finops.json'
+        doc = FinopsCommandTests().document
+        technical = {'limits': {'max_attempts': 3, 'max_duration_seconds': 1800, 'max_concurrent_jobs': 4}}
+        documents = [technical, doc(), doc(limits=dict(technical['limits'], max_attempts=4)),
+                     doc(limits=dict(technical['limits'], max_duration_seconds=1801)), doc(on_threshold='hold'),
+                     doc(alert_percents=[50, 90])]
+        for i, record_params in enumerate(documents):
+            with self.subTest(case=i):
+                path.write_text(json.dumps(record_params))
+                status, out, err, record, summary = CommandTests().invoke(self.github, extra=['--decision', token, '--finops-params', str(path)])
+                self.assertEqual((status, record['stages']), (3, []), err)
+                self.assertEqual(record['hold']['cause'] == 'GOVERNED_FINOPS_PARAMS', i >= 2)
+                self.assertIn(record['hold']['cause'], summary)
+                self.assertNotIn('COBRANCA_REAL', err + out + summary)
+        self.assertEqual(self.github.dispatches, [])
+
+    def test_unknown_rollout_blocks_and_manual_event_needs_explicit_opt_in(self):
+        with self.assertRaisesRegex(runner.Hold, 'first-writer binding'):
+            self.service.rollout(self.folder)
+        self.env['EXECUTE_SELECTED'] = 'false'
+        with self.assertRaisesRegex(runner.Hold, 'not enabled'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+
 if __name__ == '__main__':
     unittest.main()

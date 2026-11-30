@@ -276,6 +276,20 @@ class ProducerTests(unittest.TestCase):
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'stable_links:go1-26']), 'lacks the checks stable_links:go1-26')
         self.refused(lambda r: r.update(checks=[c for c in r['checks'] if c['check'] != 'release_source_sha']), 'lacks the checks release_source_sha')
 
+    def test_report_evidence_binds_exact_members_and_terminal_promotion_before_reading_an_sbom(self):
+        expected = real_entry()
+        expected.pop('sbom')
+        self.assertEqual(produce.report_evidence('go1-26', REPORT), expected)
+        for change in (lambda r: r['promotion']['units'][0]['members'].append(r['promotion']['units'][0]['members'][0]),
+                       lambda r: r['promotion']['units'][0]['members'].pop(),
+                       lambda r: r['checks'].remove(next(x for x in r['checks'] if x['check'] == 'receipt_links:go1-26')),
+                       lambda r: r['reads'].remove(next(x for x in r['reads'] if x['subject'].endswith('/COMPLETED.json'))),
+                       lambda r: r['collector'].update(sha='malformed')):
+            report = copy.deepcopy(REPORT)
+            change(report)
+            with self.assertRaises(produce.Refused):
+                produce.report_evidence('go1-26', report)
+
     def test_the_instant_and_the_collector_of_the_read_are_of_the_form(self):
         for value in ('2026-11-22T15:03:45+02:00', '2026-11-22T15:03:45', '2026-11-22T15:03:45Z', '2026-13-22T15:03:45+00:00', None, 5):
             with self.subTest(completed_at=value):
@@ -458,6 +472,44 @@ class ProducerTests(unittest.TestCase):
             produce.merged(text(broken), real_entry())
         with self.assertRaises(baseline.Unread):
             produce.merged(b'{', real_entry())
+
+    def test_renew_uses_the_preserved_sbom_and_a_new_promoted_destination_read(self):
+        old = real_entry()
+        catalog = text(document([old]))
+        report = copy.deepcopy(REPORT)
+        report.update(record='independent-read-dev', collector={'run': 'r46000000001-a1', 'sha': 'a' * 40},
+                      completed_at='2026-11-23T00:05:00+00:00')
+        report.pop('promotion')
+        report['checks'] = [dict(c, check=c['check'].replace('promoted_state:', 'state_links:').replace('event_links:', 'derived_completed_event:'))
+                            for c in report['checks']]
+        report['reads'] = [r for r in report['reads'] if r['service'] != 'artifact' and (r['service'] != 'github' or r['operation'] == 'GET')]
+        repo = {'id': 1424800881, 'full_name': 'alric-corp/alric-containers-image-base-v2', 'owner': {'id': 178685987}}
+        run = {'id': 46000000001, 'run_attempt': 1, 'event': 'workflow_dispatch', 'head_branch': 'develop',
+               'path': '.github/workflows/independent-read-dev.yml', 'status': 'completed', 'conclusion': 'success', 'head_sha': 'a' * 40,
+               'head_repository': repo, 'repository': repo, 'run_started_at': '2026-11-23T00:00:00Z', 'updated_at': '2026-11-23T00:06:00Z'}
+        artifact = {'id': 221, 'name': 'factory-v2-dev-independent-read-reports-r46000000001-a1', 'workflow_run': {
+            'id': run['id'], 'head_sha': run['head_sha'], 'head_branch': 'develop', 'repository_id': repo['id'], 'head_repository_id': repo['id']}}
+        def candidate(current=report, details=run, meta=artifact, sbom=SBOM_ZIP, now=CLOCK + 3600):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as z:
+                z.writestr('independent-read.json', text(current))
+            archive = stream.getvalue()
+            listing = {'size_in_bytes': len(archive), 'digest': 'sha256:' + hashlib.sha256(archive).hexdigest(), **meta}
+            return produce.renewed('go1-26', catalog, REPORT, sbom, archive, details, listing, now)
+        new = candidate()
+        self.assertEqual(new['independent_read']['collector_run'], report['collector']['run'])
+        self.assertEqual((new['release_record'], new['sbom']), (old['release_record'], old['sbom']))
+        cases = [dict(current=REPORT), dict(meta=dict(artifact, digest='sha256:' + '0' * 64)), dict(sbom=b'changed'),
+                 dict(details=dict(run, head_branch='feature')), dict(details=dict(run, head_sha='d' * 40)),
+                 dict(details=dict(run, run_attempt=2)), dict(current=dict(report, operation='op-promote-r2-a1')),
+                 dict(current=dict(report, completed_at='2026-11-22T15:03:45+00:00')), dict(now=CLOCK + 82 * 86400),
+                 dict(current=dict(report, reads=[r for r in report['reads'] if '/COMPLETED.json' not in r['subject']])),
+                 dict(current=dict(report, reads=[dict(r, sha256='d' * 64) if '/receipts/' in r['subject'] else r for r in report['reads']])),
+                 dict(current=dict(report, checks=[c for c in report['checks'] if c['check'] != 'operation_github_origin_sha_attempt_workflow'])),
+                 dict(current=dict(report, checks=[c for c in report['checks'] if c['check'] != 'receipt_links:go1-26']))]
+        for index, kwargs in enumerate(cases):
+            with self.subTest(index=index), self.assertRaises(produce.Refused):
+                candidate(**kwargs)
 
     def test_the_command_line_writes_only_what_it_made_and_refuses_with_exit_2(self):
         with tempfile.TemporaryDirectory() as folder:
