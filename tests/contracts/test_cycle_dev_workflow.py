@@ -175,8 +175,8 @@ class CycleWorkflowContractTests(unittest.TestCase):
     def test_the_title_names_the_cycle_a_run_resumes_and_the_runner_reads_it_back(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
         self.assertEqual(name, "run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}"
-                               "${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}"
-                               "${{ inputs.decision && format(' decision {0}', inputs.decision) || '' }}")
+                               "${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || "
+                               "inputs.decision && format(' decision {0}', inputs.decision) || '' }}")
         runner = _runner()
         for text, resumes in (('cycle DEV python3-13 at ' + '1' * 40, None),
                               ('cycle DEV a b at ' + '2' * 40 + ' resume 45206840659', '45206840659'),

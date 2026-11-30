@@ -18,7 +18,7 @@
 # workflow closes it (a masking command has to run before the value is printed, and the value reaches the job
 # only through an expression). It is a separate item; the repository is private and nothing of it is in the record.
 name: Factory - Ciclo DEV (manual)
-run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}${{ inputs.decision && format(' decision {0}', inputs.decision) || '' }}
+run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || inputs.decision && format(' decision {0}', inputs.decision) || '' }}
 
 on:
   workflow_dispatch:
