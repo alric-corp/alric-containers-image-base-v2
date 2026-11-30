@@ -283,6 +283,13 @@ BOUNDS = {'expected_interval_minutes': (5, 10080), 'window_hours': (1, 168), 'ma
           'max_baseline_age_days': (1, RETENTION_DAYS - 1),
           'max_in_flight_minutes': (CYCLE_JOB_TIMEOUT_MINUTES + 5, 1380)}
 BASIS = ('source', 'components', 'reevaluation', 'policy')
+# What a baseline commit older than ``pipeline/reevaluation.json`` says of the requests of a new assessment: none. The builds of the chain of 11/11
+# predate the file (introduced with no request, by the commit below), and without this their basis could not be computed (FACTS_NOT_READ,
+# POLICY_ABSENT) and the unit would be a red HOLD for want of a file that did not exist. Only a 404 at a commit **proven to be an ancestor** of
+# the commit that introduced the file is read so: the file of the head, an absence at any other commit and any other answer stay strict.
+REEVALUATION_INTRODUCED = 'bdf6b18008b333ce30216579f1f6953e3458b08c'
+NO_REEVALUATION_YET = json.dumps({'policy': 'reevaluation', 'schema_version': 1, 'entries': []}).encode('utf-8')
+EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
@@ -327,6 +334,8 @@ DOES_NOT_PROVE = (
     'the state of stable and of the destination: S3 and ECR are read by the observer, never by this evaluator',
     'that the scripts, the CLI or the build workflow did not change: no fact hashes them',
     'the support and lifecycle sources',
+    'the requests of a new assessment at a baseline commit older than pipeline/reevaluation.json: the absent file counts as no request when the '
+    'commit is proven to be an ancestor of the one that introduced it (the file of the head is read strictly)',
     'what a step of a recipe does beyond its fetches: a runs: step that downloads something is not seen, only the fetches with a hash are '
     'compared with the pins',
     'the signature of the .NET release data: the .p7s of Microsoft is verifiable (CMS, DigiCert root) and is not verified here; the two '
@@ -966,7 +975,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
     hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
     record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
                          'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
                          'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
     return record
@@ -987,6 +996,7 @@ class Evaluation:
         self.origins_sha256 = origins_sha256   # the sha256 of the declaration file the origins were read from, or None
         self.evidence = None        # {route unit: evidence} of the units that verified, or None while the evidence is not read
         self.evidence_errors = {}   # {route unit: why its evidence did not verify}
+        self._predates = {}         # commit -> whether it is an ancestor of the commit that introduced pipeline/reevaluation.json
         self._baseline_file = None  # (the baseline evidence of the checkout, the reason it is not readable), read once, or None
         self.baseline_used = set()  # the units whose baseline is the evidence of the file
         self.external = external    # the reads of the second source (``ExternalReader``), or None: then it is not configured
@@ -1275,7 +1285,7 @@ class Evaluation:
                        age_counted_from=baseline_evidence.AGE_FROM,
                        reason='the baseline evidence of the unit is older than the age allowed (the lesser of the age the file declares and the limit of the evaluator)')
         self.baseline_used.add(unit)
-        return ('EVIDENCE', entry, original)
+        return ('EVIDENCE', entry, original, limit)
 
     def evidence_age_limit(self, loaded):
         """The age, in days, after which an entry of the file is an expired baseline: the lesser of the ``max_age_days`` the file declares and
@@ -1365,7 +1375,40 @@ class Evaluation:
         if sha not in self._contents:
             self._contents[sha] = ContentsAt(self.reader, self.repository, sha)
         reads = self._contents[sha]
-        return reads.read, reads.listing
+
+        def read(path):
+            data = reads.read(path)
+            if data is None and path == facts.POLICY and self.predates_reevaluation(sha):
+                return NO_REEVALUATION_YET      # a commit older than the document of requests had no request (the head is read strictly)
+            return data
+        return read, reads.listing
+
+    def predates_reevaluation(self, sha):
+        """True when ``sha`` is an ancestor of the commit that introduced ``pipeline/reevaluation.json`` (one GET of the comparison, once per commit):
+        a commit before the file had no request of a new assessment. False for any other commit (the absent file is then NOT a read); Stop when
+        the comparison cannot be read."""
+        if sha not in self._predates:
+            try:
+                status, body = self.reader.get(f'/repos/{self.repository}/compare/{sha}...{REEVALUATION_INTRODUCED}', {})
+            except Exception as error:      # a defect of the transport is a comparison that was not read, never an evaluation error
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ',
+                           reason=type(error).__name__) from error
+            if status != 200 or not isinstance(body, dict) or not isinstance(body.get('status'), str):
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ')
+            ahead, behind = body.get('ahead_by'), body.get('behind_by')
+            counts = all(type(count) is int and count >= 0 for count in (ahead, behind))
+            # the answer must be about the two commits that were asked for: the base and the merge base are the baseline commit, and the
+            # comparison is the one of the request (the end of ``url`` and ``html_url``). ``ahead`` is the introducing commit ahead of the
+            # baseline commit and not behind it; ``identical`` is only the introducing commit itself, which has the file. A body that
+            # contradicts itself or the request is a comparison that was not read, never an ancestor.
+            asked = f'/compare/{sha}...{REEVALUATION_INTRODUCED}'
+            bound = all(isinstance(body.get(field), str) and body[field].endswith(asked) for field in ('url', 'html_url')) \
+                and all(isinstance(body.get(field), dict) and body[field].get('sha') == sha for field in ('base_commit', 'merge_base_commit'))
+            if body['status'] == 'ahead' and not (bound and counts and ahead > 0 and behind == 0 and sha != REEVALUATION_INTRODUCED) \
+                    or body['status'] == 'identical' and not (bound and counts and ahead == 0 and behind == 0 and sha == REEVALUATION_INTRODUCED):
+                raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ', reason='INCOHERENT_BODY')
+            self._predates[sha] = body['status'] == 'ahead'     # ``identical`` is the commit that holds the file: it never predates it
+        return self._predates[sha]
 
     def basis(self, sha, unit):
         """The basis of ``unit`` at ``sha``: the hashes of source, components, reevaluation and the policy; Stop otherwise."""
@@ -1549,6 +1592,10 @@ class Evaluation:
         row['baseline_age_days'] = self._age_days(baseline['created'])
         row['waiting_since'] = _stamp(baseline['created'])
         row['baseline_aging'] = row['baseline_age_days'] > self.params['max_baseline_age_days']
+        if state[0] == 'EVIDENCE':
+            # an entry of the evidence file is about to expire EVIDENCE_WARNING_DAYS before its limit: a green warning, the day to renew it
+            row['baseline_expires_in_days'] = state[3] - row['baseline_age_days']
+            row['baseline_aging'] = row['baseline_expires_in_days'] <= EVIDENCE_WARNING_DAYS
         # the basis now and at the baseline
         current = self.basis(self.sha, unit)
         before = self.basis(read['build_sha'], unit)
@@ -1651,7 +1698,7 @@ class Evaluation:
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
         decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
             and not getattr(self.reader, 'exceeded', False)
-        record['verdict'] = self._verdict(record['units'], holds, table, decided)
+        record['verdict'] = self._verdict(record['units'], holds, table, decided, record['baselines'])
         return record
 
     def _expired(self, record, holds):
@@ -1745,7 +1792,7 @@ class Evaluation:
         record['units'] = units
 
     @staticmethod
-    def _verdict(units, holds, table=None, decided=True):
+    def _verdict(units, holds, table=None, decided=True, baselines=None):
         """The verdict of the evaluation. Three kinds of outcome are kept apart and written down:
 
         * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
@@ -1778,10 +1825,14 @@ class Evaluation:
             else:   # a structural code for a unit the table does not know: nobody has seen this pair yet
                 indeterminate.append({'unit': hold['unit'], 'code': 'STRUCTURAL_PAIR_UNKNOWN', 'pair_code': hold['code']})
         names = {unit['unit']: unit for unit in units}
+        evidence = (baselines or {}).get('units') or {}      # the entries of the evidence file the evaluation read, whatever the unit did with them
         cleared, not_evaluated = [], []
         for unit, code in sorted(table or ()):
             if unit not in names:
                 not_evaluated.append({'unit': unit, 'code': code})
+            elif code == 'BASELINE_EXPIRED' and (unit in evidence or (names[unit].get('baseline') or {}).get('source') == 'EVIDENCE'):
+                continue      # the standing pair of a unit that has an entry of the evidence file: armed for the day the entry expires, whatever
+                              # state the unit is in today (in flight, decided by a record, expired): not stale, and never cleared
             elif decided and (names[unit]['decision'] != 'HOLD' or (names[unit]['code'] in STRUCTURAL_CODES and names[unit]['code'] != code)):
                 # the unit went past the block, or is blocked by another structural block (its next, real one): informed, not an
                 # error; the pair of the block it is in now has its own line in the table (or is the red STRUCTURAL_PAIR_UNKNOWN)
@@ -1798,14 +1849,33 @@ class Evaluation:
             decision = 'STRUCTURAL_ONLY'
         else:
             decision = 'NO_CHANGE'
-        aging = [{'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']} for unit in units
-                 if unit.get('baseline_aging')]
+        # an entry of the baseline evidence that expired: the unit is undecided until it is renewed, and the log says it in every run. The age of the
+        # entry is not the decision about the cycle: a unit with a cycle in flight, an open HOLD, or another HOLD of the evaluation has an entry that
+        # is just as old, so the entry the evaluation read (``baselines``) is listed for every unit evaluated, except the one a readable record decided
+        limit = (baselines or {}).get('effective_max_age_days')
+        expired, aging = [], []
+        for unit in units:
+            entry = evidence.get(unit['unit'])
+            decided_by_record = bool(unit.get('baseline')) and unit['baseline'].get('source') != 'EVIDENCE'
+            if unit['decision'] == 'HOLD' and unit['code'] == 'BASELINE_EXPIRED' and unit.get('data', {}).get('source') == 'EVIDENCE':
+                expired.append({'unit': unit['unit'], 'release': unit['data'].get('release'), 'baseline_age_days': unit['data'].get('baseline_age_days'),
+                                'max_age_days': unit['data'].get('max_age_days')})
+            elif unit.get('baseline_aging') and 'baseline_expires_in_days' in unit:
+                aging.append({'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days'], 'source': 'EVIDENCE',
+                              'expires_in_days': unit['baseline_expires_in_days']})
+            elif unit.get('baseline_aging'):
+                aging.append({'unit': unit['unit'], 'baseline_age_days': unit['baseline_age_days']})
+            elif entry is not None and entry.get('state') in ('EXPIRED', 'USED', 'VALID') and not decided_by_record and isinstance(limit, int):
+                if entry['state'] == 'EXPIRED':
+                    expired.append({'unit': unit['unit'], 'release': entry.get('release'), 'baseline_age_days': entry.get('age_days'), 'max_age_days': limit})
+                elif limit - entry['age_days'] <= EVIDENCE_WARNING_DAYS:
+                    aging.append({'unit': unit['unit'], 'baseline_age_days': entry['age_days'], 'source': 'EVIDENCE', 'expires_in_days': limit - entry['age_days']})
         return {'decision': decision, 'counts': counts, 'holds': failed, 'eligible': eligible,
                 'eligible_not_actionable': list(eligible) if decision == 'HOLD' else [], 'pin_updates': pin_updates,
                 'pin_updates_not_actionable': list(pin_updates) if decision == 'HOLD' else [], 'deferred': deferred,
                 'structural': structural,
                 'indeterminate': indeterminate, 'structural_codes': list(STRUCTURAL_CODES), 'structural_cleared': cleared,
-                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging,
+                'structural_not_evaluated': not_evaluated, 'baselines_aging': aging, 'baselines_expired': expired,
                 'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
 
 
@@ -1847,6 +1917,23 @@ def _summary(record, environ):
                       f"({', '.join(STRUCTURAL_CODES)}). This is not NO_CHANGE for those units."]
     with open(path, 'a', encoding='utf-8') as stream:
         stream.write('\n'.join(lines) + '\n')
+
+
+def _baseline_warnings(verdict, params):
+    """The green annotations about the age of a baseline. They are said in every run, whatever else the verdict is: a HOLD of another cause (a unit
+    stuck, a CI that is not green, a deadline) does not hide that an entry of the evidence is expired or about to expire."""
+    records_aging = [item for item in verdict['baselines_aging'] if item.get('source') != 'EVIDENCE']
+    evidence_aging = [item for item in verdict['baselines_aging'] if item.get('source') == 'EVIDENCE']
+    if records_aging:
+        print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
+              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in records_aging),
+              flush=True)
+    if verdict['baselines_expired']:
+        print('::warning::baseline evidence EXPIRED, the unit is undecided until it is renewed (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d (limit {item['max_age_days']}d)" for item in verdict['baselines_expired']), flush=True)
+    if evidence_aging:
+        print('::warning::baseline evidence about to expire, renew it (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
 
 
 def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
@@ -1926,6 +2013,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     if state.get('missed_slots'):
         print(f"::warning::{state['missed_slots']} scheduled slot(s) passed since the last concluded evaluation", flush=True)
     if verdict['decision'] == 'HOLD':
+        _baseline_warnings(verdict, params)       # the HOLD is another cause: the expiry of an entry is still said, before the error
         print('::error::evaluation HOLD: ' + ', '.join(sorted({
             hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
             for hold in verdict['indeterminate']})), file=sys.stderr)
@@ -1945,10 +2033,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print('::notice::structural block cleared, remove the pair from ' + STRUCTURAL_PATH + ': ' + ', '.join(
             sorted(f"{item['unit']} {item['code']} -> {item['now']} {item['now_code']}" for item in verdict['structural_cleared'])),
               flush=True)
-    if verdict['baselines_aging']:
-        print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
-              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in verdict['baselines_aging']),
-              flush=True)
+    _baseline_warnings(verdict, params)
     return 0
 
 
