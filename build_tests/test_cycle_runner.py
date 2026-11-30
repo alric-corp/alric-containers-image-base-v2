@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -4773,6 +4774,180 @@ class ScheduledDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.Hold, 'not enabled'):
             self.handle()
         self.assertEqual(self.posts, [])
+
+
+class PinDeliveryTests(unittest.TestCase):
+    created = '2026-12-01T11:19:24Z'
+    parent = 46512333848
+
+    def setUp(self):
+        from unittest.mock import patch
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.github = FakeGitHub()
+        original = self.github.body
+        self.github.body = lambda run: dict(original(run), run_number=run['id'] - self.parent + runner.PIN_SCHEDULE_PRIOR_COUNT + 1)
+        self.schedule = runner._sibling('cycle_schedule')
+        self.patch = patch.dict(sys.modules, cycle_schedule=self.schedule)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.now = adapter._epoch(self.created)
+        self.pins = []
+        for major in ('22', '24'):
+            unit = 'nodejs' + major
+            changes = [{'package': f'image-base-nodejs-{major}', 'pinned': major + '.1.0', 'available': major + '.2.0'}]
+            self.pins.append({'unit': unit, 'pins': changes, 'key': self.schedule.pin_update_key(unit, changes)})
+        self.schedule.scheduled_pin_requests = lambda record, **context: copy.deepcopy(self.pins)
+        self.schedule.scheduled_selection = lambda record, **context: {'action': 'CYCLE', 'unit': 'python3-13'}
+        self.mode, self.posts = 'ack', []
+        self.steps = {}
+        self.github.shape_jobs = lambda run, jobs: [dict(jobs[0], name='Dispatch the eligible DEV cycle',
+                                                        steps=self.steps.get(run['id'], [{'name': 'Produce'}]))]
+        self.admit(self.parent)
+
+    def admit(self, run):
+        self.root = self.folder / str(run)
+        self.root.mkdir()
+        add_run(self.github, run, 'cycle-schedule.yml', 'schedule', SHA, self.created, event='schedule')
+        self.steps[run] = [{'name': runner.PIN_POST_STEP + ' '.join(sorted(p['key'] for p in self.pins)), 'status': 'in_progress'}]
+        self.env = environment(run_id=str(run), GITHUB_EVENT_NAME='schedule', RUNNER_TEMP=str(self.root),
+                               GITHUB_WORKFLOW_REF=f'{R}/{runner.SCHEDULE_PATH}@refs/heads/develop',
+                               CYCLE_DEV_SCHEDULE_ENABLED='true', SCHEDULE_CRON=self.schedule.SCHEDULE_CRONS[0],
+                               GITHUB_STEP_SUMMARY=str(self.root / 'summary'))
+        decision = {'trigger': {'event': 'schedule'}, 'evaluation': {'evaluated_at': self.created,
+                    'window': {'id': self.created[:10] + 'T00:00:00Z'}}, 'budget': {'cycle_runs_per_day': {'limit': 12}}}
+        self.did = add_artifact(self.github, run, SHA, f'cycle-schedule-decision-r{run}-a1', record_zip(decision, 'cycle-schedule-decision.json'))
+        self.envelope = {'record': 'cycle-schedule-pin-requests', 'schema_version': 1, 'repository': R, 'sha': SHA,
+                         'decision_run': run, 'decision_attempt': 1, 'artifact_id': self.did,
+                         'artifact_sha256': self.digest(self.did), 'requests': copy.deepcopy(self.pins)}
+        self.rid = add_artifact(self.github, run, SHA, f'cycle-schedule-pin-requests-r{run}-a1', record_zip(self.envelope, 'pin-update-request.json'))
+
+    def digest(self, identifier):
+        return self.github.artifacts[identifier]['digest'][7:]
+
+    def invoke(self, **over):
+        values = {'sha': SHA, 'decision_run': self.env['GITHUB_RUN_ID'], 'decision_attempt': '1',
+                  'artifact_id': self.did, 'artifact_sha256': self.digest(self.did),
+                  'request_artifact_id': self.rid, 'request_artifact_sha256': self.digest(self.rid), **over}
+        argv = ['dispatch-pin-requests']
+        for key, value in values.items():
+            argv.extend(('--' + key.replace('_', '-'), str(value)))
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = runner.main(argv, self.env, reader=self.github, fetcher=self.github, transport=self,
+                               clock=lambda: self.now, sleep=lambda _: None)
+        return code, out.getvalue() + err.getvalue()
+
+    def dispatch(self, request):
+        self.posts.append(copy.deepcopy(request))
+        inputs = request['body']['inputs']
+        identifier = 46390000000 + len(self.posts)
+        if self.mode != 'unknown':
+            add_run(self.github, identifier, runner.PIN_WORKFLOW, f'mechanical update open {inputs["unit"]} {inputs["key"]}',
+                    SHA, self.created, status='in_progress')
+        if self.mode != 'ack':
+            if self.mode == 'false_ack':
+                return {'status': 200, 'body': {'workflow_run_id': identifier, 'html_url': f'https://github.com/{R}/actions/runs/1'}}
+            raise TimeoutError()
+        return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+    def test_separate_zips_real_run_ids_and_repetition_from_another_cron(self):
+        self.mode = 'visible'
+        code, output = self.invoke()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.posts), 2)
+        for number, (pin, post) in enumerate(zip(self.pins, self.posts), 1):
+            self.assertEqual(post['path'], f'/repos/{R}/actions/workflows/mechanical-update-open.yml/dispatches')
+            self.assertEqual(post['body'], {'ref': 'develop', 'inputs': {'key': pin['key'], 'unit': pin['unit'],
+                'decision_run': str(self.parent), 'decision_attempt': '1', 'decision_artifact_id': str(self.did),
+                'request_artifact_id': str(self.rid), 'decision_artifact_sha256': self.digest(self.did),
+                'request_artifact_sha256': self.digest(self.rid)}})
+            self.assertIn(str(46390000000 + number), (self.root / 'summary').read_text())
+        self.assertIn('RECONCILED_BY_LISTING', output)
+        self.admit(self.parent + 1)
+        code, output = self.invoke()
+        self.assertEqual(code, 0, output)
+        self.assertEqual((output.count('ALREADY_OBSERVED'), len(self.posts)), (2, 2))
+
+    def test_prior_key_with_uncertain_post_and_lost_zip_never_posts_again(self):
+        self.mode = 'unknown'
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_POST_UNCONFIRMED'), len(self.posts)), (3, 2, 2))
+        self.assertEqual(self.invoke()[0], 3)
+        del self.github.artifacts[self.rid]
+        self.admit(self.parent + 1)
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_PRIOR_SUBMISSION_UNKNOWN'), len(self.posts)), (3, 2, 2))
+
+    def test_wrong_digest_swapped_ids_and_modified_envelope_do_not_post(self):
+        for fields in ({'request_artifact_sha256': '0' * 64}, {'request_artifact_id': self.did},
+                       {'artifact_id': self.rid, 'request_artifact_id': self.did}):
+            self.assertEqual(self.invoke(**fields)[0], 3)
+        self.envelope['requests'][0]['unit'] = 'other'
+        data = record_zip(self.envelope, 'pin-update-request.json')
+        self.github.zips[self.rid] = data
+        self.github.artifacts[self.rid]['digest'] = 'sha256:' + hashlib.sha256(data).hexdigest()
+        code, output = self.invoke()
+        self.assertEqual(code, 3)
+        self.assertIn('PIN_REQUEST_MISMATCH', output)
+        self.assertEqual(self.posts, [])
+
+    def test_manual_disabled_rerun_and_head_movement_do_not_post(self):
+        for name, value in (('GITHUB_EVENT_NAME', 'workflow_dispatch'), ('CYCLE_DEV_SCHEDULE_ENABLED', 'false'),
+                            ('GITHUB_RUN_ATTEMPT', '2'), ('SCHEDULE_CRON', 'wrong')):
+            with unittest.mock.patch.dict(self.env, {name: value}):
+                code, output = self.invoke(decision_attempt=self.env['GITHUB_RUN_ATTEMPT'])
+                self.assertEqual(code, 3, output)
+                self.assertIn('SCHEDULE_NOT_AUTHORIZED', output)
+        self.github.head = OTHER_SHA
+        self.assertIn('SCHEDULE_DEVELOP_MOVED', self.invoke()[1])
+        self.assertEqual(self.posts, [])
+
+    def test_truncated_history_and_missing_key_identity_do_not_post(self):
+        get = self.github.get
+        def short(path, query):
+            if path.endswith('/cycle-schedule.yml/runs'):
+                return 200, {'total_count': 1, 'workflow_runs': []}
+            return get(path, query)
+        with unittest.mock.patch.object(self.github, 'get', short):
+            self.assertIn('PIN_HISTORY_UNKNOWN', self.invoke()[1])
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP.strip(), 'status': 'in_progress'}]
+        self.assertIn('PIN_HISTORY_UNKNOWN', self.invoke()[1])
+        self.assertEqual(self.posts, [])
+
+    def test_expiry_on_last_get_stops_the_posts(self):
+        get = self.github.get
+        def late(path, query):
+            result = get(path, query)
+            if path.endswith('/branches/develop'):
+                self.now = adapter._epoch(self.created) + self.schedule.SCHEDULE_INTERVAL_MINUTES * 60
+            return result
+        with unittest.mock.patch.object(self.github, 'get', late):
+            self.assertIn('SCHEDULE_DECISION_NOT_ACTIONABLE', self.invoke()[1])
+        self.assertEqual(self.posts, [])
+
+    def test_ack_is_bound_to_its_observed_consumer(self):
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('"result":"DISPATCHED"'), len(self.posts)), (0, 2, 2))
+
+    def test_false_ack_does_not_confirm_another_child(self):
+        self.mode = 'false_ack'
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_POST_UNCONFIRMED'), len(self.posts)), (3, 2, 2))
+
+    def test_hard_read_budget_stops_all_submissions(self):
+        with unittest.mock.patch.dict(self.schedule.SCHEDULE_AUTHORIZED, max_requests=8):
+            code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_HISTORY_UNKNOWN'), self.posts), (3, 2, []))
+
+    def test_missing_parent_in_sequence_is_unknown_and_new_offer_survives_a_different_prior_key(self):
+        self.admit(self.parent + 2)
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('PIN_HISTORY_UNKNOWN'), self.posts), (3, 2, []))
+        add_run(self.github, self.parent + 1, 'cycle-schedule.yml', 'manual', SHA, self.created)
+        self.steps[self.parent] = [{'name': runner.PIN_POST_STEP + '0' * 64, 'status': 'completed', 'conclusion': 'failure'}]
+        code, output = self.invoke()
+        self.assertEqual((code, output.count('"result":"DISPATCHED"'), len(self.posts)), (0, 2, 2))
 
 
 if __name__ == '__main__':
