@@ -27,12 +27,12 @@ Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`,
 
 ## Estado das decisões e gates de retenção
 
-- **RD-02(b):** expiração automática dos recibos/evidências HOM aprovada; 90 dias ainda é proposta. A elegibilidade precisa preservar `op_id`, veto `FAILED` e os registros necessários às três releases recuperáveis. O gate permanece fechado até o contrato e o mecanismo estarem prontos.
-- **RD-06(b):** manter as três últimas releases promovidas por repositório, incluindo stable e duas anteriores, aprovado. A lifecycle segue ausente até a promoção/recovery fornecer uma marca verificável para a closure OCI completa; não usar contagem genérica de manifests.
+- **RD-02(b):** expiração automática dos recibos/evidências HOM aprovada; a D59 confirmou 90 dias contados da aposentadoria. A fundação mantém o perfil de lifecycle do bucket de registros em `NONE`. A elegibilidade precisa preservar `op_id`, veto `FAILED` e os registros necessários às três releases recuperáveis. O gate permanece fechado até o contrato e o mecanismo estarem prontos.
+- **RD-06(b):** manter as três últimas releases promovidas por repositório, incluindo stable e duas anteriores, aprovado. O seletor ECR exige a marca de aposentadoria por membro da closure OCI. O gate RD-06 permanece fechado até a prova das três releases completas e dos referrers compartilhados.
 - **RD-07(a):** Object Lock definitivamente desabilitado. O root HOM não oferece variável ou gate para habilitá-lo e passa `object_lock_enabled = false` ao módulo compartilhado.
 - **RD-08(a):** SSE-S3/AES256, sem KMS, conforme acima.
 
-O root HOM mantém gates para retenção S3 e lifecycle ECR que aceitam somente `PENDING` até a configuração segura estar implementada, bloqueando o plan sem opção de configurar uma retenção insegura. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
+O root HOM mantém gates para retenção S3 e lifecycle ECR fixos em `false`. Os testes com provider mock verificam o inventário. O plan operacional continua bloqueado. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
 
 O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
 
@@ -54,3 +54,12 @@ terraform -chdir=infra/hom init -backend=false -input=false -lockfile=readonly
 terraform -chdir=infra/hom validate
 terraform -chdir=infra/hom test
 ```
+
+
+### Plano restrito e leitura após aplicação
+
+A coordenação registra o inventário para a revisão integrada do catálogo. Em cada root, o Owner salva o plano binário com a sessão temporária da conta HOM, exporta o JSON com `terraform show -json` e executa `python3 infra/tools/verify_plan.py --root hom --plan-json <json>` (ou `--root bootstrap-hom` para o backend). Conferir STS, região, backend, endereços e ações do plano antes de calcular o SHA-256 do binário. O hash do arquivo de endereços serve apenas à comparação de inventário. A aplicação usa o binário revisado mediante nova conferência do seu SHA-256. Guardar documentos administrativos e o binário em área privada.
+
+O perfil fechado exige ausência de lifecycle no bucket de registros. Para introduzir expiração após autorização, a proposta para o Owner é manter o Deny a todos salvo **um** principal administrativo nomeado, com condição `ArnNotEquals` sobre `aws:PrincipalArn` no Deny de `s3:PutLifecycleConfiguration` do bucket HOM. A role operacional segue fora da exceção. Antes de qualquer apply desse delta, verificar a autoridade efetiva sobre a política do bucket e a lifecycle. Após o apply, outra sessão relê a política, o versionamento, a criptografia, a ausência de Object Lock e as regras S3 e ECR por repositório. Incorporar os hashes lidos ao pin da fundação por revisão independente.
+
+O bootstrap D57 da role usa seu próprio plano, depois que o inventário de dados for ratificado e observado. O processo administrativo verifica STS, provedor OIDC, subject e trust, compara cada par ação/recurso da inline e relê a configuração em sessão separada. A sessão recorrente da pipeline assume a role HOM por OIDC.
