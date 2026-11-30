@@ -410,19 +410,26 @@ class HttpApi:
 
 # --------------------------------------------------------------------------------------------------------- verdict
 
+def verify_current_pull(event, api):
+    pull = api.pull(event['number'])
+    state = pull.get('state')
+    if state == 'closed':
+        raise NotJudged('the pull request is not open')
+    if state != 'open':
+        raise GateError('the pull request state is missing or invalid')
+    if pull['head']['sha'] != event['head_sha']:
+        raise GateError('the head of the pull request moved after the event')
+    if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
+        raise GateError('the base of the pull request is not the protected branch')
+
+
 def judge(event, api, run, work_dir):
     """The list of reasons the PR cannot pass (empty means it passes) and the protected paths it touches.
 
     ``run`` carries the base dir, the python, the data remote and the token. Nothing here reads the reviews or the
     checks already on the SHA: the verdict is a function of the head SHA and of the base."""
     problems = []
-    pull = api.pull(event['number'])
-    if pull['head']['sha'] != event['head_sha']:
-        raise GateError('the head of the pull request moved after the event')
-    if pull.get('state') != 'open':
-        raise NotJudged('the pull request is not open')
-    if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
-        raise GateError('the base of the pull request is not the protected branch')
+    verify_current_pull(event, api)
     # against the CURRENT tip of the protected branch (by name), not the base sha the event carries, which may be old
     behind = api.compare(DEFAULT_BRANCH, event['head_sha']).get('behind_by')
     if behind != 0:
@@ -443,8 +450,7 @@ def judge(event, api, run, work_dir):
         else:
             problems.append(f'verifier input error: {stderr or code}')
     touched = protected_touched(api.pull_files(event['number']))
-    if api.pull(event['number'])['head']['sha'] != event['head_sha']:
-        raise GateError('the head of the pull request moved while the gate ran')
+    verify_current_pull(event, api)
     return problems, touched
 
 

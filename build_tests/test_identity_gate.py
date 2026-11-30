@@ -10,8 +10,8 @@ fake GitHub API that records every check it is asked to write. What the tests pr
 - the evaluation is IDEMPOTENT: the same SHA gives the same verdict in ``opened``, ``ready_for_review``,
   ``reopened`` and a re-run, against an API that returns what the gate wrote; the gate reads neither reviews nor the
   checks already on the SHA, and only NOTES the protected paths in the summary (the review is the native one);
-- the check is written on the HEAD SHA of the event, never on the base, never when the head moved;
-- a moved head, a head that does not contain the base, a closed PR, a base that is not the protected branch, a fetch
+- the check is written on the HEAD SHA of the event, never on the base;
+- a moved head on an open PR, a head that does not contain the base, a base that is not the protected branch, a fetch
   that fails or times out, a malformed object: all are failures (fail closed);
 - the token is never on a command line nor in the environment of any child but the one that fetches; the hosts and
   the protected branch are constants; nothing of the PR reaches the log or the summary as a runner command.
@@ -645,6 +645,33 @@ class TheStateOfThePullRequest(unittest.TestCase):
             world.run()
             self.assertEqual(world.verdicts(), [(world.head, 'failure')], moved_at)
             self.assertIn('moved', world.api.created[0]['summary'])
+
+    def test_closed_at_either_read_skips_publication_even_if_the_head_moved(self):
+        for closed_at in ('first', 'last'):
+            for moved in (False, True):
+                with self.subTest(closed_at=closed_at, moved=moved):
+                    world = World(self)
+                    world.pr({'docs/readme.md': 'x'})
+                    opened = world.api.pull(NUMBER)
+                    closed = dict(opened, state='closed', head={'sha': 'f' * 40 if moved else world.head})
+                    reads = [closed] if closed_at == 'first' else [opened, closed]
+                    with mock.patch.object(world.api, 'pull', side_effect=reads) as pull:
+                        self.assertEqual(world.run(), 0)
+                    self.assertEqual(pull.call_count, len(reads))
+                    self.assertEqual(world.verdicts(), [])
+
+    def test_invalid_or_missing_state_at_either_read_fails_closed(self):
+        for invalid in ({'state': 'unexpected'}, {}):
+            for invalid_at in ('first', 'last'):
+                with self.subTest(invalid=invalid, invalid_at=invalid_at):
+                    world = World(self)
+                    world.pr({'docs/readme.md': 'x'})
+                    opened = world.api.pull(NUMBER)
+                    reads = [invalid] if invalid_at == 'first' else [opened, invalid]
+                    with mock.patch.object(world.api, 'pull', side_effect=reads):
+                        world.run()
+                    self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+                    self.assertIn('state is missing or invalid', world.api.created[0]['summary'])
 
     def test_a_head_that_does_not_contain_the_base_is_blocked(self):
         world = World(self)
