@@ -1,0 +1,12 @@
+# Variante "dev": usada só no estágio de build (multi-stage) da aplicação,
+# para rodar `npm install`/`npm ci`. Nunca deve ser a imagem final publicada
+# em produção — para isso use {{unit}}.yaml (sem npm/busybox/shell).
+include: {{apko_include}}
+contents:
+  packages:
+    - {{selected_package}}
+    - {{dev_package_npm}}
+    # npm's scripts start with `#!/usr/bin/env node`; busybox provides
+    # /usr/bin/env, otherwise npm fails with "bad interpreter".
+    - {{dev_package_busybox}}
+{{environment_block}}

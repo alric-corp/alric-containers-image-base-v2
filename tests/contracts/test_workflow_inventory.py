@@ -74,7 +74,7 @@ STATED = ('factory-v2-destination-DEV',
           ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-policy-dev'),
           ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
           ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
-          ('consumer-smoke-dev',))
+          ('aws-readonly-proof', 'consumer-smoke-dev'))
 
 
 def contract_inventory(text):
@@ -226,7 +226,8 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertEqual(sorted(writers), sorted(inside + outside + readers + outside_readers))
         self.assertEqual({job for jobs in writers.values() for job in jobs},
                          {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
-                          'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke'})
+                          'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
+                           'readonly-proof'})
 
     def test_a_listed_writer_that_disappears_fails(self):
         (self.copy / 'sign-dev.yml').unlink()

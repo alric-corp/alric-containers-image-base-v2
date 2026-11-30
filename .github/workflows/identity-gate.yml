@@ -1,0 +1,53 @@
+# Protected identity gate of the #234 (D60 5). docs/engineering/gate-protegido-identidade-d60.md
+#
+# pull_request_target: the definition of this file comes from the default branch, so a pull request cannot
+# edit or delete it, and the code that runs is the checkout of the BASE. The pull request is never checked out
+# and nothing that comes from it is executed: pipeline/scripts/identity_gate.py reads its tree as data
+# (git fetch of the PR ref into an empty bare repository, git ls-tree, git cat-file) and runs only the
+# verifier of the base on it. No secret, no cache, no cloud token. checks: write exists only to record the
+# result as the check "identity-gate" on the HEAD SHA of the pull request, because the job of this event is
+# recorded on the commit of the default branch. The verdict is that check, not the exit of the job.
+name: Factory - gate de identidade (base protegida)
+
+on:
+  pull_request_target:
+    branches: [develop]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+
+concurrency:
+  group: identity-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Identity gate runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the BASE branch (never the head of the pull request)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python 3.15
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Judge the pull request as data with the code of the base
+        env:
+          GATE_TOKEN: ${{ github.token }}
+          GATE_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          "$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"

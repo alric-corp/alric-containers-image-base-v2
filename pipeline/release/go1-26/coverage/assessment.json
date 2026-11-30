@@ -1,0 +1,835 @@
+{
+ "assessed_on": "2026-11-20",
+ "components": [
+  {
+   "database_identifier": "module \"stdlib\" of vuln.go.dev (Trivy: package \"stdlib\", type gobinary)",
+   "embedded_in": "every executable of the toolchain and every binary a consumer builds with it",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "SEEN",
+   "name": "stdlib",
+   "version": "go1.26.11",
+   "vulndb_evaluation": "SEEN"
+  },
+  {
+   "database_identifier": "module \"toolchain\" of vuln.go.dev; no scanner identifier",
+   "embedded_in": "go, gofmt and the executables of pkg/tool",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "toolchain",
+   "version": "go1.26.11",
+   "vulndb_evaluation": "SEEN"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/crypto\" of vuln.go.dev; entries that also name \"stdlib\" are seen through it",
+   "embedded_in": "standard library packages, so every consumer binary that imports them",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/crypto",
+   "vendored_in": "src/vendor",
+   "version": "v0.46.1-0.20251210140736-7dacc380ba00",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/net\" of vuln.go.dev; entries that also name \"stdlib\" are seen through it",
+   "embedded_in": "standard library packages, so every consumer binary that imports them",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/net",
+   "vendored_in": "src/vendor",
+   "version": "v0.47.1-0.20261008201845-026a91c07857",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/sys\" of vuln.go.dev; entries that also name \"stdlib\" are seen through it",
+   "embedded_in": "standard library packages, so every consumer binary that imports them",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/sys",
+   "vendored_in": "src/vendor",
+   "version": "v0.39.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/text\" of vuln.go.dev; entries that also name \"stdlib\" are seen through it",
+   "embedded_in": "standard library packages, so every consumer binary that imports them",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/text",
+   "vendored_in": "src/vendor",
+   "version": "v0.32.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"github.com/google/pprof\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "github.com/google/pprof",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.0.0-20251114195745-4902fdda35c8",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"github.com/ianlancetaylor/demangle\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "github.com/ianlancetaylor/demangle",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.0.0-20250417193237-f615e6bd150b",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/arch\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/arch",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.23.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/build\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/build",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.0.0-20251128064159-b9bfd88b30e8",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/mod\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/mod",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.30.1-0.20260813213631-9239cba97fbe",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/sync\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/sync",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.19.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/sys\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/sys",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.39.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/telemetry\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/telemetry",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.0.0-20251128220624-abf20d0e57ec",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/term\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/term",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.38.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/text\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/text",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.32.0",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"golang.org/x/tools\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "golang.org/x/tools",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.39.1-0.20260527181557-0f52e3809b35",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  },
+  {
+   "database_identifier": "module \"rsc.io/markdown\" of vuln.go.dev; entries that also name \"toolchain\" are seen through it",
+   "embedded_in": "the executables of the toolchain only",
+   "image_scan": "NOT_SEEN",
+   "isolated_binary_scan": "NOT_SEEN",
+   "name": "rsc.io/markdown",
+   "vendored_in": "src/cmd/vendor",
+   "version": "v0.0.0-20240306144322-0bf8f97ee8ef",
+   "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
+  }
+ ],
+ "conclusion": {
+  "for_a_switch": "D41 (4): no unit switches without the single gate. For Go the gate cannot rely on the image scan; it needs the isolated binary scan and the vulndb evaluation of the pinned version. The image scan of Wolfi go-1.26 is itself partial (control: 29 of 69).",
+  "image_scan_of_the_route": "BLIND. Trivy drops the files an OS package installed, and image-base-go-1-26 has no entry in the Wolfi security database, so the image scan reports nothing for Go at any version: control 1.26.0 gives 0 of the expected entries.",
+  "isolated_binary_scan": "Sees the stdlib entries (control: all of them) and none of the toolchain entries or of the vendored modules, which the build information of the toolchain does not list.",
+  "vendored_code": "GO-2026-5970 (CVE-2026-56852) is a candidate no source covers: unicode/norm of x/text v0.32.0, vendored unchanged in src/vendor and src/cmd/vendor, called by vendor/golang.org/x/net/idna (NFC.String, IsNormalString, QuickSpan); fixed in x/text v0.39.0; vuln.go.dev has no stdlib entry. Reachability from net/http is neither proven nor ruled out here. Wolfi go-1.26 builds the same source, so it is not a regression of the route. GO-2026-5024 is Windows only.",
+  "vulndb_evaluation": "coverage/vulndb-advisories.py sees every stdlib and toolchain entry for a version (control: all of them); it does not see vendored-only entries."
+ },
+ "pins": {
+  "binaries": {
+   "aarch64 bin/go": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb",
+   "aarch64 bin/gofmt": "241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05",
+   "x86_64 bin/go": "95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d",
+   "x86_64 bin/gofmt": "cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5"
+  },
+  "tarballs": {
+   "go1.26.11.linux-amd64.tar.gz": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
+   "go1.26.11.linux-arm64.tar.gz": "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e"
+  }
+ },
+ "review_basis": [
+  {
+   "bytes": 3599175,
+   "id": "vuln-go-dev-vulndb",
+   "scope_note": "Official Go vulnerability database, index modified 2026-11-11T02:51:11Z; read 2026-11-20T05:12Z.",
+   "sha256": "714ff02d9533ec6ca269e565b61b27cbd959aa0af89d51f318261322e875861c",
+   "url": "https://vuln.go.dev/vulndb.zip"
+  },
+  {
+   "bytes": 41730,
+   "id": "go-dev-doc-vuln-database",
+   "scope_note": "Defines the module names: \"stdlib\" for the standard library, \"toolchain\" for the go command.",
+   "sha256": "dda67f78a8f6fa869342b55a56f17256fbab72e207c96f314e8faaa9ef1d4707",
+   "url": "https://go.dev/doc/security/vuln/database"
+  },
+  {
+   "bytes": 2991,
+   "id": "trivy-0.76.2-sysfile-filter",
+   "scope_note": "Removes from the language results the files an OS package installed: the reason the image scan does not see the route.",
+   "sha256": "04bb423515247c90adbcc68d0a8badabdd9b52425f52b72cb557fdcc6089fafd",
+   "url": "https://raw.githubusercontent.com/aquasecurity/trivy/v0.76.2/pkg/fanal/handler/sysfile/filter.go"
+  },
+  {
+   "bytes": 52714130,
+   "id": "trivy-0.76.2-linux-64bit",
+   "scope_note": "The scanner the workflow pins (verifier_tools.py TRIVY_SHA256).",
+   "sha256": "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf",
+   "url": "https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz"
+  },
+  {
+   "bytes": 9236390,
+   "id": "x-text-v0.32.0",
+   "scope_note": "The x/text version vendored in go1.26.11; its unicode/norm equals the vendored copy byte for byte.",
+   "sha256": "bc6c70d37c37bc625a83abd48ee32372b459a8c559a1cf5f25dfbf7c7941f81b",
+   "url": "https://proxy.golang.org/golang.org/x/text/@v/v0.32.0.zip"
+  },
+  {
+   "bytes": 7015149,
+   "id": "x-text-v0.39.0",
+   "scope_note": "First x/text with the fix of GO-2026-5970; its unicode/norm differs in forminfo.go, iter.go and normalize.go.",
+   "sha256": "cbfa33111dfa6cbafef63103b82c544d35df425824ac94ea19629a12bdbf0523",
+   "url": "https://proxy.golang.org/golang.org/x/text/@v/v0.39.0.zip"
+  },
+  {
+   "bytes": 66768540,
+   "id": "control-go1.26.0-linux-amd64",
+   "scope_note": "Control: an older official toolchain, packaged by the route recipe.",
+   "sha256": "aac1b08a0fb0c4e0a7c1555beb7b59180b05dfc5a3d62e40e9de90cd42f88235",
+   "url": "https://dl.google.com/go/go1.26.0.linux-amd64.tar.gz"
+  }
+ ],
+ "scanner": {
+  "control_go1.26.0_amd64": {
+   "expected": {
+    "stdlib": 48,
+    "toolchain": 21
+   },
+   "isolated_binaries": {
+    "language_packages": [
+     "stdlib@v1.26.0"
+    ],
+    "language_results": 10,
+    "os_packages": 0,
+    "outside_the_expected_list": [],
+    "secrets": 0,
+    "stdlib": 48,
+    "toolchain": 0,
+    "vulnerabilities": 48
+   },
+   "route_image": {
+    "language_packages": [],
+    "language_results": 0,
+    "os_packages": 12,
+    "outside_the_expected_list": [],
+    "secrets": 0,
+    "stdlib": 0,
+    "toolchain": 0,
+    "vulnerabilities": 0
+   },
+   "wolfi_image_go-1.26_1.26.0-r0": {
+    "language_packages": [],
+    "language_results": 0,
+    "os_packages": 37,
+    "outside_the_expected_list": [],
+    "secrets": 0,
+    "stdlib": 23,
+    "toolchain": 6,
+    "vulnerabilities": 29
+   }
+  },
+  "database": {
+   "DownloadedAt": "2026-11-20T05:18:16.501549875Z",
+   "NextUpdate": "2026-11-21T01:04:07.386165093Z",
+   "UpdatedAt": "2026-11-20T01:04:07.386165244Z",
+   "Version": 2
+  },
+  "pinned_version": {
+   "amd64": {
+    "isolated_binaries": {
+     "language_packages": [
+      "stdlib@v1.26.11"
+     ],
+     "language_results": 10,
+     "os_packages": 0,
+     "secrets": 0,
+     "vulnerabilities": 0
+    },
+    "route_image": {
+     "language_packages": [],
+     "language_results": 0,
+     "listed": {
+      "language_packages": [],
+      "language_results": 0,
+      "os_packages": 12,
+      "secrets": 0,
+      "vulnerabilities": 0
+     },
+     "os_packages": 12,
+     "secrets": 0,
+     "vulnerabilities": 0
+    },
+    "wolfi_image_go-1.26_1.26.11-r0": {
+     "language_packages": [],
+     "language_results": 0,
+     "os_packages": 12,
+     "secrets": 0,
+     "vulnerabilities": 0
+    }
+   },
+   "arm64": {
+    "isolated_binaries": {
+     "language_packages": [
+      "stdlib@v1.26.11"
+     ],
+     "language_results": 10,
+     "os_packages": 0,
+     "secrets": 0,
+     "vulnerabilities": 0
+    },
+    "route_image": {
+     "language_packages": [],
+     "language_results": 0,
+     "listed": {
+      "language_packages": [],
+      "language_results": 0,
+      "os_packages": 12,
+      "secrets": 0,
+      "vulnerabilities": 0
+     },
+     "os_packages": 12,
+     "secrets": 0,
+     "vulnerabilities": 0
+    },
+    "wolfi_image_go-1.26_1.26.11-r0": {
+     "language_packages": [],
+     "language_results": 0,
+     "os_packages": 12,
+     "secrets": 0,
+     "vulnerabilities": 0
+    }
+   }
+  },
+  "trivy": "0.76.2",
+  "workflow_flags": [
+   "--severity",
+   "CRITICAL,HIGH,MEDIUM,LOW",
+   "--ignore-unfixed",
+   "--exit-code",
+   "1",
+   "--scanners",
+   "vuln,secret"
+  ]
+ },
+ "schema_version": 1,
+ "scope": "official-go-embedded",
+ "subjects": [
+  {
+   "architecture": "amd64",
+   "executables": [
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/go",
+     "module_dependencies": 0,
+     "path": "bin/go",
+     "sha256": "95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/gofmt",
+     "module_dependencies": 0,
+     "path": "bin/gofmt",
+     "sha256": "cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/asm",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/asm",
+     "sha256": "ce3e213b451ce7f84d6fece8c1229c05f7cdd007a72a03167a201f72143f6b9a"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/cgo",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/cgo",
+     "sha256": "b876cc06cf5d4b194a8c5afd4e0ec03344409eced5fbda1afa3370e3b84dcc87"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/compile",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/compile",
+     "sha256": "896a17923b901c9581505c08e8ed1c5a2a6b1b519beb457ceb106f1b59373329"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/cover",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/cover",
+     "sha256": "4f839a5f1d39d8e8b57ee13c792bb6166f93e54865dab7e014243cceae7fcd2d"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/fix",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/fix",
+     "sha256": "855bf149ed22c3337f6f37f4576007defc454ef5d410eff01e7419a990226270"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/link",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/link",
+     "sha256": "f2e750ca33de93eae493abef851eec050e368c6840f18d1fb03a73b7a696e928"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/preprofile",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/preprofile",
+     "sha256": "254842f95704c6d72ff63f88956067a7c6d250997f91fd30a42ff75b0ccd7495"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/vet",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_amd64/vet",
+     "sha256": "5eb1c6a4b47d6c8ffda1cc23ef2506ad9811e6daea4d0c8a1c07691895e195ff"
+    }
+   ],
+   "tarball": "go1.26.11.linux-amd64.tar.gz",
+   "tarball_sha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
+   "vendored": {
+    "src/cmd/vendor": {
+     "modules": [
+      {
+       "packages": 13,
+       "path": "github.com/google/pprof",
+       "version": "v0.0.0-20251114195745-4902fdda35c8"
+      },
+      {
+       "packages": 1,
+       "path": "github.com/ianlancetaylor/demangle",
+       "version": "v0.0.0-20250417193237-f615e6bd150b"
+      },
+      {
+       "packages": 7,
+       "path": "golang.org/x/arch",
+       "version": "v0.23.0"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/build",
+       "version": "v0.0.0-20251128064159-b9bfd88b30e8"
+      },
+      {
+       "packages": 9,
+       "path": "golang.org/x/mod",
+       "version": "v0.30.1-0.20260813213631-9239cba97fbe"
+      },
+      {
+       "packages": 2,
+       "path": "golang.org/x/sync",
+       "version": "v0.19.0"
+      },
+      {
+       "packages": 3,
+       "path": "golang.org/x/sys",
+       "version": "v0.39.0"
+      },
+      {
+       "packages": 10,
+       "path": "golang.org/x/telemetry",
+       "version": "v0.0.0-20251128220624-abf20d0e57ec"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/term",
+       "version": "v0.38.0"
+      },
+      {
+       "packages": 8,
+       "path": "golang.org/x/text",
+       "version": "v0.32.0"
+      },
+      {
+       "packages": 75,
+       "path": "golang.org/x/tools",
+       "version": "v0.39.1-0.20260527181557-0f52e3809b35"
+      },
+      {
+       "packages": 1,
+       "path": "rsc.io/markdown",
+       "version": "v0.0.0-20240306144322-0bf8f97ee8ef"
+      }
+     ],
+     "modules_txt_sha256": "9a5563348644d584def106a66119801a70afadca479e4c830835e9c4658ad69d"
+    },
+    "src/vendor": {
+     "modules": [
+      {
+       "packages": 6,
+       "path": "golang.org/x/crypto",
+       "version": "v0.46.1-0.20251210140736-7dacc380ba00"
+      },
+      {
+       "packages": 7,
+       "path": "golang.org/x/net",
+       "version": "v0.47.1-0.20261008201845-026a91c07857"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/sys",
+       "version": "v0.39.0"
+      },
+      {
+       "packages": 4,
+       "path": "golang.org/x/text",
+       "version": "v0.32.0"
+      }
+     ],
+     "modules_txt_sha256": "8d0dfaaf7baa0ccba28463884bc22cd1e00f017162f915f43cb3c67502515ae3"
+    }
+   }
+  },
+  {
+   "architecture": "arm64",
+   "executables": [
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/go",
+     "module_dependencies": 0,
+     "path": "bin/go",
+     "sha256": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/gofmt",
+     "module_dependencies": 0,
+     "path": "bin/gofmt",
+     "sha256": "241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/asm",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/asm",
+     "sha256": "32ed3ab570e39f6985366b334fb3055e7c5bd456ecbf5914a79431a6607d9d53"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/cgo",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/cgo",
+     "sha256": "e5fd2b23afaec91cc68c97d0da63fe53c8fee6fc72682624a72bb3f49daca479"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/compile",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/compile",
+     "sha256": "fcd8ab38428db95acaa3e732570798c354ccbf8521394396acc29549c3e69d68"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/cover",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/cover",
+     "sha256": "cc59acb131f6f7300fd23f3947d80a0ae6e43bbf51f20c99974be11512edb4fe"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/fix",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/fix",
+     "sha256": "a14cebf88a703d5c87eba6829240d2069777fc6d70f990e03fd75a8c69e406fe"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/link",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/link",
+     "sha256": "5e859e890df2721a8f8ac99dad225194ac001c8d4dd769c4ac4c9cb56cb570b5"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/preprofile",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/preprofile",
+     "sha256": "15647b6c3bed1de783c61200e26b2289ed439b8d8d6a49213ff7c210f47e3602"
+    },
+    {
+     "go": "go1.26.11",
+     "main_package": "cmd/vet",
+     "module_dependencies": 0,
+     "path": "pkg/tool/linux_arm64/vet",
+     "sha256": "af749b3609e3ed86536e90ee42156d401d6f43687c37685446adfe401552202b"
+    }
+   ],
+   "tarball": "go1.26.11.linux-arm64.tar.gz",
+   "tarball_sha256": "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e",
+   "vendored": {
+    "src/cmd/vendor": {
+     "modules": [
+      {
+       "packages": 13,
+       "path": "github.com/google/pprof",
+       "version": "v0.0.0-20251114195745-4902fdda35c8"
+      },
+      {
+       "packages": 1,
+       "path": "github.com/ianlancetaylor/demangle",
+       "version": "v0.0.0-20250417193237-f615e6bd150b"
+      },
+      {
+       "packages": 7,
+       "path": "golang.org/x/arch",
+       "version": "v0.23.0"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/build",
+       "version": "v0.0.0-20251128064159-b9bfd88b30e8"
+      },
+      {
+       "packages": 9,
+       "path": "golang.org/x/mod",
+       "version": "v0.30.1-0.20260813213631-9239cba97fbe"
+      },
+      {
+       "packages": 2,
+       "path": "golang.org/x/sync",
+       "version": "v0.19.0"
+      },
+      {
+       "packages": 3,
+       "path": "golang.org/x/sys",
+       "version": "v0.39.0"
+      },
+      {
+       "packages": 10,
+       "path": "golang.org/x/telemetry",
+       "version": "v0.0.0-20251128220624-abf20d0e57ec"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/term",
+       "version": "v0.38.0"
+      },
+      {
+       "packages": 8,
+       "path": "golang.org/x/text",
+       "version": "v0.32.0"
+      },
+      {
+       "packages": 75,
+       "path": "golang.org/x/tools",
+       "version": "v0.39.1-0.20260527181557-0f52e3809b35"
+      },
+      {
+       "packages": 1,
+       "path": "rsc.io/markdown",
+       "version": "v0.0.0-20240306144322-0bf8f97ee8ef"
+      }
+     ],
+     "modules_txt_sha256": "9a5563348644d584def106a66119801a70afadca479e4c830835e9c4658ad69d"
+    },
+    "src/vendor": {
+     "modules": [
+      {
+       "packages": 6,
+       "path": "golang.org/x/crypto",
+       "version": "v0.46.1-0.20251210140736-7dacc380ba00"
+      },
+      {
+       "packages": 7,
+       "path": "golang.org/x/net",
+       "version": "v0.47.1-0.20261008201845-026a91c07857"
+      },
+      {
+       "packages": 1,
+       "path": "golang.org/x/sys",
+       "version": "v0.39.0"
+      },
+      {
+       "packages": 4,
+       "path": "golang.org/x/text",
+       "version": "v0.32.0"
+      }
+     ],
+     "modules_txt_sha256": "8d0dfaaf7baa0ccba28463884bc22cd1e00f017162f915f43cb3c67502515ae3"
+    }
+   }
+  }
+ ],
+ "unit": "go1-26",
+ "version": "1.26.11",
+ "vulndb": {
+  "entries_for_the_pinned_version": {
+   "stdlib": 0,
+   "toolchain": 0
+  },
+  "vendored_code_is_reported_as_stdlib": "19 entries name both \"stdlib\" and golang.org/x/net with the same CVE; the stdlib side names the standard package that embeds the vendored code.",
+  "vendored_module_entries": {
+   "assessed": [
+    {
+     "aliases": [
+      "CVE-2026-39824"
+     ],
+     "goos": [
+      "windows"
+     ],
+     "id": "GO-2026-5024",
+     "module": "golang.org/x/sys",
+     "tree": "src/cmd/vendor",
+     "vendored_packages": [
+      "golang.org/x/sys/windows"
+     ],
+     "vendored_version": "v0.39.0",
+     "verdict": "NOT_APPLICABLE_GOOS"
+    },
+    {
+     "aliases": [
+      "CVE-2020-14040",
+      "GHSA-5rcv-m4m3-hfh7"
+     ],
+     "goos": null,
+     "id": "GO-2020-0015",
+     "module": "golang.org/x/text",
+     "tree": "src/cmd/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/transform"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "VERSION_OUT_OF_RANGE"
+    },
+    {
+     "aliases": [
+      "CVE-2021-38561",
+      "GHSA-ppp9-7jff-5vj2"
+     ],
+     "goos": null,
+     "id": "GO-2021-0113",
+     "module": "golang.org/x/text",
+     "tree": "src/cmd/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/language"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "VERSION_OUT_OF_RANGE"
+    },
+    {
+     "aliases": [
+      "CVE-2022-32149",
+      "GHSA-69ch-w2m2-3vjp"
+     ],
+     "goos": null,
+     "id": "GO-2022-1059",
+     "module": "golang.org/x/text",
+     "tree": "src/cmd/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/language"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "VERSION_OUT_OF_RANGE"
+    },
+    {
+     "aliases": [
+      "CVE-2026-56852"
+     ],
+     "goos": null,
+     "id": "GO-2026-5970",
+     "module": "golang.org/x/text",
+     "tree": "src/cmd/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/unicode/norm"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "CANDIDATE"
+    },
+    {
+     "aliases": [
+      "CVE-2020-14040",
+      "GHSA-5rcv-m4m3-hfh7"
+     ],
+     "goos": null,
+     "id": "GO-2020-0015",
+     "module": "golang.org/x/text",
+     "tree": "src/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/transform"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "VERSION_OUT_OF_RANGE"
+    },
+    {
+     "aliases": [
+      "CVE-2026-56852"
+     ],
+     "goos": null,
+     "id": "GO-2026-5970",
+     "module": "golang.org/x/text",
+     "tree": "src/vendor",
+     "vendored_packages": [
+      "golang.org/x/text/unicode/norm"
+     ],
+     "vendored_version": "v0.32.0",
+     "verdict": "CANDIDATE"
+    }
+   ],
+   "package_not_vendored": 56
+  }
+ }
+}

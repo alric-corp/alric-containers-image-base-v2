@@ -39,7 +39,7 @@ ficam fora estados, planos, `*.tfvars` e `*_override.tf` (`infra/.gitignore`).
 
 | Caminho | Conteúdo |
 | --- | --- |
-| `catalog/` | `model.py` (tipos), `units.py` (as nove unidades e `validate_selection`) |
+| `catalog/` | `model.py` (tipos), `units.py` (as doze unidades e `validate_selection`) |
 | `lifecycle/` | `identity.py`, `model.py`, `ports.py`, `rules.py`, `usecases.py` |
 | `adapters/` | Codecs e políticas puras: `release_codec.py`, `receipt_codec.py`, `state_codec.py`, `policy_codec.py`, `json_records.py`; registros S3 (`s3_releases.py`, `s3_receipts.py`, `s3_states.py`); registro de imagens (`ecr_registry.py`, `ecr_index.py`); verificador e gates (`verifier.py`, `verifier_report.py`, `verifier_evidence.py`, `dev_verifier.py`, `trust_policy.py`, `scan_policy.py`); destino (`destination.py`); políticas em arquivo (`file_policies.py`); saúde (`health_capture.py`, `health_collection.py`, `health_classification.py`, `health_actions.py`, `health_contract.py`, `health_delivery.py`) |
 | `drivers/` | `s3.py`, `s3_configuration.py`, `sts.py`, `ecr.py`, `policy_files.py`, `clock.py`, `verifier_tools.py`, `github_health_delivery.py` |
@@ -67,7 +67,7 @@ Os subdiretórios `<membro>.oci/`, `reports/` e `upload-*` que o build cria dent
 | Arquivo | Conteúdo |
 | --- | --- |
 | `producers.json` | Produtores aceitos (repositório e identificadores numéricos) |
-| `promotion/DEV.json` | Política de promoção de DEV: habilitada, as nove unidades com seus membros, `soak_hours` 0 |
+| `promotion/DEV.json` | Política de promoção de DEV: habilitada, as doze unidades com seus membros, `soak_hours` 0 |
 | `promotion/HOM.json` | Política de HOM: **desabilitada**, sem unidades, `soak_hours` 0 (o HOM não tem piso de soak desde a D51; antes era 6) |
 | `quarantine.json` | Digests de índice em quarentena; a lista está vazia |
 
@@ -85,7 +85,7 @@ promoção real; o teste `tests/contracts/test_policies_directory_closed.py` pre
 | `bootstrap/` | Estado do Terraform e seus controles |
 | `dev/` | Buckets de registros e de conformidade, um repositório ECR por artefato e o repositório de conformidade, com a lifecycle policy de cada um (`policies/`) |
 | `modules/ecr-repository`, `modules/s3-bucket` | Módulos reutilizados |
-| `catalog/artifacts.json` | Lista dos 18 artefatos; `infra/dev` a lê com `jsondecode` e o teste de paridade a compara com o catálogo do pacote |
+| `catalog/artifacts.json` | Lista dos 24 artefatos; `infra/dev` a lê com `jsondecode` e o teste de paridade a compara com o catálogo do pacote |
 | `tools/verify_plan.py` | Confere o JSON de um plano salvo contra o contrato |
 
 O contrato é [`docs/engineering/contrato-ambiente-aws-cl-10.md`](../engineering/contrato-ambiente-aws-cl-10.md).

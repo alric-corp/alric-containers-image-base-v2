@@ -10,6 +10,7 @@
 | Responsáveis | nesta rodada sem Claude: coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Kiro implementa Terraform, testes offline e verificador de plano nos 38 caminhos da CO-06 (§13.1, depois da emenda de 2026-11-04); Codex revisa essa parte e seus mutantes. O driver S3 é implementado pelo Kiro e revisado pelo Codex (CL-11; decisão C1 do owner de 2026-10-26, que substitui a atribuição anterior do driver ao Codex com revisão do Kiro). Inventário/read-back seguem a KI-09 e a identidade autorizada; coleta de infraestrutura pelo próprio autor precisa de conferência independente do Codex. Identidades, perfis, decisões do §12 e apply: owner |
 | Gate de aceite | um só, na integração da CO-06 (§13.4), com a revisão independente por componente no SHA exato (Terraform pelo Codex, driver S3 pelo Codex), porque S3, ECR e identidade são operações sensíveis (acordo §1). Defeito material bloqueia; observação editorial vai para o backlog do roadmap §8, sem nova rodada. O apply e o read-back têm critérios próprios (§13.5) |
 | Evidência | Anexo B é histórico e não valida o delta atual. A role operator foi preparada, ajustada e relida em AWS por pedidos específicos do owner, fora da IaC (§5.2.1); os registros locais do Codex comprovam sua configuração, não a assunção real por um workflow. A consolidação offline não autoriza Terraform, conformidade hospedada ou novo gate de implementação |
+| Emenda 2026-11-24 (HOM) | Seção **§14** nova e notas "superado por §14" nos §11 e §12, a partir das decisões do Owner RD-02(b), RD-06(b), RD-07(a) e RD-08(a) (#41, comentário 7122082119) e dos pontos de emenda do Codex (7123062986, 7123063019). Só HOM e só texto: acrescenta, não apaga, não cria recurso nem muda permissão. O prazo de 90 dias foi **aprovado pelo Owner em 2026-11-24 (D59)** (#36, comentário 7131656216, item 4), e a expiração continua fail-closed até os mecanismos R-1 a R-3 e C-1 a C-8 existirem e estarem provados. Os fixtures e a tabela de requisitos do §4, que são de DEV, não mudam |
 
 Consolidação preparada pelo Codex na branch própria `v2-03/codex-aws-contract-alignment`, a pedido do owner durante a pausa do integrador, a partir dos rascunhos arquivados de 2026-10-23. Não modifica a branch do Claude nem inicia implementação. As pendências explícitas do owner continuam abertas; os dois trechos colados não transmitidos não são tratados como decisões. Referências à publicação pelo integrador descrevem o gate futuro, não uma integração já realizada.
 
@@ -32,7 +33,7 @@ Objetivo: a primeira fundação AWS da V2 em DEV, criada do zero, com recursos S
 | Root | Recursos | Recursos gerenciados no plano |
 | --- | --- | --- |
 | `infra/bootstrap` | bucket de estado do Terraform e os seus controles | 6 |
-| `infra/dev` | bucket de registros; dois buckets de conformidade; 18 repositórios `image-base-<artefato>` e o repositório `distroless-v2-conformance`, cada um com a sua lifecycle policy; nenhuma role IAM: a role única de pipeline (a operator da E-9) não é recurso gerido | 57 |
+| `infra/dev` | bucket de registros; dois buckets de conformidade; 24 repositórios `image-base-<artefato>` e o repositório `distroless-v2-conformance`, cada um com a sua lifecycle policy; nenhuma role IAM: a role única de pipeline (a operator da E-9) não é recurso gerido | 69 |
 
 Cada root lê também `data.aws_caller_identity.current`, que só serve de guarda de conta (§6.5).
 
@@ -87,7 +88,7 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 
 - Conta `712107929769`, região `us-east-1`, partição `aws`. Nenhum recurso tem o argumento `region` por recurso: vale a região do provider.
 - Os nomes físicos são exatamente os da D-A4. Os ARNs usados em políticas são montados a partir desses nomes, como texto literal, para serem conhecidos no plano (com provider simulado, ARNs computados são desconhecidos no plano, [F21] VERIFICADO): `arn:aws:s3:::<bucket>`, `arn:aws:ecr:us-east-1:712107929769:repository/<nome>`, `arn:aws:iam::712107929769:role/<nome>`.
-- Os 18 artefatos vêm só de `infra/catalog/artifacts.json` (§6.6), lido com `jsondecode(file(...))`.
+- Os 24 artefatos vêm só de `infra/catalog/artifacts.json` (§6.6), lido com `jsondecode(file(...))`.
 - Tags pelo argumento `tags` de cada recurso, nunca por `default_tags` do provider: os testes conferem o valor configurado, e `tags_all` é desconhecido no plano simulado ([F21], VERIFICADO). Base `T`: `ManagedBy = "Terraform"`, `Repository = "alric-corp/alric-containers-image-base-v2"`, `Root = "infra/bootstrap"` ou `"infra/dev"`, `Environment = "DEV"`. Cada recurso acrescenta `Purpose`; os `image-base-*` acrescentam também `Artifact = "<artefato>"`.
 - `lifecycle { prevent_destroy = true }` em todo bucket e em todo repositório ECR. `force_destroy = false` nos buckets e `force_delete = false` nos repositórios.
 - Nenhum `bucket_namespace` é configurado: vale o padrão `global` da D-A4 ([F22], VERIFICADO no esquema do provider 6.70.0). Nenhum `expected_bucket_owner` nos recursos S3: o argumento está depreciado no 6.70.0 ([F22], VERIFICADO).
@@ -143,7 +144,7 @@ Repositórios (chamadas de `modules/ecr-repository`):
 
 | Chamada | Nome físico | Recursos | Lifecycle policy | Tags extras |
 | --- | --- | --- | --- | --- |
-| `module.image_base_repository["<artefato>"]`, `for_each = toset(local.artifacts)`, 18 instâncias | `image-base-<artefato>` | `aws_ecr_repository.this`, `aws_ecr_lifecycle_policy.this` | `infra/dev/policies/ecr-lifecycle-image-base.json` (§10) | `Purpose = "image-base"`, `Artifact = "<artefato>"` |
+| `module.image_base_repository["<artefato>"]`, `for_each = toset(local.artifacts)`, 24 instâncias | `image-base-<artefato>` | `aws_ecr_repository.this`, `aws_ecr_lifecycle_policy.this` | `infra/dev/policies/ecr-lifecycle-image-base.json` (§10) | `Purpose = "image-base"`, `Artifact = "<artefato>"` |
 | `module.conformance_repository` | `distroless-v2-conformance` | idem | `infra/dev/policies/ecr-lifecycle-conformance.json` (§10) | `Purpose = "conformance"` |
 
 Configuração de todo repositório, fixa no módulo: `image_tag_mutability = "IMMUTABLE_WITH_EXCLUSION"`, exatamente um `image_tag_mutability_exclusion_filter { filter = "stable", filter_type = "WILDCARD" }`, `encryption_configuration { encryption_type = "AES256" }`, `image_scanning_configuration { scan_on_push = true }`, `force_delete = false`, `prevent_destroy`. A lifecycle policy usa `repository = aws_ecr_repository.this.name`. Nenhuma `aws_ecr_repository_policy`.
@@ -154,7 +155,7 @@ Role IAM: **nenhuma**. Desde a emenda de 2026-11-04 o Terraform deixa de criar r
 
 O root também tem `data.aws_caller_identity.current`, com a mesma `postcondition` do §3.2.
 
-Total do plano: 6 + 7 + 6 recursos de buckets, 36 dos `image-base-*` e 2 do repositório de conformidade, ou seja, **57** recursos gerenciados (53 até a decisão do owner de 2026-11-10, que acrescentou os 4 de `python3-13-dev` e `python3-14-dev`; antes, 57 até a emenda, que tirou os 4 da role de conformidade). Derivação: 19 + 36 + 2 = 57, igual ao número de linhas da lista abaixo; a fatia de implementação a confirma pelo plano. Endereços exatos, o conteúdo de `infra/dev/tests/expected/plan-addresses.txt` (§6.9):
+Total do plano: 6 + 7 + 6 recursos de buckets, 48 dos `image-base-*` e 2 do repositório de conformidade, ou seja, **69** recursos gerenciados (57 até a D11 do owner, de 2026-11-19, no #211, que acrescentou os 12 de `go1-27`, `nodejs26` e `python3-15`, cada um com o `-dev`; 53 até a decisão do owner de 2026-11-10, que acrescentou os 4 de `python3-13-dev` e `python3-14-dev`; antes, 57 até a emenda, que tirou os 4 da role de conformidade). Derivação: 19 + 48 + 2 = 69, igual ao número de linhas da lista abaixo; a fatia de implementação a confirma pelo plano. Endereços exatos, o conteúdo de `infra/dev/tests/expected/plan-addresses.txt` (§6.9):
 
 ```text
 module.conformance_bucket.aws_s3_bucket.this
@@ -184,6 +185,10 @@ module.image_base_repository["go1-26"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["go1-26"].aws_ecr_repository.this
 module.image_base_repository["go1-26-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["go1-26-dev"].aws_ecr_repository.this
+module.image_base_repository["go1-27"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27"].aws_ecr_repository.this
+module.image_base_repository["go1-27-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["go1-27-dev"].aws_ecr_repository.this
 module.image_base_repository["java21"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["java21"].aws_ecr_repository.this
 module.image_base_repository["java21-dev"].aws_ecr_lifecycle_policy.this
@@ -200,6 +205,10 @@ module.image_base_repository["nodejs24"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["nodejs24"].aws_ecr_repository.this
 module.image_base_repository["nodejs24-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["nodejs24-dev"].aws_ecr_repository.this
+module.image_base_repository["nodejs26"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26"].aws_ecr_repository.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["nodejs26-dev"].aws_ecr_repository.this
 module.image_base_repository["python3-13"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-13"].aws_ecr_repository.this
 module.image_base_repository["python3-13-dev"].aws_ecr_lifecycle_policy.this
@@ -208,6 +217,10 @@ module.image_base_repository["python3-14"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-14"].aws_ecr_repository.this
 module.image_base_repository["python3-14-dev"].aws_ecr_lifecycle_policy.this
 module.image_base_repository["python3-14-dev"].aws_ecr_repository.this
+module.image_base_repository["python3-15"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15"].aws_ecr_repository.this
+module.image_base_repository["python3-15-dev"].aws_ecr_lifecycle_policy.this
+module.image_base_repository["python3-15-dev"].aws_ecr_repository.this
 module.records_bucket.aws_s3_bucket.this
 module.records_bucket.aws_s3_bucket_ownership_controls.this
 module.records_bucket.aws_s3_bucket_policy.this
@@ -624,7 +637,7 @@ O read-back é feito **pelo owner**, com a identidade dele, não pela role (a ro
 | 7 | decidir cada achado do inventário e as pendências do §12 que bloqueiam o apply | owner | perfil nomeado do owner, se decidir remover algo | — | só as remoções que o owner decidir, fora da IaC da V2 |
 | 8 | apply do `infra/bootstrap` e migração do estado (§8.3, §8.4) | owner | perfil nomeado do owner (E-1) | AUT-2 | cria o bucket de estado; grava o estado |
 | 9 | plano do `infra/dev`, verificador e revisão do plano (§8.5) | owner e Codex nesta rodada | owner: perfil nomeado (o plano só lê, além do lock do estado); Codex: nenhuma, revisa o JSON independente do autor Terraform | AUT-3 | só o objeto `.tflock` do estado |
-| 10 | apply do `infra/dev` (§8.5) | owner | perfil nomeado do owner | AUT-3 | cria os 57 recursos |
+| 10 | apply do `infra/dev` (§8.5) | owner | perfil nomeado do owner | AUT-3 | cria os 57 recursos (os 12 da D11, depois, num apply próprio: decisão D17, #211) |
 | 11 | read-back (§9.3) | **owner**, com a identidade dele; Codex confere independentemente o relatório | identidade do owner (a role única não tem ações de IAM); conferência do relatório sem credencial | AUT-4 | nenhuma |
 | 12 | (sem objeto) a prova da trust T-1 a T-4 pela identidade base do Kiro e a role de conformidade foi retirada; T-3 (`AssumeRole` local recusado) segue no §5.5 | — | — | — | — |
 | 13 | conformidades hospedadas (KI-08, KI-10, KI-11 fase 1) como **jobs do GitHub Actions por `workflow_dispatch`, um workflow por conformidade**, que assumem a role única por OIDC; cada workflow vem da tarefa dele (§11, §12) | job do workflow, depois da emenda aceita e da janela da tarefa (CL-11 §11.2) | a role única, por web identity | janela da tarefa | só nos recursos de teste das classes do §4.8 |
@@ -859,7 +872,7 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
 
 ### 6.6 Catálogo e paridade
 
-`infra/catalog/artifacts.json`, texto exato (18 nomes, na ordem de `catalog_artifacts()`, formatado com `json.dumps(lista, indent=2) + "\n"`):
+`infra/catalog/artifacts.json`, texto exato (24 nomes, na ordem de `catalog_artifacts()`, formatado com `json.dumps(lista, indent=2) + "\n"`):
 
 ```json
 [
@@ -869,6 +882,8 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
   "go1-25-dev",
   "go1-26",
   "go1-26-dev",
+  "go1-27",
+  "go1-27-dev",
   "java21",
   "java21-dev",
   "java25",
@@ -877,14 +892,18 @@ As saídas `settings` existem para os testes: as asserções de um `run` só alc
   "nodejs22-dev",
   "nodejs24",
   "nodejs24-dev",
+  "nodejs26",
+  "nodejs26-dev",
   "python3-13",
   "python3-13-dev",
   "python3-14",
-  "python3-14-dev"
+  "python3-14-dev",
+  "python3-15",
+  "python3-15-dev"
 ]
 ```
 
-É a única fonte dos 18 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte.
+É a única fonte dos 24 nomes na IaC (D-A8). O teste Python compara a lista, na ordem, com `distroless_factory.catalog.units.catalog_artifacts()` ([F49], VERIFICADO em `bd0a24d`); acrescentar uma unidade ao catálogo sem atualizar o arquivo quebra a suíte. Entre o #132 e a D17 (#211), um auxiliar do mesmo nome no fim do módulo de teste fazia PY-01 e PY-02 compararem o arquivo com ele mesmo; a D17 corrigiu.
 
 ### 6.7 Lock file
 
@@ -935,7 +954,7 @@ Uso: `python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-jso
 | `applyable_matches_changes` | `applyable` é `true` quando há pelo menos uma ação de recurso **ou** de saída da raiz diferente de `no-op`, e `false` quando todas são `no-op` ([F59]) |
 | `policy <endereço>` | o `policy` planejado de cada política de bucket e lifecycle do ECR é igual ao fixture ou ao arquivo do §10; políticas de bucket comparadas na forma canônica do §4.1, lifecycles como JSON |
 
-- `plan-addresses.txt`: um endereço por linha, em ordem de bytes (`LC_ALL=C sort`), 6 linhas no `bootstrap` e 57 no `dev`, exatamente os endereços do §3.2 e do §3.3 (os do `dev` com `module.image_base_repository["<artefato>"]` para cada um dos 18).
+- `plan-addresses.txt`: um endereço por linha, em ordem de bytes (`LC_ALL=C sort`), 6 linhas no `bootstrap` e 69 no `dev`, exatamente os endereços do §3.2 e do §3.3 (os do `dev` com `module.image_base_repository["<artefato>"]` para cada um dos 24).
 - O verificador não atesta trust, permissões, existência ou ausência de drift da role única: isso é do read-back do owner (§4.10). Qualquer recurso `aws_iam_*`, `module.conformance_role` ou `module.operator_role` é endereço fora da lista e reprova. O check `trust <endereço>` da versão anterior foi retirado.
 - Aceita o plano novo (tudo `create`), o retomado depois de uma falha parcial (`create` para o que falta, `no-op` para o que já existe) e o estável (tudo `no-op`); recusa qualquer `update`, `delete`, substituição, importação ou endereço fora da lista.
 - Aceita também o primeiro plano do `dev` depois da reconciliação de 2026-11-09: 53 `no-op`, a saída `roles` que o estado ainda guarda com `delete`, `buckets` e `repositories` com `no-op`, e `applyable: true`. É o único efeito esperado da remoção (nenhum recurso muda), e aplicá-lo só reescreve as saídas no estado; a decisão é do owner. Uma saída do contrato com `update` reprova mesmo num plano retomado: falha fechada, e o owner investiga. A única exceção (#132, emenda de 2026-11-11) é a saída `repositories` do `dev` que o estado anterior já tem, quando o mesmo plano cria repositórios `image-base-*`: passa só se `before` for o valor que o estado guarda (não sensível), `after` mantiver cada entrada de `before` e o `conformance` sem mudança, ganhar exatamente uma entrada `<artefato> = "image-base-<artefato>"` por `module.image_base_repository["<artefato>"].aws_ecr_repository.this` em `["create"]` no plano, e nenhuma parte for desconhecida (`after_unknown`) ou sensível. Entrada removida, renomeada ou substituída, chave nova, entrada sem criação ou criação sem entrada reprovam. A regra é só da saída: as ações de recurso continuam como acima, e um `update` de recurso existente reprova. Não muda o procedimento do §8, que continua exigindo `PASS`.
@@ -979,12 +998,12 @@ Regras de todo `*.tftest.hcl`:
 | TF-S1 | `dev/tests/s3.tftest.hcl`, `buckets_match_the_contract` | os três nomes da D-A4; controles no bucket certo; proteções, ownership, bloqueios e criptografia como no TF-B1; versionamento `Enabled`, `Enabled` e ausente (nulo) no nunca versionado; cada política igual ao fixture; nenhuma regra de lifecycle no bucket de registros; regras A e B exatas no de conformidade e A' no nunca versionado (ids, `status`, filtro único, `days`, `noncurrent_days`, `expired_object_delete_marker`, `days_after_initiation`, nenhuma transição); tags com `Repository` da V2 |
 | TF-S2 | idem, `bucket_module_refuses_a_policy_without_tls_first` | `module { source = "../modules/s3-bucket" }` com uma política sem `DenyInsecureTransport` primeiro; `expect_failures = [var.policy]` |
 | TF-S3 | idem, `bucket_module_refuses_other_versioning_states` | `versioning = "Suspended"`; `expect_failures = [var.versioning]` |
-| TF-E1 | `dev/tests/ecr.tftest.hcl`, `repositories_match_the_contract` | 18 instâncias, chaves iguais a `artifacts.json`; nomes `image-base-<artefato>` e `distroless-v2-conformance`; nos 19: `IMMUTABLE_WITH_EXCLUSION`, exatamente `[{filter = "stable", filter_type = "WILDCARD"}]`, `["AES256"]`, `scan_on_push`, `force_delete = false`, lifecycle no próprio repositório; lifecycle dos `image-base-*` igual a `ecr-lifecycle-image-base.json` e a do de conformidade igual a `ecr-lifecycle-conformance.json`; nenhuma regra `untagged` ou `any` nos `image-base-*`; tags com `Artifact` |
+| TF-E1 | `dev/tests/ecr.tftest.hcl`, `repositories_match_the_contract` | 24 instâncias, chaves iguais a `artifacts.json`; nomes `image-base-<artefato>` e `distroless-v2-conformance`; nos 25: `IMMUTABLE_WITH_EXCLUSION`, exatamente `[{filter = "stable", filter_type = "WILDCARD"}]`, `["AES256"]`, `scan_on_push`, `force_delete = false`, lifecycle no próprio repositório; lifecycle dos `image-base-*` igual a `ecr-lifecycle-image-base.json` e a do de conformidade igual a `ecr-lifecycle-conformance.json`; nenhuma regra `untagged` ou `any` nos `image-base-*`; tags com `Artifact` |
 | TF-E2 | idem, `repository_module_refuses_an_invalid_name` | `name = "Image_Base"`; `expect_failures = [var.name]` |
 | TF-I1 a TF-I10 | (retirados) `dev/tests/iam.tftest.hcl` e os runs `roles_match_the_contract`, `refuses_*` | **Sem objeto** desde a emenda de 2026-11-04: não há recurso nem variável de IAM. A trust e as permissões da role única são conferidas pelo read-back do owner (§4.10), não por teste offline |
 | TF-G1 | `dev/tests/guards.tftest.hcl`, `accepts_the_dev_account` | a identidade simulada é a conta DEV |
 | TF-G2 | idem, `refuses_the_hom_account` | como o TF-B2, no `dev` |
-| TF-G3 | idem, `outputs_name_the_resources` | as saídas do §3.4: três buckets e 18 repositórios mais o de conformidade; nenhuma saída de role |
+| TF-G3 | idem, `outputs_name_the_resources` | as saídas do §3.4: três buckets e 24 repositórios mais o de conformidade; nenhuma saída de role |
 
 Total mínimo: 2 runs no `bootstrap` e 8 no `dev` (TF-S1 a TF-S3, TF-E1, TF-E2, TF-G1 a TF-G3; o número exato é o da contagem real do autor, que não pode remover nem enfraquecer estes). A CO-06 pode acrescentar runs.
 
@@ -997,8 +1016,8 @@ Um módulo só, sob `tests/unit/catalog/` (o `__init__.py` já existe). Só bibl
 | PY-01 | `CatalogParityTests` | `infra/catalog/artifacts.json` é igual, na ordem, a `list(catalog_artifacts())` ([F49]) |
 | PY-02 | idem | o arquivo é exatamente `json.dumps(lista, indent=2) + "\n"` |
 | PY-03 | idem | todo `.json` de `infra/` está nesse formato canônico e não repete chave |
-| PY-04 | idem | os 19 nomes de repositório seguem o padrão do ECR e têm de 2 a 256 caracteres ([F47]) |
-| PY-05 | idem | `dev/tests/expected/plan-addresses.txt` tem 57 linhas em ordem, e as do ECR são exatamente as dos 18 artefatos |
+| PY-04 | idem | os 25 nomes de repositório seguem o padrão do ECR e têm de 2 a 256 caracteres ([F47]) |
+| PY-05 | idem | `dev/tests/expected/plan-addresses.txt` tem 69 linhas em ordem, e as do ECR são exatamente as dos 24 artefatos; PY-01 e PY-02 comparam `artifacts.json` com o catálogo do pacote (D17, #211) |
 | PY-06 | `OfflineTestHygieneTests` | todo `*.tftest.hcl` tem `mock_provider "aws"`, nenhum bloco `provider`, nenhum `command = apply`, e um `command = plan` por `run` |
 | PY-07 | idem | nenhum `.tf` ou `.tftest.hcl` contém `profile`, `access_key`, `secret_key`, `token`, `shared_credentials_files`, `shared_config_files`, `skip_credentials_validation`, `skip_requesting_account_id` nem bloco `assume_role` ou `assume_role_with_web_identity` |
 | PY-08 | idem | os dois `versions.tf` dos roots têm `required_version = ">= 1.11.0, < 2.0.0"`, `hashicorp/aws` e `version = "6.70.0"`; os dois locks têm `6.70.0` e os dois `h1:` do §6.7 |
@@ -1006,13 +1025,13 @@ Um módulo só, sob `tests/unit/catalog/` (o `__init__.py` já existe). Só bibl
 | PY-10 | idem | `infra/.gitignore` cobre `.terraform/`, `*.tfstate`, `*.tfstate.*`, `*.tfplan`, `*.tfplan.json`, `*_override.tf`, `*_override.tf.json`, `*.tfvars` e `*.tfvars.json` |
 | PY-11 | idem | nenhum arquivo de `infra/` contém identificador da V1: `1360616627`, `alric-containers-image-base-tfstate`, `image-base-releases`, `distroless-sbom-analytics`, `alric-distroless-sbom`, `itau-github-repo-factory-distroless-v1`, `alric-image-base-factory`, `alric-github-repo`, `github-actions-pipeline`, `AlricDev`, `factory-distroless-v1` |
 | PY-12 | `PolicyDocumentTests` | as quatro políticas de bucket só têm `Deny` com `Principal: "*"`, versão `2012-10-17`, e começam por `DenyInsecureTransport` com `{"Bool": {"aws:SecureTransport": "false"}}` |
-| PY-13 | idem | nos três buckets do `dev`, os dois Deny de escrita condicional têm as condições do §4.5 e os mesmos `Resource`, que cobrem toda chave de recibo e de evidência e nenhuma chave de estado, para os dois ambientes, as 9 unidades e os 18 artefatos; nos de conformidade, sob dois prefixos `runs/<id>/` de exemplo. O teste reproduz a semântica do `*` do IAM, que abrange `/` ([F3]) |
+| PY-13 | idem | nos três buckets do `dev`, os dois Deny de escrita condicional têm as condições do §4.5 e os mesmos `Resource`, que cobrem toda chave de recibo e de evidência e nenhuma chave de estado, para os dois ambientes, as 12 unidades e os 24 artefatos; nos de conformidade, sob dois prefixos `runs/<id>/` de exemplo. O teste reproduz a semântica do `*` do IAM, que abrange `/` ([F3]) |
 | PY-14 | idem | `DenyRecordDeletion` cobre toda chave lógica sob `v2/`; `DenyLifecycleConfiguration` e `DenyVersioningChange` com as ações exatas |
 | PY-15 a PY-18 | (retirados) | **Sem objeto** desde a emenda de 2026-11-04: não há fixture de trust nem de policy de IAM no repositório (§4.1), então nenhum teste lê documentos de role. As regras que PY-15 a PY-18 verificavam (ações exatas, `RecordsWrite`, `ImageBaseRepositories`, trust) passam a ser requisitos conferidos pelo read-back do owner (§4.10), sem teste offline e sem JSON versionado. Offline, a tabela por classe dos §4.7 e §4.8 substitui os JSONs (PY-26 a PY-29) |
 | PY-26 | `RoleRequirementTests` | nenhum documento nem código de role em `infra/`: nenhum JSON com `Allow`, principal federado ou ação `sts:`; nenhum `modules/iam-role`, `dev/variables.tf`, `aws_iam_*`, `operator_role` nem o nome da role em HCL; cada caso tem a sua contraprova numa cópia de `infra/` |
 | PY-27 | idem | as saídas declaradas de cada root são exatamente as do §3.4; contraprova: a saída `roles` de volta |
 | PY-28 | idem | as linhas das tabelas dos §4.7 e §4.8 (classe, `Sid`, recursos e ações) são iguais à transcrição do teste; contraprovas no texto: ação a mais, `Sid` trocado, linha a menos |
-| PY-29 | idem | a tabela cumpre RG-3 (só a X-1 em `*`), RG-4, PR-1 a PR-4, PR-7, PR-8, PR-11 e PT-1 a PT-4; P-3 cobre toda chave DEV de recibo, evidência, estado, release e aprovação, e nenhuma de HOM ou de outro espaço; P-4 cobre os 18 `image-base-*` e nenhum outro repositório; cada propriedade tem um mutante que a reprova |
+| PY-29 | idem | a tabela cumpre RG-3 (só a X-1 em `*`), RG-4, PR-1 a PR-4, PR-7, PR-8, PR-11 e PT-1 a PT-4; P-3 cobre toda chave DEV de recibo, evidência, estado, release e aprovação, e nenhuma de HOM ou de outro espaço; P-4 cobre os 24 `image-base-*` e nenhum outro repositório; cada propriedade tem um mutante que a reprova |
 | PY-19 | `EcrLifecycleTests` | as duas lifecycles respeitam as regras documentadas do ECR: prioridades únicas e crescentes, ação `expire`, `countNumber` inteiro positivo, `tagPatternList` xor `tagPrefixList` em regra `tagged`, no máximo 4 curingas por padrão, `countUnit` só com `sinceImagePushed`, regra `any` só na maior prioridade ([F36]) |
 | PY-20 | idem | `image-base`: a regra 1 é exatamente a proteção de `stable` (§10.4) e a 2 é `tagged` com `imageCountMoreThan` |
 | PY-21 | idem | o padrão da regra 2 casa as build tags reais (`str(BuildTag.parse(...))`, por exemplo `231026-1405-r18765432101-a1` e `010126-0000-r1-a12`) e não casa `stable`, `sha256-<64 hex>`, `sha256-<64 hex>.sig`, `sha256-<64 hex>.att` nem `latest` ([F51]) |
@@ -1228,10 +1247,12 @@ Nomes usados abaixo:
 V2_BUCKETS=(712107929769-distroless-v2-tfstate 712107929769-distroless-v2-records-dev
             712107929769-distroless-v2-conformance-dev 712107929769-distroless-v2-conformance-unversioned-dev)
 V2_REPOS=(image-base-dotnet10 image-base-dotnet10-dev image-base-go1-25 image-base-go1-25-dev
-          image-base-go1-26 image-base-go1-26-dev image-base-java21 image-base-java21-dev
-          image-base-java25 image-base-java25-dev image-base-nodejs22 image-base-nodejs22-dev
-          image-base-nodejs24 image-base-nodejs24-dev image-base-python3-13 image-base-python3-13-dev
-          image-base-python3-14 image-base-python3-14-dev distroless-v2-conformance)
+          image-base-go1-26 image-base-go1-26-dev image-base-go1-27 image-base-go1-27-dev
+          image-base-java21 image-base-java21-dev image-base-java25 image-base-java25-dev
+          image-base-nodejs22 image-base-nodejs22-dev image-base-nodejs24 image-base-nodejs24-dev
+          image-base-nodejs26 image-base-nodejs26-dev image-base-python3-13
+          image-base-python3-13-dev image-base-python3-14 image-base-python3-14-dev
+          image-base-python3-15 image-base-python3-15-dev distroless-v2-conformance)
 ABSENT_REPO=distroless-v2-conformance-absent
 V2_ROLES=(itau-github-repo-factory-distroless-v2)
 V1_ROLES=(alric-image-base-factory-dev itau-github-repo-factory-distroless-v1
@@ -1296,7 +1317,7 @@ run I-10-athena athena get-work-group --work-group sbom_analytics
 | I-00 | identidade | `Account` `712107929769`; `Arn` igual ao do **owner** declarado na AUT-1, nunca a role única | qualquer divergência |
 | I-01 | os 4 nomes de bucket da V2 | `rc=254` e `(404)` em cada um ([F42]: erro sem corpo vira código `404`) | `403` (nome de outra conta ou sem acesso) ou `rc=0` (já existe): nunca adotado ([F16], [F54]) |
 | I-02 | buckets da V1 e lista da conta | `list-buckets` sem nenhum nome da V2 nem da V1; `rc=254` com `(404)` nos quatro nomes da V1 | bucket da V1 vivo na conta (D-A1 o presume destruído); um `403` num nome da V1 é registrado como nome tomado por terceiro, sem bloquear |
-| I-03 | repositórios ECR em `us-east-1` | nenhum dos 19 nomes da V2; os demais, registrados | qualquer `image-base-*` ou `distroless-v2-conformance`: os nomes da V1 eram os mesmos e nunca são adotados |
+| I-03 | repositórios ECR em `us-east-1` | nenhum dos 25 nomes da V2 (19 até a D11, #211); os demais, registrados | qualquer `image-base-*` ou `distroless-v2-conformance`: os nomes da V1 eram os mesmos e nunca são adotados |
 | I-04 | roles por nome e política da V1 | a role de conformidade extinta: `rc=254` e `NoSuchEntity` (não deve existir; `I-04-conformance-absent`); também nas 6 roles da V1 e na política `alric-github-repo-1360616627-ecr`. **Role única**: presente, ARN nominal exato, path `/`, duração 3600, sem boundary, uma inline de nome igual ao da role, zero managed policies; conferida **por requisito, pelo §4.10** (trust T-R1 a T-R6, classes P, TS, TE e PR). Lista completa registrada | conformance ou V1 presente; role única ausente ou com qualquer requisito do §4.10 em falha ou inconclusivo |
 | I-03-absent | nome reservado não criado | `rc=254`, `RepositoryNotFoundException` (HTTP 400); nenhum recurso com esse nome | existe, acesso negado ou ausência não comprovada |
 | I-05 | configuração de registry do ECR | registrada: tipo de scanning e regras; política de registry ausente (`RegistryPolicyNotFoundException`, PROVÁVEL); nenhuma regra de replicação, pull-through cache ou template que cubra `image-base` ou `distroless-v2` | template, replicação ou pull-through que cubra esses prefixos (P-4) |
@@ -1357,7 +1378,7 @@ run R-05-provider iam get-open-id-connect-provider --open-id-connect-provider-ar
 | R-01 lifecycle | | estado e registros: `rc=254` e `NoSuchLifecycleConfiguration`; conformidade: regras A e B do §3.3; nunca versionado: regra A'. O filtro de bucket inteiro vale como `{}` ou com `Prefix` vazio (a forma devolvida pelo S3 é NÃO VERIFICADA) |
 | R-01 objectlock | | `rc=254` e `ObjectLockConfigurationNotFoundError` |
 | R-01 tags | | exatamente as tags do §3.1 com o `Purpose` do bucket |
-| R-02 | 19 repositórios | os 19 na lista; em cada um: `registryId` `712107929769`, `imageTagMutability` `IMMUTABLE_WITH_EXCLUSION`, `imageTagMutabilityExclusionFilters` igual a `[{"filterType": "WILDCARD", "filter": "stable"}]`, `scanOnPush` `true`, `encryptionType` `AES256` sem `kmsKey`; a lifecycle igual, como JSON, ao arquivo do §10; `RepositoryPolicyNotFoundException`; tags exatas |
+| R-02 | 25 repositórios | os 25 na lista; em cada um: `registryId` `712107929769`, `imageTagMutability` `IMMUTABLE_WITH_EXCLUSION`, `imageTagMutabilityExclusionFilters` igual a `[{"filterType": "WILDCARD", "filter": "stable"}]`, `scanOnPush` `true`, `encryptionType` `AES256` sem `kmsKey`; a lifecycle igual, como JSON, ao arquivo do §10; `RepositoryPolicyNotFoundException`; tags exatas |
 | R-03 | role única (IAM fora da IaC), **read-back do owner** | as quatro leituras do §4.10 sobre `itau-github-repo-factory-distroless-v2`, pelo owner, conferidas **por requisito** (T-R1 a T-R6, RG-1 a RG-7, P-1 a P-4, TS, TE, PT, PR, DEC-14(a)) com aprovação, falha ou inconclusivo e o SHA-256 do §4.10; substitui R-03-conformance e R-03-operator, que deixam de existir. Provedor presente/audience correta no R-05; Terraform não garante esses fatos |
 | R-02-absent | nome reservado ausente | `RepositoryNotFoundException` 400; nenhum recurso criado com esse nome |
 | R-04 | objetos do estado | `bootstrap/terraform.tfstate` e `dev/terraform.tfstate` com uma versão corrente; nenhum `.tflock` corrente (sem lock preso). Não lê o conteúdo do estado |
@@ -1451,7 +1472,7 @@ Decisão de 2026-11-04: o inventário e o read-back usam a **identidade do owner
 
 ### 10.1 Mutabilidade e exclusão de `stable`
 
-- Os 19 repositórios usam `IMMUTABLE_WITH_EXCLUSION` com exatamente um filtro, `{ filter = "stable", filter_type = "WILDCARD" }`, a regra do ADR-0005 da V1 (`V1@87e59b4:docs/adr/0005-stable-lifecycle-realinhamento-rfc013.md:38-45`). Toda tag, menos `stable`, é imutável: um push que reusa uma tag existente responde `ImageTagAlreadyExistsException`; `stable` pode ser movida pelo `PutImage` do `write_stable` ([F34], VERIFICADO).
+- Os 25 repositórios usam `IMMUTABLE_WITH_EXCLUSION` com exatamente um filtro, `{ filter = "stable", filter_type = "WILDCARD" }`, a regra do ADR-0005 da V1 (`V1@87e59b4:docs/adr/0005-stable-lifecycle-realinhamento-rfc013.md:38-45`). Toda tag, menos `stable`, é imutável: um push que reusa uma tag existente responde `ImageTagAlreadyExistsException`; `stable` pode ser movida pelo `PutImage` do `write_stable` ([F34], VERIFICADO).
 - O valor `stable` não tem curinga, então só a tag `stable` exata fica mutável. O provider recusa mais de 2 curingas por filtro; o limite da API não é documentado ([F34]), e este contrato não usa curinga.
 - O repositório de conformidade tem a mesma regra, para que os testes hospedados do ECR (M3-09) vejam o comportamento de produção.
 
@@ -1553,12 +1574,12 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 | HOM (conta `248908662184`, `sa-east-1`) | nada é criado; a guarda de conta recusa a conta HOM (TF-B2, TF-G2) | M3-13, por extensão desta CL-10 |
 | Roles OIDC adicionais (publicação/build, D4/M4-01) | nada é criado por esta IaC. A role única já usa o provedor existente e a trust exata §4.6; a **permissão do build, da publicação e da assinatura** está na role única desde a decisão de 2026-11-09 (P-16; §4.7, P-4 e X-1); uma role de publicação separada continua fora. Não adicionar `repository_id`/`repository_owner_id` como chaves de condição extras não contratadas. A extensão define seus próprios sujeitos/ações antes de criar outra role; não herda a autorização da role única | M4-01 e D4, por extensão desta CL-10 |
 | Trilha de auditoria: trail do CloudTrail, eventos de dados do S3, logs de acesso do S3 | desligados (D-A5); a evidência das escritas é o histórico de versões, e o `Event history` cobre só eventos de gerenciamento ([F53], VERIFICADO) | M3-12, decisão P-6 |
-| KMS (SSE-KMS nos buckets, `KMS` no ECR) | SSE-S3 e `AES256` | roadmap §7, "Controles da fundação" |
-| Object Lock e WORM | não; as roles desta fatia não podem retirar os Deny, mas administradores com poder sobre a política podem (§3.5) | D-A5; rever para HOM (M3-13) |
+| KMS (SSE-KMS nos buckets, `KMS` no ECR) | SSE-S3 e `AES256`. **HOM (emenda 2026-11-24):** o mesmo, sem ramo opcional de KMS (RD-08(a); §14.7) | roadmap §7, "Controles da fundação" |
+| Object Lock e WORM | não; as roles desta fatia não podem retirar os Deny, mas administradores com poder sobre a política podem (§3.5) | D-A5; rever para HOM (M3-13). **Superado por §14.7 para HOM (2026-11-24):** o trecho "rever para HOM (M3-13)" deixa de valer; HOM não usa Object Lock, em nenhum modo, nem como trabalho futuro (RD-07(a)) |
 | Replicação S3 ou ECR | não | sem item no roadmap; exigiria contrato novo |
 | Política de pull da organização e políticas de repositório | não (L16) | M4-06, quando os consumidores apontarem para o ECR da V2 |
 | Alarmes de orçamento e custo | não | M4-10 |
-| Retenção dos registros (`v2/`) e das versões de estado | nenhuma expiração (D-A5) | DEV: decidida pelo owner em 2026-11-03, na KI-41 ([registro](https://github.com/alric-corp/alric-containers-image-base-v2/issues/56#issuecomment-6610323891)): RD-01 (a), a D-A5 como política, sem expiração de recibos, evidências e versão corrente do estado; RD-03 (a), retenção de todas as versões não correntes de `v2/DEV/state/`; RD-04 (a), retenção de todas as versões e de todos os marcadores de exclusão do bucket de estado do Terraform, inclusive os do `.tflock`. HOM: a RD-02 e o lado HOM da RD-03 e da RD-04 ficam com a extensão HOM desta CL-10 (M3-13, KI-26, EM-07) |
+| Retenção dos registros (`v2/`) e das versões de estado | nenhuma expiração (D-A5) | DEV: decidida pelo owner em 2026-11-03, na KI-41 ([registro](https://github.com/alric-corp/alric-containers-image-base-v2/issues/56#issuecomment-6610323891)): RD-01 (a), a D-A5 como política, sem expiração de recibos, evidências e versão corrente do estado; RD-03 (a), retenção de todas as versões não correntes de `v2/DEV/state/`; RD-04 (a), retenção de todas as versões e de todos os marcadores de exclusão do bucket de estado do Terraform, inclusive os do `.tflock`. HOM: a RD-02 e o lado HOM da RD-03 e da RD-04 ficam com a extensão HOM desta CL-10 (M3-13, KI-26, EM-07). **HOM (emenda 2026-11-24):** a RD-02(b) revoga a recomendação de manter indefinidamente e decide lifecycle e expiração automática dos registros históricos; o trecho "a RD-02 ... ficam com a extensão HOM" está **superado por §14**. O prazo de 90 dias foi aprovado pelo Owner em 2026-11-24 (D59); fail-closed (nenhuma expiração) até os mecanismos do §14 existirem e estarem provados |
 | Exclusão técnica de escritores (lease, fencing) | só organizacional: janela com um escritor e uma sessão nomeada | M2-08, G1 OPEN |
 | Uso da role única (demonstração DEV) | role externa OIDC já preparada, assumida por jobs de branch da V2 conforme §4.6; nenhuma janela de dados é aberta por esse fato | CL-09, M3-10 |
 | Sonda H-L1 do Deny de exclusão | não usa a classe de produção: executada pelo owner numa janela própria, com identidade que possua Allow de `s3:DeleteObject` para distinguir o Deny explícito da ausência de permissão. Nenhuma exclusão é autorizada por este contrato além das classes de teste do §4.8 | CL-11 §9.6 e OD-7 |
@@ -1593,6 +1614,8 @@ Arquivo `infra/dev/policies/ecr-lifecycle-conformance.json`, texto exato:
 | P-15 | **DECIDIDO** (OWNER_DECISION #20, comentário 6641290984): os repositórios TE-3 são criados sem tags | `ecr:TagResource` não entra; a decisão não autoriza permissões de tagging | decisão aplicada nesta emenda | decidido |
 | P-16 | **DECIDIDO** (2026-11-09, owner; read-back #20, 6731211911): build, publicação e assinatura usam a role única | envio e leitura de camadas em `image-base-*` (P-4) e o token do registry pela exceção X-1 (§4.7) | roles OIDC adicionais (D4) continuam fora; seriam decisão nova | decidido |
 | P-17 | K-16: política de sessão que nega `ecr:DescribeImages` sob web identity | não é ação da inline; depende do modo de assunção; sem resposta, fica como lacuna registrada | decidir o mecanismo para a fase 1 da KI-11 | antes da fase 1 da KI-11 |
+| RD-02(b), HOM | **DECIDIDA e confirmada na D59 (2026-11-24):** lifecycle e expiração automática dos recibos, evidências, aprovações e planos de cópia de HOM, com 90 dias **aprovados pelo Owner**; a expiração segue fail-closed até os mecanismos R-1 a R-3 e C-1 a C-8 existirem e estarem provados | §14 | — | antes de qualquer apply ou ativação da lifecycle de HOM, a prova dos mecanismos |
+| RD-06(b), RD-07(a), RD-08(a), HOM | **DECIDIDAS** (Owner; #41, 7122082119; a RD-08(a), de 2026-11-23, em 7113629036) e **confirmadas na D59 (2026-11-24)**: três releases por repositório ECR (CL-13 §15); Object Lock definitivamente desabilitado; sem KMS (SSE-S3 e `AES256`) | §14.7 e CL-13 §15 | — | decidido |
 | D-KI33-5, D-KI38-3 | decisões de outras tarefas citadas pelo pedido | **não alteradas aqui**; ficam para revisão separada do owner | — | por despacho |
 
 ## 13. Arquivos e aceite
@@ -1681,6 +1704,109 @@ A CO-06 parte do SHA do integrador que publica esta CL-10, a CL-11 e os arquivos
 5. Só então a M3-02 fica concluída e a janela do KI-08 pode ser pedida (CL-11 §11).
 
 Uma falha em qualquer item para o caminho; a correção é da CO-06 (configuração), desta CL-10 (contrato) ou do owner (ambiente), nunca uma mudança não registrada na AWS. A role única segue o chamado/CLI autorizado e read-back do owner, sem importação ou correção pela IaC.
+
+## 14. Emenda HOM de retenção definitiva (2026-11-24)
+
+Esta seção **acrescenta**. Nenhum texto anterior foi apagado: onde uma frase do §11 ou do §12 é superada para HOM, ela continua citada lá com a marca "superado por §14". Para DEV, tudo o que está nos §1 a §13 continua valendo sem mudança.
+
+### 14.1 Escopo e limites
+
+- **Só HOM** (extensão M3-13, KI-26, EM-07 da KI-41). Esta CL-10 continua sendo o contrato de DEV; esta seção é a emenda de HOM que a linha "HOM" do §11 anunciava.
+- **Fonte das decisões:** registro da coordenação na #41, comentário 7122082119, que transcreve a decisão literal do Owner de 2026-11-24 (RD-02(b), RD-06(b), RD-07(a)) e mantém a RD-08(a), decidida em 2026-11-23 (7113629036). Os pontos de emenda vêm do handoff do Codex (7123062986) e da evidência de código dele (7123063019), conferidos no código integrado. A **D59** (#36, comentário 7131656216, item 4) confirma as quatro decisões e aprova os 90 dias: "RD-02(b): lifecycle S3 com 90 dias para registros históricos elegíveis à expiração. [...] Preservar evidências das releases retidas, identidade operacional, vetos e estado corrente. A expiração não pode destruir a capacidade de recovery nem permitir reutilização indevida de `op_id`."
+- **Não autoriza** `terraform apply`, criação de recurso ou de role, exclusão de imagem, alteração de lifecycle real nem ativação de workflow HOM. Nenhuma permissão muda: PR-3, PR-4 e PR-7 do §4.9 continuam valendo.
+- **O contrato fixa requisito, critério de aceitação e o que fica fail-closed. Não escolhe o mecanismo.** Onde o mecanismo é escolha em aberto, o texto diz "mecanismo a definir pela implementação, com o requisito acima". A implementação da infraestrutura é da #41 (PR #258); a da promoção e do recovery, da #42.
+
+### 14.2 O que está decidido e o que continua fail-closed
+
+| Item | Estado em 2026-11-24 | Efeito neste contrato |
+| --- | --- | --- |
+| RD-02(b), expiração automática dos registros S3 de HOM | **decidida e confirmada na D59: lifecycle S3 de 90 dias para os registros históricos elegíveis à expiração; o prazo de 90 dias está aprovado pelo Owner em 2026-11-24** | o valor pode aparecer em código e teste. A expiração continua **fail-closed: nenhuma expiração é habilitada nem aplicada** até os mecanismos R-1 a R-3 (§14.4 e §14.5) e C-1 a C-8 (CL-13 §15) existirem e estarem provados |
+| RD-06(b), três releases no ECR HOM | decidida; confirmada na D59 | CL-13 §15 |
+| RD-07(a), Object Lock | decidida: definitivamente desabilitado em HOM; confirmada na D59 | §14.7 |
+| RD-08(a), sem KMS | decidida em 2026-11-23 (7113629036) e mantida; confirmada na D59 | §14.7 |
+
+**Garantias exigidas pelo Owner (literais, e critério de aceite de tudo o que segue):** crescimento controlado do armazenamento; recovery dentro da janela de retenção aprovada; nenhuma exclusão de release ativa; nenhuma exclusão de dependências OCI de releases mantidas; nenhuma perda silenciosa de evidências obrigatórias; fail-closed em estado inconclusivo; testes adversariais, lifecycle preview e read-back nas etapas operacionais autorizadas; retenção automática, sem limpeza manual periódica pelo Owner.
+
+### 14.3 Escopo da lifecycle S3 de HOM
+
+| Parte | Regra |
+| --- | --- |
+| Pode expirar, **só depois do sinal de elegibilidade do §14.5** | recibos terminais `v2/HOM/receipts/`; evidências `v2/HOM/evidence/`, inclusive os planos de cópia; aprovações `v2/HOM/approvals/` |
+| **Fora da lifecycle, sem exceção** | `v2/HOM/state/`, com o estado corrente de cada artefato e o `promotion-lock.json`; o bucket separado do Terraform State, com as versões e os marcadores dele |
+| **Fora da lifecycle, fail-closed** (a RD-02(b) não os lista, e a D59 manda: "Preservar evidências das releases retidas, identidade operacional, vetos e estado corrente"; o que não está listado não expira) | `v2/HOM/releases/` |
+| Versões não correntes e delete markers | a lifecycle do conjunto "pode expirar" cobre a versão corrente, as versões não correntes e os delete markers que sobrarem, porque a expiração só da versão corrente cria um marcador e não reduz armazenamento (F18). A redução efetiva tem de ser demonstrada pelo lifecycle preview e pela releitura da configuração |
+| Alcance | a lifecycle alcança o conjunto "pode expirar" e nada além; a forma do filtro (prefixo, tag ou outra) é mecanismo a definir pela implementação. Filtro vazio, prefixo `v2/` ou qualquer filtro que alcance `v2/HOM/state/`, `v2/HOM/releases/` ou o Terraform State é recusado (a KI-41 §8 já pedia essa recusa em código) |
+
+### 14.4 Identidade operacional, veto `FAILED` e o estado intermediário da expiração
+
+**Ponto 1 do Codex, conferido no código.** Os recibos HOM são create-once em `v2/HOM/receipts/<unit>/<op_id>.json`. O `S3TerminalReceipts.history()` enumera as versões do prefixo da unidade e exige uma versão não nula por chave e nenhum delete marker (RQ-02). A regra da promoção lê esse histórico para duas decisões: a não reutilização do `op_id` e o veto `FAILED` da mesma release, unidade e ambiente. Se uma lifecycle remover as versões não correntes e o marcador, o histórico passa a observar **ausência**, `create()` pode aceitar de novo o mesmo `op_id` e o veto `FAILED` some.
+
+**Requisito R-1 (durabilidade).** A não reutilização de um `op_id` e o veto `FAILED` têm de **sobreviver à expiração dos recibos**: ficam duráveis fora da janela de retenção dos recibos, ou o contrato é alterado de forma explícita **antes** de qualquer recibo ser autorizado a expirar. Uma release cujo recibo `FAILED` expirou não pode voltar a ser elegível pela ausência do recibo. **Mecanismo a definir pela implementação** (identidade derivada que não se repete, registro durável de identidade e veto, ou outro), com o requisito acima.
+
+**O R-1 cobre também o plano de cópia e o `op_id` da promoção.** Hoje `Journal.plan` e `Journal.bind` (`pipeline/hom/storage.py`) tratam a chave do plano `v2/HOM/evidence/copy-plans/<op_id>.json` ausente como "sem plano" e aceitam um plano novo para o mesmo `op_id`. Depois de o plano expirar, essa regra reabriria o `op_id`: o requisito vale para o plano, para a evidência e para o recibo.
+
+**Requisito R-2 (estado intermediário).** Ponto adicional, achado na leitura do código integrado: `inspect()` aplica a regra a **toda chave** sob o prefixo da unidade. Durante a expiração de **um** recibo antigo, enquanto existir o delete marker, uma versão não corrente ou os dois, o `history()` da unidade inteira levanta `RecordIntegrityError`. Todo consumidor de `history()` fica fail-closed para **todas** as releases daquela unidade, inclusive as mantidas: o caso de uso que planeja a promoção, um segundo caso de uso do lifecycle (a reconciliação), a coleta de saúde e o observador do ciclo. A leitura de um recibo por chave e o `pipeline/hom` integrado, que lê por chave, não chamam `history()`; o requisito vale para esses consumidores e para o caminho que passar a usar o histórico. A expiração, como ela aparece ao leitor, não pode deixar a unidade ilegível nem fazer um recibo desaparecer sem o veto e a identidade do R-1. **Mecanismo a definir pela implementação:** por exemplo, mudar o leitor para tratar um recibo expirado e já coberto pelo R-1 como esperado (mudança da #42, com emenda da CL-07 e da G2), ou garantir que nenhum estado intermediário seja observável.
+
+**Aceitação (R-1 e R-2).**
+1. Teste com a lifecycle simulada até o fim: o mesmo `op_id` de um recibo expirado é **recusado**; um `FAILED` expirado continua vetando a release.
+2. Teste de cada estado intermediário (corrente expirada com marcador, marcador com versão não corrente, marcador órfão, chave ausente): o resultado é o previsto, nunca "ausência aceita" e nunca falha da unidade inteira sem causa nomeada.
+3. Mutante: remover o registro durável ou o tratamento do estado intermediário faz o teste falhar.
+4. Enquanto R-1 e R-2 não estiverem provados, **nenhum recibo é autorizado a expirar** (fail-closed).
+
+### 14.5 Elegibilidade: a idade isolada não protege uma release mantida
+
+Idade, sozinha, não preserva os registros da release que ainda está entre as três recuperáveis (CL-13 §15). **Requisito R-3:**
+
+- Existe um **sinal de elegibilidade** por release e unidade, **gravado e lido de volta** (a prova do que foi gravado) **só depois** de a release sair da janela de retenção das três, e consumido pela lifecycle, pela promoção e pelo recovery. Quem o grava, onde ele vive e como é lido são **mecanismo a definir pela implementação** (a escolha do sinal não é deste contrato; ele não pode estar em `v2/HOM/state/` se isso criar escrita fora das regras do §4.3, e não pode exigir permissão nova nesta etapa).
+- **Sinal ausente, ilegível ou inconsistente é fail-closed: nada expira.** O mesmo vale para o par recibo, aprovação, plano de cópia e evidências obrigatórias de uma mesma release: ou todos são elegíveis, ou nenhum.
+- O recovery lê o sinal e **recusa** (nunca reconstrói em silêncio) um alvo cujos registros obrigatórios expiraram (KI-28 §9).
+
+- **Recibo `FAILED` de uma release que nunca foi promovida** não tem sinal, porque ela nunca esteve na janela de retenção: esse recibo e os registros dele **ficam sem caminho de expiração** por esta emenda. É deliberado, para o veto não sumir; expirá-los exige decisão própria.
+
+**Aceitação.** Teste com quatro releases ou mais: a mais antiga é elegível e expira; as três mantidas não; sinal apagado ou corrompido de uma release mantida não faz nada expirar; a falha ao escrever o sinal deixa a release mantida.
+
+### 14.6 Autoridade da lifecycle S3 de HOM
+
+O fixture de política de bucket de registros que o contrato descreve (§4.3 para DEV, e o equivalente de HOM) **nega `s3:PutLifecycleConfiguration` a todo principal** (`DenyLifecycleConfiguration`, P-5). Isso é o controle da KI-41 RQ-01 e vale enquanto estiver instalado. Para uma lifecycle de HOM existir, o contrato exige:
+
+1. **Reconciliar a autoridade externa que já existe** para manter a configuração do bucket (o Owner, que aplica o Terraform e a política do bucket com a identidade dele, §8, ou o processo que a CL-10 já reconhece para isso), sem **criar IAM Role, política gerenciada, trust ou qualquer recurso nesta etapa**. A role única do pipeline **continua sem** `s3:PutLifecycleConfiguration` e sem `s3:PutBucketPolicy` (PR-3).
+2. **Sem remover o controle de forma ampla.** Nenhuma exclusão do Deny para todos os principais e nenhuma mudança que deixe a lifecycle mutável por qualquer um. A forma da reconciliação (exceção por principal externo nomeado, procedimento de dois passos com a política, ou outra) é **mecanismo a definir pela implementação e pelo Owner**, com este requisito: a lifecycle só pode ser escrita por uma autoridade externa **única, nomeada pelo Owner e verificável por leitura** (quem pode escrever a lifecycle e a política do bucket), e a leitura de volta mostra o conjunto exato do §14.3.
+3. **Este contrato não decide nenhuma emenda do `DenyLifecycleConfiguration` de HOM.** O Deny continua instalado e a lifecycle de expiração **não** existe até os mecanismos dos §14.4 e §14.5 e do CL-13 §15 estarem provados (§14.9): fail-closed. Como a autoridade externa passa a escrever a lifecycle sem enfraquecer o controle é decisão do Owner, com a implementação e revisão independente.
+4. Os fixtures e as linhas de requisito do §4 desta CL-10 são **DEV** e não mudam aqui. Se a reconciliação exigir linha nova na tabela de permissões ou outro fixture, é pedido ao dono do teste de paridade, não edição desta emenda.
+5. **Pin da fundação, com o alcance exato.** O `foundation_preflight` de HOM (`pipeline/hom/storage.py`) compara com o pin da fundação revisado (a) o hash da **política do bucket** (o `DenyLifecycleConfiguration` incluído), da lifecycle, do Object Lock e da criptografia do bucket (`s3_control_hashes`) e (b) em cada repositório ECR a criptografia e a lifecycle (`repository_control_hashes`). Ele roda na promoção e também na **aprovação HOM** (`hom_approval.py`). Portanto, qualquer exceção no Deny da lifecycle, a instalação da lifecycle do bucket ou a de uma lifecycle de repositório muda um hash e exige **novo pin revisado**; sem ele, a promoção e a aprovação HOM recusam. É o comportamento desejado até os mecanismos estarem provados (fail-closed).
+
+### 14.7 Object Lock desabilitado, sem KMS, e o que se preserva
+
+**RD-07(a).** A fundação HOM **não usa S3 Object Lock, nem agora nem futuramente**, salvo nova decisão explícita do Owner. Não há modo GOVERNANCE, não há modo COMPLIANCE e não há "habilitação como trabalho futuro". A linha "Object Lock e WORM" do §11, "rever para HOM (M3-13)", **está superada por esta seção para HOM**. Aceite: nenhum código, variável, ramo ou recurso de HOM que **habilite** ou configure Object Lock (ativação, modo ou retenção); ler a configuração do bucket para provar que está desligado é permitido e exigido (o preflight de HOM já lê a configuração de Object Lock do bucket); o read-back do bucket mostra que o Object Lock não está configurado; pendências cujo único objetivo era uma adoção futura (PR-03 e PR-04 da KI-41) ficam sem objeto. **Mecanismo a definir pela implementação** para recusar uma habilitação acidental.
+
+**RD-08(a).** S3 com SSE-S3 (`AES256`) e ECR com `AES256`. Nenhuma chave KMS, alias, grant, key policy nem dependência IAM de KMS; PR-7 do §4.9 continua valendo. A linha "KMS" do §11 passa a valer também para HOM, sem ramo opcional.
+
+**O que se preserva** e **não** é WORM: versionamento, escrita condicional (create-once e CAS), as políticas Deny que permanecem e os testes desses controles. Esses controles não impedem que uma identidade com poder sobre a política de bucket os retire ([F8]); nenhum documento deve chamá-los de WORM.
+
+### 14.8 ECR de HOM
+
+A retenção das imagens (três releases por repositório, marca de retenção que acompanha a closure inteira, nenhuma regra por contagem de manifests ou por data de push) está no **CL-13 §15**. O §10.4 desta CL-10 (lifecycle das 100 builds) é **de DEV** e não se aplica a HOM.
+
+### 14.9 O que fica fail-closed e o que a emenda não faz
+
+| Situação | Resultado |
+| --- | --- |
+| Mecanismos R-1 a R-3 ou C-1 a C-8 ausentes ou sem prova (D59) | nenhuma expiração habilitada, nenhum apply, mesmo com os 90 dias aprovados |
+| R-1, R-2 ou R-3 sem prova | nenhum recibo, evidência, aprovação ou plano autorizado a expirar |
+| Sinal de elegibilidade ausente ou inconsistente | nada expira |
+| Estado intermediário da expiração inesperado | a unidade fica recusada com causa nomeada; nunca "ausência aceita" |
+| Filtro da lifecycle que alcance `v2/HOM/state/` ou o Terraform State | plano recusado |
+| Crescimento sem teto: recibo `FAILED` de release nunca promovida, órfãos de promoção que falhou, filhos da quarta release sem regra ainda | não expiram; dado conhecido e pendência com dono (KI-41 §12, ND-09); esta emenda não propõe regra |
+| Qualquer ponto em estado inconclusivo | fail-closed |
+
+A emenda não cria recurso, não muda permissão, não habilita lifecycle e não autoriza operação AWS.
+
+### 14.10 Reconciliação com outros documentos
+
+- **D4 (build por unidade):** sem conflito. A marca de retenção é escrita pela promoção HOM, depois do build; o build por unidade e a publicação em DEV não mudam.
+- **CL-12 (registros de release, recorte DEV):** sem conflito. O recorte DEV não trata de retenção; `v2/HOM/releases/` fica fora da lifecycle (§14.3).
+- **KI-28 (recovery):** conflito real em **um** ponto, resolvido em KI-28 §9.2: o veto `FAILED` e o `op_id` deixam de depender só de o recibo existir. A janela de retenção (três releases, RD-06(b)) é distinta da janela de execução do recovery, que segue pendência nominal do KI-28 (KI-31); sobre a janela não há conflito com o KI-28.
+- **KI-41:** a proposta fica como histórico; as decisões estão no §14 dela e as emendas EM-07 e EM-09 no §7 dela.
 
 ## Anexo A. Fontes e estado de verificação
 

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "units": {
+    "dotnet10": {
+      "origin": "rota-alternativa",
+      "packages": [
+        "factory-aspnet-10",
+        "factory-dotnet-10-sdk"
+      ]
+    },
+    "nodejs22": {
+      "origin": "rota-alternativa",
+      "packages": [
+        "image-base-nodejs-22"
+      ]
+    }
+  }
+}

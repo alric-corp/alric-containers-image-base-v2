@@ -28,9 +28,10 @@ WORKFLOWS = ROOT / '.github' / 'workflows'
 HEREDOCS = {
     'release-register-dev.yml': 'cat > "$base/identity/register/oidc_token.py" <<\'PY\'\n',
     'ki08-s3-conformance.yml': 'cat > "$base/identity/oidc_token.py" <<\'PY\'\n',
+    'aws-readonly-proof.yml': 'cat > "$base/identity/oidc_token.py" <<\'PY\'\n',
 }
 MODULES = ('hosted/ecr_conformance/oidc_token.py', 'hosted/ecr_model_conformance/oidc_token.py')
-CALLERS = ('release-register-dev.yml', 'ki08-s3-conformance.yml', 'ki10-ecr-conformance.yml',
+CALLERS = ('release-register-dev.yml', 'ki08-s3-conformance.yml', 'aws-readonly-proof.yml', 'ki10-ecr-conformance.yml',
            'ki11-ecr-model-conformance.yml')
 
 
@@ -91,9 +92,10 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                 self.assertEqual(_code(source), expected)
 
     def test_the_four_copies_are_the_four_this_item_names(self):
-        # Five until #219, slice 1b-2, which retired approve-dev.yml and its copy.
+        # Five until #219, slice 1b-2, which retired approve-dev.yml and its copy; the read-only proof
+        # of #207 (aws-readonly-proof.yml) adds one.
         self.assertEqual(set(_sources()), set(HEREDOCS) | set(MODULES))
-        self.assertEqual(len(_sources()), 4)
+        self.assertEqual(len(_sources()), 5)
 
     def test_no_call_site_masks_the_exit_status(self):
         calls = 0
@@ -105,8 +107,7 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                     calls += 1
                     self.assertNotIn('||', line, name)
                     self.assertNotIn(';', line, name)
-        # register 3 (the S3 records preflight of #237 is the third), ki08 1, ki10 1, ki11 1 (approve 1 until #219, slice 1b-2)
-        self.assertEqual(calls, 6)
+        self.assertEqual(calls, 7)  # register 3, ki08 1, proof 1, ki10 1, ki11 1
 
 
 class EveryCopyRetriesTests(unittest.TestCase):
