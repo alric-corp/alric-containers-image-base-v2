@@ -977,8 +977,16 @@ class TheTokenAndTheChildren(unittest.TestCase):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         directory, _log = self.shim(world, body='if "fetch" in sys.argv:\n    import time\n    time.sleep(30)\n')
+        real_git = gate.git
+
+        def git_with_short_fetch_timeout(args, **kwargs):
+            if 'fetch' in args:
+                with mock.patch.object(gate, 'GIT_TIMEOUT', 1):
+                    return real_git(args, **kwargs)
+            return real_git(args, **kwargs)
+
         with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}'}), \
-                mock.patch.object(gate, 'GIT_TIMEOUT', 1):
+                mock.patch.object(gate, 'git', git_with_short_fetch_timeout):
             world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
         self.assertIn('git fetch timed out', world.api.created[0]['summary'])
