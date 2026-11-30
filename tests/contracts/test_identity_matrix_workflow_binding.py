@@ -98,7 +98,8 @@ class RealTree(unittest.TestCase):
         installed_hom = len(hom_names) if status == 'instalado' else 0
         self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 14 + installed_hom)
         planned = [entry['file'] for item in MATRIX['functions'] for entry in item.get('planned_workflows', [])]
-        self.assertEqual(sorted(planned), ['approve-policy-hom.yml', 'promote-hom.yml'])
+        expected = [] if status == 'instalado' else [name + '.yml' for name in hom_names]
+        self.assertEqual(sorted(planned), sorted(expected))
 
 
 class Mutants(unittest.TestCase):
