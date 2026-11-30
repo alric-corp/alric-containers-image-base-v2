@@ -970,7 +970,7 @@ Para reconhecer uma primeira criação de `state_bucket`, o verificador exige to
 
 1. O estado anterior tem serial zero, linhagem vazia, zero recursos e zero saídas. O estado após o refresh conserva o serial e a linhagem e contém apenas a leitura raiz `data.aws_caller_identity.current` da conta HOM e a saída `state_bucket`. O estado publicado por `terraform show` corrobora essa leitura e essa saída. Em state v4, a ausência do atributo `sensitive` na saída tem valor falso.
 2. O conjunto de recursos gerenciados coincide com os seis endereços de `infra/bootstrap-hom/tests/expected/plan-addresses.txt`. Cada um tem ação `create` e `before: null`. Alteração, destruição, substituição, importação, movimentação, endereço repetido ou estado gerenciado anterior reprovam o plano.
-3. A única mudança de saída é a criação de `state_bucket`, com `before: null` e valores integralmente conhecidos e não sensíveis. O nome e o ARN correspondem ao bucket HOM contratado e conferem no plano do recurso, na saída planejada e nos dois registros do estado após o refresh.
+3. A única mudança de saída é a criação de `state_bucket`, com `before: null` e valores integralmente conhecidos e não sensíveis. O nome do bucket na criação do recurso deve coincidir com o inventário HOM. A partir desse nome, o verificador forma `arn:aws:s3:::<nome>` e confere o par nome/ARN em `output_changes`, em `planned_values` e nas representações interna e pública do estado após o refresh. O atributo `arn` calculado pelo provider pode estar desconhecido no plano do recurso.
 4. O verificador aplica os demais checks do §6.9, inclusive os de integridade do plano, drift, endereços, ações, política do bucket e ausência de IAM. Somente o check de criação de `state_bucket` admite a evidência complementar do estado anterior. Falha de leitura, renderização, vínculo do digest ou qualquer outro check produz `FAIL` e código de saída 1.
 
 ## 7. Testes offline
@@ -1143,7 +1143,7 @@ owner aws sts get-caller-identity --output json
 
 #### Conferência do binário do primeiro bootstrap HOM
 
-Depois da ratificação desta extensão e da integração do verificador, o Owner usa a cópia do código revisado, o Terraform 1.15.8 e o provedor AWS local conferido contra o lock dessa revisão. A configuração embarcada deve corresponder aos arquivos de bootstrap e do módulo S3 dessa revisão e ao único override de backend local vazio. A sessão de planejamento deve ter confirmado por STS a conta HOM e a região contratadas. O binário do plano, os snapshots, os identificadores AWS e os relatórios completos permanecem em diretório privado.
+Depois da ratificação desta extensão e da integração do verificador, o Owner usa a cópia do código revisado, o Terraform 1.15.8 e o provedor AWS local conferido contra o lock dessa revisão. A configuração embarcada deve corresponder aos arquivos de bootstrap e do módulo S3 dessa revisão e ao único override de backend local vazio. A sessão de planejamento confirma por STS a conta e o ARN do operador HOM. Os arquivos revisados de provider e backend estabelecem a região de HOM. Para esse root, o Owner usa a conta, a região e os nomes de bucket HOM da #41 nas verificações dos §§8.2 e 8.3. O binário do plano, os snapshots, os identificadores AWS e os relatórios completos permanecem em diretório privado.
 
 Com o root `infra/bootstrap-hom` preparado, o Owner fornece o digest de 64 dígitos hexadecimais **já registrado para o plano em revisão**. A verificação local usa os schemas instalados e dispensa sessão AWS.
 
