@@ -21,11 +21,11 @@ A Factory tem **uma role operacional por conta**, externa à IaC, assumida pelas
 
 ## 2. Inventário das permissões atuais (item 1)
 
-Fonte: a tabela de classes da CL-10 §4.7 e §4.8, reconciliada com o read-back do #20 de 2026-11-09. Segundo a CL-10, a role tem uma só inline, sem managed policy, sem `Condition`, sem curinga em `Action`. Isso é requisito da CL-10 e **exige leitura AWS (G-5)** para ser confirmado como fato do recurso vivo.
+Fonte: a tabela de classes da CL-10 §4.7 e §4.8, reconciliada com o read-back do #20 de 2026-11-09. Segundo a CL-10, a role tem uma só inline, sem managed policy, sem `Condition`, sem curinga em `Action`. Isso é requisito da CL-10 e **exige leitura AWS (G-5)** para ser confirmado como fato do recurso vivo. Para a leitura de lifecycle em P-1, a conferência da inline está registrada em [#237](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286953728).
 
 | Classe | Recurso (genérico) | Ações | Escrita |
 | --- | --- | --- | --- |
-| P-1 | bucket de registros, nível do bucket | `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:ListBucket`, `s3:ListBucketVersions` | não |
+| P-1 | bucket de registros, nível do bucket | `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration`, `s3:ListBucket`, `s3:ListBucketVersions` | não |
 | P-2 | bucket de registros, prefixo `v2/` | `s3:GetObject`, `s3:GetObjectVersion` | não |
 | P-3 | cinco espaços DEV do bucket de registros (receipts, evidence, state, releases, approvals) | `s3:PutObject` | sim (create-once pelo Deny da política do bucket, exceto `state`) |
 | P-4a | repositórios `image-base-*` DEV | `ecr:BatchGetImage`, `ecr:DescribeImages`, `ecr:DescribeRepositories`, `ecr:PutImage` | sim (`PutImage`) |
@@ -53,20 +53,20 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
 | Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |
 | Merge automático | DEV | `mechanical-update` (#218, corte 2; só `workflow_dispatch`, sem `id-token`, sem role) | nenhuma AWS; o job `verify` lê com o token do run; o job `merge`, ligado só por `MECHANICAL_UPDATE_ENABLED`, é o único com a PAT `FACTORY_MECHANICAL_UPDATE_PAT` (D19-R2) e não faz checkout; ver §6 | sim |
-| Build e publicação | DEV | `build-scan-publish-dev` | Antes da publicação, o preflight usa P-1 (`s3:ListBucket` para `HeadBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy`). A leitura de lifecycle depende de G-6 e sua ausência produz `HOLD`. A publicação usa P-4a (inclui `PutImage`) e P-4b | não |
+| Build e publicação | DEV | `build-scan-publish-dev` | O preflight exige as quatro leituras do bucket P-1 antes da publicação. A publicação usa P-4a (inclui `PutImage`) e P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
 | Aprovação DEV | DEV | `approve-policy-dev` (por política, #219; o `approve-dev`, aprovador humano, foi retirado na fatia 1b-2 da #219, em 2026-11-23) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
 | Promoção DEV | DEV | `promote-dev` | P-1, P-2, P-3, P-4a, P-4c | não |
 | Aprovação HOM | HOM | molde `approve-policy-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: role HOM não provisionada; o plano está em `planned_needs` (H-1, H-2, H-3, H-5 mais a leitura de DEV) | não |
 | Promoção HOM | HOM | molde `promote-hom` em `pipeline/hom`, **não instalado** | **PENDENTE (#41)**: idem; plano com H-1 a H-6 e a leitura de DEV (o job de cópia lê DEV com a role DEV e escreve em HOM com a role HOM) | não |
-| Leitura independente | DEV | `independent-read-dev` | P-1, P-2, P-4a (leitura) | sim |
-| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 (`s3:ListBucket` para `HeadBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy`), **mais `s3:GetLifecycleConfiguration` (API `GetBucketLifecycleConfiguration`), necessária e não concedida (G-6)**; sem ela o preflight dá `HOLD` | sim |
+| Leitura independente | DEV | `independent-read-dev`, `aws-readonly-proof` | P-1, P-2 e P-4a (leitura). A Prova A consulta também a configuração de lifecycle em P-1 | sim |
+| Leitura de preflight do S3 de registros (linha da #237) | DEV | consumida pela #237 | P-1 concede `s3:ListBucket` para `HeadBucket`, `s3:GetBucketVersioning`, `s3:GetBucketPolicy` e `s3:GetLifecycleConfiguration` | sim |
 | RETRY e REMEDIATE | DEV | nenhum próprio; **carregada por `promote-dev`** (`carried_by`, V-11: as ações dela ficam dentro das de `promote_dev`); só o `--resume` roda no `promote-dev`; `reconcile --mode repair` é CLI sem workflow e roda os gates de destino (`GetBucketPolicy`) | P-1 (inclui `GetBucketPolicy`), P-2, P-3, P-4a | não |
 | Testes de conformidade (KI-08, KI-10, KI-11) | DEV | `ki08-…`, `ki10-…`, `ki11-…` | TS, TE | não |
 | `terraform plan` e `terraform apply` | DEV | nenhum | **fora da role** (ver §4, G-2) | plan sim, apply não |
 
-A linha de leitura do S3 de registros (`s3_records_preflight_read`) tem um dono, a #234. A #237 a consome por esse nome. Ela exige só ações de leitura; o verificador reprova qualquer ação de escrita nela (V-9). A ação `s3:GetLifecycleConfiguration` (da API `GetBucketLifecycleConfiguration`), que a leitura de retenção da #237 chama, está no campo `not_granted` da linha (e não em `needs`, que só lista o que a inline concede): é necessária e não concedida, e o V-9 exige que uma lacuna a nomeie.
+A #234 mantém a linha `s3_records_preflight_read` consumida pela #237. O preflight lê o bucket antes da publicação, do registro, da aprovação e da promoção em DEV. P-1 concede as quatro leituras da linha à role. V-9 recusa uma escrita nessa função. Uma negação ao executar a leitura de retenção resulta em `HOLD`.
 
 Os `needs` de `consumer_smoke` e `retry_remediate` foram conferidos contra o código e os workflows da develop (`consumer_smoke_dev.py` lê o registro do release só por `GetObject`; o `promote-dev` tem as entradas `plan`, `promote`, `reconcile --mode inspect` e o booleano `resume`, e nenhum passo `--mode repair`).
 
@@ -91,7 +91,7 @@ O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `
 
 ## 4. Atual × necessário e lacunas reais (item 3)
 
-Para DEV, toda ação listada em `needs` está concedida por uma classe da inline documentada (V-3 do verificador). **Há uma lacuna de permissão faltante em DEV, G-6**, que o V-3 não apanha porque a ação fica fora de `needs` (campo `not_granted`). O que existe:
+Para DEV, o verificador confere que cada ação em `needs` pertence à classe da inline declarada (V-3). A lacuna G-6 foi encerrada na inline. A tabela conserva o histórico e os itens ainda abertos.
 
 | ID | Ambiente | Lacuna | Natureza |
 | --- | --- | --- | --- |
@@ -99,18 +99,18 @@ Para DEV, toda ação listada em `needs` está concedida por uma classe da inlin
 | G-2 | DEV | `terraform plan` e `apply` não são executáveis pela role: não há acesso ao estado (PR-1) nem a IAM, e `CreateRepository` não existe na produção | não é defeito: é privilégio mínimo. Permanecem do owner |
 | G-3 | DEV | A CL-10 §4.7 atribui o X-1 só à assinatura. O smoke do consumidor também obtém o token | defeito de documentação; a role já concede |
 | G-4 | DEV | Qualquer job que assuma a role recebe P-3 e P-4 (escrita) mesmo sendo uma função de leitura | risco, não lacuna: ver §6 |
-| G-5 | DEV | A inline viva não foi lida | texto: read-back do Owner (CL-10 §4.10); efeito: observação de workflow hospedado só de leitura (§11) |
-| G-6 | DEV | A leitura de retenção do preflight do S3 de registros (#237) chama a API `GetBucketLifecycleConfiguration`, cuja ação IAM é **`s3:GetLifecycleConfiguration`** e que a role não concede (a #237 declara isso para esta matriz). Efeito: `HOLD`, nunca `PASS` | falta real segundo a documentação da inline; **autorizada a resolver pela D59 §2**: primeiro a prova por workflow hospedado só de leitura; se negada, a alteração mínima no bucket de registros, aplicada pelo Owner (§5) |
+| G-5 | DEV | A leitura administrativa confirmou a alteração de G-6. A reconciliação das permissões efetivas continua por escopo | read-back conforme CL-10 §4.10 e observações do workflow (§11) |
+| G-6 | DEV | A [Prova A](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7163274949) observou `DENIED` para `s3:GetLifecycleConfiguration` na role DEV antes do ajuste | Encerrada na inline em 2026-11-30. Uma ação de leitura passou a integrar o statement existente do bucket de registros DEV. A confirmação de efeito pelo preflight cabe à primeira execução elegível. [aplicação e read-back](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286953728) |
 | G-7 | HOM | O mesmo preflight de retenção em HOM precisa de `s3:GetLifecycleConfiguration` no bucket de registros de HOM | já está em H-1 (requisito da role a provisionar); segue G-1 |
 | G-8 | HOM | `promocao-hom-ki-27` lista `s3:GetBucketObjectLockConfiguration` e `s3:GetEncryptionConfiguration` entre as ações do bucket HOM; a D59 §4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a)) | H-1 omite as duas leituras; o Codex (#42) confirma antes do bootstrap se a conferência de ausência ainda as exige |
 
-**Sobre o nome da ação de G-6.** A tabela de operações da Service Authorization Reference do S3 mapeia a operação `GetBucketLifecycleConfiguration` para a ação `s3:GetLifecycleConfiguration`; `s3:GetBucketLifecycleConfiguration` não é ação IAM, e um statement com esse nome não concede nada. Até 2026-11-23 a matriz, os testes dela e o texto deste documento usavam o nome da API como se fosse a ação. A matriz foi corrigida; a tabela `READ_ACTIONS` de `pipeline/scripts/s3_records_preflight.py` e a tabela do guia da #237 ainda usam o nome da API como rótulo (arquivos da #237, fora da reserva desta tarefa), e a comparação delas com a matriz deve passar pelo mapa operação → ação.
+A API `GetBucketLifecycleConfiguration` corresponde à ação IAM `s3:GetLifecycleConfiguration` (CL-10 §4.7 e F46). A tabela `READ_ACTIONS` do preflight usa o nome IAM.
 
 ## 5. Proposta mínima de ajuste na role existente (item 4)
 
-Apenas proposta. Nada foi alterado.
+O ajuste de DEV foi aplicado. As demais frentes seguem com o estado indicado abaixo.
 
-1. **DEV (G-6): um ajuste mínimo, condicionado à prova (D59 §2).** Primeiro comprovar, por workflow hospedado só de leitura, se a role nega `s3:GetLifecycleConfiguration` no bucket de registros (a prova A da #237 acrescenta essa leitura; a coordenação dispara). Se **negar**, a alteração é uma ação única de leitura, restrita ao bucket de registros de DEV, na role existente: uma declaração nova no mesmo documento da inline única (a CL-10 §4.7 exige uma só inline, então o Owner a acrescenta como statement dessa inline, sem policy gerenciada, sem role e sem recurso IAM novo, D53). O JSON exato e as instruções de aplicação seguem ao Owner **fora do GitHub** (o repositório não versiona documento de permissão da role, CL-10 §4.7). Se **permitir**, a lacuna G-6 se fecha só na matriz (a ação passa de `not_granted` para a classe P-1) e nada muda no IAM. Nenhuma outra ação é proposta para DEV.
+1. **DEV (G-6, D59 §2).** A Prova A observou negação implícita na role de pipeline. A administração acrescentou a leitura estritamente ao statement `RecordsBucket` em 2026-11-30 e comparou a releitura da inline com o documento esperado. A primeira execução elegível de preflight fornecerá a observação de efeito. [aplicação e read-back](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286953728)
 2. **HOM (G-1):** a D57 define o desenho: uma role própria na conta HOM, fora da IaC, com o bootstrap do Owner. O bloco `role_hom` (§3.1) registra os requisitos; a conferência dos recursos é da #41 e a cópia, da #42. Esta tarefa não instala workflow HOM nem concede nada.
 3. **Texto, não IAM:** emendas à CL-10, em §9 deste documento.
 
@@ -194,7 +194,7 @@ A política da role é **externa à IaC** e **não é versionada** (CL-10 §4.7)
 
 Formato do arquivo de observações: `{"schema": "identity-effective-observations/v1", "role_environment": "DEV", "scope": "full", "observations": [{"action": "s3:ListBucket", "class": "P-1", "result": "ALLOWED"}]}`. O `scope` é obrigatório: `"full"` (toda ação de leitura que a role concede e toda ação que uma lacuna declara ausente) ou a lista das chaves `ação@classe` que a sonda diz cobrir (a prova A da #237, por exemplo, cobre só `s3:GetLifecycleConfiguration@P-1`). A comparação (`reconcile_effective`): E-1 se a matriz concede e a role negou; E-2 se uma lacuna declarada ausente aparece permitida (a matriz está velha); E-3 se a role permite o que a matriz não concede (concessão não declarada); E-4 se o resultado é `ERROR` ou se há observações contraditórias da mesma ação; E-5 se uma ação do escopo declarado não foi observada. **Saída 0 significa que o escopo declarado foi observado e concorda com a matriz**; arquivo vazio, truncado ou sem escopo sai com 2, e sonda parcial sai com 1. Uma ação fora do escopo que a sonda não chamou aparece só como contagem informativa. O arquivo não carrega conta, ARN nem nome de bucket, só ação e classe. Nenhuma sessão de agente usa credencial AWS: a role é assumida pelo workflow por OIDC, e o Owner continua sendo quem lê o texto e quem altera a role.
 
-**Reconciliação em 2026-11-24.** Nível 1: a matriz coincide com a CL-10 §4.7 e §4.8 (sem leitura nova). Nível 2: ainda não há arquivo de observações; o primeiro será o da prova A, que decide G-6. Nível 3: os workflows de escrita de DEV (`build-scan-publish`, `sign`, `release-register`, `approve-policy`, `promote`) já rodaram com a role. Nada na matriz foi promovido de "derivado" para "observado" por este trabalho.
+**Reconciliação em 2026-11-24.** Nível 1: a matriz coincide com a CL-10 §4.7 e §4.8 (sem leitura nova). Nível 2: ainda não há arquivo de observações; o primeiro será o da prova A, que decide G-6. Nível 3: os workflows de escrita de DEV (`build-scan-publish`, `sign`, `release-register`, `approve-policy`, `promote`) já rodaram com a role. Nada na matriz foi promovido de "derivado" para "observado" por este trabalho. Em 30 de novembro, G-6 já tinha a prova hospedada de negação histórica e a leitura administrativa da inline corrigida. A execução elegível do preflight fornecerá o resultado de efeito posterior.
 
 ## 12. Critérios do corpo original da #234 que ficam superados
 
