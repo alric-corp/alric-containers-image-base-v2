@@ -469,6 +469,20 @@ class ConsumptionReadingTests(unittest.TestCase):
         self.assertEqual([call for call in github.calls if call[0] == 'GET'],
                          [('GET', '/actions/runs/77/artifacts'), ('GET', '/actions/artifacts/771/zip')])
 
+    def test_a_scheduled_cycle_supplies_chain_failures_and_finops_to_the_daily_summary(self):
+        run = self.cycle_run(77, conclusion='failure')
+        run['display_title'] += ' decision r42-a1.51.' + '1' * 64 + '.' + '2' * 64
+        github = FakeGitHub(chain_runs=[run], cycle_artifacts={77: [record_artifact(77)]},
+                            cycle_zips={771: zipped(cycle_record(), name='cycle-record.json')})
+        failures, reads = pub.chain_failures([run], NOW)
+        self.assertEqual(reads, [])
+        self.assertEqual([(row['unidade'], row['tipo']) for row in failures], [('go1-25', 'CADEIA_PARADA')])
+        rows, note = self.read(github)
+        self.assertEqual([(row['unidade'], row['nivel']) for row in rows], [('go1-25', 75)])
+        self.assertEqual(note['execucoes_sem_titulo'], 0)
+        run['display_title'] = run['display_title'][:-1]
+        self.assertEqual(pub.chain_failures([run], NOW)[1], [{'fonte': 'CADEIA', 'codigo': 'TITULO_ILEGIVEL'}])
+
     def test_the_latest_attempt_of_the_record_is_the_one_read(self):
         github = FakeGitHub(chain_runs=[self.cycle_run(77)],
                             cycle_artifacts={77: [record_artifact(77, 1), record_artifact(77, 2),

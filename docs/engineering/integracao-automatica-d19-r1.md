@@ -116,6 +116,19 @@ Os seis P3 operacionais do corte 1 e os P3 das revisões do corte 2, fechados em
 - **Verificador e consumidor:** os commits são lidos antes da releitura final e o último é o head (`COMMITS_NOT_THE_HEAD`); `route_active_units` que não é lista de textos é `POLICY_INVALID`; o `VERSION` do consumidor é o do verificador, sem zero à esquerda.
 - **Workflow:** os dígitos hexadecimais são escritos por extenso nos três `case`; o passo de busca do `merge` tem teste que o executa.
 
+## O abridor do PR mecânico (corte 3, decisões 7270493726; só o executor)
+
+`pipeline/scripts/mechanical_update_open.py` abre o PR de uma atualização a partir de um **pacote fechado** (unidade, versão, SHA base e os arquivos exatos que o contrato do gerador nomeia, cada um com o SHA-256) que o job `produce` monta com o código protegido. Ele roda num job `open` próprio, sem checkout, sem `git` e sem ação, com o mesmo PAT e o mesmo Environment `factory-mechanical-update` (nenhuma credencial nova). Escreve pela API de dados do Git: blobs, uma árvore sobre a base, **um** commit (um pai, sem co-autor) e a ref `mechanical/<unidade>-<versão>`, e abre o PR para a `develop` (não rascunho).
+
+- **Idempotente** pela chave `(unidade, versão)`: ref e PR existentes com a mesma árvore e a mesma base devolvem o PR (`EXISTING`); outra árvore, outra base, outro head ou mais de um PR é HOLD, e a ref nunca é reescrita. Uma ref sem PR (`OPEN_INCOMPLETE`) é completada na repetição.
+- **Conjunto completo e linha do Node.** O pacote traz o conjunto inteiro da unidade antes da primeira chamada: a receita, os três arquivos da pasta de release e, numa unidade de rota ativa, os dois do par apko (bytes iguais aos da base só somem do diff do PR). A versão começa pelo major da unidade (`VERSION_NOT_OF_THE_UNIT`), como no gerador.
+- **PR encerrado.** A consulta lê PRs de qualquer estado para o ramo. Um PR encerrado, com a ref preservada ou apagada, é `PULL_CLOSED_FOR_BRANCH` (HOLD): repetir não abre um segundo PR para a mesma atualização; reabrir é decisão humana.
+- **Resposta perdida da ref.** Depois de enviar a criação da ref, qualquer falha relê a ref: o commit criado ali é `OPEN_INCOMPLETE` (saída 3; repetir completa); ref ausente é HOLD; releitura que também falha é `OPEN_INCOMPLETE` com `REF_STATE_UNKNOWN`.
+- **Base que avança.** A `develop` é relida antes da primeira escrita visível (`BASE_CHANGED`, HOLD, só objetos sem ref) e depois do PR, com o `base.sha` do PR comparado à base do pacote. A leitura antes do PR vale também na retomada de uma ref legítima sem PR: base avançada é HOLD com a ref preservada e zero PRs criados. Se avançou depois da escrita, o resultado é `OPEN_INCOMPLETE` com `BASE_ADVANCED_AFTER_WRITE` e o número do PR; nunca `OPENED` nem `EXISTING`.
+- **`NOOP`:** a versão pedida igual à da receita da base não abre nada; menor é HOLD (`VERSION_NOT_NEWER`). A decisão vem da versão da receita, não de uma comparação de `PINS`.
+- **O abridor não acrescenta confiança.** O `verify` julga o PR como qualquer outro e, agora, **recusa um PR cujo head não seja `mechanical/<unidade>-<versão>`** (`HEAD_REF_NOT_THE_OPENER`). Até o ruleset de `mechanical/*` entrar na lista do Owner, essa é a única barreira do nome.
+- **Fora desta entrega:** o construtor do pacote (`produce`), o workflow do `open` e o gatilho do ciclo, que dependem do produtor da Claude C (7270287992); o recálculo de `coverage_evidence` e o `RECORDED_BY_COLLECTOR`.
+
 ## Prova hospedada (D19-R1 §5, do Conductor e do Owner)
 
 Os seis cenários são provados em execução real, depois da revisão e de autorização própria: atualização elegível (PR, CI e merge sem humano), mudança extra (HOLD), hash inválido (HOLD), CI reprovada (HOLD), head ou base alterados (nova validação ou HOLD) e execução repetida (sem PR nem merge duplicado). Os testes deste corte provam a lógica de cada recusa por código; não substituem a prova hospedada.
