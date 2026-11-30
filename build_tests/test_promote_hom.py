@@ -1,6 +1,7 @@
 """KI-27 contract and adversarial tests for the ECR, S3 and administrative boundaries."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 import hashlib
 import io
@@ -40,9 +41,12 @@ class Registry:
     def __init__(self, account, repo):
         self.account, self.repo = account, repo
         self.manifests, self.blobs, self.refs, self.uploads = {}, {}, {}, {}
+        self.tags = {}
+        self.aliases = set()
 
     def check(self, scope):
-        assert scope == {'registryId': self.account, 'repositoryName': self.repo}, scope
+        assert set(scope) == {'registryId', 'repositoryName'}, scope
+        assert scope['registryId'] == self.account and scope['repositoryName'] in self.aliases | {self.repo}, scope
 
     def store(self, data, media, manifest=False):
         if isinstance(data, dict):
@@ -51,12 +55,12 @@ class Registry:
         (self.manifests if manifest else self.blobs)[d] = data
         return {'digest': d, 'mediaType': media, 'size': len(data)}
 
-    def seed(self):
+    def seed(self, revision=None):
         children = []
         conf = self.store(b'{}', CONFIG)
         for arch in ('amd64', 'arm64'):
             child = self.store({'schemaVersion': 2, 'mediaType': MANIFEST, 'config': conf,
-                                'layers': [self.store(arch.encode(), LAYER)]}, MANIFEST, True)
+                                'layers': [self.store((arch if arch == 'arm64' or not revision else arch + str(revision)).encode(), LAYER)]}, MANIFEST, True)
             children.append(dict(child, platform={'os': 'linux', 'architecture': arch}))
         index = self.store({'schemaVersion': 2, 'mediaType': INDEX, 'manifests': children}, INDEX, True)
         for item in [*children, index]:
@@ -65,10 +69,12 @@ class Registry:
                 layer = self.store((role + item['digest']).encode(), BUNDLE)
                 ref = self.store({'schemaVersion': 2, 'mediaType': MANIFEST, 'config': conf,
                                   'artifactType': BUNDLE, 'layers': [layer], 'subject': subject}, MANIFEST, True)
-                self.refs.setdefault(item['digest'], []).append(ref['digest'])
+                refs = self.refs.setdefault(item['digest'], [])
+                if ref['digest'] not in refs:
+                    refs.append(ref['digest'])
         return index['digest']
 
-    def batch_get_image(self, imageIds, acceptedMediaTypes, **scope):
+    def batch_get_image(self, imageIds, acceptedMediaTypes=None, **scope):
         self.check(scope)
         d = imageIds[0]['imageDigest']
         return {'images': [dict(scope, imageId={'imageDigest': d}, imageManifest=self.manifests[d].decode())]}
@@ -110,8 +116,23 @@ class Registry:
         self.blobs[sha(blob)] = blob
         return {'layerDigest': sha(blob)}
 
-    def put_image(self, imageManifest, imageManifestMediaType, imageDigest, **scope):
-        self.check(scope)  # imageTag would also fail here.
+    def describe_images(self, *, imageIds, **scope):
+        self.check(scope)
+        identity, = imageIds
+        tags = self.tags.get(scope['repositoryName'], {})
+        digest = identity.get('imageDigest', tags.get(identity.get('imageTag')))
+        if digest not in self.manifests:
+            raise S3Error('ImageNotFoundException')
+        return {'imageDetails': [dict(scope, imageDigest=digest,
+                                     imageTags=[tag for tag, member in tags.items() if member == digest])]}
+
+    def put_image(self, imageManifest, imageManifestMediaType, imageDigest, *, imageTag=None, **scope):
+        self.check(scope)
+        if imageTag is not None:
+            tags = self.tags.setdefault(scope['repositoryName'], {})
+            if imageTag in tags:
+                raise S3Error('ImageTagAlreadyExistsException')
+            tags[imageTag] = imageDigest
         body = imageManifest.encode()
         assert sha(body) == imageDigest
         self.manifests[imageDigest] = body
@@ -372,7 +393,9 @@ class ComposedPromotionTests(unittest.TestCase):
         self.release = r
         dev_transport, hom_transport = ModelTransport(FakeBucket()), ModelTransport(FakeBucket())
         for env, transport, reg in ((DEV, dev_transport, self.origin), (HOM, hom_transport, self.destination)):
-            view = RecordsView(ports.states, ports.receipts, ports.registry)
+            from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
+            view = RecordsView(ports.states, S3TerminalReceipts(transport) if env is HOM else ports.receipts,
+                               ports.registry)
             records = PromotionRecords(transport, env)
             if env is DEV:
                 records.create_release(r, {'source_run':'100','source_attempt':'1','build_evidence':'build',
@@ -407,7 +430,8 @@ class ComposedPromotionTests(unittest.TestCase):
             def collect_release(release, root, store=reg):
                 return {i.artifact: collect(store, root / i.artifact / i.digest, i.digest) for i in release.images}
             self.endpoints.append(SimpleNamespace(view=view, records=records, transport=transport, config=cfg, ecr=reg,
-                                  s3=ConditionalBucket(), gates=Mock(), collect=collect_release, check_repositories=Mock()))
+                                  s3=ConditionalBucket(), gates=Mock(), collect=collect_release, check_repositories=Mock(),
+                                  recovery_writes=runtime.RecoveryWrites(Mock(), lambda: True) if env is HOM else None))
         def transfer(client, account, repo, layout, graph):
             self.assertTrue(repo.startswith(client.repo))
             publish(client, account, client.repo, layout, graph)
@@ -434,6 +458,344 @@ class ComposedPromotionTests(unittest.TestCase):
         self.destination.refs[self.index].pop()
         with self.assertRaisesRegex(PromotionHold, 'inventory differs'):
             self.runtime.run('verify', expected_sha=sha, **self.opts)
+
+
+    def promote_series(self, total=4, *, units=None, first=410):
+        from dataclasses import replace
+        from distroless_factory.adapters.release_codec import decode_release
+        from distroless_factory.lifecycle.identity import OperationId
+        from tests.unit.lifecycle.usecase_fakes import GO, release
+
+        runtime = self.runtime
+        options = dict(self.opts)
+        results = []
+        for run in range(first, first + total):
+            index = self.origin.seed(run)
+            candidate = release(run=run, units=(GO,) if units is None else units)
+            candidate = replace(candidate, images=tuple(replace(image, digest=index) for image in candidate.images))
+            self.world.publish(candidate, environments=(DEV, HOM))
+            source, target = self.endpoints
+            signatures = ({'signature': 'sign'} if len(candidate.units) == 1 else
+                          {'signatures': {str(unit): 'sign' for unit in candidate.units}})
+            source.records.create_release(candidate, {'source_run': str(run), 'source_attempt': '1',
+                                                      'build_evidence': 'build', 'scan_evidence': 'scan', **signatures})
+            approver = 'test-policy'
+            approval = self.world.approvals[candidate.ref, HOM]
+            target.records.create_approval(approval, approver)
+            original = source.records.original(candidate.ref)
+            self.assertEqual(decode_release(original.body).release, candidate)
+            operation = OperationId.parse(f'op-promote-r{run + 100}-a1')
+            options.update(ref=candidate.ref, op=operation)
+            with patch.object(runtime, 'authority', return_value=(candidate, approval, original, {})):
+                plan = runtime.run('plan', expected_sha=None, **options)['plan_sha256']
+                runtime.run('execute', expected_sha=plan, **options)
+            results.append((candidate, operation))
+        return results
+
+    def test_four_real_runtime_promotions_and_rollback_protect_shared_oci(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import RetentionLedger
+
+        a, b, c, d = self.promote_series()
+        writer = self.endpoints[1]
+        store = RetentionLedger(writer.transport)
+        snap = store.load()
+        repository = next(iter(snap.windows))
+        self.assertEqual(snap.windows[repository], [str(r[1]) for r in (d, c, b)])
+        signal = snap.retired[self.runtime.release_identity(a[0].ref)]
+        retired = set(signal['manifests'][repository])
+        self.assertIn(a[0].image(repository).digest, retired)
+        self.assertTrue(retired)
+        retained = set().union(*(set(snap.reserved[str(r[1])].manifests[repository]) for r in (b, c, d)))
+        self.assertFalse(retired & retained)
+        self.assertTrue((set(snap.reserved[str(a[1])].manifests[repository]) & retained) - retired)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(PromotionHold, 'outside'):
+                self.runtime.recovery_admission(snap, writer, a[0], a[1], Path(folder) / 'a', verify_marks=False)
+            operation = Operation(OperationId.parse('op-recover-r700-a1'), HOM, b[0].ref, b[0].units, 'offline test')
+            kwargs = dict(writer=writer, reader=writer, operation=operation, release=b[0], original_op=b[1],
+                          clock=self.opts['clock'], foundation=self.opts['foundation'], root=Path(folder) / 'b',
+                          execution='r700-a1')
+            with self.assertRaisesRegex(PromotionHold, 'not authorized'):
+                self.runtime.recover(**kwargs, authorize=lambda *_: False)
+            before = writer.s3.val
+            for invalid in (None, '', 'r0-a1'):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(PromotionHold, 'lock owner'):
+                    self.runtime.recover(**(kwargs | {'execution': invalid}), authorize=lambda *_: True)
+                self.assertEqual(writer.s3.val, before)
+                self.assertEqual(store.load().sequence, snap.sequence)
+            self.runtime.recover(**kwargs, authorize=lambda *_: True)
+        after = store.load()
+        self.assertEqual(after.windows[repository], [str(r[1]) for r in (b, d, c)])
+        self.assertEqual(after.retired, snap.retired)
+        for image in b[0].images:
+            self.assertEqual(writer.view.registry.read_stable(HOM, image.artifact).digest, image.digest)
+            self.assertEqual(writer.view.states.read(HOM, image.artifact).hold.cause.value, 'POST_RECOVERY')
+
+
+    def test_recovery_and_replay_retire_only_whole_releases_in_the_granted_unit(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger
+        from tests.unit.lifecycle.usecase_fakes import GO, PY
+
+        target = self.endpoints[1]
+        prefix = target.config.registry.repository_prefix
+        self.destination.aliases = {prefix + name for unit in (GO, PY) for name in unit.unit.members}
+        self.opts['foundation']['retention_profile'] = 'D59-v1'
+        # Supply the states the selector must resume: completed releases with outstanding
+        # retirement decisions, plus immutable retirement decisions awaiting ECR marking.
+        with patch.object(self.runtime, 'select_historical'):
+            both = self.promote_series(2, units=(GO, PY))
+            py = self.promote_series(5, first=412, units=(PY,))
+            go = self.promote_series(5, first=417, units=(GO,))
+        store = RetentionLedger(target.transport)
+        snapshot = store.load()
+        for series in (both, py, go):
+            store.append(store, snapshot, 'retire', snapshot.signal(str(series[0][1])))
+        pending = {str(series[1][1]) for series in (both, py, go)}
+        self.assertEqual(set(snapshot.candidates()), pending)
+
+        def marks():
+            return {(repo, digest) for repo, tags in self.destination.tags.items()
+                    for tag, digest in tags.items() if tag.startswith(EXPIRE_ECR)}
+
+        def selected(signals):
+            return {(prefix + name, digest) for signal in signals for name, members in signal['manifests'].items()
+                    for digest in members}
+
+        allowed = [snapshot.retired[self.runtime.release_identity(go[0][0].ref)], snapshot.signal(str(go[1][1]))]
+        self.assertTrue(all(selected([signal]) for signal in allowed))
+        self.assertFalse(marks())
+        release, original = go[-2]
+        operation = Operation(OperationId.parse('op-recover-r875-a1'), HOM, release.ref, release.units, 'GO only')
+        with tempfile.TemporaryDirectory() as folder:
+            def recover(stage):
+                return self.runtime.recover(writer=target, reader=target, operation=operation, release=release,
+                                            original_op=original, clock=self.opts['clock'],
+                                            foundation=self.opts['foundation'], root=Path(folder) / stage,
+                                            authorize=lambda *_: True, execution='r875-a1')
+
+            for stage in ('first', 'replay'):
+                with self.subTest(stage=stage):
+                    recover(stage)
+                    self.assertEqual(set(store.load().candidates()), pending - {str(go[1][1])})
+                    self.assertEqual(marks(), selected(allowed))
+
+            # Protection observations remain global, including the out-of-window unit.
+            foreign = py[-1][0].images[0]
+            with patch.dict(self.world.stable, {(HOM, foreign.artifact): None}):
+                with self.assertRaisesRegex(PromotionHold, 'reconcile current state'):
+                    recover('foreign-stable')
+            tags = self.destination.tags[prefix + foreign.artifact]
+            with patch.dict(tags):
+                del tags[KEEP_TAG + '-' + foreign.digest[7:]]
+                with self.assertRaisesRegex(PromotionHold, 'missing or contradictory mark'):
+                    recover('foreign-keep')
+            self.assertEqual(marks(), selected(allowed))
+
+        self.promote_series(1, first=422, units=(PY,))
+        after = store.load()
+        self.assertFalse(after.candidates())
+        self.assertEqual(marks(), selected(after.retired.values()))
+
+    def interrupted_recovery(self, directory, point):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import RetentionLedger
+        target, current = self.promote_series(2)
+        release, original_op = target
+        endpoint = self.endpoints[1]
+        operation = Operation(OperationId.parse('op-recover-r700-a1'), HOM, release.ref, release.units, 'offline')
+        args = dict(writer=endpoint, reader=endpoint, operation=operation, release=release, original_op=original_op,
+                    clock=self.opts['clock'], foundation=self.opts['foundation'], authorize=lambda *_: True,
+                    root=directory / 'first', execution='r700-a1')
+        registry = endpoint.view.registry
+        write_stable = registry.write_stable
+        def lose_runner(*params):
+            if point == 'after':
+                write_stable(*params)
+            raise TimeoutError('runner lost')
+        if point == 'intent':
+            failure = patch.object(self.runtime, 'execute_hom_recovery', side_effect=TimeoutError('runner lost'))
+        else:
+            failure = patch.object(registry, 'write_stable', side_effect=lose_runner)
+        with failure, self.assertRaisesRegex(TimeoutError, 'runner lost'):
+            self.runtime.recover(**args)
+        snapshot = RetentionLedger(endpoint.transport).load()
+        self.assertEqual(snapshot.pending(), {str(operation.op_id)})
+        args.update(root=directory / 'retry', execution='r700-a2')
+        return args, snapshot, current
+
+    def check_recovery_retry(self, point):
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, before, current = self.interrupted_recovery(Path(folder), point)
+            endpoint = args['reader']
+            with self.assertRaisesRegex(PromotionHold, 'lock is held'):
+                self.runtime.recover(**args, terminated=lambda *_: False)
+            proof = Mock(return_value=True)
+            receipts = self.runtime.recover(**args, terminated=proof)
+            proof.assert_called_once_with('r700-a1')
+            after = RetentionLedger(endpoint.transport).load()
+            self.assertEqual(after.sequence, before.sequence + 1)
+            self.assertFalse(after.pending())
+            for artifact, window in after.windows.items():
+                self.assertEqual(window, [str(args['original_op']), str(current[1])])
+                self.assertEqual(endpoint.view.registry.read_stable(HOM, artifact).digest,
+                                 args['release'].image(artifact).digest)
+                self.assertEqual(endpoint.view.states.read(HOM, artifact).hold.operation, args['operation'].op_id)
+            self.assertEqual({r.op_id for r in receipts}, {args['operation'].op_id})
+            args.update(root=Path(folder) / 'read-back', execution='r700-a3')
+            self.assertEqual(self.runtime.recover(**args), receipts)
+            self.assertEqual(RetentionLedger(endpoint.transport).load().sequence, after.sequence)
+
+    def test_recovery_resumes_same_intent_before_stable_write(self):
+        self.check_recovery_retry('before')
+
+    def test_recovery_resumes_same_intent_after_stable_write(self):
+        self.check_recovery_retry('after')
+
+    def test_completed_recovery_replay_rejects_a_lowered_watermark(self):
+        from distroless_factory.lifecycle.model import Watermark
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'after')
+            endpoint = args['reader']
+            self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a1')
+            store = RetentionLedger(endpoint.transport)
+            before = store.load().sequence
+            artifact = args['release'].images[0].artifact
+            genuine = endpoint.view.states.read(HOM, artifact)
+            forged = replace(genuine, watermark=Watermark(args['release'].ref))
+            self.assertNotEqual(genuine, forged)
+            endpoint.view.states.write(forged)
+            args.update(root=Path(folder) / 'forged-replay', execution='r700-a3')
+            with self.assertRaisesRegex(PromotionHold, 'sealed baseline and receipt'):
+                self.runtime.recover(**args)
+            self.assertEqual(endpoint.view.states.read(HOM, artifact), forged)
+            self.assertEqual(store.load().sequence, before)
+
+    def test_pending_recovery_with_final_states_rejects_a_forged_watermark(self):
+        from distroless_factory.lifecycle.model import Watermark
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'after')
+            endpoint = args['reader']
+            append = RetentionLedger.append
+            def lose_before_completion(store, reader, snapshot, kind, body):
+                if kind == 'recovered':
+                    raise TimeoutError('terminal event not sent')
+                return append(store, reader, snapshot, kind, body)
+            with patch.object(RetentionLedger, 'append', lose_before_completion):
+                with self.assertRaisesRegex(TimeoutError, 'terminal event not sent'):
+                    self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a1')
+            artifact = args['release'].images[0].artifact
+            state = endpoint.view.states.read(HOM, artifact)
+            forged = replace(state, watermark=Watermark(args['release'].ref))
+            endpoint.view.states.write(forged)
+            args.update(root=Path(folder) / 'forged-resume', execution='r700-a3')
+            with self.assertRaisesRegex(RuntimeError, 'must reconcile') as failure:
+                self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a2')
+            self.assertIn('watermark differs', str(failure.exception.__cause__))
+            self.assertEqual(endpoint.view.states.read(HOM, artifact), forged)
+            self.assertEqual(RetentionLedger(endpoint.transport).load().pending(), {str(args['operation'].op_id)})
+
+    def test_expired_window_refuses_intent_and_guards_each_stable_write(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import RetentionLedger
+        (target, original_op), _ = self.promote_series(2)
+        endpoint = self.endpoints[1]
+        op = Operation(OperationId.parse('op-recover-r700-a1'), HOM, target.ref, target.units, 'offline')
+        store = RetentionLedger(endpoint.transport)
+        before = store.load().sequence
+        open_window = True
+        def close_window(*_):
+            nonlocal open_window
+            open_window = False
+        args = dict(writer=endpoint, reader=endpoint, operation=op, release=target, original_op=original_op,
+                    clock=self.opts['clock'], foundation=self.opts['foundation'], execution='r700-a1',
+                    authorize=lambda *_: open_window)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(endpoint, 'gates', side_effect=close_window):
+                with self.assertRaisesRegex(PromotionHold, 'authorization changed'):
+                    self.runtime.recover(**args, root=Path(folder) / 'expired-in-gates')
+            self.assertEqual(store.load().sequence, before)
+            open_window = True
+            write_stable = endpoint.view.registry.write_stable
+            def write_first(*params):
+                write_stable(*params)
+                close_window()
+            with patch.object(endpoint.view.registry, 'write_stable', side_effect=write_first) as write:
+                with self.assertRaisesRegex(RuntimeError, 'reconcile the destination'):
+                    self.runtime.recover(**args, root=Path(folder) / 'expired-between-members')
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(store.load().pending(), {str(op.op_id)})
+            self.assertIsNone(endpoint.view.receipts.read(HOM, target.units[0], op.op_id))
+            open_window = True
+            args['execution'] = 'r700-a2'
+            receipts = self.runtime.recover(**args, root=Path(folder) / 'new-window',
+                                            terminated=lambda previous: previous == 'r700-a1')
+            self.assertEqual(tuple(receipt.op_id for receipt in receipts), (op.op_id,))
+            self.assertFalse(store.load().pending())
+
+    def test_failed_recovery_reconciles_unchanged_destination_preserving_original_target(self):
+        from distroless_factory.lifecycle import rules
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import OperationPhase
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'intent')
+            endpoint, op, release = args['reader'], args['operation'], args['release']
+            receipt = rules.receipt_for_failure(op, release, release.units[0], OperationPhase.GATES,
+                                                'recovery failed', args['clock'].now())
+            endpoint.view.receipts.create(receipt)
+            with self.assertRaisesRegex(PromotionHold, 'resolved at the original'):
+                self.runtime.recover(**args, terminated=lambda prev: prev == 'r700-a1')
+            snapshot = RetentionLedger(endpoint.transport).load()
+            self.assertIn(str(op.op_id), snapshot.aborted_ops)
+            self.assertFalse(snapshot.pending())
+            self.assertEqual(snapshot.target(str(args['original_op'])).op, str(args['original_op']))
+            with self.assertRaisesRegex(PromotionHold, 'already terminal'):
+                self.runtime.recover(**args)
+            args.update(operation=replace(op, op_id=OperationId.parse('op-recover-r704-a1')), execution='r704-a1')
+            self.assertEqual(self.runtime.recover(**args)[0].op_id, args['operation'].op_id)
+
+    def test_retirement_refuses_a_changed_historical_bundle(self):
+        from retention import RetentionLedger
+        # Tamper with the projected record binding between completion and retirement.
+        from distroless_factory.lifecycle.hom_retention import Retention
+        real = Retention.signal
+        def tampered(snapshot, op):
+            signal = real(snapshot, op)
+            key = next(iter(signal['records']))
+            return dict(signal, records=signal['records'] | {key: [signal['records'][key][0], '0' * 64]})
+        with patch.object(Retention, 'signal', tampered), self.assertRaisesRegex(PromotionHold, 'bundle differs'):
+            self.promote_series()
+        self.assertFalse(RetentionLedger(self.endpoints[1].transport).load().retired)
+
+    def test_active_lifecycle_selectors_only_arm_after_fourth_promotion(self):
+        from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger
+
+        endpoint = self.endpoints[1]
+        store = RetentionLedger(endpoint.transport)
+        repo_prefix = endpoint.config.registry.repository_prefix
+        self.destination.aliases = {repo_prefix + img.artifact for img in self.release.images}
+        self.opts['foundation']['retention_profile'] = 'D59-v1'
+        a, b, c, d = self.promote_series()
+        snapshot = store.load()
+        signal, = snapshot.retired.values()
+        for artifact, window in snapshot.windows.items():
+            repo = repo_prefix + artifact
+            expired = {digest for tag, digest in self.destination.tags[repo].items() if tag.startswith(EXPIRE_ECR)}
+            self.assertEqual(expired, set(signal['manifests'][artifact]))
+            protected = {digest for op in window for digest in snapshot.reserved[op].manifests[artifact]}
+            for member in protected:
+                self.assertNotIn(member, expired)
+                self.assertEqual(self.destination.tags[repo][KEEP_TAG + '-' + member[7:]], member)
+        self.assertEqual(store.objects(signal['records']), signal['records'])
 
     def test_false_coverage_and_foreign_approval_do_not_copy(self):
         from dataclasses import replace
@@ -490,6 +852,11 @@ class ComposedPromotionTests(unittest.TestCase):
               patch.object(hom_approval, 'current_start', return_value=self.proofs[HOM].started_at),
               patch.object(hom_approval, 'foundation_preflight'),
               patch.object(hom_approval, 'approval_composition', composed)):
+            with patch.object(hom_approval.RetentionLedger, 'load', return_value=SimpleNamespace(
+                    retired={self.runtime.release_identity(self.release.ref)})):
+                with self.assertRaisesRegex(PromotionHold, 'retired release'):
+                    issue()
+            self.assertIsNone(hom.records.original(self.release.ref, approval=True))
             self.assertEqual(issue()['result'], 'APPROVED')
             self.assertEqual(len(composers[DEV].invocations), 2)
             self.assertEqual(len(composers[HOM].invocations), 2)
@@ -598,20 +965,28 @@ class FoundationTests(unittest.TestCase):
         self.s3.get_bucket_versioning.return_value = {'Status':'Enabled'}
         self.s3.get_bucket_lifecycle_configuration.side_effect = S3Error('NoSuchLifecycleConfiguration')
         self.s3.get_object_lock_configuration.side_effect = S3Error('ObjectLockConfigurationNotFoundError')
-        policy = {'Statement':[{'Sid':'SyntheticDeny', 'Effect':'Deny'}]}
-        encryption = {'synthetic':'reviewed encryption'}
+        resource = 'arn:aws:s3:::synthetic-hom/v2/HOM/releases/*'
+        deny = {'Effect': 'Deny', 'Principal': '*', 'Resource': [resource], 'Action': ['s3:PutObject']}
+        policy = {'Statement': [
+            dict(deny, Sid='SyntheticDeny', Condition={'Null': {'s3:if-none-match': 'true'}}),
+            dict(deny, Sid='DenyOther', Condition={'Null': {'s3:if-none-match': 'false'},
+                                                   'StringNotEquals': {'s3:if-none-match': '*'}}),
+            dict(deny, Sid='DenyDelete', Action=['s3:DeleteObject', 's3:DeleteObjectVersion'])]}
+        encryption = {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'},
+                                 'BucketKeyEnabled': False,
+                                 'BlockedEncryptionTypes': {'EncryptionType': ['SSE-C']}}]}
         self.s3.get_bucket_policy.return_value = {'Policy':json.dumps(policy)}
         self.s3.get_bucket_encryption.return_value = {'ServerSideEncryptionConfiguration':encryption}
         arn = 'arn:aws:ecr:sa-east-1:222222222222:repository/factory-go'
         self.ecr.describe_repositories.return_value = {'repositories':[{'repositoryArn':arn, 'registryId':self.c.account,
-                                                             'repositoryName':'factory-go','encryptionConfiguration':encryption}]}
+                                                             'repositoryName':'factory-go','encryptionConfiguration':{'encryptionType':'AES256'}}]}
         self.ecr.get_lifecycle_policy.side_effect = S3Error('LifecyclePolicyNotFoundException')
         self.f = dict(account=self.c.account, region=self.c.region, role_arn=self.c.role_arn, bucket=self.c.records.bucket,
                       repository_prefix='factory-', policy_deny_sids={'HOM':['SyntheticDeny']},
                       repository_arns={'go':arn}, lock_key=LOCK, plans_prefix=PLANS, versioning_enabled_at='2026-11-01T00:00:00Z',
                       s3_control_hashes={k: canonical_hash(v) for k,v in dict(policy=policy, encryption=encryption,
                                           lifecycle=None, object_lock=None).items()},
-                      repository_control_hashes={'go':canonical_hash({'encryption':encryption,'lifecycle':None})})
+                      repository_control_hashes={'go':canonical_hash({'encryption':{'encryptionType':'AES256'},'lifecycle':None})})
 
     def check(self):
         from storage import foundation_preflight
@@ -625,6 +1000,52 @@ class FoundationTests(unittest.TestCase):
         with self.assertRaises(S3Error) as raised:
             self.check()
         self.assertEqual(raised.exception.response['Error']['Code'], 'AccessDenied')
+
+    def test_ledger_cover_is_required_even_when_the_narrower_policy_hash_is_pinned(self):
+        from identity import canonical_hash
+        policy = json.loads(self.s3.get_bucket_policy.return_value['Policy'])
+        for index, mutation in ((0, {'Principal': {'AWS': 'someone'}}),
+                                (0, {'Resource': ['arn:aws:s3:::synthetic-hom/v2/HOM/evidence/*']}),
+                                (1, {'Condition': {'Null': {'s3:if-none-match': 'true'}}}),
+                                (2, {'Action': ['s3:DeleteObject']})):
+            statements = list(policy['Statement'])
+            statements[index] = dict(statements[index], **mutation)
+            weak = {'Statement': statements}
+            self.s3.get_bucket_policy.return_value = {'Policy': json.dumps(weak)}
+            self.f['s3_control_hashes']['policy'] = canonical_hash(weak)
+            with self.subTest(index=index, mutation=mutation), self.assertRaisesRegex(PromotionHold, 'ledger'):
+                self.check()
+
+    def test_sse_readback_requires_blocked_sse_c_and_no_kms_or_bucket_keys(self):
+        from identity import canonical_hash
+        response = self.s3.get_bucket_encryption.return_value
+        original, = response['ServerSideEncryptionConfiguration']['Rules']
+        for changes in ({'BlockedEncryptionTypes': {}}, {'BucketKeyEnabled': True},
+                        {'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'aws:kms'}},
+                        {'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256', 'KMSMasterKeyID': 'x'}}):
+            encryption = {'Rules': [original | changes]}
+            response['ServerSideEncryptionConfiguration'] = encryption
+            self.f['s3_control_hashes']['encryption'] = canonical_hash(encryption)
+            with self.subTest(changes=changes), self.assertRaisesRegex(PromotionHold, 'SSE-S3'):
+                self.check()
+        encryption = {'Rules': [{k: v for k, v in original.items() if k != 'BucketKeyEnabled'}]}
+        response['ServerSideEncryptionConfiguration'] = encryption
+        self.f['s3_control_hashes']['encryption'] = canonical_hash(encryption)
+        self.check()
+
+    def test_even_a_pinned_object_lock_or_s3_expiration_is_refused(self):
+        self.s3.get_object_lock_configuration.side_effect = None
+        self.s3.get_object_lock_configuration.return_value = {'ObjectLockConfiguration': {'ObjectLockEnabled':'Enabled'}}
+        with self.assertRaisesRegex(PromotionHold, 'Object Lock'):
+            self.check()
+        self.s3.get_object_lock_configuration.side_effect = S3Error('ObjectLockConfigurationNotFoundError')
+        self.s3.get_bucket_lifecycle_configuration.side_effect = None
+        self.s3.get_bucket_lifecycle_configuration.return_value = {'Rules':[{'ID':'expired'}]}
+        self.f.update(retention_profile='D59-v1', retention_ledger_prefix='v2/HOM/releases/retention-ledger/')
+        from identity import canonical_hash
+        self.f['s3_control_hashes']['lifecycle'] = canonical_hash([{'ID':'expired'}])
+        with self.assertRaisesRegex(PromotionHold, 'S3 lifecycle selectors'):
+            self.check()
 
     def test_wrong_owner_region_and_controls_hold(self):
         self.s3.head_bucket.return_value = {'BucketRegion':'us-east-1'}

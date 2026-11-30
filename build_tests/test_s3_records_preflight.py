@@ -318,8 +318,11 @@ class EvidenceAndInterfaceTests(unittest.TestCase):
         self.assertNotEqual(run().evidence_sha256, run(StubPort(get_bucket_policy=None)).evidence_sha256)
 
     def test_read_actions_are_s3_read_only(self):
+        # The IAM action of the GetBucketLifecycleConfiguration API is s3:GetLifecycleConfiguration (CL-10 §4.7, F46);
+        # the API name is not an IAM action, so a policy that granted it would grant nothing.
         self.assertEqual(sorted(pf.READ_ACTIONS.values()), [
-            's3:GetBucketLifecycleConfiguration', 's3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:ListBucket'])
+            's3:GetBucketPolicy', 's3:GetBucketVersioning', 's3:GetLifecycleConfiguration', 's3:ListBucket'])
+        self.assertNotIn('s3:GetBucketLifecycleConfiguration', pf.READ_ACTIONS.values())
 
     def test_require_pass_returns_report_on_pass_and_raises_on_hold(self):
         target = pf.Target(BUCKET, REGION, 'DEV')

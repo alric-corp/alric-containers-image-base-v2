@@ -288,7 +288,7 @@ READBACK_SIDS = frozenset({
     'Ki10ConformanceRead', 'Ki10ConformanceWrite', 'Ki11TestRepositories'})
 
 REQUIREMENT_TABLE = (
-    ('P-1', 'RecordsBucket', (RECORDS_ARN,), BUCKET_READS),
+    ('P-1', 'RecordsBucket', (RECORDS_ARN,), BUCKET_READS + ('s3:GetLifecycleConfiguration',)),
     ('P-2', 'RecordsRead', (RECORDS_ARN + '/v2/*',), OBJECT_READS),
     ('P-3', 'RecordsWrite', tuple(f'{RECORDS_ARN}/v2/DEV/{space}/*' for space in RECORD_SPACES), ('s3:PutObject',)),
     ('P-4', 'ImageBaseRepositories', (IMAGE_BASE,), ECR_READS + ('ecr:PutImage',)),
@@ -969,8 +969,10 @@ class RoleRequirementTests(unittest.TestCase):
         self.assertEqual(rows, normalized(REQUIREMENT_TABLE))
         self.assertEqual({sid for _, sid, _, _ in rows}, READBACK_SIDS)
         self.assertEqual(len(rows), 13)
-        p1 = '| `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:ListBucket`, `s3:ListBucketVersions` | promoção'
+        p1 = ('| `s3:GetBucketPolicy`, `s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration`, '
+              '`s3:ListBucket`, `s3:ListBucketVersions` | promoção')
         mutants = {
+            'records lifecycle read missing': (p1, p1.replace('`s3:GetLifecycleConfiguration`, ', '')),
             'one more action': (p1, p1.replace('`s3:ListBucketVersions`', '`s3:ListBucketVersions`, `s3:GetObjectTagging`')),
             'renamed Sid': ('| P-4 | `SignVerifyReadLayers` |', '| P-4 | `SignVerifyLayers` |'),
             'token on a repository': ('| X-1 | `SignVerifyAuthToken` | `*` |',
