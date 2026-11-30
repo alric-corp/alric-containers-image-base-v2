@@ -52,12 +52,13 @@ class PackageTests(unittest.TestCase):
     def test_the_package_is_accepted_by_the_opener_and_opens_the_pr(self):
         for unit in ('nodejs24', 'nodejs22'):
             with self.subTest(unit=unit), tempfile.TemporaryDirectory() as root:
-                c = produced_tree(root, unit)
+                version = f'{unit[-2:]}.1.4'  # the opener takes only a version of the line of the unit
+                c = produced_tree(root, unit, version)
                 package = self.build(c, root)
-                api = FakeApi(unit, current='1.2.3')
+                api = FakeApi(unit)
                 out = opener.execute_open(package, POLICY, api, expected_package_sha256=package_mod.package_sha256(package),
                                           run_context={**CTX, 'trusted_sha': TRUST})
-                self.assertEqual((out['result'], out['branch']), ('OPENED', f'mechanical/{unit}-{VERSION}'), out)
+                self.assertEqual((out['result'], out['branch']), ('OPENED', f'mechanical/{unit}-{version}'), out)
 
     def test_the_package_hash_is_the_one_the_opener_computes(self):
         with tempfile.TemporaryDirectory() as root:
