@@ -259,7 +259,9 @@ class TheScript(unittest.TestCase):
                          ['GATE_PYTHON', 'GATE_TOKEN', 'GITHUB_EVENT_PATH', 'GITHUB_WORKSPACE', 'PATH'])  # PATH only to find git
 
     def test_the_check_is_written_on_the_head_sha_of_the_event_and_nowhere_else(self):
+        # the verdict and the failure of an error: a pull request that is not open gets NO check (a check belongs to the SHA)
         self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 2)
+        self.assertNotIn("'neutral'", self.TEXT)
         for match in re.finditer(r'api\.create_check\(([^,]+),', self.TEXT):
             self.assertEqual(match.group(1), "event['head_sha']")
         self.assertNotIn('base_sha', ''.join(re.findall(r'create_check\([^)]*\)', self.TEXT)))
@@ -287,9 +289,19 @@ def exact(root, relative):
     return True
 
 
-BUILD_COMMAND = re.compile(r'-m\s+build\b|\bpip3?\s+(?:install|wheel)\b|-m\s+pip\s+(?:install|wheel)\b')
 PROJECT_FILES = ('setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in')
-_WORKSPACE_ARG = re.compile(r"""(?:^|\s)["']?(?P<arg>\$GITHUB_WORKSPACE|\$\{GITHUB_WORKSPACE\}|\$\{\{ github\.workspace \}\}|\.)(?:\[[\w,]*\])?["']?(?=\s|$)""")
+# The ways a job builds or installs the checkout, or names its root. The project root (setup.py, the backend named in
+# pyproject.toml, setup.cfg, MANIFEST.in) is counted when ANY of them shows, and also when the job checks the repository out
+# at all: the spelling of a build or an install is not something a line scan can be complete about (round 6 of the reviews of
+# 290: `pip install ./`, `$PWD`, `uv build`, `python setup.py`, `poetry build`, an argument on the next line, a variable),
+# and counting too much costs nothing, because the four files are protected whatever reads them. Fail closed.
+CHECKOUT_STEP = re.compile(r'\buses:\s*["\']?actions/checkout@')
+BUILD_FAMILY = re.compile(
+    r'-m\s+(?:build|pip|pipx|uv|poetry|pdm|hatch|flit)\b|\bpip[0-9.]*\s+(?:install|wheel|download)\b|\bsetup\.py\b|'
+    r'\buv\s+(?:build|pip|sync|tool|run|lock|export)\b|\b(?:poetry|pdm|hatch|flit|pipx|tox|nox|pyproject-build|setuptools|twine)\b')
+WORKSPACE_ROOT = re.compile(
+    r'\$GITHUB_WORKSPACE\b|\$\{GITHUB_WORKSPACE\}|github\.workspace|\$PWD\b|\$\{PWD\}|\$\(\s*pwd\s*\)|`\s*pwd\s*`|'
+    r'(?:^|\s)["\']?\.\.?/?(?:\[[\w,]*\])?["\']?(?=\s|$)|file://')
 
 
 def document_forbidden():
@@ -297,20 +309,18 @@ def document_forbidden():
 
 
 def project_roots(text, root):
-    """The project files that ``python -m build`` or ``pip install|wheel`` of the checkout execute and read (setup.py, the
-    backend named in pyproject.toml): the directory is a VARIABLE (``$GITHUB_WORKSPACE``) or ``.`` in the text, so the
-    word scan does not see it. A command may span lines with a backslash."""
-    joined = re.sub(r'\\\s*\n\s*', ' ', '\n'.join(code_lines(text)))
-    directories = [''] + [item.strip('\'"') for item in re.findall(r'working-directory:\s*(\S+)', joined)
+    """The project files of the checkout that a job may execute or read by building or installing it, in the root and in each
+    ``working-directory`` the file sets. A command may span lines (a backslash, a folded ``run: >``), so the test is on the whole
+    text of the job file, not on the line that holds the argument."""
+    code = '\n'.join(code_lines(text))
+    directories = [''] + [item.strip('\'"') for item in re.findall(r'working-directory:\s*(\S+)', code)
                           if re.fullmatch(r'[\w./-]+', item.strip('\'"'))]
-    found = set()
-    for line in joined.splitlines():
-        if not BUILD_COMMAND.search(line):
-            continue
-        for match in _WORKSPACE_ARG.finditer(line):
-            for directory in ([''] if match.group('arg').startswith('$') else directories):
-                found |= {(Path(directory) / name).as_posix() for name in PROJECT_FILES if exact(root, (Path(directory) / name).as_posix())}
-    return found
+    joined = re.sub(r'\\\s*\n\s*', ' ', code)
+    runs = [line for line in joined.splitlines() if BUILD_FAMILY.search(line) or WORKSPACE_ROOT.search(line)]
+    if not (CHECKOUT_STEP.search(code) or runs):
+        return set()
+    return {(Path(directory) / name).as_posix() for directory in directories for name in PROJECT_FILES
+            if exact(root, (Path(directory) / name).as_posix())}
 
 
 def referenced(text, root):
@@ -373,6 +383,22 @@ def local_imports(root, relative):
                               f'{(package / path).as_posix()}.py'):
                 if exact(root, candidate) and (root / candidate).is_file():
                     out.add(candidate)
+        # dynamic loading (P3 of rounds 4 and 7: ten scripts use ``spec_from_file_location``): a sibling named by a plain
+        # ``name.py`` constant (``Path(__file__).parent / 'x.py'``), and a dotted module given to ``import_module`` or ``__import__``
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r'[\w.-]+\.py', node.value):
+            for base in (package.as_posix(), ''):
+                candidate = (Path(base) / node.value).as_posix()
+                if exact(root, candidate) and (root / candidate).is_file():
+                    out.add(candidate)
+        if isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) in (
+                'import_module', '__import__', 'find_spec', 'run_module'):
+            for argument in node.args[:1]:
+                if isinstance(argument, ast.Constant) and isinstance(argument.value, str) and re.fullmatch(r'[\w.]+', argument.value):
+                    path = argument.value.replace('.', '/')
+                    for candidate in (f'{path}.py', f'{path}/__init__.py', f'src/{path}.py', f'src/{path}/__init__.py',
+                                      f'{(package / path).as_posix()}.py'):
+                        if exact(root, candidate) and (root / candidate).is_file():
+                            out.add(candidate)
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r'[\w./-]{3,120}', node.value) \
                 and '/' in node.value.strip('/'):
             for base in ('', 'pipeline', package.as_posix()):
@@ -391,7 +417,9 @@ def closure(root, files):
         for item in local_imports(root, queue.pop()):
             if item not in seen:
                 seen.add(item)
-                if item.endswith('.py'):
+                # a TEST file reached only because a script names it (the gate lists its own protected test files) is not run by the
+                # job: it is reached, but what IT imports is not followed. A test the workflow itself names is a seed, and is followed.
+                if item.endswith('.py') and not Path(item).name.startswith('test_'):
                     queue.append(item)
     return seen
 
@@ -403,6 +431,14 @@ def privileged_files(root=ROOT):
     for name in names:
         files |= referenced((root / '.github' / 'workflows' / name).read_text(encoding='utf-8'), root)
     return names, closure(root, files)
+
+
+def unprotected(root=ROOT, protected=None):
+    """What the privileged workflows of ``root`` run or read that is neither protected, the mechanical exception nor declared."""
+    protected = protected or gate.is_protected
+    names, files = privileged_files(root)
+    return names, sorted(path for path in files if not (protected(path) or path in gate.MECHANICAL_PATHS
+                                                       or path.startswith(DECLARED_UNPROTECTED)))
 
 
 class TheCodeowners(unittest.TestCase):
@@ -447,6 +483,9 @@ class TheCodeowners(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
                      'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
                      'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json',
+                     'tests/contracts/test_node_release_no_rollback.py',
+                     'tests/contracts/test_apko_pair_closed_model.py',
+                     'pipeline/s3-records-foundation-dev.json',
                      'pipeline/cycle-baselines.json',
                      'pipeline/route-origins-evidence.json', 'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
@@ -505,34 +544,48 @@ class TheCodeowners(unittest.TestCase):
                                      'pipeline/release/x/verify.sh', 'hosted/m/run.py', 'tools/smoke/t/main.go'})
             self.assertEqual(referenced('      - run: echo hi\n', root), set())
 
-    def test_the_recompute_counts_the_project_root_when_the_checkout_is_built_or_installed(self):
-        # P2 of the review of 290, round 3: `python -m build ... "$GITHUB_WORKSPACE"` runs setup.py and reads pyproject.toml,
-        # and the directory is a variable, not a path the word scan sees.
+    def test_the_recompute_counts_the_project_root_when_the_checkout_is_built_or_installed_in_any_spelling(self):
+        # P2 of the review of 290, round 3, and P3-3 of rounds 4 and 7: the spelling of a build or an install is not something
+        # a line scan is complete about, so the root is counted for every one that shows, and for a job that checks out.
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for name in ('setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in', 'pipeline/setup.py'):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text('', encoding='utf-8')
             everything = {'setup.py', 'pyproject.toml', 'setup.cfg', 'MANIFEST.in'}
-            for command in ('"$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \\\n'
-                            '            || fail "the build failed"',
-                            'python -m build --wheel ${GITHUB_WORKSPACE}', 'python -m pip install --no-deps "$GITHUB_WORKSPACE"',
-                            'python -m pip install .', "python -m pip install '.[aws]'", 'pip install .',
-                            'pip wheel --no-deps $GITHUB_WORKSPACE', 'python3 -m build'):
-                found = project_roots(f'      - run: |\n          {command}\n', root)
-                if command == 'python3 -m build':
-                    self.assertEqual(found, set(), command)           # no directory argument: not the checkout by name
-                else:
-                    self.assertEqual(found, everything, command)
-            # not a build or install of the checkout: other directories, other commands, a comment
-            for command in ('python -m pip install requests', 'python -m pip install -r pipeline/requirements/a.txt',
-                            'echo "$GITHUB_WORKSPACE"', 'python -m pip install ./other',
-                            'pip install "$GITHUB_WORKSPACE/pipeline/x"'):
-                self.assertEqual(project_roots(f'      - run: {command}\n', root), set(), command)
-            self.assertEqual(project_roots('      - run: echo\n      # python -m build "$GITHUB_WORKSPACE"\n', root), set())   # a comment
+            spellings = (
+                '"$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \\\n'
+                '            || fail "the build failed"',
+                'python -m build --wheel ${GITHUB_WORKSPACE}', 'python -m pip install --no-deps "$GITHUB_WORKSPACE"',
+                'python -m pip install .', "python -m pip install '.[aws]'", 'pip install .', 'pip install ./', 'pip install ./.',
+                'pip install --editable=.', 'pip install -e .', 'pip install "$GITHUB_WORKSPACE/"', 'pip install "$PWD"',
+                'pip install "$(pwd)"', 'pip install `pwd`', 'pip install file://$GITHUB_WORKSPACE', 'pip wheel --no-deps $GITHUB_WORKSPACE',
+                'pip download .', 'python3 -m build', 'python setup.py bdist_wheel', 'python setup.py install', 'python3 ./setup.py develop',
+                'uv build', 'uv pip install .', 'uv sync', 'poetry build', 'poetry install', 'hatch build', 'flit build', 'pdm build',
+                'pipx run build', 'pipx install .', 'tox', 'nox', 'pyproject-build', 'python -m uv build', 'python -m pip install $SOME_VARIABLE',
+                'x="$GITHUB_WORKSPACE"; pip install "$x"', 'python -m build \\\n            .', 'pip install \\\n            ${{ github.workspace }}',
+                # the workspace root named WITHOUT any build family (mutant W04: `$PWD` is one of the ways), and a family word split
+                # from its subcommand by a continuation (mutant W07: the lines are joined before the family is looked up)
+                './tool --root "$PWD"', './tool --root "$(pwd)"', './tool --root ${PWD}', './tool .', './tool ./',
+                'python -m \\\n            build "$out_dir"', 'pip \\\n            install "$wheel_dir"')
+            for command in spellings:
+                self.assertEqual(project_roots(f'      - run: |\n          {command}\n', root), everything, command)
+            # the folded form of a step, and a continuation BEFORE the argument (mutant X05: the lines are not joined)
+            self.assertEqual(project_roots('      - run: >\n          pip install\n          .\n', root), everything)
+            self.assertEqual(project_roots('      - run: pip install \\\n            .\n', root), everything)
+            # a job that checks the repository out has the root on disk, whatever the spelling of what it runs
+            self.assertEqual(project_roots('    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n'
+                                           '      - run: ./tool --go\n', root), everything)
+            self.assertEqual(project_roots("    steps:\n      - uses: 'actions/checkout@abc'\n", root), everything)
+            # nothing that touches the checkout: no build, no install, no workspace, no checkout, a comment
+            for text in ('      - run: echo hi\n', '      - run: curl -fsS https://example.invalid/x -o "$RUNNER_TEMP/x"\n',
+                         '      - run: echo\n      # python -m build "$GITHUB_WORKSPACE" and uses: actions/checkout@x\n', ''):
+                self.assertEqual(project_roots(text, root), set(), text)
             # the working directory of the step makes `.` that directory too
-            self.assertIn('pipeline/setup.py', project_roots('      - working-directory: pipeline\n        run: pip install .\n', root))
+            found = project_roots('      - working-directory: pipeline\n        run: pip install .\n', root)
+            self.assertEqual(found, everything | {'pipeline/setup.py'})
             self.assertEqual(referenced('      - run: python -m build "$GITHUB_WORKSPACE"\n', root), everything)
+            self.assertEqual(referenced('      - run: uv build\n', root), everything)
 
     def test_the_policy_of_the_mechanical_update_is_protected_and_has_an_owner(self):
         # P3-1 of both reviews of 290 (decision of the coordination): D19.json defines what is merged without a human, so a PR
@@ -542,6 +595,68 @@ class TheCodeowners(unittest.TestCase):
         self.assertIn('pipeline/mechanical-update/', document_forbidden())
         for path in gate.MECHANICAL_PATHS:
             self.assertFalse(gate.is_protected(path) or self.owned(path), path)
+
+    def test_the_recompute_follows_dynamic_loading_and_does_not_follow_a_test_file_only_named_by_a_script(self):
+        # P3 of rounds 4 and 7: ten scripts load a sibling with ``spec_from_file_location`` or ``import_module``
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            files = {
+                'pipeline/scripts/a.py': ('import importlib.util\nfrom pathlib import Path\n'
+                                          'spec = importlib.util.spec_from_file_location("b", Path(__file__).parent / "b.py")\n'
+                                          'import importlib\nm = importlib.import_module("pkg.mod")\nn = __import__("pkg.other")\n'
+                                          'LIST = ("build_tests/test_named.py",)\n'),
+                'pipeline/scripts/b.py': '', 'pkg/__init__.py': '', 'pkg/mod.py': '', 'pkg/other.py': '',
+                'build_tests/test_named.py': 'import helper_of_the_test\n', 'build_tests/helper_of_the_test.py': '',
+                'build_tests/test_run.py': 'import helper_run\n', 'build_tests/helper_run.py': ''}
+            for relative, body in files.items():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(body, encoding='utf-8')
+            found = closure(root, {'pipeline/scripts/a.py'})
+            self.assertEqual(found, {'pipeline/scripts/a.py', 'pipeline/scripts/b.py', 'pkg/mod.py', 'pkg/other.py',
+                                     'build_tests/test_named.py'})        # the test is reached, the helper IT imports is not
+            # a test the workflow itself names is a seed, and what it imports is followed
+            self.assertIn('build_tests/helper_run.py', closure(root, {'build_tests/test_run.py'}))
+
+    def test_when_a_hom_workflow_gets_an_id_token_the_recompute_reaches_the_folder_and_the_contract_fails_until_it_is_protected(self):
+        # P3 of the reviews of 290: pipeline/hom/ is protected when the HOM workflows are privileged, and a test shows it. CODEOWNERS
+        # is a static file, so the guarantee is that CI fails until the folder is in the gate AND in CODEOWNERS (the equality test).
+        def tree(root, id_token):
+            matrix = {'workflows': [{'file': 'promote-hom.yml', 'function': 'promote_hom', 'triggers': ['workflow_dispatch'],
+                                     'id_token': id_token, 'assumes_role': id_token}]}
+            for relative, body in (
+                    ('pipeline/identity/matriz-identidades-autonomia.json', json.dumps(matrix)),
+                    ('.github/workflows/promote-hom.yml', 'jobs:\n  j:\n    steps:\n      - run: python3 pipeline/hom/hom_approval.py\n'),
+                    ('pipeline/hom/hom_approval.py', 'import runtime\n'), ('pipeline/hom/runtime.py', ''), ('pipeline/hom/identity.py', '')):
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_text(body, encoding='utf-8')
+        not_hom = lambda path: gate.is_protected(path) and not path.startswith('pipeline/hom/')     # the list as it is today
+        with_hom = lambda path: gate.is_protected(path) or path.startswith('pipeline/hom/')         # the list after the one-line edit
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tree(root, id_token=False)
+            self.assertEqual(unprotected(root, not_hom), ([], []))                     # not privileged yet: nothing to protect
+            tree(root, id_token=True)
+            names, found = unprotected(root, not_hom)
+            self.assertEqual(names, ['promote-hom.yml'])
+            self.assertEqual(found, ['pipeline/hom/hom_approval.py', 'pipeline/hom/runtime.py'])    # reached, by the call and by the import
+            self.assertEqual(unprotected(root, with_hom)[1], [])
+
+    def test_the_project_files_and_the_baseline_fixtures_with_the_test_that_reads_them_are_protected(self):
+        # P3 of the reviews of 289, 290 and 299: setup.cfg and MANIFEST.in (counted by the recompute when they exist), the real
+        # fixtures that prove the entries of cycle-baselines.json and every test that reads them
+        for name in PROJECT_FILES:
+            self.assertTrue(gate.is_protected(name) and self.owned(name), name)
+        fixtures = ROOT / 'build_tests' / 'baseline_real'
+        self.assertTrue(list(fixtures.glob('*')))
+        for path in fixtures.rglob('*'):
+            if path.is_file():
+                self.assertTrue(gate.is_protected(path.relative_to(ROOT).as_posix()) and self.owned(path.relative_to(ROOT).as_posix()), path)
+        readers = [path for folder in (ROOT / 'build_tests', ROOT / 'tests') for path in folder.rglob('test_*.py')
+                   if 'baseline_real' in path.read_text(encoding='utf-8')]
+        self.assertTrue(readers)
+        for path in readers:
+            relative = path.relative_to(ROOT).as_posix()
+            self.assertTrue(gate.is_protected(relative) and self.owned(relative), relative)
 
     def test_the_mechanical_paths_are_exactly_the_expansion_of_the_d19_paths_and_are_not_protected(self):
         # D60 5: the files the mechanical update rewrites (pipeline/mechanical-update/D19.json, ``paths`` per unit) are

@@ -64,10 +64,15 @@ PROTECTED_PREFIXES = (
     'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
     'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
     'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'tests/architecture/',
-    'build_tests/test_identity_', 'tests/contracts/test_identity_')
+    'build_tests/baseline_real/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
-                   'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json', 'pipeline/route-origins-evidence.json', 'setup.py',
-                   'pyproject.toml')
+                   'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json',
+                   'pipeline/route-origins-evidence.json', 'build_tests/test_cycle_baseline.py', 'build_tests/test_cycle_schedule.py',
+                   'tests/contracts/test_node_release_no_rollback.py',
+                   'tests/contracts/test_apko_pair_closed_model.py',
+                   'pipeline/s3-records-foundation-dev.json',
+                   'setup.py', 'pyproject.toml',
+                   'setup.cfg', 'MANIFEST.in')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
 # are DERIVED, not listed here: the expansion per unit of the ``paths`` of pipeline/mechanical-update/D19.json, read from
 # the checkout of the base (this script runs from there), so the same file that says what is merged without a human says
@@ -128,6 +133,10 @@ _GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_SYSTEM': os.devnull, 'G
 
 class GateError(Exception):
     """A reason the pull request cannot pass; the text is written to the check, so it carries no secret."""
+
+
+class NotJudged(GateError):
+    """The gate was asked about a pull request it must not judge (closed or merged when it ran): no verdict and no check."""
 
 
 def clean(text, work_dir=None, limit=LINE_LIMIT):
@@ -404,20 +413,28 @@ class HttpApi:
 
 # --------------------------------------------------------------------------------------------------------- verdict
 
+def verify_current_pull(event, api):
+    pull = api.pull(event['number'])
+    state = pull.get('state')
+    if state == 'closed':
+        raise NotJudged('the pull request is not open')
+    if state != 'open':
+        raise GateError('the pull request state is missing or invalid')
+    if pull['head']['sha'] != event['head_sha']:
+        raise GateError('the head of the pull request moved after the event')
+    if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
+        raise GateError('the base of the pull request is not the protected branch')
+
+
 def judge(event, api, run, work_dir):
     """The list of reasons the PR cannot pass (empty means it passes) and the protected paths it touches.
 
     ``run`` carries the base dir, the python, the data remote and the token. Nothing here reads the reviews or the
     checks already on the SHA: the verdict is a function of the head SHA and of the base."""
     problems = []
-    pull = api.pull(event['number'])
-    if pull['head']['sha'] != event['head_sha']:
-        raise GateError('the head of the pull request moved after the event')
-    if pull.get('state') != 'open':
-        raise GateError('the pull request is not open')
-    if pull['base']['ref'] != event['base_ref'] or event['base_ref'] != DEFAULT_BRANCH:
-        raise GateError('the base of the pull request is not the protected branch')
-    behind = api.compare(event['base_sha'], event['head_sha']).get('behind_by')
+    verify_current_pull(event, api)
+    # against the CURRENT tip of the protected branch (by name), not the base sha the event carries, which may be old
+    behind = api.compare(DEFAULT_BRANCH, event['head_sha']).get('behind_by')
     if behind != 0:
         problems.append(f'the head does not contain the base (behind_by {behind}): update the branch')
     repo_dir, data_dir = Path(work_dir) / 'pr.git', Path(work_dir) / 'data'
@@ -436,8 +453,7 @@ def judge(event, api, run, work_dir):
         else:
             problems.append(f'verifier input error: {stderr or code}')
     touched = protected_touched(api.pull_files(event['number']))
-    if api.pull(event['number'])['head']['sha'] != event['head_sha']:
-        raise GateError('the head of the pull request moved while the gate ran')
+    verify_current_pull(event, api)
     return problems, touched
 
 
@@ -446,7 +462,10 @@ def summary_lines(problems, touched, work_dir=None):
     lines = [f'- {clean(item, work_dir)}' for item in problems[:30]]
     if len(problems) > 30:
         lines.append(f'- and {len(problems) - 30} more')
-    if touched:
+    if touched is None:
+        # an error while judging: the paths were never looked at, so the summary must not say anything about them
+        lines.append('The paths of this pull request were not examined.')
+    elif touched:
         shown = ', '.join(clean(item, work_dir, 120) for item in touched[:10]) + (', ...' if len(touched) > 10 else '')
         lines.append(f'Protected paths touched: {shown}. The review of a code owner is imposed by the branch protection, '
                      f'not by this check.')
@@ -461,7 +480,8 @@ def report(event, api, problems, touched, work_dir=None):
     summary = summary_lines(problems, touched, work_dir)
     if problems:
         return api.create_check(event['head_sha'], 'failure', f'{CHECK_NAME}: {len(problems)} reason(s) to block', summary)
-    return api.create_check(event['head_sha'], 'success', f'{CHECK_NAME}: pass', summary)
+    title = f'{CHECK_NAME}: pass' + (' (protected paths touched)' if touched else '')
+    return api.create_check(event['head_sha'], 'success', title, summary)
 
 
 def main(environ=None, api=None, remote=None):
@@ -483,10 +503,16 @@ def main(environ=None, api=None, remote=None):
             work_dir = work
             problems, touched = judge(event, api, run, work)
             problems = [clean(item, work) for item in problems]
+    except NotJudged as error:
+        # A pull request that is not open when the gate reads it gets NO check at all, not even a neutral one. A check belongs to the
+        # SHA, not to the pull request: two pull requests (or one that was closed and reopened) can share a head, and a neutral
+        # written on it after a failure could replace the failure for a required check that accepts neutral. A line in the log only.
+        print(f'{CHECK_NAME}: not judged ({clean(error, work_dir)}); no check written')
+        return 0
     except GateError as error:
-        problems, touched = [clean(error, work_dir)], []
+        problems, touched = [clean(error, work_dir)], None
     except Exception as error:  # fail closed: any other error is a failure without its text
-        problems, touched = [f'unexpected error: {type(error).__name__}'], []
+        problems, touched = [f'unexpected error: {type(error).__name__}'], None
     try:
         if api is None:
             api = HttpApi(API_URL, event['repo'], token)
