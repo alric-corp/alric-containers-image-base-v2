@@ -1904,6 +1904,23 @@ def _summary(record, environ):
         stream.write('\n'.join(lines) + '\n')
 
 
+def _baseline_warnings(verdict, params):
+    """The green annotations about the age of a baseline. They are said in every run, whatever else the verdict is: a HOLD of another cause (a unit
+    stuck, a CI that is not green, a deadline) does not hide that an entry of the evidence is expired or about to expire."""
+    records_aging = [item for item in verdict['baselines_aging'] if item.get('source') != 'EVIDENCE']
+    evidence_aging = [item for item in verdict['baselines_aging'] if item.get('source') == 'EVIDENCE']
+    if records_aging:
+        print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
+              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in records_aging),
+              flush=True)
+    if verdict['baselines_expired']:
+        print('::warning::baseline evidence EXPIRED, the unit is undecided until it is renewed (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d (limit {item['max_age_days']}d)" for item in verdict['baselines_expired']), flush=True)
+    if evidence_aging:
+        print('::warning::baseline evidence about to expire, renew it (an independent read of the unit and the offline producer): '
+              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
+
+
 def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
@@ -1981,6 +1998,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     if state.get('missed_slots'):
         print(f"::warning::{state['missed_slots']} scheduled slot(s) passed since the last concluded evaluation", flush=True)
     if verdict['decision'] == 'HOLD':
+        _baseline_warnings(verdict, params)       # the HOLD is another cause: the expiry of an entry is still said, before the error
         print('::error::evaluation HOLD: ' + ', '.join(sorted({
             hold['code'] if 'pair_code' not in hold else f"{hold['code']} ({hold['unit']} {hold['pair_code']})"
             for hold in verdict['indeterminate']})), file=sys.stderr)
@@ -2000,18 +2018,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         print('::notice::structural block cleared, remove the pair from ' + STRUCTURAL_PATH + ': ' + ', '.join(
             sorted(f"{item['unit']} {item['code']} -> {item['now']} {item['now_code']}" for item in verdict['structural_cleared'])),
               flush=True)
-    records_aging = [item for item in verdict['baselines_aging'] if item.get('source') != 'EVIDENCE']
-    evidence_aging = [item for item in verdict['baselines_aging'] if item.get('source') == 'EVIDENCE']
-    if records_aging:
-        print(f"::warning::baseline older than {params['max_baseline_age_days']} days (the record expires at "
-              f"{RETENTION_DAYS}): " + ', '.join(f"{item['unit']} {item['baseline_age_days']}d" for item in records_aging),
-              flush=True)
-    if verdict['baselines_expired']:
-        print('::warning::baseline evidence EXPIRED, the unit is undecided until it is renewed (an independent read of the unit and the offline producer): '
-              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d (limit {item['max_age_days']}d)" for item in verdict['baselines_expired']), flush=True)
-    if evidence_aging:
-        print('::warning::baseline evidence about to expire, renew it (an independent read of the unit and the offline producer): '
-              + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
+    _baseline_warnings(verdict, params)
     return 0
 
 

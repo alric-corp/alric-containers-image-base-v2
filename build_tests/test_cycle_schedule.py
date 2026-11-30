@@ -4732,6 +4732,58 @@ class RepositoryBaselineTests(unittest.TestCase):
                         self.assertNotIn(soon, log)
                         self.assertIn(f'{unit} BASELINE_EXPIRED', log)                # and the structural notice, as before
 
+    def cli_at(self, units, days, prepare=None):
+        """``main`` over the real tree and the real file, on the day ``days`` of the entry of the first unit: (exit code, stdout, stderr, record)."""
+        unit = units.split(' ')[0]
+        entry = self.entries()['entries'][unit]
+        now = entry['completed'] + days * 86400 + 3600
+        out, err = io.StringIO(), io.StringIO()
+        local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
+        sim = Sim()
+        if prepare is not None:
+            prepare(sim, now)
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
+            arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=units)
+            code = schedule.main(arguments, environ=dict(ENVIRON, GITHUB_SHA=HEAD), reader=sim, fetcher=sim, ask=ask, clock=lambda: now,
+                                 source=self.index_source(entry, now), verifiers={'verify': Source.verify})
+            record = json.loads(next(Path(folder).glob('*.json')).read_text()) if list(Path(folder).glob('*.json')) else None
+        return code, out.getvalue(), err.getvalue(), record
+
+    def test_a_hold_of_another_cause_does_not_hide_the_expiry_of_an_entry_in_the_log(self):
+        """Both reviews of the corrective of #300 (P2): the CLI returned at the HOLD, before the warnings, so a unit whose entry is expired (or about to
+        be) vanished from the log of the red run, though ``baselines_expired`` of the verdict listed it. The red run keeps the exit code 3 and the
+        error of the other cause, and says the expiry before it."""
+        def stuck(sim, now):
+            sim.add_run(45299999999, 'go1-27', HEAD, status='in_progress', conclusion=None, created=now - 800 * 60)     # older than a cycle can be
+
+        def no_ci(sim, now):
+            sim.ci = []
+        for unit in EVIDENCE_UNITS:
+            for cause, prepare, units, code_expected in (('CYCLE_STUCK', stuck, f'{unit} go1-27', 'CYCLE_STUCK'),
+                                                         ('DEVELOP_CI_ABSENT', no_ci, unit, 'DEVELOP_CI_ABSENT')):
+                for days in (60, 69, 70, 75, 80, 81, 100):
+                    with self.subTest(unit=unit, cause=cause, days=days):
+                        code, out, err, record = self.cli_at(units, days, prepare)
+                        self.assertEqual(code, 3)                                  # the red run stays red, for the other cause
+                        self.assertIn(code_expected, err)
+                        soon, expired = '::warning::baseline evidence about to expire, renew it', '::warning::baseline evidence EXPIRED'
+                        if days < 70:
+                            self.assertNotIn(soon, out)
+                            self.assertNotIn(expired, out)
+                        elif days <= 80:
+                            self.assertIn(f'{unit} {days}d, {80 - days}d left', out)
+                            self.assertNotIn(expired, out)
+                        else:
+                            self.assertIn(f'{unit} {days}d (limit 80d)', out)
+                            self.assertNotIn(soon, out)
+                        if days > 80:
+                            self.assertEqual(record['verdict']['baselines_expired'],
+                                             [{'unit': unit, 'release': self.RELEASES[unit][0], 'baseline_age_days': days, 'max_age_days': 80}])
+                        if days >= 70:       # the warning is in the output of the run, the error of the other cause is in its error output
+                            self.assertIn('::warning::baseline evidence', out)
+                        self.assertEqual(record['verdict']['decision'], 'HOLD')
+
 
 def necessity_url(which):
     return {'microsoft': 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json',
