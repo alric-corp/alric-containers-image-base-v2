@@ -136,23 +136,26 @@ jobs:
           # runs before the SBOM of the build run is downloaded into the workspace, so that
           # artifact cannot replace what this install reads.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel"
-          python3 -m venv "$base/buildenv"
+          python3 -I -m venv "$base/buildenv"
           # P2-02 (KI-21 J2 debt; Owner D3): id-token: write job, so the build tooling comes only
           # from the versioned, hash-locked file (the same contract as promote-dev).
-          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/buildenv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
-          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
+          "$base/buildenv/bin/python" -I -m pip check || fail "pip check found an incomplete build tooling closure"
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
-            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            "$base/buildenv/bin/python" -I -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
             || fail "the pinned wheel build failed (CL-17 §4.1)"
           wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
           [ -f "$wheel" ] || fail "no wheel was produced"
-          python3 -m venv "$base/venv"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$base/venv"
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
 
@@ -349,7 +352,7 @@ jobs:
               -w '%{http_code}' -H @- -H 'Accept: application/vnd.oci.image.index.v1+json' "$url")" \
               || fail "the referrers GET for ${repo}@${subject} could not complete"
             [ "$status" = 200 ] || fail "the referrers endpoint returned HTTP ${status} for ${repo}@${subject} (expected 200)"
-            media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mediaType",""))' "$body")" \
+            media="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mediaType",""))' "$body")" \
               || fail "the referrers body for ${repo}@${subject} is not JSON"
             [ "$media" = application/vnd.oci.image.index.v1+json ] \
               || fail "the referrers body for ${repo}@${subject} is not an OCI index (mediaType ${media})"
@@ -358,7 +361,7 @@ jobs:
           probe_repo() {
             local repo_short="$1" index_digest="$2" oci_dir="$3" amd64 arm64
             read -r amd64 arm64 <<EOF
-          $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
+          $(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
           EOF
             [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]] \
               || fail "validated-index for ${repo_short} has no amd64/arm64 manifest digest"
@@ -431,7 +434,7 @@ jobs:
             # digest, both in validated-index.json and in sbom-index (SPDXRef-Package-sha256-<hex>).
             local amd64 arm64
             read -r amd64 arm64 <<EOF
-          $(python3 - "$vindex" "$digest" "${sbom_dir}/sbom-index.spdx.json" <<'PY'
+          $(python3 -I - "$vindex" "$digest" "${sbom_dir}/sbom-index.spdx.json" <<'PY'
           import json, sys
           vindex, digest, sbom_index = sys.argv[1:]
           v = json.load(open(vindex))
@@ -510,7 +513,7 @@ jobs:
             local ev="$RUNNER_TEMP/evidence/$1"
             repo="${reg}/image-base-${repo_short}"
             read -r amd64 arm64 <<EOF
-          $(python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
+          $(python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["platforms"]; print(v["linux/amd64"], v["linux/arm64"])' "${oci_dir}/validated-index.json")
           EOF
             # On the index digest: the signature, the index SBOM and the provenance.
             cv verify "${repo}@${digest}" > "$ev/read-back-signature.json"
