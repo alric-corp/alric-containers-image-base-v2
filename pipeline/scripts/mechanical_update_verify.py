@@ -217,6 +217,8 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
     if recipe_entry is None or not isinstance(recipe_entry.get('before'), str):
         raise Hold('RECIPE_NOT_CHANGED', 'o PR não altera a receita do contrato')
     proposal['old_version'] = pins(recipe_entry['before'])['version'][0]
+    # read before the closing re-read: the commits are those of the head this verification started from
+    commit_details = api.pr_commits(number, start['commits'])
     end = api.pull_details(number)
     if (end['head_sha'], end['base_sha']) != (start['head_sha'], start['base_sha']) or api.develop_sha() != develop:
         raise Hold('MOVED_DURING_VERIFICATION', 'o head, a base ou a develop mudaram durante a verificação')
@@ -224,7 +226,7 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
           'base_ref': start['base_ref'], 'head_sha': start['head_sha'], 'base_sha': start['base_sha'], 'develop_sha': develop,
           'head_repo_id': start['head_repo_id'], 'base_repo_id': start['base_repo_id'], 'author_id': start['author_id'],
           'changed_files': start['changed_files'], 'commits': start['commits']}
-    return {'pr': pr, 'files': entries, 'commit_details': api.pr_commits(number, start['commits']),
+    return {'pr': pr, 'files': entries, 'commit_details': commit_details,
             'checks': api.check_runs(start['head_sha']), 'proposal': proposal,
             'evidence': contract_mod.evidence_from(contract, checked), 'contract_files': checked['files'],
             'contract_optional': sorted(optional)}

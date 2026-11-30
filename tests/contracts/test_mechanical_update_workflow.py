@@ -293,7 +293,28 @@ class WorkflowContractTests(unittest.TestCase):
         """grep matches a line, so a value of two lines with one good SHA passed: the three checks use case and a length."""
         self.assertNotIn("grep -Eq '^[0-9a-f]{40}$'", TEXT)
         self.assertEqual(TEXT.count('[ "${#sha}" -eq 40 ]'), 2)
+        self.assertNotIn('0-9a-f', TEXT.replace('[!0123456789abcdef]', ''))  # the digits written out: no locale-dependent range
+        self.assertEqual(TEXT.count('*[!0123456789abcdef]*'), 3)
         self.assertEqual(TEXT.count('[ "${#TRUSTED_SHA}" -eq 40 ]'), 1)
+
+    def test_the_merge_step_that_fetches_the_code_refuses_a_trusted_sha_that_is_not_hex(self):
+        """The check of the SHA of the fetch step, run: uppercase, short, long, two lines, a range character, empty."""
+        step = next(s for s in steps(load(TEXT)['jobs']['merge']) if 'Fetch the executor' in s.get('name', ''))
+        good = 'a' * 40
+        for sha, refused in ((good, False), ('A' * 40, True), ('a' * 39, True), ('a' * 41, True), (good + '\n' + good, True), ('', True),
+                             ('a' * 39 + '-', True), ('a' * 39 + 'g', True), ('a' * 39 + '[', True), (' ' + 'a' * 39, True)):
+            with self.subTest(sha=repr(sha)):
+                with tempfile.TemporaryDirectory() as folder:
+                    fake = Path(folder) / 'bin'
+                    fake.mkdir()
+                    gh = fake / 'gh'
+                    gh.write_text('#!/bin/sh\nexit 9\n')
+                    gh.chmod(0o755)
+                    done = subprocess.run(['bash', '-c', step['run']], capture_output=True, text=True, timeout=30,
+                                          env={'PATH': f'{fake}:/usr/bin:/bin', 'TRUSTED_SHA': sha, 'REPO': 'o/r', 'GH_TOKEN': 't',
+                                               'RUNNER_TEMP': folder})
+                    said = 'the trusted SHA is not a commit' in done.stdout + done.stderr
+                    self.assertEqual((done.returncode == 2 and said), refused, (done.returncode, done.stdout, done.stderr))
 
     def test_the_environment_is_the_dedicated_one_and_only_in_the_merge_job(self):
         self.refused(self.mutated('    environment: factory-mechanical-update\n', ''), 'environment')
