@@ -238,6 +238,8 @@ nenhum a menos, nenhum a mais); reler cada digest no ECR (existe e os bytes do m
 conferem); montar o registro; `distroless-factory register-release`, que grava com criação
 única e relê.
 
+**Preflight do S3 de registros (#237).** Depois de preparar a configuração e os perfis e antes de qualquer outra chamada AWS do job, o passo `S3 records preflight (CL-09 §10.3, item 2)` roda `pipeline/scripts/s3_records_preflight.py` (só leitura, fail-closed): bucket e região esperados, versionamento `Enabled`, nenhuma regra ativa de expiração, os seis `Deny` da política e versionamento habilitado há pelo menos 15 minutos (instante em `pipeline/s3-records-foundation-dev.json`, nunca inferido). Qualquer saída diferente de 0 (1 `HOLD`, 2 configuração, 3 guarda) para o job, sem escrita; o relatório `s3-records-preflight.json`, sem identificadores, vai no artefato `register-reports`.
+
 **Escreve.** Só o registro da Release no bucket de registros. **Artifact:**
 `factory-v2-dev-register-reports-r<run>-a<tentativa>` (90 dias).
 
@@ -293,6 +295,8 @@ aprovação). **Concorrência:** `factory-v2-destination-DEV`, sem cancelar run 
 4. `approve-by-policy`: as mesmas conferências de novo, TRUST e SCAN do verificador da CL-14 em
    cada digest de cada membro e, só então, a aprovação, criação única e relida.
 
+**Preflight do S3 de registros (#237).** Depois de preparar a configuração e os perfis e antes de qualquer outra chamada AWS do job, o passo `S3 records preflight (CL-09 §10.3, item 2)` roda `pipeline/scripts/s3_records_preflight.py` (só leitura, fail-closed): bucket e região esperados, versionamento `Enabled`, nenhuma regra ativa de expiração, os seis `Deny` da política e versionamento habilitado há pelo menos 15 minutos (instante em `pipeline/s3-records-foundation-dev.json`, nunca inferido). Qualquer saída diferente de 0 (1 `HOLD`, 2 configuração, 3 guarda) para o job, sem escrita; o relatório `s3-records-preflight.json`, sem identificadores, vai na cópia sanitizada dos relatórios. O passo é do próprio workflow (não é extraído do `promote-dev`).
+
 **Passos compartilhados.** A CLI pinada, o read-back, o SDK, a configuração e os perfis, as
 ferramentas do verificador, a prova do namespace sem rede e a pré-busca são extraídos do
 `promote-dev.yml` do mesmo commit, pelo nome exato do passo, e rodam como estão.
@@ -332,6 +336,8 @@ inspect` de fechamento. Ao fim emite o **atestado operacional de DEV**
 **Concorrência:** `factory-v2-destination-DEV`. **Guarda de emissor (antes de qualquer
 token):** repositório, ref `refs/heads/develop` e caminho do workflow vêm do contexto do
 runner, não dos inputs.
+
+**Preflight do S3 de registros (#237).** Depois de preparar a configuração e os perfis e antes de qualquer outra chamada AWS do job, o passo `S3 records preflight (CL-09 §10.3, item 2)` roda `pipeline/scripts/s3_records_preflight.py` (só leitura, fail-closed): bucket e região esperados, versionamento `Enabled`, nenhuma regra ativa de expiração, os seis `Deny` da política e versionamento habilitado há pelo menos 15 minutos (instante em `pipeline/s3-records-foundation-dev.json`, nunca inferido). Qualquer saída diferente de 0 (1 `HOLD`, 2 configuração, 3 guarda) para o job, sem escrita; o relatório `s3-records-preflight.json`, sem identificadores, vai no artefato `promote-reports`.
 
 **Opção B (confinamento do verificador).** Quando a variável do repositório
 `FACTORY_V2_DEV_OPTION_B` vale `true`, três passos extras rodam: instalar o cosign e o
