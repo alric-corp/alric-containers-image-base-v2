@@ -7,7 +7,7 @@ It decides, for each unit, whether a cycle is needed, and writes one record. The
 - a scheduled run takes no input: its sha is its own, the mode is fixed `evaluate`, the whole catalog, 720 minutes; the
   guard accepts exactly the manual dispatch and the declared schedule, on develop, and refuses any other event;
 - the one value of the input `mode` is `evaluate`, with a default and a guard that refuse any other;
-- the top-level permissions are contents: read, and the one job adds actions: read and nothing else: no actions write,
+- the top-level permissions are contents: read, and the evaluate job adds only actions: read; the optional dispatch job uses actions: write;
   no id-token, no role, no AWS action, no environment, no repository variable;
 - its concurrency group is its own, never cancels in progress, and is neither the group of the destination nor the one
   of the cycle;
@@ -64,8 +64,9 @@ def problems(text):
     if doc.get('on', {}).get('schedule') != [{'cron': cron} for cron in CRONS]:
         out.append('the schedule is the two declared daily slots')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes'} \
-            or any(inputs.get(name, {}).get('type') != 'string' for name in inputs) \
+    if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes', 'execute_selected'} \
+            or any(inputs[name].get('type') != 'string' for name in inputs if name != 'execute_selected') \
+            or inputs['execute_selected'].get('type') != 'boolean' or inputs['execute_selected'].get('default') is not False \
             or inputs.get('sha', {}).get('required') is not True \
             or inputs.get('mode', {}).get('required') is not True or inputs.get('mode', {}).get('default') != 'evaluate' \
             or inputs.get('units', {}).get('required') is not False or inputs.get('units', {}).get('default') != '' \
@@ -77,8 +78,9 @@ def problems(text):
     if doc.get('concurrency') != {'group': 'factory-v2-cycle-schedule', 'cancel-in-progress': False}:
         out.append('own concurrency group that never cancels in progress')
     jobs = doc.get('jobs', {})
-    if list(jobs) != ['evaluate']:
-        return out + ['one evaluate job only']
+    if list(jobs) != ['evaluate', 'dispatch']:
+        return out + ['evaluation and governed dispatch jobs required']
+    out.extend(dispatch_problems(jobs['dispatch']))
     job = jobs['evaluate']
     if job.get('permissions') != {'actions': 'read', 'contents': 'read'}:
         out.append('job permissions are actions read and contents read, nothing else')
@@ -128,14 +130,99 @@ def problems(text):
     if tuple(actions) != ALLOWED_ACTIONS:
         out.append('checkout, Python and artifact actions only, in that order')
     for token in FORBIDDEN_TEXT:
-        if token in re.sub(r'(?m)^\s*#.*$', '', text):
+        if token in re.sub(r'(?m)^\s*#.*$', '', text.partition('\n  dispatch:\n')[0]):
             out.append(f'text {token!r} is not allowed')
     return out
 
 
+DISPATCH_IF = ("github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && "
+               "vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && "
+               "inputs.execute_selected == true))")
+
+
+def dispatch_problems(job):
+    out = []
+    if job.get('needs') != 'evaluate' or job.get('if') != DISPATCH_IF:
+        out.append('dispatch must follow successful evaluation and an explicit activation')
+    if job.get('permissions') != {'actions': 'write', 'contents': 'read'} or job.get('runs-on') != 'ubuntu-24.04':
+        out.append('dispatch permissions or runner outside contract')
+    if set(job) != {'name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'env', 'steps'}:
+        out.append('unexpected dispatch job capability')
+    steps = job.get('steps', [])
+    expected = ('Check dispatch authority', 'Check out evaluated source', 'Set up Python',
+                'Install the evaluated catalog', 'Verify the decision and prepare the handoff',
+                'Record the dispatch intent', 'Dispatch through the cycle runner', 'Record the dispatched cycle',
+                'Publish pin update requests')
+    if tuple(step.get('name') for step in steps) != expected:
+        return out + ['closed governed dispatch step order']
+    if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
+        out.append('dispatch checkout must use the evaluated SHA without persisted credentials')
+    for step in steps:
+        if 'uses' in step:
+            action, _, rev = step['uses'].partition('@')
+            if action not in ALLOWED_ACTIONS or rev != PINS.get(action):
+                out.append('unapproved action in dispatch')
+        if 'continue-on-error' in step or '${{' in step.get('run', ''):
+            out.append('dispatch cannot suppress failures or interpolate expressions into shell')
+    for index, step in enumerate(steps):
+        if 'if' in step and index not in (5, 6, 7, 8):
+            out.append('required dispatch guard can be skipped')
+    if 'secrets.' in json.dumps(job) or 'toJSON(vars)' in json.dumps(job):
+        out.append('unexpected credential in dispatch')
+    if steps[5].get('if') != "steps.prepare.outputs.action == 'CYCLE'" or steps[6].get('if') != steps[5].get('if'):
+        out.append('cycle dispatch requires a recorded cycle intent')
+    return out
+
+
 class CycleScheduleWorkflowContractTests(unittest.TestCase):
+    def test_the_evaluation_exposes_the_uploaded_decision_identity(self):
+        job = load(TEXT)['jobs']['evaluate']
+        upload = job['steps'][-1]
+        self.assertEqual(upload['id'], 'decision_record')
+        self.assertEqual(job['outputs'], {
+            'decision_artifact_id': '${{ steps.decision_record.outputs.artifact-id }}',
+            'decision_artifact_sha256': '${{ steps.decision_record.outputs.artifact-digest }}',
+        })
+
     def test_the_workflow_is_the_closed_contract(self):
         self.assertEqual(problems(TEXT), [])
+
+    def test_dispatch_guard_checks_event_switch_ref_and_decision(self):
+        job = load(TEXT)['jobs']['dispatch']
+        repo = 'alric-corp/alric-containers-image-base-v2'
+        env = {'GITHUB_REPOSITORY': repo, 'GITHUB_REF': 'refs/heads/develop',
+               'GITHUB_WORKFLOW_REF': repo + '/.github/workflows/cycle-schedule.yml@refs/heads/develop',
+               'CYCLE_DEV_SCHEDULE_ENABLED': 'true', 'GITHUB_EVENT_NAME': 'schedule', 'EXECUTE_SELECTED': '',
+               'DECISION_ID': '123', 'DECISION_SHA256': 'c' * 64}
+        tests = [({}, True), ({'CYCLE_DEV_SCHEDULE_ENABLED': 'TRUE'}, False),
+                 ({'CYCLE_DEV_SCHEDULE_ENABLED': ''}, False), ({'GITHUB_REF': 'refs/heads/other'}, False),
+                 ({'GITHUB_WORKFLOW_REF': 'another'}, False), ({'GITHUB_EVENT_NAME': 'push'}, False),
+                 ({'DECISION_ID': '0'}, False), ({'DECISION_SHA256': '123'}, False),
+                 ({'GITHUB_EVENT_NAME': 'workflow_dispatch', 'EXECUTE_SELECTED': 'false'}, False),
+                 ({'GITHUB_EVENT_NAME': 'workflow_dispatch', 'EXECUTE_SELECTED': 'true',
+                   'CYCLE_DEV_SCHEDULE_ENABLED': ''}, True)]
+        guard = job['steps'][0]['run']
+        for changes, accepted in tests:
+            with self.subTest(changes=changes):
+                status = subprocess.run(['/bin/bash', '-c', guard], env=env | changes).returncode
+                self.assertEqual(status, 0 if accepted else 2)
+
+    def test_intent_precedes_post_and_child_receipt_follows_post(self):
+        steps = load(TEXT)['jobs']['dispatch']['steps']
+        prepare, intent, send, receipt, pins = steps[-5:]
+        self.assertIn('--prepare-intent "$RUNNER_TEMP/cycle-handoff/intent.json"', prepare['run'])
+        self.assertEqual(intent['id'], 'intent')
+        self.assertEqual(send['env']['INTENT_ID'], '${{ steps.intent.outputs.artifact-id }}')
+        self.assertEqual(send['env']['INTENT_SHA256'], '${{ steps.intent.outputs.artifact-digest }}')
+        for option in ('--intent-artifact-id "$INTENT_ID"', '--intent-artifact-sha256 "$INTENT_SHA256"',
+                       '--receipt-out "$RUNNER_TEMP/cycle-handoff/dispatch-receipt.json"'):
+            self.assertIn(option, send['run'])
+        self.assertEqual(receipt['if'], "steps.send.outputs.child_receipt == 'true'")
+        self.assertEqual(pins['if'], "!cancelled() && steps.prepare.outputs.pin_requests == 'true'")
+        for step, filename in ((intent, 'intent.json'), (receipt, 'dispatch-receipt.json'), (pins, 'pin-update-request.json')):
+            self.assertEqual(step['with']['path'], '${{ runner.temp }}/cycle-handoff/' + filename)
+            self.assertEqual(step['with']['if-no-files-found'], 'error')
+            self.assertEqual(step['with']['retention-days'], 90)
 
     def test_the_title_is_a_plain_text_with_two_inputs_and_no_function(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
@@ -148,7 +235,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_schedule\.py"? evaluate', code)), 1)
-        self.assertNotIn('vars', TEXT.replace('variables', ''))
+        self.assertNotIn('vars.', json.dumps(load(TEXT)['jobs']['evaluate']))
         for argument in ('--mode "$DISPATCH_MODE"', '--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"',
                          '--expected-interval-minutes "$DISPATCH_INTERVAL"', '--deadline-seconds 600',
                          '--workflows "$GITHUB_WORKSPACE/.github/workflows"', '--root "$GITHUB_WORKSPACE"',
@@ -255,7 +342,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
             if 'schedule' in load(path.read_text(encoding='utf-8')).get('on', {}):
                 scheduled.append(path.name)
         self.assertEqual(scheduled, ['cycle-schedule.yml'])
-        code = re.sub(r'(?m)^\s*#.*$', '', TEXT)
+        code = re.sub(r'(?m)^\s*#.*$', '', TEXT.partition('\n  dispatch:\n')[0])
         self.assertNotRegex(code, r'(?i)workflow run|workflow_run|/dispatches|actions:\s*write|id-token|role-to-assume|secrets\.')
         self.assertEqual(sorted(load(TEXT)['on']), ['schedule', 'workflow_dispatch'])
 
@@ -371,7 +458,7 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
             'environment': self.broken('    runs-on: ubuntu-24.04\n', '    runs-on: ubuntu-24.04\n    environment: dev\n'),
             'mode guard removed': self.broken('          [ "$DISPATCH_MODE" = evaluate ] || fail "the only mode is evaluate"\n', ''),
             'mode default changed': self.broken('        default: evaluate\n', '        default: execute\n'),
-            'mode optional': self.broken('        description: The one mode of this cut, `evaluate`; any other value is refused. Evaluation only; nothing is started\n        required: true',
+            'mode optional': self.broken('        description: Evaluation mode (evaluate)\n        required: true',
                                          '        description: x\n        required: false'),
             'extra input': self.broken('      units:\n', '      resume:\n        description: x\n        required: false\n        type: string\n      units:\n'),
             'interval guard removed': self.broken('          [[ "$DISPATCH_INTERVAL" =~ ^[1-9][0-9]{0,4}$ ]] || fail "the expected interval is a whole number of minutes"\n', ''),

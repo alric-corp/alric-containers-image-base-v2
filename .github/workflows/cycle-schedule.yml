@@ -1,14 +1,5 @@
-# The schedule evaluator of the DEV cycle (#179 cut 3c-1, #239): it decides, for each unit, whether a cycle is needed,
-# and starts nothing. It is the authority that will trigger a cycle; the cycle itself stays in cycle-dev.yml, which
-# owns the seven stages. It has the evaluation mode only: the mode is `evaluate`, the mutable path does not exist.
-# It runs as a manual dispatch and, since cut 3c-2 (D58 authorizes the scheduled evaluation and only it), on the
-# `schedule` event: twice a day, evaluation only. Its only credential is the GITHUB_TOKEN of this run with
-# `actions: read` and `contents: read`: it can read runs, artifacts and contents and cannot dispatch, write or cancel
-# anything. No AWS, no OIDC token, no role, no repository variable, no secret. It writes one artifact of its own run:
-# the decision record, identifiers only. What it would start (ELIGIBLE) is written in the record and nothing more.
-# The schedule runs only on the latest commit of the default branch (develop), so it starts when this file is
-# on develop; GitHub may delay it under load (the record says by how much) and a public repository's schedule is
-# disabled after 60 days without activity (this repository is private; the record also says a slot that never ran).
+# The evaluate job reads the catalog and records the decision. The separate dispatch job can hand
+# one eligible unit to cycle-dev.yml. Cron dispatch is enabled by the repository activation variable.
 name: Factory - Agendamento do ciclo DEV (avaliacao)
 run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
 
@@ -26,8 +17,13 @@ on:
         description: Full SHA of the develop head at the dispatch; the evaluation is of that head and holds if develop moved
         required: true
         type: string
+      execute_selected:
+        description: Dispatch the eligible unit for a pre-registered DEV proof
+        required: false
+        default: false
+        type: boolean
       mode:
-        description: The one mode of this cut, `evaluate`; any other value is refused. Evaluation only; nothing is started
+        description: Evaluation mode (evaluate)
         required: true
         type: string
         default: evaluate
@@ -58,6 +54,9 @@ jobs:
     name: Evaluate the cycle schedule
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      decision_artifact_id: ${{ steps.decision_record.outputs.artifact-id }}
+      decision_artifact_sha256: ${{ steps.decision_record.outputs.artifact-digest }}
     permissions:
       actions: read
       contents: read
@@ -132,8 +131,9 @@ jobs:
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME
           venv="$RUNNER_TEMP/cycle-schedule-venv"
-          python3 -m venv "$venv"
-          "$venv/bin/python" -m pip install --no-deps "$GITHUB_WORKSPACE"
+          export PYTHONSAFEPATH=1
+          python3 -I -m venv "$venv"
+          "$venv/bin/python" -I -m pip install --no-deps "$GITHUB_WORKSPACE"
           cd "$RUNNER_TEMP"
           "$venv/bin/python" -I -B - <<'PY'
           import os
@@ -176,6 +176,7 @@ jobs:
             --out-dir "$RUNNER_TEMP/cycle-schedule-record"
 
       - name: Upload the decision record
+        id: decision_record
         if: always()
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -184,4 +185,108 @@ jobs:
           path: ${{ runner.temp }}/cycle-schedule-record/cycle-schedule-decision.json
           if-no-files-found: warn
           include-hidden-files: false
+          retention-days: 90
+
+  dispatch:
+    name: Dispatch the eligible DEV cycle
+    needs: evaluate
+    if: github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.execute_selected == true))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    env:
+      CYCLE_DEV_SCHEDULE_ENABLED: ${{ vars.CYCLE_DEV_SCHEDULE_ENABLED }}
+      EXECUTE_SELECTED: ${{ inputs.execute_selected }}
+      SCHEDULE_CRON: ${{ github.event.schedule }}
+      DECISION_ID: ${{ needs.evaluate.outputs.decision_artifact_id }}
+      DECISION_SHA256: ${{ needs.evaluate.outputs.decision_artifact_sha256 }}
+    steps:
+      - name: Check dispatch authority
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == alric-corp/alric-containers-image-base-v2 ]] || exit 2
+          [[ "$GITHUB_REF" == refs/heads/develop ]] || exit 2
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/cycle-schedule.yml@$GITHUB_REF" ]] || exit 2
+          case "$GITHUB_EVENT_NAME" in
+            schedule) [[ "$CYCLE_DEV_SCHEDULE_ENABLED" == true ]] || exit 2 ;;
+            workflow_dispatch) [[ "$EXECUTE_SELECTED" == true ]] || exit 2 ;;
+            *) exit 2 ;;
+          esac
+          [[ "$DECISION_ID" =~ ^[1-9][0-9]{0,18}$ ]] || exit 2
+          [[ "$DECISION_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 2
+      - name: Check out evaluated source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Install the evaluated catalog
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 2
+          unset PYTHONPATH PYTHONHOME
+          export PYTHONSAFEPATH=1
+          python3 -I -m venv "$RUNNER_TEMP/cycle-dispatch-venv"
+          python="$RUNNER_TEMP/cycle-dispatch-venv/bin/python"
+          "$python" -I -m pip install --no-deps "$GITHUB_WORKSPACE"
+          "$python" -I -B -c 'import os, sys; from distroless_factory import _build_info; sys.exit(_build_info.REVISION != os.environ["GITHUB_SHA"])'
+      - name: Verify the decision and prepare the handoff
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 2
+          mkdir "$RUNNER_TEMP/cycle-handoff"
+          "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py dispatch-scheduled \
+            --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
+            --prepare-intent "$RUNNER_TEMP/cycle-handoff/intent.json"
+      - name: Record the dispatch intent
+        id: intent
+        if: steps.prepare.outputs.action == 'CYCLE'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-intent-${{ steps.prepare.outputs.key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-handoff/intent.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Dispatch through the cycle runner
+        id: send
+        if: steps.prepare.outputs.action == 'CYCLE'
+        env:
+          INTENT_ID: ${{ steps.intent.outputs.artifact-id }}
+          INTENT_SHA256: ${{ steps.intent.outputs.artifact-digest }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py dispatch-scheduled \
+            --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
+            --intent-artifact-id "$INTENT_ID" --intent-artifact-sha256 "$INTENT_SHA256" \
+            --receipt-out "$RUNNER_TEMP/cycle-handoff/dispatch-receipt.json"
+      - name: Record the dispatched cycle
+        if: steps.send.outputs.child_receipt == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-dispatch-${{ steps.prepare.outputs.key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-handoff/dispatch-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Publish pin update requests
+        if: "!cancelled() && steps.prepare.outputs.pin_requests == 'true'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-pin-requests-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-handoff/pin-update-request.json
+          if-no-files-found: error
           retention-days: 90

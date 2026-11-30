@@ -32,7 +32,7 @@ ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-a
 CHAIN = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
          'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
-                  'workflow_call', 'schedule', 'cron', 'environment:', 'secrets.', 'pull_request', 'push:',
+                  'workflow_call', 'schedule:', 'cron:', 'environment:', 'secrets.', 'pull_request', 'push:',
                   'factory-v2-destination-DEV')
 
 
@@ -53,13 +53,14 @@ def problems(text):
     if list(doc.get('on', {})) != ['workflow_dispatch']:
         out.append('manual trigger only')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'units', 'resume_run'} \
+    if set(inputs) != {'sha', 'units', 'resume_run', 'decision'} \
             or any(inputs.get(name, {}).get('type') != 'string' or inputs.get(name, {}).get('required') is not True
                    for name in ('sha', 'units')) \
             or inputs.get('resume_run', {}).get('type') != 'string' \
             or inputs.get('resume_run', {}).get('required') is not False \
-            or inputs.get('resume_run', {}).get('default') != '':
-        out.append('inputs are sha and units (required strings) and resume_run (an optional string, empty by default)')
+            or inputs.get('resume_run', {}).get('default') != '' \
+            or any(inputs.get('decision', {}).get(k) != v for k, v in {'type': 'string', 'default': '', 'required': False}.items()):
+        out.append('sha and units are required; resume_run and decision are optional strings')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('top-level contents read only')
     if doc.get('concurrency') != {'group': 'factory-v2-cycle-DEV', 'cancel-in-progress': False}:
@@ -121,6 +122,9 @@ class CycleWorkflowContractTests(unittest.TestCase):
         self.assertEqual(code.count('--from-run'), 1)
         self.assertIn('if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--from-run "$DISPATCH_RESUME_RUN"); fi', code)
         self.assertEqual(code.count('"${resume[@]}"'), 1)
+        self.assertIn('decision=(--decision "$DISPATCH_DECISION")', code)
+        self.assertIn('finops=(--finops-params "$params")', code)
+        self.assertIn('params="$GITHUB_WORKSPACE/pipeline/cycle-finops.json"', code)
         self.assertNotIn('gh ', code)
         for argument in ('--sha "$DISPATCH_SHA"', '--units "$DISPATCH_UNITS"', '--workflows "$GITHUB_WORKSPACE/.github/workflows"'):
             self.assertIn(argument, code)
@@ -133,7 +137,8 @@ class CycleWorkflowContractTests(unittest.TestCase):
             carries = 'GITHUB_TOKEN' in str(step.get('env', {})) or 'GH_TOKEN' in str(step.get('env', {})) \
                 or 'github.token' in str(step) or 'GITHUB_TOKEN' in step.get('run', '') or 'GH_TOKEN' in step.get('run', '')
             self.assertEqual(carries, name == 'Run the cycle', name)
-        self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_UNITS', 'DISPATCH_RESUME_RUN'})
+        self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_UNITS', 'DISPATCH_RESUME_RUN', 'DISPATCH_DECISION'})
+        self.assertEqual(job['env']['DISPATCH_DECISION'], '${{ inputs.decision }}')
         self.assertEqual(job['env']['DISPATCH_RESUME_RUN'], '${{ inputs.resume_run }}')
         install = next(s for s in job['steps'] if s['name'] == 'Install the pinned core package')
         self.assertNotIn('token', json.dumps(install).lower())
@@ -170,7 +175,8 @@ class CycleWorkflowContractTests(unittest.TestCase):
     def test_the_title_names_the_cycle_a_run_resumes_and_the_runner_reads_it_back(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
         self.assertEqual(name, "run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}"
-                               "${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}")
+                               "${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}"
+                               "${{ inputs.decision && format(' decision {0}', inputs.decision) || '' }}")
         runner = _runner()
         for text, resumes in (('cycle DEV python3-13 at ' + '1' * 40, None),
                               ('cycle DEV a b at ' + '2' * 40 + ' resume 45206840659', '45206840659'),

@@ -2,7 +2,7 @@
 # waits for each one. It has no AWS access, no OIDC token and no role: its only credential is the GITHUB_TOKEN of
 # this run, with `actions: write` (to dispatch and to read runs and artifacts) and `contents: read`.
 # Every workflow it dispatches keeps its own role, its own gates and its own `workflow_dispatch` trigger; none of
-# them has `workflow_call`. Trigger: manual dispatch only; no schedule in this cut.
+# them has `workflow_call`. The schedule dispatcher and manual recovery share the same workflow_dispatch entry point.
 # Resume (#239, cut 3b): the optional input `resume_run` names an earlier cycle run (`<run id>` or `<run id>-a<n>`)
 # that stopped. The run is then the continuation of that cycle, from its last stage the runner proves again by
 # reading the runs, never a new cycle: same window and units, new op id. Without the input it is a new cycle. The
@@ -18,7 +18,7 @@
 # workflow closes it (a masking command has to run before the value is printed, and the value reaches the job
 # only through an expression). It is a separate item; the repository is private and nothing of it is in the record.
 name: Factory - Ciclo DEV (manual)
-run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}
+run-name: cycle DEV ${{ inputs.units }} at ${{ inputs.sha }}${{ inputs.resume_run && format(' resume {0}', inputs.resume_run) || '' }}${{ inputs.decision && format(' decision {0}', inputs.decision) || '' }}
 
 on:
   workflow_dispatch:
@@ -33,6 +33,12 @@ on:
         type: string
       resume_run:
         description: Optional. The earlier cycle run to resume, as a run id or a run id, -a and its attempt; empty starts a new cycle
+        required: false
+        default: ''
+        type: string
+
+      decision:
+        description: Scheduled decision reference including evaluation run, attempt, artifact ID, archive digest and unit key
         required: false
         default: ''
         type: string
@@ -60,6 +66,7 @@ jobs:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_UNITS: ${{ inputs.units }}
       DISPATCH_RESUME_RUN: ${{ inputs.resume_run }}
+      DISPATCH_DECISION: ${{ inputs.decision }}
     steps:
       - name: Check dispatch origin
         timeout-minutes: 2
@@ -77,6 +84,8 @@ jobs:
           unit='[a-z0-9][a-z0-9-]{0,62}'
           [[ "$DISPATCH_UNITS" =~ ^${unit}(\ ${unit}){0,3}$ ]] || fail "units must be one to four unit ids separated by single spaces"
           [[ "$DISPATCH_RESUME_RUN" =~ ^([1-9][0-9]{0,18}(-a[1-9][0-9]{0,18})?)?$ ]] || fail "resume_run is a run id, or a run id and -a and an attempt"
+          [[ -z "$DISPATCH_DECISION" || "$DISPATCH_DECISION" =~ ^r[1-9][0-9]{0,18}-a[1-9][0-9]{0,18}\.[1-9][0-9]{0,18}\.[0-9a-f]{64}\.[0-9a-f]{64}$ ]] || fail "invalid decision reference"
+          [[ -z "$DISPATCH_DECISION" || "$DISPATCH_UNITS" != *" "* ]] || fail "a scheduled cycle requires exactly one unit"
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "invalid run ID"
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "invalid run attempt"
 
@@ -146,6 +155,15 @@ jobs:
           unset PYTHONPATH PYTHONHOME
           python="$RUNNER_TEMP/cycle-dev-venv/bin/python"
           mkdir "$RUNNER_TEMP/cycle-dev-record" "$RUNNER_TEMP/cycle-dev-journal"
+          finops=()
+          # A reviewed policy can supply measured FinOps parameters. Without it, the runner still measures usage.
+          params="$GITHUB_WORKSPACE/pipeline/cycle-finops.json"
+          if [[ -e "$params" || -L "$params" ]]; then
+            [[ -f "$params" && ! -L "$params" ]] || exit 2
+            finops=(--finops-params "$params")
+          fi
+          decision=()
+          if [ -n "$DISPATCH_DECISION" ]; then decision=(--decision "$DISPATCH_DECISION"); fi
           resume=()
           if [ -n "$DISPATCH_RESUME_RUN" ]; then resume=(--from-run "$DISPATCH_RESUME_RUN"); fi
           # The runner reads three names out of the repository variables and prints none of their values (the
@@ -156,7 +174,7 @@ jobs:
             --cli "$RUNNER_TEMP/cycle-dev-venv/bin/distroless-factory" \
             --workflows "$GITHUB_WORKSPACE/.github/workflows" \
             --out-dir "$RUNNER_TEMP/cycle-dev-record" --journal-dir "$RUNNER_TEMP/cycle-dev-journal" \
-            "${resume[@]}"
+            "${resume[@]}" "${decision[@]}" "${finops[@]}"
 
       - name: Upload the cycle record
         if: always()
