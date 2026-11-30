@@ -311,6 +311,7 @@ jobs:
         if: "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.pin_record.outcome == 'success'"
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PIN_KEYS: ${{ steps.prepare.outputs.pin_keys }}
           PIN_ID: ${{ steps.pin_record.outputs.artifact-id }}
           PIN_SHA256: ${{ steps.pin_record.outputs.artifact-digest }}
         run: |

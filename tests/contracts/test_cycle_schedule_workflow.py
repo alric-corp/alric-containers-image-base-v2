@@ -185,7 +185,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual(publish['with']['name'], 'cycle-schedule-pin-requests-r${{ github.run_id }}-a${{ github.run_attempt }}')
         self.assertEqual(send['if'], "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' "
                          "&& steps.pin_record.outcome == 'success'")
-        self.assertEqual(send['env'], {'GITHUB_TOKEN': '${{ github.token }}', 'PIN_ID': '${{ steps.pin_record.outputs.artifact-id }}',
+        self.assertEqual(send['env'], {'GITHUB_TOKEN': '${{ github.token }}', 'PIN_KEYS': '${{ steps.prepare.outputs.pin_keys }}',
+                                       'PIN_ID': '${{ steps.pin_record.outputs.artifact-id }}',
                                        'PIN_SHA256': '${{ steps.pin_record.outputs.artifact-digest }}'})
         self.assertEqual(dispatch['env']['DECISION_ID'], '${{ needs.evaluate.outputs.decision_artifact_id }}')
         self.assertEqual(dispatch['env']['DECISION_SHA256'], '${{ needs.evaluate.outputs.decision_artifact_sha256 }}')
