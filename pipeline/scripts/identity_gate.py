@@ -68,6 +68,9 @@ PROTECTED_PREFIXES = (
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
                    'pipeline/reevaluation.json', 'pipeline/cycle-baselines.json', 'pipeline/route-origins.json',
                    'pipeline/route-origins-evidence.json', 'build_tests/test_cycle_baseline.py', 'build_tests/test_cycle_schedule.py',
+                   'tests/contracts/test_node_release_no_rollback.py',
+                   'tests/contracts/test_apko_pair_closed_model.py',
+                   'pipeline/s3-records-foundation-dev.json',
                    'setup.py', 'pyproject.toml',
                    'setup.cfg', 'MANIFEST.in')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They

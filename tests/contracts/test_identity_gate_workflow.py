@@ -483,6 +483,9 @@ class TheCodeowners(unittest.TestCase):
                      'hosted/ecr_conformance/run_conformance.py', 'hosted/ecr_model_conformance/oidc_token.py', 'hosted/s3_conformance/x.py',
                      'tools/smoke/go1-26/main.go', 'tools/catalog_support/schema.py', 'tools/wolfi_monitor/observations.py',
                      'setup.py', 'pyproject.toml', 'pipeline/mechanical-update/D19.json', 'pipeline/route-origins.json',
+                     'tests/contracts/test_node_release_no_rollback.py',
+                     'tests/contracts/test_apko_pair_closed_model.py',
+                     'pipeline/s3-records-foundation-dev.json',
                      'pipeline/cycle-baselines.json',
                      'pipeline/route-origins-evidence.json', 'tests/architecture/test_boundaries.py',
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
