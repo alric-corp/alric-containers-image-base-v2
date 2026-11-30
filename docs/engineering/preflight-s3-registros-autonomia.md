@@ -39,7 +39,7 @@ Se a identidade falha, nada mais é lido: um bucket que não é o esperado não 
 | `get_bucket_lifecycle` | `s3:GetLifecycleConfiguration` | `GetBucketLifecycleConfiguration` |
 | `get_bucket_policy` | `s3:GetBucketPolicy` | `GetBucketPolicy` |
 
-A API `GetBucketLifecycleConfiguration` exige a ação IAM `s3:GetLifecycleConfiguration` no bucket de registros DEV. O statement `RecordsBucket` da inline passou a concedê-la em 30/11/2026, com read-back administrativo. O resultado `DENIED` da Prova A registra a situação anterior ao ajuste. Cada execução do preflight mede a leitura novamente e um 403 produz `HOLD` com o motivo `ACCESS_DENIED`. [Prova A](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7163274949) · [aplicação e read-back](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7286953728)
+A API `GetBucketLifecycleConfiguration` exige a ação IAM `s3:GetLifecycleConfiguration` no bucket de registros DEV. O statement `RecordsBucket` da inline passou a concedê-la em 30/11/2026, com releitura imediata por um usuário IAM com chave permanente. A confirmação administrativa exige releitura após consistência por sessão temporária SSO na conta DEV. A primeira execução D54 elegível mede o acesso da role de pipeline. O resultado `DENIED` da Prova A registra a situação anterior ao ajuste. Cada execução do preflight mede a leitura novamente e um 403 produz `HOLD` com o motivo `ACCESS_DENIED`. [Prova A](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7163274949) · [procedência e releitura pendente](https://github.com/alric-corp/alric-containers-image-base-v2/issues/237#issuecomment-7287014382)
 
 ## O que não cobre
 

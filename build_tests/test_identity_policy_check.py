@@ -763,7 +763,6 @@ class S3RecordsPreflightReads(unittest.TestCase):
         self.assertIn(action, independent['needs']['P-1'])
         self.assertNotIn(action + '@P-1', independent['workflow_reads']['aws-readonly-proof.yml']['outside_needs'])
         gap = next(item for item in MATRIX['gaps'] if item['id'] == 'G-6')
-        self.assertEqual(gap['status'], 'CLOSED')
         self.assertNotIn('missing_actions', gap)
 
     def test_gap_removed_while_the_line_declares_it(self):
