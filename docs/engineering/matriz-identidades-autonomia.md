@@ -53,7 +53,7 @@ Cada função tem as ações exatas que exige e a classe que as concede (campo `
 | Verificação independente (PR) | DEV | `ci` | nenhuma AWS | sim |
 | Smoke do consumidor por digest | DEV | `consumer-smoke-dev` | P-1 (`ListBucket`), P-2 (`GetObject`, leitura do registro do release), P-4a (leitura), P-4c, X-1 | sim |
 | Merge automático | DEV | `mechanical-update` (#218, corte 2; só `workflow_dispatch`, sem `id-token`, sem role) | nenhuma AWS; o job `verify` lê com o token do run; o job `merge`, ligado só por `MECHANICAL_UPDATE_ENABLED`, é o único com a PAT `FACTORY_MECHANICAL_UPDATE_PAT` (D19-R2) e não faz checkout; ver §6 | sim |
-| Build e publicação | DEV | `build-scan-publish-dev` | P-4a (inclui `PutImage`), P-4b | não |
+| Build e publicação | DEV | `build-scan-publish-dev` | Antes da publicação, o preflight usa P-1 (`s3:ListBucket` para `HeadBucket`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy`). A leitura de lifecycle depende de G-6 e sua ausência produz `HOLD`. A publicação usa P-4a (inclui `PutImage`) e P-4b | não |
 | Assinatura | DEV | `sign-dev` | P-4a, P-4b, P-4c, X-1 | não |
 | Registro de release | DEV | `release-register-dev` | P-1, P-2, P-3 | não |
 | Aprovação DEV | DEV | `approve-policy-dev` (por política, #219; o `approve-dev`, aprovador humano, foi retirado na fatia 1b-2 da #219, em 2026-11-23) | P-1, P-2, P-3. A aprovação por política lê também o destino (`GetBucketPolicy`, em P-1) e as imagens, para o plano e para TRUST e SCAN (P-4a só leitura, P-4c) | não |
