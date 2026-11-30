@@ -3,9 +3,9 @@
 Usage:
     python3 -I -B infra/tools/verify_plan.py --root {bootstrap,bootstrap-hom,dev,hom} --plan-json <file>
 
-    python3 -I -B infra/tools/verify_plan.py --root bootstrap-hom --saved-plan <file> --expected-sha256 <digest>
+    python3 -I -B infra/tools/verify_plan.py --root {bootstrap-hom,hom} --saved-plan <file> --expected-sha256 <digest>
 
-The optional binary interface runs from the initialized bootstrap-hom root and verifies the
+The optional binary interface runs from the selected initialized HOM root and verifies the
 initial plan against its embedded previous state. The JSON file is the output of ``terraform show -json <plan>``. The expected addresses,
 bucket policy fixtures and ECR lifecycle policies are read relative to this file; the
 root outputs of the contract are listed below (CL-10 section 3.4). Standard
@@ -340,7 +340,7 @@ def _json_equal(left, right):
     return type(left) is type(right) and left == right
 
 
-def _ecr_repository_check(changes, address):
+def _ecr_repository_check(changes, address, *, initial_hom=False):
     """Require the ECR security settings approved for the foundation."""
     matches = [change for change in changes if change.get('address') == address]
     if len(matches) != 1:
@@ -359,11 +359,21 @@ def _ecr_repository_check(changes, address):
     }
     problems = []
     for attribute, value in expected.items():
+        # In an authenticated first HOM plan the pinned AWS provider computes this
+        # one optional field even with AES256 and a null KMS input in the reviewed HCL.
+        if (initial_hom and attribute == 'encryption_configuration'
+                and _json_equal(after.get(attribute), [{'encryption_type': 'AES256'}])
+                and isinstance(unknown, dict) and _json_equal(unknown.get(attribute), [{'kms_key': True}])
+                and not _marked(change.get('after_sensitive', {}).get(attribute))):
+            continue
         if _marked(unknown.get(attribute) if isinstance(unknown, dict) else None):
             problems.append(f'{attribute} is unknown')
         elif not _json_equal(after.get(attribute), value):
             problems.append(f'{attribute} is {after.get(attribute)!r}, expected {value!r}')
-    return not problems, '; '.join(problems) or 'AES256 without KMS, immutable stable tag, scan on push, no force delete'
+    detail = 'AES256, stable tag exception, scan on push, no force delete'
+    if initial_hom:
+        detail += '; read back AES256 and absence of a KMS key after creation'
+    return not problems, '; '.join(problems) or detail
 
 
 def _policy_check(changes, address, kind, path):
@@ -507,7 +517,7 @@ def verify(root, plan, plan_json='<memory>'):
     return _verify(root, plan, plan_json)
 
 
-def _verify(root, plan, plan_json, previous_bootstrap_outputs=None):
+def _verify(root, plan, plan_json, previous_outputs=None):
     report = Report(root, plan_json)
     if root not in ROOTS:
         report.add('root', False, f'unknown root {root!r}; expected one of {list(ROOTS)}')
@@ -531,7 +541,7 @@ def _verify(root, plan, plan_json, previous_bootstrap_outputs=None):
         changes = _changes(plan)
         outputs = _output_changes(plan)
         held_values = prior_output_values(plan)
-        held_outputs = (list(previous_bootstrap_outputs) if previous_bootstrap_outputs is not None
+        held_outputs = (list(previous_outputs) if previous_outputs is not None
                         else prior_outputs(plan))
         created = _created_image_base(changes)
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
@@ -574,7 +584,8 @@ def _verify(root, plan, plan_json, previous_bootstrap_outputs=None):
     for address in addresses:
         if ECR_REPOSITORY.fullmatch(address):
             report.run(f'ecr_repository {address}', lambda address=address:
-                       _ecr_repository_check(changes, address))
+                       _ecr_repository_check(changes, address,
+                                             initial_hom=root == 'hom' and previous_outputs is not None))
     if root in ('bootstrap', 'bootstrap-hom', 'dev', 'hom'):
         report.run('no_iam_resources', lambda: _no_iam_check(changes))
     if root == 'hom':
@@ -583,17 +594,24 @@ def _verify(root, plan, plan_json, previous_bootstrap_outputs=None):
     return report.document()
 
 
-def _saved_bootstrap(path, digest):
+def _saved_helper(name):
     # -I deliberately omits this directory from sys.path. Load the sibling from the reviewed export.
     try:
-        spec = importlib.util.spec_from_file_location('verify_saved_bootstrap', INFRA / 'tools/verify_saved_bootstrap.py')
+        spec = importlib.util.spec_from_file_location(name, INFRA / 'tools' / f'{name}.py')
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
+        return helper
     except (OSError, ImportError, SyntaxError) as error:
         raise VerificationError('saved-plan helper missing or unreadable in reviewed export') from error
+
+def _saved_plan(root, path, digest):
+    shared = _saved_helper('verify_saved_bootstrap')
     try:
-        return helper.verify(path, digest, INFRA, loads, _json_equal, _verify)
-    except helper.SavedPlanError as error:
+        if root == 'hom':
+            hom = _saved_helper('verify_saved_hom_foundation')
+            return hom.verify(path, digest, INFRA, loads, _json_equal, _verify, shared)
+        return shared.verify(path, digest, INFRA, loads, _json_equal, _verify)
+    except shared.SavedPlanError as error:
         raise VerificationError(str(error)) from None
 
 
@@ -609,9 +627,9 @@ def main(argv=None):
         arguments = parser.parse_args(argv)
         root, plan_json = arguments.root, arguments.plan_json
         if arguments.saved_plan is not None:
-            if root != 'bootstrap-hom':
-                raise VerificationError('saved-plan evidence is limited to bootstrap-hom')
-            document = _saved_bootstrap(arguments.saved_plan, arguments.expected_sha256)
+            if root not in ('bootstrap-hom', 'hom'):
+                raise VerificationError('saved-plan evidence is limited to the first HOM bootstrap or data foundation')
+            document = _saved_plan(root, arguments.saved_plan, arguments.expected_sha256)
         else:
             if arguments.expected_sha256 is not None:
                 raise VerificationError('--expected-sha256 requires --saved-plan')

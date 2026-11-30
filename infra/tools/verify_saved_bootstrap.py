@@ -105,7 +105,7 @@ def install_schema_provider(workspace, package, platform, lock):
     (workspace / '.terraform.lock.hcl').write_bytes(lock)
 
 
-def render(data, infra, loads):
+def render(data, infra, loads, root=ROOT):
     command = shutil.which('terraform')
     require(command and Path(command).is_absolute(), 'a trusted Terraform executable on an absolute PATH is required')
     with tempfile.TemporaryDirectory() as temporary:
@@ -115,7 +115,7 @@ def render(data, infra, loads):
         require(version['terraform_version'] == VERSION and re.fullmatch(r'[a-z0-9]+_[a-z0-9]+', platform),
                 'unsupported Terraform CLI version or platform')
         package = Path.cwd() / '.terraform/providers' / PROVIDER / PROVIDER_VERSION / platform
-        install_schema_provider(workspace, package, platform, (infra / ROOT / '.terraform.lock.hcl').read_bytes())
+        install_schema_provider(workspace, package, platform, (infra / root / '.terraform.lock.hcl').read_bytes())
         snapshot = workspace / 'exact.tfplan'
         snapshot.write_bytes(data)
         snapshot.chmod(0o400)
