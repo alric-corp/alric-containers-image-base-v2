@@ -352,15 +352,71 @@ class PinHistoryTests(unittest.TestCase):
             gh.save(service, view.document)
             gh.run(history.SCHEDULE, number)
 
+    def test_uncertain_checkpoint_never_discards_a_consumer_tip_for_genesis_or_an_older_generation(self):
+        for predecessor in (False, True):
+            for failure in ('unreadable', 'expired'):
+                with self.subTest(predecessor=predecessor, failure=failure):
+                    gh = GitHub()
+                    number = 19
+                    if predecessor:
+                        earlier = gh.current(number)
+                        gh.save(earlier, history.advance(earlier).document)
+                        gh.run(history.SCHEDULE, number)
+                        number += 1
+                    lost = gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + OLD_KEY)
+                    latest = gh.current(number)
+                    original = history.advance(latest)
+                    self.assertEqual(original.children('nodejs22', OLD_KEY), [lost])
+                    identifier, _, _ = gh.save(latest, original.document)
+                    gh.run(history.SCHEDULE, number)
+                    del gh.runs[history.CONSUMER][1]
+                    if failure == 'unreadable':
+                        gh.denied.add(f'runs/{latest.run}/artifacts')
+                    else:
+                        gh.artifacts[identifier]['expired'] = True
+                    following = gh.current(number + 1)
+                    with self.assertRaises((history.HistoryError, runner.Hold)):
+                        history.advance(following)
+                    gh.denied.clear()
+                    gh.artifacts[identifier]['expired'] = False
+                    restored = history.advance(following)
+                    self.assertFalse(restored.complete)
+                    self.assertEqual(restored.children('nodejs22', OLD_KEY), [lost])
+                    self.assertEqual(gh.posts, [])
+
+    def test_discovery_cannot_accept_an_older_checkpoint_returned_before_an_unreadable_newer_one(self):
+        gh = self.github
+        first = gh.current(19)
+        gh.save(first, history.advance(first).document)
+        gh.run(history.SCHEDULE, 19)
+        gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + OLD_KEY)
+        latest = gh.current(20)
+        gh.save(latest, history.advance(latest).document)
+        gh.run(history.SCHEDULE, 20)
+        del gh.runs[history.CONSUMER][1]
+        gh.denied.add(f'runs/{latest.run}/artifacts')
+        read = gh.get
+        def reordered(path, query):
+            status, body = read(path, query)
+            if path.endswith('/actions/artifacts'):
+                body['artifacts'].reverse()
+            return status, body
+        gh.get = reordered
+        with self.assertRaises(history.HistoryError):
+            history.advance(gh.current(21))
+
     def test_rejected_only_generation_rebuilds_from_the_floor_in_two_fresh_crons(self):
         gh = self.github
         first = gh.current(19, keys=[OLD_KEY])
         rejected = history.advance(first).document
         rejected['senders'] = {'100018': [NEW_KEY]}  # data from the cancelled upload has no authority
-        gh.save(first, rejected)
+        artifact_id, _, _ = gh.save(first, rejected)
         gh.steps[first.run][-1]['conclusion'] = 'cancelled'
         gh.run(history.SCHEDULE, 19)
         for number in (20, 21):
+            if number == 21:
+                gh.artifacts[artifact_id]['expired'] = True
+                del gh.data[artifact_id]
             view = history.advance(gh.current(number, keys=[OLD_KEY]))
             self.assertTrue(view.complete, view.reason)
             self.assertTrue(view.prior(OLD_KEY))
@@ -412,18 +468,22 @@ class PinHistoryTests(unittest.TestCase):
                 self.assertEqual(view.document['streams'][history.CONSUMER]['cursor'], int(expected))
 
     def test_unclear_title_requires_exact_terminal_attempt_with_input_gate_failure_and_explicit_opener_skip(self):
-        for defect in ('none', 'wrong SHA', 'wrong run', 'rerun', 'wrong attempt', 'gate succeeded',
-                       'open ran', 'open step ran', 'missing job', 'canonical key visible'):
+        # c42ef051 uploaded within Open; f32a5208 split its receipt upload into Record.
+        for defect in ('none', 'legacy', 'wrong SHA', 'wrong run', 'rerun', 'wrong attempt', 'gate succeeded',
+                       'open ran', 'open step ran', 'missing job', 'canonical key visible', 'record ran',
+                       'record step ran', 'record origin', 'duplicate record', 'unexpected job'):
             with self.subTest(defect=defect):
                 gh = GitHub()
-                title = 'mechanical update open node js99 ' + OLD_KEY + ' …' if defect == 'canonical key visible' else 'workflow name'
+                title = ('mechanical update open node js99 ' + OLD_KEY + ' …' if defect == 'canonical key visible'
+                         else 'mechanical update open Node.js 22 deadbeef')
                 child = gh.run(history.CONSUMER, 1, title=title, attempt=2 if defect == 'rerun' else 1)
                 gh.runs[history.CONSUMER][1]['conclusion'] = 'failure'
                 job = dict(run_id=child, run_attempt=1, head_sha=SHA, status='completed')
                 gate = dict(name='Check dispatch origin and the identities', status='completed', conclusion='failure')
                 produce = dict(job, id=71, name='Produce', conclusion='failure', steps=[gate])
                 opener = dict(job, id=72, name='Open', conclusion='skipped')
-                jobs = [produce, opener]
+                record = dict(job, id=73, name='Record', conclusion='skipped')
+                jobs = [produce, opener] if defect == 'legacy' else [produce, opener, record]
                 if defect == 'wrong SHA':
                     produce['head_sha'] = '0' * 40
                 elif defect == 'wrong run':
@@ -437,7 +497,17 @@ class PinHistoryTests(unittest.TestCase):
                 elif defect == 'open step ran':
                     opener['steps'] = [dict(name='Open the pull request of the package', status='completed', conclusion='success')]
                 elif defect == 'missing job':
-                    jobs.pop()
+                    jobs.remove(opener)
+                elif defect == 'record ran':
+                    record['conclusion'] = 'success'
+                elif defect == 'record step ran':
+                    record['steps'] = [dict(name='Upload the receipt', status='completed', conclusion='success')]
+                elif defect == 'record origin':
+                    record['run_id'] = child + 1
+                elif defect == 'duplicate record':
+                    jobs.append(dict(record, id=74))
+                elif defect == 'unexpected job':
+                    jobs.append(dict(record, id=74, name='Other'))
                 read = gh.get
                 def observed(path, query):
                     if path.endswith(f'/runs/{child}/attempts/1/jobs'):
@@ -446,7 +516,7 @@ class PinHistoryTests(unittest.TestCase):
                 gh.get = observed
                 service = gh.current(19)
                 result = history.advance(service)
-                self.assertEqual(result.complete, defect == 'none')
+                self.assertEqual(result.complete, defect in ('none', 'legacy'))
                 self.assertEqual(result.document['streams'][history.CONSUMER]['cursor'], 0)
                 if defect == 'none':
                     # The failed first attempt is no permanent exemption for a later rerun.

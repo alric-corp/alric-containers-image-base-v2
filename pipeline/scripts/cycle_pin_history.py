@@ -87,7 +87,7 @@ def _verify(document, service, run):
 
 
 def _snapshot(service, row, current=None, attempt=None):
-    _require(isinstance(row, dict) and row.get('name') == ARTIFACT and row.get('expired') is False
+    _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool
              and _number(row.get('id')) and isinstance(row.get('digest'), str) and row['digest'].startswith('sha256:')
              and _key(row['digest'][7:]), 'invalid checkpoint artifact metadata')
     origin = row.get('workflow_run')
@@ -110,8 +110,11 @@ def _snapshot(service, row, current=None, attempt=None):
     _require(_number(job.get('run_attempt')) and job['run_attempt'] == 1 and job.get('run_id', run['id']) == run['id']
              and job.get('head_sha') == run['head_sha'] and isinstance(job.get('steps'), list), 'checkpoint job identity differs')
     steps = [s for s in job['steps'] if isinstance(s, dict) and s.get('name') == UPLOAD]
-    _require(len(steps) == 1 and (steps[0].get('status'), steps[0].get('conclusion')) == ('completed', 'success'),
-             'first attempt did not confirm the checkpoint upload')
+    _require(len(steps) == 1, 'no unique checkpoint upload in the first attempt')
+    outcome = steps[0].get('status'), steps[0].get('conclusion')
+    if current is None and _number(job.get('run_id')) and job['run_id'] == run['id'] and outcome == ('completed', 'cancelled'):
+        return None  # a positively cancelled upload could never have supplied an authenticated generation
+    _require(outcome == ('completed', 'success') and not row['expired'], 'checkpoint upload is unconfirmed or expired')
     document = service.pin_document(run['id'], run['head_sha'], ARTIFACT, MEMBER, row['id'], row['digest'][7:])
     _verify(document, service, run)
     if current is not None:
@@ -122,8 +125,6 @@ def _snapshot(service, row, current=None, attempt=None):
 def _historical_candidate(service, row):
     _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool,
              'unexpected checkpoint discovery result')
-    if row['expired']:
-        return None
     origin = row.get('workflow_run')
     _require(isinstance(origin, dict) and _number(origin.get('id')), 'unknown checkpoint origin')
     _require(isinstance(origin.get('head_branch'), str) and _number(origin.get('head_repository_id')),
@@ -142,21 +143,30 @@ def _historical_candidate(service, row):
 def _load(service, current):
     if current is not None:
         return _snapshot(service, _get(service, f'artifacts/{current[0]}'), current)
-    page, total = 1, None
+    page, total, previous_id = 1, None, None
     while service.reader.limit - service.reader.made >= RESERVE:
         body = _get(service, 'artifacts', name=ARTIFACT, page=page, per_page=PAGE)
         count, rows = body.get('total_count'), body.get('artifacts')
         _require(_number(count, 0) and (total is None or count == total) and isinstance(rows, list)
                  and len(rows) == min(PAGE, max(0, count - PAGE * (page - 1))), 'invalid checkpoint discovery page')
         total = count
+        # An older valid artifact cannot stand in for a newer one whose tip is unknown.
+        # Check the order of the whole returned page before considering its first candidate.
+        for row in rows:
+            identifier = row.get('id') if isinstance(row, dict) else None
+            _require(_number(identifier) and (previous_id is None or identifier < previous_id),
+                     'checkpoint discovery order is contradictory')
+            previous_id = identifier
         for row in rows:
             _require(service.reader.limit - service.reader.made >= RESERVE, 'checkpoint discovery reached the read allowance')
             try:
                 document = _historical_candidate(service, row)
-            except Exception:
-                # The runner's ZIP and job readers also raise Hold on incomplete evidence.
-                # No field of a rejected generation, including its cursor, can advance the ledger.
-                continue
+            except HistoryError:
+                raise
+            except Exception as error:
+                # A transient failure reading jobs or bytes may hide a previously confirmed tip.
+                # Its high-water mark cannot be replaced with an older checkpoint or genesis.
+                raise HistoryError('could not authenticate the discovered checkpoint') from error
             if document is not None:
                 return document
         if page * PAGE >= total:
@@ -278,20 +288,25 @@ def _refused_before_open(service, run):
     except Exception as error:
         raise HistoryError(f"cannot read the refusal of consumer {run['id']}") from error
     names = [job.get('name') for job in jobs]
-    if len(names) != 2 or 'Produce' not in names or 'Open' not in names:
+    if names.count('Produce') != 1 or names.count('Open') != 1 or names.count('Record') > 1 or any(
+            name not in ('Produce', 'Open', 'Record') for name in names):
         return False
     for job in jobs:
         if not _number(job.get('run_id')) or not _number(job.get('run_attempt')) or (
                 job['run_id'], job['run_attempt'], job.get('head_sha'), job.get('status')) != (
                 run['id'], 1, run['head_sha'], 'completed'):
             return False
+        # In the split layout Record depends on Open producing a receipt. An observed
+        # step in either downstream job contradicts a pre-open refusal.
+        if job['name'] != 'Produce':
+            if job.get('conclusion') != 'skipped':
+                return False
+            skipped = job.get('steps')
+            if skipped is not None and (not isinstance(skipped, list) or any(not isinstance(s, dict) or
+                    (s.get('status'), s.get('conclusion')) != ('completed', 'skipped') for s in skipped)):
+                return False
     produce = next(job for job in jobs if job['name'] == 'Produce')
-    opener = next(job for job in jobs if job['name'] == 'Open')
-    if produce.get('conclusion') != 'failure' or opener.get('conclusion') != 'skipped':
-        return False
-    skipped = opener.get('steps')
-    if skipped is not None and (not isinstance(skipped, list) or any(not isinstance(s, dict) or
-            (s.get('status'), s.get('conclusion')) != ('completed', 'skipped') for s in skipped)):
+    if produce.get('conclusion') != 'failure':
         return False
     steps = produce.get('steps')
     if not isinstance(steps, list):
