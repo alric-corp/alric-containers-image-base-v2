@@ -1,0 +1,70 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:*"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom",
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom/*"
+      ],
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    },
+    {
+      "Sid": "DenyUnconditionalRecordWrite",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom/runs/*/v2/HOM/receipts/*",
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom/runs/*/v2/HOM/evidence/*"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "true"
+        }
+      }
+    },
+    {
+      "Sid": "DenyRecordWriteWithOtherCondition",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom/runs/*/v2/HOM/receipts/*",
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom/runs/*/v2/HOM/evidence/*"
+      ],
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        },
+        "StringNotEquals": {
+          "s3:if-none-match": "*"
+        }
+      }
+    },
+    {
+      "Sid": "DenyVersioningChange",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutBucketVersioning"
+      ],
+      "Resource": [
+        "arn:aws:s3:::248908662184-distroless-v2-conformance-hom"
+      ]
+    }
+  ]
+}
