@@ -186,19 +186,19 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           api="repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/${SOURCE_ATTEMPT}"
           run_json="$(gh api "$api")" || fail "the origin run ${SOURCE_RUN} attempt ${SOURCE_ATTEMPT} could not be read"
-          path="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')"
+          path="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("path",""))')"
           # The exact workflow path, not just the basename: a file of the same name under another
           # directory is a different workflow and is refused.
           [ "$path" = "$BUILD_WORKFLOW" ] || fail "the origin run path is ${path}, not ${BUILD_WORKFLOW}"
-          branch="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_branch",""))')"
+          branch="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("head_branch",""))')"
           [ "$branch" = "$SOURCE_BRANCH" ] || fail "the origin run is on ${branch}, not ${SOURCE_BRANCH}"
-          conclusion="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("conclusion",""))')"
+          conclusion="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("conclusion",""))')"
           [ "$conclusion" = success ] || fail "the origin run concluded ${conclusion}, not success"
-          attempt="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("run_attempt",0))')"
+          attempt="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("run_attempt",0))')"
           [ "$attempt" = "$SOURCE_ATTEMPT" ] || fail "the origin run is attempt ${attempt}, not ${SOURCE_ATTEMPT}"
-          head_sha="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("head_sha",""))')"
+          head_sha="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("head_sha",""))')"
           [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || fail "the origin run head_sha is not a full commit SHA"
-          started="$(printf '%s' "$run_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("run_started_at",""))')"
+          started="$(printf '%s' "$run_json" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("run_started_at",""))')"
           # The build-tag stamp timezone is America/Sao_Paulo, the V1 convention the V2 build-tag
           # format was inherited from (V1 .github/workflows/build-base-images.yml:291,
           # TZ='America/Sao_Paulo' date +%d%m%y-%H%M; inventario-contratos-v1.md:59). derive_stamp.py
@@ -278,23 +278,26 @@ jobs:
           # it with no package index for the Factory distribution, exactly as promote-dev does. The
           # dispatch commit is the CLI revision, not the release's source commit.
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           fail() { echo "::error::$1"; exit 1; }
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/venv" "$base/wheel"
-          python3 -m venv "$base/buildenv"
+          python3 -I -m venv "$base/buildenv"
           # P2-02 (KI-21 J2 debt; Owner D3): id-token: write job, so the build tooling comes only
           # from the versioned, hash-locked file (the same contract as promote-dev).
-          "$base/buildenv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/buildenv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/build-tooling.txt" || fail "the hash-locked build tooling did not install"
-          "$base/buildenv/bin/python" -m pip check || fail "pip check found an incomplete build tooling closure"
+          "$base/buildenv/bin/python" -I -m pip check || fail "pip check found an incomplete build tooling closure"
           env DISTROLESS_FACTORY_BUILD_MODE=pinned DISTROLESS_FACTORY_REVISION="$DISPATCH_SHA" \
-            "$base/buildenv/bin/python" -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
+            "$base/buildenv/bin/python" -I -m build --wheel --no-isolation --outdir "$base/wheel" "$GITHUB_WORKSPACE" \
             || fail "the pinned wheel build failed (CL-17 §4.1)"
           wheel="$(ls "$base/wheel"/distroless_factory-*.whl)"
           [ -f "$wheel" ] || fail "no wheel was produced"
-          python3 -m venv "$base/venv"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          python3 -I -m venv "$base/venv"
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --no-index --no-deps "$wheel" || fail "installing the local wheel failed"
           echo "installed the pinned wheel $(basename "$wheel")"
 
@@ -349,11 +352,14 @@ jobs:
           # P2-02 (KI-21 J2 debt; Owner D3): id-token: write job, so the SDK and its whole closure
           # come only from the versioned, hash-locked file (the same contract as promote-dev).
           set -euo pipefail
+          # Keep the checkout off the import path of build and install subprocesses.
+          unset PYTHONPATH
+          export PYTHONSAFEPATH=1
           base="$RUNNER_TEMP/factory-v2"
-          "$base/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          "$base/venv/bin/python" -I -m pip install --disable-pip-version-check --no-input \
             --require-hashes --only-binary :all: --no-deps \
             -r "$GITHUB_WORKSPACE/pipeline/requirements/aws-sdk.txt" || { echo "::error::the hash-locked AWS SDK did not install"; exit 1; }
-          "$base/venv/bin/python" -m pip check || { echo "::error::pip check found an inconsistent dependency set"; exit 1; }
+          "$base/venv/bin/python" -I -m pip check || { echo "::error::pip check found an inconsistent dependency set"; exit 1; }
 
       - name: Prepare the configuration and the identity profile
         timeout-minutes: 5
@@ -593,7 +599,7 @@ jobs:
           # reference; two or more carry one entry per unit, as the resolve step checked them, where
           # the text null becomes the JSON null (no run named for that unit). The units themselves
           # are never written in the record: the CLI derives them from the members.
-          "$base/venv/bin/python" - "$base/run/record.json" "$base/unit/confirmed" <<'PY'
+          "$base/venv/bin/python" -I - "$base/run/record.json" "$base/unit/confirmed" <<'PY'
           import json, os, sys
           with open(sys.argv[2], encoding='utf-8') as handle:
               confirmed = [line.partition('=') for line in handle.read().splitlines()]
