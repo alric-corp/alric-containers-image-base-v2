@@ -1495,6 +1495,23 @@ class ReleaseDataConfinementTests(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_a_name_that_enters_the_root_below_it_is_checked_from_there(self) -> None:
+        """A name outside REPO_ROOT that leads into a directory of it (not the root itself): the root is found among
+        the real ancestors of that directory, and the components after it are checked like any inside spelling."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            entry = Path(name) / "entry"
+            entry.symlink_to(inside, target_is_directory=True)
+            code, out = run("verificar", str(entry / "linked/d46-sources"), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+            self.assertRegex(doc["differences"][0], r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+            code, out = run("verificar", str(entry / "d46-sources"), str(root), str(entry / "non-regression.json"), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
     def test_outside_paths_stay_the_callers_even_with_a_parent_component(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             root, _, outside = self.escape(name)
