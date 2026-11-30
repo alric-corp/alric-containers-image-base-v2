@@ -67,23 +67,37 @@ class Journal:
             return None, None
         with answer['Body'] as stream:
             record = json.loads(stream.read())
-        require(set(record) == {'state', 'nonce'} and record['state'] in ('active', 'idle')
+        recovery = set(record) == {'state', 'nonce', 'recovery', 'execution'}
+        require((set(record) == {'state', 'nonce'} or
+                 (recovery and record['state'] == 'active'
+                  and re.fullmatch(r'op-recover-r[1-9][0-9]*-a[1-9][0-9]*', record['recovery'])
+                  and re.fullmatch(r'r[1-9][0-9]*-a[1-9][0-9]*', record['execution'])))
+                and record['state'] in ('active', 'idle')
                 and re.fullmatch('[0-9a-f]{32}', record['nonce']), 'invalid destination lock')
         etag = answer.get('ETag')
         require(isinstance(etag, str) and len(etag) > 2, 'missing lock ETag')
         return record, etag
 
     @contextmanager
-    def exclusive(self):
+    def exclusive(self, *, recovery=None, execution=None, terminated=None):
         record, etag = self._lock()
-        require(record is None or record['state'] == 'idle', 'HOM destination lock is held')
+        owner = {}
+        if execution is not None:
+            require(isinstance(execution, str) and re.fullmatch(r'r[1-9][0-9]*-a[1-9][0-9]*', execution)
+                    and re.fullmatch(r'op-recover-r[1-9][0-9]*-a[1-9][0-9]*', recovery),
+                    'invalid HOM recovery lock owner')
+            owner = {'recovery': recovery, 'execution': execution}
+        if record is not None and record['state'] == 'active':
+            require(owner and record.get('recovery') == recovery and record['execution'] != execution
+                    and terminated is not None and terminated(record['execution']) is True,
+                    'HOM destination lock is held')
         nonce = uuid.uuid4().hex
-        active = {'state': 'active', 'nonce': nonce}
+        active = {'state': 'active', 'nonce': nonce, **owner}
         condition = {'IfNoneMatch': '*'} if record is None else {'IfMatch': etag}
         self.client.put_object(Key=LOCK, Body=canonical(active), **self.scope, **condition)
         observed, etag = self._lock()
         require(observed == active, 'could not confirm lock acquisition')
-        # No expiry or takeover: a delayed ECR write cannot be fenced by an S3 lease.
+        # A retry requires independent proof of termination and quiescence of the prior writer.
         # On an ambiguous transport error or process loss, retain the lock for reconciliation.
         def release():
             self.client.put_object(Key=LOCK, Body=canonical({'state': 'idle', 'nonce': nonce}),
@@ -99,6 +113,29 @@ class Journal:
 
 def _document(response, name):
     return json.loads(response[name]) if response else None
+
+
+def check_ledger_denies(policy, bucket, prefix):
+    """Accept the explicit unconditional scope and exact conditions emitted by the HOM root."""
+    target = f'arn:aws:s3:::{bucket}/{prefix}'
+    actions = {}
+    for statement in policy['Statement']:
+        if (statement.get('Effect') != 'Deny' or statement.get('Principal') != '*'
+                or set(statement) - {'Sid', 'Effect', 'Principal', 'Action', 'Resource', 'Condition'}):
+            continue
+        resources = statement.get('Resource', [])
+        if isinstance(resources, str):
+            resources = [resources]
+        if not any(resource.endswith('*') and target.startswith(resource[:-1]) for resource in resources):
+            continue
+        denied = statement.get('Action', [])
+        condition = canonical(statement.get('Condition', {}))
+        actions.setdefault(condition, set()).update([denied] if isinstance(denied, str) else denied)
+    missing = {'Null': {'s3:if-none-match': 'true'}}
+    other = {'Null': {'s3:if-none-match': 'false'}, 'StringNotEquals': {'s3:if-none-match': '*'}}
+    require(all('s3:PutObject' in actions.get(canonical(test), ()) for test in (missing, other))
+            and {'s3:DeleteObject', 's3:DeleteObjectVersion'} <= actions.get(canonical({}), set()),
+            'bucket controls do not protect the HOM retention ledger against overwrite and deletion')
 
 
 def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
@@ -117,7 +154,7 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     enabled = datetime.fromisoformat(foundation['versioning_enabled_at'])
     require(enabled.utcoffset() is not None and now - enabled >= timedelta(minutes=15),
             'versioning activation interval is unproven')
-    from retention import LEDGER_PREFIX, ecr_rules, s3_rules
+    from retention import LEDGER_PREFIX, ecr_rules
     profile = foundation.get('retention_profile')
     require(profile in (None, 'D59-v1'), 'unknown HOM retention profile')
     if profile:
@@ -125,9 +162,7 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
                 'HOM retention ledger namespace differs from reviewed foundation')
     lifecycle = optional(s3.get_bucket_lifecycle_configuration, 'NoSuchLifecycleConfiguration', **scope)
     rules = lifecycle['Rules'] if lifecycle else None
-    require((rules is None and profile is None)
-            or (profile == 'D59-v1' and sorted(rules or [], key=lambda rule: rule['ID'])
-                == sorted(s3_rules(), key=lambda rule: rule['ID'])), 'unapproved HOM S3 lifecycle selectors')
+    require(rules is None, 'unapproved HOM S3 lifecycle selectors')
     lock = optional(s3.get_object_lock_configuration, 'ObjectLockConfigurationNotFoundError', **scope)
     require(lock is None, 'HOM Object Lock must be disabled')
     policy_bytes = s3.get_bucket_policy(**scope)['Policy']
@@ -135,10 +170,10 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     require(gates_passed(check_records_bucket(observation, config.records.policy_deny_sids)) is True,
             'bucket create-once protection did not pass CL-09')
     policy = json.loads(policy_bytes)
+    check_ledger_denies(policy, config.records.bucket, LEDGER_PREFIX)
     encryption = s3.get_bucket_encryption(**scope)['ServerSideEncryptionConfiguration']
-    if profile:
-        require(encryption == {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]},
-                'retention profile requires SSE-S3 encryption')
+    require(encryption == {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]},
+            'HOM requires SSE-S3 encryption')
     observed = {'policy': policy, 'lifecycle': rules,
                 'object_lock': lock['ObjectLockConfiguration'] if lock else None,
                 'encryption': encryption}
@@ -158,9 +193,9 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
                     'lifecycle': _document(lifecycle, 'lifecyclePolicyText')}
         require(controls['lifecycle'] == (ecr_rules() if profile else None),
                 'unapproved image-base ECR lifecycle selector')
+        require(controls['encryption'] == {'encryptionType': 'AES256'}, 'HOM requires ECR AES256')
         if profile:
-            require(controls['encryption'] == {'encryptionType': 'AES256'}
-                    and repos[0].get('imageTagMutability') == 'IMMUTABLE_WITH_EXCLUSION'
+            require(repos[0].get('imageTagMutability') == 'IMMUTABLE_WITH_EXCLUSION'
                     and repos[0].get('imageTagMutabilityExclusionFilters') ==
                     [{'filterType': 'WILDCARD', 'filter': 'stable'}],
                     'HOM retention requires immutable tags and AES256')

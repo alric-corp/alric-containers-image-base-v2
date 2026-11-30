@@ -9,7 +9,7 @@ from distroless_factory.lifecycle.hom_retention import Activation, LEDGER_PREFIX
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Environment
 from distroless_factory.lifecycle.ports import CreateOutcome, RecordConflict, RecordIntegrityError
-from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger, S3_TAG, ecr_rules, s3_rules, tag_manifest, tag_record
+from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger, ecr_rules, tag_manifest
 from storage import Journal, canonical
 from tests.reference_s3.model import FakeBucket
 from tests.unit.adapters.model_transport import ModelTransport
@@ -79,6 +79,19 @@ class RetentionRulesTests(unittest.TestCase):
             self.current.signal(a.op)
 
 
+    def test_retired_identity_with_an_entirely_new_closure_is_still_forbidden(self):
+        old, *other = [self.add(n) for n in range(1, 5)]
+        self.current.retire(self.current.signal(old.op))
+        with self.assertRaisesRegex(PromotionHold, 'permanently retired'):
+            self.current.admission(replace(sample(9), release=old.release))
+
+    def test_two_releases_cannot_share_a_historical_key(self):
+        old = self.add(1)
+        new = self.add(2, complete=False)
+        with self.assertRaisesRegex(PromotionHold, 'shared between releases'):
+            self.current.complete(new.op, self.current.completed[old.op])
+
+
 class RetentionPersistenceTests(unittest.TestCase):
     def setUp(self):
         self.bucket = FakeBucket()
@@ -135,6 +148,28 @@ class RetentionPersistenceTests(unittest.TestCase):
         with self.assertRaises(RecordIntegrityError):
             hooked.history(hom, old.unit)
 
+    def test_wrong_version_or_hash_cannot_hide_retired_receipts(self):
+        old = replace(RECEIPT, environment=Environment.HOM)
+        store = S3TerminalReceipts(self.transport)
+        store.create(old)
+        key = f'v2/HOM/receipts/{old.unit}/{old.op_id}.json'
+        version, checksum = self.reader.objects([key])[key]
+        for invalid in ([version, '0' * 64], ['another-version', checksum]):
+            with self.subTest(invalid=invalid):
+                adapter = S3TerminalReceipts(self.transport, hom_expiration=lambda _: {key: invalid})
+                with self.assertRaises(RecordIntegrityError):
+                    adapter.read(Environment.HOM, old.unit, old.op_id)
+
+    def test_ledger_readback_requires_the_version_returned_by_create(self):
+        from unittest.mock import patch
+        create = self.transport.put_if_absent
+        def wrong_version(key, raw):
+            create(key, raw)
+            return 'another-version'
+        with patch.object(self.transport, 'put_if_absent', side_effect=wrong_version):
+            with self.assertRaisesRegex(RuntimeError, 'not independently confirmed'):
+                self.writer.reserve(self.reader, self.reader.load(), sample(1))
+
     def test_dev_never_consults_hom_retirement_authority(self):
         def unexpected(*_):
             self.fail('DEV entered HOM expiration scope')
@@ -151,14 +186,7 @@ class SelectorsTests(unittest.TestCase):
         self.assertEqual(ecr['selection']['tagStatus'], 'tagged')
         self.assertEqual(ecr['selection']['tagPrefixList'], [EXPIRE_ECR])
         self.assertNotIn(KEEP_TAG, ecr['selection']['tagPrefixList'])
-        rules = s3_rules()
-        self.assertEqual(len(rules), 6)
-        for positive, markers in zip(rules[::2], rules[1::2], strict=True):
-            self.assertEqual(positive['Filter']['And']['Tags'], [S3_TAG])
-            self.assertEqual(positive['Expiration']['Days'], 90)
-            self.assertEqual(positive['NoncurrentVersionExpiration']['NoncurrentDays'], 90)
-            self.assertEqual(positive['Filter']['And']['Prefix'], markers['Filter']['Prefix'])
-            self.assertEqual(markers['Expiration'], {'ExpiredObjectDeleteMarker': True})
+        self.assertTrue(LEDGER_PREFIX.startswith('v2/HOM/releases/'))
 
     def test_ecr_mark_checks_account_bytes_and_immutable_tag_readback(self):
         class Registry(fixtures.Registry):
@@ -188,21 +216,15 @@ class SelectorsTests(unittest.TestCase):
         with self.assertRaisesRegex(PromotionHold, 'already carries'):
             tag_manifest(reg, reg, reg.account, reg.repo, digest, expire=False)
 
-    def test_s3_tag_applies_only_to_confirmed_object_version(self):
-        transport = ModelTransport(FakeBucket())
-        key = 'v2/HOM/approvals/proof'
-        transport.put_if_absent(key, b'evidence')
-        expected = RetentionLedger(transport).objects([key])[key]
-        class TagStore:
-            tags = []
-            def get_object_tagging(self, *, VersionId, **kwargs):
-                return {'VersionId': VersionId, 'TagSet': self.tags}
-            def put_object_tagging(self, *, VersionId, Tagging, **kwargs):
-                assert VersionId == expected[0] and kwargs['Key'] == key
-                self.tags = Tagging['TagSet']
-        s3 = TagStore()
-        with self.assertRaisesRegex(PromotionHold, 'contents'):
-            tag_record(s3, s3, {}, transport, key, [expected[0], '0' * 64])
-        self.assertEqual(s3.tags, [])
-        tag_record(s3, s3, {}, transport, key, expected)
-        self.assertEqual(s3.tags, [S3_TAG])
+    def test_oci_media_type_may_be_supplied_by_ecr_for_a_manifest_without_one(self):
+        registry = fixtures.Registry('222222222222', 'repo')
+        manifest = {'schemaVersion': 2, 'layers': [], 'config': {}}
+        digest = registry.store(manifest, fixtures.MANIFEST, True)['digest']
+        fetch = registry.batch_get_image
+        def get_image(**kwargs):
+            reply = fetch(**kwargs)
+            reply['images'][0]['imageManifestMediaType'] = fixtures.MANIFEST
+            return reply
+        registry.batch_get_image = get_image
+        tag_manifest(registry, registry, registry.account, registry.repo, digest, expire=False)
+        self.assertEqual(registry.tags[registry.repo][KEEP_TAG + '-' + digest[7:]], digest)

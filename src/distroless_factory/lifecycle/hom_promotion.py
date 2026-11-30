@@ -113,16 +113,39 @@ def execute_hom(operation, release, *, writer, reader, policies, approval, clock
     return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous)
 
 
-def execute_hom_recovery(operation, release, *, writer, reader, clock):
+def execute_hom_recovery(operation, release, *, writer, reader, clock, baseline):
     """Use the same release-wide barriers after protected KI-28 admission."""
     require(isinstance(operation, Operation) and operation.environment is Environment.HOM
             and operation.action is OperationAction.RECOVER and operation.release == release.ref
             and operation.units == release.units, 'recovery does not bind the whole HOM release')
     observations = reader.observe(release, Environment.HOM)
-    require(all(not obs.held and all(state.digest == seen.digest for state, seen in
-                                    zip(obs.states, obs.stable, strict=True)) for obs in observations),
-            'HOM recovery requires a reconciled destination')
-    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, {})
+    previous = {}
+    for obs in observations:
+        receipt = reader.receipts.read(Environment.HOM, obs.unit, operation.op_id)
+        if receipt is not None:
+            expected = tuple((name, release.image(name).digest) for name in obs.unit.unit.members)
+            require(receipt.release == release.ref and receipt.environment is Environment.HOM
+                    and receipt.op_id == operation.op_id and receipt.unit == obs.unit
+                    and receipt.status is TerminalStatus.PROMOTED and receipt.digests == expected,
+                    'conflicting terminal result for HOM recovery')
+            previous[obs.unit] = receipt
+        initial = replace(obs, states=tuple(baseline[state.artifact] for state in obs.states))
+        held = rules.holds_for(operation, initial, release=release)
+        for state, seen, old, pending in zip(obs.states, obs.stable, initial.states, held, strict=True):
+            candidate = release.image(state.artifact).digest
+            if state == old and seen.digest == old.digest:
+                continue
+            if state == pending and seen.digest in (old.digest, candidate):
+                continue
+            require(receipt is not None and state.current == release.ref and seen.digest == state.digest == candidate
+                    and state.held and state.hold.cause is HoldCause.POST_RECOVERY
+                    and state.hold.pending == release.ref and state.hold.operation == operation.op_id
+                    and state.hold.detail == operation.reason, 'HOM recovery destination differs from intent')
+            evidence = reader.receipts.evidence(Environment.HOM, obs.unit, operation.op_id)
+            final = rules.states_after_success(operation, release, initial, receipt=receipt, evidence=evidence)
+            require(state == next(member for member in final if member.artifact == state.artifact),
+                    'HOM recovery final watermark differs')
+    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous)
 
 
 def _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous):
@@ -130,6 +153,9 @@ def _write_stable_and_finish(operation, release, writer, reader, clock, observat
     # Release-wide barriers: all holds, all registry writes, all independent reads.
     for obs in observations:
         for old, held in zip(obs.states, rules.holds_for(operation, obs, release=release), strict=True):
+            if (operation.action is OperationAction.RECOVER and old.held
+                    and old.hold.cause is HoldCause.POST_RECOVERY and old.hold.operation == operation.op_id):
+                continue
             if old != held:
                 writer.states.write(held)
             require(reader.states.read(env, old.artifact) == held, 'destination hold read-back differs')

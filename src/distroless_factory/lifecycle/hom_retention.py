@@ -12,7 +12,7 @@ from distroless_factory.lifecycle.hom_promotion import require
 
 RETAINED = 3
 RECORD_DAYS = 90
-LEDGER_PREFIX = 'v2/HOM/retention/'
+LEDGER_PREFIX = 'v2/HOM/releases/retention-ledger/'
 EXPIRATION_TAG = 'factory-hom-retire'
 EXPIRE_PREFIXES = ('v2/HOM/receipts/', 'v2/HOM/evidence/', 'v2/HOM/approvals/')
 _DIGEST = re.compile(r'sha256:[a-f0-9]{64}')
@@ -48,7 +48,13 @@ class Retention:
         self.retired = {}
         self.failed = {}
         self.recovering = {}
+        self.intents = {}
         self.recovered_ops = set()
+        self.aborted_ops = set()
+        self.failed_recoveries = {}
+
+    def pending(self):
+        return self.recovering.keys() - self.recovered_ops - self.aborted_ops
 
     def admission(self, item):
         require(item.release not in self.failed and not any(item.op in bound for bound in self.failed.values()),
@@ -98,15 +104,17 @@ class Retention:
                 'HOM recovery target is outside the whole-release retention window')
         return item
 
-    def recovery_intent(self, operation, original):
+    def recovery_intent(self, operation, original, **binding):
+        require(not self.pending(), 'previous HOM recovery is unresolved')
         self.target(original)
         require(operation not in self.reserved and operation not in self.recovering
-                and not any(operation in ops for ops in self.failed.values()),
+                and operation not in self.failed_recoveries and not any(operation in ops for ops in self.failed.values()),
                 'HOM recovery operation already bound or release vetoed')
         self.recovering[operation] = original
+        self.intents[operation] = binding
 
     def recovered(self, operation, records):
-        require(operation in self.recovering and operation not in self.recovered_ops,
+        require(operation in self.pending() and operation not in self.failed_recoveries,
                 'unknown or duplicate HOM recovery completion')
         original = self.recovering[operation]
         self._validate_records(records)
@@ -122,7 +130,7 @@ class Retention:
             require(val == expected, 'HOM stable differs from the independently proven retention history')
 
     def candidates(self):
-        require(self.recovering.keys() == self.recovered_ops, 'HOM recovery is unresolved')
+        require(not self.pending(), 'HOM recovery is unresolved')
         kept = {op for window in self.windows.values() for op in window}
         return tuple(op for op in self.completed
                      if op not in kept and self.reserved[op].release not in self.retired)
@@ -157,8 +165,18 @@ class Retention:
             require(_HASH.fullmatch(release) and op not in self.failed.get(release, ()),
                     'invalid or duplicate HOM FAILED veto')
             self.failed.setdefault(release, set()).add(op)
+        elif kind == 'failed_recovery':
+            op, release = body['operation'], body['release']
+            require(op not in self.failed_recoveries and _HASH.fullmatch(release),
+                    'invalid or duplicate failed HOM recovery')
+            self.failed_recoveries[op] = release
+        elif kind == 'recovery_aborted':
+            op = body['operation']
+            require(op in self.pending() and self.failed_recoveries.get(op)
+                    == self.reserved[self.recovering[op]].release, 'unproven failed HOM recovery')
+            self.aborted_ops.add(op)
         elif kind == 'recovery_intent':
-            self.recovery_intent(body['operation'], body['original'])
+            self.recovery_intent(**body)
         elif kind == 'recovered':
             self.recovered(body['operation'], body['records'])
         elif kind == 'retire':

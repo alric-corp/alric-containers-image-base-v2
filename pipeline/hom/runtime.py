@@ -19,7 +19,7 @@ from distroless_factory.adapters.s3_receipts import _record_key as receipt_key
 from distroless_factory.adapters.release_codec import decode_approval, decode_release
 from distroless_factory.adapters.s3_receipts import S3TerminalReceipts
 from distroless_factory.adapters.s3_states import S3UnitStates
-from distroless_factory.adapters.state_codec import encode_state
+from distroless_factory.adapters.state_codec import decode_state, encode_state
 from distroless_factory.catalog.units import canonical_units, catalog_artifacts
 from distroless_factory.lifecycle.approval_policy import parse_policy_approver, policy_for
 from distroless_factory.lifecycle.hom_promotion import (
@@ -31,7 +31,7 @@ from distroless_factory.lifecycle.model import Environment, Operation, TerminalS
 
 from approval_runs import corroborate
 from oci import ClosureReader, publish
-from retention import RetentionLedger, assert_kept, tag_manifest, tag_record
+from retention import RetentionLedger, assert_kept, tag_manifest
 from storage import Journal, canonical, foundation_preflight
 
 DEV, HOM = Environment.DEV, Environment.HOM
@@ -99,11 +99,7 @@ class Endpoint:
         self.records = PromotionRecords(self.transport, config.environment)
         self.artifacts = tuple(release_artifacts)
         registry = registry_backend(self.drivers, self.session, config, self.artifacts).port
-        expiration = None
-        if config.environment is HOM:
-            expiration = lambda prefix: RetentionLedger(self.transport).load().expiration(prefix)
-        self.view = RecordsView(S3UnitStates(self.transport),
-                                S3TerminalReceipts(self.transport, hom_expiration=expiration), registry)
+        self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport), registry)
 
     def check_repositories(self, artifacts):
         checked = self.view.registry.check_destination(self.config.environment, artifacts)
@@ -296,17 +292,15 @@ def select_historical(snapshot, journal, independent, writer, reader, *, profile
         journal.append(independent, snapshot, 'retire', signal)
     if not profiles_active:
         return
-    scope = {'Bucket': reader.config.records.bucket, 'ExpectedBucketOwner': reader.config.account}
     for signal in snapshot.retired.values():
         for artifact, digests in signal['manifests'].items():
             repo = reader.config.registry.repository_prefix + artifact
             for member in digests:
                 tag_manifest(writer.ecr, reader.ecr, reader.config.account, repo, member, expire=True)
-        for key, expected in signal['records'].items():
-            tag_record(writer.s3, reader.s3, scope, reader.transport, key, expected)
 
 
-def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize):
+def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
+            execution=None, terminated=None):
     """KI-28 boundary for a future authorized dispatcher; no hosted entrypoint."""
     require(operation.environment is HOM and operation.action is OperationAction.RECOVER
             and operation.release == release.ref and operation.units == release.units,
@@ -318,22 +312,59 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
     foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
     journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account)
     write_ledger, read_ledger = RetentionLedger(writer.transport), RetentionLedger(reader.transport)
-    with journal.exclusive():
+    op = str(operation.op_id)
+    with journal.exclusive(recovery=op, execution=execution, terminated=terminated):
         require(authorize(operation, release) is True, 'HOM recovery authorization changed')
         foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
         snapshot = read_ledger.load()
-        require(snapshot.recovering.keys() == snapshot.recovered_ops, 'previous HOM recovery is unresolved')
-        snapshot.checked_stable(observe_stable(reader, artifacts))
+        pending = snapshot.pending()
+        require(not pending or pending == {op}, 'previous HOM recovery is unresolved')
+        require(op not in snapshot.aborted_ops,
+                'HOM recovery operation is already terminal')
         profiles_active = foundation.get('retention_profile') == 'D59-v1'
         record_failed(snapshot, write_ledger, read_ledger, reader.view, release.units)
+        observations = reader.view.observe(release, HOM)
+        if pending or op in snapshot.recovered_ops:
+            binding = snapshot.intents[op]
+            require(snapshot.recovering[op] == str(original_op) and binding.get('reason') == operation.reason
+                    and snapshot.reserved[str(original_op)].release == release_identity(release.ref)
+                    and set(binding['baseline']) == set(artifacts), 'retry differs from the bound recovery intent')
+            baseline = {name: decode_state(canonical(value)) for name, value in binding['baseline'].items()}
+            if op in snapshot.failed_recoveries:
+                require(all(state == baseline[state.artifact] and stable.digest == state.digest
+                            for obs in observations for state, stable in zip(obs.states, obs.stable, strict=True)),
+                        'failed HOM recovery requires reconciliation to the frozen destination')
+                write_ledger.append(read_ledger, snapshot, 'recovery_aborted', {'operation': op})
+                raise PromotionHold('failed HOM recovery resolved at the original destination')
+        else:
+            snapshot.checked_stable(observe_stable(reader, artifacts))
+            require(all(not obs.held for obs in observations), 'HOM recovery requires a reconciled destination')
+            baseline = {state.artifact: state for obs in observations for state in obs.states}
         recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active)
         reader.gates(release, root, operation.op_id)
-        require(all(reader.view.receipts.read(HOM, unit, operation.op_id) is None for unit in release.units),
-                'HOM recovery operation already has a receipt')
-        write_ledger.append(read_ledger, snapshot, 'recovery_intent',
-                            {'operation': str(operation.op_id), 'original': str(original_op)})
+        if op in snapshot.recovered_ops:
+            snapshot.checked_stable(observe_stable(reader, artifacts))
+            receipts = []
+            for obs in observations:
+                receipt = reader.view.receipts.read(HOM, obs.unit, operation.op_id)
+                require(receipt is not None and receipt.status is TerminalStatus.PROMOTED
+                        and receipt.release == release.ref and all(state.held
+                        and state.hold.operation == operation.op_id and state.hold.pending == release.ref
+                        and state.hold.cause.value == 'POST_RECOVERY' and state.hold.detail == operation.reason
+                        and state.current == release.ref and state.digest == release.image(state.artifact).digest
+                        for state in obs.states), 'completed recovery no longer matches the destination')
+                receipts.append(receipt)
+            select_historical(snapshot, write_ledger, read_ledger, writer, reader, profiles_active=profiles_active)
+            return tuple(receipts)
+        if not pending:
+            require(all(reader.view.receipts.read(HOM, unit, operation.op_id) is None for unit in release.units),
+                    'HOM recovery operation already has a receipt')
+            write_ledger.append(read_ledger, snapshot, 'recovery_intent',
+                                {'operation': op, 'original': str(original_op), 'reason': operation.reason,
+                                 'baseline': {name: json.loads(encode_state(state)) for name, state in baseline.items()}})
         try:
-            receipts = execute_hom_recovery(operation, release, writer=writer.view, reader=reader.view, clock=clock)
+            receipts = execute_hom_recovery(operation, release, writer=writer.view, reader=reader.view,
+                                            clock=clock, baseline=baseline)
             records = read_ledger.objects(historical_keys(reader, operation.op_id, receipts))
             write_ledger.append(read_ledger, snapshot, 'recovered',
                                 {'operation': str(operation.op_id), 'records': records})
@@ -350,7 +381,11 @@ def record_failed(snapshot, journal, independent, view, units):
             if receipt.status is TerminalStatus.FAILED:
                 identity = release_identity(receipt.release)
                 op = str(receipt.op_id)
-                if op not in snapshot.failed.get(identity, ()):
+                if receipt.op_id.action is OperationAction.RECOVER:
+                    if op not in snapshot.failed_recoveries:
+                        journal.append(independent, snapshot, 'failed_recovery', {'release': identity, 'operation': op})
+                    require(snapshot.failed_recoveries[op] == identity, 'FAILED recovery operation binds another release')
+                elif op not in snapshot.failed.get(identity, ()):
                     journal.append(independent, snapshot, 'failed', {'release': identity, 'operation': op})
 
 
@@ -420,7 +455,8 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                 require(decision.status is Eligibility.ELIGIBLE, 'HOM release is not eligible for a new plan')
             check_baseline(reader, release, op, baseline, previous is not None)
             operation_scope(dev, reader, operation, previous is not None)
-            require(not any(entry.status is TerminalStatus.FAILED and entry.release == release.ref
+            require(not any(entry.status is TerminalStatus.FAILED and entry.op_id.action is OperationAction.PROMOTE
+                            and entry.release == release.ref
                             for unit in release.units for entry in reader.view.receipts.history(HOM, unit)),
                     'HOM release has a FAILED veto')
             return {'result': 'PLANNED', 'plan_sha256': plan_sha, 'images': len(names)}
@@ -443,7 +479,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                 foundation_preflight(cfg, foundation, reader.s3, reader.ecr, all_names, clock.now())
                 snapshot = read_ledger.load()
                 record_failed(snapshot, write_ledger, read_ledger, reader.view, release.units)
-                require(snapshot.recovering.keys() == snapshot.recovered_ops, 'HOM recovery is unresolved')
+                require(not snapshot.pending(), 'HOM recovery is unresolved')
                 snapshot.admission(item)
                 bound = independent.plan(op)
                 require(bound in (None, plan), 'operation already binds different bytes')

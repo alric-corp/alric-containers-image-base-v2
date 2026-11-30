@@ -6,33 +6,17 @@ import json
 from distroless_factory.adapters.s3_receipts import _Call
 from distroless_factory.lifecycle.hom_promotion import require
 from distroless_factory.lifecycle.hom_retention import (
-    EXPIRATION_TAG, EXPIRE_PREFIXES, LEDGER_PREFIX, RECORD_DAYS, Retention,
+    EXPIRATION_TAG, EXPIRE_PREFIXES, LEDGER_PREFIX, Retention,
 )
 
 from storage import aws_code, canonical, optional
 
 KEEP_TAG = 'factory-hom-keep'
 EXPIRE_ECR = EXPIRATION_TAG + '-'
-S3_TAG = {'Key': EXPIRATION_TAG, 'Value': 'v1'}
 
 
 def binding(body, version):
     return [version, sha256(body).hexdigest()]
-
-
-def s3_rules():
-    rules = []
-    for prefix in EXPIRE_PREFIXES:
-        name = prefix.split('/')[2]
-        rules.extend((
-            {'ID': f'hom-retire-{name}', 'Status': 'Enabled',
-             'Filter': {'And': {'Prefix': prefix, 'Tags': [S3_TAG]}},
-             'Expiration': {'Days': RECORD_DAYS},
-             'NoncurrentVersionExpiration': {'NoncurrentDays': RECORD_DAYS}},
-            {'ID': f'hom-retire-markers-{name}', 'Status': 'Enabled', 'Filter': {'Prefix': prefix},
-             'Expiration': {'ExpiredObjectDeleteMarker': True}},
-        ))
-    return rules
 
 
 def ecr_rules():
@@ -140,9 +124,13 @@ def tag_manifest(writer, reader, account, repo, digest, *, expire):
     require(image['registryId'] == account and image['repositoryName'] == repo
             and image['imageId']['imageDigest'] == digest
             and 'sha256:' + sha256(data.encode()).hexdigest() == digest, 'ECR retirement digest differs')
+    embedded = json.loads(data).get('mediaType')
+    media = image.get('imageManifestMediaType', embedded)
+    require(media in ('application/vnd.oci.image.index.v1+json', 'application/vnd.oci.image.manifest.v1+json')
+            and embedded in (None, media), 'ECR manifest media type is absent or inconsistent')
     try:
         writer.put_image(registryId=account, repositoryName=repo, imageDigest=digest, imageTag=tag,
-                         imageManifest=data, imageManifestMediaType=json.loads(data)['mediaType'])
+                         imageManifest=data, imageManifestMediaType=media)
     except Exception as exc:
         if aws_code(exc) not in ('ImageAlreadyExistsException', 'ImageTagAlreadyExistsException'):
             raise
@@ -151,27 +139,3 @@ def tag_manifest(writer, reader, account, repo, digest, *, expire):
         if expire and observed is None and _image(reader, account, repo, {'imageDigest': digest}) is None:
             return
         raise RuntimeError('ECR retention tag was not independently confirmed')
-
-
-def tag_record(writer, reader, scope, transport, key, expected):
-    require(key.startswith(EXPIRE_PREFIXES), 'HOM lifecycle cannot tag this namespace')
-    version, digest = expected
-    versions = _Call('tag_record', transport).enumerate(key)
-    original = [item for item in versions if not item.is_delete_marker]
-    require(all(item.key == key and item.version_id != 'null' for item in versions)
-            and len(versions) <= 2 and len(original) <= 1
-            and sum(item.is_delete_marker for item in versions) <= 1
-            and all(item.version_id == version for item in original), 'S3 authorized history has an unexpected version')
-    if not original or len(versions) != 1:
-        return  # already expiring under this permanently fenced, version-bound signal
-    params = dict(scope, Key=key, VersionId=version)
-    before = reader.get_object_tagging(**params)
-    require(before['VersionId'] == version and before['TagSet'] in ([], [S3_TAG]), 'unexpected S3 historical tags')
-    if before['TagSet']:
-        return
-    require(binding(transport.get_version(key, version), version) == [version, digest],
-            'retirement version contents do not match the signal')
-    writer.put_object_tagging(**params, Tagging={'TagSet': [S3_TAG]})
-    after = reader.get_object_tagging(**params)
-    if after.get('VersionId') != version or after.get('TagSet') != [S3_TAG]:
-        raise RuntimeError('S3 retirement tag was not independently confirmed')
