@@ -460,7 +460,7 @@ class ComposedPromotionTests(unittest.TestCase):
             self.runtime.run('verify', expected_sha=sha, **self.opts)
 
 
-    def promote_series(self, total=4):
+    def promote_series(self, total=4, *, units=None, first=410):
         from dataclasses import replace
         from distroless_factory.adapters.release_codec import decode_release
         from distroless_factory.lifecycle.identity import OperationId
@@ -469,15 +469,16 @@ class ComposedPromotionTests(unittest.TestCase):
         runtime = self.runtime
         options = dict(self.opts)
         results = []
-        for run in range(410, 410 + total):
+        for run in range(first, first + total):
             index = self.origin.seed(run)
-            candidate = release(run=run, units=(GO,))
+            candidate = release(run=run, units=(GO,) if units is None else units)
             candidate = replace(candidate, images=tuple(replace(image, digest=index) for image in candidate.images))
             self.world.publish(candidate, environments=(DEV, HOM))
             source, target = self.endpoints
-            source.records.create_release(candidate, {'source_run':str(run), 'source_attempt':'1',
-                                                      'build_evidence':'build', 'scan_evidence':'scan',
-                                                      'signature':'sign'})
+            signatures = ({'signature': 'sign'} if len(candidate.units) == 1 else
+                          {'signatures': {str(unit): 'sign' for unit in candidate.units}})
+            source.records.create_release(candidate, {'source_run': str(run), 'source_attempt': '1',
+                                                      'build_evidence': 'build', 'scan_evidence': 'scan', **signatures})
             approver = 'test-policy'
             approval = self.world.approvals[candidate.ref, HOM]
             target.records.create_approval(approval, approver)
@@ -532,6 +533,72 @@ class ComposedPromotionTests(unittest.TestCase):
             self.assertEqual(writer.view.registry.read_stable(HOM, image.artifact).digest, image.digest)
             self.assertEqual(writer.view.states.read(HOM, image.artifact).hold.cause.value, 'POST_RECOVERY')
 
+
+    def test_recovery_and_replay_retire_only_whole_releases_in_the_granted_unit(self):
+        from distroless_factory.lifecycle.identity import OperationId
+        from distroless_factory.lifecycle.model import Operation
+        from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger
+        from tests.unit.lifecycle.usecase_fakes import GO, PY
+
+        target = self.endpoints[1]
+        prefix = target.config.registry.repository_prefix
+        self.destination.aliases = {prefix + name for unit in (GO, PY) for name in unit.unit.members}
+        self.opts['foundation']['retention_profile'] = 'D59-v1'
+        # Supply the states the selector must resume: completed releases with outstanding
+        # retirement decisions, plus immutable retirement decisions awaiting ECR marking.
+        with patch.object(self.runtime, 'select_historical'):
+            both = self.promote_series(2, units=(GO, PY))
+            py = self.promote_series(5, first=412, units=(PY,))
+            go = self.promote_series(5, first=417, units=(GO,))
+        store = RetentionLedger(target.transport)
+        snapshot = store.load()
+        for series in (both, py, go):
+            store.append(store, snapshot, 'retire', snapshot.signal(str(series[0][1])))
+        pending = {str(series[1][1]) for series in (both, py, go)}
+        self.assertEqual(set(snapshot.candidates()), pending)
+
+        def marks():
+            return {(repo, digest) for repo, tags in self.destination.tags.items()
+                    for tag, digest in tags.items() if tag.startswith(EXPIRE_ECR)}
+
+        def selected(signals):
+            return {(prefix + name, digest) for signal in signals for name, members in signal['manifests'].items()
+                    for digest in members}
+
+        allowed = [snapshot.retired[self.runtime.release_identity(go[0][0].ref)], snapshot.signal(str(go[1][1]))]
+        self.assertTrue(all(selected([signal]) for signal in allowed))
+        self.assertFalse(marks())
+        release, original = go[-2]
+        operation = Operation(OperationId.parse('op-recover-r875-a1'), HOM, release.ref, release.units, 'GO only')
+        with tempfile.TemporaryDirectory() as folder:
+            def recover(stage):
+                return self.runtime.recover(writer=target, reader=target, operation=operation, release=release,
+                                            original_op=original, clock=self.opts['clock'],
+                                            foundation=self.opts['foundation'], root=Path(folder) / stage,
+                                            authorize=lambda *_: True, execution='r875-a1')
+
+            for stage in ('first', 'replay'):
+                with self.subTest(stage=stage):
+                    recover(stage)
+                    self.assertEqual(set(store.load().candidates()), pending - {str(go[1][1])})
+                    self.assertEqual(marks(), selected(allowed))
+
+            # Protection observations remain global, including the out-of-window unit.
+            foreign = py[-1][0].images[0]
+            with patch.dict(self.world.stable, {(HOM, foreign.artifact): None}):
+                with self.assertRaisesRegex(PromotionHold, 'reconcile current state'):
+                    recover('foreign-stable')
+            tags = self.destination.tags[prefix + foreign.artifact]
+            with patch.dict(tags):
+                del tags[KEEP_TAG + '-' + foreign.digest[7:]]
+                with self.assertRaisesRegex(PromotionHold, 'missing or contradictory mark'):
+                    recover('foreign-keep')
+            self.assertEqual(marks(), selected(allowed))
+
+        self.promote_series(1, first=422, units=(PY,))
+        after = store.load()
+        self.assertFalse(after.candidates())
+        self.assertEqual(marks(), selected(after.retired.values()))
 
     def interrupted_recovery(self, directory, point):
         from distroless_factory.lifecycle.identity import OperationId

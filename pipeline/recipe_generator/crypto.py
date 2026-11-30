@@ -90,14 +90,19 @@ def signature_creation_times(signature_path: Path, env: dict[str, str]) -> list[
 def verify_manifest_signature(
     *,
     trust: TrustPolicy,
-    pins_text: str,
+    pins_text: str | None,
     manifest_bytes: bytes,
     signature_bytes: bytes,
+    latest: bool = False,
 ) -> SignatureVerification:
     """Run the trusted verify-release.sh over the candidate manifest, signature and generated PINS.
 
     Returns the verified signer, or raises RecipeGenerationError: HOLD when the verifier cannot run,
     REFUSED (INVALID_SIGNATURE) when it rejects; the detail names the verifier's own failure code.
+
+    ``latest`` runs the verifier's own --latest mode, without PINS: the signer may be any pinned primary
+    and is discovered only after GnuPG validates the signature against that closed key set (the producer
+    of #255 uses it before it writes the PINS; the same chain is then verified again in the pinned mode).
     """
     missing = missing_verifier_tools()
     if missing:
@@ -122,7 +127,10 @@ def verify_manifest_signature(
         (keys_dir / "PINNED").write_bytes(trust.pinned_file.content)
         for anchor in trust.pinned_keys:
             (keys_dir / anchor.filename).write_bytes(anchor.armored_public_key)
-        (release_dir / "PINS").write_text(pins_text, encoding="utf-8")
+        if latest != (pins_text is None):
+            raise ValueError("pins_text is required in the pinned mode and absent in the latest mode")
+        if pins_text is not None:
+            (release_dir / "PINS").write_text(pins_text, encoding="utf-8")
         (release_dir / "SHASUMS256.txt").write_bytes(manifest_bytes)
         (release_dir / "SHASUMS256.txt.sig").write_bytes(signature_bytes)
         script = work / "verify-release.sh"
@@ -145,7 +153,8 @@ def verify_manifest_signature(
             )
         try:
             proc = subprocess.run(
-                [shutil.which("bash") or "bash", str(script), str(release_dir), str(keys_dir)],
+                [shutil.which("bash") or "bash", str(script), str(release_dir), str(keys_dir)]
+                + (["--latest"] if latest else []),
                 cwd=work,
                 env=env,
                 capture_output=True,
