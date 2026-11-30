@@ -896,6 +896,176 @@ def dedup_key(unit, basis, window):
     return facts.fingerprint({'unit': unit, 'version': facts.fingerprint(basis), 'window': window})
 
 
+def _second_source_basis(basis, second):
+    return {**basis, 'second_source': facts.fingerprint({
+        'wolfi': [(item['package'], item['arch'], item['available']) for item in second['wolfi']['changed']],
+        'wolfi_count': second['wolfi']['changed_count'],
+        'upstream': [(item['package'], item['available']) for item in second['upstream'] if item['newer']]})}
+
+
+def _require_selection(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _selected_row(row, window, baselines, at, now):
+    """Reconstruct the eligible row's reasons, version, action and keys from its evidence."""
+    unit, current, previous = row['unit'], row['basis'], row['baseline']['basis']
+    for basis in (current, previous):
+        _require_selection(set(basis) == set(BASIS) and all(baseline_evidence.HEX64.fullmatch(v) for v in basis.values()),
+                           'incomplete basis of an eligible unit')
+    if row['baseline'].get('source') == 'EVIDENCE':
+        entry = baselines['units'][unit]
+        limit = baselines['effective_max_age_days']
+        _require_selection(entry['state'] == 'USED' and row['baseline']['release'] == entry['release'] and baselines['state'] == 'OK'
+                           and type(limit) is int and 0 < limit <= DEFAULT_MAX_BASELINE_AGE_DAYS
+                           and 0 <= int((now - adapter._epoch(row['waiting_since'])) // DAY_SECONDS) <= limit,
+                           'baseline evidence has expired or disagrees with the selected release')
+    reasons = [f'{name.upper()}_CHANGED' for name in BASIS if current[name] != previous[name]]
+    key_basis, pins = current, []
+    second = row['necessity']
+    if reasons:
+        _require_selection(second['state'] == 'NOT_CONSULTED', 'unexpected second source for a changed basis')
+    else:
+        wolfi, upstream = second['wolfi'], second['upstream']
+        reads = wolfi['reads']
+        _require_selection([r['arch'] for r in reads] == list(necessity.ARCHES), 'incomplete Wolfi source readings')
+        for reading in reads:
+            read_at = adapter._epoch(reading['read_at'])
+            newest = adapter._epoch(reading['newest_package_built_at'])
+            _require_selection(reading['signature'] == 'VERIFIED' and reading['source'] == necessity.WOLFI_INDEX_URL.format(arch=reading['arch'])
+                               and at <= read_at <= now and -DAY_SECONDS <= now - newest <= necessity.INDEX_MAX_AGE_DAYS * DAY_SECONDS,
+                               'Wolfi reading is stale or unverified')
+        count = wolfi['changed_count']
+        _require_selection(type(count) is int and 0 <= count <= wolfi['checked_packages']
+                           and len(wolfi['changed']) == min(count, necessity.CHANGES_LISTED), 'inconsistent Wolfi change count')
+        for change in wolfi['changed']:
+            _require_selection(change['arch'] in necessity.ARCHES and necessity.compare_versions(change['available'], change['baseline']) > 0,
+                               'Wolfi change is not newer than the baseline')
+        _require_selection(isinstance(upstream, list) and [i['package'] for i in upstream] == row['route']['packages'],
+                           'upstream packages differ from the declared route')
+        for item in upstream:
+            _require_selection(item['pinned'] == row['route']['evidence']['pinned_versions'][item['package']],
+                               'upstream observation differs from the pinned route version')
+            newer = necessity.compare_versions(item['available'], item['pinned']) > 0
+            _require_selection(item['newer'] is newer, 'upstream versions disagree with their comparison')
+            if newer:
+                pins.append({field: item[field] for field in ('package', 'pinned', 'available')})
+        reasons = (['WOLFI_CHANGED'] if count else []) + (['UPSTREAM_CHANGED'] if pins else [])
+        _require_selection(second['reasons'] == reasons and wolfi['reasons'] == (['WOLFI_CHANGED'] if count else []),
+                           'second source reasons disagree with the packages')
+        key_basis = _second_source_basis(current, second)
+    _require_selection(reasons and row['reasons'] == reasons and row['code'] == 'ELIGIBLE'
+                       and row['version'] == facts.fingerprint(key_basis), 'eligible reasons or version disagree with the basis')
+    pin = {'unit': unit, 'key': pin_update_key(unit, pins), 'pins': pins} if pins else None
+    expected_pin = None if pin is None else {'dedup_key': pin['key'], 'packages': pins}
+    _require_selection(row['pin_update'] == expected_pin, 'pin request disagrees with the vendor evidence')
+    if reasons == ['UPSTREAM_CHANGED']:
+        _require_selection(row['action'] == 'PIN_UPDATE_REQUEST' and row['dedup_key'] == pin['key'] and row['window'] is None,
+                           'pin-only request has an inconsistent action or key')
+        return None, pin
+    key = dedup_key(unit, key_basis, window)
+    _require_selection(row['action'] == 'CYCLE' and row['dedup_key'] == key and row['window'] == window,
+                       'cycle action, key or window disagrees with the evidence')
+    return {'action': 'CYCLE', 'unit': unit, 'key': key, 'window': window}, pin
+
+
+def _selection_context(record, sha, run_id, attempt, now):
+    from distroless_factory.catalog.units import canonical_units
+
+    evaluation, params = record['evaluation'], record['parameters']
+    _require_selection(record['record'] == RECORD and type(record['schema_version']) is int and record['schema_version'] == SCHEMA
+                       and record['repository'] == REPOSITORY and record['mode'] == MODE, 'unexpected schedule decision')
+    _require_selection(SHA.fullmatch(sha) and type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0
+                       and (evaluation['sha'], evaluation['run_id'], evaluation['attempt']) == (sha, str(run_id), str(attempt)),
+                       'decision identity differs from the expected SHA, run or attempt')
+    at = adapter._epoch(evaluation['evaluated_at'])
+    _require_selection(at is not None and type(now) in (int, float) and 0 <= now - at < SCHEDULE_INTERVAL_MINUTES * 60,
+                       'decision is stale or dated in the future')
+    seconds = SCHEDULE_AUTHORIZED['window_hours'] * 3600
+    window = window_of(at, seconds)[0]
+    _require_selection(evaluation['window'] == {'id': window, 'seconds': seconds} and window_of(now, seconds)[0] == window
+                       and params['window_seconds'] == seconds, 'evaluation is outside its declared window')
+    trigger = record['trigger']
+    event, cron = trigger['event'], trigger['cron']
+    _require_selection((event == SCHEDULE_EVENT and cron in SCHEDULE_CRONS) or (event == 'workflow_dispatch' and cron is None),
+                       'unknown decision trigger')
+    _require_selection(trigger == trigger_of({'event': event, 'cron': cron}, at), 'decision trigger differs from its evaluation')
+    gates = record['gates']
+    _require_selection(all(gates[g]['state'] == 'OK' and gates[g]['code'] is None for g in ('develop', 'ci')) and gates['develop']['head'] == sha
+                       and type(gates['ci']['run']) is int and gates['ci']['run'] > 0 and record['schedule']['state'] == 'OK'
+                       and set(gates) == {'develop', 'ci', 'active_runs'}, 'schedule gates did not pass')
+    _require_selection(record['writes']['performed'] is False and type(record['writes']['dispatches']) is int
+                       and record['writes']['dispatches'] == 0, 'evaluation declared writes')
+    rows = record['units']
+    names = [row['unit'] for row in rows]
+    known = {unit.runtime for unit in canonical_units()}
+    _require_selection(isinstance(rows, list) and names and len(set(names)) == len(names) and set(names) <= known and
+                       (event != SCHEDULE_EVENT or set(names) == known), 'invalid catalog selection')
+    return window, at
+
+
+def _selection_budget(record):
+    params = record['parameters']
+    budget = record['budget']
+    for section, field, param, limit in (
+            ('units', 'requested', 'max_units', SCHEDULE_AUTHORIZED['max_units']),
+            ('requests', 'made', 'max_requests', SCHEDULE_AUTHORIZED['max_requests']),
+            ('cycle_runs_per_day', 'count', 'max_cycle_runs_per_day', SCHEDULE_AUTHORIZED['max_cycle_runs_per_day']),
+            ('active_units', 'selected', 'max_active_units', retry.DEFAULT_LIMITS.max_active_units)):
+        amount, bound = budget[section][field], budget[section]['limit']
+        _require_selection(type(amount) is int and type(bound) is int and type(params[param]) is int
+                           and 0 < bound == params[param] <= limit and 0 <= amount <= bound, 'decision exceeds its ' + section + ' budget')
+    _require_selection(budget['units']['requested'] == len(record['units']) and budget['cycle_runs_per_day']['count'] < budget['cycle_runs_per_day']['limit'],
+                       'unit count differs or daily cycle budget is exhausted')
+    return budget['active_units']['selected']
+
+
+def _scheduled_actions(record, sha, run_id, attempt, now):
+    """Validate an exact-attempt decision. Its caller establishes workflow and artifact origin independently."""
+    try:
+        window, at = _selection_context(record, sha, run_id, attempt, now)
+        selected = _selection_budget(record)
+        rows, verdict = record['units'], record['verdict']
+        _require_selection(record['structural_table']['state'] == 'OK' and all(row['decision'] in DECISIONS for row in rows),
+                           'invalid structural table or decision row')
+        pairs = {(item['unit'], item['code']) for item in record['structural_table']['pairs']}
+        rebuilt = Evaluation._verdict(rows, [], pairs)
+        fields = ('decision', 'counts', 'holds', 'structural', 'indeterminate', 'eligible', 'eligible_not_actionable',
+                  'deferred', 'pin_updates', 'pin_updates_not_actionable')
+        _require_selection(verdict['decision'] != 'HOLD' and all(verdict[k] == rebuilt[k] for k in fields),
+                           'verdict is HOLD or differs from its unit decisions')
+        cycles, requests = [], []
+        for row in rows:
+            if row['decision'] == 'ELIGIBLE':
+                cycle, pin = _selected_row(row, window, record['baselines'], at, now)
+                if cycle is not None:
+                    cycles.append(cycle)
+                if pin is not None:
+                    requests.append(pin)
+        active = record['gates']['active_runs']
+        _require_selection(len(cycles) == selected and
+                           ((active['state'], active['code']) == ('OK', None) or (active['state'] == 'DEFERRED' and not cycles)), 'cycle selection disagrees with the destination or slot budget')
+        return cycles, requests
+    except (KeyError, TypeError, AttributeError, OverflowError, IndexError, necessity.Unread) as error:
+        raise ValueError('malformed schedule decision') from error
+
+
+def scheduled_selection(record, *, sha, run_id, attempt, now):
+    """One cycle, else the first pin-only request, else None. All pin requests remain separately available."""
+    cycles, pins = _scheduled_actions(record, sha, run_id, attempt, now)
+    if cycles:
+        return cycles[0]
+    if pins:
+        return {'action': 'PIN_UPDATE_REQUEST', **pins[0], 'window': None}
+    return None
+
+
+def scheduled_pin_requests(record, *, sha, run_id, attempt, now):
+    """All vendor pin requests of the validated decision, including those accompanying a cycle."""
+    return _scheduled_actions(record, sha, run_id, attempt, now)[1]
+
+
 # ---- the contents of a commit, by GET -------------------------------------------------------------
 
 class ContentsAt:
@@ -1620,10 +1790,7 @@ class Evaluation:
                            does_not_prove=list(DOES_NOT_PROVE) + (list(baseline_evidence.DOES_NOT_PROVE) if state[0] == 'EVIDENCE' else []))
                 return row
             changed = second['reasons']
-            key_basis = {**current, 'second_source': facts.fingerprint({
-                'wolfi': [(item['package'], item['arch'], item['available']) for item in second['wolfi']['changed']],
-                'wolfi_count': second['wolfi']['changed_count'],
-                'upstream': [(item['package'], item['available']) for item in second['upstream'] if item['newer']]})}
+            key_basis = _second_source_basis(current, second)
         else:
             row['necessity'] = {'state': 'NOT_CONSULTED', 'reason': 'the basis of the unit already changed'}
         version = facts.fingerprint(key_basis)

@@ -4875,6 +4875,67 @@ def grown_catalog(count, table=True, policy=True):
             yield units, make_ask(tuple((unit, (unit, unit + '-dev')) for unit in units)), (read, schedule.facts._lister(ROOT))
 
 
+class ScheduledSelectionTests(unittest.TestCase):
+    expected = {'sha': HEAD, 'run_id': int(RUN), 'attempt': 1, 'now': NOW + 10}
+    limits = {'max_active_units': 1, 'max_requests': 400}
+
+    def route_record(self, *, wolfi=False):
+        sim = SecondSourceTests().route_sim('dotnet10')
+        source = Source(newer={'xz': '5.8.5-r0'} if wolfi else {}, dotnet='10.0.16')
+        return evaluate(sim, ('dotnet10',), params=self.limits, source=source)
+
+    def test_cycle_and_pin_use_separate_reconstructed_keys(self):
+        for wolfi in (False, True):
+            with self.subTest(wolfi=wolfi):
+                record = self.route_record(wolfi=wolfi)
+                row = record['units'][0]
+                pin = {'unit': row['unit'], 'key': row['pin_update']['dedup_key'], 'pins': row['pin_update']['packages']}
+                selected = schedule.scheduled_selection(record, **self.expected)
+                self.assertEqual(schedule.scheduled_pin_requests(record, **self.expected), [pin])
+                if wolfi:
+                    self.assertEqual(selected, {'action': 'CYCLE', 'unit': row['unit'], 'key': row['dedup_key'], 'window': row['window']})
+                    self.assertNotEqual(selected['key'], pin['key'])
+                else:
+                    self.assertEqual(selected, {'action': 'PIN_UPDATE_REQUEST', 'window': None, **pin})
+
+    def test_a_pin_for_another_unit_is_kept_and_a_quiet_verdict_has_no_action(self):
+        record = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
+                          source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        self.assertEqual(schedule.scheduled_selection(record, **self.expected)['unit'], 'python3-13')
+        self.assertEqual([p['unit'] for p in schedule.scheduled_pin_requests(record, **self.expected)], ['nodejs22'])
+        record = evaluate(Sim(), ('python3-13',), params=self.limits)
+        self.assertIsNone(schedule.scheduled_selection(record, **self.expected))
+        self.assertEqual(schedule.scheduled_pin_requests(record, **self.expected), [])
+
+    def test_both_consumers_refuse_another_attempt_stale_identity_or_inconsistent_evidence(self):
+        original = self.route_record(wolfi=True)
+        changes = [
+            (('evaluation', 'sha'), OLD), (('evaluation', 'run_id'), str(int(RUN) + 1)), (('evaluation', 'attempt'), '2'),
+            (('evaluation', 'window', 'id'), stamp(NOW)), (('trigger', 'cron'), schedule.SCHEDULE_CRONS[0]),
+            (('repository',), 'elsewhere'), (('verdict', 'decision'), 'HOLD'), (('verdict', 'eligible'), []),
+            (('verdict', 'pin_updates'), []), (('gates', 'ci', 'state'), 'HOLD'), (('gates', 'develop', 'head'), NEW),
+            (('budget', 'requests', 'made'), 401), (('budget', 'active_units', 'selected'), 2), (('writes', 'performed'), True),
+            (('units', 0, 'unit'), 'uncatalogued'), (('units', 0, 'code'), 'NO_CHANGE'),
+            (('units', 0, 'basis', 'components'), 'x'), (('units', 0, 'dedup_key'), 'a' * 64),
+            (('units', 0, 'version'), 'b' * 64), (('units', 0, 'window'), stamp(NOW)),
+            (('units', 0, 'pin_update', 'packages', 0, 'available'), '10.0.999'),
+            (('units', 0, 'necessity', 'upstream', 0, 'newer'), False),
+            (('units', 0, 'necessity', 'wolfi', 'reads', 0, 'signature'), 'UNVERIFIED'),
+            (('units', 0, 'necessity', 'wolfi', 'reads', 1, 'newest_package_built_at'), stamp(NOW - 8 * 86400)),
+        ]
+        for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
+            for path, value in changes:
+                with self.subTest(consumer=consumer.__name__, path=path), self.assertRaises(ValueError):
+                    item = record = copy.deepcopy(original)
+                    for part in path[:-1]:
+                        item = item[part]
+                    item[path[-1]] = value
+                    consumer(record, **self.expected)
+            for now in (NOW - 1, NOW + schedule.SCHEDULE_INTERVAL_MINUTES * 60, NOW + 86400):
+                with self.subTest(now=now), self.assertRaises(ValueError):
+                    consumer(original, **dict(self.expected, now=now))
+
+
 class CatalogGrowthTests(unittest.TestCase):
     """The catalog grows (D60 section 4: twelve units per evaluation, and a new family later): a new unit must not break the suite,
     and what it needs (a pair of the structural table, a row of the policy, a recipe) is told here once, by name."""
