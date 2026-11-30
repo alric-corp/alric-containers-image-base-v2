@@ -3,7 +3,10 @@
 Usage:
     python3 -I -B infra/tools/verify_plan.py --root {bootstrap,bootstrap-hom,dev,hom} --plan-json <file>
 
-The file is the output of ``terraform show -json <plan>``. The expected addresses,
+    python3 -I -B infra/tools/verify_plan.py --root bootstrap-hom --saved-plan <file> --expected-sha256 <digest>
+
+The optional binary interface runs from the initialized bootstrap-hom root and verifies the
+initial plan against its embedded previous state. The JSON file is the output of ``terraform show -json <plan>``. The expected addresses,
 bucket policy fixtures and ECR lifecycle policies are read relative to this file; the
 root outputs of the contract are listed below (CL-10 section 3.4). Standard
 library only: no network, no AWS and no credential is ever touched. One JSON document
@@ -11,6 +14,7 @@ is printed; the exit status is 0 only when every check passes, and 1 otherwise,
 including an unreadable plan, a duplicated JSON key or an invalid command line.
 """
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -480,6 +484,10 @@ def _no_kms_check(changes):
 
 def verify(root, plan, plan_json='<memory>'):
     """Return the CL-10 section 6.9 report of one parsed plan."""
+    return _verify(root, plan, plan_json)
+
+
+def _verify(root, plan, plan_json, previous_bootstrap_outputs=None):
     report = Report(root, plan_json)
     if root not in ROOTS:
         report.add('root', False, f'unknown root {root!r}; expected one of {list(ROOTS)}')
@@ -502,8 +510,9 @@ def verify(root, plan, plan_json='<memory>'):
         prior = prior_managed(plan)
         changes = _changes(plan)
         outputs = _output_changes(plan)
-        held_outputs = prior_outputs(plan)
         held_values = prior_output_values(plan)
+        held_outputs = (list(previous_bootstrap_outputs) if previous_bootstrap_outputs is not None
+                        else prior_outputs(plan))
         created = _created_image_base(changes)
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
         report.add('plan_structure', False, f'{type(error).__name__}: {error}')
@@ -553,15 +562,39 @@ def verify(root, plan, plan_json='<memory>'):
     return report.document()
 
 
+def _saved_bootstrap(path, digest):
+    # -I deliberately omits this directory from sys.path. Load the sibling from the reviewed export.
+    try:
+        spec = importlib.util.spec_from_file_location('verify_saved_bootstrap', INFRA / 'tools/verify_saved_bootstrap.py')
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+    except (OSError, ImportError, SyntaxError) as error:
+        raise VerificationError('saved-plan helper missing or unreadable in reviewed export') from error
+    try:
+        return helper.verify(path, digest, INFRA, loads, _json_equal, _verify)
+    except helper.SavedPlanError as error:
+        raise VerificationError(str(error)) from None
+
+
 def main(argv=None):
     root, plan_json = None, None
     try:
         parser = _Parser(description='Check a saved Terraform plan against CL-10 section 6.9.')
         parser.add_argument('--root', required=True, choices=ROOTS)
-        parser.add_argument('--plan-json', required=True)
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument('--plan-json')
+        source.add_argument('--saved-plan')
+        parser.add_argument('--expected-sha256')
         arguments = parser.parse_args(argv)
         root, plan_json = arguments.root, arguments.plan_json
-        document = verify(root, load(plan_json), plan_json)
+        if arguments.saved_plan is not None:
+            if root != 'bootstrap-hom':
+                raise VerificationError('saved-plan evidence is limited to bootstrap-hom')
+            document = _saved_bootstrap(arguments.saved_plan, arguments.expected_sha256)
+        else:
+            if arguments.expected_sha256 is not None:
+                raise VerificationError('--expected-sha256 requires --saved-plan')
+            document = verify(root, load(plan_json), plan_json)
     except (VerificationError, OSError, UnicodeDecodeError) as error:
         document = {'root': root, 'plan_json': plan_json, 'result': 'FAIL',
                     'checks': [{'check': 'read_input', 'result': 'FAIL',
