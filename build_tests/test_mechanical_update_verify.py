@@ -71,7 +71,7 @@ class FakeRepo:
         self.head_sha, self.base_sha = HEAD, BASE
         self.develop = BASE
         self.pr = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop', 'head_repo_id': 7,
-                   'base_repo_id': 7, 'author_id': AUTHOR, 'commits': 1}
+                   'base_repo_id': 7, 'author_id': AUTHOR, 'commits': 1, 'head_ref': f'mechanical/{unit}-{NEW}'}
         self.checks = [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}]
         self.pull_reads, self.moves = 0, {}
         self.calls = []
@@ -255,6 +255,11 @@ class VerifyTests(unittest.TestCase):
                 repo = FakeRepo()
                 repo.commit_details = [{**good, **change}]
                 self.hold(repo, code)
+
+    def test_a_pr_from_another_branch_than_the_openers_is_a_hold(self):
+        repo = FakeRepo()
+        repo.pr['head_ref'] = 'feature/hand-made'
+        self.hold(repo, 'HEAD_REF_NOT_THE_OPENER')
 
     def test_the_commits_are_read_before_the_closing_reread_of_the_pr(self):
         """P3: details read after the last re-read were not tied to the head the verification started from."""
@@ -553,13 +558,13 @@ class ReadApiTests(unittest.TestCase):
 
     def test_the_pull_request_is_mapped_from_the_api_fields_that_decide(self):
         data = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base': {'ref': 'develop', 'sha': BASE, 'repo': {'id': 7}},
-                'head': {'sha': HEAD, 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
+                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
         api, runner = self.api(data)
         self.assertEqual(api.pull_details(301), {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
-                                                 'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7,
+                                                 'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7, 'head_ref': 'mechanical/u-1.0.0',
                                                  'author_id': 4242, 'changed_files': 7, 'commits': 2})
         self.assertEqual(runner.calls[0][0][5:7], ['GET', 'repos/owner/repo/pulls/301'])
-        data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'repo': None}, None
+        data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'ref': 'x', 'repo': None}, None
         api, _ = self.api(data)
         got = api.pull_details(301)
         self.assertEqual((got['draft'], got['head_repo_id'], got['author_id']), (True, None, None))

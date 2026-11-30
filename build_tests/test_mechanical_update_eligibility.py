@@ -116,7 +116,7 @@ def update(unit='nodejs24', old=OLD, new=NEW):
         contract_files[path] = None if path.endswith('.sig') else hashlib.sha256(data).hexdigest()
     return {
         'pr': {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
-               'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7,
+               'head_sha': HEAD, 'base_sha': BASE, 'develop_sha': BASE, 'head_repo_id': 7, 'base_repo_id': 7, 'head_ref': f'mechanical/{unit}-{new}',
                'author_id': AUTHOR, 'changed_files': 4, 'commits': 1},
         'files': [entry(f'pipeline/melange/image-base-nodejs-{major}.yaml', recipe(old, major), recipe_after)]
                  + [release_entry(path, data) for path, data in release.items()],
@@ -513,6 +513,19 @@ class HoldTests(unittest.TestCase):
                 ('extra key', lambda c: c.update(extra=1), 'FACTS_INVALID')):
             with self.subTest(case=label):
                 self.case(lambda f, ch=change: ch(f['commit_details'][0]), code)
+
+    def test_only_the_branch_the_opener_creates_is_judged(self):
+        """Decision 7270493726: a PR from any other head is not the opener's work."""
+        for ref in ('feature/x', 'mechanical/nodejs24-1.2.5', 'mechanical/nodejs22-1.2.4', 'mechanical/nodejs24-1.2.4/x', 'mechanical/nodejs24-1.2.4 ',
+                    'Mechanical/nodejs24-1.2.4', 'develop', '', None, 7, 'refs/heads/mechanical/nodejs24-1.2.4'):
+            with self.subTest(ref=ref):
+                self.case(lambda f, r=ref: f['pr'].update(head_ref=r), 'HEAD_REF_NOT_THE_OPENER')
+        facts = update()
+        self.assertEqual(facts['pr']['head_ref'], 'mechanical/nodejs24-1.2.4')
+        self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
+        facts = update('nodejs22')
+        self.assertEqual(facts['pr']['head_ref'], 'mechanical/nodejs22-1.2.4')
+        self.assertEqual(decide(facts)['decision'], 'ELIGIBLE')
 
     def test_the_last_commit_read_is_the_head_of_the_pr(self):
         """P3: commit details read for another head do not describe this PR."""
