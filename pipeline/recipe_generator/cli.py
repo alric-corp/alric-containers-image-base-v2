@@ -10,6 +10,7 @@ CALLER_ASSERTED), never authority to emit a mechanical PR by themselves.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -22,6 +23,7 @@ if not __package__:
 
 from .models import (
     GENERATOR_VERSION,
+    AcquisitionRecord,
     TRUST_BINDING,
     CanonicalReleaseDefinition,
     GenerationResult,
@@ -34,6 +36,20 @@ from .renderer import evaluate_release
 from .resolver import load_trust_policy, resolve_node_release_from_evidence
 
 CONTRACT_NAME = "factory-recipe-generator-d19-v3"
+
+
+def _read_acquisitions(path: str | None) -> tuple[AcquisitionRecord, ...]:
+    """The producer's acquisition records; each is checked again by the renderer (step 10) against the
+    verified digests and the URL policy of the trust commit. Absent: none (ACQUISITION_PATH NOT_OBSERVED)."""
+    if path is None:
+        return ()
+    try:
+        data = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError) as exc:
+        raise RecipeGenerationError("MALFORMED_INPUT", f"--acquisitions: cannot read a JSON list: {exc}") from exc
+    if not isinstance(data, list):
+        raise RecipeGenerationError("MALFORMED_INPUT", "--acquisitions: the file must hold a JSON list")
+    return tuple(AcquisitionRecord.from_dict(item, f"acquisitions[{idx}]") for idx, item in enumerate(data))
 
 
 def _identity(definition: CanonicalReleaseDefinition | dict[str, Any]) -> tuple[str, str, str, bool]:
@@ -178,6 +194,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Include active-route Apko configurations in the contract artifacts",
     )
     parser.add_argument(
+        "--acquisitions",
+        default=None,
+        help="JSON list of acquisition records (requested_url, observed_urls, received_sha256, collector) from "
+        "the producer (pipeline/recipe_generator/release_evidence.py montar); without it ACQUISITION_PATH is NOT_OBSERVED",
+    )
+    parser.add_argument(
         "--format",
         choices=("yaml", "contract-json", "lock-json", "provenance-json"),
         default="contract-json",
@@ -195,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
             unit=args.unit,
             version=args.version,
             route_active=args.route_active,
+            acquisitions=_read_acquisitions(args.acquisitions),
         )
     except RecipeGenerationError as exc:
         sys.stdout.write(_error_payload(exc))

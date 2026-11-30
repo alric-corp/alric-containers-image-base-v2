@@ -194,6 +194,17 @@ class PolicyTests(unittest.TestCase):
                        'cycle-schedule-intent-', 'cycle-schedule-pin-requests-r'):
             self.assertIn(('cycle-schedule.yml', prefix), declared)
 
+    def test_dev_build_and_publish_keeps_its_evidence_and_oci_handoff(self):
+        entries = {entry['name_prefix']: (entry['basis'], entry['retention_days'])
+                   for entry in read_policy()['artifacts'] if entry['workflow'] == 'build-scan-publish-dev.yml'}
+        self.assertEqual(entries, {
+            'sbom-and-build-inputs-': ('RD-09', RD09_DAYS),
+            'scan-evidence-': ('RD-09', RD09_DAYS),
+            'oci-layouts-': ('handoff', 1),
+            'dev-publish-preflight-r': ('RD-09', RD09_DAYS),
+            'publish-evidence-': ('RD-09', RD09_DAYS),
+        })
+
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):
             policy = copy.deepcopy(read_policy())

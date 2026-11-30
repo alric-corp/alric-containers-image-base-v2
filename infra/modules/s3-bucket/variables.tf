@@ -38,7 +38,7 @@ variable "policy" {
 }
 
 variable "lifecycle_profile" {
-  description = "NONE, or DISPOSABLE_1_DAY for the conformance buckets (CL-10 section 3.3)."
+  description = "NONE for durable records and state, or DISPOSABLE_1_DAY for conformance."
   type        = string
 
   validation {
@@ -50,4 +50,10 @@ variable "lifecycle_profile" {
 variable "tags" {
   description = "Tags of the bucket: the base tags of the root plus Purpose."
   type        = map(string)
+}
+
+variable "object_lock_enabled" {
+  description = "Explicit Object Lock choice for shared callers; the HOM root always sets false."
+  type        = bool
+  default     = false
 }
