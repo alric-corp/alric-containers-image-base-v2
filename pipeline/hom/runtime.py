@@ -296,7 +296,8 @@ def select_historical(snapshot, journal, independent, writer, reader, *, profile
         for artifact, digests in signal['manifests'].items():
             repo = reader.config.registry.repository_prefix + artifact
             for member in digests:
-                tag_manifest(writer.ecr, reader.ecr, reader.config.account, repo, member, expire=True)
+                tag_manifest(writer.ecr, reader.ecr, reader.config.account, repo, member, expire=True,
+                             before_write=journal.before_write)
 
 
 def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
@@ -306,15 +307,19 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             and operation.release == release.ref and operation.units == release.units,
             'recovery operation does not bind the whole release')
     require(authorize(operation, release) is True, 'HOM recovery execution is not authorized')
+    def check_window():
+        require(authorize(operation, release) is True, 'HOM recovery authorization changed')
+
     cfg = reader.config
     artifacts = tuple(image.artifact for image in release.images)
     scope_artifacts = tuple(getattr(reader, 'artifacts', ()) or artifacts)
     foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
     journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account)
-    write_ledger, read_ledger = RetentionLedger(writer.transport), RetentionLedger(reader.transport)
+    write_ledger = RetentionLedger(writer.transport, before_write=check_window)
+    read_ledger = RetentionLedger(reader.transport)
     op = str(operation.op_id)
-    with journal.exclusive(recovery=op, execution=execution, terminated=terminated):
-        require(authorize(operation, release) is True, 'HOM recovery authorization changed')
+    with journal.exclusive(recovery=op, execution=execution, terminated=terminated, before_acquire=check_window):
+        check_window()
         foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
         snapshot = read_ledger.load()
         pending = snapshot.pending()
@@ -342,6 +347,7 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             baseline = {state.artifact: state for obs in observations for state in obs.states}
         recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active)
         reader.gates(release, root, operation.op_id)
+        check_window()
         if op in snapshot.recovered_ops:
             snapshot.checked_stable(observe_stable(reader, artifacts))
             receipts = []
@@ -364,7 +370,7 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
                                  'baseline': {name: json.loads(encode_state(state)) for name, state in baseline.items()}})
         try:
             receipts = execute_hom_recovery(operation, release, writer=writer.view, reader=reader.view,
-                                            clock=clock, baseline=baseline)
+                                            clock=clock, baseline=baseline, before_write=check_window)
             records = read_ledger.objects(historical_keys(reader, operation.op_id, receipts))
             write_ledger.append(read_ledger, snapshot, 'recovered',
                                 {'operation': str(operation.op_id), 'records': records})

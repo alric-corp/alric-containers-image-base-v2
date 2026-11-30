@@ -27,8 +27,9 @@ def ecr_rules():
 
 
 class RetentionLedger:
-    def __init__(self, transport):
+    def __init__(self, transport, *, before_write=lambda: None):
         self.transport = transport
+        self.before_write = before_write
 
     def _versions(self, prefix):
         versions = _Call('hom_retention', self.transport).enumerate(prefix)
@@ -60,6 +61,7 @@ class RetentionLedger:
         raw = canonical(event)
         key = LEDGER_PREFIX + f'{before.sequence:016d}.json'
         # Any uncertainty after a write retains the existing promotion lock.
+        self.before_write()
         version = self.transport.put_if_absent(key, raw)
         try:
             observed = reader._versions(key)
@@ -104,7 +106,7 @@ def assert_kept(reader, account, repo, digest):
             'HOM retained manifest has a missing or contradictory mark')
 
 
-def tag_manifest(writer, reader, account, repo, digest, *, expire):
+def tag_manifest(writer, reader, account, repo, digest, *, expire, before_write=lambda: None):
     tag = (EXPIRE_ECR if expire else KEEP_TAG + '-') + digest[7:]
     current = _image(reader, account, repo, {'imageDigest': digest})
     if current is None and expire:
@@ -128,6 +130,7 @@ def tag_manifest(writer, reader, account, repo, digest, *, expire):
     media = image.get('imageManifestMediaType', embedded)
     require(media in ('application/vnd.oci.image.index.v1+json', 'application/vnd.oci.image.manifest.v1+json')
             and embedded in (None, media), 'ECR manifest media type is absent or inconsistent')
+    before_write()
     try:
         writer.put_image(registryId=account, repositoryName=repo, imageDigest=digest, imageTag=tag,
                          imageManifest=data, imageManifestMediaType=media)

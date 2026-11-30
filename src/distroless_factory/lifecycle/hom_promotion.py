@@ -113,7 +113,7 @@ def execute_hom(operation, release, *, writer, reader, policies, approval, clock
     return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous)
 
 
-def execute_hom_recovery(operation, release, *, writer, reader, clock, baseline):
+def execute_hom_recovery(operation, release, *, writer, reader, clock, baseline, before_write):
     """Use the same release-wide barriers after protected KI-28 admission."""
     require(isinstance(operation, Operation) and operation.environment is Environment.HOM
             and operation.action is OperationAction.RECOVER and operation.release == release.ref
@@ -145,10 +145,10 @@ def execute_hom_recovery(operation, release, *, writer, reader, clock, baseline)
             final = rules.states_after_success(operation, release, initial, receipt=receipt, evidence=evidence)
             require(state == next(member for member in final if member.artifact == state.artifact),
                     'HOM recovery final watermark differs')
-    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous)
+    return _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous, before_write)
 
 
-def _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous):
+def _write_stable_and_finish(operation, release, writer, reader, clock, observations, previous, before_write=lambda: None):
     env = operation.environment
     # Release-wide barriers: all holds, all registry writes, all independent reads.
     for obs in observations:
@@ -157,10 +157,12 @@ def _write_stable_and_finish(operation, release, writer, reader, clock, observat
                     and old.hold.cause is HoldCause.POST_RECOVERY and old.hold.operation == operation.op_id):
                 continue
             if old != held:
+                before_write()
                 writer.states.write(held)
             require(reader.states.read(env, old.artifact) == held, 'destination hold read-back differs')
     for image in release.images:
         if reader.registry.read_stable(env, image.artifact).digest != image.digest:
+            before_write()
             writer.registry.write_stable(env, image)
     after = reader.observe(release, env)
     require(all(stable.digest == release.image(stable.artifact).digest
@@ -169,6 +171,7 @@ def _write_stable_and_finish(operation, release, writer, reader, clock, observat
                                                    clock.now(), existing=previous.get(obs.unit))
                      for obs in after)
     for receipt in receipts:
+        before_write()
         writer.receipts.create(receipt)
         require(reader.receipts.read(env, receipt.unit, operation.op_id) == receipt,
                 'terminal receipt read-back differs')
@@ -176,10 +179,12 @@ def _write_stable_and_finish(operation, release, writer, reader, clock, observat
     for obs, receipt in zip(after, receipts, strict=True):
         event = DerivedEvidence(receipt.evidence, obs.unit, operation.op_id, env,
                                 release.ref, receipt.completed_at)
+        before_write()
         writer.receipts.record(event)
         evidence = reader.receipts.evidence(env, obs.unit, operation.op_id)
         final.extend(rules.states_after_success(operation, release, obs, receipt=receipt, evidence=evidence))
     for state in final:
+        before_write()
         writer.states.write(state)
     if operation.action is OperationAction.RECOVER:
         require(all(reader.states.read(env, state.artifact) == state

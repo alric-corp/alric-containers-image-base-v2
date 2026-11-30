@@ -79,7 +79,7 @@ class Journal:
         return record, etag
 
     @contextmanager
-    def exclusive(self, *, recovery=None, execution=None, terminated=None):
+    def exclusive(self, *, recovery=None, execution=None, terminated=None, before_acquire=lambda: None):
         record, etag = self._lock()
         owner = {}
         if recovery is not None or execution is not None:
@@ -94,6 +94,7 @@ class Journal:
         nonce = uuid.uuid4().hex
         active = {'state': 'active', 'nonce': nonce, **owner}
         condition = {'IfNoneMatch': '*'} if record is None else {'IfMatch': etag}
+        before_acquire()
         self.client.put_object(Key=LOCK, Body=canonical(active), **self.scope, **condition)
         observed, etag = self._lock()
         require(observed == active, 'could not confirm lock acquisition')
