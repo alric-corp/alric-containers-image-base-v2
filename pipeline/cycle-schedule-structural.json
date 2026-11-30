@@ -3,9 +3,19 @@
   "kind": "cycle-schedule-structural-pairs",
   "pairs": [
     {
+      "unit": "dotnet10",
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
+    },
+    {
       "unit": "go1-25",
-      "code": "NO_BASELINE",
-      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
+    },
+    {
+      "unit": "go1-26",
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
     },
     {
       "unit": "go1-27",
@@ -14,8 +24,8 @@
     },
     {
       "unit": "java21",
-      "code": "NO_BASELINE",
-      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
     },
     {
       "unit": "java25",
@@ -28,14 +38,19 @@
       "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; its route origin is declared and approved with evidence (pipeline/route-origins.json), so the route gate no longer refuses it"
     },
     {
+      "unit": "nodejs24",
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
+    },
+    {
       "unit": "nodejs26",
       "code": "NO_BASELINE",
       "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; the unit is new in the twelve-unit catalog (D11, D60 section 4) and has no cycle"
     },
     {
       "unit": "python3-14",
-      "code": "NO_BASELINE",
-      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline"
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
     },
     {
       "unit": "python3-15",
