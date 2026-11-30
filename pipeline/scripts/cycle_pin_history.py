@@ -1,0 +1,296 @@
+"""Renew the protected cron's cumulative evidence of mechanical PIN submissions, using only GET.
+
+A sealed prefix contains only terminal a1 producer evidence and immutable consumer identities.
+The tail includes every allocated run number, including producers newer than the current cron.
+Active producers are observed for this invocation and revisited before sealing. A missing row,
+step or budget leaves a resumable prefix and makes fresh submission inadmissible.
+"""
+import re
+
+
+ARTIFACT = 'cycle-schedule-pin-history-v1'
+MEMBER = 'pin-history.json'
+UPLOAD = 'Upload the PIN history checkpoint'
+JOB = 'Dispatch the eligible DEV cycle'
+SCHEDULE = 'cycle-schedule.yml'
+CONSUMER = 'mechanical-update-open.yml'
+# At develop@1b096c2b the first 18 cycle-schedule runs predated the PIN sender (#324).
+BASE = {SCHEDULE: 18, CONSUMER: 0}
+PAGE = 100
+RESERVE = 16  # leave room for checkpoint authentication, the live tail and a consumer acknowledgment
+MAX_DOCUMENT = 256 * 1024 - 512  # pin_document caps both the ZIP and its sole JSON member at 256 KiB
+
+
+class HistoryError(ValueError):
+    """The evidence is insufficient to establish absence."""
+
+
+def _require(condition, detail):
+    if not condition:
+        raise HistoryError(detail)
+
+
+def _number(value, minimum=1):
+    return type(value) is int and value >= minimum
+
+
+def _key(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def _get(service, endpoint, **query):
+    state, body = service.schedule.adapter._get(service.reader, f'/repos/{service.repository}/actions/{endpoint}', query)
+    _require(state == 'OK', f'cannot read {endpoint}')
+    return body
+
+
+def _run(service, row, workflow):
+    _require(isinstance(row, dict), 'missing workflow run')
+    facts, _ = service.schedule.adapter._run_facts(row, service.repository)
+    _require(facts and facts['path'] == f'.github/workflows/{workflow}' and _number(facts['id'])
+             and _number(facts['run_attempt']) and _number(row.get('run_number')), 'invalid workflow run identity')
+    facts['run_number'] = row['run_number']
+    return facts
+
+
+def _new(service):
+    return {'record': ARTIFACT, 'repository': service.repository, 'repository_id': service.repository_id,
+            'source': None, 'streams': {w: {'cursor': n, 'tip': n} for w, n in BASE.items()},
+            'senders': {}, 'children': {}, 'reads': 0}
+
+
+def _verify(document, service, run):
+    _require(isinstance(document, dict) and document.keys() == _new(service).keys()
+             and document['record'] == ARTIFACT and document['repository'] == service.repository
+             and document['repository_id'] == service.repository_id and _number(document['reads'])
+             and document['reads'] <= service.reader.limit, 'invalid checkpoint header')
+    source = document['source']
+    _require(isinstance(source, dict) and type(source.get('attempt')) is int and _number(source.get('run'))
+             and _number(source.get('number')) and source == {'sha': run['head_sha'], 'run': run['id'],
+             'attempt': 1, 'number': run['run_number']}, 'checkpoint identifies another producer')
+    streams = document['streams']
+    _require(isinstance(streams, dict) and streams.keys() == BASE.keys(), 'invalid workflow cursors')
+    for workflow, start in BASE.items():
+        span = streams[workflow]
+        _require(isinstance(span, dict) and span.keys() == {'cursor', 'tip'} and _number(span['cursor'], start)
+                 and _number(span['tip'], span['cursor']), 'invalid workflow prefix')
+    # A checkpoint uploaded before PIN dispatch can never seal a negative observation of its own run.
+    _require(streams[SCHEDULE]['cursor'] < run['run_number'], 'checkpoint sealed its active sender')
+    for field in ('senders', 'children'):
+        _require(isinstance(document[field], dict), 'invalid checkpoint index')
+    for origin, keys in document['senders'].items():
+        _require(isinstance(origin, str) and re.fullmatch('[1-9][0-9]*', origin) and isinstance(keys, list)
+                 and keys and all(_key(k) for k in keys) and keys == sorted(set(keys)), 'invalid sender ledger')
+    for key, children in document['children'].items():
+        _require(_key(key) and isinstance(children, list) and children and all(_number(i) for i in children)
+                 and children == sorted(set(children)), 'invalid consumer ledger')
+
+
+def _snapshot(service, row, current=None, attempt=None):
+    _require(isinstance(row, dict) and row.get('name') == ARTIFACT and row.get('expired') is False
+             and _number(row.get('id')) and isinstance(row.get('digest'), str) and row['digest'].startswith('sha256:')
+             and _key(row['digest'][7:]), 'invalid checkpoint artifact metadata')
+    origin = row.get('workflow_run')
+    _require(isinstance(origin, dict) and _number(origin.get('id')) and origin.get('head_branch') == 'develop'
+             and all(_number(origin.get(field)) and str(origin[field]) == service.repository_id
+                     for field in ('repository_id', 'head_repository_id')), 'invalid checkpoint repository or branch')
+    if current is not None:
+        identifier, digest, charged = current
+        _require(_number(identifier) and _number(charged) and _key(digest) and (row['id'], row['digest'][7:], origin['id'], origin.get('head_sha')) ==
+                 (identifier, digest, service.run, service.sha), 'different checkpoint from the uploaded one')
+    if attempt is None:
+        attempt = _get(service, f"runs/{origin['id']}/attempts/1")
+    run = _run(service, attempt, SCHEDULE)
+    _require((run['id'], run['head_sha'], run['head_branch'], run['event'], run['run_attempt']) ==
+             (origin['id'], origin.get('head_sha'), 'develop', 'schedule', 1), 'checkpoint is not from the protected cron a1')
+    jobs = service.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+    dispatch = [j for j in jobs if j.get('name') == JOB]
+    _require(len(dispatch) == 1, 'checkpoint has no unique dispatch job')
+    job = dispatch[0]
+    _require(_number(job.get('run_attempt')) and job['run_attempt'] == 1 and job.get('run_id', run['id']) == run['id']
+             and job.get('head_sha') == run['head_sha'] and isinstance(job.get('steps'), list), 'checkpoint job identity differs')
+    steps = [s for s in job['steps'] if isinstance(s, dict) and s.get('name') == UPLOAD]
+    _require(len(steps) == 1 and (steps[0].get('status'), steps[0].get('conclusion')) == ('completed', 'success'),
+             'first attempt did not confirm the checkpoint upload')
+    document = service.pin_document(run['id'], run['head_sha'], ARTIFACT, MEMBER, row['id'], row['digest'][7:])
+    _verify(document, service, run)
+    if current is not None:
+        _require(document['reads'] == charged and service.reader.made >= charged, 'checkpoint read debit differs')
+    return document
+
+
+def _load(service, current):
+    if current is not None:
+        return _snapshot(service, _get(service, f'artifacts/{current[0]}'), current)
+    body = _get(service, 'artifacts', name=ARTIFACT, page=1, per_page=PAGE)
+    count, rows = body.get('total_count'), body.get('artifacts')
+    _require(_number(count, 0) and isinstance(rows, list) and len(rows) == min(PAGE, count), 'invalid checkpoint discovery page')
+    # An unrelated branch can publish the same literal artifact name. It cannot supply the cursor.
+    for row in rows:
+        _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool,
+                 'unexpected checkpoint discovery result')
+        origin = row.get('workflow_run')
+        if row['expired']:
+            continue
+        _require(isinstance(origin, dict) and _number(origin.get('id')), 'unknown checkpoint origin')
+        _require(isinstance(origin.get('head_branch'), str) and _number(origin.get('head_repository_id')),
+                 'checkpoint discovery cannot classify the branch or repository')
+        if origin['head_branch'] != 'develop' or str(origin['head_repository_id']) != service.repository_id:
+            continue
+        attempt = _get(service, f"runs/{origin['id']}/attempts/1")
+        facts, _ = service.schedule.adapter._run_facts(attempt, service.repository)
+        _require(facts and (facts['id'], facts['run_attempt'], facts['head_sha']) == (origin['id'], 1, origin.get('head_sha')),
+                 'checkpoint discovery cannot identify its first attempt')
+        if facts['path'] != f'.github/workflows/{SCHEDULE}' or facts['event'] != 'schedule':
+            continue
+        return _snapshot(service, row, attempt=attempt)
+    # An expired generation carries no readable bytes. Genesis can recover only by proving
+    # every run from the original floors again. Never take an expired artifact's cursor.
+    _require(count <= PAGE or all(r['expired'] for r in rows), 'checkpoint discovery exceeded the visible page')
+    return _new(service)
+
+
+class View:
+    def __init__(self, document):
+        self.document = document
+        self.reason = ''
+        self._live = set()
+        self._sealed = {key for keys in document['senders'].values() for key in keys}
+
+    @property
+    def complete(self):
+        return not self.reason
+
+    def prior(self, key):
+        return key in self._live or key in self._sealed
+
+    def children(self, unit, key):
+        # A suffix with the same key and a different or illegible unit is still a possible child.
+        # The caller compares the exact title and immutable identity on the individual run endpoint.
+        return list(self.document['children'].get(key, ()))
+
+
+class Tail:
+    """Rows in ascending run_number, sought by the descending unfiltered REST page offset.
+
+    The page offset is just a hint. Only an exact next run_number may extend the prefix, even if
+    deletion/insertion changes the REST pages mid-read. A shrinking tip never proves absence.
+    """
+    def __init__(self, service, workflow, span):
+        self.service, self.workflow = service, workflow
+        self.endpoint = f'workflows/{workflow}/runs'
+        self.count = None
+        self.first = self.page(1)
+        if self.first:
+            self.high = _run(service, self.first[0], workflow)['run_number']
+        else:
+            self.high = 0
+        _require(self.high >= span['tip'], f'{workflow} lost a previously observed run number')
+        _require(self.high >= self.count, f'{workflow} page head precedes the number of listed runs')
+        span['tip'] = self.high
+
+    def page(self, index):
+        body = _get(self.service, self.endpoint, page=index, per_page=PAGE)
+        count, rows = body.get('total_count'), body.get('workflow_runs')
+        _require(_number(count, 0) and isinstance(rows, list) and len(rows) == min(PAGE, max(0, count - PAGE * (index - 1))),
+                 f'{self.workflow} page is incomplete')
+        _require(self.count is None or self.count == count, f'{self.workflow} changed during pagination')
+        self.count = count
+        return rows
+
+    def after(self, cursor):
+        index, rows = 0, []
+        identifiers = set()
+        for number in range(cursor + 1, self.high + 1):
+            offset = self.high - number
+            page, slot = divmod(offset, PAGE)
+            if index != page + 1:
+                index = page + 1
+                rows = self.first if index == 1 else self.page(index)
+            _require(slot < len(rows), f'{self.workflow} lacks run number {number}')
+            run = _run(self.service, rows[slot], self.workflow)
+            _require(run['run_number'] == number, f'{self.workflow} has a gap at run number {number}')
+            _require(run['id'] not in identifiers, f'{self.workflow} repeated a run identity')
+            identifiers.add(run['id'])
+            yield run
+
+
+def _sender_keys(service, run, keys):
+    try:
+        result = service.pin_sender_keys(run, keys)
+    except Exception as error:
+        # This boundary calls the runner's a1 job reader, which raises its own Hold type.
+        raise HistoryError(f"cannot classify sender {run['id']}: {error}") from error
+    _require(isinstance(result, set) and all(_key(key) for key in result), f"unknown keys for sender {run['id']}")
+    return result
+
+
+def _scan(service, view, workflow, keys):
+    span = view.document['streams'][workflow]
+    tail = Tail(service, workflow, span)
+    own_seen = False
+    for run in tail.after(span['cursor']):
+        _require(service.reader.limit - service.reader.made >= RESERVE, 'checkpoint reached its bounded read allowance')
+        number, identifier = run['run_number'], run['id']
+        eligible = run['head_branch'] == 'develop'
+        stable = True
+        if workflow == CONSUMER and eligible and run['event'] == 'workflow_dispatch':
+            match = re.search(r'(?:^| )([0-9a-f]{64})\Z', run['display_title'])
+            stable = run['status'] == 'completed'
+            if match:
+                children = view.document['children'].setdefault(match[1], [])
+                if identifier not in children:
+                    children.append(identifier)
+                    children.sort()
+            else:
+                _require(re.fullmatch(r'mechanical update open [^ ]+ [^ ]+', run['display_title']),
+                         f'consumer {identifier} has no identifiable key or final request title')
+        if workflow == SCHEDULE and eligible and run['event'] == 'schedule':
+            own = identifier == service.run
+            stable = not own and (run['status'] == 'completed' or run['run_attempt'] > 1)
+            if own:
+                _require((run['head_sha'], run['run_attempt']) == (service.sha, 1), 'current cron is not the requested first attempt')
+                own_seen = True
+                if keys is not None:
+                    submitted = _sender_keys(service, run, keys)
+                    _require(submitted == set(keys), 'the active sender does not identify its keys')
+            else:
+                sent = _sender_keys(service, run, None)
+                if stable and sent:
+                    view.document['senders'][str(identifier)] = sorted(sent)
+                    view._sealed.update(sent)
+                else:
+                    view._live.update(sent)
+        if stable and number == span['cursor'] + 1:
+            span['cursor'] = number
+    if workflow == SCHEDULE:
+        _require(own_seen, 'the schedule tail does not contain the active first attempt')
+
+
+def advance(service, *, keys=None, current_artifact=None):
+    """Build a checkpoint (keys=None), or prove eligibility from this run's authenticated upload.
+
+    Before any sender GET, the caller charges current_artifact[2] to its CountingReader. That
+    charge must equal the read count in the authenticated upload (ID, ZIP SHA-256, read count).
+    A partial prefix is publishable. Its view never authorizes submission until both tails close.
+    """
+    _require(service.attempt == 1 and isinstance(service.repository_id, str) and re.fullmatch('[1-9][0-9]*', service.repository_id),
+             'a checkpoint requires a repository ID and cron attempt one')
+    _require((keys is None) == (current_artifact is None), 'sending requires the checkpoint of the current run')
+    own = _run(service, _get(service, f'runs/{service.run}/attempts/1'), SCHEDULE)
+    _require((own['id'], own['run_attempt'], own['head_branch'], own['event'], own['head_sha']) ==
+             (service.run, 1, 'develop', 'schedule', service.sha) and own['run_number'] > BASE[SCHEDULE], 'wrong checkpoint producer')
+    document = _load(service, current_artifact)
+    _require(document['streams'][SCHEDULE]['cursor'] < own['run_number'], 'checkpoint prefix overlaps the active cron')
+    doc_source = {'run': service.run, 'attempt': 1, 'sha': service.sha, 'number': own['run_number']}
+    view = View(document)
+    for workflow in (CONSUMER, SCHEDULE):
+        try:
+            _scan(service, view, workflow, keys)
+        except HistoryError as error:
+            # Keep both verified prefixes if a page, job or budget interrupts one stream.
+            view.reason = (view.reason + '; ' if view.reason else '') + f'{workflow}: {error}'
+    document.update(source=doc_source, reads=service.reader.made)
+    _require(len(service.schedule.adapter.canonical(document).encode('ascii')) <= MAX_DOCUMENT,
+             'the cumulative PIN history exceeds the checkpoint artifact limit')
+    return view

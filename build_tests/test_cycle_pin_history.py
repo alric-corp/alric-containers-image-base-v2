@@ -1,0 +1,310 @@
+"""Offline continuity of the protected mechanical PIN checkpoint across fresh cron processes."""
+import copy
+import hashlib
+import importlib.util
+import io
+import re
+import unittest
+import zipfile
+from pathlib import Path
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'pipeline/scripts'
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / (name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+history = load('cycle_pin_history')
+runner = load('cycle_runner')
+SHA = 'a' * 40
+OLD_KEY, NEW_KEY = '1' * 64, '2' * 64
+REPO = runner.REPOSITORY
+
+
+class GitHub:
+    """Unfiltered pages of sequence numbers, attempt-one jobs, and immutable ZIPs in distinct runs."""
+    def __init__(self):
+        self.runs = {k: {} for k in history.BASE}
+        self.steps = {}
+        self.artifacts = {}
+        self.data = {}
+        self.reads = []
+        self.posts = []
+        self.denied = set()
+
+    def run(self, workflow, number, *, event=None, title=None, status='completed', attempt=1):
+        prefix = 100000 if workflow == history.SCHEDULE else 200000
+        identifier = prefix + number
+        row = {'id': identifier, 'run_number': number, 'run_attempt': attempt, 'path': '.github/workflows/' + workflow,
+               'event': event or ('schedule' if workflow == history.SCHEDULE else 'workflow_dispatch'),
+               'head_branch': 'develop', 'head_sha': SHA, 'repository': {'full_name': REPO}, 'display_title': title or 'schedule',
+               'created_at': '2026-12-01T00:00:00Z', 'status': status, 'conclusion': 'success' if status == 'completed' else None}
+        self.runs[workflow][number] = row
+        return identifier
+
+    def sender(self, identifier, keys, *, unsent=()):
+        self.steps[identifier] = [dict(name=runner.PIN_POST_STEP + ' '.join(sorted(keys)), status='completed', conclusion='success', number=2)]
+        if unsent:
+            self.steps[identifier].append(dict(name=runner.PIN_UNSENT_STEP + ' '.join(sorted(unsent)), status='completed', conclusion='success', number=3))
+
+    def current(self, number, keys=(NEW_KEY,), *, charged=0, limit=400):
+        identifier = self.run(history.SCHEDULE, number, status='in_progress')
+        self.sender(identifier, keys)
+        service = runner.ScheduledPins(SHA, identifier, 1, 1, 'd' * 64, self, self, lambda: 0)
+        service.repository_id = '123'
+        service.reader = service.schedule.CountingReader(self, limit)
+        service.reader.charge(charged)
+        return service
+
+    def save(self, service, document):
+        identifier = len(self.artifacts) + 1
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as archive:
+            archive.writestr(history.MEMBER, runner.adapter.canonical(document))
+        data = stream.getvalue()
+        digest = hashlib.sha256(data).hexdigest()
+        self.data[identifier] = data
+        self.artifacts[identifier] = dict(id=identifier, name=history.ARTIFACT, expired=False, digest='sha256:' + digest,
+                                         workflow_run=dict(id=service.run, head_sha=SHA, head_branch='develop', repository_id=123,
+                                                           head_repository_id=123))
+        self.steps[service.run].append(dict(name=history.UPLOAD, status='completed', conclusion='success', number=1))
+        return identifier, digest, document['reads']
+
+    def artifact_zip(self, repository, identifier):
+        if repository != REPO or identifier not in self.data:
+            raise RuntimeError('unknown ZIP')
+        return self.data[identifier]
+
+    def dispatch(self, request):
+        self.posts.append(request)
+        raise AssertionError('history may only read')
+
+    def get(self, path, query):
+        self.reads.append((path, query))
+        endpoint = path.removeprefix('/repos/' + REPO + '/actions/')
+        if endpoint in self.denied:
+            return 404, {}
+        def page(field, rows):
+            size, start = query['per_page'], (query['page'] - 1) * query['per_page']
+            return 200, {'total_count': len(rows), field: copy.deepcopy(rows[start:start + size])}
+        if endpoint == 'artifacts':
+            return page('artifacts', sorted(self.artifacts.values(), key=lambda r: -r['id']))
+        if workflow := re.fullmatch(r'workflows/([^/]+)/runs', endpoint):
+            if set(query) != {'page', 'per_page'}:
+                raise AssertionError('a history page must represent every workflow event and branch')
+            return page('workflow_runs', sorted(self.runs[workflow[1]].values(), key=lambda r: -r['run_number']))
+        if artifact := re.fullmatch(r'artifacts/(\d+)', endpoint):
+            return 200, copy.deepcopy(self.artifacts[int(artifact[1])])
+        match = re.fullmatch(r'runs/(\d+)/(attempts/1(?:/jobs)?|artifacts)', endpoint)
+        if not match:
+            return 404, {}
+        identifier = int(match[1])
+        if match[2] == 'artifacts':
+            return page('artifacts', [a for a in self.artifacts.values() if a['workflow_run']['id'] == identifier])
+        row = next((r for r in self.runs[history.SCHEDULE].values() if r['id'] == identifier), None)
+        if not row:
+            return 404, {}
+        if match[2] == 'attempts/1':
+            return 200, dict(row, run_attempt=1)
+        return page('jobs', [dict(id=identifier * 10, run_id=identifier, name=history.JOB, run_attempt=1, head_sha=SHA,
+                                  status=row['status'], conclusion=row['conclusion'], steps=self.steps.get(identifier, [
+                                      dict(name=runner.PIN_POST_STEP.rstrip(), status='completed', conclusion='skipped', number=2)]))])
+
+
+class PinHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.github = GitHub()
+
+    def test_397_parents_make_partial_progress_then_renew_in_constant_tail_cost(self):
+        gh = self.github
+        for n in range(19, 416):
+            gh.run(history.SCHEDULE, n)
+        gh.sender(100021, [OLD_KEY])
+        service = gh.current(416)
+        partial = history.advance(service)
+        self.assertFalse(partial.complete)
+        stopped = partial.document['streams'][history.SCHEDULE]['cursor']
+        self.assertGreater(stopped, 360)
+        self.assertLess(stopped, 415)
+        self.assertTrue(partial.prior(OLD_KEY))
+        self.assertLessEqual(partial.document['reads'], 400)
+        gh.save(service, partial.document)
+        gh.run(history.SCHEDULE, 416)
+        service = gh.current(417)
+        gh.reads.clear()
+        resumed = history.advance(service)
+        self.assertTrue(resumed.complete, resumed.reason)
+        self.assertTrue(resumed.prior(OLD_KEY))
+        self.assertTrue(resumed.prior(NEW_KEY))
+        self.assertEqual(resumed.document['streams'][history.SCHEDULE]['cursor'], 416)
+        self.assertLess(service.reader.made, 70)
+        self.assertFalse(any(f'/runs/{100021}/' in path for path, _ in gh.reads))
+        self.assertEqual(gh.posts, [])
+
+    def test_1400_runs_advance_in_chunks_below_the_400_get_cap(self):
+        gh = self.github
+        for n in range(19, 1420):
+            gh.run(history.SCHEDULE, n)
+        cursors = []
+        for n in range(1420, 1425):
+            service = gh.current(n)
+            view = history.advance(service)
+            cursors.append(view.document['streams'][history.SCHEDULE]['cursor'])
+            self.assertLessEqual(service.reader.made, 400)
+            gh.save(service, view.document)
+            gh.run(history.SCHEDULE, n)
+            if view.complete:
+                break
+        self.assertTrue(view.complete, view.reason)
+        self.assertGreater(len(cursors), 3)
+        self.assertEqual(cursors, sorted(set(cursors)))
+        self.assertEqual(gh.posts, [])
+
+    def test_later_run_out_of_order_current_unsealed_and_recovery_bound_to_a1(self):
+        gh = self.github
+        service = gh.current(19)
+        later = gh.run(history.SCHEDULE, 20, attempt=3)
+        gh.sender(later, [OLD_KEY, NEW_KEY], unsent=[NEW_KEY])
+        self.assertTrue((view := history.advance(service)).complete, view.reason)
+        self.assertTrue(view.prior(OLD_KEY))
+        self.assertFalse(view.prior(NEW_KEY))
+        self.assertEqual(view.document['streams'][history.SCHEDULE], {'cursor': 18, 'tip': 20})
+        self.assertEqual(view.document['senders'], {str(later): [OLD_KEY]})
+        receipt = gh.save(service, view.document)
+        service.reader = service.schedule.CountingReader(gh, 400)
+        service.reader.charge(receipt[2])
+        sending = history.advance(service, keys=[NEW_KEY], current_artifact=receipt)
+        self.assertTrue(sending.complete, sending.reason)
+        self.assertFalse(sending.prior(NEW_KEY))
+        self.assertTrue(sending.prior(OLD_KEY))
+
+    def test_older_checkpoint_can_expire_without_any_read_of_its_zip_or_jobs_in_sealed_prefix(self):
+        gh = self.github
+        service = gh.current(19)
+        gh.sender(service.run, [OLD_KEY])
+        first = gh.save(service, history.advance(service).document)
+        gh.run(history.SCHEDULE, 19)
+        service = gh.current(20)
+        second = gh.save(service, history.advance(service).document)
+        gh.artifacts[first[0]]['expired'] = True
+        del gh.data[first[0]]
+        gh.denied.update(('runs/100019/attempts/1/jobs', 'runs/100019/artifacts'))
+        gh.run(history.SCHEDULE, 20)
+        service = gh.current(21)
+        renewed = history.advance(service)
+        self.assertTrue(renewed.complete, renewed.reason)
+        self.assertTrue(renewed.prior(OLD_KEY))
+        self.assertFalse(gh.artifacts[second[0]]['expired'])
+
+    def test_missing_parent_or_child_never_closes_a_gap(self):
+        for workflow in (history.SCHEDULE, history.CONSUMER):
+            with self.subTest(workflow=workflow):
+                gh = GitHub()
+                gh.run(workflow, history.BASE[workflow] + 2, title='mechanical update open nodejs22 ' + OLD_KEY)
+                service = gh.current(21 if workflow == history.SCHEDULE else 19)
+                view = history.advance(service)
+                self.assertFalse(view.complete)
+                self.assertEqual(view.document['streams'][workflow]['cursor'], history.BASE[workflow])
+                self.assertEqual(gh.posts, [])
+
+    def test_missing_consumer_keeps_partial_schedule_progress(self):
+        gh = self.github
+        gh.denied.add(f'workflows/{history.CONSUMER}/runs')
+        gh.run(history.SCHEDULE, 19)
+        view = history.advance(gh.current(20))
+        self.assertFalse(view.complete)
+        self.assertEqual(view.document['streams'][history.SCHEDULE]['cursor'], 19)
+
+    def test_active_child_with_rendered_key_is_seen_unrendered_title_stays_open(self):
+        gh = self.github
+        gh.run(history.CONSUMER, 1, title='mechanical update open bad-unit malformed-key')
+        identifier = gh.run(history.CONSUMER, 2, title='mechanical update open node js99 ' + OLD_KEY, status='in_progress')
+        service = gh.current(19)
+        view = history.advance(service)
+        self.assertTrue(view.complete, view.reason)
+        self.assertEqual(view.children('nodejs22', OLD_KEY), [identifier])
+        self.assertEqual(view.children('nodejs22', NEW_KEY), [])
+        self.assertEqual(view.document['streams'][history.CONSUMER]['cursor'], 1)
+        gh.run(history.CONSUMER, 3, title='mechanical-update-open.yml', status='queued')
+        view = history.advance(service)
+        self.assertFalse(view.complete)
+        self.assertEqual(view.document['streams'][history.CONSUMER]['cursor'], 1)
+
+    def test_new_child_after_maintenance_is_seen_before_send_and_own_active_marker_is_required(self):
+        gh = self.github
+        service = gh.current(19)
+        receipt = gh.save(service, history.advance(service).document)
+        identifier = gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + NEW_KEY)
+        service.reader = service.schedule.CountingReader(gh, 400)
+        service.reader.charge(receipt[2])
+        view = history.advance(service, keys=[NEW_KEY], current_artifact=receipt)
+        self.assertTrue(view.complete, view.reason)
+        self.assertEqual(view.children('nodejs22', NEW_KEY), [identifier])
+        gh.steps[service.run][0]['name'] = runner.PIN_POST_STEP + OLD_KEY
+        view = history.advance(service, keys=[NEW_KEY], current_artifact=receipt)
+        self.assertFalse(view.complete)
+
+    def test_unrelated_artifact_name_cannot_override_the_authenticated_generation(self):
+        gh = self.github
+        first = gh.current(19)
+        gh.sender(first.run, [OLD_KEY])
+        old = gh.save(first, history.advance(first).document)
+        gh.run(history.SCHEDULE, 19)
+        second = gh.current(20)
+        protected = gh.save(second, history.advance(second).document)
+        # A different workflow can upload exactly the same artifact name on develop.
+        # Its own API attempt identifies it and is never taken as a checkpoint.
+        foreign = copy.deepcopy(gh.artifacts[protected[0]])
+        foreign.update(id=900)
+        foreign['workflow_run']['id'] = 800
+        gh.artifacts[900] = foreign
+        read = gh.get
+        def with_foreign(path, query):
+            if path.endswith('/runs/800/attempts/1'):
+                return 200, dict(gh.runs[history.SCHEDULE][19], id=800, path='.github/workflows/unrelated.yml', event='workflow_dispatch')
+            return read(path, query)
+        gh.get = with_foreign
+        gh.run(history.SCHEDULE, 20)
+        gh.artifacts[old[0]]['expired'] = True
+        view = history.advance(gh.current(21))
+        self.assertTrue(view.complete, view.reason)
+        self.assertTrue(view.prior(OLD_KEY))
+
+    def test_disappearing_observed_tip_does_not_prove_absence_even_if_consumer_now_empty(self):
+        gh = self.github
+        gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + OLD_KEY)
+        one = gh.current(19)
+        gh.save(one, history.advance(one).document)
+        del gh.runs[history.CONSUMER][1]
+        gh.run(history.SCHEDULE, 19)
+        view = history.advance(gh.current(20))
+        self.assertFalse(view.complete)
+        self.assertEqual(view.children('nodejs22', OLD_KEY), [200001])
+
+    def test_byte_mismatch_jobs_repository_and_charged_count_cannot_authorize(self):
+        for corruption in ('bytes', 'jobs', 'repository', 'reads', 'sha'):
+            with self.subTest(corruption=corruption):
+                gh = GitHub()
+                service = gh.current(19)
+                receipt = gh.save(service, history.advance(service).document)
+                a = gh.artifacts[receipt[0]]
+                if corruption == 'bytes':
+                    gh.data[receipt[0]] += b'different'
+                elif corruption == 'jobs':
+                    gh.steps[service.run][-1]['conclusion'] = 'skipped'
+                elif corruption == 'repository':
+                    a['workflow_run']['repository_id'] = 999
+                elif corruption == 'reads':
+                    receipt = (*receipt[:2], receipt[2] - 1)
+                else:
+                    a['workflow_run']['head_sha'] = 'b' * 40
+                service.reader = service.schedule.CountingReader(gh, 400)
+                service.reader.charge(receipt[2])
+                with self.assertRaises((history.HistoryError, runner.Hold)):
+                    history.advance(service, keys=[NEW_KEY], current_artifact=receipt)
+                self.assertEqual(gh.posts, [])
