@@ -19,10 +19,6 @@ permissions:
   pull-requests: read
   checks: write
 
-concurrency:
-  group: identity-gate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 defaults:
   run:
     shell: bash
