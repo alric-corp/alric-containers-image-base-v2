@@ -1068,7 +1068,7 @@ class BatchPublishTests(unittest.TestCase):
                          ('${{ !cancelled() }}', 'publish-evidence-${{ github.run_attempt }}', 'pipeline/reports/publish/',
                           'error'))
         writers = [(job, item['name']) for job in (BUILD, PUBLISH) for item in chain.steps(WORKFLOW, job)
-                   if 'reports/publish' in item.get('run', '')]
+                   if re.search(r'reports/publish(?:/|\s|$)', item.get('run', ''))]
         self.assertEqual(writers, [(PUBLISH, PUBLISH_STEP)])
 
 
