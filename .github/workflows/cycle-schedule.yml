@@ -226,6 +226,7 @@ jobs:
         with:
           python-version: '3.15'
       - name: Install the evaluated catalog
+        id: catalog
         env:
           DISTROLESS_FACTORY_BUILD_MODE: pinned
           DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
@@ -306,20 +307,47 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      - name: Advance the PIN history checkpoint
+        id: pin_history
+        if: "!cancelled() && github.event_name == 'schedule' && github.run_attempt == '1' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.catalog.outcome == 'success'"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cycle-handoff"
+          "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py checkpoint-pin-history \
+            --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
+            --out "$RUNNER_TEMP/cycle-handoff/pin-history.json"
+
+      - name: Upload the PIN history checkpoint
+        id: pin_history_record
+        if: "!cancelled() && steps.pin_history.outcome == 'success' && steps.pin_history.outputs.history_written == 'true'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-pin-history-v1
+          path: ${{ runner.temp }}/cycle-handoff/pin-history.json
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}
         id: pin_send
-        if: "!cancelled() && github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.pin_record.outcome == 'success'"
+        if: "!cancelled() && github.event_name == 'schedule' && github.run_attempt == '1' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && steps.pin_record.outcome == 'success'"
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PIN_KEYS: ${{ steps.prepare.outputs.pin_keys }}
           PIN_ID: ${{ steps.pin_record.outputs.artifact-id }}
           PIN_SHA256: ${{ steps.pin_record.outputs.artifact-digest }}
+          PIN_HISTORY_ID: ${{ steps.pin_history_record.outputs.artifact-id }}
+          PIN_HISTORY_SHA256: ${{ steps.pin_history_record.outputs.artifact-digest }}
+          PIN_HISTORY_READS: ${{ steps.pin_history.outputs.history_reads }}
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py dispatch-pin-requests \
             --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
             --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
-            --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"
+            --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256" \
+            --history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256"
 
       - name: Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}
         if: "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''"
