@@ -87,7 +87,7 @@ def violations(text):
         if re.search(pattern, body, re.M):
             problems.append(f'uses {what}')
     for match in re.findall(r'\$\{\{\s*([^}]*?)\s*\}\}', body):
-        if match not in ('github.event.pull_request.number', 'github.token', 'steps.setup-python.outputs.python-path'):
+        if match not in ('github.token', 'steps.setup-python.outputs.python-path'):
             problems.append(f'expression not allowed: {match}')
     for line in lines:
         used = re.match(r'\s+uses: (\S+)', line)
@@ -117,8 +117,8 @@ def violations(text):
         env = dict(re.findall(r'(?m)^\s{10}(\w+): (.+)$', '\n'.join(block)))
         if env != {'GATE_TOKEN': '${{ github.token }}', 'GATE_PYTHON': '${{ steps.setup-python.outputs.python-path }}'}:
             problems.append(f'the environment of the run step is not exactly the token and the interpreter: {env}')
-    if not re.search(r'(?m)^concurrency:\n  group: identity-gate-\$\{\{ github\.event\.pull_request\.number \}\}\n  cancel-in-progress: true\n', body + '\n'):
-        problems.append('the concurrency is not per pull request with cancel-in-progress')
+    if re.search(r'(?m)^\s*concurrency:', body):
+        problems.append('concurrency can cancel the gate for another event')
     # what the job runs on and with: pinned, not left to an edit (P3 of both reviews of 290)
     if re.findall(r'(?m)^    runs-on: (.+)$', body) != ['ubuntu-24.04'] or len(re.findall(r'runs-on:', body)) != 1:
         problems.append('runs-on is not exactly ubuntu-24.04')
@@ -182,8 +182,8 @@ class TheWorkflow(unittest.TestCase):
             ('      - name: Set up Python 3.15\n', '      - name: Cache\n        uses: actions/cache@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          path: x\n\n      - name: Set up Python 3.15\n', 'cache'),
             ('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'actions/checkout@v4', 'pinned'),
             ('actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'actions/setup-python@6d4fd22', 'pinned'),
-            ('  cancel-in-progress: true\n', '  cancel-in-progress: false\n', 'concurrency'),
-            ('identity-gate-${{ github.event.pull_request.number }}', 'identity-gate', 'concurrency'),
+            ('defaults:\n', 'concurrency: identity-gate\n\ndefaults:\n', 'concurrency'),
+            ('    steps:\n', '    concurrency: identity-gate\n    steps:\n', 'concurrency'),
             ('    name: Identity gate runner\n', '    name: identity-gate\n', 'named like'),
             ('      - name: Set up Python 3.15\n', '      - name: identity-gate\n        if: always()\n        run: echo hi\n\n      - name: Set up Python 3.15\n', 'condition'),
             ('    timeout-minutes: 10\n', '    timeout-minutes: 10\n    continue-on-error: true\n', 'condition'),
@@ -703,18 +703,7 @@ class TheCodeowners(unittest.TestCase):
         matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
         pinned = matrix['rules']['pull_request_target_allowed']
         self.assertEqual(list(pinned), ['identity-gate.yml'])
-        # First PR of the rotation. The protected workflow must still have the old
-        # content. The only additional digest admits removing its per-PR cancellation.
-        current = WORKFLOW.read_bytes()
-        cancel_group = (b'concurrency:\n'
-                        b'  group: identity-gate-${{ github.event.pull_request.number }}\n'
-                        b'  cancel-in-progress: true\n\n')
-        self.assertEqual(current.count(cancel_group), 1)
-        self.assertEqual(hashlib.sha256(current).hexdigest(),
-                         '92937ff6073ae1c296e01b02587de9466a49e25c4239fd7f0ea54566ea078aca')
-        successor = current.replace(cancel_group, b'')
-        self.assertEqual(pinned['identity-gate.yml'],
-                         sorted(hashlib.sha256(data).hexdigest() for data in (current, successor)))
+        self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
 
     def test_every_real_protected_file_on_disk_is_covered(self):
         for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):
