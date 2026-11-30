@@ -82,8 +82,8 @@ class Journal:
     def exclusive(self, *, recovery=None, execution=None, terminated=None):
         record, etag = self._lock()
         owner = {}
-        if execution is not None:
-            require(isinstance(execution, str) and re.fullmatch(r'r[1-9][0-9]*-a[1-9][0-9]*', execution)
+        if recovery is not None or execution is not None:
+            require(isinstance(recovery, str) and isinstance(execution, str) and re.fullmatch(r'r[1-9][0-9]*-a[1-9][0-9]*', execution)
                     and re.fullmatch(r'op-recover-r[1-9][0-9]*-a[1-9][0-9]*', recovery),
                     'invalid HOM recovery lock owner')
             owner = {'recovery': recovery, 'execution': execution}
@@ -172,8 +172,12 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     policy = json.loads(policy_bytes)
     check_ledger_denies(policy, config.records.bucket, LEDGER_PREFIX)
     encryption = s3.get_bucket_encryption(**scope)['ServerSideEncryptionConfiguration']
-    require(encryption == {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]},
-            'HOM requires SSE-S3 encryption')
+    rules_aes = encryption.get('Rules', [])
+    require(len(rules_aes) == 1
+            and rules_aes[0].get('ApplyServerSideEncryptionByDefault') == {'SSEAlgorithm': 'AES256'}
+            and rules_aes[0].get('BlockedEncryptionTypes') == {'EncryptionType': ['SSE-C']}
+            and rules_aes[0].get('BucketKeyEnabled', False) is False,
+            'HOM requires SSE-S3 encryption with SSE-C blocked and S3 Bucket Keys disabled')
     observed = {'policy': policy, 'lifecycle': rules,
                 'object_lock': lock['ObjectLockConfiguration'] if lock else None,
                 'encryption': encryption}

@@ -513,9 +513,16 @@ class ComposedPromotionTests(unittest.TestCase):
                 self.runtime.recovery_admission(snap, writer, a[0], a[1], Path(folder) / 'a', verify_marks=False)
             operation = Operation(OperationId.parse('op-recover-r700-a1'), HOM, b[0].ref, b[0].units, 'offline test')
             kwargs = dict(writer=writer, reader=writer, operation=operation, release=b[0], original_op=b[1],
-                          clock=self.opts['clock'], foundation=self.opts['foundation'], root=Path(folder) / 'b')
+                          clock=self.opts['clock'], foundation=self.opts['foundation'], root=Path(folder) / 'b',
+                          execution='r700-a1')
             with self.assertRaisesRegex(PromotionHold, 'not authorized'):
                 self.runtime.recover(**kwargs, authorize=lambda *_: False)
+            before = writer.s3.val
+            for invalid in (None, '', 'r0-a1'):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(PromotionHold, 'lock owner'):
+                    self.runtime.recover(**(kwargs | {'execution': invalid}), authorize=lambda *_: True)
+                self.assertEqual(writer.s3.val, before)
+                self.assertEqual(store.load().sequence, snap.sequence)
             self.runtime.recover(**kwargs, authorize=lambda *_: True)
         after = store.load()
         self.assertEqual(after.windows[repository], [str(r[1]) for r in (b, d, c)])
@@ -813,7 +820,9 @@ class FoundationTests(unittest.TestCase):
             dict(deny, Sid='DenyOther', Condition={'Null': {'s3:if-none-match': 'false'},
                                                    'StringNotEquals': {'s3:if-none-match': '*'}}),
             dict(deny, Sid='DenyDelete', Action=['s3:DeleteObject', 's3:DeleteObjectVersion'])]}
-        encryption = {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]}
+        encryption = {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'},
+                                 'BucketKeyEnabled': False,
+                                 'BlockedEncryptionTypes': {'EncryptionType': ['SSE-C']}}]}
         self.s3.get_bucket_policy.return_value = {'Policy':json.dumps(policy)}
         self.s3.get_bucket_encryption.return_value = {'ServerSideEncryptionConfiguration':encryption}
         arn = 'arn:aws:ecr:sa-east-1:222222222222:repository/factory-go'
@@ -854,6 +863,23 @@ class FoundationTests(unittest.TestCase):
             self.f['s3_control_hashes']['policy'] = canonical_hash(weak)
             with self.subTest(index=index, mutation=mutation), self.assertRaisesRegex(PromotionHold, 'ledger'):
                 self.check()
+
+    def test_sse_readback_requires_blocked_sse_c_and_no_kms_or_bucket_keys(self):
+        from identity import canonical_hash
+        response = self.s3.get_bucket_encryption.return_value
+        original, = response['ServerSideEncryptionConfiguration']['Rules']
+        for changes in ({'BlockedEncryptionTypes': {}}, {'BucketKeyEnabled': True},
+                        {'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'aws:kms'}},
+                        {'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256', 'KMSMasterKeyID': 'x'}}):
+            encryption = {'Rules': [original | changes]}
+            response['ServerSideEncryptionConfiguration'] = encryption
+            self.f['s3_control_hashes']['encryption'] = canonical_hash(encryption)
+            with self.subTest(changes=changes), self.assertRaisesRegex(PromotionHold, 'SSE-S3'):
+                self.check()
+        encryption = {'Rules': [{k: v for k, v in original.items() if k != 'BucketKeyEnabled'}]}
+        response['ServerSideEncryptionConfiguration'] = encryption
+        self.f['s3_control_hashes']['encryption'] = canonical_hash(encryption)
+        self.check()
 
     def test_even_a_pinned_object_lock_or_s3_expiration_is_refused(self):
         self.s3.get_object_lock_configuration.side_effect = None

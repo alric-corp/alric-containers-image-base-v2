@@ -300,7 +300,7 @@ def select_historical(snapshot, journal, independent, writer, reader, *, profile
 
 
 def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
-            execution=None, terminated=None):
+            execution, terminated=None):
     """KI-28 boundary for a future authorized dispatcher; no hosted entrypoint."""
     require(operation.environment is HOM and operation.action is OperationAction.RECOVER
             and operation.release == release.ref and operation.units == release.units,
