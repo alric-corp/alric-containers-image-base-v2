@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline/hom'))
-from recovery_dispatch import WORKFLOW, check_window, read_back, writer_terminated
+from recovery_dispatch import WORKFLOW, check_release_policy, check_window, read_back, writer_terminated
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Environment, Operation
@@ -28,6 +28,18 @@ class WindowTests(unittest.TestCase):
                            release=str(target.ref.release_id), reason=self.op.reason, source_op=str(self.source),
                            executor='operator', starts_at=NOW.isoformat(),
                            ends_at=(NOW + timedelta(hours=1)).isoformat())
+
+    def test_a_quarantined_member_refuses_the_whole_recovery(self):
+        target = release(units=(GO,))
+        policies = Mock()
+        policies.promotion.return_value.units = target.units
+        policies.promotion.return_value.enabled = True
+        policies.quarantined.return_value = frozenset()
+        check_release_policy(target, policies)
+        for image in target.images:
+            policies.quarantined.return_value = frozenset([image.digest])
+            with self.assertRaisesRegex(PromotionHold, 'quarantined'):
+                check_release_policy(target, policies)
 
     def test_window_is_half_open_and_binds_target_reason_actor_and_source(self):
         check = lambda w, env, now: check_window(w, 'ki28', self.op, self.source, now, env)

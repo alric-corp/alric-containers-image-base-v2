@@ -99,6 +99,14 @@ def read_back(endpoint, operation, source, release, root, foundation):
             'images': {image.artifact: image.digest for image in release.images}}
 
 
+def check_release_policy(release, policies):
+    policy = policies.promotion(HOM)
+    require(policy.enabled and set(release.units) <= set(policy.units),
+            'release outside the active HOM policy')
+    require(policies.quarantined().isdisjoint(image.digest for image in release.images),
+            'HOM recovery release contains a quarantined digest')
+
+
 def dispatch(args, env):
     from distroless_factory._build_info import REVISION
     require(env.get('GITHUB_ACTIONS') == 'true' and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
@@ -130,9 +138,8 @@ def dispatch(args, env):
     original = reader.records.original(ref)
     require(original is not None, 'missing original HOM release')
     release = decode_release(original.body).release
-    policy = policies.promotion(HOM)
-    require(release.ref == ref and policy.enabled and set(release.units) <= set(policy.units),
-            'release outside the active HOM policy')
+    require(release.ref == ref, 'original release identity differs')
+    check_release_policy(release, policies)
     op = Operation(OperationId.parse(args.operation), HOM, ref, release.units, args.reason)
     def authorized(operation, target):
         return target == release and check_window(window, args.window, operation, source, clock.now(), env)
