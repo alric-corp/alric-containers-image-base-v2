@@ -191,7 +191,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
         declared = {(row['workflow'], row['name_prefix']) for row in decided}
         for prefix in ('cycle-schedule-decision-r', 'cycle-schedule-dispatch-',
-                       'cycle-schedule-intent-', 'cycle-schedule-pin-history-r',
+                       'cycle-schedule-intent-', 'cycle-schedule-pin-history-v1',
                        'cycle-schedule-pin-requests-r'):
             self.assertIn(('cycle-schedule.yml', prefix), declared)
 
