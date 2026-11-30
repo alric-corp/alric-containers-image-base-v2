@@ -224,6 +224,19 @@ def check_decision_against_policy(decision, policy):
         raise Hold('DECISION_OUTSIDE_POLICY', 'os checks da decisão não são os exigidos, passados')
 
 
+def still_decided(live, policy, head, base):
+    """One reading of the PR against the decision: open, not a draft, into the policy's branch, at the decided head and base.
+
+    It is applied to the first reading and to every later one, so a target that was renamed to the same commit, or a PR
+    turned into a draft while the state was awaited, is seen by the same rules."""
+    if live['state'] != 'open' or live['draft'] is not False or live['base_ref'] != policy['base_ref']:
+        raise Hold('PR_NOT_OPEN', f'state={live["state"]} draft={live["draft"]} base={live["base_ref"]}')
+    if live['head_sha'] != head:
+        raise Hold('HEAD_CHANGED', 'o head mudou desde a decisão')
+    if live['base_sha'] != base:
+        raise Hold('BASE_CHANGED', 'a base ou a develop mudou desde a decisão')
+
+
 def _may_have_written(hold):
     """After a failed PUT: could the merge have been done anyway? Only a definite refusal says no.
 
@@ -263,11 +276,8 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
                 raise Hold('ALREADY_MERGED_DIFFERENTLY', 'o PR foi mesclado sobre outra base')
             out.update(result='ALREADY_MERGED', merge_commit_sha=live['merge_commit_sha'])
             return out
-        if live['state'] != 'open' or live['draft'] is not False or live['base_ref'] != policy['base_ref']:
-            raise Hold('PR_NOT_OPEN', f'state={live["state"]} draft={live["draft"]} base={live["base_ref"]}')
-        if live['head_sha'] != head:
-            raise Hold('HEAD_CHANGED', 'o head mudou desde a decisão')
-        if live['base_sha'] != base or api.develop_sha() != base:
+        still_decided(live, policy, head, base)
+        if api.develop_sha() != base:
             raise Hold('BASE_CHANGED', 'a base ou a develop mudou desde a decisão')
         for _ in range(MERGEABLE_RETRIES):
             if live['mergeable_state'] not in (None, 'unknown'):
@@ -275,8 +285,9 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
             # GitHub computes the state after a push: unknown is "not yet", read again (bounded) before saying no
             SLEEP(MERGEABLE_WAIT)
             live = api.pull(number)
-            if live['merged'] or live['head_sha'] != head or live['base_sha'] != base or live['state'] != 'open':
-                raise Hold('HEAD_CHANGED', 'o PR mudou enquanto se esperava o estado de mesclagem')
+            if live['merged']:
+                raise Hold('HEAD_CHANGED', 'o PR foi mesclado enquanto se esperava o estado de mesclagem')
+            still_decided(live, policy, head, base)  # every reading gets the whole validation, not only the SHAs
         if live['mergeable_state'] != 'clean':
             raise Hold('PR_NOT_CLEAN', f'mergeable_state={live["mergeable_state"]!r}: o GitHub não o dá como pronto para mesclar')
         position = api.compare(base, head)
@@ -305,7 +316,8 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
             raise Hold('MERGE_NOT_CONFIRMED', 'a API confirmou o merge sem o commit')
         after = api.pull(number)
         parents = api.parents(answer['sha'])
-        if not after['merged'] or after['merge_commit_sha'] != answer['sha'] or sorted(parents) != sorted([base, head]):
+        if (not after['merged'] or after['merge_commit_sha'] != answer['sha'] or sorted(parents) != sorted([base, head])
+                or after['base_ref'] != policy['base_ref']):
             raise Hold('MERGE_READBACK_DIFFERS', 'o merge lido de volta não tem a base e o head decididos')
         out.update(result='MERGED', merge_commit_sha=answer['sha'])
     except Hold as hold:

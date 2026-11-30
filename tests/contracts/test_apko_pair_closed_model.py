@@ -18,7 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / 'pipeline/mechanical-update/D19.json').read_text(encoding='utf-8'))
 FRAMEWORKS = ROOT / 'pipeline' / 'frameworks'
-FOREIGN = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85  \t]')
+# Every control character but the line feed (tab, CR, VT, FF, ...) and the Unicode line terminators (NEL, LS, PS) end or
+# shape a line for some YAML readers. Non-ASCII text in a comment is fine (the real files have Portuguese comments); a
+# Unicode space is not blank here: only ASCII spaces make a line blank, so it stays in the lines compared with the model.
+FOREIGN = re.compile('[\x00-\x09\x0b-\x1f\x7f\x85\u2028\u2029]')
 
 
 def model(unit, dev):
@@ -31,8 +34,9 @@ def model(unit, dev):
 def problems(text, unit, dev):
     """The reasons a definition is not the closed model of its variant; empty when it is."""
     if FOREIGN.search(text):
-        return ['a line terminator or a tab that the model does not have']
-    kept = [line for line in text.split('\n') if line.strip() and not line.lstrip().startswith('#')]
+        return ['a character the model does not have: a tab, a carriage return, a Unicode space or another line terminator']
+    # blank means only ASCII spaces; a comment is a line whose first non-space character is # (ASCII spaces only)
+    kept = [line for line in text.split('\n') if line.strip(' ') and not line.lstrip(' ').startswith('#')]
     wanted = model(unit, dev)
     if kept == wanted:
         return []
@@ -65,6 +69,27 @@ class AttackTests(unittest.TestCase):
             with self.subTest(case=label):
                 text = base.replace('NODE_OPTIONS: --use-openssl-ca', 'NODE_OPTIONS: --use-openssl-ca # note') if extra is None else base + extra
                 self.assertTrue(problems(text, 'nodejs22', False))
+
+    def test_no_unicode_space_or_scalar_continuation_hides_in_a_line_the_filter_drops(self):
+        """Second review of #302: a no-break space is content, and an indented line after a plain scalar continues its value."""
+        base = self.real()
+        cases = (
+            ('a no-break space as a blank line', base + '\u00a0\n'),
+            ('a no-break space before a comment', base + '\u00a0# c\n'),
+            ('an ideographic space as a blank line', base + '\u3000\n'),
+            ('an en space as a blank line', base + '\u2002\n'),
+            ('a no-break space as the indentation of a continuation', base.replace('--use-openssl-ca\n', '--use-openssl-ca\n\u00a0\u00a0--extra\n')),
+            ('a continuation line by ASCII spaces', base.replace('--use-openssl-ca\n', '--use-openssl-ca\n    --extra-option\n')),
+            ('a continuation after a comment line', base.replace('--use-openssl-ca\n', '--use-openssl-ca\n    # note\n  more\n')),
+            ('a tab as a blank line', base + '\t\n'), ('a vertical tab', base + '\x0b\n'), ('a next-line character', base + '\x85\n'),
+            ('a line separator', base + '\u2028\n'), ('a zero-width space', base + '\u200b\n'),
+            ('a next-line character inside a comment', base + '# c\x85EXTRA: 1\n'), ('a line separator inside a comment', base + '# c\u2028EXTRA: 1\n'),
+            ('a paragraph separator inside a comment', base + '# c\u2029EXTRA: 1\n'), ('a carriage return inside a comment', base + '# c\rEXTRA: 1\n'),
+            ('a form feed inside a comment', base + '# c\x0cEXTRA: 1\n'), ('a tab inside a comment', base + '# c\tEXTRA\n'))
+        for label, text in cases:
+            with self.subTest(case=label):
+                self.assertTrue(problems(text, 'nodejs22', False), label)
+        self.assertEqual(problems(base + '   \n  # an indented comment\n', 'nodejs22', False), [])
 
     def test_a_changed_value_or_a_missing_line_or_the_other_variant_is_refused(self):
         base = self.real()

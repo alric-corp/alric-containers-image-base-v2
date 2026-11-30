@@ -397,6 +397,38 @@ class ExecuteTests(unittest.TestCase):
         finally:
             merge.SLEEP = original
 
+    def test_every_reading_gets_the_whole_validation_not_only_the_shas(self):
+        """Second review of #302: a target renamed to the same commit, or a draft, seen while the state is awaited."""
+        for change, code in (({'base_ref': 'main'}, 'PR_NOT_OPEN'), ({'draft': True}, 'PR_NOT_OPEN'), ({'state': 'closed'}, 'PR_NOT_OPEN'),
+                             ({'base_ref': 'develop2'}, 'PR_NOT_OPEN'), ({'base_sha': 'c' * 40}, 'BASE_CHANGED'), ({'head_sha': 'c' * 40}, 'HEAD_CHANGED')):
+            with self.subTest(change=change):
+                api = FakeApi()
+                real = api.pull
+                reads = []
+                def moving(number, real=real, change=change, reads=reads):
+                    got = real(number)
+                    reads.append(1)
+                    got['mergeable_state'] = 'unknown' if len(reads) == 1 else 'clean'
+                    if len(reads) > 1:
+                        got.update(change)
+                    return got
+                api.pull = moving
+                self.held(api, code)
+
+    def test_the_merge_is_confirmed_only_into_the_branch_of_the_policy(self):
+        api = FakeApi()
+        original = api.pull
+        calls = []
+        def pull(number):
+            got = original(number)
+            calls.append(1)
+            if got['merged']:
+                got['base_ref'] = 'main'
+            return got
+        api.pull = pull
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGED_UNVERIFIED', 'MERGE_READBACK_DIFFERS'), out)
+
     def test_the_new_version_must_be_greater_in_the_decision_the_executor_reads(self):
         base = decision()
         for old, new in (('1.2.4', '1.2.3'), ('1.2.4', '1.2.4'), ('1.9.0', '1.10.0x'), ('2.0.0', '1.99.99')):
