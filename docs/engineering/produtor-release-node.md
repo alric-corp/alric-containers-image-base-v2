@@ -186,6 +186,12 @@ As linhas são ordenadas pelo caminho relativo à pasta do componente. Dois tarb
   - `proposta.json`, com `approval: none`;
   - com `INHERITABLE`, também o `assessment.proposto.json`: os sujeitos aprovados revinculados aos `bin/node` novos, com as mesmas provas e o mesmo estado. Uma prova ligada a um executável (zlib por corpo de função) fica listada para o gate refazer.
 - **É uma proposta para revisão, nunca aprovação.** O gerador continua exigindo o `assessment.json` do commit de confiança byte a byte (`D41_ASSESSMENT_NOT_APPROVED`), até um PR revisado trazer os sujeitos.
+- **Para o consumidor da #218 (condições da Claude A, 30/11):**
+  - O `approval` é a constante `none`, nunca texto livre. Os nomes e valores do inventário são validados pelo mesmo esquema do assessment, e os nomes de pasta de `deps/` também são validados no produtor.
+  - Os mesmos insumos dão os mesmos bytes. O job protegido recalcula tudo (`adquirir --source`, `montar`, `medir`, `inventario`) com o código do checkout protegido, e um artefato só vale se os bytes recalculados forem iguais.
+  - O destino único do `assessment.proposto.json` no repositório é `pipeline/release/<unidade>/coverage/assessment.json`, o arquivo inteiro: os sujeitos aprovados e os revinculados, cada um com o rótulo `version`.
+  - As saídas são estáveis: 0 (`SAME_RELEASE`, `INHERITABLE`), 2 (`DIFFERS`) e 1 (falha).
+  - A classe só abre depois da regra do Owner (`evidencia-d41-d46-automatica.md` §2.5, item 5). Até lá, a proposta é só dado.
 
 **Mapa componente → pasta** (`COMPONENT_DIRS`):
 - `ares` → `cares`;

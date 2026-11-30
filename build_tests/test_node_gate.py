@@ -1161,7 +1161,7 @@ class InventoryProposalTests(unittest.TestCase):
         proposal = self.run_inventory(produced)
         self.assertEqual(proposal['result'], 'INHERITABLE')
         self.assertEqual(set(self.states(proposal).values()), {'INHERITED'})
-        self.assertTrue(proposal['approval'].startswith('none'))
+        self.assertEqual(proposal['approval'], 'none')  # a constant, never free text a consumer could write
         self.assertEqual(proposal['approved']['assessment_sha256'],
                          gate.sha((self.release / 'coverage/assessment.json').read_bytes()))  # never the candidate's
         self.assertEqual(proposal['candidate']['empty_keys'], ['nghttp3', 'ngtcp2'])
@@ -1233,6 +1233,21 @@ class InventoryProposalTests(unittest.TestCase):
         (produced / 'medicao.json').write_text(json.dumps(doc))
         with self.assertRaisesRegex(ValueError, 'difere entre as arquiteturas'):
             self.run_inventory(produced)
+
+    def test_the_proposal_is_deterministic_for_the_same_inputs(self):
+        produced = self.candidate()
+        first, second = self.run_inventory(produced, out='first'), self.run_inventory(produced, out='second')
+        self.assertEqual(first, second)
+        for name in ('proposta.json', 'assessment.proposto.json'):
+            self.assertEqual((self.outside / 'first' / name).read_bytes(), (self.outside / 'second' / name).read_bytes(), name)
+
+    def test_names_and_values_outside_the_assessment_schema_are_refused(self):
+        for inventory, empty in (({**INVENTORY, '../escape': '1'}, []), ({**INVENTORY, 'zlib': '1.3.2 /etc'}, []),
+                                 (INVENTORY, ['Not_A_Key'])):
+            with self.subTest(inventory=sorted(set(inventory) - set(INVENTORY)), empty=empty):
+                produced = self.candidate(inventory=inventory, empty=empty)
+                with self.assertRaisesRegex(ValueError, 'fora do esquema do assessment'):
+                    self.run_inventory(produced)
 
     def test_a_proof_bound_to_one_executable_is_left_for_the_gate(self):
         self.assessment['subjects'] = [self.subject(a, gate.sha(self.approved_binaries[a]), kind='zlib_negative_length_signed_shift_v1')

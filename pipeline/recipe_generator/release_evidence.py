@@ -428,6 +428,8 @@ def deps_digests(tarball: bytes, prefix: str) -> tuple[dict[str, str], dict[str,
                 if not name.startswith(base):
                     continue
                 component, _, inner = name[len(base):].partition("/")
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", component):
+                    raise ProducerError("source", f"deps/{component[:64]!r} is not a plain component name")
                 if not inner:  # deps/<component> itself, or a file directly under deps/
                     if member.isreg():
                         handle = archive.extractfile(member)

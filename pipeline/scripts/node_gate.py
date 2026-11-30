@@ -819,6 +819,8 @@ PROCESS_ARCH = {'amd64': 'x64', 'arm64': 'arm64'}
 UNIT_LINES = {'nodejs22': '22', 'nodejs24': '24'}
 CANONICAL = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 MEASUREMENT_SCHEMA = 'node-raw-measurement-v1'
+INVENTORY_NAME = '[a-z][a-z0-9_]{0,63}'  # the inventory keys load_coverage admits
+INVENTORY_VALUE = '[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}'  # a version label: no space, no slash, no free text
 PROPOSAL_SCHEMA = 'node-d41-inventory-proposal-v1'
 # process.versions key -> the deps/<directory> trees that hold it, first present wins; the same choice on both sides,
 # else the tree changed. simdutf lives in deps/v8/third_party/simdutf on the 24 line; nghttp3 in deps/ngtcp2.
@@ -992,6 +994,14 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
     if by_arch['amd64']['inventory'] != by_arch['arm64']['inventory'] or by_arch['amd64']['empty_keys'] != by_arch['arm64']['empty_keys']:
         raise ValueError('o inventário medido difere entre as arquiteturas: não há uma proposta única')
     inventory, empty_keys = by_arch['amd64']['inventory'], by_arch['amd64']['empty_keys']
+    # Only names and values the assessment schema admits (load_coverage): nothing of the proposal is free text that a
+    # consumer could turn into a path or a written value.
+    if (not isinstance(inventory, dict) or not 1 <= len(inventory) <= 64
+            or any(not isinstance(k, str) or not re.fullmatch(INVENTORY_NAME, k) or k in INVENTORY_METADATA
+                   or not isinstance(v, str) or not re.fullmatch(INVENTORY_VALUE, v) for k, v in inventory.items())
+            or not isinstance(empty_keys, list)
+            or any(not isinstance(k, str) or not re.fullmatch(INVENTORY_NAME, k) for k in empty_keys)):
+        raise ValueError('inventário medido fora do esquema do assessment')
 
     # The candidate, bound to the producer's output (PINS and the signed manifest it verified).
     pins_bytes = plain_file(produced / f'v{version}' / 'PINS')
@@ -1057,8 +1067,7 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
     result = 'SAME_RELEASE' if same else 'INHERITABLE' if inheritable else 'DIFFERS'
 
     proposal = {'schema': PROPOSAL_SCHEMA, 'unit': unit, 'result': result,
-                'approval': 'none: a proposal of evidence for review; the D41 gate keeps requiring the approved '
-                            'assessment of the trust commit',
+                'approval': 'none',  # a constant: a proposal for review; the D41 gate keeps requiring the trust commit's
                 'candidate': {'version': version, 'pins_sha256': sha(pins_bytes), 'inventory': inventory,
                               'empty_keys': empty_keys,
                               'subjects': [{k: by_arch[a][k] for k in ('architecture', 'node_sha256', 'tarball_sha256')}

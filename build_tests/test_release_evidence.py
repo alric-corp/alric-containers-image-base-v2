@@ -1549,6 +1549,7 @@ class SourceInventoryTests(ProducerCase):
             "a member twice": [*SOURCE_MEMBERS, (f"{SRC}/deps/uv/include/uv.h", "file", b"again\n", 0o644)],
             "a FIFO in deps": [*SOURCE_MEMBERS, (f"{SRC}/deps/zlib/pipe", "fifo", b"", 0o644)],
             "no deps tree": [m for m in SOURCE_MEMBERS if "/deps" not in m[0]],
+            "a component name that is not plain": [*SOURCE_MEMBERS, (f"{SRC}/deps/bad name/x.c", "file", b"", 0o644)],
         }
         for name, members in cases.items():
             with self.subTest(case=name):
