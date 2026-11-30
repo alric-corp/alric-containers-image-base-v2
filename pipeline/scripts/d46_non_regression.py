@@ -74,6 +74,10 @@ from urllib.parse import urlsplit
 ALGORITHM = {"name": "d46_non_regression", "version": "3"}
 WOLFI_ARCHES = ("x86_64", "aarch64")
 SUBJECT_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
+# The checkout this code runs from. Code (tools/wolfi_monitor) and trust (the pinned Wolfi key) come from here,
+# never from the REPO_ROOT argument, which may be a candidate tree read as data (PINS, assessment): #255, the
+# coverage_evidence class of #218 runs this tool from the protected checkout over a candidate.
+TRUST_ROOT = Path(__file__).resolve().parents[2]
 WOLFI_KEY = "pipeline/melange/keys/wolfi-signing.rsa.pub"
 WOLFI_KEY_RECORD = "pipeline/melange/keys/wolfi-signing-key.json"
 EXCEPTIONS = "EXCECOES.json"  # declared exceptions, in the sources (MANIFEST), never an official source
@@ -228,13 +232,24 @@ def release_inputs(repo: Path, unit: str, version: str) -> tuple[dict, dict]:
 
 # ---------------------------------------------------------------------------------------------- capture
 
-def _wolfi_selection(repo: Path, raw: dict[str, bytes], closure: tuple[str, ...]) -> tuple[dict, dict]:
-    """Signature check of each APKINDEX and the newest closure block per architecture."""
-    sys.path.insert(0, str(repo))
-    from tools.wolfi_monitor import apkindex  # noqa: E402  (#215: signed APKINDEX)
+def _trusted_module(name: str):
+    """A module of the trusted checkout (TRUST_ROOT), never of the tree under evaluation."""
+    import importlib
+    if str(TRUST_ROOT) not in sys.path:
+        sys.path.insert(0, str(TRUST_ROOT))
+    module = importlib.import_module(name)
+    if not Path(module.__file__).resolve().is_relative_to(TRUST_ROOT):
+        raise EvidenceError(f"{name} was loaded from {module.__file__}, not from the trusted checkout")
+    return module
 
-    key_bytes = (repo / WOLFI_KEY).read_bytes()
-    if sha256(key_bytes) != json.loads((repo / WOLFI_KEY_RECORD).read_text())["expected_sha256"]:
+
+def _wolfi_selection(raw: dict[str, bytes], closure: tuple[str, ...]) -> tuple[dict, dict]:
+    """Signature check of each APKINDEX and the newest closure block per architecture, with the code and the
+    pinned key of the trusted checkout."""
+    apkindex = _trusted_module("tools.wolfi_monitor.apkindex")  # #215: signed APKINDEX
+
+    key_bytes = (TRUST_ROOT / WOLFI_KEY).read_bytes()
+    if sha256(key_bytes) != json.loads((TRUST_ROOT / WOLFI_KEY_RECORD).read_text())["expected_sha256"]:
         raise EvidenceError("the pinned Wolfi key differs from its record")
     signatures, selected = {}, {}
     for arch in WOLFI_ARCHES:
@@ -288,8 +303,7 @@ def _gh_reader(ident: str) -> bytes | None:
 
 
 def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_gh_reader) -> None:
-    sys.path.insert(0, str(repo))
-    from tools.wolfi_monitor import fetch  # noqa: E402  (#215: the GET-only collector)
+    fetch = _trusted_module("tools.wolfi_monitor.fetch")  # #215: the GET-only collector
 
     policy = unit_policy(unit)
     version = release_version(repo, unit, version)
@@ -306,7 +320,7 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_g
 
         raw = {arch: get(f"apkindex-{arch}", "apkindex", f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz")
                for arch in WOLFI_ARCHES}
-        _, selected = _wolfi_selection(repo, raw, policy["closure"])
+        _, selected = _wolfi_selection(raw, policy["closure"])
         origins = {re.search(r"^o:(.*)$", b, re.M).group(1) for blocks in selected.values() for b in blocks}
         secdb = json.loads(get("secdb", "secdb", "https://packages.wolfi.dev/os/security.json"))
         identifiers = {i for p in secdb["packages"] if p["pkg"]["name"] in origins
@@ -404,7 +418,7 @@ def recortar(capture_dir: Path, repo: Path, out: Path, unit: str) -> None:
         origins[rel] = {**capture.origin(label, cut), **(extra or {})}
 
     raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
-    signatures, selected = _wolfi_selection(repo, raw, policy["closure"])
+    signatures, selected = _wolfi_selection(raw, policy["closure"])
     for arch in WOLFI_ARCHES:
         put(f"wolfi/apkindex-{arch}.txt", "\n".join(selected[arch]).encode(), f"apkindex-{arch}",
             "the newest block of each closure package", {"signature": signatures[arch]})
@@ -1396,7 +1410,7 @@ def check_originals(src: Sources, capture_dir: Path, repo: Path, unit: str) -> N
         if record is None or record["sha256"] != origin["original_sha256"]:
             raise EvidenceError(f"{rel}: the preserved original differs from ORIGENS.json")
     raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
-    signatures, selected = _wolfi_selection(repo, raw, unit_policy(unit)["closure"])
+    signatures, selected = _wolfi_selection(raw, unit_policy(unit)["closure"])
     for arch in WOLFI_ARCHES:
         rel = f"wolfi/apkindex-{arch}.txt"
         if src.text(rel) != "\n".join(selected[arch]) or src.origins["files"][rel]["signature"] != signatures[arch]:
@@ -1407,7 +1421,7 @@ def frescor(src: Sources, capture_dir: Path, repo: Path, unit: str) -> list[str]
     """Differences between the evidence's Wolfi side and a newer capture (empty: still fresh)."""
     capture = Capture(capture_dir)
     raw = {arch: capture.body(f"apkindex-{arch}") for arch in WOLFI_ARCHES}
-    _, selected = _wolfi_selection(repo, raw, unit_policy(unit)["closure"])
+    _, selected = _wolfi_selection(raw, unit_policy(unit)["closure"])
     diffs = [f"APKINDEX {arch} closure entries changed" for arch in WOLFI_ARCHES
              if src.text(f"wolfi/apkindex-{arch}.txt") != "\n".join(selected[arch])]
     secdb = json.loads(capture.body("secdb"))
@@ -1432,7 +1446,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--version", default=None)
         if name == "verificar":
             p.add_argument("--originais", type=Path, default=None)
+            p.add_argument("--json", action="store_true",
+                           help="one closed JSON line instead of the RESULT line (for the #218 verifier)")
     args = parser.parse_args(argv)
+    if args.mode == "verificar" and args.json:
+        return _verificar_json(args)
     try:
         if args.mode == "capturar":
             capturar(args.repo, args.out, args.unit, args.version)
@@ -1467,6 +1485,46 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - every failure ends in one RESULT line
         print(f"RESULT FAIL internal: {type(exc).__name__}: {exc}")
         return 1
+
+
+def _verificar_json(args) -> int:
+    """verificar for a machine consumer: exactly one JSON line with sorted keys. Exit 0 only when the sources
+    recalculate to exactly the evidence bytes ("reproduced"); a reproduced evidence may still list regressions,
+    which the consumer holds (D46): exit 0 says "the evidence is the recalculation", never "no regression"."""
+    doc = {"result": "FAIL", "code": "internal", "unit": args.unit, "version": None, "evidence_sha256": None,
+           "sources_manifest_sha256": None, "algorithm": ALGORITHM, "regressions": [], "unfixed_known_cves": [],
+           "differences": []}
+    try:
+        for label, path, code in (("sources", args.sources, "sources-missing"), ("evidence", args.evidence, "evidence-missing")):
+            if path.is_symlink() or not path.exists():
+                raise _Missing(code, f"{label} {path} is absent")
+        src = Sources(args.sources)
+        doc.update(version=src.origins.get("release"), sources_manifest_sha256=src.manifest_sha256)
+        result = decide(src, args.repo, args.unit)
+        recalculated = recalcular(src, args.repo, args.unit)
+        if args.originais is not None:
+            check_originals(src, args.originais, args.repo, args.unit)
+        evidence = json.loads(recalculated)
+        doc.update(evidence_sha256=sha256(recalculated), unfixed_known_cves=evidence["unfixed_known_cves"],
+                   regressions=sorted({r["id"] for r in result["rows"] if r["decision"] == "REGRESSION"}))
+        if args.evidence.is_symlink() or not args.evidence.is_file() or args.evidence.read_bytes() != recalculated:
+            doc.update(code="differs", differences=["the recalculation does not reproduce the evidence bytes"])
+        else:
+            doc.update(result="PASS", code="reproduced")
+    except _Missing as exc:
+        doc.update(code=exc.code, differences=[str(exc)])
+    except EvidenceError as exc:
+        doc.update(code="sources", differences=[str(exc)])
+    except Exception as exc:  # noqa: BLE001 - one closed line, whatever happens
+        doc.update(differences=[f"{type(exc).__name__}: {exc}"])
+    sys.stdout.write(json.dumps(doc, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n")
+    return 0 if doc["result"] == "PASS" else 1
+
+
+class _Missing(Exception):
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -549,6 +550,99 @@ class ExceptionTests(unittest.TestCase):
             (root / d46.EXCEPTIONS).write_text(json.dumps({"schema": 1, "exceptions": []}))
             with self.assertRaisesRegex(d46.EvidenceError, "files and MANIFEST differ"):
                 d46.Sources(root)
+
+
+class TrustedCheckoutTests(unittest.TestCase):
+    """The REPO_ROOT argument may be a candidate tree read as data (the coverage_evidence class of #218): the code
+    of tools/wolfi_monitor and the pinned Wolfi key always come from the checkout this tool runs from."""
+
+    def test_the_trusted_root_is_the_checkout_of_the_tool(self) -> None:
+        self.assertEqual(d46.TRUST_ROOT, ROOT)
+        module = d46._trusted_module("tools.wolfi_monitor.apkindex")
+        self.assertTrue(Path(module.__file__).resolve().is_relative_to(ROOT))
+
+    def test_a_module_loaded_from_elsewhere_is_refused(self) -> None:
+        import types
+        fake = types.ModuleType("tools.wolfi_monitor.apkindex")
+        fake.__file__ = "/candidate/tools/wolfi_monitor/apkindex.py"
+        with mock.patch.dict(sys.modules, {"tools.wolfi_monitor.apkindex": fake}):
+            with self.assertRaisesRegex(d46.EvidenceError, "not from the trusted checkout"):
+                d46._trusted_module("tools.wolfi_monitor.apkindex")
+
+    def test_the_wolfi_key_and_code_never_come_from_the_data_root(self) -> None:
+        apkindex = d46._trusted_module("tools.wolfi_monitor.apkindex")
+        trusted_key = (ROOT / d46.WOLFI_KEY).read_bytes()
+        seen = []
+
+        def verify(raw, parsed, key):
+            seen.append(key)
+            return {"verified": False, "reason": "stop here"}
+
+        with tempfile.TemporaryDirectory() as name:
+            data = Path(name)
+            (data / "tools/wolfi_monitor").mkdir(parents=True)
+            (data / "tools/wolfi_monitor/__init__.py").write_text("raise SystemExit('candidate code ran')\n")
+            (data / "tools/wolfi_monitor/apkindex.py").write_text("raise SystemExit('candidate code ran')\n")
+            (data / d46.WOLFI_KEY).parent.mkdir(parents=True)
+            (data / d46.WOLFI_KEY).write_text("-----BEGIN PUBLIC KEY-----\nnot the pinned key\n-----END PUBLIC KEY-----\n")
+            with mock.patch.object(apkindex, "read", return_value={}), mock.patch.object(apkindex, "verify", verify):
+                with self.assertRaisesRegex(d46.EvidenceError, "stop here"):
+                    d46._wolfi_selection({"x86_64": b"", "aarch64": b""}, d46.UNITS[UNIT]["closure"])
+        self.assertEqual(seen, [trusted_key.decode()])
+        # A data root with its own tools/ and key changes nothing in a verification of the real evidence.
+        with tempfile.TemporaryDirectory() as name:
+            data = Path(name)
+            shutil.copytree(ROOT / "pipeline/release/nodejs24", data / "pipeline/release/nodejs24")
+            (data / "tools/wolfi_monitor").mkdir(parents=True)
+            (data / "tools/wolfi_monitor/apkindex.py").write_text("raise SystemExit('candidate code ran')\n")
+            code, out = run("verificar", str(SOURCES), str(data), str(EVIDENCE), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+
+class VerificarJsonTests(unittest.TestCase):
+    """verificar --json for the #218 verifier: one closed line; exit 0 only when the evidence is reproduced."""
+
+    KEYS = ["algorithm", "code", "differences", "evidence_sha256", "regressions", "result", "sources_manifest_sha256",
+            "unfixed_known_cves", "unit", "version"]
+
+    def doc(self, *args):
+        code, out = run("verificar", *map(str, args), "--json")
+        self.assertEqual(out.count("\n"), 1, out)
+        doc = json.loads(out)
+        self.assertEqual(sorted(doc), self.KEYS)
+        self.assertEqual(out, json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n")
+        return code, doc
+
+    def test_both_evidences_are_reproduced_and_list_their_regressions(self) -> None:
+        code, doc = self.doc(SOURCES, ROOT, EVIDENCE)
+        self.assertEqual((code, doc["result"], doc["code"]), (0, "PASS", "reproduced"))
+        self.assertEqual(doc["evidence_sha256"], hashlib.sha256(EVIDENCE.read_bytes()).hexdigest())
+        self.assertEqual((doc["unit"], doc["version"], doc["algorithm"]), (UNIT, "24.22.3", d46.ALGORITHM))
+        self.assertEqual(doc["regressions"], REGRESSIONS)
+        self.assertEqual(doc["unfixed_known_cves"], json.loads(EVIDENCE.read_text())["unfixed_known_cves"])
+        code, doc = self.doc(SOURCES_22, ROOT, EVIDENCE_22, "--unit", UNIT_22)
+        self.assertEqual((code, doc["code"], doc["regressions"]), (0, "reproduced", REGRESSIONS_22))
+
+    def test_a_reproduction_is_the_only_success(self) -> None:
+        data = bytearray(EVIDENCE.read_bytes())
+        at = data.index(b'"sources_manifest_sha256": "') + len(b'"sources_manifest_sha256": "')
+        data[at:at + 1] = b"0" if data[at:at + 1] != b"0" else b"1"
+        with tempfile.TemporaryDirectory() as name:
+            forged = Path(name) / "non-regression.json"
+            forged.write_bytes(bytes(data))  # same size, one byte changed
+            code, doc = self.doc(SOURCES, ROOT, forged)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "differs"))
+            self.assertEqual(doc["evidence_sha256"], hashlib.sha256(EVIDENCE.read_bytes()).hexdigest())
+            code, doc = self.doc(SOURCES, ROOT, Path(name) / "absent.json")
+            self.assertEqual((code, doc["code"]), (1, "evidence-missing"))
+            code, doc = self.doc(Path(name) / "no-sources", ROOT, EVIDENCE)
+            self.assertEqual((code, doc["code"]), (1, "sources-missing"))
+        tmp, root = copy_sources()
+        with tmp:
+            (root / "cna/CVE-2026-27171.json").write_text("{}")
+            code, doc = self.doc(root, ROOT, EVIDENCE)
+        self.assertEqual((code, doc["code"]), (1, "sources"))
+        self.assertIn("differs from MANIFEST", doc["differences"][0])
 
 
 class SourcesIntegrityTests(unittest.TestCase):
