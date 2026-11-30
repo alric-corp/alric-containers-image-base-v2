@@ -401,6 +401,25 @@ class FileJournal:
         return self._load(f'{key}.attempt.json'), self._load(f'{key}.result.json')
 
 
+class RetryJournal:
+    """A separate create-once journal key for a retry admitted against an exact set of failed runs."""
+
+    def __init__(self, parent, failed_runs):
+        self.parent, self.failed_runs = parent, sorted(failed_runs)
+
+    def _key(self, key):
+        return digest({'step': key, 'failed_runs': self.failed_runs})
+
+    def begin(self, key, record):
+        return self.parent.begin(self._key(key), record)
+
+    def finish(self, key, result):
+        return self.parent.finish(self._key(key), result)
+
+    def read(self, key):
+        return self.parent.read(self._key(key))
+
+
 def canonical(value):
     """Canonical JSON: sorted keys, ASCII, one final newline. The same value gives the same bytes."""
     return json.dumps(value, sort_keys=True, ensure_ascii=True, indent=2) + '\n'
@@ -1277,14 +1296,17 @@ def check_build_origin(observation, source_sha):
     return _sorted_refusals(out)
 
 
-def runs_like(reader, dispatch):
+def runs_like(reader, dispatch, *, created_since=None):
     """Every run of the workflow and branch of a dispatch that has its title: ('OK', runs) or UNKNOWN."""
     title = dispatch['correlation']['expected_display_title']
     if title is None:
         return 'UNKNOWN', 'the run title cannot be predicted'
     repository = dispatch['repository']
+    query = {'branch': dispatch['ref'], 'event': 'workflow_dispatch'}
+    if created_since is not None:
+        query['created'] = '>=' + created_since
     state, rows = _listing(reader, f"/repos/{repository}/actions/workflows/{dispatch['workflow']}/runs",
-                           {'branch': dispatch['ref'], 'event': 'workflow_dispatch'}, 'workflow_runs')
+                           query, 'workflow_runs')
     if state != 'OK':
         return 'UNKNOWN', rows
     runs = []
@@ -1518,7 +1540,7 @@ def _title_pending(observed):
         for item in observed['refusals'])
 
 
-def _settle(dispatch, reader, record, response, polls, wait):
+def _settle(dispatch, reader, record, response, polls, wait, *, created_since=None):
     """What is known after the dispatch call. It reads and never sends: it has no transport.
 
     `response` is {"status", "run_id", "urls_agree"} as the answer gave them. Returns the
@@ -1562,7 +1584,7 @@ def _settle(dispatch, reader, record, response, polls, wait):
     for round_ in range(polls):
         if round_:
             wait()
-        state, after = runs_like(reader, dispatch)
+        state, after = runs_like(reader, dispatch, created_since=created_since)
         if state == 'OK':
             candidates = [run for run in after if not _not_this_dispatch(run, dispatch, record)]
             if candidates:
@@ -1738,6 +1760,11 @@ def execute(dispatch, transport, reader, context, authorize, journal=None, clock
         result['repetition'] = 'BLOCKED'
         return stop('PRIOR_ATTEMPT_EXISTS', 'an attempt of this key was recorded meanwhile')
 
+    # A governed authorization carries the absolute validity interval of its verified decision.
+    # Disk IO to reserve the attempt may cross either boundary after the authorizer returned.
+    if 'valid_until' in answer and not (type(answer.get('valid_from')) is int and type(answer['valid_until']) is int
+                                        and answer['valid_from'] <= clock() < answer['valid_until']):
+        return stop('NOT_AUTHORIZED', 'the authorization expired before the request could be sent')
     result['dispatch_calls'] = 1
     result['repetition'] = 'BLOCKED'
     try:

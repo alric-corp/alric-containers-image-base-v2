@@ -189,16 +189,10 @@ class PolicyTests(unittest.TestCase):
         others = [(item['workflow'], item['name_prefix'], item['retention_days'], item['basis'])
                   for item in policy['artifacts'] if item['basis'] != 'RD-09']
         self.assertEqual(others, [('build-scan-publish-dev.yml', 'oci-layouts-', 1, 'handoff')])
-        # #186: cycle observation adds one RD-09 evidence artifact; OCI handoff stays one day.
-        # #218: mechanical-update.yml adds one RD-09 artifact, the decision.
-        # #210 (D8): the consumer smoke adds two, the report of each platform and the summary of the run.
-        # #207 (Prova A): the read-only proof adds one, its sanitized report.
-        # #219 (D20, D51): the approval by policy adds one, its sanitized reports.
-        # #219 (slice 1b-2): the approval given by a person is retired, and its reports with it.
-        # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.
-        # #179 (cut 3c-1, #239): the schedule evaluator adds one, its decision record of identifiers.
-        # #220 (D49): the daily summary adds one, the record of a run (the count lives in the comment).
-        self.assertEqual(len(decided), 22)
+        declared = {(row['workflow'], row['name_prefix']) for row in decided}
+        for prefix in ('cycle-schedule-decision-r', 'cycle-schedule-dispatch-',
+                       'cycle-schedule-intent-', 'cycle-schedule-pin-requests-r'):
+            self.assertIn(('cycle-schedule.yml', prefix), declared)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

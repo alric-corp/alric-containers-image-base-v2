@@ -71,7 +71,10 @@ DETECTION_MEMBER = 'deteccao.json'
 DETECTION_LIMIT = 4 * 1024 * 1024
 CHAIN_WORKFLOW = 'cycle-dev.yml'
 CHAIN_FAILURES = ('failure', 'timed_out')
-CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}(?: resume [A-Za-z0-9-]{1,40})?')
+DECISION_ID = r'[1-9][0-9]{0,18}'
+DECISION_REF = rf'r{DECISION_ID}-a{DECISION_ID}\.{DECISION_ID}\.[0-9a-f]{{64}}\.[0-9a-f]{{64}}'
+CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}'
+                         rf'(?: resume [A-Za-z0-9-]{{1,40}}| decision {DECISION_REF})?')
 CHAIN_RECORD = re.compile(r'cycle-dev-record-r([1-9][0-9]*)-a([1-9][0-9]{0,2})')
 CHAIN_RECORD_MEMBER = 'cycle-record.json'
 CONSUMPTION_RUNS = 10            # the newest cycle runs of the window whose record is read: a bound on the requests
