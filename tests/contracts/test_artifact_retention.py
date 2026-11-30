@@ -198,7 +198,8 @@ class PolicyTests(unittest.TestCase):
         # #179 (cut 1, #239): the cycle workflow adds one, its record of identifiers.
         # #179 (cut 3c-1, #239): the schedule evaluator adds one, its decision record of identifiers.
         # #220 (D49): the daily summary adds one, the record of a run (the count lives in the comment).
-        self.assertEqual(len(decided), 22)
+        # #237 keeps the DEV preflight receipt independently of the closed per-member evidence.
+        self.assertEqual(len(decided), 23)
 
     def test_a_policy_out_of_form_is_refused(self):
         def changed(change):

@@ -948,6 +948,8 @@ class NothingOfThePublicationInTheBuildJobTests(unittest.TestCase):
             (BUILD, 'scan-evidence-${{ github.run_attempt }}'):
                 'pipeline/reports/\npipeline/reports-version.txt\npipeline/melange/melange-version.txt\n',
             (BUILD, 'oci-layouts-${{ github.run_attempt }}'): 'pipeline/upload-layouts/',
+            (PUBLISH, 'dev-publish-preflight-r${{ github.run_id }}-a${{ github.run_attempt }}'):
+                '${{ runner.temp }}/dev-publish-preflight/reports/',
             (PUBLISH, 'publish-evidence-${{ github.run_attempt }}'): 'pipeline/reports/publish/'})
 
 
@@ -1025,8 +1027,11 @@ class BatchPublishTests(unittest.TestCase):
         # It already published one image per line of the build job; a batch only gives it more
         # lines. Nothing of it changed: the condition, the token, the group of the destination,
         # the steps, the script it calls and the evidence it keeps.
-        self.assertEqual(sha256(DOC['jobs'][PUBLISH]), PUBLISH_JOB_OF_THE_BASE)
         job = DOC['jobs'][PUBLISH]
+        preflight = {'Check the DEV records bucket before publishing', 'Preserve the DEV preflight receipt and report',
+                     'Confirm the retained receipt for this DEV publisher'}
+        original_steps = [item for item in job['steps'] if item['name'] not in preflight]
+        self.assertEqual(sha256({**job, 'steps': original_steps}), PUBLISH_JOB_OF_THE_BASE)
         self.assertEqual((job['if'], job['needs'], job['concurrency']),
                          ('${{ inputs.publish }}', BUILD, {'group': 'factory-v2-destination-DEV', 'cancel-in-progress': False}))
         self.assertEqual(job['env'], {'UNIT_DIGESTS': '${{ needs.build-scan.outputs.digests }}'})
