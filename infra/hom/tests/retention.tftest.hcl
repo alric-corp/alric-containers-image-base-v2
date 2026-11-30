@@ -6,7 +6,17 @@ mock_provider "aws" {
   }
 }
 
-run "hom_plan_stays_blocked_until_safe_retention_is_ready" {
-  command         = plan
-  expect_failures = [data.aws_caller_identity.current]
+run "initial_foundation_preserves_originals_and_images" {
+  command = plan
+
+  assert {
+    condition = (
+      length(module.records_bucket.settings.lifecycle_rules) == 0 &&
+      length(module.image_base_repository) == 24 &&
+      alltrue([for repository in values(module.image_base_repository) :
+        repository.settings.lifecycle_policy == null && repository.settings.lifecycle_repository == null
+      ])
+    )
+    error_message = "The complete initial foundation must have no records or image-base lifecycle."
+  }
 }
