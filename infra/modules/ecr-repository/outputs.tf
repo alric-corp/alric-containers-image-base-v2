@@ -18,11 +18,12 @@ output "settings" {
         filter_type = exclusion.filter_type
       }
     ]
-    encryption_types     = [for encryption in aws_ecr_repository.this.encryption_configuration : encryption.encryption_type]
+    encryption_types     = [var.encryption_type]
+    encryption_kms_keys  = [var.encryption_type == "KMS" ? var.kms_key_id : null]
     scan_on_push         = one(aws_ecr_repository.this.image_scanning_configuration).scan_on_push
     force_delete         = aws_ecr_repository.this.force_delete
     tags                 = aws_ecr_repository.this.tags
-    lifecycle_repository = aws_ecr_lifecycle_policy.this.repository
-    lifecycle_policy     = aws_ecr_lifecycle_policy.this.policy
+    lifecycle_repository = one(aws_ecr_lifecycle_policy.this[*].repository)
+    lifecycle_policy     = one(aws_ecr_lifecycle_policy.this[*].policy)
   }
 }

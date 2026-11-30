@@ -37,6 +37,7 @@ ORDER = [
     'Install the pinned CLI (shared with promote-dev)', 'Read back the CLI identity (shared with promote-dev)',
     'Install the pinned AWS SDK (shared with promote-dev)',
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
+    'S3 records preflight (CL-09 §10.3, item 2)',
     'Option B - install the verifier tools (shared with promote-dev)',
     'Option B - prove the no-network namespace (shared with promote-dev)',
     "Read this run's start time (the approval instant)", 'Collect the evidence of the release from GitHub',
@@ -128,7 +129,8 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(all('timeout-minutes' in item for item in STEPS))
         total = sum(int(item['timeout-minutes']) for item in STEPS)
         self.assertGreaterEqual(int(JOB['timeout-minutes']), total)
-        self.assertEqual(int(JOB['timeout-minutes']), 252)
+        # 252 until #237 added the S3 records preflight step (3 minutes).
+        self.assertEqual(int(JOB['timeout-minutes']), 255)
 
 
 class NoPersonTests(unittest.TestCase):

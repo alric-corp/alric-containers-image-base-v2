@@ -190,12 +190,14 @@ def format_pins_text(
     x86_64_binary_sha256: str,
     aarch64_binary_sha256: str,
     unit: str = "nodejs24",
-    release_date: str = "2026-11-10",
 ) -> str:
-    """Format canonical PINS file content for a Node.js release."""
+    """Format canonical PINS file content for a Node.js release.
+
+    The comment states only what the data lines prove: no release date and no "security release" label,
+    which no input of the generator carries (they were a fixed text, false for any other release)."""
     return (
-        f"# Node.js v{version} ({release_date} in https://nodejs.org/dist/index.json, security release): the official\n"
-        f"# Linux binaries of the alternative route of {unit}. Source: https://nodejs.org/dist/v{version}/\n"
+        f"# Node.js v{version}: the official Linux binaries of the alternative route of {unit}.\n"
+        f"# Source: https://nodejs.org/dist/v{version}/\n"
         "#\n"
         '# "signer" is the primary fingerprint that must have signed SHASUMS256.txt.\n'
         '# "tarball" lines must equal the signed manifest. "binary" lines are the SHA-256 of bin/node\n'

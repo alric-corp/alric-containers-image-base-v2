@@ -288,13 +288,20 @@ def verify_protected(snapshot, reader, independent):
                 assert_kept(reader.ecr, reader.config.account, repository, digest)
 
 
-def select_historical(snapshot, journal, independent, writer, reader, *, profiles_active):
+def select_historical(snapshot, journal, independent, writer, reader, *, profiles_active, recovery_artifacts):
     """Run under promotion-lock, independently confirm retirement before arming lifecycle."""
     known = tuple(getattr(reader, 'artifacts', ()) or snapshot.windows)
     snapshot.checked_stable(observe_stable(reader, known))
     if profiles_active:
         verify_protected(snapshot, reader, independent)
+    # A recovery grant limits writes to whole releases with its exact artifact set.
+    permitted = snapshot.reserved.keys()
+    if recovery_artifacts is not None:
+        granted = frozenset(recovery_artifacts)
+        permitted = {op for op, item in snapshot.reserved.items() if item.indexes.keys() == granted}
     for op in snapshot.candidates():
+        if op not in permitted:
+            continue
         signal = snapshot.signal(op)
         require(independent.objects(signal['records']) == signal['records'],
                 'HOM historical bundle differs before retirement')
@@ -302,6 +309,8 @@ def select_historical(snapshot, journal, independent, writer, reader, *, profile
     if not profiles_active:
         return
     for signal in snapshot.retired.values():
+        if signal['operation'] not in permitted:
+            continue
         for artifact, digests in signal['manifests'].items():
             repo = reader.config.registry.repository_prefix + artifact
             for member in digests:
@@ -392,7 +401,8 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
         if op in snapshot.recovered_ops:
             snapshot.checked_stable(observe_stable(reader, artifacts))
             receipts = confirmed_recovery(reader, operation, release, snapshot.intents[op])
-            select_historical(snapshot, write_ledger, read_ledger, writer, reader, profiles_active=profiles_active)
+            select_historical(snapshot, write_ledger, read_ledger, writer, reader,
+                              profiles_active=profiles_active, recovery_artifacts=artifacts)
             return receipts
         if not pending:
             require(all(reader.view.receipts.read(HOM, unit, operation.op_id) is None for unit in release.units),
@@ -410,7 +420,8 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
         except PromotionHold as exc:
             # The runner may have changed stable. Never release a post-intent hold.
             raise RuntimeError('HOM recovery must reconcile the destination') from exc
-        select_historical(snapshot, write_ledger, read_ledger, writer, reader, profiles_active=profiles_active)
+        select_historical(snapshot, write_ledger, read_ledger, writer, reader,
+                          profiles_active=profiles_active, recovery_artifacts=artifacts)
         return receipts
 
 
@@ -542,7 +553,8 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                 else:
                     require(all(snapshot.completed[str(op)].get(key) == value for key, value in records.items()),
                             'HOM retained evidence changed on retry')
-                select_historical(snapshot, write_ledger, read_ledger, writer, reader, profiles_active=profiles_active)
+                select_historical(snapshot, write_ledger, read_ledger, writer, reader,
+                                  profiles_active=profiles_active, recovery_artifacts=None)
         return {'result': 'PROMOTED' if mode == 'verify' else 'RECORDED', 'plan_sha256': plan_sha,
                 'release': str(ref.release_id), 'operation': str(op), 'release_sha256': original.sha256,
                 'foundation_sha256': digest(canonical(foundation)),
