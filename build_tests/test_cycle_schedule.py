@@ -315,7 +315,8 @@ class Sim:
         if found:   # the comparison of a baseline commit with the commit that introduced the reevaluation document: by default it is a later commit
             status = self.compare.get(found[1], 'behind')
             counts = {'ahead': (3, 0), 'identical': (0, 0), 'behind': (0, 5), 'diverged': (2, 2)}.get(status, (0, 0))
-            return 200, {'status': status, 'ahead_by': counts[0], 'behind_by': counts[1]}
+            merge = {'behind': found[2], 'diverged': 'c' * 40}.get(status, found[1])
+            return 200, compare_body(found[1], status, counts[0], counts[1], merge_base_commit={'sha': merge})
         raise AssertionError(f'a request the simulation does not know: {path}')
 
     @staticmethod
@@ -414,6 +415,16 @@ def main_with_source(*args, **kwargs):
         return real_reader() if Path(root).resolve() == ROOT else ORIGINAL_READER(root)     # the baseline evidence file of the repository is empty here
     with unittest.mock.patch.object(schedule.facts, '_reader', isolated):
         return schedule.main(*args, **kwargs)
+
+
+def compare_body(base, status, ahead_by, behind_by, **over):
+    """The answer of the comparison of ``base`` with the commit that introduced the reevaluation document, as the service gives it: the status and the
+    counts, the two commits it is about (the base and the merge base) and the comparison it is (``url``, ``html_url``). ``over`` replaces a field."""
+    asked = f'/compare/{base}...{schedule.REEVALUATION_INTRODUCED}'
+    body = {'status': status, 'ahead_by': ahead_by, 'behind_by': behind_by, 'url': f'https://api.github.com/repos/{R}{asked}',
+            'html_url': f'https://github.com/{R}{asked}', 'base_commit': {'sha': base}, 'merge_base_commit': {'sha': base}}
+    body.update(over)
+    return body
 
 
 def decide(sim, unit='python3-13', **kwargs):
@@ -1051,14 +1062,16 @@ class UnitHoldTests(unittest.TestCase):
     def test_a_baseline_commit_proven_older_than_the_reevaluation_document_has_no_request_and_is_not_a_hold(self):
         """The chain of 11/11 was built before pipeline/reevaluation.json existed: their basis cannot be a red FACTS_NOT_READ for want of a file that
         did not exist. Only a commit proven to be an ancestor of the one that introduced the file counts as having no request."""
-        for status, expected in (('ahead', 'NO_CHANGE'), ('identical', 'NO_CHANGE'), ('behind', 'FACTS_NOT_READ'), ('diverged', 'FACTS_NOT_READ')):
+        # ``identical`` is the introducing commit itself, which holds the file: for any other commit it is a comparison that contradicts its request
+        for status, expected, where in (('ahead', 'NO_CHANGE', None), ('identical', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'),
+                                        ('behind', 'FACTS_NOT_READ', 'POLICY_ABSENT'), ('diverged', 'FACTS_NOT_READ', 'POLICY_ABSENT')):
             with self.subTest(status=status):
                 sim = baseline_sim(**{REEVALUATION: None})
                 sim.compare[OLD] = status
                 unit = decide(sim, sha=NEW)
                 self.assertEqual(unit['code'] if unit['decision'] == 'HOLD' else unit['decision'], expected)
                 if expected == 'FACTS_NOT_READ':
-                    self.assertEqual((unit['data']['refusal'], unit['data']['where']), ('REEVALUATION_NOT_READ', 'POLICY_ABSENT'))
+                    self.assertEqual((unit['data']['refusal'], unit['data']['where']), ('REEVALUATION_NOT_READ', where))
         # the introducing commit is a literal of the code: nobody who writes to a branch chooses it by editing a file the evaluator reads, and the
         # comparison is made against it, never against a commit the baseline names
         self.assertEqual(schedule.REEVALUATION_INTRODUCED, 'bdf6b18008b333ce30216579f1f6953e3458b08c')
@@ -1086,28 +1099,68 @@ class UnitHoldTests(unittest.TestCase):
                 self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
         # a body that contradicts its own status is a comparison that was not read (P3 of the review of #300): each field of each case
         incoherent = (('ahead', 0, 0), ('ahead', None, 0), ('ahead', 3, 1), ('ahead', 3, None), ('ahead', -1, 0), ('ahead', '3', 0), ('ahead', True, 0),
-                      ('ahead', 3.0, 0), ('identical', 1, 0), ('identical', 0, 1), ('identical', None, None), ('identical', 0, None), ('identical', False, False))
+                      ('ahead', 3.0, 0), ('identical', 0, 0), ('identical', 1, 0), ('identical', 0, 1), ('identical', None, None), ('identical', 0, None),
+                      ('identical', False, False))
         for status, ahead_by, behind_by in incoherent:
             with self.subTest(status=status, ahead_by=ahead_by, behind_by=behind_by):
                 broken = baseline_sim(**{REEVALUATION: None})
-                body = {'status': status}
-                if ahead_by is not None:
-                    body['ahead_by'] = ahead_by
-                if behind_by is not None:
-                    body['behind_by'] = behind_by
+                body = compare_body(OLD, status, ahead_by, behind_by)
+                for name, value in (('ahead_by', ahead_by), ('behind_by', behind_by)):
+                    if value is None:
+                        del body[name]
                 broken.answers.append(('/compare/', (200, body)))
                 unit = decide(broken, sha=NEW)
                 self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
-        for status, ahead_by, behind_by in (('ahead', 1, 0), ('ahead', 3, 0), ('identical', 0, 0)):      # the coherent bodies are the ancestor
-            with self.subTest(coherent=status, ahead_by=ahead_by):
+        for ahead_by in (1, 3, 170):      # the coherent body is the ancestor: ahead, not behind, about the commits that were asked for
+            with self.subTest(coherent=ahead_by):
                 good = baseline_sim(**{REEVALUATION: None})
-                good.answers.append(('/compare/', (200, {'status': status, 'ahead_by': ahead_by, 'behind_by': behind_by})))
+                good.answers.append(('/compare/', (200, compare_body(OLD, 'ahead', ahead_by, 0))))
                 self.assertEqual(decide(good, sha=NEW)['decision'], 'NO_CHANGE')
+        # the answer is about the two commits that were asked for (P2 of the two reviews of the corrective): an answer about other commits is not read
+        other = 'b' * 40
+        asked = f'/compare/{OLD}...{schedule.REEVALUATION_INTRODUCED}'
+        swapped = f'/compare/{other}...{schedule.REEVALUATION_INTRODUCED}'
+        wrong_head = f'/compare/{OLD}...{other}'
+        unbound = (('base_commit', {'sha': other}), ('merge_base_commit', {'sha': other}), ('base_commit', {}), ('merge_base_commit', {}),
+                   ('base_commit', None), ('merge_base_commit', 'a' * 40), ('base_commit', {'sha': OLD.upper()}), ('merge_base_commit', {'sha': OLD[:7]}),
+                   ('url', f'https://api.github.com/repos/{R}{swapped}'), ('html_url', f'https://github.com/{R}{swapped}'),
+                   ('url', f'https://api.github.com/repos/{R}{wrong_head}'), ('html_url', f'https://github.com/{R}{wrong_head}'),
+                   ('url', f'https://api.github.com/repos/{R}{asked}x'), ('html_url', None), ('url', None), ('html_url', 7))
+        for field, value in unbound:
+            with self.subTest(unbound=field, value=value):
+                broken = baseline_sim(**{REEVALUATION: None})
+                broken.answers.append(('/compare/', (200, compare_body(OLD, 'ahead', 3, 0, **{field: value}))))
+                unit = decide(broken, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['where'], unit['data']['reason']),
+                                 ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ', 'INCOHERENT_BODY'))
+        for field in ('url', 'html_url', 'base_commit', 'merge_base_commit'):      # a body that does not carry the field at all is the same
+            with self.subTest(absent=field):
+                broken = baseline_sim(**{REEVALUATION: None})
+                body = compare_body(OLD, 'ahead', 3, 0)
+                del body[field]
+                broken.answers.append(('/compare/', (200, body)))
+                self.assertEqual(decide(broken, sha=NEW)['data']['where'], 'COMPARISON_NOT_READ')
+        # the comparison of another commit that answers ``ahead`` for the commit that was asked (the three real chains: ahead 170, behind 0)
+        real = baseline_sim(**{REEVALUATION: None})
+        real.answers.append(('/compare/', (200, compare_body(OLD, 'ahead', 170, 0, permalink_url='x', total_commits=170))))
+        self.assertEqual(decide(real, sha=NEW)['decision'], 'NO_CHANGE')
+        # the commit that introduced the document holds it: an absent document there is a refusal whatever the comparison with itself says
+        for answer in (compare_body(schedule.REEVALUATION_INTRODUCED, 'identical', 0, 0),
+                       compare_body(schedule.REEVALUATION_INTRODUCED, 'ahead', 3, 0)):
+            with self.subTest(introducer=answer['status']):
+                own = baseline_sim(build_sha=schedule.REEVALUATION_INTRODUCED, **{REEVALUATION: None})
+                own.answers.append(('/compare/', (200, answer)))
+                unit = decide(own, sha=NEW)
+                self.assertEqual((unit['decision'], unit['code'], unit['data']['refusal']), ('HOLD', 'FACTS_NOT_READ', 'REEVALUATION_NOT_READ'))
+                self.assertIn(unit['data']['where'], ('POLICY_ABSENT', 'COMPARISON_NOT_READ'))
+        own = baseline_sim(build_sha=schedule.REEVALUATION_INTRODUCED, **{REEVALUATION: None})
+        own.answers.append(('/compare/', (200, compare_body(schedule.REEVALUATION_INTRODUCED, 'identical', 0, 0))))
+        self.assertEqual(decide(own, sha=NEW)['data']['where'], 'POLICY_ABSENT')          # the coherent ``identical``: it is read, and it is not an ancestor
         # the HTTP 200 is checked: an answer that is not a 200 is never read, whatever its body says (mutant y04 of the review)
         for http in (201, 204, 301, 304, 400, 401, 403, 404, 410, 422, 429, 500, 502, 503):
             with self.subTest(http=http):
                 refused = baseline_sim(**{REEVALUATION: None})
-                refused.answers.append(('/compare/', (http, {'status': 'ahead', 'ahead_by': 5, 'behind_by': 0})))
+                refused.answers.append(('/compare/', (http, compare_body(OLD, 'ahead', 5, 0))))
                 unit = decide(refused, sha=NEW)
                 self.assertEqual((unit['decision'], unit['code'], unit['data']['where']), ('HOLD', 'FACTS_NOT_READ', 'COMPARISON_NOT_READ'))
         for failure in (OSError('lost'), TimeoutError('slow'), ConnectionResetError('reset'), ValueError('bad')):

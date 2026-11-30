@@ -1397,12 +1397,17 @@ class Evaluation:
                 raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ')
             ahead, behind = body.get('ahead_by'), body.get('behind_by')
             counts = all(type(count) is int and count >= 0 for count in (ahead, behind))
-            # the status and the counts must say the same thing: ``ahead`` is the introducing commit ahead of the baseline commit and not behind
-            # it; ``identical`` is the same commit. A body that contradicts itself is a comparison that was not read, never an ancestor.
-            if body['status'] == 'ahead' and not (counts and ahead > 0 and behind == 0) \
-                    or body['status'] == 'identical' and not (counts and ahead == 0 and behind == 0):
+            # the answer must be about the two commits that were asked for: the base and the merge base are the baseline commit, and the
+            # comparison is the one of the request (the end of ``url`` and ``html_url``). ``ahead`` is the introducing commit ahead of the
+            # baseline commit and not behind it; ``identical`` is only the introducing commit itself, which has the file. A body that
+            # contradicts itself or the request is a comparison that was not read, never an ancestor.
+            asked = f'/compare/{sha}...{REEVALUATION_INTRODUCED}'
+            bound = all(isinstance(body.get(field), str) and body[field].endswith(asked) for field in ('url', 'html_url')) \
+                and all(isinstance(body.get(field), dict) and body[field].get('sha') == sha for field in ('base_commit', 'merge_base_commit'))
+            if body['status'] == 'ahead' and not (bound and counts and ahead > 0 and behind == 0 and sha != REEVALUATION_INTRODUCED) \
+                    or body['status'] == 'identical' and not (bound and counts and ahead == 0 and behind == 0 and sha == REEVALUATION_INTRODUCED):
                 raise Stop('FACTS_NOT_READ', commit=sha, refusal='REEVALUATION_NOT_READ', where='COMPARISON_NOT_READ', reason='INCOHERENT_BODY')
-            self._predates[sha] = body['status'] in ('ahead', 'identical')
+            self._predates[sha] = body['status'] == 'ahead'     # ``identical`` is the commit that holds the file: it never predates it
         return self._predates[sha]
 
     def basis(self, sha, unit):
