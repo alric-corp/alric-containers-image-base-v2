@@ -4492,6 +4492,199 @@ class ScheduledDispatchTests(unittest.TestCase):
             self.handle()
         self.assertEqual(self.posts, [])
 
+    @contextlib.contextmanager
+    def active_pages(self, answer):
+        """Serve only the active-run queries; untouched queries use the usual simulated GitHub."""
+        from unittest.mock import patch
+        calls = []
+        original = self.github.get
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and 'status' in query:
+                calls.append((query['status'], query['page']))
+                result = answer(query, calls)
+                if result is not None:
+                    return result
+            return original(path, query)
+
+        with patch.object(self.github, 'get', get):
+            yield calls
+
+    def test_one_incomplete_active_listing_is_rescanned_from_the_first_status_and_submits_once(self):
+        self.mode = 'ack'
+        self.prepare()
+        original = (self.folder / 'intent.json').read_bytes()
+
+        def changed(query, calls):
+            if calls == [('in_progress', 1), ('pending', 1)]:
+                return inconsistent(query)
+
+        with self.active_pages(changed) as calls, contextlib.redirect_stdout(io.StringIO()) as log:
+            self.handle()
+        complete = [(status, 1) for status in adapter.ACTIVE_STATUSES]
+        self.assertEqual(calls, complete[:2] + complete + complete)
+        self.assertIn('managed destination reread', log.getvalue())
+        self.assertEqual((len(self.posts), (self.folder / 'intent.json').read_bytes()), (1, original))
+
+    def test_persistent_page_mismatch_keeps_the_intent_and_no_child_can_be_submitted_by_a_later_parent(self):
+        self.prepare()
+        with self.active_pages(lambda query, _: inconsistent(query)) as calls, self.assertRaises(runner.Hold) as refused:
+            self.handle()
+        self.assertEqual(calls, [('in_progress', 1)] * 2)
+        error = refused.exception
+        self.assertEqual((error.code, error.evidence['state']), ('SCHEDULE_DESTINATION_NOT_FREE', 'UNKNOWN'))
+        for reading in error.evidence['readings']:
+            self.assertEqual(reading['active_ids'], [])
+            self.assertEqual(untimed(reading['listings']), [{'status': 'in_progress', 'page': 1, 'http': 200,
+                                                            'total_count': 1, 'rows': 0, 'without_path': 0}])
+        self.admit(self.parent + 2)
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_PRIOR_INTENT_UNKNOWN'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_a_writer_seen_on_an_earlier_status_or_in_the_partial_page_is_never_cleared_by_another_scan(self):
+        self.prepare()
+        writer = {'id': 73, 'path': '.github/workflows/promote-dev.yml', 'status': 'in_progress'}
+        for partial in (False, True):
+            def active(query, calls):
+                if calls == [('in_progress', 1)]:
+                    return 200, {'total_count': 2 if partial else 1, 'workflow_runs': [writer]}
+                if partial:
+                    return 200, {'total_count': 2, 'workflow_runs': []}
+                return inconsistent(query)
+
+            with self.subTest(partial=partial), self.active_pages(active) as calls, self.assertRaises(runner.Hold) as refused:
+                self.handle()
+            self.assertEqual(calls, [('in_progress', 1), ('in_progress', 2) if partial else ('pending', 1)])
+            self.assertEqual(refused.exception.evidence['state'], 'UNKNOWN')
+            self.assertEqual(refused.exception.evidence['readings'][0]['active_ids'], [73])
+            self.assertEqual(self.posts, [])
+
+    def test_a_new_writer_on_the_second_scan_is_busy_before_journaling_or_dispatch(self):
+        self.prepare()
+
+        def reader(query, calls):
+            if len(calls) == 1:
+                return inconsistent(query)
+            if len(calls) == 2:
+                return 200, {'total_count': 1, 'workflow_runs': [{'id': 77, 'path': '.github/workflows/sign-dev.yml'}]}
+
+        with self.active_pages(reader), self.assertRaises(runner.Hold) as refused:
+            self.handle()
+        evidence = refused.exception.evidence
+        self.assertEqual(evidence['state'], 'BUSY')
+        self.assertEqual([r['active_ids'] for r in evidence['readings']], [[], [77]])
+        self.assertFalse((self.folder / 'cycle-schedule-submission').exists())
+        self.assertEqual(self.posts, [])
+
+    def test_shrinking_count_that_matches_the_last_page_is_not_a_complete_free_listing(self):
+        self.prepare()
+        def shrinking(query, calls):
+            if query['status'] == 'in_progress':
+                if query['page'] == 1:
+                    return 200, {'total_count': 2, 'workflow_runs': [{'id': 5, 'path': '.github/workflows/ci.yml'}]}
+                return 200, {'total_count': 1, 'workflow_runs': []}
+
+        with self.active_pages(shrinking), self.assertRaises(runner.Hold) as refused:
+            self.handle()
+        self.assertEqual([r['state'] for r in refused.exception.evidence['readings']], ['UNKNOWN', 'UNKNOWN'])
+        self.assertEqual(self.posts, [])
+
+    def test_own_child_does_not_make_a_shrinking_listing_safe_for_the_governed_consumer(self):
+        self.prepare()
+        def shrinking(query, _):
+            if query['status'] == 'in_progress':
+                if query['page'] == 1:
+                    return 200, {'total_count': 2, 'workflow_runs': [{'id': self.child, 'path': runner.CYCLE_WORKFLOW_PATH}]}
+                return 200, {'total_count': 1, 'workflow_runs': []}
+
+        with self.active_pages(shrinking), self.assertRaises(runner.Hold) as refused:
+            self.service.live(self.selected, except_child=self.child)
+        self.assertEqual([(r['state'], r['active_ids']) for r in refused.exception.evidence['readings']],
+                         [('UNKNOWN', [self.child]), ('UNKNOWN', [self.child])])
+        self.assertEqual(self.posts, [])
+
+    def test_apparently_free_result_with_invalid_id_or_over_the_filter_cap_cannot_release_the_sender(self):
+        self.prepare()
+        for oversized in (False, True):
+            def unreadable(query, _):
+                if query['status'] == 'in_progress':
+                    if not oversized:
+                        return 200, {'total_count': 1, 'workflow_runs': [{'id': True, 'path': '.github/workflows/ci.yml'}]}
+                    # Even a response that claims complete pagination beyond the filtered listing cap is unusable.
+                    start = (query['page'] - 1) * query['per_page']
+                    rows = [{'id': i + 1, 'path': '.github/workflows/ci.yml'} for i in range(start, min(start + query['per_page'], 1001))]
+                    return 200, {'total_count': 1001, 'workflow_runs': rows}
+
+            with self.subTest(oversized=oversized), self.active_pages(unreadable), self.assertRaises(runner.Hold) as refused:
+                self.handle()
+            self.assertEqual([r['state'] for r in refused.exception.evidence['readings']], ['UNKNOWN'])
+        self.assertEqual(self.posts, [])
+
+    def test_governed_cli_emits_the_safe_destination_shape_in_the_annotation_and_summary(self):
+        from unittest.mock import patch
+        self.prepare()
+        self.github.last_rate = {'remaining': 0, 'reset': 1234, 'cookie': 'private-marker'}
+        summary = self.folder / 'summary.md'
+        args = ['dispatch-scheduled', '--sha', SHA, '--decision-run', str(self.parent), '--decision-attempt', '1',
+                '--artifact-id', str(self.service.artifact), '--artifact-sha256', self.service.digest,
+                '--intent-artifact-id', str(self.args.intent_artifact_id),
+                '--intent-artifact-sha256', self.args.intent_artifact_sha256, '--receipt-out', self.args.receipt_out]
+        with self.active_pages(lambda q, _: inconsistent(q)) as calls, patch.object(runner, 'ScheduledDispatch', return_value=self.service):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                status = runner.main(args, dict(self.env, GITHUB_STEP_SUMMARY=str(summary)), reader=self.github, transport=self)
+        self.assertEqual((status, len(calls), self.posts), (3, 1, []))
+        for text in (summary.read_text(), err.getvalue()):
+            evidence = json.loads(text.split('SCHEDULE_DESTINATION_NOT_FREE ', 1)[1])
+            self.assertEqual(evidence['state'], 'UNKNOWN')
+            self.assertEqual(evidence['readings'][0]['listings'][0]['rate'], {'remaining': 0, 'reset': 1234})
+            self.assertNotIn('private-marker', text)
+
+    def test_http_quota_timeout_malformed_and_truncated_listings_do_not_get_a_retry_or_expose_response_text(self):
+        self.prepare()
+        cases = [TimeoutError('private-value'), (403, {'message': 'private-value'}), (429, {}),
+                 (200, {'total_count': 'private-value', 'workflow_runs': []}),
+                 (200, {'total_count': 1, 'workflow_runs': [{'id': 23}]}),
+                 (200, {'total_count': 1001, 'workflow_runs': []})]
+        for case in cases:
+            def fail(query, calls):
+                if isinstance(case, Exception):
+                    raise case
+                return case
+
+            with self.subTest(case=case), self.active_pages(fail) as calls, self.assertRaises(runner.Hold) as refused:
+                self.handle()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(refused.exception.evidence['state'], 'UNKNOWN')
+            self.assertNotIn('private-value', json.dumps(refused.exception.evidence))
+        self.assertEqual(self.posts, [])
+
+    def test_expired_decision_prevents_or_stops_the_one_reread(self):
+        for expire_on in (1, 6):
+            with self.subTest(expire_on=expire_on):
+                self.now = type(self).now
+                self.setUp()
+                self.prepare()
+
+                def expires(query, calls):
+                    if len(calls) == expire_on:
+                        self.now = self.service.expires_at
+                    if len(calls) == 1:
+                        return inconsistent(query)
+
+                with self.active_pages(expires) as calls, self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DECISION_NOT_ACTIONABLE'):
+                    self.handle()
+                self.assertEqual(len(calls), expire_on)
+                self.assertEqual(self.posts, [])
+
+    def test_both_live_checks_before_one_post_share_at_most_one_additional_scan(self):
+        self.prepare()
+        with self.active_pages(lambda q, calls: inconsistent(q) if len(calls) in (1, 7) else None) as calls:
+            with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DESTINATION_NOT_FREE'):
+                self.handle()
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(self.posts, [])
+
     def test_pins_may_coexist_with_a_cycle_or_be_the_only_output(self):
         self.pins = [{'unit': 'beta', 'key': 'b' * 64, 'pins': ['upstream']}]
         self.handle()

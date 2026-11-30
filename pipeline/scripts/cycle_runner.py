@@ -363,10 +363,17 @@ class ListingNotes:
     why. It reads nothing of its own and changes no answer."""
 
     LIMIT = 20
+    FILTERED_LIMIT = 1000
 
-    def __init__(self, reader, repository, clock=None):
+    def __init__(self, reader, repository, clock=None, workflows=None):
         self._reader, self._path, self.notes = reader, f'/repos/{repository}/actions/runs', []
         self._clock = clock
+        self._workflows = workflows
+        self.active_ids = set()
+        self.can_reread = True
+        self._totals = {}
+        self.changed_total = False
+        self.invalid_page = False
 
     def get(self, path, query):
         watched = path == self._path and 'status' in query
@@ -378,25 +385,84 @@ class ListingNotes:
             raise
         if watched:
             rows = body.get('workflow_runs') if isinstance(body, dict) else None
-            self._note({'status': query.get('status'), 'page': query.get('page'), 'http': status,
-                        'total_count': body.get('total_count') if isinstance(body, dict) else None,
+            total = body.get('total_count') if isinstance(body, dict) else None
+            if self._workflows is not None:
+                self._observe_page(status, query, total, rows)
+            self._note({'status': query.get('status'), 'page': query.get('page'), 'http': status if type(status) is int else None,
+                        'total_count': total if type(total) is int else None,
                         'rows': len(rows) if isinstance(rows, list) else None,
                         'without_path': len([row for row in rows if not (isinstance(row, dict) and isinstance(row.get('path'), str)
                                                                          and row['path'])]) if isinstance(rows, list) else None})
         return status, body
 
+    def _observe_page(self, status, query, total, rows):
+        # A filtered GitHub listing exposes at most 1,000 results. A capped tail, malformed
+        # row or exhausted rate limit cannot establish a transient change of page count.
+        rate = getattr(self._reader, 'last_rate', None) or {}
+        page = query['page']
+        if type(total) is int and self._totals.setdefault(query['status'], total) != total:
+            self.changed_total = True
+        limit = min(self.FILTERED_LIMIT, adapter.MAX_PAGES * adapter.PAGE_SIZE)
+        if status != 200 or type(total) is not int or not 0 <= total <= limit or (page - 1) * adapter.PAGE_SIZE >= limit:
+            self.invalid_page = True
+        if page >= adapter.MAX_PAGES or rate.get('remaining') == 0:
+            self.can_reread = False
+        if not isinstance(rows, list):
+            self.invalid_page = True
+            return
+        if len(rows) > adapter.PAGE_SIZE:
+            self.invalid_page = True
+        for row in rows:
+            if not isinstance(row, dict) or not _whole(row.get('id')) or not isinstance(row.get('path'), str) or not row['path']:
+                self.invalid_page = True
+            elif row['path'].split('@', 1)[0] in self._workflows and len(self.active_ids) < self.LIMIT:
+                self.active_ids.add(row['id'])
+
     def _note(self, note):
+        if self._clock is not None:
+            note = dict(note, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self._clock())))
+        rate = getattr(self._reader, 'last_rate', None)
+        if isinstance(rate, dict):
+            numbers = {k: rate[k] for k in ('remaining', 'reset') if type(rate.get(k)) is int and rate[k] >= 0}
+            if numbers:
+                note['rate'] = numbers
         if len(self.notes) < self.LIMIT:
-            if self._clock is not None:
-                note = dict(note, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self._clock())))
-            rate = getattr(self._reader, 'last_rate', None)
-            if rate:
-                note = dict(note, rate=dict(rate))
             self.notes.append(note)
+        elif self._workflows is not None:
+            self.notes[-1] = note   # retain the terminal page in the bounded diagnostic
 
     def take(self):
         taken, self.notes = self.notes, []
         return taken
+
+
+def read_active_destination(reader, repository, paths, *, clock=None, before_reread=None, except_child=None):
+    """Read the whole destination. Only a short/inconsistent listing may receive a second complete scan."""
+    paths = set(paths)
+    readings = []
+    short_listing = 'the listing was not read to its end'
+    changed_total = 'the reported total changed between pages'
+    for attempt in range(2):
+        notes = ListingNotes(reader, repository, clock, paths)
+        state = adapter.destination_state(notes, repository, {'workflows': paths})
+        # destination_state discards prior and partial pages when one listing fails.
+        # An observed writer is still a reason to refuse, even if it disappears on another read.
+        seen = notes.active_ids - {except_child}
+        if state['state'] != 'UNKNOWN' and seen - {row['id'] for row in state['active']}:
+            state = {'state': 'UNKNOWN', 'active': [], 'reason': 'an active writer changed within the listing'}
+        elif state['state'] != 'UNKNOWN' and not seen and notes.invalid_page:
+            state = {'state': 'UNKNOWN', 'active': [], 'reason': 'an active listing is malformed or exceeds the readable limit'}
+        elif state['state'] != 'UNKNOWN' and not seen and notes.changed_total:
+            # The adapter compares unique rows with the last total. Shrinkage can satisfy that
+            # equality without the earlier total ever having been read.
+            state = {'state': 'UNKNOWN', 'active': [], 'reason': changed_total}
+        readings.append({'state': state['state'], 'active_ids': sorted(notes.active_ids), 'listings': notes.take()})
+        if (attempt or state['state'] != 'UNKNOWN' or state['reason'] not in (short_listing, changed_total)
+                or notes.invalid_page or not notes.can_reread or seen):
+            break
+        if before_reread is not None and before_reread() is False:
+            break
+    return {**state, 'readings': readings}
 
 
 # ---- what the cycle generates -----------------------------------------------------------------
@@ -1846,6 +1912,7 @@ class ScheduledDispatch:
         self.repository = REPOSITORY
         self.prefix = f'r{self.run}-a{self.attempt}'
         self.token_prefix = f'{self.prefix}.{self.artifact}.{self.digest}.'
+        self.destination_reread = False
 
     def listing(self, path, query, field):
         state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/{path}', query, field)
@@ -1939,6 +2006,13 @@ class ScheduledDispatch:
         return [run for run, title, created in self.cycles_since(selection['window'])
                 if title[4] and title[4].endswith('.' + selection['key'])]
 
+    def before_destination_reread(self):
+        if self.destination_reread:
+            return False
+        self.revalidate()
+        self.destination_reread = True
+        return True
+
     def live(self, selection, except_child=None):
         if adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
             raise _schedule_hold('SCHEDULE_DEVELOP_MOVED', 'develop no longer points to the evaluated commit')
@@ -1953,9 +2027,15 @@ class ScheduledDispatch:
             raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the managed destination groups could not be read') from error
         if CYCLE_WORKFLOW_PATH not in paths:
             raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the cycle workflow no longer declares its managed group')
-        busy = adapter.destination_state(self.reader, REPOSITORY, {'workflows': paths})
+        busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock,
+                                       before_reread=self.before_destination_reread, except_child=except_child)
         if busy['state'] == 'UNKNOWN' or any(row['id'] != except_child for row in busy['active']):
-            raise _schedule_hold('SCHEDULE_DESTINATION_NOT_FREE', 'the managed destination is busy or unreadable')
+            detail = 'the managed destination is busy' if busy['state'] == 'BUSY' else 'the managed destination is unreadable'
+            raise Hold('SCHEDULE_DESTINATION_NOT_FREE', detail, 'schedule',
+                       evidence={'state': busy['state'], 'readings': busy['readings']})
+        if len(busy['readings']) == 2:
+            self.revalidate()
+            print('::notice::managed destination reread ' + json.dumps(busy['readings'], separators=(',', ':')), flush=True)
         # Evaluation counts every cycle-dev workflow_dispatch on develop created in the last rolling 24 hours.
         since = int(self.clock()) - self.schedule.DAY_SECONDS
         window = adapter._epoch(selection['window'])
@@ -2327,10 +2407,13 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
             service.handle(arguments, environ, transport or adapter.HttpTransport(), sleep)
         except (Hold, Refused, ValueError, OSError, KeyError) as error:
             code = error.code if isinstance(error, Hold) else 'SCHEDULE_INPUT_OR_EVIDENCE'
-            print(f'::error::governed dispatch HOLD: {code}', file=sys.stderr, flush=True)
+            diagnostic = ''
+            if code == 'SCHEDULE_DESTINATION_NOT_FREE' and error.evidence:
+                diagnostic = ' ' + json.dumps(error.evidence, separators=(',', ':'))
+            print(f'::error::governed dispatch HOLD: {code}{diagnostic}', file=sys.stderr, flush=True)
             if environ.get('GITHUB_STEP_SUMMARY'):
                 with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
-                    summary.write(f'Governed dispatch HOLD: {code}\n')
+                    summary.write(f'Governed dispatch HOLD: {code}{diagnostic}\n')
             return 3
         return 0
     limits = finops_params = None

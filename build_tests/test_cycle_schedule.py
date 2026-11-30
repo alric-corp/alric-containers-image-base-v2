@@ -1394,6 +1394,43 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(record['gates']['active_runs']['code'], 'ACTIVE_RUNS_NOT_READ')
                 self.assertEqual(unit_of(record)['code'], 'ACTIVE_RUNS_NOT_READ')
 
+    def test_the_decision_records_an_incomplete_page_and_the_result_of_the_full_reread(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                sim = self.eligible()
+                sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                original = sim.get
+                pages = []
+
+                def get(path, query):
+                    if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                        pages.append(query['page'])
+                        if len(pages) == 1 or not recover:
+                            return 200, {'total_count': 1, 'workflow_runs': []}
+                    return original(path, query)
+
+                sim.get = get
+                record = evaluate(sim, sha=NEW)
+                gate = record['gates']['active_runs']
+                self.assertEqual(pages, [1, 1])
+                self.assertEqual([r['state'] for r in gate['readings']], ['UNKNOWN', 'FREE' if recover else 'UNKNOWN'])
+                first = gate['readings'][0]['listings'][0]
+                self.assertEqual((first['status'], first['page'], first['http'], first['total_count'], first['rows']),
+                                 ('in_progress', 1, 200, 1, 0))
+                self.assertEqual(gate['code'], None if recover else 'ACTIVE_RUNS_NOT_READ')
+                self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE' if recover else 'HOLD')
+                self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+
+    def test_the_full_reread_shares_the_evaluators_remaining_request_budget(self):
+        sim = self.eligible()
+        ev = evaluation(sim, params={'max_requests': 1})
+        partial = {'total_count': 1, 'workflow_runs': []}
+        with unittest.mock.patch.object(sim, 'get', return_value=(200, partial)) as get:
+            gate = ev.active_runs()
+        self.assertEqual(get.call_count, 1)
+        self.assertTrue(ev.reader.exceeded)
+        self.assertEqual((gate['code'], gate['reason']), ('ACTIVE_RUNS_NOT_READ', 'BudgetExceeded'))
+
     def test_workflows_that_cannot_be_read_hold_the_eligible_unit(self):
         with tempfile.TemporaryDirectory() as folder:
             for name in os.listdir(WORKFLOWS):
@@ -2068,6 +2105,29 @@ class NoWriteTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_the_default_reader_preserves_an_exhausted_rate_limit_at_an_incomplete_page(self):
+        sim = Sim()
+        original = sim.get
+        active_queries = []
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and 'status' in query:
+                active_queries.append(query['status'])
+                sim.last_rate = {'remaining': 0, 'reset': NOW + 60}
+                return 200, {'total_count': 1, 'workflow_runs': []}
+            return original(path, query)
+
+        sim.get = get
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(schedule.runner, 'RateReader', return_value=sim) as reader:
+            code = main_with_source(self.arguments(folder), environ=ENVIRON, fetcher=sim, ask=ask, clock=lambda: NOW)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_bytes())
+        reader.assert_called_once_with()
+        self.assertEqual(code, 3)
+        self.assertEqual(active_queries, ['in_progress'])
+        gate = record['gates']['active_runs']
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertEqual(gate['readings'][0]['listings'][0]['rate'], {'remaining': 0, 'reset': NOW + 60})
+
     def run_main(self, arguments, environ=ENVIRON, sim=None, now=NOW):
         sim = sim or Sim()
         out, err = io.StringIO(), io.StringIO()

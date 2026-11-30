@@ -15,8 +15,7 @@ this cut it only decides: it reads (GET) and writes one record, ``cycle-schedule
 of its own run. What it would start (``ELIGIBLE``) is written down and nothing more. There is no mutable mode:
 ``--mode`` has one value, ``evaluate``, and any other is refused. Its credential is the ``GITHUB_TOKEN`` of its run
 with ``actions: read`` and ``contents: read``; no AWS, no OIDC token, no role. It never imports a transport that
-writes: every request goes through ``adapter.HttpReader`` (GET only) and the artifact download of the cycle
-runner (GET only).
+writes: it uses the cycle runner's GET reader for the API and its GET-only fetcher for artifacts.
 
 One decision per unit, four values (the verdict of the whole evaluation is one of five, below):
 
@@ -682,6 +681,10 @@ class CountingReader:
         self._reader, self.limit, self.made, self.exceeded = reader, limit, 0, False
         self.deadline, self.read_seconds = deadline, read_seconds
 
+    @property
+    def last_rate(self):
+        return getattr(self._reader, 'last_rate', None)
+
     def charge(self, count=1):
         """Count requests that are not ``get`` (the second source, an artifact download): refused past the limit and the deadline."""
         if self.deadline is not None and self.deadline.reached():
@@ -1320,12 +1323,17 @@ class Evaluation:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': type(error).__name__}
         if runner.CYCLE_WORKFLOW_PATH not in paths:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': 'the cycle workflow is not among the workflows read'}
-        state = adapter.destination_state(self.reader, self.repository, {'workflows': paths})
+        state = runner.read_active_destination(self.reader, self.repository, paths)
         if state['state'] == 'UNKNOWN':
-            return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason']}
+            return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason'],
+                    'readings': state['readings']}
         if state['state'] == 'BUSY':
-            return self._busy(state['active'])
-        return {'state': 'OK', 'code': None, 'workflows_watched': len(paths)}
+            gate = self._busy(state['active'])
+        else:
+            gate = {'state': 'OK', 'code': None, 'workflows_watched': len(paths)}
+        if len(state['readings']) > 1:
+            gate['readings'] = state['readings']
+        return gate
 
     def _busy(self, active):
         """A run is alive in the destination group: the units that would start are DEFERRED, unless a run is older than the
@@ -2294,7 +2302,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     deadline = Deadline(clock, params['deadline_seconds'])
     now = int(deadline.started)
     try:   # whatever happens to the evaluation, a record is written: an error is not swallowed, it is the record
-        counted = CountingReader(reader if reader is not None else adapter.HttpReader(), params['max_requests'], deadline)
+        counted = CountingReader(reader if reader is not None else runner.RateReader(), params['max_requests'], deadline)
         evaluation = Evaluation(
             sha=arguments.sha, context=context, params=params, units=names, reader=counted,
             external=ExternalReader(source if source is not None else necessity.HttpSource(), counted, deadline), clock=clock,
