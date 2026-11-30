@@ -32,9 +32,10 @@ class Proc:
 class Chain:
     """The steps of the producer and the generator, as a runner: each writes what the real one writes."""
 
-    def __init__(self, unit='nodejs22', version='22.1.1', recorded=True, verdict=None, generator=None, fail=None):
+    def __init__(self, unit='nodejs22', version='22.1.1', recorded=True, verdict=None, generator=None, fail=None, verify_rc=None):
         self.unit, self.version, self.recorded = unit, version, recorded
         self.verdict = verdict or {'result': 'PASS', 'code': 'reproduced'}
+        self.verify_rc = verify_rc
         self.generator, self.fail = generator, fail or {}
         self.calls = []
 
@@ -68,7 +69,8 @@ class Chain:
                 (out / n).write_text('[]')
             return Proc(b'RESULT PASS assembly')
         if name == 'verificar':
-            return Proc(json.dumps(self.verdict).encode() + b'\n', b'', 0 if self.verdict.get('result') == 'PASS' else 1)
+            rc = self.verify_rc if self.verify_rc is not None else (0 if self.verdict.get('result') == 'PASS' else 1)
+            return Proc(json.dumps(self.verdict).encode() + b'\n', b'', rc)
         if name == 'gerador':
             if self.generator is not None:
                 return self.generator
@@ -162,6 +164,14 @@ class ProduceTests(unittest.TestCase):
                 self.held(chain, 'EVIDENCE_NOT_REPRODUCED')
                 self.assertFalse(any('-m' in a for a, _ in chain.calls))
 
+    def test_the_verdict_and_the_exit_of_verificar_are_each_required(self):
+        for label, chain in (('a FAIL with a zero exit', Chain(verdict={'result': 'FAIL', 'code': 'reproduced'}, verify_rc=0)),
+                             ('a PASS with a non-zero exit', Chain(verify_rc=1))):
+            with self.subTest(case=label):
+                import shutil
+                shutil.rmtree(self.root / 'work', ignore_errors=True)
+                self.held(chain, 'EVIDENCE_NOT_REPRODUCED')
+
     def test_a_d46_regression_hold_of_the_generator_stops_with_no_package(self):
         c = Chain().contract()
         c['eligibility'].update(status='HOLD', eligible=False, reason_code='CVE_REGRESSION_D46_HOLD', hold_required=True)
@@ -251,6 +261,15 @@ class ContractObservedPathTests(unittest.TestCase):
             with self.subTest(state=state, wanted=wanted), self.assertRaises(elig.Hold) as caught:
                 self.check(state, wanted)
             self.assertEqual(caught.exception.code, 'GATES_INCOHERENT')
+
+    def test_an_unknown_wanted_state_is_refused_even_when_the_contract_agrees_with_it(self):
+        import mechanical_update_contract as cm
+        c = contract('nodejs24', '24.1.1')
+        c['eligibility']['gates']['ACQUISITION_PATH'] = 'PASS'
+        c['eligibility']['gates_verified']['ACQUISITION_PATH'] = False
+        with self.assertRaises(elig.Hold) as caught:
+            cm.check(cm.parse(json.dumps(c).encode()), spec=SPEC, trust_commit=TRUST, observed_path='PASS')
+        self.assertIn('caminho de aquisição', caught.exception.detail)
 
     def test_the_gate_is_never_verified_whatever_its_state(self):
         import mechanical_update_contract as cm
