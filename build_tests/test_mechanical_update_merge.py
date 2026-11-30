@@ -14,6 +14,7 @@ import mechanical_update_merge as merge  # noqa: E402
 from test_mechanical_update_eligibility import APP, BASE, CHECK, HEAD, POLICY, update  # noqa: E402
 
 MERGED = 'e' * 40
+merge.SLEEP = lambda seconds: None  # the tests never wait; the one that counts the waits swaps it and puts it back
 TOKEN = 'ghp_fixture-token'
 
 
@@ -212,13 +213,15 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGED_UNVERIFIED', 'MERGE_NOT_CONFIRMED'), out)
         self.assertEqual(len(api.merges()), 1)
 
-    def test_a_merge_the_api_does_not_confirm_is_a_hold_with_nothing_written(self):
-        for answer in ({'merged': False, 'sha': MERGED}, {'merged': 'true', 'sha': MERGED}):
+    def test_a_2xx_that_does_not_say_merged_true_is_an_unknown_outcome(self):
+        """P3 of 7188206761: the API answered, so "nothing written" is not known."""
+        for answer in ({'merged': False, 'sha': MERGED}, {'merged': 'true', 'sha': MERGED}, {'merged': None}, {}, {'message': 'ok'},
+                       {'merged': 1, 'sha': MERGED}, {'sha': MERGED}):
             with self.subTest(answer=answer):
                 api = FakeApi()
                 api.answer = answer
                 out = run(api)
-                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'MERGE_NOT_CONFIRMED'), out)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN'), out)
 
     def test_a_failure_after_the_write_is_not_a_hold_and_is_never_retried(self):
         """A merge that happened and was not read back is MERGED_UNVERIFIED: the next step is reconciliation."""
@@ -349,6 +352,95 @@ class ExecuteTests(unittest.TestCase):
         api = FakeApi()
         api.position = {'status': 'identical', 'ahead_by': 0, 'behind_by': 0}
         self.assertEqual(run(api)['result'], 'MERGED')
+
+    def test_an_unknown_mergeable_state_is_read_again_a_bounded_number_of_times(self):
+        """P3: GitHub computes the state after a push; unknown is "not yet"."""
+        slept = []
+        original = merge.SLEEP
+        merge.SLEEP = slept.append
+        try:
+            api = FakeApi()
+            states = iter(['unknown', None, 'clean'])
+            real = api.pull
+            def pull(number):
+                got = real(number)
+                if not got['merged']:
+                    got['mergeable_state'] = next(states, 'clean')
+                return got
+            api.pull = pull
+            self.assertEqual(run(api)['result'], 'MERGED')
+            self.assertEqual(slept, [merge.MERGEABLE_WAIT] * 2)
+            slept.clear()
+            api = FakeApi()
+            api.pr['mergeable_state'] = 'unknown'
+            self.held(api, 'PR_NOT_CLEAN')
+            self.assertEqual(len(slept), merge.MERGEABLE_RETRIES)
+            slept.clear()
+            api = FakeApi()
+            api.pr['mergeable_state'] = 'blocked'
+            self.held(api, 'PR_NOT_CLEAN')
+            self.assertEqual(slept, [])  # a definite state is not waited for
+            # the PR that moved while waiting is not merged on the old reading
+            api = FakeApi()
+            real = api.pull
+            seen = []
+            def moving(number):
+                got = real(number)
+                seen.append(1)
+                if len(seen) > 1:
+                    got.update(mergeable_state='unknown', head_sha='c' * 40)
+                else:
+                    got['mergeable_state'] = 'unknown'
+                return got
+            api.pull = moving
+            self.held(api, 'HEAD_CHANGED')
+        finally:
+            merge.SLEEP = original
+
+    def test_every_reading_gets_the_whole_validation_not_only_the_shas(self):
+        """Second review of #302: a target renamed to the same commit, or a draft, seen while the state is awaited."""
+        for change, code in (({'base_ref': 'main'}, 'PR_NOT_OPEN'), ({'draft': True}, 'PR_NOT_OPEN'), ({'state': 'closed'}, 'PR_NOT_OPEN'),
+                             ({'base_ref': 'develop2'}, 'PR_NOT_OPEN'), ({'base_sha': 'c' * 40}, 'BASE_CHANGED'), ({'head_sha': 'c' * 40}, 'HEAD_CHANGED')):
+            with self.subTest(change=change):
+                api = FakeApi()
+                real = api.pull
+                reads = []
+                def moving(number, real=real, change=change, reads=reads):
+                    got = real(number)
+                    reads.append(1)
+                    got['mergeable_state'] = 'unknown' if len(reads) == 1 else 'clean'
+                    if len(reads) > 1:
+                        got.update(change)
+                    return got
+                api.pull = moving
+                self.held(api, code)
+
+    def test_the_merge_is_confirmed_only_into_the_branch_of_the_policy(self):
+        api = FakeApi()
+        original = api.pull
+        calls = []
+        def pull(number):
+            got = original(number)
+            calls.append(1)
+            if got['merged']:
+                got['base_ref'] = 'main'
+            return got
+        api.pull = pull
+        out = run(api)
+        self.assertEqual((out['result'], out['reasons'][0]['code']), ('MERGED_UNVERIFIED', 'MERGE_READBACK_DIFFERS'), out)
+
+    def test_the_new_version_must_be_greater_in_the_decision_the_executor_reads(self):
+        base = decision()
+        for old, new in (('1.2.4', '1.2.3'), ('1.2.4', '1.2.4'), ('1.9.0', '1.10.0x'), ('2.0.0', '1.99.99')):
+            with self.subTest(old=old, new=new):
+                dec = {**base, 'old_version': old, 'new_version': new}
+                api = FakeApi()
+                out = merge.execute(dec, POLICY, api, expected_decision_sha256=merge.decision_sha256(dec), run_context=CONTEXT)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', 'DECISION_OUTSIDE_POLICY'), out)
+        facts = update('nodejs24', old='1.9.0', new='1.10.0')  # 1.10.0 is greater than 1.9.0, as numbers and not as text
+        dec = decision(facts)
+        self.assertEqual(dec['decision'], 'ELIGIBLE', dec)
+        self.assertEqual(run(FakeApi(), dec)['result'], 'MERGED')
 
     def test_the_executor_rereads_the_content_of_the_decision_against_the_policy(self):
         """The document promised more than the code did: a decision no verifier would write is refused even with a valid hash."""

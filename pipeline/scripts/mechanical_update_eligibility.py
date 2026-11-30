@@ -116,7 +116,8 @@ def load_policy(raw):
             or not spec['generator_versions'] or not all(isinstance(v, str) and VERSION.fullmatch(v) for v in spec['generator_versions'])
             or not isinstance(spec['family'], str) or not isinstance(spec['units'], dict) or not spec['units']
             or not all(isinstance(u, str) and isinstance(m, str) and m.isdigit() for u, m in spec['units'].items())
-            or not isinstance(spec['route_active_units'], list) or len(set(spec['route_active_units'])) != len(spec['route_active_units'])
+            or not isinstance(spec['route_active_units'], list) or not all(isinstance(u, str) for u in spec['route_active_units'])
+            or len(set(spec['route_active_units'])) != len(spec['route_active_units'])
             or not set(spec['route_active_units']) <= set(spec['units'])
             or spec['recipe'].count('{major}') != 1 or spec['release_dir'].count('{major}') != 1
             or spec['release_dir'].count('{version}') != 1 or not spec['release_dir'].endswith('/')
@@ -306,7 +307,7 @@ COMMIT_KEYS = {'sha', 'author_id', 'committer_id', 'message', 'parents', 'files'
 CO_AUTHOR = re.compile(r'(?im)^\s*co-authored-by\s*:')
 
 
-def check_commits(policy, details, expected, allowed_paths):
+def check_commits(policy, details, expected, allowed_paths, head_sha):
     """Every commit of the PR, not only its final diff: a commit added and reverted still goes into the history.
 
     Each commit is by the automation account (author and committer), has one parent, names no co-author, and touches
@@ -314,6 +315,8 @@ def check_commits(policy, details, expected, allowed_paths):
     reverted; the commit that added it can."""
     if not isinstance(details, list) or len(details) != expected or not details:
         raise Hold('COMMITS_INCOMPLETE', 'os commits lidos não são os do PR')
+    if not isinstance(details[-1], dict) or details[-1].get('sha') != head_sha:
+        raise Hold('COMMITS_NOT_THE_HEAD', 'o último commit lido não é o head do PR')
     seen = set()
     for commit in details:
         if not isinstance(commit, dict) or set(commit) != COMMIT_KEYS:
@@ -410,7 +413,7 @@ def decide(policy_raw, facts_raw):
         if set(paths) - set(contract_files) or not set(contract_files) - set(paths) <= set(optional):
             raise Hold('FILES_NOT_THE_CONTRACT', 'o PR e o contrato do gerador não têm os mesmos arquivos')
         check_commits(policy, facts['commit_details'], pr['commits'],
-                      allowed_release | {policy['contract']['recipe'].replace('{major}', policy['contract']['units'][proposal['unit']])})
+                      allowed_release | {policy['contract']['recipe'].replace('{major}', policy['contract']['units'][proposal['unit']])}, pr['head_sha'])
         check_evidence(facts['evidence'], proposal)
         for entry in files:
             if entry['path'] in allowed_release:

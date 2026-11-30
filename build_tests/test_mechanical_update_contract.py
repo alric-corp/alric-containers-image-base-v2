@@ -131,6 +131,15 @@ class ContractTests(unittest.TestCase):
             with self.subTest(gate_only_in_gates=known):  # present in one of the two mappings and absent from the other
                 self.case(lambda c, k=known: c['eligibility']['gates_verified'].pop(k), 'GATES_INCOHERENT')
 
+    def test_a_version_with_a_leading_zero_is_refused_by_the_consumer_itself(self):
+        for bad in ('1.2.04', '01.2.3', '1.02.3', '1.2.', '1.2', 'v1.2.3', '1.2.3-rc1', '١.٢.٣', '1.2.3\n'):
+            with self.subTest(version=bad):
+                def change(c, v=bad):
+                    c['upstream_version'] = c['release_lock']['upstream_version'] = v
+                self.case(change, 'CONTRACT_INVALID')
+        self.assertEqual(check(contract('nodejs24', '1.20.30'))['version'], '1.20.30')
+        self.assertEqual(check(contract('nodejs24', '0.0.1'))['version'], '0.0.1')
+
     def test_the_informational_gate_never_satisfies_another_gate(self):
         for gate in sorted(contract_mod.PASS_GATES | contract_mod.DOWNSTREAM):
             with self.subTest(gate=gate):
