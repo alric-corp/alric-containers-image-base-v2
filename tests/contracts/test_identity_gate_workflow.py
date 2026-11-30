@@ -35,14 +35,15 @@ CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
 
 
-def _gate():
-    spec = importlib.util.spec_from_file_location('identity_gate_contract', SCRIPT)
+def load_script(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-gate = _gate()
+gate = load_script('identity_gate_contract', SCRIPT)
+cycle_facts = load_script('cycle_facts', ROOT / 'pipeline/scripts/cycle_facts.py')
 
 
 def code_lines(text):
@@ -476,6 +477,7 @@ class TheCodeowners(unittest.TestCase):
 
     def test_every_protected_path_matches_some_pattern_and_nothing_else_does(self):
         for path in ('.github/workflows/ci.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
+                     'pipeline/recipe_generator/cli.py', 'pipeline/hom/runtime.py', 'pipeline/hom/foundation.sha256',
                      'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
                      'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py', 'pipeline/scripts/oci_artifact.py',
                      'pipeline/scripts/anything_new.py', 'pipeline/melange/keys/k.rsa.pub', 'pipeline/melange/image-base-nodejs-26.yaml',
@@ -491,9 +493,34 @@ class TheCodeowners(unittest.TestCase):
                      'build_tests/test_identity_gate.py', 'tests/contracts/test_identity_gate_workflow.py'):
             self.assertTrue(self.owned(path) and gate.is_protected(path), path)
         for path in ('docs/a.md', '.github/artifact-retention.json', 'build_tests/test_other.py', 'src/a.py',
-                     'src/distroless_factory/lifecycle/model.py', 'tools/projects_sync/x.py', 'pipeline/hom/x.py',
-                     'pipeline/recipe_generator/cli.py', 'catalog/units/a.json', 'setup.cfg2', 'README.md', 'pipeline/mechanical-updates/D19.json'):
+                     'src/distroless_factory/lifecycle/model.py', 'tools/projects_sync/x.py', 'pipeline/hom-old/x.py',
+                     'pipeline/recipe_generator_old/cli.py', 'catalog/units/a.json', 'setup.cfg2', 'README.md', 'pipeline/mechanical-updates/D19.json'):
             self.assertFalse(self.owned(path) or gate.is_protected(path), path)
+
+    def test_generator_trust_inputs_and_their_apko_includes_have_owners(self):
+        policy = json.loads((ROOT / 'pipeline/recipe_generator/origins.json').read_text(encoding='utf-8'))
+        for unit in policy['families']['nodejs']['units'].values():
+            keys = ROOT / unit['trust_anchors']['keys_dir']
+            paths = [item.relative_to(ROOT).as_posix() for item in keys.iterdir() if item.is_file()]
+            paths.append(unit['signature_verifier']['path'])
+            paths.extend(unit['approved_evidence'].values())
+            templates = unit['approved_templates']
+            paths.extend(templates[name]['path'] for name in ('melange', 'apko_run', 'apko_dev'))
+            path = 'pipeline/' + unit['apko_include']
+            seen = set()
+            while True:
+                self.assertNotIn(path, seen, 'cyclic apko include')
+                seen.add(path)
+                paths.append(path)
+                include, _ = cycle_facts.recipe((ROOT / path).read_bytes(), path)
+                if include is None:
+                    break
+                path = 'pipeline/' + include
+            for path in paths:
+                with self.subTest(path=path):
+                    self.assertEqual(Path(path).as_posix(), path)
+                    self.assertNotIn('..', Path(path).parts)
+                    self.assertTrue(self.owned(path) and gate.is_protected(path), path)
 
     def test_the_file_says_it_has_no_effect_by_itself(self):
         self.assertIn('NO EFFECT BY ITSELF', self.TEXT)
@@ -629,8 +656,7 @@ class TheCodeowners(unittest.TestCase):
                     ('pipeline/hom/hom_approval.py', 'import runtime\n'), ('pipeline/hom/runtime.py', ''), ('pipeline/hom/identity.py', '')):
                 (root / relative).parent.mkdir(parents=True, exist_ok=True)
                 (root / relative).write_text(body, encoding='utf-8')
-        not_hom = lambda path: gate.is_protected(path) and not path.startswith('pipeline/hom/')     # the list as it is today
-        with_hom = lambda path: gate.is_protected(path) or path.startswith('pipeline/hom/')         # the list after the one-line edit
+        not_hom = lambda path: gate.is_protected(path) and not path.startswith('pipeline/hom/')
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             tree(root, id_token=False)
@@ -639,7 +665,7 @@ class TheCodeowners(unittest.TestCase):
             names, found = unprotected(root, not_hom)
             self.assertEqual(names, ['promote-hom.yml'])
             self.assertEqual(found, ['pipeline/hom/hom_approval.py', 'pipeline/hom/runtime.py'])    # reached, by the call and by the import
-            self.assertEqual(unprotected(root, with_hom)[1], [])
+            self.assertEqual(unprotected(root)[1], [])
 
     def test_the_project_files_and_the_baseline_fixtures_with_the_test_that_reads_them_are_protected(self):
         # P3 of the reviews of 289, 290 and 299: setup.cfg and MANIFEST.in (counted by the recompute when they exist), the real
