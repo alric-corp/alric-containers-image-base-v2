@@ -17,6 +17,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = ROOT / 'pipeline' / 'scripts' / 'identity_policy_check.py'
@@ -1180,19 +1181,35 @@ class HomBlockV12(unittest.TestCase):
 class HomRecoveryOwnerTransition(unittest.TestCase):
     def setUp(self):
         self.base = mutant()
-        self.staged = mutant()
+        self.base['rules'].pop(ipc.RECOVERY_TRANSITION, None)
+        self.base['rules']['exclusive_writes'].update(copy.deepcopy(ipc.RECOVERY_WRITES))
+        self.base['role_hom']['status'] = 'NAO_PROVISIONADA'
+        self.base['role_hom'].pop('read_back', None)
+        self.base['functions'] = [f for f in self.base['functions'] if f['env'] != 'HOM']
+        self.base['workflows'] = [w for w in self.base['workflows'] if w['file'] not in ipc.HOM_ENTRYPOINTS]
+        self.workflows = {name: text for name, text in WORKFLOWS.items() if name not in ipc.HOM_ENTRYPOINTS}
+        pin = patch.object(ipc, 'HOM_RECOVERY_DECISION', 1_000_001)
+        pin.start()
+        self.addCleanup(pin.stop)
+        self.staged = copy.deepcopy(self.base)
         # Fixture only. A real admission cites the reviewed decision on issue #234.
         self.staged['rules'][ipc.RECOVERY_TRANSITION] = {
             'issue_234_comment': 1_000_001, 'function': 'recover_hom',
             'writes': ['ecr:PutImage@H-6', 's3:PutObject@H-3', 's3:PutObject@H-4']}
-        self.consumed = mutant()
+        self.consumed = copy.deepcopy(self.base)
         for key in self.staged['rules'][ipc.RECOVERY_TRANSITION]['writes']:
             self.consumed['rules']['exclusive_writes'][key].append('recover_hom')
 
+    def test_without_the_exact_decision_pin_in_the_judging_code_both_stages_fail(self):
+        for value in (None, True, 1_000_002):
+            with self.subTest(pin=value), patch.object(ipc, 'HOM_RECOVERY_DECISION', value):
+                self.assertIn('V-10', ids(ipc.verify(self.staged, self.base, self.workflows)))
+                self.assertIn('V-10', ids(ipc.verify(self.consumed, self.staged, self.workflows)))
+
     def test_the_reviewed_base_may_admit_only_the_three_owner_edges(self):
-        self.assertEqual(ipc.verify(self.staged, self.base, WORKFLOWS), [])
-        self.assertEqual(ipc.verify(self.consumed, self.staged, WORKFLOWS), [])
-        self.assertEqual(len(messages(ipc.verify(self.consumed, self.base, WORKFLOWS), 'V-10')), 3)
+        self.assertEqual(ipc.verify(self.staged, self.base, self.workflows), [])
+        self.assertEqual(ipc.verify(self.consumed, self.staged, self.workflows), [])
+        self.assertEqual(len(messages(ipc.verify(self.consumed, self.base, self.workflows), 'V-10')), 3)
         self.assertEqual(ipc.effective_rules(self.consumed['rules'], self.staged['rules'])['exclusive_writes'],
                          self.base['rules']['exclusive_writes'])
 
@@ -1200,7 +1217,7 @@ class HomRecoveryOwnerTransition(unittest.TestCase):
         candidate = copy.deepcopy(self.consumed)
         candidate['rules'][ipc.RECOVERY_TRANSITION] = self.staged['rules'][ipc.RECOVERY_TRANSITION]
         for base in (self.base, self.staged):
-            self.assertIn('V-10', ids(ipc.verify(candidate, base, WORKFLOWS)))
+            self.assertIn('V-10', ids(ipc.verify(candidate, base, self.workflows)))
 
     def test_partial_wider_different_owner_and_extra_resource_all_fail(self):
         for key, owners in (('s3:PutObject@H-3', ['approve_hom', 'promote_hom']),
@@ -1212,7 +1229,7 @@ class HomRecoveryOwnerTransition(unittest.TestCase):
             with self.subTest(key=key, owners=owners):
                 candidate = copy.deepcopy(self.consumed)
                 candidate['rules']['exclusive_writes'][key] = owners
-                self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, WORKFLOWS)))
+                self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, self.workflows)))
 
     def test_different_or_incomplete_decisions_and_replaced_decision_fail(self):
         staged = self.staged['rules'][ipc.RECOVERY_TRANSITION]
@@ -1221,20 +1238,20 @@ class HomRecoveryOwnerTransition(unittest.TestCase):
             candidate = copy.deepcopy(self.staged)
             candidate['rules'][ipc.RECOVERY_TRANSITION] = bad
             with self.subTest(bad=bad):
-                self.assertIn('V-10', ids(ipc.verify(candidate, self.base, WORKFLOWS)))
-                self.assertIn('V-10', ids(ipc.verify(self.consumed, candidate, WORKFLOWS)))
+                self.assertIn('V-10', ids(ipc.verify(candidate, self.base, self.workflows)))
+                self.assertIn('V-10', ids(ipc.verify(self.consumed, candidate, self.workflows)))
         candidate = copy.deepcopy(self.staged)
         candidate['rules'][ipc.RECOVERY_TRANSITION]['issue_234_comment'] += 1
-        self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, WORKFLOWS)))
+        self.assertIn('V-10', ids(ipc.verify(candidate, self.staged, self.workflows)))
 
     def test_consuming_the_record_does_not_also_authorize_use_or_installation(self):
         candidate = copy.deepcopy(self.consumed)
         candidate['functions'].append({'id': 'recover_hom', 'env': 'HOM', 'status': 'PENDENTE',
             'read_only': False, 'needs': {}, 'workflows': [],
             'planned_needs': {'H-3': ['s3:PutObject'], 'H-4': ['s3:PutObject'], 'H-6': ['ecr:PutImage']}})
-        self.assertEqual(len(messages(ipc.verify(candidate, self.staged, WORKFLOWS), 'V-4 recover_hom')), 3)
-        self.assertEqual(ipc.verify(candidate, self.consumed, WORKFLOWS), [])
-        early = dict(WORKFLOWS, **{'recover-hom.yml': DISPATCH})
+        self.assertEqual(len(messages(ipc.verify(candidate, self.staged, self.workflows), 'V-4 recover_hom')), 3)
+        self.assertEqual(ipc.verify(candidate, self.consumed, self.workflows), [])
+        early = dict(self.workflows, **{'recover-hom.yml': DISPATCH})
         self.assertTrue(messages(ipc.verify(candidate, self.consumed, early),
                                  'V-12 recover-hom.yml: installed in the workflows folder before the HOM role was read back'))
         self.assertFalse(ipc.hom_provisioned(candidate))

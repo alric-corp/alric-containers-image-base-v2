@@ -95,6 +95,9 @@ WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
 HOM_ENTRYPOINTS = {'approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'}
 RECOVERY_TRANSITION = 'hom_recovery_owner_transition'
+# A reviewed change to the protected base pins the actual coordination decision on #234.
+# Until that happens no matrix, candidate or base, can stage or consume this migration.
+HOM_RECOVERY_DECISION = None
 RECOVERY_WRITES = {
     's3:PutObject@H-3': ['approve_hom', 'promote_hom'],
     's3:PutObject@H-4': ['promote_hom'],
@@ -844,7 +847,8 @@ def valid_recovery_transition(record, owners):
     by itself: only a record already in the protected base can authorize the next change of owners.
     """
     return (isinstance(record, dict) and set(record) == {'issue_234_comment', 'function', 'writes'}
-            and type(record['issue_234_comment']) is int and record['issue_234_comment'] >= 1_000_000
+            and type(HOM_RECOVERY_DECISION) is int and HOM_RECOVERY_DECISION >= 1_000_000
+            and type(record['issue_234_comment']) is int and record['issue_234_comment'] == HOM_RECOVERY_DECISION
             and record['function'] == 'recover_hom' and record['writes'] == sorted(RECOVERY_WRITES)
             and all(owners.get(key) == previous for key, previous in RECOVERY_WRITES.items()))
 
