@@ -590,6 +590,51 @@ class ComposedPromotionTests(unittest.TestCase):
     def test_recovery_resumes_same_intent_after_stable_write(self):
         self.check_recovery_retry('after')
 
+    def test_completed_recovery_replay_rejects_a_lowered_watermark(self):
+        from distroless_factory.lifecycle.model import Watermark
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'after')
+            endpoint = args['reader']
+            self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a1')
+            store = RetentionLedger(endpoint.transport)
+            before = store.load().sequence
+            artifact = args['release'].images[0].artifact
+            genuine = endpoint.view.states.read(HOM, artifact)
+            forged = replace(genuine, watermark=Watermark(args['release'].ref))
+            self.assertNotEqual(genuine, forged)
+            endpoint.view.states.write(forged)
+            args.update(root=Path(folder) / 'forged-replay', execution='r700-a3')
+            with self.assertRaisesRegex(PromotionHold, 'sealed baseline and receipt'):
+                self.runtime.recover(**args)
+            self.assertEqual(endpoint.view.states.read(HOM, artifact), forged)
+            self.assertEqual(store.load().sequence, before)
+
+    def test_pending_recovery_with_final_states_rejects_a_forged_watermark(self):
+        from distroless_factory.lifecycle.model import Watermark
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'after')
+            endpoint = args['reader']
+            append = RetentionLedger.append
+            def lose_before_completion(store, reader, snapshot, kind, body):
+                if kind == 'recovered':
+                    raise TimeoutError('terminal event not sent')
+                return append(store, reader, snapshot, kind, body)
+            with patch.object(RetentionLedger, 'append', lose_before_completion):
+                with self.assertRaisesRegex(TimeoutError, 'terminal event not sent'):
+                    self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a1')
+            artifact = args['release'].images[0].artifact
+            state = endpoint.view.states.read(HOM, artifact)
+            forged = replace(state, watermark=Watermark(args['release'].ref))
+            endpoint.view.states.write(forged)
+            args.update(root=Path(folder) / 'forged-resume', execution='r700-a3')
+            with self.assertRaisesRegex(RuntimeError, 'must reconcile') as failure:
+                self.runtime.recover(**args, terminated=lambda previous: previous == 'r700-a2')
+            self.assertIn('watermark differs', str(failure.exception.__cause__))
+            self.assertEqual(endpoint.view.states.read(HOM, artifact), forged)
+            self.assertEqual(RetentionLedger(endpoint.transport).load().pending(), {str(args['operation'].op_id)})
+
     def test_expired_window_refuses_intent_and_guards_each_stable_write(self):
         from distroless_factory.lifecycle.identity import OperationId
         from distroless_factory.lifecycle.model import Operation

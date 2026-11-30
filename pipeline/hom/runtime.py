@@ -309,6 +309,34 @@ def select_historical(snapshot, journal, independent, writer, reader, *, profile
                              before_write=journal.before_write)
 
 
+def recovery_baseline(intent, operation, release):
+    names = {image.artifact for image in release.images}
+    require(intent['reason'] == operation.reason and set(intent['baseline']) == names,
+            'recovery reason or baseline differs from the release')
+    states = {name: decode_state(canonical(value)) for name, value in intent['baseline'].items()}
+    require(all(state.environment is HOM and state.artifact == name and not state.held
+                for name, state in states.items()), 'recovery baseline is not the original HOM destination')
+    return states
+
+
+def confirmed_recovery(reader, operation, release, intent):
+    """Derive the complete final state afresh from the sealed pre-write state and terminal evidence."""
+    from distroless_factory.lifecycle import rules
+    baseline = recovery_baseline(intent, operation, release)
+    receipts = []
+    for observed in reader.view.observe(release, HOM):
+        receipt = reader.view.receipts.read(HOM, observed.unit, operation.op_id)
+        require(receipt is not None and rules.recovery_target(release, observed.unit, HOM, (receipt,),
+                                                              op_id=operation.op_id),
+                'recovery receipt differs from the release')
+        events = reader.view.receipts.evidence(HOM, observed.unit, operation.op_id)
+        before = replace(observed, states=tuple(baseline[state.artifact] for state in observed.states))
+        expected = rules.states_after_success(operation, release, before, receipt=receipt, evidence=events)
+        require(observed.states == expected, 'post-recovery state differs from the sealed baseline and receipt')
+        receipts.append(receipt)
+    return tuple(receipts)
+
+
 def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
             execution, terminated=None):
     """KI-28 boundary for a future authorized dispatcher; no hosted entrypoint."""
@@ -347,7 +375,7 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             require(snapshot.recovering[op] == str(original_op) and binding.get('reason') == operation.reason
                     and snapshot.reserved[str(original_op)].release == release_identity(release.ref)
                     and set(binding['baseline']) == set(artifacts), 'retry differs from the bound recovery intent')
-            baseline = {name: decode_state(canonical(value)) for name, value in binding['baseline'].items()}
+            baseline = recovery_baseline(binding, operation, release)
             if op in snapshot.failed_recoveries:
                 require(all(state == baseline[state.artifact] and stable.digest == state.digest
                             for obs in observations for state, stable in zip(obs.states, obs.stable, strict=True)),
@@ -363,18 +391,9 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
         check_window()
         if op in snapshot.recovered_ops:
             snapshot.checked_stable(observe_stable(reader, artifacts))
-            receipts = []
-            for obs in observations:
-                receipt = reader.view.receipts.read(HOM, obs.unit, operation.op_id)
-                require(receipt is not None and receipt.status is TerminalStatus.PROMOTED
-                        and receipt.release == release.ref and all(state.held
-                        and state.hold.operation == operation.op_id and state.hold.pending == release.ref
-                        and state.hold.cause.value == 'POST_RECOVERY' and state.hold.detail == operation.reason
-                        and state.current == release.ref and state.digest == release.image(state.artifact).digest
-                        for state in obs.states), 'completed recovery no longer matches the destination')
-                receipts.append(receipt)
+            receipts = confirmed_recovery(reader, operation, release, snapshot.intents[op])
             select_historical(snapshot, write_ledger, read_ledger, writer, reader, profiles_active=profiles_active)
-            return tuple(receipts)
+            return receipts
         if not pending:
             require(all(reader.view.receipts.read(HOM, unit, operation.op_id) is None for unit in release.units),
                     'HOM recovery operation already has a receipt')
@@ -382,8 +401,9 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
                                 {'operation': op, 'original': str(original_op), 'reason': operation.reason,
                                  'baseline': {name: json.loads(encode_state(state)) for name, state in baseline.items()}})
         try:
-            receipts = execute_hom_recovery(operation, release, writer=writer.view, reader=reader.view,
-                                            clock=clock, baseline=baseline, before_write=check_window)
+            execute_hom_recovery(operation, release, writer=writer.view, reader=reader.view,
+                                 clock=clock, baseline=baseline, before_write=check_window)
+            receipts = confirmed_recovery(reader, operation, release, snapshot.intents[op])
             records = read_ledger.objects(historical_keys(reader, operation.op_id, receipts))
             write_ledger.append(read_ledger, snapshot, 'recovered',
                                 {'operation': str(operation.op_id), 'records': records})
