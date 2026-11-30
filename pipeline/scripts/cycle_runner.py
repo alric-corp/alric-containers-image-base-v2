@@ -902,7 +902,7 @@ class Cycle:
         self.current, self.build_sha, self.advances = sha, None, []
         self.plan = planned(self.names)
         self.proven = set()       # (stage, units) of every stage that ended with success, dispatched or inherited
-        self.recovery_origin = None
+        self.schedule_origin = self.recovery_origin = None
         self.recovery_writer_started = False
         self.dispatched = 0       # dispatches this run sent
         self.prior = None         # what a resume read of the earlier cycle
@@ -1033,19 +1033,25 @@ class Cycle:
         governed = 'schedule_decision' in self.record
         journal = adapter.RetryJournal(self.journal, acknowledged) if governed and acknowledged else self.journal
 
-        authorize = self.authorize
         recovery_writer = self.recovery_origin and not self.recovery_writer_started and stage not in ('consumer_smoke', 'independent_read')
         if recovery_writer:
             self.recovery_origin.rollout(writer=stage)
-            def authorize(step):
+        origin = self.recovery_origin or self.schedule_origin
+        readings, waits = [], 0
+
+        def authorize(step):
+            if recovery_writer:
                 self.recovery_origin.rollout(writer=stage)
-                return self.authorize(step)
+            answer = self.authorize(step)
+            if origin and answer and (stage == 'build' or recovery_writer or attempt_number > 1 or waits):
+                origin.revalidate()
+                return dict(answer, valid_from=origin.evaluated_at, valid_until=origin.expires_at)
+            return answer
 
         def execute():
             return adapter.execute(dispatch, self.transport, notes, context, authorize, journal, self.clock,
                                    lambda: self.sleep(SETTLE_SECONDS))
         result = execute()
-        readings, waits = [], 0
         while result['outcome'] in DESTINATION_NOT_FREE:   # nothing was sent: the adapter stops before the journal and the request
             readings.append({'outcome': result['outcome'], 'active_runs': list(result.get('candidates') or [])[:10],
                              'listings': notes.take()})
@@ -1878,7 +1884,24 @@ class ScheduledDispatch:
             raise _schedule_hold('SCHEDULE_DECISION_NOT_ACTIONABLE', str(error)[:200]) from error
         self.cycle_limit = record['budget']['cycle_runs_per_day']['limit']
         self.evaluated_at = adapter._epoch(record['evaluation']['evaluated_at'])
+        window_start = adapter._epoch(record['evaluation']['window']['id'])
+        self.expires_at = min(self.evaluated_at + self.schedule.SCHEDULE_INTERVAL_MINUTES * 60,
+                              window_start + self.schedule.SCHEDULE_AUTHORIZED['window_hours'] * 3600)
+        self.snapshot, self.selected = record, selected
         return selected, pins
+
+    def revalidate(self):
+        # This exact document has passed the ZIP/producer checks. No service discovery belongs at the transport boundary.
+        try:
+            selected = self.schedule.scheduled_selection(self.snapshot, sha=self.sha, run_id=self.run,
+                                                        attempt=self.attempt, now=int(self.clock()))
+        except ValueError as error:
+            raise _schedule_hold('SCHEDULE_DECISION_NOT_ACTIONABLE', str(error)[:200]) from error
+        if selected != self.selected:
+            raise _schedule_hold('SCHEDULE_SELECTION_CHANGED', 'the immutable decision no longer authorizes the same cycle')
+        # Re-sample after the pure selector has read the checkout. Both the maximum age and UTC window are exclusive.
+        if not self.evaluated_at <= self.clock() < self.expires_at:
+            raise _schedule_hold('SCHEDULE_DECISION_NOT_ACTIONABLE', 'the governed decision is outside its valid time window')
 
     def request(self, selection):
         token = self.token_prefix + selection['key']
@@ -2138,6 +2161,7 @@ class ScheduledDispatch:
         if not journal.begin(key, saved):
             raise _schedule_hold('SCHEDULE_PRIOR_INTENT_UNKNOWN', 'this attempt already tried to submit the selected cycle')
         dispatch = self.request(selected)
+        self.revalidate()
         try:
             response = adapter._response(transport.dispatch(dispatch['request']), REPOSITORY)
         except (OSError, adapter.ClientError):
@@ -2199,6 +2223,7 @@ class ScheduledDispatch:
         observed = adapter.observe_run(self.reader, REPOSITORY, child, 1, adapter._expect(self.request(selected)))
         if observed['state'] != 'IN_FLIGHT':
             raise _schedule_hold('SCHEDULE_CHILD_IDENTITY', 'the cycle is not the in-flight run of this decision')
+        self.revalidate()
         return self.intent(selected)
 
 def historical_schedule_intent(reader, fetcher, token, sha, units, child, attempt, *, conclusion=None):
@@ -2365,6 +2390,7 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
                 return authorizer(dispatch)
             cycle.authorize = authorize
             cycle.record['schedule_decision'] = admission(wait=True)
+            cycle.schedule_origin = service
         except (Hold, Refused, OSError, ValueError, KeyError) as error:
             reason = error.code if isinstance(error, Hold) else 'SCHEDULE_CHILD_IDENTITY'
             stage, code = ('resume', reason) if reason == 'GOVERNED_RESUME_CONFLICT' else ('schedule', 'GOVERNED_ADMISSION_REFUSED')

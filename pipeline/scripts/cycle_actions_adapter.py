@@ -1760,6 +1760,11 @@ def execute(dispatch, transport, reader, context, authorize, journal=None, clock
         result['repetition'] = 'BLOCKED'
         return stop('PRIOR_ATTEMPT_EXISTS', 'an attempt of this key was recorded meanwhile')
 
+    # A governed authorization carries the absolute validity interval of its verified decision.
+    # Disk IO to reserve the attempt may cross either boundary after the authorizer returned.
+    if 'valid_until' in answer and not (type(answer.get('valid_from')) is int and type(answer['valid_until']) is int
+                                        and answer['valid_from'] <= clock() < answer['valid_until']):
+        return stop('NOT_AUTHORIZED', 'the authorization expired before the request could be sent')
     result['dispatch_calls'] = 1
     result['repetition'] = 'BLOCKED'
     try:

@@ -4144,7 +4144,7 @@ class ScheduledDispatchTests(unittest.TestCase):
         artifact = add_artifact(self.github, parent, SHA, f'cycle-schedule-decision-r{parent}-a1',
                                 record_zip({'trigger': {'event': 'workflow_dispatch'},
                                             'evaluation': {'run_id': str(parent), 'attempt': '1', 'sha': SHA,
-                                                           'evaluated_at': self.created, 'window': {'id': self.selected['window'] if self.selected else ''}},
+                                                           'evaluated_at': self.created, 'window': {'id': self.created[:10] + 'T00:00:00Z'}},
                                             'budget': {'cycle_runs_per_day': {'limit': 12}}}, 'cycle-schedule-decision.json'))
         self.service = runner.ScheduledDispatch(SHA, parent, 1, artifact, self.github.artifacts[artifact]['digest'][7:],
                                                  self.github, self.github, lambda: self.now)
@@ -4198,6 +4198,76 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.assertFalse((self.folder / 'intent.json').exists())
                 self.assertIn('action=ALREADY_DISPATCHED', (self.folder / 'outputs').read_text())
                 self.assertEqual(len(self.posts), 1)
+
+    def test_final_live_get_crosses_age_or_utc_window_so_the_sender_never_posts(self):
+        for evaluated, boundary in [('2026-11-30T04:18:24Z', '2026-11-30T16:18:24Z'),
+                                    ('2026-11-30T23:58:12Z', '2026-12-01T00:00:00Z')]:
+            with self.subTest(boundary=boundary):
+                self.created = evaluated
+                self.now = adapter._epoch(boundary) - 1
+                self.admit(self.parent + 2)
+                self.prepare()
+                get = self.github.get
+                seen = []
+                def delayed(path, query):
+                    response = get(path, query)
+                    if path.endswith('/cycle-dev.yml/runs') and str(query.get('created', '')).startswith('>=2026-09'):
+                        seen.append(path)
+                        if len(seen) == 2:  # the last listing in the final live check
+                            self.now += 3
+                    return response
+                self.github.get = delayed
+                with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DECISION_NOT_ACTIONABLE'):
+                    self.handle()
+                self.assertEqual((len(seen), self.posts), (2, []))
+                self.setUp()
+
+    def test_expiration_on_the_final_get_in_the_consumers_second_build_authorization_dispatches_no_build(self):
+        from unittest.mock import patch
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        self.service.rollout = lambda: None
+        self.now = adapter._epoch(self.created) + self.service.schedule.SCHEDULE_INTERVAL_MINUTES * 60 - 1
+        get = self.github.get
+        seen = []
+        def delayed(path, query):
+            response = get(path, query)
+            if path.endswith(f'/runs/{self.child}/artifacts'):
+                seen.append(path)
+                if len(seen) == 3:  # consumer admission, adapter authorizer, final adapter authorizer
+                    self.now += 3
+            return response
+        self.github.get = delayed
+        token = self.service.token_prefix + self.selected['key']
+        with patch.object(runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
+            status, _, err, record, _ = CommandTests().invoke(self.github, env=environment(run_id=str(self.child)), extra=['--decision', token])
+        self.assertEqual((status, record['hold']['code'], self.github.dispatches), (3, 'NOT_AUTHORIZED', []), err)
+        self.assertEqual((len(seen), len(self.posts)), (3, 1))
+
+    def test_governed_smoke_retry_does_not_send_after_the_backoff_crosses_expiry(self):
+        now = int(time.time())
+        self.service.selection()
+        self.service.evaluated_at, self.service.expires_at = now - 60, now + 1
+        current = [now]
+        self.service.clock = lambda: current[0]
+        github = FakeGitHub(polls=0)
+        github.fail[('consumer-smoke-dev.yml', None)] = 'timed_out'
+        timer = Clock()
+        def sleep(seconds):
+            if any(r['conclusion'] == 'timed_out' for r in github.runs.values()):
+                current[0] += seconds
+            timer.sleep(seconds)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cycle = make_cycle(github, ('alpha',), tmp, clock=timer, sleep=sleep)
+            cycle.clock = self.service.clock
+            cycle.record['schedule_decision'] = self.service.intent(self.selected)
+            cycle.schedule_origin = self.service
+            record = cycle.run()
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('NOT_AUTHORIZED', 'consumer_smoke'))
+        self.assertGreaterEqual(current[0], self.service.expires_at)
+        self.assertEqual(workflows_dispatched(github), list(CHAIN_ORDER[:4]))
 
     def test_late_receipt_proves_only_its_terminal_child_and_without_another_post(self):
         self.mode = 'ack'
