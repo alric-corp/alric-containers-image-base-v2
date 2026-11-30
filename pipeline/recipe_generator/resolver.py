@@ -395,6 +395,27 @@ def candidate_path(root: Path, rel: str) -> Path | None:
     return current
 
 
+def candidate_directory(root: Path, rel: str) -> Path | None:
+    """The directory ``rel`` inside the candidate ``root``, or None when it does not exist; every component is
+    checked with lstat as in candidate_path, and each must be a directory, never a symbolic link."""
+    base = _candidate_root(root)
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise CandidatePathError(f"'{rel}' is not a plain relative path")
+    current = base
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise CandidatePathError(f"'{rel}' crosses a symbolic link at '{'/'.join(parts[:index + 1])}'")
+        if not stat.S_ISDIR(info.st_mode):
+            raise CandidatePathError(f"'{'/'.join(parts[:index + 1])}' is not a directory")
+    return current
+
+
 def read_candidate(root: Path, rel: str) -> bytes | None:
     """Bytes of a regular candidate file, opened without following a final symbolic link."""
     path = candidate_path(root, rel)

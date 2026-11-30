@@ -551,6 +551,38 @@ jobs:
           PY
           echo "configuration and helpers ready"
 
+      - name: S3 records preflight (CL-09 §10.3, item 2)
+        timeout-minutes: 3
+        run: |
+          # #237: read only and fail closed, before any other AWS call of this job and so before the
+          # first write of the records bucket. pipeline/scripts/s3_records_preflight.py reads the bucket
+          # (identity and region, versioning, lifecycle, policy guards) with the profile of this job
+          # through a client whose before-call guard refuses every operation but those four reads, and
+          # it decides PASS only when every check passes: a denied, timed-out or inconclusive read,
+          # versioning that is not Enabled, an expiration rule, a missing guard, or a versioning
+          # instant that is unknown or younger than 15 minutes is HOLD and stops the job here.
+          # The report names no account, role or bucket and is kept with the other reports of the run.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=register
+          umask 077
+          # The token leaves the disk on any exit of this shell (a SIGKILL cannot run a trap).
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/identity/register/oidc_token.py" "$base/identity/$label/oidc-token"
+          mkdir -p "$base/run"
+          rc=0
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/python" -I "$GITHUB_WORKSPACE/pipeline/scripts/s3_records_preflight.py" \
+            --config "$base/config/dev.toml" --foundation "$GITHUB_WORKSPACE/pipeline/s3-records-foundation-dev.json" \
+            --out "$base/run" > "$base/run/s3-records-preflight.stdout.txt" || rc=$?
+          rm -f -- "$base/identity/$label/oidc-token"
+          echo "$rc" > "$base/run/s3-records-preflight.exit"
+          cat "$base/run/s3-records-preflight.stdout.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || { echo "::error::NO_GO: the S3 records preflight ended with exit ${rc} (0 PASS, 1 HOLD, 2 configuration, 3 guard)"; exit "$rc"; }
+          echo "the S3 records preflight passed"
+
       - name: Confirm the member digests against the evidence and the DEV ECR
         timeout-minutes: 15
         env:
