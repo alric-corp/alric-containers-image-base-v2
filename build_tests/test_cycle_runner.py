@@ -3974,9 +3974,66 @@ class FinopsCommandTests(unittest.TestCase):
         self.assertEqual(github.dispatches, [])
 
 
+class GovernedManualResumeTests(ResumeCase):
+    def cli_resume(self, github):
+        return CommandTests().invoke(github, env=environment(run_id=self.RESUME_RUN), extra=['--from-run', RUN_ID])
+
+    def test_from_run_cannot_restart_an_initial_governed_refusal_with_zero_stages_as_a_legacy_manual_cycle(self):
+        github, original = self.first(register=False)
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        original.update(outcome='HOLD', stages=[], hold={'stage': 'schedule', 'code': 'GOVERNED_ADMISSION_REFUSED',
+                                                        'cause': 'GOVERNED_PREFLIGHT_FOUNDATION', 'decision': token, 'dispatches': 0})
+        add_cycle_run(github, original)
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        before = len(github.dispatches)
+        status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code'], record['stages']), (3, 'GOVERNED_RESUME_NOT_ADMITTED', []), err)
+        self.assertEqual(record['governed_origin']['decision'], token)
+        self.assertEqual(len(github.dispatches), before)
+
+    def test_after_a_proven_build_a_manual_resume_with_governed_origin_requires_the_first_writers_own_binding(self):
+        from unittest.mock import patch
+        github, original = self.first(prepare=lambda g: reject_at(g, 2), register=False)
+        token = 'r123-a1.456.' + 'a' * 64 + '.' + 'b' * 64
+        service, _ = runner.ScheduledDispatch.from_token(token, SHA, github, github, lambda: time.time())
+        original['schedule_decision'] = service.intent({'key': 'b' * 64, 'unit': 'alpha', 'window': '2026-11-30T00:00:00Z'})
+        add_cycle_run(github, original)
+        github.runs[int(RUN_ID)]['display_title'] += ' decision ' + token
+        before = len(github.dispatches)
+        # Without parent proof the normal CLI refuses before any dispatch.
+        status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code']), (3, 'GOVERNED_RESUME_NOT_ADMITTED'), err)
+        self.assertEqual(len(github.dispatches), before)
+        # Isolate the next gate after a positively confirmed origin. sign-dev is a writer with no accepted preflight.
+        with patch.object(runner, 'historical_schedule_intent', return_value=(service, original['schedule_decision'])):
+            status, _, err, record, _ = self.cli_resume(github)
+        self.assertEqual((status, record['hold']['code']), (3, 'GOVERNED_RECOVERY_WRITER_PREFLIGHT'), err)
+        self.assertEqual(record['schedule_decision'], original['schedule_decision'])
+        self.assertEqual(len(github.dispatches), before)
+
+
 class GovernedRecoveryTests(unittest.TestCase):
-    def run_failure(self, workflow, conclusion, clear=False):
+    def run_failure(self, workflow, conclusion, clear=False, *, independent=True):
         github = FakeGitHub()
+        if independent:
+            def publish_report(run, inputs, name, units):
+                FakeGitHub.after(github, run, inputs, name, units)
+                if name != 'independent-read-dev.yml':
+                    return
+                with zipfile.ZipFile(ROOT / 'build_tests/baseline_real/independent-read-reports.zip') as archive:
+                    raw = archive.read('independent-read.json').decode()
+                fixture = json.loads(raw)
+                translations = {fixture['units'][0]: units[0], fixture['release_id']: inputs['release'], fixture['source_sha']: inputs['source_sha'],
+                                fixture['operation']: inputs['operation'], fixture['operation_sha']: inputs['operation_sha'],
+                                fixture['collector']['run']: f"r{run['id']}-a1", fixture['config_sha256']: inputs['config_sha256']}
+                digests = github.evidence(github.build_of(inputs['release']))
+                for m in fixture['members']:
+                    translations[m['digest']] = digests[m['member'].replace(fixture['units'][0], units[0])]
+                for before, after in translations.items():
+                    raw = raw.replace(before, after)
+                add_artifact(github, run['id'], run['head_sha'], f"factory-v2-dev-independent-read-reports-r{run['id']}-a1",
+                             record_zip(json.loads(raw), 'independent-read.json'))
+            github.after = publish_report
         github.fail[(workflow, None)] = conclusion
         def on_dispatch(world):
             if clear and sum(item['path'].endswith(f'/{workflow}/dispatches') for item in world.dispatches) == 2:
@@ -4014,6 +4071,42 @@ class GovernedRecoveryTests(unittest.TestCase):
         self.assertEqual((held['outcome'], held['hold']['stage']), ('HOLD', 'independent_read'))
         self.assertNotIn('dev_result', held)
 
+    def test_green_seventh_run_without_the_official_zip_is_a_hold_without_dev_result(self):
+        _, record = self.run_failure('consumer-smoke-dev.yml', 'timed_out', clear=True, independent=False)
+        self.assertEqual((record['outcome'], record['hold']['code']), ('HOLD', 'INDEPENDENT_EVIDENCE_MISSING'))
+        self.assertNotIn('dev_result', record)
+
+    def test_official_independent_zip_binds_the_collector_attempt_operation_and_stable_to_the_build(self):
+        data = (ROOT / 'build_tests/baseline_real/independent-read-reports.zip').read_bytes()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            real = json.loads(archive.read('independent-read.json'))
+        run_id = int(real['collector']['run'][1:].split('-a')[0])
+        observed = {'run': {'id': run_id, 'run_attempt': 1, 'head_sha': real['collector']['sha']}, 'artifacts': []}
+        github = FakeGitHub()
+        name = f'factory-v2-dev-independent-read-reports-r{run_id}-a1'
+        # GET /actions/runs/45036145750/artifacts: the actual ID and ZIP digest of this retained fixture.
+        identifier = 14759806592
+        github.zips[identifier] = data
+        metadata = {'id': identifier, 'name': name, 'expired': False, 'of_this_attempt': True,
+                    'digest': 'sha256:5d7d41decace46755dc8d64ba016ee39e46513a202d9d5f7b5c9128bffba18a7'}
+        observed['artifacts'] = [metadata]
+        digests = {m['member']: m['digest'] for m in real['members']}
+        def read():
+            return runner.independent_evidence(github, observed, real['units'], digests, real['release_id'], real['source_sha'],
+                                               real['operation'], real['operation_sha'], real['config_sha256'])
+        self.assertEqual(read()['stable'], digests)
+        for change in (lambda doc: doc['collector'].update(run=f'r{run_id}-a2'), lambda doc: doc.update(operation_sha='0'*40),
+                       lambda doc: doc.update(release_id='r42-a1'), lambda doc: doc['promotion']['units'][0]['members'][0].update(stable_digest='sha256:'+'0'*64)):
+            damaged = copy.deepcopy(real)
+            change(damaged)
+            blob = record_zip(damaged, 'independent-read.json')
+            github.zips[identifier], metadata['digest'] = blob, 'sha256:' + hashlib.sha256(blob).hexdigest()
+            with self.assertRaisesRegex(runner.Hold, 'INDEPENDENT_EVIDENCE_REFUSED'):
+                read()
+        github.zips[identifier] = data
+        with self.assertRaisesRegex(runner.Hold, 'INDEPENDENT_EVIDENCE_REFUSED'):
+            read()
+
     def test_cancellation_and_uncertain_promotion_never_redispatch(self):
         for workflow, conclusion in [('consumer-smoke-dev.yml', 'cancelled'), ('promote-dev.yml', 'timed_out')]:
             with self.subTest(workflow=workflow):
@@ -4050,6 +4143,8 @@ class ScheduledDispatchTests(unittest.TestCase):
         add_run(self.github, parent, 'cycle-schedule.yml', 'Schedule', SHA, self.created, event='workflow_dispatch')
         artifact = add_artifact(self.github, parent, SHA, f'cycle-schedule-decision-r{parent}-a1',
                                 record_zip({'trigger': {'event': 'workflow_dispatch'},
+                                            'evaluation': {'run_id': str(parent), 'attempt': '1', 'sha': SHA,
+                                                           'evaluated_at': self.created, 'window': {'id': self.selected['window'] if self.selected else ''}},
                                             'budget': {'cycle_runs_per_day': {'limit': 12}}}, 'cycle-schedule-decision.json'))
         self.service = runner.ScheduledDispatch(SHA, parent, 1, artifact, self.github.artifacts[artifact]['digest'][7:],
                                                  self.github, self.github, lambda: self.now)
@@ -4103,6 +4198,106 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.assertFalse((self.folder / 'intent.json').exists())
                 self.assertIn('action=ALREADY_DISPATCHED', (self.folder / 'outputs').read_text())
                 self.assertEqual(len(self.posts), 1)
+
+    def test_late_receipt_proves_only_its_terminal_child_and_without_another_post(self):
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.service.rollout = lambda: None
+        token = self.service.token_prefix + self.selected['key']
+        ctx = context(run_id=str(self.child))
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_DISPATCH_RECEIPT_PENDING'):
+            self.service.consumer(self.selected['key'], 'alpha', ctx, wait=True, sleep=lambda _: None)
+        self.github.runs[self.child].update(status='completed', conclusion='failure', updated_at=self.created)
+        from unittest.mock import patch
+        with patch.object(runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
+            def confirmed():
+                return runner.confirm_late_schedule_receipt(self.github, self.github, token=token, sha=SHA, unit='alpha', child=self.child, attempt=1)
+            self.assertFalse(confirmed())
+            id_ = self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+            self.assertTrue(confirmed())
+            self.github.zips[id_] += b'changed'
+            self.assertFalse(confirmed())
+        self.assertEqual(len(self.posts), 1)
+
+    def test_completed_or_held_manual_cycle_after_the_snapshot_invalidates_the_pending_selection(self):
+        for kind in ('COMPLETE', 'HOLD', 'UNKNOWN', 'REFUSAL', 'OTHER'):
+            with self.subTest(kind=kind):
+                self.prepare()
+                unit = 'beta' if kind == 'OTHER' else 'alpha'
+                with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                    record = make_cycle(FakeGitHub(), (unit,), tmp).run()
+                record['cycle'].update(run_id=str(self.child), op_id=runner.cycle_op_id(str(self.child), '1'))
+                if kind == 'HOLD':
+                    record.update(outcome='HOLD', hold={'stage': 'register', 'code': 'CYCLE_DEADLINE'})
+                elif kind == 'REFUSAL':
+                    record.update(outcome='HOLD', hold={'stage':'resume', 'code':'RESUME_NOT_THE_SAME_CYCLE'}, stages=[])
+                add_cycle_run(self.github, record, run_id=str(self.child), resume='123' if kind == 'REFUSAL' else None,
+                              created=self.created, updated=self.created, with_record=(kind != 'UNKNOWN'))
+                self.mode = 'uncertain'
+                with self.assertRaises(runner.Hold) as caught:
+                    self.handle()
+                if kind in ('REFUSAL', 'OTHER'):
+                    self.assertEqual((caught.exception.code, len(self.posts)), ('SCHEDULE_POST_UNCONFIRMED', 1))
+                else:
+                    self.assertEqual((caught.exception.code, len(self.posts)), (
+                        'SCHEDULE_INTERVENING_UNKNOWN' if kind == 'UNKNOWN' else 'SCHEDULE_INTERVENING_CYCLE', 0))
+                self.setUp()
+
+    def test_second_attempt_of_an_older_cycle_completed_at_the_evaluation_boundary_invalidates_the_intent(self):
+        self.prepare()
+        unit, prior = 'alpha', self.child + 1
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            complete = make_cycle(FakeGitHub(), (unit,), tmp).run()
+        complete['cycle'].update(run_id=str(prior), attempt='2')
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV {unit} at {SHA}', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2)
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a2', record_zip(complete))
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_CYCLE'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_a_later_refused_resume_attempt_does_not_hide_an_earlier_effect_after_the_decision(self):
+        prior = self.child + 100
+        self.prepare()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            complete = make_cycle(FakeGitHub(), ('alpha',), tmp).run()
+        complete['cycle'].update(run_id=str(prior))
+        refused = copy.deepcopy(complete)
+        refused.update(outcome='HOLD', stages=[], hold={'stage': 'resume', 'code': 'RESUME_ALREADY_EXISTS'})
+        refused['cycle'].update(attempt='2', op_id=runner.cycle_op_id(str(prior), '2'))
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV alpha at {SHA} resume 123', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2, conclusion='failure')
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a1', record_zip(complete))
+        add_artifact(self.github, prior, SHA, f'cycle-dev-record-r{prior}-a2', record_zip(refused))
+        read = self.github.get
+        path = f'/repos/{R}/actions/runs/{prior}/attempts/'
+        def attempts(route, query):
+            if route in (path + '1', path + '2'):
+                attempt = int(route[-1])
+                return 200, dict(self.github.body(self.github.runs[prior]), run_attempt=attempt,
+                                 conclusion='success' if attempt == 1 else 'failure', updated_at=self.created)
+            if route == path + '2/jobs':
+                return self.github.page('jobs', [], query)
+            return read(route, query)
+        self.github.get = attempts
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_CYCLE'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+
+    def test_old_run_with_new_attempt_on_the_snapshot_boundary_is_not_excluded_by_creation_date(self):
+        self.prepare()
+        prior = self.child + 10
+        add_run(self.github, prior, 'cycle-dev.yml', f'cycle DEV alpha at {SHA}', SHA, '2026-11-01T00:00:00Z',
+                updated=self.created, attempt=2)
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_INTERVENING_UNKNOWN'):
+            self.handle()
+        self.assertEqual(self.posts, [])
+        self.github.runs[prior]['updated_at'] = '2026-11-30T04:19:23Z'
+        self.mode = 'uncertain'
+        with self.assertRaisesRegex(runner.Hold, 'SCHEDULE_POST_UNCONFIRMED'):
+            self.handle()
+        self.assertEqual(len(self.posts), 1)
 
     def test_matching_title_and_receipt_from_another_workflow_do_not_prove_previous_delivery(self):
         self.mode = 'ack'
