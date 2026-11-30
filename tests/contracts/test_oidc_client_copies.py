@@ -107,7 +107,7 @@ class CopiesAreTheClientOf139Tests(unittest.TestCase):
                     calls += 1
                     self.assertNotIn('||', line, name)
                     self.assertNotIn(';', line, name)
-        self.assertEqual(calls, 6)  # register 2, ki08 1, proof 1, ki10 1, ki11 1 (approve 1 until #219, slice 1b-2)
+        self.assertEqual(calls, 7)  # register 3, ki08 1, proof 1, ki10 1, ki11 1
 
 
 class EveryCopyRetriesTests(unittest.TestCase):

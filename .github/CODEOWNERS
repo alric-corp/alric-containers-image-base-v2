@@ -16,6 +16,10 @@
 
 /.github/workflows/                          @alric-corp/factory-code-owners
 /.github/actions/                            @alric-corp/factory-code-owners
+/pipeline/recipe_generator/                  @alric-corp/factory-code-owners
+/pipeline/hom/                               @alric-corp/factory-code-owners
+/pipeline/distroless/runtime.yaml            @alric-corp/factory-code-owners
+/pipeline/distroless/image-base.yaml         @alric-corp/factory-code-owners
 /pipeline/identity/                          @alric-corp/factory-code-owners
 /pipeline/requirements/                      @alric-corp/factory-code-owners
 /pipeline/scripts/                           @alric-corp/factory-code-owners
@@ -44,6 +48,8 @@
 /pipeline/route-origins.json                 @alric-corp/factory-code-owners
 /pipeline/route-origins-evidence.json        @alric-corp/factory-code-owners
 /build_tests/test_cycle_baseline.py          @alric-corp/factory-code-owners
+/build_tests/test_cycle_runner.py            @alric-corp/factory-code-owners
+/pipeline/cycle-finops.json                  @alric-corp/factory-code-owners
 /build_tests/test_cycle_schedule.py          @alric-corp/factory-code-owners
 /tests/contracts/test_node_release_no_rollback.py  @alric-corp/factory-code-owners
 /tests/contracts/test_apko_pair_closed_model.py  @alric-corp/factory-code-owners

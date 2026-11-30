@@ -4,7 +4,7 @@
 resource "aws_s3_bucket" "this" {
   bucket              = var.name
   force_destroy       = false
-  object_lock_enabled = false
+  object_lock_enabled = var.object_lock_enabled
   tags                = var.tags
 
   lifecycle {
@@ -55,34 +55,40 @@ resource "aws_s3_bucket_versioning" "this" {
 # DISPOSABLE_1_DAY: rule A (A' without versioning) and, on a versioned bucket, rule B,
 # which stays separate because Days and ExpiredObjectDeleteMarker cannot share a rule.
 resource "aws_s3_bucket_lifecycle_configuration" "this" {
-  count  = var.lifecycle_profile == "DISPOSABLE_1_DAY" ? 1 : 0
+  count  = var.lifecycle_profile == "NONE" ? 0 : 1
   bucket = aws_s3_bucket.this.bucket
 
-  rule {
-    id     = "expire-after-1-day"
-    status = "Enabled"
+  dynamic "rule" {
+    for_each = var.lifecycle_profile == "DISPOSABLE_1_DAY" ? [1] : []
 
-    filter {}
+    content {
+      id     = "expire-after-1-day"
+      status = "Enabled"
 
-    expiration {
-      days = 1
-    }
+      filter {}
 
-    dynamic "noncurrent_version_expiration" {
-      for_each = var.versioning == "Enabled" ? [1] : []
-
-      content {
-        noncurrent_days = 1
+      expiration {
+        days = 1
       }
-    }
 
-    abort_incomplete_multipart_upload {
-      days_after_initiation = 1
+      dynamic "noncurrent_version_expiration" {
+        for_each = var.versioning == "Enabled" ? [1] : []
+
+        content {
+          noncurrent_days = 1
+        }
+      }
+
+      abort_incomplete_multipart_upload {
+        days_after_initiation = 1
+      }
     }
   }
 
   dynamic "rule" {
-    for_each = var.versioning == "Enabled" ? [1] : []
+    for_each = (
+      var.lifecycle_profile == "DISPOSABLE_1_DAY" && var.versioning == "Enabled" ? [1] : []
+    )
 
     content {
       id     = "remove-expired-delete-markers"

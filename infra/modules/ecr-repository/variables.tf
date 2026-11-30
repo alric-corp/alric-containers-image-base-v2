@@ -13,16 +13,34 @@ variable "name" {
 }
 
 variable "lifecycle_policy" {
-  description = "ECR lifecycle policy as JSON text (CL-10 section 10)."
+  description = "Optional ECR lifecycle policy as JSON text (CL-10 section 10)."
   type        = string
+  nullable    = true
 
   validation {
-    condition     = can(jsondecode(var.lifecycle_policy).rules)
-    error_message = "The lifecycle policy is a JSON document with the key rules."
+    condition     = var.lifecycle_policy == null || can(jsondecode(var.lifecycle_policy).rules)
+    error_message = "A non-null lifecycle policy is a JSON document with the key rules."
   }
 }
 
 variable "tags" {
   description = "Tags of the repository: the base tags of the root plus Purpose and, for image-base, Artifact."
   type        = map(string)
+}
+
+variable "encryption_type" {
+  description = "ECR encryption choice: AES256 or KMS. HOM KMS requires an owner-approved key ARN."
+  type        = string
+  default     = "AES256"
+
+  validation {
+    condition     = contains(["AES256", "KMS"], var.encryption_type)
+    error_message = "ECR encryption is AES256 or KMS."
+  }
+}
+
+variable "kms_key_id" {
+  description = "Owner-approved KMS key ARN or ID; used only when encryption_type is KMS."
+  type        = string
+  default     = null
 }

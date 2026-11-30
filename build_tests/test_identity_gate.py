@@ -417,6 +417,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
 
     def test_every_protected_path_is_recognised(self):
         for path in ('.github/workflows/x.yml', '.github/actions/a/action.yml', '.github/CODEOWNERS', 'pipeline/identity/m.json',
+                     'pipeline/recipe_generator/cli.py', 'pipeline/hom/runtime.py', 'pipeline/hom/foundation.sha256',
                      'pipeline/requirements/aws-sdk.txt', 'policies/p.json', 'pipeline/scripts/identity_policy_check.py',
                      'pipeline/scripts/identity_gate.py', 'pipeline/scripts/prefetch_candidate.py',
                      'pipeline/scripts/sign_selection.py', 'pipeline/scripts/oci_artifact.py', 'pipeline/scripts/other.py',
@@ -434,7 +435,7 @@ class ProtectedPathsAreNotedNotJudged(unittest.TestCase):
             self.assertTrue(gate.is_protected(path), path)
         for path in ('docs/readme.md', '.github/artifact-retention.json', 'src/a.py', 'src/distroless_factory/lifecycle/model.py',
                      'build_tests/test_other.py', '.github/workflow/x.yml', 'policies2/p.json', 'tools/projects_sync/x.py',
-                     'pipeline/hom/x.py', 'pipeline/recipe_generator/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py',
+                     'pipeline/hom-old/x.py', 'pipeline/recipe_generator_old/cli.py', 'hosted2/x.py', 'tools/smoke2/x', 'pipeline/scriptsx/a.py',
                      'pipeline/route-origins.json2', 'tests/architecture2/x.py', 'setup.py.bak', 'xsetup.py', 'pyproject.toml2', 'sub/setup.py', 'pipeline/mechanical-updates/D19.json'):
             self.assertFalse(gate.is_protected(path), path)
 
@@ -976,8 +977,16 @@ class TheTokenAndTheChildren(unittest.TestCase):
         world = World(self)
         world.pr({'docs/readme.md': 'x\n'})
         directory, _log = self.shim(world, body='if "fetch" in sys.argv:\n    import time\n    time.sleep(30)\n')
+        real_git = gate.git
+
+        def git_with_short_fetch_timeout(args, **kwargs):
+            if 'fetch' in args:
+                with mock.patch.object(gate, 'GIT_TIMEOUT', 1):
+                    return real_git(args, **kwargs)
+            return real_git(args, **kwargs)
+
         with mock.patch.dict(os.environ, {'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}'}), \
-                mock.patch.object(gate, 'GIT_TIMEOUT', 1):
+                mock.patch.object(gate, 'git', git_with_short_fetch_timeout):
             world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
         self.assertIn('git fetch timed out', world.api.created[0]['summary'])

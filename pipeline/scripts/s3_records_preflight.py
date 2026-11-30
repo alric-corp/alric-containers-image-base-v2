@@ -1,7 +1,8 @@
 """Preflight automático de conformidade do S3 de registros (#237), só de leitura e fail-closed.
 
-Função pura sobre uma porta injetável: nada de boto3, rede, relógio ou ambiente aqui. A decisão é
-PASS somente quando TODAS as conferências passam; qualquer outra coisa (versionamento `Suspended`
+`run_preflight` é uma função pura sobre uma porta injetável: nada de boto3, rede, relógio ou ambiente
+nela. A porta real e a linha de comando ficam na seção final deste arquivo (boto3 só é importado lá,
+dentro de `main`). A decisão é PASS somente quando TODAS as conferências passam; qualquer outra coisa (versionamento `Suspended`
 ou nunca habilitado, bucket ausente, leitura negada, tempo esgotado, resposta inconclusiva, política
 sem um guarda exigido, ciclo de vida com expiração, versionamento recente demais) é HOLD.
 
@@ -19,22 +20,30 @@ O que NÃO cobre (garantias nomeiam o mecanismo e o limite):
   janela, injetado; ausente ou futuro vira HOLD. Não mede propagação real, só o prazo contratado.
 - Uma foto: leituras em instantes distintos, sem atomicidade; escrita concorrente de um administrador
   entre a leitura e a primeira escrita da janela não é detectada.
-- Nenhuma chamada é feita aqui; a porta real (outro item) é quem usa `ExpectedBucketOwner` e o
-  cliente guardado da CL-11. Esta função só confere o que a porta devolve.
+- `run_preflight` não faz chamada alguma; só confere o que a porta devolve. A porta real
+  (`S3Port`) usa `ExpectedBucketOwner` e um cliente com guarda `before-call` que recusa qualquer
+  operação fora das quatro leituras; a guarda cobre o processo, não um cliente criado por fora.
 """
+import argparse
 import hashlib
 import json
+import os
+import re
+import sys
+import tomllib
 from datetime import datetime, timedelta, timezone
 
 PASS = 'PASS'
 HOLD = 'HOLD'
 
 # Ações IAM de leitura que o preflight chama, uma por método da porta. A #234 as inclui na matriz de
-# leitura; um teste de consistência entre as duas listas é item de integração posterior.
+# leitura; um teste de consistência entre as duas listas é item de integração posterior. O nome IAM
+# da leitura de lifecycle é `s3:GetLifecycleConfiguration` (a API é GetBucketLifecycleConfiguration; a
+# CL-10 §4.7 e a F46 usam o nome IAM); `s3:GetBucketLifecycleConfiguration` não é uma ação IAM.
 READ_ACTIONS = {
     'head_bucket': 's3:ListBucket',  # HeadBucket exige s3:ListBucket (identidade e existência)
     'get_bucket_versioning': 's3:GetBucketVersioning',
-    'get_bucket_lifecycle': 's3:GetBucketLifecycleConfiguration',
+    'get_bucket_lifecycle': 's3:GetLifecycleConfiguration',
     'get_bucket_policy': 's3:GetBucketPolicy',
 }
 MIN_VERSIONING_AGE = timedelta(minutes=15)
@@ -231,3 +240,237 @@ def require_pass(port, target, *, now, versioning_enabled_at):
     if report.decision != PASS:
         raise PreflightHold(report)
     return report
+
+
+# --- a porta real e a linha de comando (#237, ligação às escritas) -------------------------------------
+
+REGION = 'us-east-1'
+EXIT_PASS, EXIT_HOLD, EXIT_USAGE, EXIT_GUARD = 0, 1, 2, 3
+# O que o cliente guardado pode chamar: as quatro leituras do preflight e a troca do token OIDC pelo
+# provedor de credenciais do perfil web identity. Nada mais é assinado nem enviado.
+READ_OPERATIONS = {
+    's3': frozenset({'HeadBucket', 'GetBucketVersioning', 'GetBucketLifecycleConfiguration', 'GetBucketPolicy'}),
+    'sts': frozenset({'AssumeRoleWithWebIdentity'}),
+}
+_ACCOUNT = re.compile(r'[0-9]{12}')
+_BUCKET = re.compile(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]')
+_PROFILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+_INSTANT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
+_DENIED = frozenset({'AccessDenied', 'AccessDeniedException', 'Forbidden', '403', '401', 'Unauthorized',
+                     'UnauthorizedOperation', 'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'ExpiredToken'})
+_ABSENT_BUCKET = frozenset({'NoSuchBucket', '404', 'NotFound'})
+_TIMEOUT_TYPES = frozenset({'ConnectTimeoutError', 'ReadTimeoutError', 'EndpointConnectionError',
+                            'ConnectionClosedError', 'TimeoutError'})
+_TIMEOUT_CODES = frozenset({'RequestTimeout', '504'})
+
+
+class WriteRefused(Exception):
+    """Uma operação AWS fora de READ_OPERATIONS foi tentada; não foi assinada nem enviada."""
+
+
+class Guard:
+    """Lista fechada de leituras; o que o manipulador viu e o que recusou, em ordem."""
+
+    def __init__(self, allowed=READ_OPERATIONS):
+        self.allowed = {service: frozenset(names) for service, names in allowed.items()}
+        self.seen, self.refused = [], []
+
+    def check(self, model=None, **_):
+        service = getattr(getattr(model, 'service_model', None), 'service_name', None)
+        operation = getattr(model, 'name', None)
+        if not (isinstance(service, str) and isinstance(operation, str)):
+            self.refused.append(('?', '?'))
+            raise WriteRefused('uma chamada AWS cujo serviço ou operação não se lê é recusada')
+        if operation not in self.allowed.get(service, frozenset()):
+            self.refused.append((service, operation))
+            raise WriteRefused(f'{service} {operation} não é leitura do preflight')
+        self.seen.append((service, operation))
+
+    def attach(self, client):
+        client.meta.events.register_first('before-call', self.check, unique_id='s3-records-preflight-guard')
+        return client
+
+
+def install(guard):
+    """Instala a guarda no processo inteiro (inclui o provedor de credenciais); falha fechada."""
+    import botocore.session
+    original = getattr(botocore.session.Session, 'create_client', None)
+    if not callable(original):
+        raise RuntimeError('botocore.session.Session.create_client ausente; a guarda não pode ser instalada')
+
+    def create_client(self, *args, **kwargs):
+        return guard.attach(original(self, *args, **kwargs))
+
+    botocore.session.Session.create_client = create_client
+
+
+def _code(error):
+    response = getattr(error, 'response', None)
+    detail = response.get('Error') if isinstance(response, dict) else None
+    code = detail.get('Code') if isinstance(detail, dict) else None
+    meta = response.get('ResponseMetadata') if isinstance(response, dict) else None
+    status = meta.get('HTTPStatusCode') if isinstance(meta, dict) else None
+    return (str(code) if code is not None else None), (status if isinstance(status, int) else None)
+
+
+def _translate(error, absent=frozenset()):
+    """Traduz um erro do cliente para as exceções da porta; `None` quando o código é uma ausência esperada.
+
+    Devolve (kind, exception): kind é 'absent' (a leitura devolve None), ou 'raise' com a exceção da porta.
+    Uma exceção que não se entende volta como está: `_read` a trata como INCONCLUSIVE.
+    """
+    code, status = _code(error)
+    if code in absent:
+        return 'absent', None
+    if code in _ABSENT_BUCKET or (code is None and status == 404):
+        return 'raise', BucketAbsent()
+    if code in _DENIED or status in (401, 403):
+        return 'raise', ReadAccessDenied()
+    if type(error).__name__ in _TIMEOUT_TYPES or code in _TIMEOUT_CODES or status == 504:
+        return 'raise', ReadTimeout()
+    return 'raise', error
+
+
+class S3Port:
+    """A porta de leitura sobre um cliente S3 (boto3, ou um de teste), sempre com `ExpectedBucketOwner`."""
+
+    def __init__(self, client, bucket, account):
+        self.client, self.bucket, self.owner = client, bucket, account
+
+    def _call(self, name, absent=frozenset(), **extra):
+        try:
+            return getattr(self.client, name)(Bucket=self.bucket, ExpectedBucketOwner=self.owner, **extra)
+        except WriteRefused:
+            raise
+        except Exception as error:  # noqa: BLE001 -- traduzida; o que não se entende volta como está
+            kind, translated = _translate(error, absent)
+            if kind == 'absent':
+                return None
+            raise translated from None
+
+    def head_bucket(self):
+        response = self._call('head_bucket')
+        if not isinstance(response, dict):
+            return response
+        headers = (response.get('ResponseMetadata') or {}).get('HTTPHeaders') or {}
+        return {'BucketRegion': response.get('BucketRegion') or headers.get('x-amz-bucket-region')}
+
+    def get_bucket_versioning(self):
+        return self._call('get_bucket_versioning')
+
+    def get_bucket_lifecycle(self):
+        return self._call('get_bucket_lifecycle_configuration', absent=frozenset({'NoSuchLifecycleConfiguration'}))
+
+    def get_bucket_policy(self):
+        response = self._call('get_bucket_policy', absent=frozenset({'NoSuchBucketPolicy'}))
+        return response.get('Policy') if isinstance(response, dict) else response
+
+
+def read_foundation(path):
+    """O instante de habilitação do versionamento registrado no arquivo, ou None (nunca inventado).
+
+    O arquivo é versionado no repositório e revisado como código. Ausente, ilegível, fora da forma, com
+    ambiente diferente de DEV ou com o campo vazio: None, e a conferência de 15 minutos dá HOLD.
+    """
+    try:
+        with open(path, 'rb') as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or document.get('schema_version') != 1 or document.get('environment') != 'DEV':
+        return None
+    value = document.get('versioning_enabled_at')
+    if not isinstance(value, str) or not _INSTANT.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def read_target(path, environment):
+    """(conta, bucket, perfil) do ambiente no arquivo de configuração operacional, ou None se fora da forma."""
+    try:
+        with open(path, 'rb') as handle:
+            document = tomllib.load(handle)
+        section = document['environments'][environment]
+        account, profile, bucket = section['account'], section['profile'], section['records']['bucket']
+        region = section['region']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not (isinstance(account, str) and _ACCOUNT.fullmatch(account) and isinstance(profile, str)
+            and _PROFILE.fullmatch(profile) and isinstance(bucket, str) and _BUCKET.fullmatch(bucket)
+            and '--' not in bucket and region == REGION):
+        return None
+    return account, bucket, profile
+
+
+def _boto3_client(profile):
+    import boto3
+    from botocore.config import Config
+    session = boto3.session.Session(profile_name=profile, region_name=REGION)
+    config = Config(region_name=REGION, connect_timeout=5, read_timeout=10, retries={'max_attempts': 2, 'mode': 'standard'})
+    return session.client('s3', config=config)
+
+
+def _report_text(report, now):
+    document = dict(report.evidence, schema_version=1, environment='DEV', region=REGION,
+                    checked_at=now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    holds=list(report.holds), evidence_sha256=report.evidence_sha256)
+    return json.dumps(document, indent=2, sort_keys=True) + '\n'
+
+
+def main(argv, environ=os.environ, client=None, now=None, guard=None):
+    """Roda o preflight do bucket de registros DEV e grava o relatório. Sai 0 só em PASS.
+
+    Uso (pelos workflows de escrita, com o SDK travado por hash do job):
+      s3_records_preflight.py --config dev.toml --foundation arquivo.json --out DIR [--env DEV]
+    O perfil, a conta e o bucket vêm do arquivo de configuração do próprio workflow; nada deles é
+    escrito no relatório nem no log. Saídas: 0 PASS, 1 HOLD, 2 uso ou configuração fora da forma,
+    3 a guarda recusou uma operação (um defeito, nunca um resultado).
+    """
+    parser = argparse.ArgumentParser(prog='s3_records_preflight.py')
+    for name in ('--config', '--foundation', '--out'):
+        parser.add_argument(name, required=True)
+    parser.add_argument('--env', default='DEV')
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return EXIT_USAGE
+    target = read_target(args.config, args.env) if args.env == 'DEV' else None
+    if target is None:
+        print('::error::o arquivo de configuração não traz um ambiente DEV, uma conta, um perfil e um bucket na forma esperada')
+        return EXIT_USAGE
+    return check_target(*target, args.foundation, args.out, client=client, now=now, guard=guard)
+
+
+def check_target(account, bucket, profile, foundation, out, *, client=None, now=None, guard=None):
+    """Run the shared guarded DEV check with the writer's credentials and retain its sanitized report."""
+    guard = guard or Guard()
+    when = now or datetime.now(timezone.utc)
+    try:
+        if client is None:
+            install(guard)
+            client = _boto3_client(profile)
+        port = S3Port(client, bucket, account)
+        report = run_preflight(port, Target(bucket, REGION, 'DEV'), now=when,
+                               versioning_enabled_at=read_foundation(foundation))
+    except Exception as error:  # noqa: BLE001 -- fechado: só o tipo, nunca o texto (pode trazer um identificador)
+        print(f'::error::o preflight não rodou ({type(error).__name__})')
+        return EXIT_GUARD if guard.refused else EXIT_HOLD
+    text = _report_text(report, when)
+    if bucket in text or account in text or 'arn:aws' in text:
+        print('::error::um identificador restou no relatório; nada é gravado')
+        return EXIT_HOLD
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, 's3-records-preflight.json'), 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    print(f"s3 records preflight: {report.decision}, holds {','.join(report.holds) or '-'}, "
+          f'evidence_sha256 {report.evidence_sha256}')
+    if guard.refused:
+        return EXIT_GUARD
+    return EXIT_PASS if report.decision == PASS else EXIT_HOLD
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
