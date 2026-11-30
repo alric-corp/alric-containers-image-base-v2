@@ -33,6 +33,7 @@
 /tools/wolfi_monitor/                        @alric-corp/factory-code-owners
 /tests/reference_ecr/                        @alric-corp/factory-code-owners
 /tests/architecture/                         @alric-corp/factory-code-owners
+/build_tests/baseline_real/                  @alric-corp/factory-code-owners
 /build_tests/test_identity_*                 @alric-corp/factory-code-owners
 /tests/contracts/test_identity_*             @alric-corp/factory-code-owners
 /.github/CODEOWNERS                          @alric-corp/factory-code-owners
@@ -42,7 +43,14 @@
 /pipeline/cycle-baselines.json               @alric-corp/factory-code-owners
 /pipeline/route-origins.json                 @alric-corp/factory-code-owners
 /pipeline/route-origins-evidence.json        @alric-corp/factory-code-owners
+/build_tests/test_cycle_baseline.py          @alric-corp/factory-code-owners
+/build_tests/test_cycle_schedule.py          @alric-corp/factory-code-owners
+/tests/contracts/test_node_release_no_rollback.py  @alric-corp/factory-code-owners
+/tests/contracts/test_apko_pair_closed_model.py  @alric-corp/factory-code-owners
+/pipeline/s3-records-foundation-dev.json  @alric-corp/factory-code-owners
 /setup.py                                    @alric-corp/factory-code-owners
 /pyproject.toml                              @alric-corp/factory-code-owners
+/setup.cfg                                   @alric-corp/factory-code-owners
+/MANIFEST.in                                 @alric-corp/factory-code-owners
 /pipeline/melange/image-base-nodejs-22.yaml
 /pipeline/melange/image-base-nodejs-24.yaml
