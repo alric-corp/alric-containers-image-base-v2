@@ -91,9 +91,9 @@ O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `
 
 ### 3.2 Admissão da função de recovery nas três escritas HOM
 
-Esta proposta depende da decisão da coordenação e da dupla revisão independente da base protegida. O identificador do comentário em #234 aponta para o registro da decisão. Os revisores conferem sua autenticidade e seu escopo. O verificador offline exige igualdade entre o identificador do registro e o pin da decisão no código da base, além das três associações exatas. A proposta privada deixa o pin vazio, portanto recusa até o registro inicial.
+A coordenação admitiu somente a função `recover_hom` nas três escritas abaixo. Os revisores conferem a autoria e o escopo do comentário. O verificador offline exige igualdade entre seu ID e o pin no código da base. A autorização e sua sequência estão registradas na [decisão da coordenação na #234](https://github.com/alric-corp/alric-containers-image-base-v2/issues/234#issuecomment-7286780924).
 
-1. Após a decisão real na #234, um commit com dupla revisão fixa o ID exato em `HOM_RECOVERY_DECISION` no verificador da base. Com o pin vazio ou outro ID, as etapas de registro e consumo são recusadas.
+1. O primeiro PR fixa o ID `7286780924` em `HOM_RECOVERY_DECISION` e recebe duas revisões independentes. A matriz permanece com os donos vigentes durante a fixação.
 2. Após a decisão registrada, o PR de admissão insere somente `rules.hom_recovery_owner_transition`, com `issue_234_comment` inteiro do registro, `function` igual a `recover_hom` e a lista ordenada `writes` com `ecr:PutImage@H-6`, `s3:PutObject@H-3` e `s3:PutObject@H-4`. Os donos existentes e os usos das funções permanecem vigentes nesta etapa.
 3. Com a admissão já presente na base que julga o PR, outro PR remove o registro e acrescenta `recover_hom` às três listas de donos, preservando cada dono anterior e toda outra lista. A V-4 julga os usos pelos donos da **base**, inclusive nesta transição.
 4. Com os três donos integrados, o plano de recovery pode consumir as três associações. A instalação dos três workflows requer o read-back real da role D57. A V-12 também examina os três nomes físicos quando o candidato já materializou todos os vínculos.

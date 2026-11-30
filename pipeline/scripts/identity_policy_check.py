@@ -95,9 +95,8 @@ WORKFLOWS = '.github/workflows'
 HOM = 'HOM'
 HOM_ENTRYPOINTS = {'approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'}
 RECOVERY_TRANSITION = 'hom_recovery_owner_transition'
-# A reviewed change to the protected base pins the actual coordination decision on #234.
-# Until that happens no matrix, candidate or base, can stage or consume this migration.
-HOM_RECOVERY_DECISION = None
+# Decision of the coordinator on #234, limited to RECOVERY_WRITES. Staging requires this pin in the judging base.
+HOM_RECOVERY_DECISION = 7286780924
 RECOVERY_WRITES = {
     's3:PutObject@H-3': ['approve_hom', 'promote_hom'],
     's3:PutObject@H-4': ['promote_hom'],
