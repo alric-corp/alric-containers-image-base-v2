@@ -62,7 +62,7 @@ DEFAULT_BRANCH = 'develop'
 PROTECTED_PREFIXES = (
     '.github/workflows/', '.github/actions/', 'pipeline/identity/', 'pipeline/requirements/', 'pipeline/scripts/',
     'pipeline/melange/', 'pipeline/frameworks/', 'pipeline/release/', 'pipeline/reports/', 'pipeline/upload-layouts/',
-    'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
+    'pipeline/recipe_generator/', 'pipeline/hom/', 'pipeline/upload-sbom/', 'pipeline/mechanical-update/', 'policies/', 'hosted/', 'tools/smoke/',
     'tools/catalog_support/', 'tools/wolfi_monitor/', 'tests/reference_ecr/', 'tests/architecture/',
     'build_tests/baseline_real/', 'build_tests/test_identity_', 'tests/contracts/test_identity_')
 PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeline/cycle-schedule-structural.json',
@@ -71,7 +71,7 @@ PROTECTED_FILES = ('.github/CODEOWNERS', 'pipeline/reports-version.txt', 'pipeli
                    'build_tests/test_cycle_runner.py', 'pipeline/cycle-finops.json',
                    'tests/contracts/test_node_release_no_rollback.py',
                    'tests/contracts/test_apko_pair_closed_model.py',
-                   'pipeline/s3-records-foundation-dev.json',
+                   'pipeline/s3-records-foundation-dev.json', 'pipeline/distroless/runtime.yaml', 'pipeline/distroless/image-base.yaml',
                    'setup.py', 'pyproject.toml',
                    'setup.cfg', 'MANIFEST.in')
 # The one exception inside the protected directories: the exact files the mechanical update (D19, #218) rewrites. They
