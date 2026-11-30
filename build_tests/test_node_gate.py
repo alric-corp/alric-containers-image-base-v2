@@ -935,4 +935,329 @@ class ReleaseFromTheRecipeTests(unittest.TestCase):
             self.assertIn('não existe', decision['reason'])
 
 
+
+# --- D41 inventory of a new candidate (#217, slice (b)): medir and inventario, no Docker, no network -------------
+
+def raw_elf(machine, tag):
+    return b'\x7fELF' + bytes([2, 1, 1, 0]) + bytes(8) + struct.pack('<HHI', 2, machine, 1) + bytes(40) + tag
+
+
+def xz_tar(members):
+    """(path, kind, data, mode) members: file, dir or symlink."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:xz') as archive:
+        for name, kind, data, mode in members:
+            info = tarfile.TarInfo(name)
+            info.mtime, info.mode = 1_700_000_000, mode
+            if kind == 'file':
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            else:
+                info.type = tarfile.DIRTYPE if kind == 'dir' else tarfile.SYMTYPE
+                info.linkname = data.decode() if kind == 'symlink' else ''
+                archive.addfile(info)
+    return buf.getvalue()
+
+
+def node_tarball(version, arch, binary):
+    top = f'node-v{version}-linux-{gate.PLATFORMS[arch]}'
+    return xz_tar([(top, 'dir', b'', 0o755), (f'{top}/bin', 'dir', b'', 0o755), (f'{top}/bin/node', 'file', binary, 0o755)])
+
+
+def source_tarball(version, deps):
+    """deps: component -> {relative path: content}."""
+    top = f'node-v{version}'
+    members = [(top, 'dir', b'', 0o755), (f'{top}/deps', 'dir', b'', 0o755)]
+    for component, files in deps.items():
+        members.append((f'{top}/deps/{component}', 'dir', b'', 0o755))
+        members += [(f'{top}/deps/{component}/{path}', 'file', data, 0o644) for path, data in files.items()]
+    return xz_tar(members)
+
+
+def pins_text(version, tarballs, binaries):
+    lines = [f'version {version}', 'signer 0000000000000000000000000000000000000000']
+    lines += [f'tarball {name} {gate.sha(data)}' for name, data in tarballs.items()]
+    lines += [f'binary {gate.ARCHES[arch]} {gate.sha(data)}' for arch, data in binaries.items()]
+    return '\n'.join(lines) + '\n'
+
+
+DEPS = {'zlib': {'zlib.h': b'#define ZLIB_VERSION "1.3.2"\n'}, 'uv': {'uv.h': b'#define UV 1\n'},
+        'v8': {'v8.h': b'// v8\n', 'third_party/simdutf/simdutf.h': b'// simdutf\n'}}
+INVENTORY = {'uv': '1.52.1', 'v8': '13.6.233.17-node.63', 'zlib': '1.3.2', 'simdutf': '6.4.0'}
+VERSIONS = {**INVENTORY, 'node': None, 'modules': '137', 'napi': '10', 'nghttp3': '', 'ngtcp2': ''}
+
+
+class RawMeasurementTests(unittest.TestCase):
+    """medir: every tarball and bin/node checked against the PINS before any container; the container without network,
+    read-only, without capabilities; empty values of process.versions kept as empty_keys."""
+
+    VERSION = '24.90.2'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.binaries = {a: raw_elf(gate.ELF_MACHINES[a], a.encode()) for a in gate.ARCHES}
+        self.tarballs = {a: node_tarball(self.VERSION, a, self.binaries[a]) for a in gate.ARCHES}
+        names = {a: f'node-v{self.VERSION}-linux-{gate.PLATFORMS[a]}.tar.xz' for a in gate.ARCHES}
+        self.pins = self.dir / 'PINS'
+        self.pins.write_text(pins_text(self.VERSION, {names[a]: self.tarballs[a] for a in gate.ARCHES}, self.binaries))
+        self.paths = {}
+        for arch, data in self.tarballs.items():
+            self.paths[arch] = self.dir / f'{arch}.tar.xz'
+            self.paths[arch].write_bytes(data)
+        self.calls = []
+
+    def fake_run(self, versions=None, **change):
+        def run(argv, out, name, env=None, timeout=600):
+            argv = [str(a) for a in argv]
+            self.calls.append(argv)
+            arch = argv[argv.index('--platform') + 1].split('/')[1]
+            mount = argv[argv.index('-v') + 1].split(':')[0]
+            node = Path(mount) / 'node'
+            measured = {'version': self.VERSION, 'arch': gate.PROCESS_ARCH[arch], 'path': gate.RAW_MOUNT + '/node',
+                        'sha256': gate.sha(node.read_bytes()),
+                        'versions': {**{k: v for k, v in VERSIONS.items() if v is not None}, 'node': self.VERSION}
+                        if versions is None else versions}
+            measured.update(change)
+            return json.dumps(measured).encode()
+        return patch.object(gate, 'run', side_effect=run)
+
+    def medir(self, out_name='out', **kwargs):
+        return gate.medir('nodejs24', self.pins, self.paths, self.dir / out_name, **kwargs)
+
+    def test_the_container_has_no_network_no_writes_and_no_capabilities(self):
+        with self.fake_run():
+            doc = self.medir()
+        self.assertEqual(len(self.calls), 2)
+        for argv in self.calls:
+            for flags in (['--network', 'none'], ['--read-only'], ['--cap-drop', 'ALL'],
+                          ['--security-opt', 'no-new-privileges'], ['--pull=never'],
+                          ['--entrypoint', gate.RAW_MOUNT + '/node']):
+                self.assertTrue(any(argv[i:i + len(flags)] == flags for i in range(len(argv))), (flags, argv))
+            self.assertTrue(argv[argv.index('-v') + 1].endswith(':' + gate.RAW_MOUNT + ':ro'))
+            self.assertEqual(argv[-3:], [gate.RAW_RUNTIME, '-e', gate.PROCESS_PROBE])
+        self.assertEqual([s['node_sha256'] for s in doc['subjects']], [gate.sha(self.binaries[a]) for a in sorted(gate.ARCHES)])
+        self.assertEqual(doc['subjects'][0]['inventory'], dict(sorted(INVENTORY.items())))
+        self.assertEqual(doc['subjects'][0]['empty_keys'], ['nghttp3', 'ngtcp2'])  # kept, never dropped in silence
+        self.assertEqual(doc['pins_sha256'], gate.sha(self.pins.read_bytes()))
+        self.assertEqual(json.loads((self.dir / 'out' / 'medicao.json').read_text()), doc)
+        self.assertFalse(any((self.dir / 'out').rglob('node')))  # the measured copies are not kept
+
+    def test_every_check_runs_before_any_container(self):
+        other = node_tarball(self.VERSION, 'arm64', raw_elf(183, b'other'))
+        self.paths['arm64'].write_bytes(other)
+        with self.fake_run(), self.assertRaisesRegex(ValueError, 'não é o do PINS'):
+            self.medir()
+        self.assertEqual(self.calls, [])
+        self.paths['arm64'].write_bytes(self.tarballs['arm64'])
+        link = self.dir / 'link.tar.xz'
+        link.symlink_to(self.paths['amd64'])
+        with self.fake_run(), self.assertRaises(OSError):
+            gate.medir('nodejs24', self.pins, {**self.paths, 'amd64': link}, self.dir / 'out-link')
+        self.assertEqual(self.calls, [])
+        with self.fake_run(), self.assertRaisesRegex(ValueError, 'não é da linha 22'):
+            gate.medir('nodejs22', self.pins, self.paths, self.dir / 'out-line')
+        self.assertEqual(self.calls, [])
+
+    def test_a_process_that_is_not_the_pinned_binary_is_refused(self):
+        with self.fake_run(sha256='0' * 64), self.assertRaisesRegex(ValueError, 'diverge do executável fixado'):
+            self.medir()
+        with self.fake_run(versions={'node': '24.90.1'}), self.assertRaisesRegex(ValueError, 'process.versions'):
+            self.medir('out-2')
+
+
+class InventoryProposalTests(unittest.TestCase):
+    """inventario: the candidate against the approved assessment of the checkout the script runs from, component by
+    component, with the digests of deps/<component> of the two signed source tarballs; a proposal, never approval."""
+
+    APPROVED, CANDIDATE = '24.90.1', '24.90.2'
+
+    def setUp(self):
+        tmp, out = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(out.cleanup)
+        self.root, self.outside = Path(tmp.name), Path(out.name)
+        self.release = self.root / 'pipeline/release/nodejs24'
+        (self.root / 'pipeline/scripts').mkdir(parents=True)
+        self.producer = importlib.util.module_from_spec(importlib.util.spec_from_file_location(
+            'release_evidence_for_tests', ROOT / 'pipeline/recipe_generator/release_evidence.py'))
+        self.producer.__spec__.loader.exec_module(self.producer)
+        patches = [patch.object(gate, 'HERE', self.root / 'pipeline/scripts'),
+                   patch.object(gate, 'producer', return_value=self.producer)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.approved_binaries = {a: raw_elf(gate.ELF_MACHINES[a], b'approved ' + a.encode()) for a in gate.ARCHES}
+        self.approved_source = source_tarball(self.APPROVED, DEPS)
+        self.write_release(self.APPROVED, self.approved_binaries, self.approved_source, self.release)
+        self.assessment = {'schema_version': 1, 'scope': 'official-node-embedded', 'review_basis': [], 'sources': [
+            {'id': 's1', 'url': 'https://example.invalid/s1', 'bytes': 0, 'sha256': '0' * 64, 'git_blob_sha': None,
+             'content_b64': None}], 'subjects': [self.subject(a, gate.sha(self.approved_binaries[a])) for a in sorted(gate.ARCHES)]}
+        (self.release / 'coverage').mkdir()
+        (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment, indent=2))
+
+    def subject(self, arch, node_sha, inventory=INVENTORY, kind='unresolved_v1'):
+        def proof(name):
+            if kind == 'unresolved_v1' or name != 'zlib':
+                return {'kind': 'unresolved_v1', 'reason': 'fixture', 'source_ids': ['s1']}
+            return {'kind': kind, 'source_ids': [], 'functions': []}
+        return {'architecture': arch, 'elf_machine': gate.ELF_MACHINES[arch], 'node_sha256': node_sha,
+                'inventory': dict(inventory),
+                'components': [{'name': n, 'version': v, 'proof': proof(n), 'advisories': [], 'unresolved_source_ids': []}
+                               for n, v in sorted(inventory.items())]}
+
+    def write_release(self, version, binaries, source, directory):
+        target = directory / f'v{version}'
+        target.mkdir(parents=True)
+        tarballs = {f'node-v{version}-linux-{gate.PLATFORMS[a]}.tar.xz': node_tarball(version, a, binaries[a]) for a in gate.ARCHES}
+        (target / 'PINS').write_text(pins_text(version, tarballs, binaries))
+        manifest = {**{n: gate.sha(d) for n, d in tarballs.items()}, f'node-v{version}.tar.xz': gate.sha(source)}
+        (target / 'SHASUMS256.txt').write_text(''.join(f'{h}  {n}\n' for n, h in sorted(manifest.items())))
+        return tarballs
+
+    def candidate(self, version=None, inventory=INVENTORY, deps=DEPS, empty=('nghttp3', 'ngtcp2'), binaries=None, same=False):
+        """The candidate's producer output, measurement and source tarball, written outside the checkout."""
+        version = version or self.CANDIDATE
+        binaries = binaries or ({a: self.approved_binaries[a] for a in gate.ARCHES} if same else
+                                {a: raw_elf(gate.ELF_MACHINES[a], b'candidate ' + a.encode()) for a in gate.ARCHES})
+        source = source_tarball(version, deps)
+        produced = self.outside / f'produced-{len(list(self.outside.iterdir()))}'
+        tarballs = self.write_release(version, binaries, source, produced)
+        (produced / 'coverage').mkdir()
+        (produced / 'coverage/assessment.json').write_text('{"forged": "never read"}')
+        pins = (produced / f'v{version}' / 'PINS').read_bytes()
+        measurement = {'schema': gate.MEASUREMENT_SCHEMA, 'unit': 'nodejs24', 'version': version,
+                       'pins_sha256': gate.sha(pins), 'runtime_image': gate.RAW_RUNTIME, 'subjects': [
+                           {'architecture': a, 'elf_machine': gate.ELF_MACHINES[a], 'node_sha256': gate.sha(binaries[a]),
+                            'tarball': f'node-v{version}-linux-{gate.PLATFORMS[a]}.tar.xz',
+                            'tarball_sha256': gate.sha(tarballs[f'node-v{version}-linux-{gate.PLATFORMS[a]}.tar.xz']),
+                            'versions': {}, 'inventory': dict(sorted(inventory.items())), 'empty_keys': list(empty)}
+                           for a in sorted(gate.ARCHES)]}
+        (produced / 'medicao.json').write_text(json.dumps(measurement))
+        (produced / 'source.tar.xz').write_bytes(source)
+        approved_source = self.outside / 'approved-source.tar.xz'
+        approved_source.write_bytes(self.approved_source)
+        return produced
+
+    def run_inventory(self, produced, out='proposal', **paths):
+        args = {'medicao_path': produced / 'medicao.json', 'produced': produced, 'fonte': produced / 'source.tar.xz',
+                'fonte_aprovada': self.outside / 'approved-source.tar.xz', 'out': self.outside / out, **paths}
+        return gate.inventario('nodejs24', args['medicao_path'], args['produced'], args['fonte'], args['fonte_aprovada'], args['out'])
+
+    def states(self, proposal):
+        return {c['name']: c['state'] for c in proposal['components']}
+
+    def test_an_inheritable_candidate_gets_rebound_subjects_and_no_approval(self):
+        produced = self.candidate()
+        proposal = self.run_inventory(produced)
+        self.assertEqual(proposal['result'], 'INHERITABLE')
+        self.assertEqual(set(self.states(proposal).values()), {'INHERITED'})
+        self.assertTrue(proposal['approval'].startswith('none'))
+        self.assertEqual(proposal['approved']['assessment_sha256'],
+                         gate.sha((self.release / 'coverage/assessment.json').read_bytes()))  # never the candidate's
+        self.assertEqual(proposal['candidate']['empty_keys'], ['nghttp3', 'ngtcp2'])
+        proposed = json.loads((self.outside / 'proposal/assessment.proposto.json').read_bytes())
+        self.assertEqual(proposal['proposed_assessment_sha256'],
+                         gate.sha((self.outside / 'proposal/assessment.proposto.json').read_bytes()))
+        self.assertEqual(proposed['subjects'][:2], self.assessment['subjects'])  # the approved subjects stay
+        rebound = proposed['subjects'][2:]
+        self.assertEqual([(s['architecture'], s['version']) for s in rebound], [('amd64', self.CANDIDATE), ('arm64', self.CANDIDATE)])
+        self.assertEqual([s['node_sha256'] for s in rebound], [s['node_sha256'] for s in proposal['candidate']['subjects']])
+        self.assertEqual([s['components'] for s in rebound], [s['components'] for s in self.assessment['subjects']])
+        self.assertEqual(proposal['reproven_by_the_gate'], [])
+        # The proposal is never in the repository: nothing new under the checkout.
+        self.assertEqual(sorted(p.name for p in (self.release / 'coverage').iterdir()), ['assessment.json'])
+
+    def test_each_kind_of_difference_has_its_state(self):
+        cases = {
+            'VERSION_CHANGED': ({**INVENTORY, 'zlib': '1.3.3'}, DEPS, 'zlib'),
+            'TREE_CHANGED': (INVENTORY, {**DEPS, 'uv': {'uv.h': b'#define UV 2\n'}}, 'uv'),
+            'NEW': ({**INVENTORY, 'zstd': '1.5.7'}, DEPS, 'zstd'),
+            'REMOVED': ({k: v for k, v in INVENTORY.items() if k != 'uv'}, DEPS, 'uv'),
+            'NO_TREE': ({**INVENTORY, 'merve': '1.2.2'}, DEPS, 'merve'),
+        }
+        for state, (inventory, deps, name) in cases.items():
+            with self.subTest(state=state):
+                if state == 'NO_TREE':  # the same component on both sides, without a deps tree on either
+                    approved = {**INVENTORY, 'merve': '1.2.2'}
+                    self.assessment['subjects'] = [self.subject(a, gate.sha(self.approved_binaries[a]), approved) for a in sorted(gate.ARCHES)]
+                    (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment))
+                proposal = self.run_inventory(self.candidate(inventory=inventory, deps=deps), out=f'p-{state}')
+                self.assertEqual(self.states(proposal)[name], state)
+                self.assertEqual(proposal['result'], 'DIFFERS')
+                self.assertIsNone(proposal['proposed_assessment_sha256'])
+                self.assertFalse((self.outside / f'p-{state}' / 'assessment.proposto.json').exists())
+
+    def test_a_tree_moved_to_another_directory_is_a_change(self):
+        moved = {**{k: v for k, v in DEPS.items()}, 'simdutf': {'simdutf.h': b'// simdutf\n'}}
+        proposal = self.run_inventory(self.candidate(deps=moved))
+        self.assertEqual(self.states(proposal)['simdutf'], 'TREE_CHANGED')  # deps/simdutf here, deps/v8 approved
+        self.assertEqual(self.states(proposal)['v8'], 'INHERITED')
+
+    def test_the_same_release_is_recognised(self):
+        proposal = self.run_inventory(self.candidate(version=self.APPROVED, same=True))
+        self.assertEqual(proposal['result'], 'SAME_RELEASE')
+        self.assertEqual(set(self.states(proposal).values()), {'INHERITED'})
+        self.assertIsNone(proposal['proposed_assessment_sha256'])
+
+    def test_every_input_is_bound_to_signed_or_trusted_bytes(self):
+        produced = self.candidate()
+        doc = json.loads((produced / 'medicao.json').read_text())
+        doc['pins_sha256'] = '0' * 64
+        (produced / 'medicao.json').write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'não é a do PINS produzido'):
+            self.run_inventory(produced)
+        produced = self.candidate()
+        (produced / 'source.tar.xz').write_bytes(source_tarball(self.CANDIDATE, {**DEPS, 'uv': {'uv.h': b'x'}}))
+        with self.assertRaisesRegex(ValueError, 'manifesto assinado produzido'):
+            self.run_inventory(produced)
+        produced = self.candidate()
+        (self.outside / 'approved-source.tar.xz').write_bytes(source_tarball(self.APPROVED, {'zlib': {}}))
+        with self.assertRaisesRegex(ValueError, 'manifesto assinado do checkout'):
+            self.run_inventory(produced)
+        produced = self.candidate()
+        with self.assertRaisesRegex(ValueError, 'nunca é escrita no checkout'):
+            self.run_inventory(produced, out=str(self.root / 'pipeline/release/nodejs24/coverage/proposal'))
+        produced = self.candidate()
+        doc = json.loads((produced / 'medicao.json').read_text())
+        doc['subjects'][1]['inventory'] = {**INVENTORY, 'zlib': '1.3.3'}
+        (produced / 'medicao.json').write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, 'difere entre as arquiteturas'):
+            self.run_inventory(produced)
+
+    def test_a_proof_bound_to_one_executable_is_left_for_the_gate(self):
+        self.assessment['subjects'] = [self.subject(a, gate.sha(self.approved_binaries[a]), kind='zlib_negative_length_signed_shift_v1')
+                                       for a in sorted(gate.ARCHES)]
+        (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment))
+        proposal = self.run_inventory(self.candidate())
+        self.assertEqual(proposal['result'], 'INHERITABLE')
+        self.assertEqual(proposal['reproven_by_the_gate'], ['zlib'])
+
+    def test_the_proposed_assessment_never_passes_the_subject_limit(self):
+        extra = [self.subject(a, f'{n:064x}') for n in range(3) for a in sorted(gate.ARCHES)]
+        self.assessment['subjects'] += extra  # 8 subjects: two more would pass MAX_SUBJECTS
+        (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment))
+        with self.assertRaisesRegex(ValueError, 'passaria de 8 sujeitos'):
+            self.run_inventory(self.candidate())
+
+    def test_the_cli_prints_one_line_and_exits_by_result(self):
+        produced = self.candidate()
+        argv = ['inventario', '--unit', 'nodejs24', '--medicao', str(produced / 'medicao.json'), '--produzido', str(produced),
+                '--fonte', str(produced / 'source.tar.xz'), '--fonte-aprovada', str(self.outside / 'approved-source.tar.xz')]
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            code = gate.raw_main(argv + ['--out', str(self.outside / 'cli')])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f'RESULT INHERITABLE candidate={self.CANDIDATE} approved={self.APPROVED} INHERITED=4 approval=none\n')
+        changed = self.candidate(inventory={**INVENTORY, 'zlib': '1.3.3'})
+        argv[argv.index('--medicao') + 1] = str(changed / 'medicao.json')
+        argv[argv.index('--produzido') + 1] = str(changed)
+        argv[argv.index('--fonte') + 1] = str(changed / 'source.tar.xz')
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            code = gate.raw_main(argv + ['--out', str(self.outside / 'cli-2')])
+        self.assertEqual((code, out.getvalue().split()[1]), (2, 'DIFFERS'))
+
+
 if __name__ == '__main__': unittest.main()
