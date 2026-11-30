@@ -2,7 +2,7 @@
   "rules": [
     {
       "rulePriority": 1,
-      "description": "Expire only HOM manifests explicitly retired by the promotion ledger",
+      "description": "HOM permanently retired manifests",
       "selection": {
         "tagStatus": "tagged",
         "tagPrefixList": [

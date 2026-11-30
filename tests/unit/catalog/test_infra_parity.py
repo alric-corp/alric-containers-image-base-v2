@@ -472,7 +472,7 @@ BUILD_RETENTION_RULE = {
 IMAGE_BASE_LIFECYCLE = {'rules': [STABLE_PROTECTION_RULE, BUILD_RETENTION_RULE]}
 HOM_IMAGE_BASE_LIFECYCLE = {'rules': [{
     'rulePriority': 1,
-    'description': 'Expire only HOM manifests explicitly retired by the promotion ledger',
+    'description': 'HOM permanently retired manifests',
     'selection': {
         'tagStatus': 'tagged',
         'tagPrefixList': ['factory-hom-retire-'],
