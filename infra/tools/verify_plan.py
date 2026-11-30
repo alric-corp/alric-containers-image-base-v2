@@ -137,7 +137,8 @@ def canonical_policy(document):
 
 
 def expected_addresses(root):
-    lines = (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
+    filename = 'foundation-plan-addresses.txt' if root == 'hom' else 'plan-addresses.txt'
+    lines = (INFRA / root / 'tests' / 'expected' / filename).read_text(encoding='ascii').splitlines()
     if not lines or any(not line for line in lines):
         raise VerificationError(f'malformed expected address list of {root}')
     return lines
@@ -151,7 +152,7 @@ def expected_policies(root, addresses):
                 ('bucket_policy', INFRA / expected / 'tests' / 'expected' / 'state-bucket-policy.json')}
     if root == 'hom':
         fixtures = INFRA / 'hom' / 'tests' / 'expected'
-        policies = {
+        return {
             'module.records_bucket.aws_s3_bucket_policy.this': ('bucket_policy', fixtures / 'records-bucket-policy.json'),
             'module.conformance_bucket.aws_s3_bucket_policy.this':
                 ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
@@ -160,10 +161,6 @@ def expected_policies(root, addresses):
             'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
                 ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json'),
         }
-        for address in addresses:
-            if IMAGE_BASE_LIFECYCLE.fullmatch(address):
-                policies[address] = ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
-        return policies
     fixtures = INFRA / 'dev' / 'tests' / 'expected'
     lifecycles = INFRA / 'dev' / 'policies'
     policies = {
@@ -478,6 +475,29 @@ def _no_kms_check(changes):
     return not problems, '; '.join(problems) or 'no KMS resources, grants, or permissions'
 
 
+def _hom_lifecycle_targets(changes):
+    """The three disposable lifecycles must actually target the conformance resources."""
+    permitted = {
+        'module.conformance_bucket.aws_s3_bucket_lifecycle_configuration.this[0]':
+            ('bucket', '248908662184-distroless-v2-conformance-hom'),
+        'module.conformance_unversioned_bucket.aws_s3_bucket_lifecycle_configuration.this[0]':
+            ('bucket', '248908662184-distroless-v2-conformance-unversioned-hom'),
+        'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
+            ('repository', 'distroless-v2-conformance'),
+    }
+    observed = {}
+    for change in changes:
+        address = change['address']
+        after = change['change'].get('after') or {}
+        if address in permitted:
+            field, _ = permitted[address]
+            observed[address] = after.get(field)
+        if address == 'module.records_bucket.aws_s3_bucket.this' and after.get('lifecycle_rule'):
+            return False, 'inline lifecycle rules on the HOM records bucket'
+    expected = {address: target for address, (_, target) in permitted.items()}
+    return observed == expected, 'expected both conformance buckets and the conformance repository'
+
+
 def verify(root, plan, plan_json='<memory>'):
     """Return the CL-10 section 6.9 report of one parsed plan."""
     report = Report(root, plan_json)
@@ -550,6 +570,7 @@ def verify(root, plan, plan_json='<memory>'):
         report.run('no_iam_resources', lambda: _no_iam_check(changes))
     if root == 'hom':
         report.run('no_kms_resources_or_permissions', lambda: _no_kms_check(changes))
+        report.run('conformance_lifecycle_targets', lambda: _hom_lifecycle_targets(changes))
     return report.document()
 
 
