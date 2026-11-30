@@ -419,10 +419,20 @@ class Node24EquivalenceAndDeterminismTests(TrustFixtureCase):
 
     @requires_gnupg
     def test_generated_pins_match_official_v24_22_3_pins_byte_for_byte(self) -> None:
+        # Every byte equal except the two comment lines of the historical PINS that state a release date and a
+        # "security release" label: the generator no longer writes them (reservation 7270287992), since no input
+        # proves them for another version. The data lines verify-release.sh reads are byte for byte the same.
         result = self.eligible()
         assert result.release_lock is not None
-        self.assertEqual(result.release_lock.pins_text, self.original_pins_text)
-        self.assertEqual(result.release_lock.pins_sha256, sha256_hex(self.original_pins_text))
+        generated, original = result.release_lock.pins_text.splitlines(True), self.original_pins_text.splitlines(True)
+        self.assertEqual(generated[2:], original[2:])
+        self.assertEqual(original[:2], [
+            "# Node.js v24.22.3 (2026-11-10 in https://nodejs.org/dist/index.json, security release): the official\n",
+            "# Linux binaries of the alternative route of nodejs24. Source: https://nodejs.org/dist/v24.22.3/\n"])
+        self.assertEqual(generated[:2], [
+            "# Node.js v24.22.3: the official Linux binaries of the alternative route of nodejs24.\n",
+            "# Source: https://nodejs.org/dist/v24.22.3/\n"])
+        self.assertEqual(result.release_lock.pins_sha256, sha256_hex(result.release_lock.pins_text))
 
     @requires_gnupg
     def test_generated_recipe_passes_python_and_bash_pins_checkers(self) -> None:
@@ -1772,6 +1782,79 @@ class P3SingleReservationTests(TrustFixtureCase):
                 (copy_dir / "templates" / "notes.txt").write_text("not loadable: not compared")
                 self.assertEqual(renderer._running_code_divergence(self.trust_ok), sorted(
                     f"pipeline/recipe_generator/{n}" for n in (extension, "zz.abi3.so", "helper.pyc")))
+
+
+class ProducerInterfaceTests(TrustFixtureCase):
+    """The generator's side of the Node producer of #255 (reservation 7270287992): the PINS comment, the CLI
+    --acquisitions and the verifier's --latest mode."""
+
+    def records(self) -> list[dict]:
+        sig = self.def_ok.signature_evidence
+        digests = {sig.manifest_url: sha256_hex(sig.manifest_content or b""),
+                   sig.signature_url: sha256_hex(sig.signature_content or b"")}
+        for art in self.def_ok.architectures.values():
+            digests[art.download_url] = art.tarball_sha256
+        return [{"requested_url": url, "observed_urls": [url], "received_sha256": sha,
+                 "collector": "tools/wolfi_monitor/fetch.Collector test"} for url, sha in sorted(digests.items())]
+
+    def run_cli(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        args = [sys.executable, "-I", "-B", str(ROOT / "pipeline" / "recipe_generator" / "cli.py"),
+                "--repo-root", str(self.ok_repo), "--trust-git-dir", str(self.ok_repo), "--trust-commit", self.ok_commit,
+                "--unit", "nodejs24", "--format", "contract-json", *extra]
+        return subprocess.run(args, capture_output=True, text=True, timeout=120, check=False)
+
+    def test_the_pins_comment_claims_no_release_date_and_no_label(self) -> None:
+        from pipeline.recipe_generator.pins_checker import format_pins_text
+        text = format_pins_text(version="24.99.1", signer="A" * 40, x64_tarball_sha256="1" * 64,
+                                arm64_tarball_sha256="2" * 64, x86_64_binary_sha256="3" * 64,
+                                aarch64_binary_sha256="4" * 64, unit="nodejs24")
+        comments = [line for line in text.splitlines() if line.startswith("#")]
+        self.assertEqual(comments[:2], ["# Node.js v24.99.1: the official Linux binaries of the alternative route of nodejs24.",
+                                        "# Source: https://nodejs.org/dist/v24.99.1/"])
+        for claim in ("2026-11-10", "security release", "index.json"):
+            self.assertNotIn(claim, text)  # no input of the generator carries a date or a security label
+        self.assertEqual([line for line in text.splitlines() if not line.startswith("#")], [
+            "version 24.99.1", f"signer {'A' * 40}", f"tarball node-v24.99.1-linux-x64.tar.xz {'1' * 64}",
+            f"tarball node-v24.99.1-linux-arm64.tar.xz {'2' * 64}", f"binary x86_64 {'3' * 64}",
+            f"binary aarch64 {'4' * 64}"])
+
+    @requires_gnupg
+    def test_the_cli_reads_the_producer_acquisitions(self) -> None:
+        records = self.records()
+        self.assertEqual(len(records), 4)  # manifest, signature and the two tarballs; the index is never one
+        with tempfile.TemporaryDirectory() as name:
+            full, partial, malformed, extra = (Path(name) / n for n in ("full.json", "partial.json", "bad.json", "extra.json"))
+            full.write_text(json.dumps(records))
+            partial.write_text(json.dumps(records[:3]))
+            malformed.write_text(json.dumps({"records": records}))
+            extra.write_text(json.dumps([{**records[0], "verified": True}]))
+            gates = lambda proc: json.loads(proc.stdout)["eligibility"]["gates"]["ACQUISITION_PATH"]  # noqa: E731
+            self.assertEqual(gates(self.run_cli()), "NOT_OBSERVED")  # without the option, nothing changes
+            recorded = json.loads(self.run_cli("--acquisitions", str(full)).stdout)["eligibility"]
+            self.assertEqual((recorded["gates"]["ACQUISITION_PATH"], recorded["gates_verified"]["ACQUISITION_PATH"]),
+                             ("RECORDED_BY_COLLECTOR", False))
+            self.assertEqual(gates(self.run_cli("--acquisitions", str(partial))), "NOT_OBSERVED")
+            for bad, code in ((malformed, "MALFORMED_INPUT"), (extra, "UNKNOWN_FIELD"),
+                              (Path(name) / "absent.json", "MALFORMED_INPUT")):
+                with self.subTest(file=bad.name):
+                    proc = self.run_cli("--acquisitions", str(bad))
+                    self.assertEqual((proc.returncode, json.loads(proc.stdout)["reason_code"]), (1, code))
+
+    @requires_gnupg
+    def test_the_latest_mode_discovers_the_pinned_signer_before_any_pins(self) -> None:
+        from pipeline.recipe_generator.crypto import verify_manifest_signature
+        sig = self.def_ok.signature_evidence
+        found = verify_manifest_signature(trust=self.trust_ok, pins_text=None, manifest_bytes=sig.manifest_content,
+                                          signature_bytes=sig.signature_content, latest=True)
+        self.assertEqual(found.signer, sig.signer_fingerprint)
+        with self.assertRaises(RecipeGenerationError) as ctx:
+            verify_manifest_signature(trust=self.trust_ok, pins_text=None, manifest_bytes=sig.manifest_content + b"x",
+                                      signature_bytes=sig.signature_content, latest=True)
+        self.assertIn("[bad-signature]", ctx.exception.message)
+        for pins_text, latest in ((None, False), ("version 1.2.3\n", True)):
+            with self.subTest(pins=pins_text is not None, latest=latest), self.assertRaises(ValueError):
+                verify_manifest_signature(trust=self.trust_ok, pins_text=pins_text, manifest_bytes=sig.manifest_content,
+                                          signature_bytes=sig.signature_content, latest=latest)
 
 if __name__ == "__main__":
     unittest.main()
