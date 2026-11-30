@@ -1,4 +1,5 @@
 """Contract of the separately authorized recovery writer and its fresh destination reader."""
+from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -92,5 +93,9 @@ class ReadBackTests(unittest.TestCase):
             self.assertEqual(report['images'], {image.artifact: image.digest for image in target.images})
             self.assertEqual(set(report['receipts']), {str(unit) for unit in target.units})
             wrong = Operation(op.op_id, op.environment, op.release, op.units, 'different reason')
-            with self.assertRaisesRegex(PromotionHold, 'hold or stable'):
+            with self.assertRaisesRegex(PromotionHold, 'reason differs'):
                 read_back(endpoint, wrong, source, target, root / 'again', {})
+            state = endpoint.view.states.read(Environment.HOM, target.images[0].artifact)
+            endpoint.view.states.write(replace(state, watermark=None))
+            with self.assertRaisesRegex(PromotionHold, 'state differs'):
+                read_back(endpoint, op, source, target, root / 'lost-watermark', {})

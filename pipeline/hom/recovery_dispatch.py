@@ -1,5 +1,6 @@
 """Run KI-28 inside the protected HOM workflow with a reviewed execution window."""
 import argparse
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -16,18 +17,19 @@ from distroless_factory import composition
 from distroless_factory.adapters.file_policies import FilePolicies
 from distroless_factory.adapters.receipt_codec import encode_receipt
 from distroless_factory.adapters.release_codec import decode_release
+from distroless_factory.adapters.state_codec import decode_state
 from distroless_factory.catalog.units import catalog_artifacts
 from distroless_factory.drivers.clock import SystemClock
 from distroless_factory.drivers.policy_files import PolicyDirectory
 from distroless_factory.lifecycle.hom_promotion import PromotionHold, require
 from distroless_factory.lifecycle.identity import OperationAction, OperationId, ReleaseId, ReleaseRef
-from distroless_factory.lifecycle.model import Environment, EvidenceKind, HoldCause, Operation
-from distroless_factory.lifecycle.rules import recovery_target
+from distroless_factory.lifecycle.model import Environment, Operation
+from distroless_factory.lifecycle.rules import recovery_target, states_after_success
 
 from approval_runs import _get
 from retention import RetentionLedger
 from runtime import Endpoint, recover, recovery_admission
-from storage import foundation_preflight
+from storage import canonical, foundation_preflight
 
 HOM = Environment.HOM
 WORKFLOW = '.github/workflows/recover-hom.yml'
@@ -79,20 +81,20 @@ def read_back(endpoint, operation, source, release, root, foundation):
     recovery_admission(snapshot, endpoint, release, source, root,
                        verify_marks=foundation.get('retention_profile') == 'D59-v1')
     endpoint.gates(release, root, op_id)
+    intent = snapshot.intents[str(op_id)]
+    require(intent['reason'] == operation.reason, 'post-recovery reason differs from the sealed intent')
+    baseline = {artifact: decode_state(canonical(value)) for artifact, value in intent['baseline'].items()}
+    require(baseline.keys() == {image.artifact for image in release.images},
+            'recovery baseline differs from the release')
     hashes = {}
     for observed in endpoint.view.observe(release, HOM):
         receipt = endpoint.view.receipts.read(HOM, observed.unit, op_id)
         require(receipt and recovery_target(release, observed.unit, HOM, (receipt,), op_id=op_id),
                 'recovery receipt differs from the release')
         events = endpoint.view.receipts.evidence(HOM, observed.unit, op_id)
-        require(any(event.kind is EvidenceKind.COMPLETED for event in events)
-                and all(event.agrees_with(receipt) for event in events), 'recovery evidence differs')
-        for state, stable in zip(observed.states, observed.stable, strict=True):
-            require(state.current == release.ref and state.hold and state.hold.cause is HoldCause.POST_RECOVERY
-                    and state.hold.operation == op_id and state.hold.pending == release.ref
-                    and state.hold.detail == operation.reason
-                    and state.artifact == stable.artifact and state.digest == stable.digest
-                    == release.image(state.artifact).digest, 'post-recovery hold or stable differs')
+        before = replace(observed, states=tuple(baseline[state.artifact] for state in observed.states))
+        expected = states_after_success(operation, release, before, receipt=receipt, evidence=tuple(events))
+        require(observed.states == expected, 'post-recovery state differs from the sealed baseline and receipt')
         hashes[str(receipt.unit)] = hashlib.sha256(encode_receipt(receipt)).hexdigest()
     return {'result': 'RECOVERED', 'release': str(release.ref.release_id), 'source_op': str(source),
             'operation': str(op_id), 'receipts': hashes,
@@ -147,7 +149,8 @@ def dispatch(args, env):
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as folder:
         root = Path(folder)
         if args.mode == 'recover':
-            recover(writer=Endpoint(hom, reader.artifacts), reader=reader, operation=op, original_op=source,
+            writer = Endpoint(hom, reader.artifacts, recovery_authorized=lambda: authorized(op, release))
+            recover(writer=writer, reader=reader, operation=op, original_op=source,
                     release=release, clock=clock, foundation=foundation, root=root, authorize=authorized,
                     execution=f'r{env["GITHUB_RUN_ID"]}-a{env["GITHUB_RUN_ATTEMPT"]}',
                     terminated=lambda previous: writer_terminated(previous, window, op.op_id, env))
