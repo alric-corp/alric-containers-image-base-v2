@@ -56,10 +56,12 @@ def _run(service, row, workflow):
 def _new(service):
     return {'record': ARTIFACT, 'repository': service.repository, 'repository_id': service.repository_id,
             'source': None, 'streams': {w: {'cursor': n, 'tip': n} for w, n in BASE.items()},
-            'senders': {}, 'children': {}, 'reads': 0}
+            'senders': {}, 'children': {}, 'covered_uploads': {}, 'reads': 0}
 
 
 def _verify(document, service, run):
+    if isinstance(document, dict):
+        document.setdefault('covered_uploads', {})  # older authenticated records only identify their source and sealed prefix
     _require(isinstance(document, dict) and document.keys() == _new(service).keys()
              and document['record'] == ARTIFACT and document['repository'] == service.repository
              and document['repository_id'] == service.repository_id and _number(document['reads'])
@@ -76,6 +78,10 @@ def _verify(document, service, run):
                  and _number(span['tip'], span['cursor']), 'invalid workflow prefix')
     # A checkpoint uploaded before PIN dispatch can never seal a negative observation of its own run.
     _require(streams[SCHEDULE]['cursor'] < run['run_number'], 'checkpoint sealed its active sender')
+    covered = document['covered_uploads']
+    _require(isinstance(covered, dict) and all(isinstance(n, str) and re.fullmatch('[1-9][0-9]{0,18}', n)
+             and int(n) > streams[SCHEDULE]['cursor'] and _number(i) for n, i in covered.items())
+             and len(set(covered.values())) == len(covered), 'invalid covered checkpoint producers')
     for field in ('senders', 'children'):
         _require(isinstance(document[field], dict), 'invalid checkpoint index')
     for origin, keys in document['senders'].items():
@@ -86,7 +92,7 @@ def _verify(document, service, run):
                  and children == sorted(set(children)), 'invalid consumer ledger')
 
 
-def _snapshot(service, row, current=None, attempt=None):
+def _snapshot(service, row, current=None, attempt=None, jobs=None):
     _require(isinstance(row, dict) and row.get('name') == ARTIFACT and type(row.get('expired')) is bool
              and _number(row.get('id')) and isinstance(row.get('digest'), str) and row['digest'].startswith('sha256:')
              and _key(row['digest'][7:]), 'invalid checkpoint artifact metadata')
@@ -103,14 +109,16 @@ def _snapshot(service, row, current=None, attempt=None):
     run = _run(service, attempt, SCHEDULE)
     _require((run['id'], run['head_sha'], run['head_branch'], run['event'], run['run_attempt']) ==
              (origin['id'], origin.get('head_sha'), 'develop', 'schedule', 1), 'checkpoint is not from the protected cron a1')
-    jobs = service.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+    if jobs is None:
+        jobs = service.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
     dispatch = [j for j in jobs if j.get('name') == JOB]
     _require(len(dispatch) == 1, 'checkpoint has no unique dispatch job')
     job = dispatch[0]
     _require(_number(job.get('run_attempt')) and job['run_attempt'] == 1 and job.get('run_id', run['id']) == run['id']
              and job.get('head_sha') == run['head_sha'] and isinstance(job.get('steps'), list), 'checkpoint job identity differs')
     steps = [s for s in job['steps'] if isinstance(s, dict) and s.get('name') == UPLOAD]
-    _require(len(steps) == 1, 'no unique checkpoint upload in the first attempt')
+    _require(len(steps) == 1 and (job.get('status'), job.get('conclusion')) != ('completed', 'skipped'),
+             'no unique checkpoint upload in an executed first-attempt job')
     outcome = steps[0].get('status'), steps[0].get('conclusion')
     if current is None and _number(job.get('run_id')) and job['run_id'] == run['id'] and outcome == ('completed', 'cancelled'):
         return None  # a positively cancelled upload could never have supplied an authenticated generation
@@ -184,6 +192,102 @@ class View:
         self._live = set()
         self._sealed = {key for keys in document['senders'].values() for key in keys}
 
+        # A producer can execute out of number order, and a partial snapshot can be emitted
+        # hundreds of runs ahead of its sealed prefix. Retain exact incorporated uploads above
+        # that prefix. The snapshot being read also proves its own source.
+        self.floor = document['streams'][SCHEDULE]['cursor']
+        self.covered = {}
+        self.pending = {}
+        self.remember_sources(document)
+
+    def remember_sources(self, document):
+        sources = {int(n): i for n, i in document['covered_uploads'].items()}
+        if document['source']:
+            source = document['source']
+            _require(sources.get(source['number'], source['run']) == source['run'], 'conflicting checkpoint source')
+            sources[source['number']] = source['run']
+        for number, identifier in sources.items():
+            _require(self.covered.get(number, identifier) == identifier, 'two checkpoint producers share a number')
+            self.covered[number] = identifier
+        _require(len(set(self.covered.values())) == len(self.covered), 'one checkpoint producer has two numbers')
+
+    def corroborate(self, service, run, jobs):
+        number = run['run_number']
+        if run['id'] == service.run or number <= self.floor:
+            return
+        if number in self.covered:
+            _require(self.covered[number] == run['id'], 'checkpoint producer differs from the covered run')
+            return
+        if jobs is None:
+            _require(service.pre_pin_workflows.get(run['head_sha']) is True, 'no proof of a pre-checkpoint workflow')
+            return
+        dispatch = [j for j in jobs if j.get('name') == JOB]
+        if not dispatch and service.schedule_predates_pin_sender(run['head_sha']):
+            return
+        _require(len(dispatch) == 1, 'checkpoint upload job is absent or ambiguous')
+        job = dispatch[0]
+        _require(job.get('run_id', run['id']) == run['id'] and job.get('head_sha') == run['head_sha']
+                 and _number(job.get('run_attempt')) and job['run_attempt'] == 1, 'checkpoint upload job origin differs')
+        steps = job.get('steps')
+        if steps is None and (job.get('status'), job.get('conclusion')) == ('completed', 'skipped'):
+            return
+        _require(isinstance(steps, list), 'checkpoint upload steps could not be read')
+        uploads = [s for s in steps if isinstance(s, dict) and s.get('name') == UPLOAD]
+        if not uploads and ((job.get('status'), job.get('conclusion')) == ('completed', 'skipped')
+                            or service.schedule_predates_pin_sender(run['head_sha'])):
+            return
+        _require(len(uploads) == 1, 'missing explicit checkpoint upload or skip')
+        step = uploads[0]
+        if (job.get('status'), job.get('conclusion')) == ('completed', 'skipped'):
+            _require((step.get('status'), step.get('conclusion')) == ('completed', 'skipped'),
+                     'skipped job has a contradictory checkpoint upload')
+            return
+        if step.get('status') == 'completed':
+            if step.get('conclusion') == 'success':
+                self.pending[number] = (run, jobs)
+            else:
+                _require(step.get('conclusion') in ('skipped', 'cancelled', 'failure'), 'uncertain checkpoint outcome')
+        else:
+            _require(run['status'] != 'completed' and run['run_attempt'] == 1, 'terminal parent with an unfinished upload')
+
+    def include(self, other):
+        self.remember_sources(other)
+        self.floor = max(self.floor, other['streams'][SCHEDULE]['cursor'])
+        for workflow, span in other['streams'].items():
+            current = self.document['streams'][workflow]
+            for field in ('cursor', 'tip'):
+                current[field] = max(current[field], span[field])
+        for field in ('children', 'senders'):
+            ledger = self.document[field]
+            for key, values in other[field].items():
+                ledger[key] = sorted(set(ledger.get(key, ())).union(values))
+                if field == 'senders':
+                    self._sealed.update(values)
+
+    def recover_uploads(self, service):
+        # If the repository listing omitted a successful upload, its producer-scoped artifact
+        # still carries its ID, digest and exact a1 source. Try the remaining candidates even
+        # if an older ZIP expired: a verified later record can cover that producer explicitly.
+        unresolved = {}
+        for n, (run, jobs) in reversed(self.pending.items()):
+            if n <= self.floor or self.covered.get(n) == run['id']:
+                continue
+            try:
+                artifacts = service.pages(f"runs/{run['id']}/artifacts", {}, 'artifacts')
+                found = [a for a in artifacts if a.get('name') == ARTIFACT]
+                _require(len(found) == 1 and found[0].get('workflow_run', {}).get('id') == run['id'],
+                         'the successful checkpoint upload is unavailable at its producer')
+                other = _snapshot(service, found[0], jobs=jobs)
+                _require(other is not None and other['source']['number'] == n and other['source']['sha'] == run['head_sha'],
+                         'checkpoint belongs to another producer')
+            except Exception as error:
+                unresolved[n] = error
+                continue
+            self.include(other)
+        for n, error in unresolved.items():
+            if n > self.floor and self.covered.get(n) != self.pending[n][0]['id']:
+                raise HistoryError(f"cannot recover confirmed checkpoint from run {self.pending[n][0]['id']}") from error
+
     @property
     def complete(self):
         return not self.reason
@@ -256,9 +360,9 @@ class Tail:
             yield run
 
 
-def _sender_keys(service, run, keys):
+def _sender_keys(service, view, run, keys):
     try:
-        result = service.pin_sender_keys(run, keys)
+        result = service.pin_sender_keys(run, keys, observe_jobs=lambda observed, jobs: view.corroborate(service, observed, jobs))
     except Exception as error:
         # This boundary calls the runner's a1 job reader, which raises its own Hold type.
         raise HistoryError(f"cannot classify sender {run['id']}: {error}") from error
@@ -348,10 +452,10 @@ def _scan(service, view, workflow, keys):
                 _require((run['head_sha'], run['run_attempt']) == (service.sha, 1), 'current cron is not the requested first attempt')
                 own_seen = True
                 if keys is not None:
-                    submitted = _sender_keys(service, run, keys)
+                    submitted = _sender_keys(service, view, run, keys)
                     _require(submitted == set(keys), 'the active sender does not identify its keys')
             else:
-                sent = _sender_keys(service, run, None)
+                sent = _sender_keys(service, view, run, None)
                 if stable and sent:
                     view.document['senders'][str(identifier)] = sorted(sent)
                     view._sealed.update(sent)
@@ -380,12 +484,21 @@ def advance(service, *, keys=None, current_artifact=None):
     _require(document['streams'][SCHEDULE]['cursor'] < own['run_number'], 'checkpoint prefix overlaps the active cron')
     doc_source = {'run': service.run, 'attempt': 1, 'sha': service.sha, 'number': own['run_number']}
     view = View(document)
-    for workflow in (CONSUMER, SCHEDULE):
+    for workflow in (SCHEDULE, CONSUMER):
         try:
             _scan(service, view, workflow, keys)
         except HistoryError as error:
             # Keep both verified prefixes if a page, job or budget interrupts one stream.
             view.reason = (view.reason + '; ' if view.reason else '') + f'{workflow}: {error}'
+        if workflow == SCHEDULE:
+            observed_tip = document['streams'][SCHEDULE]['tip']
+            view.recover_uploads(service)  # fatal if an incorporated floor cannot be recovered; never publish that state
+            schedule_prefix = document['streams'][SCHEDULE]
+            _require(schedule_prefix['cursor'] < own['run_number'], 'recovered prefix overlaps the active cron')
+            if schedule_prefix['tip'] > observed_tip:
+                view.reason = 'the schedule lost a run number present in a recovered checkpoint'
+    cursor = document['streams'][SCHEDULE]['cursor']
+    document['covered_uploads'] = {str(n): i for n, i in view.covered.items() if n > cursor and i != service.run}
     document.update(source=doc_source, reads=service.reader.made)
     _require(len(service.schedule.adapter.canonical(document).encode('ascii')) <= MAX_DOCUMENT,
              'the cumulative PIN history exceeds the checkpoint artifact limit')

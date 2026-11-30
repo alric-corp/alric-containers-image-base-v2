@@ -36,6 +36,7 @@ class GitHub:
         self.reads = []
         self.posts = []
         self.denied = set()
+        self.hidden_artifacts = set()
 
     def run(self, workflow, number, *, event=None, title=None, status='completed', attempt=1):
         prefix = 100000 if workflow == history.SCHEDULE else 200000
@@ -48,7 +49,8 @@ class GitHub:
         return identifier
 
     def sender(self, identifier, keys, *, unsent=()):
-        self.steps[identifier] = [dict(name=runner.PIN_POST_STEP + ' '.join(sorted(keys)), status='completed', conclusion='success', number=2)]
+        self.steps[identifier] = [dict(name=history.UPLOAD, status='completed', conclusion='skipped', number=1),
+                                  dict(name=runner.PIN_POST_STEP + ' '.join(sorted(keys)), status='completed', conclusion='success', number=2)]
         if unsent:
             self.steps[identifier].append(dict(name=runner.PIN_UNSENT_STEP + ' '.join(sorted(unsent)), status='completed', conclusion='success', number=3))
 
@@ -73,6 +75,7 @@ class GitHub:
         self.artifacts[identifier] = dict(id=identifier, name=history.ARTIFACT, expired=False, digest='sha256:' + digest,
                                          workflow_run=dict(id=service.run, head_sha=SHA, head_branch='develop', repository_id=123,
                                                            head_repository_id=123))
+        self.steps[service.run] = [s for s in self.steps[service.run] if s['name'] != history.UPLOAD]
         self.steps[service.run].append(dict(name=history.UPLOAD, status='completed', conclusion='success', number=1))
         return identifier, digest, document['reads']
 
@@ -94,7 +97,7 @@ class GitHub:
             size, start = query['per_page'], (query['page'] - 1) * query['per_page']
             return 200, {'total_count': len(rows), field: copy.deepcopy(rows[start:start + size])}
         if endpoint == 'artifacts':
-            return page('artifacts', sorted(self.artifacts.values(), key=lambda r: -r['id']))
+            return page('artifacts', sorted((a for i, a in self.artifacts.items() if i not in self.hidden_artifacts), key=lambda r: -r['id']))
         if workflow := re.fullmatch(r'workflows/([^/]+)/runs', endpoint):
             if set(query) != {'page', 'per_page'}:
                 raise AssertionError('a history page must represent every workflow event and branch')
@@ -114,6 +117,7 @@ class GitHub:
             return 200, dict(row, run_attempt=1)
         return page('jobs', [dict(id=identifier * 10, run_id=identifier, name=history.JOB, run_attempt=1, head_sha=SHA,
                                   status=row['status'], conclusion=row['conclusion'], steps=self.steps.get(identifier, [
+                                      dict(name=history.UPLOAD, status='completed', conclusion='skipped', number=1),
                                       dict(name=runner.PIN_POST_STEP.rstrip(), status='completed', conclusion='skipped', number=2)]))])
 
 
@@ -404,6 +408,111 @@ class PinHistoryTests(unittest.TestCase):
         gh.get = reordered
         with self.assertRaises(history.HistoryError):
             history.advance(gh.current(21))
+
+    def test_successful_generation_omitted_from_discovery_must_be_recovered_with_its_consumer_floor(self):
+        for predecessor in (False, True):
+            for accessible in (False, True):
+                with self.subTest(predecessor=predecessor, accessible=accessible):
+                    gh = GitHub()
+                    number = 19
+                    if predecessor:
+                        old = gh.current(number)
+                        gh.save(old, history.advance(old).document)
+                        gh.run(history.SCHEDULE, number)
+                        number += 1
+                    child = gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + OLD_KEY)
+                    source = gh.current(number)
+                    receipt = gh.save(source, history.advance(source).document)
+                    gh.run(history.SCHEDULE, number)
+                    gh.hidden_artifacts.add(receipt[0])
+                    if not accessible:
+                        del gh.artifacts[receipt[0]]
+                    del gh.runs[history.CONSUMER][1]
+                    following = gh.current(number + 1)
+                    if accessible:
+                        view = history.advance(following)
+                        self.assertFalse(view.complete)
+                        self.assertEqual(view.children('nodejs22', OLD_KEY), [child])
+                        self.assertEqual(view.document['streams'][history.CONSUMER]['tip'], 1)
+                    else:
+                        with self.assertRaises(history.HistoryError):
+                            history.advance(following)
+                    self.assertEqual(gh.posts, [])
+
+    def test_hidden_older_number_can_cover_later_number_whose_zip_already_expired(self):
+        gh = self.github
+        gh.current(19)
+        high = gh.current(20)
+        old_id, _, _ = gh.save(high, history.advance(high).document)
+        gh.run(history.SCHEDULE, 20)
+        low = gh.current(19)
+        trusted = history.advance(low)
+        self.assertTrue(trusted.complete, trusted.reason)
+        self.assertEqual(trusted.document['covered_uploads'], {'20': high.run})
+        recent, _, _ = gh.save(low, trusted.document)
+        gh.run(history.SCHEDULE, 19)
+        del gh.artifacts[old_id]
+        del gh.data[old_id]
+        gh.hidden_artifacts.add(recent)
+        recovered = history.advance(gh.current(21))
+        self.assertTrue(recovered.complete, recovered.reason)
+        self.assertEqual(recovered.document['streams'][history.SCHEDULE]['cursor'], 20)
+        self.assertEqual(gh.posts, [])
+
+    def test_recovered_schedule_tip_also_vetoes_a_disappearing_higher_manual_run(self):
+        gh = self.github
+        gh.current(20)
+        gh.run(history.SCHEDULE, 21, event='workflow_dispatch')
+        first = gh.current(19)
+        artifact, _, _ = gh.save(first, history.advance(first).document)
+        gh.run(history.SCHEDULE, 19)
+        del gh.runs[history.SCHEDULE][21]
+        gh.hidden_artifacts.add(artifact)
+        recovered = history.advance(gh.current(20))
+        self.assertFalse(recovered.complete)
+        self.assertEqual(recovered.document['streams'][history.SCHEDULE]['tip'], 21)
+        self.assertEqual(gh.posts, [])
+
+    def test_partial_newer_producer_cannot_seal_an_older_unseen_successful_upload(self):
+        gh = self.github
+        for n in range(19, 60):
+            gh.run(history.SCHEDULE, n)
+        hidden = gh.current(60)
+        gh.run(history.CONSUMER, 1, title='mechanical update open nodejs22 ' + OLD_KEY)
+        identifier, _, _ = gh.save(hidden, history.advance(hidden).document)
+        gh.run(history.SCHEDULE, 60)
+        del gh.artifacts[identifier]
+        del gh.runs[history.CONSUMER][1]
+        partial = gh.current(61, limit=32)
+        view = history.advance(partial)
+        self.assertFalse(view.complete)
+        self.assertLess(view.document['streams'][history.SCHEDULE]['cursor'], 60)
+        gh.save(partial, view.document)
+        gh.run(history.SCHEDULE, 61)
+        with self.assertRaises(history.HistoryError):
+            history.advance(gh.current(62))
+        self.assertEqual(gh.posts, [])
+
+    def test_incorporated_out_of_order_generation_needs_no_old_zip_behind_an_active_parent(self):
+        gh = self.github
+        gh.current(19)  # an earlier first attempt is still active
+        first = gh.current(20)
+        initial = gh.save(first, history.advance(first).document)
+        gh.run(history.SCHEDULE, 20)
+        next_run = gh.current(21)
+        view = history.advance(next_run)
+        self.assertTrue(view.complete, view.reason)
+        self.assertEqual(view.document['streams'][history.SCHEDULE]['cursor'], 18)
+        self.assertEqual(view.document['covered_uploads'], {'20': first.run})
+        gh.save(next_run, view.document)
+        del gh.artifacts[initial[0]]
+        del gh.data[initial[0]]
+        gh.run(history.SCHEDULE, 19)
+        gh.run(history.SCHEDULE, 21)
+        final = history.advance(gh.current(22))
+        self.assertTrue(final.complete, final.reason)
+        self.assertEqual(final.document['covered_uploads'], {})
+        self.assertEqual(final.document['streams'][history.SCHEDULE]['cursor'], 21)
 
     def test_rejected_only_generation_rebuilds_from_the_floor_in_two_fresh_crons(self):
         gh = self.github

@@ -2379,17 +2379,20 @@ class ScheduledPins(ScheduledDispatch):
             self.pre_pin_workflows[sha] = data is not None and hashlib.sha256(data).hexdigest() == PRE_PIN_SCHEDULE_SHA256
         return self.pre_pin_workflows[sha]
 
-    def pin_sender_keys(self, run, keys=None):
+    def pin_sender_keys(self, run, keys=None, *, observe_jobs=None):
         """Read the first attempt's possible POSTs, explicit skips, and authenticated no-POST markers."""
         prior, own_step = set(), False
-        if run['id'] != self.run and self.pre_pin_workflows.get(run['head_sha']):
+        jobs = None
+        if run['id'] == self.run or not self.pre_pin_workflows.get(run['head_sha']):
+            try:
+                jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+            except Hold:
+                if run['id'] == self.run or not self.schedule_predates_pin_sender(run['head_sha']):
+                    raise
+        if observe_jobs is not None:
+            observe_jobs(run, jobs)
+        if jobs is None:  # the verified workflow at this historical SHA predates the sender
             return prior
-        try:
-            jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
-        except Hold:
-            if run['id'] != self.run and self.schedule_predates_pin_sender(run['head_sha']):
-                return prior
-            raise
         if sum(job.get('name') == 'Dispatch the eligible DEV cycle' for job in jobs) > 1:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the first attempt does not identify one sender job')
         sender_seen = False
