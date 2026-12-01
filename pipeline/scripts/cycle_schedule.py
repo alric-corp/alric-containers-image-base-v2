@@ -1459,11 +1459,21 @@ class Evaluation:
 
         if not identified:
             return False
-        if hold.get('cause') == 'SCHEDULE_DISPATCH_RECEIPT_PENDING':
+        cause = hold.get('cause')
+        if cause == 'SCHEDULE_DESTINATION_NOT_FREE':
+            # The destination can also refuse a later stage. Only the first admission has an
+            # untouched record and a failed a1 child authenticated by the parent receipt.
+            if (row['status'] != 'completed' or row['run_attempt'] != 1 or 'build_sha' not in continuity
+                    or (cycle.get('runner_sha') or cycle['source_sha']) != row['head_sha']
+                    or 'governed_origin' in document or 'dev_result' in document
+                    or document.get('destination_waits', []) != []
+                    or 'measurement' not in finops or 'alert' not in finops or finops['alert'] is not None):
+                return False
+        if cause in ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE'):
             return runner.confirm_late_schedule_receipt(self.reader, self.fetcher, token=title[4], sha=cycle['source_sha'],
                                                         unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
-        return hold.get('cause') in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
-                                     'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
+        return cause in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
+                         'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
 
     def _classify(self, row):
         run, attempt = row['id'], row['run_attempt']
