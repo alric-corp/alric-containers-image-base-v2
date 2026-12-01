@@ -744,6 +744,16 @@ def _amalgamated(view: NodeView, component: str, path: str) -> bool | None:
     return bool({base, base.removesuffix(".in")} & names)
 
 
+_D46_MISSES = re.compile(r"[<>]!@\(")  # <!@(cmd) and >!@(cmd): forms d46's "[<>][@!]?\(" does not see as unexpanded
+
+
+def _unexpanded_by_d46(gyp_text: str) -> bool:
+    """Whether a gyp file has source entries d46's compiled_sources neither expands nor flags (or cannot be read): its
+    NOT_COMPILED is then no proof that every entry of the list was read."""
+    listed = d46()._gyp_sources(gyp_text, None)
+    return listed is None or any(_D46_MISSES.search(entry) for entry in listed)
+
+
 def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | None, str, str]:
     """(state or None, basis, the Node file to read): ABSENT when the file is not in the copy (nor in its
     amalgamation), or in no build list; None when it is built, or taken as built; UNDETERMINED when that cannot be
@@ -766,6 +776,9 @@ def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | N
         if rel in listed[0]:
             return None, f"{rel} is in the build list of the copy", path
         state, basis = tool._not_compiled(view, view.version, copy, rel)
+        gyp = tool.ZLIB_COPIES[copy]["gyp"]
+        if state == "NOT_COMPILED" and _unexpanded_by_d46(view.node_text(gyp)):
+            return "UNDETERMINED", f"{rel} is in no source list d46 reads, but {gyp} has entries it does not expand", path
         return ("ABSENT" if state == "NOT_COMPILED" else "UNDETERMINED"), basis, path
     if build[0] == "gyp":
         listed = d46()._gyp_sources(view.node_text(build[1]), build[2])

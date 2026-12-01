@@ -35,7 +35,7 @@ Só valem referências aos repositórios do componente: `madler/zlib` e o `third
 | `FIXED` | Todo hunk que muda código tem o lado posterior onde ele pode rodar (fora de condicional do pré-processador, sem salto antes, fora de `if (0)`) e não tem o anterior. É a regra de patch do D46 |
 | `UNFIXED` | Os hunks têm só o lado anterior à correção |
 | `PRESENT` | O código citado está no arquivo compilado |
-| `ABSENT` | Nenhum arquivo afetado está na cópia, nem na lista de build dela, nem, num amálgama, na lista de arquivos concatenados. Num amálgama, o código da correção ou o citado também não pode aparecer sob outro nome |
+| `ABSENT` | Nenhum arquivo afetado está na cópia, nem na lista de build dela, nem, num amálgama, na lista de arquivos concatenados. A lista de build tem de ser lida por inteiro: lista ilegível ou entrada não expandida dá `UNDETERMINED`, inclusive `<!@(...)` e `>!@(...)`, que a leitura do D46 não marca. Num amálgama, o código da correção ou o citado também não pode aparecer sob outro nome |
 | `UNDETERMINED` | Os dois lados, nenhum, lista de build ilegível ou com entrada não expandida, fonte faltando |
 
 **O que é compilado, por componente:**

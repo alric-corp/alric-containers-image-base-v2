@@ -369,6 +369,38 @@ class DecisionTests(SourceProofCase):
         _, _, proposal = self.run_fixture(Fixture(self.tmp / "b", node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",)), "b-fontes")
         self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-58055")["decision"], "UNDETERMINED")
 
+    def test_a_zlib_file_outside_the_build_list_is_absent_only_when_every_entry_is_expanded(self):
+        commit = "8" * 40
+        patch = ("--- a/contrib/untgz/untgz.c\n+++ b/contrib/untgz/untgz.c\n@@ -1,2 +1,2 @@\n int tgz(char *n) {\n"
+                 "-    strcpy(buf, n);\n+    strncpy(buf, n, 1);\n")
+        records = {**RECORDS, "CVE-2026-90009": record("CVE-2026-90009", vendor="zlib", product="zlib",
+                                                       refs=(f"{GH}/madler/zlib/commit/{commit}",))}
+        files = node_files(False)
+        files["deps/zlib/contrib/untgz/untgz.c"] = "int tgz(char *n) {\n    strcpy(buf, n);\n}\n"
+        expected = {"": "ABSENT", ", '<!@(ls contrib)'": "UNDETERMINED", ", '>!@(ls contrib)'": "UNDETERMINED"}
+        for number, (extra, state) in enumerate(expected.items()):
+            with self.subTest(entry=extra):
+                root = self.tmp / f"case-{number}"
+                root.mkdir()
+                case = dict(files)
+                case["deps/zlib/zlib.gyp"] = ZLIB_GYP.replace("'zlib.h']", f"'zlib.h'{extra}]")
+                fixture = Fixture(root, records=records, node={"nodejs22": ("22.1.0", case)}, units=("nodejs22",),
+                                  patches={("github", "madler/zlib", commit): patch})
+                _, _, proposal = self.run_fixture(fixture, root.name + "-fontes")
+                copies = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90009")["copies"]}
+                self.assertEqual(copies, {"deps/zlib": state, "deps/v8/third_party/zlib": "ABSENT"})
+
+    def test_the_cut_and_the_proposal_have_the_same_bytes_twice(self):
+        fixture = Fixture(self.tmp)
+        cap, first, proposal = self.run_fixture(fixture, "fontes-1")
+        proof.recortar(cap, self.tmp / "fontes-2")
+        files = sorted(p.relative_to(first).as_posix() for p in first.rglob("*") if p.is_file())
+        self.assertEqual(files, sorted(p.relative_to(self.tmp / "fontes-2").as_posix()
+                                       for p in (self.tmp / "fontes-2").rglob("*") if p.is_file()))
+        for rel in files:
+            self.assertEqual((first / rel).read_bytes(), (self.tmp / "fontes-2" / rel).read_bytes(), rel)
+        self.assertEqual(proof.dump(proposal), proof.dump(proof.decidir(proof.Sources(self.tmp / "fontes-2"))))
+
     def test_the_linked_zlib_copy_must_be_the_one_the_binary_reports(self):
         _, _, proposal = self.run_fixture(Fixture(self.tmp, inventory_zlib="1.2.13"))
         copies = {c["copy"]: c for c in self.advisory(proposal, "nodejs22", "CVE-2026-90001")["copies"]}
