@@ -140,7 +140,8 @@ class JourneyTests(unittest.TestCase):
         for index, block in enumerate(self.blocks):
             with self.subTest(block=index):
                 proc = subprocess.run(['bash', '-n'], input=block, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+                # bash -n only warns (exit 0) on a here-document left open: any message is a failure here.
+                self.assertEqual((proc.returncode, proc.stderr), (0, ''))
 
     def run_snippet(self, code, *args):
         return subprocess.run([sys.executable, '-I', '-', *args], input=code, capture_output=True, text=True,
