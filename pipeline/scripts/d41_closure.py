@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""D41 closure by component, classes A and B (#217, slice (c1)): a proposal of proof per component, never the assessment.
+
+The approved assessments of nodejs22 and nodejs24 carry 21 components each, all ``unresolved_v1`` (INCONCLUSIVE).
+This tool closes, for the classes A and B of docs/engineering/evidencia-d41-d46-automatica.md §1.3, the set of known
+advisories of each component and decides each one, so that a component is COMPLETE (every advisory of a finite set
+decided unaffected), AFFECTED (one advisory reaches the embedded version) or INCONCLUSIVE (a source missing, truncated
+or unreadable, an advisory that no rule decides). Class C (v8, zlib) stays INCONCLUSIVE in this slice.
+
+Modes (each prints one RESULT line):
+
+  capturar OUT [--units nodejs22,nodejs24]
+      The only mode that uses the network. With the collector of #215 (tools/wolfi_monitor/fetch.Collector: GET,
+      https, every redirect checked, instants and SHA-256 in coleta.json), hosts widened for this process only: the
+      security-advisories feed of each class A repository (one page of 100; a full page is a possible truncation),
+      the vendor page of each class B component, the Node security index; then the cvelistV5 release package, fixed
+      by tag and commit, streamed to disk with every hop checked, under its own ceiling (CVELIST_MAX_BYTES), its
+      SHA-256 computed while it is written and compared with the digest GitHub publishes for the asset.
+  recortar CAPTURE OUT
+      Offline. Checks the capture (every body, and the package, against its SHA-256) and cuts what the decision needs
+      into OUT: the feeds, the advisory lines of the vendor pages, the Node index entries of the components' CVEs and
+      the CNA records of each component's product, scanned from the package as a stream; ORIGENS.json and MANIFEST.
+  verificar SOURCES CAPTURE
+      Offline. The cut is derived again from the capture and compared file by file and as an inventory.
+  decidir SOURCES [--json]
+      Offline. The proposal: per unit and component, the state, every advisory with its decision and basis, and the
+      unit's result under NODE_BUILD_ANY_VULNERABILITY (REJECT with any AFFECTED, PASS only with every component
+      COMPLETE, INDETERMINATE otherwise). approval is the constant "none".
+
+The inventory and the Node version of each unit are the approved assessment and the PINS of the checkout this script
+runs from (read by d46_non_regression's confined readers), never of a candidate. The CVE 5 decision is d46's
+cna_state; the Node index decision is d46's node_patched: a component advisory that a Node security release names is
+decided by that release's patched range, never by the component label (§1.3).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+TRUST_ROOT = HERE.parents[1]
+ALGORITHM = {"name": "d41_closure", "version": "1"}
+PROPOSAL_SCHEMA = "node-d41-closure-proposal-v1"
+UNITS = ("nodejs22", "nodejs24")
+FEED_PAGE = 100  # one page; a full page may hide more: INCONCLUSIVE
+CVELIST_REPO = "CVEProject/cvelistV5"
+CVELIST_MAX_BYTES = 1536 * 1024 * 1024  # the ceiling of this one source (coordination 7296094120); 64 MiB elsewhere
+CVELIST_HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
+CAPTURE_HOSTS = frozenset({"api.github.com", "raw.githubusercontent.com", "openssl-library.org", "www.sqlite.org"})
+NODE_INDEX_URL = "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json"
+_CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
+
+# process.versions key -> class, the upstream repository of class A (security-advisories feed), the vendor page of
+# class B, and the CNA product names that identify the component in a CVE 5 record (compared case-insensitively).
+COMPONENTS = {
+    "acorn": {"class": "A", "repo": "acornjs/acorn", "products": ("acorn",)},
+    "ada": {"class": "A", "repo": "ada-url/ada", "products": ("ada", "ada-url")},
+    "amaro": {"class": "A", "repo": "nodejs/amaro", "products": ("amaro",)},
+    "ares": {"class": "A", "repo": "c-ares/c-ares", "products": ("c-ares",)},
+    "brotli": {"class": "A", "repo": "google/brotli", "products": ("brotli",)},
+    "cjs_module_lexer": {"class": "A", "repo": "nodejs/cjs-module-lexer", "products": ("cjs-module-lexer",)},
+    "icu": {"class": "A", "repo": "unicode-org/icu", "products": ("icu", "icu4c")},
+    "llhttp": {"class": "A", "repo": "nodejs/llhttp", "products": ("llhttp",)},
+    "merve": {"class": "A", "repo": "nodejs/merve", "products": ("merve",)},
+    "nbytes": {"class": "A", "repo": "nodejs/nbytes", "products": ("nbytes",)},
+    "ncrypto": {"class": "A", "repo": "nodejs/ncrypto", "products": ("ncrypto",)},
+    "nghttp2": {"class": "A", "repo": "nghttp2/nghttp2", "products": ("nghttp2",)},
+    "simdjson": {"class": "A", "repo": "simdjson/simdjson", "products": ("simdjson",)},
+    "simdutf": {"class": "A", "repo": "simdutf/simdutf", "products": ("simdutf",)},
+    "undici": {"class": "A", "repo": "nodejs/undici", "products": ("undici",)},
+    "uv": {"class": "A", "repo": "libuv/libuv", "products": ("libuv",)},
+    "uvwasi": {"class": "A", "repo": "nodejs/uvwasi", "products": ("uvwasi",)},
+    "zstd": {"class": "A", "repo": "facebook/zstd", "products": ("zstd", "zstandard")},
+    "openssl": {"class": "B", "page": "https://openssl-library.org/news/vulnerabilities/", "products": ("openssl",)},
+    "sqlite": {"class": "B", "page": "https://www.sqlite.org/cves.html", "products": ("sqlite",)},
+    "v8": {"class": "C"},
+    "zlib": {"class": "C"},
+}
+
+
+class ClosureError(Exception):
+    """A source is missing, altered, truncated or unreadable."""
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def dump(doc) -> bytes:
+    return (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+
+
+def _trusted(name: str, rel: str):
+    """A module of the checkout this script runs from, by path (never of a tree under evaluation)."""
+    spec = importlib.util.spec_from_file_location(name, TRUST_ROOT / rel)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def d46():
+    return _trusted("d41_closure_d46", "pipeline/scripts/d46_non_regression.py")
+
+
+def unit_inventory(unit: str) -> tuple[str, dict]:
+    """(Node version, inventory) of the approved assessment of ``unit`` in this checkout, bound to its PINS."""
+    tool = d46()
+    version = tool.release_version(TRUST_ROOT, unit, None)
+    _, inventory = tool.release_inputs(TRUST_ROOT, unit, version)
+    return version, inventory
+
+
+def feed_url(repo: str) -> str:
+    return f"https://api.github.com/repos/{repo}/security-advisories?per_page={FEED_PAGE}"
+
+
+def feed_label(component: str) -> str:
+    return f"feed-{component.replace('_', '-')}"
+
+
+# ----------------------------------------------------------------------------------------------- capture
+
+def _gh_feed(repo: str) -> bytes | None:
+    """An authenticated, read-only copy of a feed (gh api), when the unauthenticated GET is refused."""
+    import shutil
+    import subprocess
+    if shutil.which("gh") is None:
+        return None
+    proc = subprocess.run(["gh", "api", feed_url(repo).removeprefix("https://api.github.com")],
+                          capture_output=True, timeout=120, check=False)
+    return proc.stdout if proc.returncode == 0 and proc.stdout else None
+
+
+def _stream(fetch, url: str, target: Path, ceiling: int) -> dict:
+    """GET ``url`` to ``target`` as a stream, every redirect checked by the collector's handler, the SHA-256 computed
+    while the bytes are written; a body past ``ceiling`` stops the read (outcome too_large, nothing kept)."""
+    import urllib.request
+    redirects = fetch._CheckedRedirects()
+    record = {"url": fetch.public_url(url), "method": "GET", "started_at": fetch.iso(fetch.utc_now())}
+    digest, size = hashlib.sha256(), 0
+    try:
+        fetch.check_url(url)
+        request = urllib.request.Request(url, method="GET", headers={"User-Agent": fetch.USER_AGENT})
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "wb") as out, fetch._build(redirects).open(request, timeout=600) as response:
+            status = response.status
+            while chunk := response.read(1 << 20):
+                size += len(chunk)
+                if size > ceiling:
+                    raise fetch.TooLarge(f"body past {ceiling} bytes")
+                digest.update(chunk)
+                out.write(chunk)
+            final = fetch.public_url(response.geturl())
+    except Exception as exc:  # noqa: BLE001 - every failure becomes a classified record
+        if target.exists() and not target.is_symlink():
+            target.unlink()
+        record.update(outcome=fetch.classify(exc), error=f"{type(exc).__name__}: {exc}"[:300],
+                      redirects=redirects.chain, finished_at=fetch.iso(fetch.utc_now()))
+        return record
+    record.update(outcome="ok" if status == 200 else f"http_{status}", status=status, redirects=redirects.chain,
+                  final_url=final, bytes=size, sha256=digest.hexdigest(), finished_at=fetch.iso(fetch.utc_now()))
+    return record
+
+
+def capturar(out: Path, units=UNITS, gh_feed=_gh_feed) -> dict:
+    fetch = d46()._trusted_module("tools.wolfi_monitor.fetch")  # #215, from this checkout only
+    components = sorted({name for unit in units for name in unit_inventory(unit)[1]})
+    previous = fetch.ALLOWED_HOSTS
+    fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS | CVELIST_HOSTS  # this process only; every hop checked
+    try:
+        collector = fetch.Collector(str(out))
+        for name in components:
+            info = COMPONENTS.get(name)
+            if info is None or info["class"] == "C":
+                continue
+            if info["class"] == "A":
+                record, body = collector.get(feed_label(name), "advisory-feed", feed_url(info["repo"]),
+                                             {"repo": info["repo"], "per_page": FEED_PAGE})
+                if body is None and gh_feed is not None:
+                    copy = gh_feed(info["repo"])
+                    if copy is not None:
+                        path = Path(out) / f".gh-{feed_label(name)}.json"
+                        path.write_bytes(copy)
+                        collector.add_declared(feed_label(name) + "-gh", "advisory-feed", str(path), feed_url(info["repo"]),
+                                               fetch.iso(fetch.utc_now()), sha256(copy),
+                                               {"repo": info["repo"], "per_page": FEED_PAGE,
+                                                "reader": "gh api (authenticated, read-only)"})
+                        path.unlink()
+            else:
+                collector.get(f"page-{name}", "vendor-page", info["page"])
+        collector.get("node-index", "node-advisories", NODE_INDEX_URL)
+        release_record, release_body = collector.get(
+            "cvelist-release", "cvelist-release", f"https://api.github.com/repos/{CVELIST_REPO}/releases/latest")
+        bulk = None
+        if release_body is not None:
+            release = json.loads(release_body)
+            tag = release["tag_name"]
+            assets = [a for a in release.get("assets", []) if a.get("name", "").endswith("_all_CVEs_at_midnight.zip.zip")]
+            ref_record, _ = collector.get("cvelist-tag", "cvelist-tag",
+                                          f"https://api.github.com/repos/{CVELIST_REPO}/git/ref/tags/{tag}")
+            if len(assets) == 1:
+                asset = assets[0]
+                url = asset["browser_download_url"]
+                files = Path(out) / "files"
+                bulk = _stream(fetch, url, files / "cvelist-bulk", CVELIST_MAX_BYTES)
+                bulk.update(label="cvelist-bulk", kind="cvelist-bulk", meta={
+                    "tag": tag, "asset": asset["name"], "asset_size": asset.get("size"),
+                    "asset_digest": asset.get("digest"), "ceiling": CVELIST_MAX_BYTES})
+                if bulk.get("outcome") == "ok":
+                    bulk["file"] = "files/cvelist-bulk"
+                collector.records.append(bulk)
+        return collector.save({"units": list(units), "algorithm": ALGORITHM})
+    finally:
+        fetch.ALLOWED_HOSTS = previous
+
+
+# ------------------------------------------------------------------------------------------------- the cut
+
+class Capture:
+    """A capture, checked before any read: every body against its SHA-256 (the package as a stream), the instants.
+    A record that did not end in a body stays in ``missing``: the cut records it, the decision makes it INCONCLUSIVE."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        tool = d46()
+        path = root / "coleta.json"
+        if path.is_symlink() or not path.is_file():
+            raise ClosureError(f"{path} is not a regular file")
+        self.raw = path.read_bytes()
+        self.doc = json.loads(self.raw)
+        self.by_label: dict[str, dict] = {}
+        self.missing: dict[str, str] = {}
+        for record in self.doc.get("records", []):
+            label = record.get("label")
+            if record.get("outcome") == "declared":
+                record = {**record, "started_at": record["obtained_at_declared"], "finished_at": record["obtained_at_declared"]}
+            elif record.get("outcome") != "ok" or record.get("status") != 200:
+                self.missing[label] = f"{record.get('outcome')} {record.get('error', '')}".strip()
+                continue
+            started = tool.instant(record["started_at"], f"{label} started_at")
+            if tool.instant(record["finished_at"], f"{label} finished_at") < started:
+                raise ClosureError(f"{label}: finished before it started")
+            if self._digest(record["file"]) != record["sha256"]:
+                raise ClosureError(f"{label}: body differs from coleta.json")
+            self.by_label[label] = record
+
+    def path(self, rel: str) -> Path:
+        path = self.root / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to((self.root / "files").resolve()):
+            raise ClosureError(f"{rel} is not a regular file of the capture")
+        return path
+
+    def _digest(self, rel: str) -> str:
+        with self.path(rel).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def body(self, label: str) -> bytes | None:
+        record = self.by_label.get(label)
+        return None if record is None else self.path(record["file"]).read_bytes()
+
+    def origin(self, label: str, cut: str) -> dict:
+        record = self.by_label[label]
+        return {"url": record["url"], "final_url": record.get("final_url"), "redirects": record.get("redirects", []),
+                "started_at": record["started_at"], "captured_at": record["finished_at"],
+                "original_sha256": record["sha256"], "cut": cut,
+                **({"declared_copy": record["meta"].get("reader")} if record.get("outcome") == "declared" else {})}
+
+
+def _products(record: dict) -> set[str]:
+    """The product names a CVE 5 record's CNA container states, lowercased."""
+    names = set()
+    for entry in record.get("containers", {}).get("cna", {}).get("affected", []) or []:
+        for key in ("product", "packageName"):
+            if isinstance(entry.get(key), str):
+                names.add(entry[key].strip().lower())
+    return names
+
+
+def scan_cvelist(bulk: Path, wanted: dict[str, set[str]]) -> tuple[dict[str, bytes], dict[str, list[str]], int]:
+    """The CNA records of the wanted products, read from the cvelistV5 release package as a stream (the package is an
+    archive of the archive of every record): CVE id -> original bytes, component -> sorted CVE ids, records scanned."""
+    by_product: dict[str, set[str]] = {}
+    for component, products in wanted.items():
+        for product in products:
+            by_product.setdefault(product, set()).add(component)
+    kept: dict[str, bytes] = {}
+    found: dict[str, set[str]] = {c: set() for c in wanted}
+    scanned = 0
+    with zipfile.ZipFile(bulk) as outer:
+        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
+        if len(inner_names) != 1:
+            raise ClosureError(f"the cvelistV5 package holds {len(inner_names)} archives, not one")
+        with tempfile.TemporaryFile() as spool:
+            with outer.open(inner_names[0]) as stream:
+                while chunk := stream.read(1 << 20):
+                    spool.write(chunk)
+            spool.seek(0)
+            with zipfile.ZipFile(spool) as inner:
+                for name in inner.namelist():
+                    match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", name)
+                    if not match:
+                        continue
+                    scanned += 1
+                    data = inner.read(name)
+                    try:
+                        products = _products(json.loads(data))
+                    except ValueError as exc:
+                        raise ClosureError(f"{name} of the cvelistV5 package is not JSON") from exc
+                    hits = {c for p in products for c in by_product.get(p, ())}
+                    if hits:
+                        if match.group(1) in kept and kept[match.group(1)] != data:
+                            raise ClosureError(f"{match.group(1)} appears twice with different bytes")
+                        kept[match.group(1)] = data
+                        for component in hits:
+                            found[component].add(match.group(1))
+    return kept, {c: sorted(v) for c, v in sorted(found.items())}, scanned
+
+
+def derive_cut(capture: Capture) -> dict[str, bytes]:
+    """Every file of the cut (ORIGENS.json included, MANIFEST not): the one derivation of recortar and verificar."""
+    units = capture.doc.get("units") or list(UNITS)
+    inventories = {unit: unit_inventory(unit) for unit in units}
+    components = sorted({name for _, inventory in inventories.values() for name in inventory})
+    files: dict[str, bytes] = {}
+    origins: dict[str, dict] = {}
+    missing: dict[str, str] = {}
+
+    def put(rel: str, label: str, cut: str) -> None:
+        files[rel] = capture.body(label)
+        origins[rel] = capture.origin(label, cut)
+
+    for name in components:
+        info = COMPONENTS.get(name, {"class": "C"})
+        if info["class"] == "A":
+            label = next((l for l in (feed_label(name), feed_label(name) + "-gh") if l in capture.by_label), None)
+            if label is None:
+                missing[f"feed:{name}"] = capture.missing.get(feed_label(name), "not captured")
+            else:
+                put(f"feeds/{name}.json", label, "full feed page")
+        elif info["class"] == "B":
+            if f"page-{name}" in capture.by_label:
+                put(f"pages/{name}.html", f"page-{name}", "full page")
+            else:
+                missing[f"page:{name}"] = capture.missing.get(f"page-{name}", "not captured")
+    if "node-index" in capture.by_label:
+        put("nodejs/security-wg-core.json", "node-index", "full index")
+    else:
+        missing["node-index"] = capture.missing.get("node-index", "not captured")
+
+    cvelist = {"usable": False, "reason": None}
+    bulk = capture.by_label.get("cvelist-bulk")
+    release = capture.body("cvelist-release")
+    tag_ref = capture.body("cvelist-tag")
+    if bulk is None or release is None or tag_ref is None:
+        cvelist["reason"] = "the cvelistV5 package, its release or its tag was not captured: " + "; ".join(
+            f"{l} {capture.missing[l]}" for l in ("cvelist-bulk", "cvelist-release", "cvelist-tag") if l in capture.missing)
+    else:
+        meta, rel_doc, ref_doc = bulk.get("meta", {}), json.loads(release), json.loads(tag_ref)
+        commit = (ref_doc.get("object") or {}).get("sha")
+        published = meta.get("asset_digest")
+        cvelist.update(tag=meta.get("tag"), asset=meta.get("asset"), bytes=bulk["bytes"], sha256=bulk["sha256"],
+                       ref_object=commit, published_digest=published, url=bulk["url"])
+        problems = []
+        if rel_doc.get("tag_name") != meta.get("tag") or ref_doc.get("ref") != f"refs/tags/{meta.get('tag')}":
+            problems.append("the package, the release and the tag do not name one tag")
+        if meta.get("asset_size") != bulk["bytes"]:
+            problems.append(f"truncated: {bulk['bytes']} bytes, the release lists {meta.get('asset_size')}")
+        if published is not None and published != f"sha256:{bulk['sha256']}":
+            problems.append(f"SHA-256 {bulk['sha256']} is not the published {published}")
+        if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
+            problems.append("the tag does not resolve to an object")
+        if problems:
+            cvelist["reason"] = "; ".join(problems)
+        else:
+            wanted = {n: set(COMPONENTS[n]["products"]) for n in components if COMPONENTS.get(n, {}).get("class") in ("A", "B")}
+            try:
+                kept, found, scanned = scan_cvelist(capture.path(bulk["file"]), wanted)
+            except (ClosureError, zipfile.BadZipFile, OSError) as exc:
+                cvelist["reason"] = f"the package cannot be read: {exc}"
+            else:
+                for cve, data in sorted(kept.items()):
+                    files[f"cvelist/{cve}.json"] = data
+                    origins[f"cvelist/{cve}.json"] = {"url": bulk["url"], "captured_at": bulk["finished_at"],
+                                                      "original_sha256": bulk["sha256"],
+                                                      "cut": f"record of the package (tag {meta.get('tag')})"}
+                cvelist.update(usable=True, scanned=scanned, by_component=found)
+        for label in ("cvelist-release", "cvelist-tag"):
+            files[f"cvelist/{label}.json"] = capture.body(label)
+            origins[f"cvelist/{label}.json"] = capture.origin(label, "full response")
+    files["INDEX.json"] = dump({"units": {u: {"version": v, "inventory": inv} for u, (v, inv) in inventories.items()},
+                                "cvelist": cvelist, "missing": missing, "algorithm": ALGORITHM})
+    files["ORIGENS.json"] = dump({"capture_sha256": sha256(capture.raw), "files": origins})
+    return files
+
+
+def recortar(capture_dir: Path, out: Path) -> None:
+    files = derive_cut(Capture(capture_dir))
+    out.mkdir(parents=True, exist_ok=False)
+    for rel, data in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_bytes(data)
+    d46().write_manifest(out)
+
+
+class Sources:
+    """The cut, checked before any read: MANIFEST at its root, no link, every file listed with its digest."""
+
+    def __init__(self, root: Path) -> None:
+        if root.is_symlink() or not root.is_dir():
+            raise ClosureError(f"{root} is not a real directory")
+        manifest = root / "MANIFEST"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ClosureError("no MANIFEST at the root of the sources")
+        self.root = root
+        self.manifest_sha256 = sha256(manifest.read_bytes())
+        listed = {}
+        for line in manifest.read_text().splitlines():
+            digest, _, rel = line.partition("  ")
+            if not re.fullmatch("[0-9a-f]{64}", digest) or not rel or ".." in rel.split("/") or rel.startswith("/"):
+                raise ClosureError(f"malformed MANIFEST line: {line!r}")
+            listed[rel] = digest
+        present = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in dirnames + filenames:
+                path = Path(dirpath) / name
+                if path.is_symlink():
+                    raise ClosureError(f"{path.relative_to(root)} is a symbolic link")
+                if path.is_file() and path.relative_to(root).as_posix() != "MANIFEST":
+                    present.add(path.relative_to(root).as_posix())
+        if present != set(listed):
+            raise ClosureError(f"files and MANIFEST differ: {sorted(present ^ set(listed))}")
+        for rel, digest in listed.items():
+            if sha256((root / rel).read_bytes()) != digest:
+                raise ClosureError(f"{rel} differs from MANIFEST")
+        self.files = set(listed)
+
+    def json(self, rel: str):
+        return json.loads((self.root / rel).read_bytes())
+
+    def text(self, rel: str) -> str:
+        return (self.root / rel).read_text(errors="replace")
+
+
+def verificar(sources: Path, capture_dir: Path) -> list[str]:
+    """Differences between the sources and a new derivation of the capture (empty: the cut is the capture's)."""
+    src = Sources(sources)
+    expected = derive_cut(Capture(capture_dir))
+    diffs = [f"{rel}: {'missing' if rel not in src.files else 'differs'}" for rel in sorted(expected)
+             if rel not in src.files or (sources / rel).read_bytes() != expected[rel]]
+    return diffs + [f"{rel}: not derived from the capture" for rel in sorted(src.files - set(expected))]
+
+
+# ----------------------------------------------------------------------------------------------- decision
+
+def _feed_items(src: Sources, name: str) -> tuple[list[dict] | None, str | None]:
+    rel = f"feeds/{name}.json"
+    if rel not in src.files:
+        return None, "the advisory feed was not captured"
+    items = src.json(rel)
+    if not isinstance(items, list):
+        return None, "the advisory feed is not a list"
+    if len(items) >= FEED_PAGE:
+        return None, f"the feed page is full ({len(items)} items): it may be truncated"
+    return items, None
+
+
+def _plain(text: str) -> str:
+    """A GitHub advisory bound without the "v" some repositories write (">= v1.24.0", "v1.48.0")."""
+    return re.sub(r"(?<![0-9A-Za-z.])v(?=[0-9])", "", text)
+
+
+def _patched(patched: str | None, observed: tuple) -> bool | None:
+    """Whether the advisory's patched_versions cover the embedded version: with patched releases on its major line, at
+    or past the first of them; with every patched release newer than it, not patched; otherwise None (another major
+    line, unreadable): never guessed."""
+    tool = d46()
+    if not isinstance(patched, str) or not patched.strip():
+        return None
+    versions = [tool.num(_plain(p).strip().removeprefix(">=").strip()) for p in patched.split(",")]
+    if any(v is None for v in versions):
+        return None
+    same_line = [v for v in versions if v[0] == observed[0]]
+    if same_line:
+        return observed >= min(same_line)
+    if all(v > observed for v in versions):
+        return False
+    return None
+
+
+def _ghsa_state(advisory: dict, version: str) -> tuple[bool | None, str]:
+    """The repository advisory's own ranges for the embedded version: inside a vulnerable range and not at or past a
+    patched version is affected. Every vulnerability entry of the advisory must agree."""
+    tool = d46()
+    observed = tool.num(version)
+    entries = advisory.get("vulnerabilities") or []
+    if observed is None or not entries:
+        return None, f"advisory {advisory.get('ghsa_id')}: no readable vulnerable range"
+    states, shown = set(), []
+    for entry in entries:
+        rng = entry.get("vulnerable_version_range")
+        if not isinstance(rng, str) or not rng.strip():
+            return None, f"advisory {advisory.get('ghsa_id')}: an entry without a vulnerable range"
+        inside = tool._rule_applies({"version": _plain(rng)}, observed, version)
+        patched = _patched(entry.get("patched_versions"), observed) if inside else False
+        states.add(None if inside is None or (inside and patched is None and entry.get("patched_versions"))
+                   else bool(inside and not patched))
+        shown.append(f"{rng} (patched {entry.get('patched_versions') or '-'})")
+    if None in states or len(states) != 1:
+        return None, f"advisory {advisory.get('ghsa_id')}: {shown} do not decide {version}"
+    state = states.pop()
+    return state, f"advisory {advisory.get('ghsa_id')}: {version} {'affected by' if state else 'outside or patched in'} {shown}"
+
+
+def _cna_rule_applies(rule: dict, observed: tuple, version: str) -> bool | None:
+    """d46's rule reader, plus one conservative step: a rule whose orderable upper bound already excludes the version
+    does not apply, whatever its unreadable start says ("stable" .. 1.0.7 against 1.1.0)."""
+    tool = d46()
+    applies = tool._rule_applies(rule, observed, version)
+    if applies is not None:
+        return applies
+    end = rule.get("lessThan", rule.get("lessThanOrEqual"))
+    if isinstance(end, str) and not ("lessThan" in rule and "lessThanOrEqual" in rule):
+        c = tool.compare(observed, end)
+        if c is not None and (c >= 0 if "lessThan" in rule else c > 0):
+            return False
+    return None
+
+
+def cna_state(record: dict | None, products: tuple[str, ...], version: str) -> tuple[bool | None, str, str]:
+    """d46_non_regression.cna_state (CVE 5 states, as node_gate.primary_version_proof) with _cna_rule_applies: the
+    matched rules of every entry of the product decide, or its defaultStatus; no matched rule and no defaultStatus is
+    "silent" (never "unaffected"); anything unreadable is "ambiguous"."""
+    tool = d46()
+    if record is None:
+        return None, "no CNA record", "silent"
+    meta = record.get("cveMetadata", {})
+    if meta.get("state") != "PUBLISHED":
+        return None, f"CNA record state {meta.get('state')}", "ambiguous"
+    assigner = meta.get("assignerShortName")
+    observed = tool.num(version)
+    if observed is None:
+        return None, f"embedded version {version} cannot be ordered", "ambiguous"
+    entries = [e for e in record.get("containers", {}).get("cna", {}).get("affected", [])
+               if {e.get("product"), e.get("packageName")} & set(products)]
+    if not entries:
+        return None, f"CNA {assigner}: no product {list(products)}", "silent"
+    states: list[tuple[str, str]] = []
+    for entry in entries:
+        rules = entry.get("versions")
+        if set(entry) - tool._CNA_IDENTITY_KEYS:
+            return None, f"CNA {assigner}: conditions {sorted(set(entry) - tool._CNA_IDENTITY_KEYS)}", "ambiguous"
+        if not isinstance(rules, list) or not rules:
+            return None, f"CNA {assigner}: product without version rules", "ambiguous"
+        matched = []
+        for rule in rules:
+            status = rule.get("status")
+            if status not in ("affected", "unaffected", "unknown"):
+                return None, f"CNA {assigner}: rule status {status}", "ambiguous"
+            if "changes" in rule:
+                return None, f"CNA {assigner}: rule with changes", "ambiguous"
+            applies = _cna_rule_applies(rule, observed, version)
+            if applies is None:
+                bound = rule.get("lessThan", rule.get("lessThanOrEqual"))
+                return None, f"CNA {assigner}: rule {rule.get('version')}..{bound} cannot be ordered against {version}", "ambiguous"
+            if applies:
+                matched.append((status, "rule"))
+        if matched:
+            states.extend(matched)
+        elif "defaultStatus" in entry:
+            states.append((entry["defaultStatus"], "default"))
+        else:
+            states.append(("silent", "silent"))
+    statuses = {s for s, _ in states}
+    if statuses == {"silent"}:
+        return None, f"CNA {assigner}: {version} matches no rule and there is no defaultStatus", "silent"
+    if len(statuses) != 1 or not statuses <= {"affected", "unaffected"}:
+        return None, f"CNA {assigner}: states {sorted(statuses)} for {version}", "ambiguous"
+    kind = "rule" if any(k == "rule" for _, k in states) else "default"
+    word = statuses.pop()
+    return word == "affected", f"CNA {assigner}: {version} {word} ({'version rule' if kind == 'rule' else 'defaultStatus'})", kind
+
+
+def _node_entries(src: Sources) -> dict[str, dict] | None:
+    if "nodejs/security-wg-core.json" not in src.files:
+        return None
+    entries: dict[str, dict] = {}
+    for key, entry in src.json("nodejs/security-wg-core.json").items():
+        for cve in entry.get("cve", []) or []:
+            if cve in entries:
+                entries[cve] = {**entries[cve], "_duplicate": sorted({*entries[cve].get("_duplicate", [entries[cve]["_id"]]), key})}
+            else:
+                entries[cve] = {**entry, "_id": key}
+    return entries
+
+
+def decide_component(src: Sources, index: dict, name: str, version: str, node_version: str, node: dict | None) -> dict:
+    tool = d46()
+    info = COMPONENTS.get(name)
+    row = {"name": name, "version": version, "class": (info or {}).get("class"), "advisories": []}
+    if info is None:
+        return {**row, "state": "INCONCLUSIVE", "basis": "no closure rule for this component"}
+    if info["class"] == "C":
+        return {**row, "state": "INCONCLUSIVE", "basis": "class C: a source proof per compiled copy (slice c3)"}
+    reasons = []
+    cvelist = index["cvelist"]
+    if not cvelist.get("usable"):
+        reasons.append(f"cvelistV5: {cvelist.get('reason')}")
+    if node is None:
+        reasons.append("the Node security index was not captured")
+    feed, page_cves = None, set()
+    if info["class"] == "A":
+        feed, why = _feed_items(src, name)
+        if feed is None:
+            reasons.append(why)
+    else:
+        rel = f"pages/{name}.html"
+        if rel not in src.files:
+            reasons.append("the vendor page was not captured")
+        else:
+            page_cves = set(_CVE_RE.findall(src.text(rel)))
+            if not page_cves:
+                reasons.append("the vendor page names no CVE: it was not read as expected")
+    if reasons:
+        return {**row, "state": "INCONCLUSIVE", "basis": "; ".join(reasons)}
+    advisories: dict[str, dict] = {}
+    for item in feed or []:
+        if item.get("withdrawn_at"):
+            continue
+        key = item.get("cve_id") or item.get("ghsa_id")
+        advisories.setdefault(key, {"id": key, "ghsa": []})["ghsa"].append(item)
+    for cve in sorted(set(cvelist["by_component"].get(name, [])) | page_cves):
+        advisories.setdefault(cve, {"id": cve, "ghsa": []})
+    observed_products = {p for p in info["products"]}
+    for key in sorted(advisories):
+        entry = advisories[key]
+        decision, basis = None, None
+        record = src.json(f"cvelist/{key}.json") if f"cvelist/{key}.json" in src.files else None
+        if record is not None and record.get("cveMetadata", {}).get("state") == "REJECTED":
+            row["advisories"].append({"id": key, "decision": "EXCLUDED", "basis": "rejected by the CNA"})
+            continue
+        if key in (node or {}):  # a Node security release names it: its patched range decides, never the label
+            patched, basis = tool.node_patched(node[key], node_version)
+            decision = None if patched is None else ("UNAFFECTED" if patched else "AFFECTED")
+        else:
+            products = tuple(sorted({e.get(k) for e in (record or {}).get("containers", {}).get("cna", {}).get("affected", []) or []
+                                     for k in ("product", "packageName") if isinstance(e.get(k), str)
+                                     and e[k].strip().lower() in observed_products}))
+            state, basis, kind = cna_state(record, products, version) if record is not None and products \
+                else (None, "no CNA record of the product in the package", "silent")
+            if state is not None:
+                decision = "AFFECTED" if state else "UNAFFECTED"
+            elif kind == "silent" and entry["ghsa"]:
+                ghsa_states = [_ghsa_state(g, version) for g in entry["ghsa"]]
+                values = {s for s, _ in ghsa_states}
+                basis = "; ".join(b for _, b in ghsa_states)
+                if len(values) == 1 and None not in values:
+                    decision = "AFFECTED" if values.pop() else "UNAFFECTED"
+        row["advisories"].append({"id": key, "decision": decision or "UNDECIDED", "basis": basis or "no source decides"})
+    decisions = {a["decision"] for a in row["advisories"]}
+    state = "AFFECTED" if "AFFECTED" in decisions else "INCONCLUSIVE" if "UNDECIDED" in decisions else "COMPLETE"
+    basis = (f"{len(row['advisories'])} advisories of a finite set: the {'repository feed' if info['class'] == 'A' else 'vendor page'}"
+             f" and the CNA records of the product in cvelistV5 {cvelist.get('tag')}")
+    return {**row, "state": state, "basis": basis}
+
+
+def decidir(src: Sources) -> dict:
+    index = src.json("INDEX.json")
+    node = _node_entries(src)
+    units = {}
+    for unit, data in sorted(index["units"].items()):
+        components = [decide_component(src, index, name, version, data["version"], node)
+                      for name, version in sorted(data["inventory"].items())]
+        states = {c["state"] for c in components}
+        result = "REJECT" if "AFFECTED" in states else "PASS" if states == {"COMPLETE"} else "INDETERMINATE"
+        units[unit] = {"node_version": data["version"], "result": result, "components": components,
+                       "counts": {s: sum(1 for c in components if c["state"] == s) for s in sorted(states)}}
+    return {"schema": PROPOSAL_SCHEMA, "algorithm": ALGORITHM, "approval": "none",
+            "policy": "NODE_BUILD_ANY_VULNERABILITY", "sources_manifest_sha256": src.manifest_sha256,
+            "cvelist": {k: v for k, v in index["cvelist"].items() if k != "by_component"}, "units": units}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="d41_closure", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="mode", required=True)
+    p = sub.add_parser("capturar")
+    p.add_argument("out", type=Path)
+    p.add_argument("--units", default=",".join(UNITS))
+    p = sub.add_parser("recortar")
+    p.add_argument("capture", type=Path)
+    p.add_argument("out", type=Path)
+    p = sub.add_parser("verificar")
+    p.add_argument("sources", type=Path)
+    p.add_argument("capture", type=Path)
+    p = sub.add_parser("decidir")
+    p.add_argument("sources", type=Path)
+    p.add_argument("--json", action="store_true", help="the whole proposal as one JSON document")
+    args = parser.parse_args(argv)
+    try:
+        if args.mode == "capturar":
+            units = tuple(args.units.split(","))
+            if set(units) - set(UNITS):
+                raise ClosureError(f"units outside {UNITS}")
+            doc = capturar(args.out, units)
+            failed = [r["label"] for r in doc["records"] if r.get("outcome") not in ("ok", "declared")]
+            print(f"RESULT PASS captured into {args.out}" + (f" (not captured: {', '.join(failed)})" if failed else ""))
+            return 0
+        if args.mode == "recortar":
+            recortar(args.capture, args.out)
+            print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
+            return 0
+        if args.mode == "verificar":
+            diffs = verificar(args.sources, args.capture)
+            print("RESULT FAIL differs: " + "; ".join(diffs) if diffs else "RESULT PASS reproduced")
+            return 1 if diffs else 0
+        proposal = decidir(Sources(args.sources))
+        if args.json:
+            sys.stdout.write(dump(proposal).decode())
+            return 0
+        print("RESULT " + " ".join(f"{u}={d['result']}(" + ",".join(f"{k}={v}" for k, v in d["counts"].items()) + ")"
+                                   for u, d in proposal["units"].items()) + " approval=none")
+        return 0
+    except ClosureError as exc:
+        print(f"RESULT FAIL sources: {exc}")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - one RESULT line
+        print(f"RESULT FAIL internal: {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
