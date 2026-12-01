@@ -128,9 +128,12 @@ jobs:
           REPO: ${{ github.repository }}
           REQUEST_ID: ${{ inputs.request_artifact_id }}
           DECISION_ID: ${{ inputs.decision_artifact_id }}
+          RUN: ${{ inputs.decision_run }}
+          ATTEMPT: ${{ inputs.decision_attempt }}
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/request"
+          gh api "repos/${REPO}/actions/runs/${RUN}/attempts/${ATTEMPT}" > "$RUNNER_TEMP/request/run-meta.json"
           gh api "repos/${REPO}/actions/artifacts/${REQUEST_ID}" > "$RUNNER_TEMP/request/request-meta.json"
           gh api "repos/${REPO}/actions/artifacts/${DECISION_ID}" > "$RUNNER_TEMP/request/decision-meta.json"
           gh api "repos/${REPO}/actions/artifacts/${REQUEST_ID}/zip" > "$RUNNER_TEMP/request/request.zip"
@@ -150,7 +153,7 @@ jobs:
           set -u
           major="${UNIT#nodejs}"
           python3 -B trusted/pipeline/scripts/mechanical_update_request.py --zip "$RUNNER_TEMP/request/request.zip" --zip-sha256 "$REQUEST_SHA256" \
-            --request-artifact-meta "$RUNNER_TEMP/request/request-meta.json" --decision-artifact-meta "$RUNNER_TEMP/request/decision-meta.json" \
+            --run-meta "$RUNNER_TEMP/request/run-meta.json" --request-artifact-meta "$RUNNER_TEMP/request/request-meta.json" --decision-artifact-meta "$RUNNER_TEMP/request/decision-meta.json" \
             --policy trusted/pipeline/mechanical-update/D19.json --recipe "trusted/pipeline/melange/image-base-nodejs-${major}.yaml" \
             --repository "$REPO" --decision-run "$RUN" --decision-attempt "$ATTEMPT" --decision-artifact-id "$DECISION_ID" \
             --decision-artifact-sha256 "$DECISION_SHA256" --unit "$UNIT" --key "$KEY" --out "$RUNNER_TEMP/request/plan.json" \
@@ -171,6 +174,34 @@ jobs:
           python3 -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
             "$RUNNER_TEMP/produce-receipt.json" "$RUNNER_TEMP/package" >> "$GITHUB_OUTPUT"
 
+      - name: Decide whether this run may open (a refusal ends in a HOLD receipt and a failed run)
+        id: outcome
+        if: ${{ always() }}
+        env:
+          ENABLED: ${{ vars.MECHANICAL_UPDATE_ENABLED }}
+          REF: ${{ github.ref }}
+          UNIT: ${{ inputs.unit }}
+          KEY: ${{ inputs.key }}
+          DECISION_RUN: ${{ inputs.decision_run }}
+          DECISION_ATTEMPT: ${{ inputs.decision_attempt }}
+          DECISION_ID: ${{ inputs.decision_artifact_id }}
+          DECISION_SHA256: ${{ inputs.decision_artifact_sha256 }}
+          REQUEST_ID: ${{ inputs.request_artifact_id }}
+          REQUEST_SHA256: ${{ inputs.request_artifact_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRUSTED_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -u
+          rc=0
+          python3 -B trusted/pipeline/scripts/mechanical_update_receipt.py refusal --selection "$RUNNER_TEMP/request/selection.json" \
+            --produced "$RUNNER_TEMP/produce-receipt.json" --enabled "$ENABLED" --ref "$REF" --unit "$UNIT" --key "$KEY" \
+            --decision-run "$DECISION_RUN" --decision-attempt "$DECISION_ATTEMPT" --decision-artifact-id "$DECISION_ID" \
+            --decision-artifact-sha256 "$DECISION_SHA256" --request-artifact-id "$REQUEST_ID" --request-artifact-sha256 "$REQUEST_SHA256" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --trusted-sha "$TRUSTED_SHA" --out "$RUNNER_TEMP/receipt/open-receipt.json" || rc=$?
+          if [ "$rc" -eq 0 ]; then echo "refused=false" >> "$GITHUB_OUTPUT"; else echo "refused=true" >> "$GITHUB_OUTPUT"; fi
+          [ ! -s "$RUNNER_TEMP/receipt/open-receipt.json" ] || cat "$RUNNER_TEMP/receipt/open-receipt.json" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload the package and the evidence of the production
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -180,9 +211,16 @@ jobs:
             ${{ runner.temp }}/package
             ${{ runner.temp }}/request/selection.json
             ${{ runner.temp }}/produce-receipt.json
+            ${{ runner.temp }}/receipt/open-receipt.json
             ${{ runner.temp }}/work/out
           if-no-files-found: ignore
           retention-days: 90
+
+      - name: End the run in failure when the open was refused
+        if: ${{ always() && steps.outcome.outputs.refused != 'false' }}
+        run: |
+          echo "::error::the mechanical open was refused before the opener; the HOLD receipt carries the reasons"
+          exit 1
 
   open:
     name: Open
@@ -221,7 +259,7 @@ jobs:
           case "$TRUSTED_SHA" in *[!0123456789abcdef]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
           [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
           mkdir -p "$RUNNER_TEMP/exec"
-          for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/mechanical-update/D19.json; do
+          for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_receipt.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
             want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
@@ -277,42 +315,61 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/receipt"
-          python3 - <<'PY' > "$RUNNER_TEMP/receipt/open-receipt.json"
-          import json, os
-          path = os.path.join(os.environ['RUNNER_TEMP'], 'exec', 'open-result.json')
-          try:
-              result = json.loads(open(path).read().splitlines()[-1])
-          except (OSError, ValueError, IndexError):
-              result = {'result': 'HOLD', 'reasons': [{'code': 'OPEN_RESULT_MISSING', 'detail': ''}]}
-          env = os.environ
-          print(json.dumps({'receipt': 'mechanical-update-open', 'schema_version': 1, 'result': result.get('result'), 'reasons': result.get('reasons', []),
-                            'unit': env['UNIT'], 'key': env['KEY'], 'version': result.get('version'), 'pr': result.get('pr'), 'branch': result.get('branch'),
-                            'head_sha': result.get('head_sha'), 'base_sha': result.get('base_sha'), 'package_sha256': result.get('package_sha256'),
-                            'exit': env['EXIT_CODE'], 'run_id': env['RUN_ID'], 'run_attempt': env['RUN_ATTEMPT'], 'trusted_sha': env['TRUSTED_SHA'],
-                            'decision': {'run': env['DECISION_RUN'], 'attempt': env['DECISION_ATTEMPT'], 'artifact_id': env['DECISION_ID'], 'artifact_sha256': env['DECISION_SHA256']},
-                            'request': {'artifact_id': env['REQUEST_ID'], 'artifact_sha256': env['REQUEST_SHA256']}}, sort_keys=True))
-          PY
+          rc=0
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_receipt.py" open --result "$RUNNER_TEMP/exec/open-result.json" --exit-code "$EXIT_CODE" \
+            --unit "$UNIT" --key "$KEY" --decision-run "$DECISION_RUN" --decision-attempt "$DECISION_ATTEMPT" --decision-artifact-id "$DECISION_ID" \
+            --decision-artifact-sha256 "$DECISION_SHA256" --request-artifact-id "$REQUEST_ID" --request-artifact-sha256 "$REQUEST_SHA256" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --trusted-sha "$TRUSTED_SHA" --out "$RUNNER_TEMP/receipt/open-receipt.json" > /dev/null || rc=$?
+          [ -s "$RUNNER_TEMP/receipt/open-receipt.json" ] || { echo "::error::no receipt could be written"; exit 1; }
           cat "$RUNNER_TEMP/receipt/open-receipt.json" >> "$GITHUB_STEP_SUMMARY"
           echo "receipt=$(cat "$RUNNER_TEMP/receipt/open-receipt.json")" >> "$GITHUB_OUTPUT"
-          case "$EXIT_CODE" in 0) ;; *) echo "::error::the opener ended with exit ${EXIT_CODE} (2 = HOLD, 3 = OPEN_INCOMPLETE)"; exit 1;; esac
+          [ "$rc" -eq 0 ] || { echo "::error::the receipt is not a success (HOLD = 2, OPEN_INCOMPLETE = 3): the run fails"; exit 1; }
 
   record:
     name: Record
     needs: open
-    if: ${{ always() && needs.open.result != 'skipped' && needs.open.outputs.receipt != '' }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     steps:
-      - name: Write the receipt of the open job
+      - name: Collect the receipt (the one of the open job, or the refusal the produce job sealed in its artifact)
         env:
-          RECEIPT: ${{ needs.open.outputs.receipt }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          OPEN_RECEIPT: ${{ needs.open.outputs.receipt }}
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/receipt"
-          printf '%s\n' "$RECEIPT" > "$RUNNER_TEMP/receipt/open-receipt.json"
-          python3 -c "import json,sys; json.loads(open(sys.argv[1]).read())" "$RUNNER_TEMP/receipt/open-receipt.json"
+          mkdir -p "$RUNNER_TEMP/receipt" "$RUNNER_TEMP/sealed"
+          if [ -n "$OPEN_RECEIPT" ]; then
+            printf '%s\n' "$OPEN_RECEIPT" > "$RUNNER_TEMP/receipt/open-receipt.json"
+          else
+            name="factory-v2-mechanical-update-open-package-r${RUN_ID}-a${RUN_ATTEMPT}"
+            id="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts?name=${name}" --jq '[.artifacts[] | select(.expired == false)] | if length == 1 then .[0].id else empty end')"
+            [ -n "$id" ] || { echo "::error::no receipt: the open job left none and the produce job sealed none"; exit 1; }
+            gh api "repos/${REPO}/actions/artifacts/${id}/zip" > "$RUNNER_TEMP/sealed/package.zip"
+            python3 -I - "$RUNNER_TEMP/sealed/package.zip" "$RUNNER_TEMP/receipt/open-receipt.json" <<'PY'
+          import json, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              names = [i.filename for i in archive.infolist() if i.filename == 'receipt/open-receipt.json']
+              if len(names) != 1:
+                  sys.exit('no receipt: the produce job sealed none')
+              raw = archive.read(names[0])
+          if len(raw) > 65536:
+              sys.exit('the sealed receipt is over the bound')
+          open(sys.argv[2], 'wb').write(raw)
+          PY
+          fi
+          python3 -I - "$RUNNER_TEMP/receipt/open-receipt.json" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
+          import json, sys
+          d = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+          ok = d.get('receipt') == 'mechanical-update-open' and d.get('run_id') == sys.argv[2] and d.get('run_attempt') == sys.argv[3] and d.get('exit') in ('0', '2', '3')
+          sys.exit(0 if ok else 'the receipt is not of this run')
+          PY
 
       - name: Upload the receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -321,3 +378,9 @@ jobs:
           path: ${{ runner.temp }}/receipt/open-receipt.json
           if-no-files-found: error
           retention-days: 90
+
+      - name: End the run in failure unless the receipt is a success
+        run: |
+          set -eu
+          python3 -I -c "import json,sys; d=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(d['result'], d['exit']); sys.exit(0 if d['exit'] == '0' else 1)" "$RUNNER_TEMP/receipt/open-receipt.json" \
+            || { echo "::error::the mechanical open did not end in a success (HOLD = 2, OPEN_INCOMPLETE = 3); the receipt carries the reasons"; exit 1; }

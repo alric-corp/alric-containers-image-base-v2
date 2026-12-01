@@ -41,7 +41,7 @@ def sha(data):
 
 
 def select(doc, current='22.23.4', unit='nodejs22', **over):
-    kwargs = dict(repository=REPO, decision_run='77', decision_attempt='1', decision_artifact_id='555', decision_artifact_sha256=DEC_SHA,
+    kwargs = dict(run_head_sha=SHA, repository=REPO, decision_run='77', decision_attempt='1', decision_artifact_id='555', decision_artifact_sha256=DEC_SHA,
                   unit=unit, key=KEY, policy_raw=POLICY, current_version=current)
     kwargs.update(over)
     return req.select_request(doc, **kwargs)
@@ -153,10 +153,11 @@ class SelectTests(unittest.TestCase):
             (root / 'policy.json').write_bytes(POLICY)
             from test_mechanical_update_eligibility import recipe
             (root / 'recipe.yaml').write_text(recipe('22.23.4', '22'))
-            meta = lambda name, digest: {'name': name, 'expired': False, 'digest': 'sha256:' + digest, 'workflow_run': {'id': 77, 'head_branch': 'develop'}}
+            meta = lambda name, digest: {'name': name, 'expired': False, 'digest': 'sha256:' + digest, 'workflow_run': {'id': 77, 'head_branch': 'develop', 'head_sha': SHA}}
+            (root / 'run.json').write_text(json.dumps(run_meta()))
             (root / 'rq.json').write_text(json.dumps(meta('cycle-schedule-pin-requests-r77-a1', sha(data))))
             (root / 'dc.json').write_text(json.dumps(meta('cycle-schedule-decision-r77-a1', DEC_SHA)))
-            argv = ['--request-artifact-meta', str(root / 'rq.json'), '--decision-artifact-meta', str(root / 'dc.json'), '--zip', str(root / 'r.zip'), '--zip-sha256', sha(data), '--policy', str(root / 'policy.json'), '--recipe', str(root / 'recipe.yaml'),
+            argv = ['--run-meta', str(root / 'run.json'), '--request-artifact-meta', str(root / 'rq.json'), '--decision-artifact-meta', str(root / 'dc.json'), '--zip', str(root / 'r.zip'), '--zip-sha256', sha(data), '--policy', str(root / 'policy.json'), '--recipe', str(root / 'recipe.yaml'),
                     '--repository', REPO, '--decision-run', '77', '--decision-attempt', '1', '--decision-artifact-id', '555',
                     '--decision-artifact-sha256', DEC_SHA, '--unit', 'nodejs22', '--key', KEY, '--out', str(root / 'plan.json')]
             sink = io.StringIO()
@@ -165,24 +166,61 @@ class SelectTests(unittest.TestCase):
             self.assertEqual(json.loads((root / 'plan.json').read_text())['version'], '22.23.5')
             (root / 'plan.json').unlink()
             with redirect_stdout(sink):
-                self.assertEqual(req.main(argv[:5] + ['0' * 64] + argv[6:]), 2)
+                self.assertEqual(req.main(argv[:7] + ['0' * 64] + argv[8:]), 2)
             self.assertFalse((root / 'plan.json').exists())
+
+
+def run_meta(**over):
+    m = {'id': 77, 'run_attempt': 1, 'path': '.github/workflows/cycle-schedule.yml', 'event': 'schedule', 'head_branch': 'develop', 'head_sha': SHA,
+         'repository': {'full_name': REPO}}
+    m.update(over)
+    return m
+
+
+class RunProvenanceTests(unittest.TestCase):
+    def check(self, meta):
+        return req.check_run_meta(meta, repository=REPO, run_id='77', attempt='1')
+
+    def test_the_attempt_of_the_schedule_on_the_develop_gives_the_sha(self):
+        self.assertEqual(self.check(run_meta()), SHA)
+
+    def test_any_other_run_is_refused(self):
+        for label, meta in (('run', run_meta(id=78)), ('attempt', run_meta(run_attempt=2)), ('workflow', run_meta(path='.github/workflows/ci.yml')),
+                            ('event', run_meta(event='workflow_dispatch')), ('branch', run_meta(head_branch='feature')), ('sha', run_meta(head_sha='x')),
+                            ('no sha', {k: v for k, v in run_meta().items() if k != 'head_sha'}), ('repository', run_meta(repository={'full_name': 'o/other'})),
+                            ('no repository', run_meta(repository=None)), ('list', [])):
+            with self.subTest(case=label), self.assertRaises(elig.Hold) as caught:
+                self.check(meta)
+            self.assertEqual(caught.exception.code, 'RUN_NOT_THE_SCHEDULE_ATTEMPT')
+
+    def test_the_envelope_must_carry_the_sha_of_the_attempt(self):
+        with self.assertRaises(elig.Hold) as caught:
+            select(make_doc(), run_head_sha='b' * 40)
+        self.assertEqual(caught.exception.code, 'REQUEST_NOT_OF_THE_ATTEMPT')
+        # the same ZIP with only the SHA of the artifact metadata changed is refused by the artifact check, not served
+        with self.assertRaises(elig.Hold) as caught:
+            req.check_artifact_meta({'name': 'cycle-schedule-pin-requests-r77-a1', 'expired': False, 'digest': 'sha256:' + 'c' * 64,
+                                     'workflow_run': {'id': 77, 'head_branch': 'develop', 'head_sha': 'b' * 40}},
+                                    name='cycle-schedule-pin-requests-r77-a1', run_id='77', sha256_hex='c' * 64, head_sha=SHA)
+        self.assertEqual(caught.exception.code, 'ARTIFACT_NOT_THE_ONE_NAMED')
 
 
 class ArtifactMetaTests(unittest.TestCase):
     def meta(self, **over):
-        m = {'name': 'cycle-schedule-pin-requests-r77-a1', 'expired': False, 'digest': 'sha256:' + 'c' * 64, 'workflow_run': {'id': 77, 'head_branch': 'develop'}}
+        m = {'name': 'cycle-schedule-pin-requests-r77-a1', 'expired': False, 'digest': 'sha256:' + 'c' * 64, 'workflow_run': {'id': 77, 'head_branch': 'develop', 'head_sha': SHA}}
         m.update(over)
         return m
 
     def check(self, meta):
-        req.check_artifact_meta(meta, name='cycle-schedule-pin-requests-r77-a1', run_id='77', sha256_hex='c' * 64)
+        req.check_artifact_meta(meta, name='cycle-schedule-pin-requests-r77-a1', run_id='77', sha256_hex='c' * 64, head_sha=SHA)
 
     def test_the_artifact_listed_is_the_one_the_dispatch_named(self):
         self.check(self.meta())
         for label, meta in (('name', self.meta(name='other')), ('expired', self.meta(expired=True)), ('digest', self.meta(digest='sha256:' + 'd' * 64)),
-                            ('no digest', {k: v for k, v in self.meta().items() if k != 'digest'}), ('run', self.meta(workflow_run={'id': 78, 'head_branch': 'develop'})),
-                            ('branch', self.meta(workflow_run={'id': 77, 'head_branch': 'feature'})), ('no run', self.meta(workflow_run=None)), ('list', [])):
+                            ('no digest', {k: v for k, v in self.meta().items() if k != 'digest'}), ('run', self.meta(workflow_run={'id': 78, 'head_branch': 'develop', 'head_sha': SHA})),
+                            ('branch', self.meta(workflow_run={'id': 77, 'head_branch': 'feature', 'head_sha': SHA})),
+                            ('sha of another attempt', self.meta(workflow_run={'id': 77, 'head_branch': 'develop', 'head_sha': 'b' * 40})),
+                            ('no sha', self.meta(workflow_run={'id': 77, 'head_branch': 'develop'})), ('no run', self.meta(workflow_run=None)), ('list', [])):
             with self.subTest(case=label), self.assertRaises(elig.Hold) as caught:
                 self.check(meta)
             self.assertEqual(caught.exception.code, 'ARTIFACT_NOT_THE_ONE_NAMED')
