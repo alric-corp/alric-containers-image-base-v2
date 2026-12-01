@@ -1464,6 +1464,9 @@ class Evaluation:
             # The destination can also refuse a later stage. Only the first admission has an
             # untouched record and a failed a1 child authenticated by the parent receipt.
             if (row['status'] != 'completed' or row['run_attempt'] != 1 or 'build_sha' not in continuity
+                    or (cycle.get('runner_sha') or cycle['source_sha']) != row['head_sha']
+                    or 'governed_origin' in document or 'dev_result' in document
+                    or document.get('destination_waits', []) != []
                     or 'measurement' not in finops or 'alert' not in finops or finops['alert'] is not None):
                 return False
         if cause in ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE'):

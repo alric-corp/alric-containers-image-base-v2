@@ -559,18 +559,27 @@ class RealRunsTests(unittest.TestCase):
         # The failed child of 46541783924/a1 recorded no destination telemetry. Its
         # immutable parent evidence may authenticate a pre-effect refusal after the fact.
         destination = copy.deepcopy(record)
+        destination['cycle'].pop('runner_sha', None)
         destination['finops']['alert'] = None
         destination['hold']['cause'] = 'SCHEDULE_DESTINATION_NOT_FREE'
         with unittest.mock.patch.object(runner, 'historical_schedule_intent') as proof:
             self.assertEqual(result(destination, NOW)[:2], ('REFUSAL', 'COMPLETE'))
             self.assertEqual(proof.call_args.args[2:], (token, HEAD, [unit], run, 1))
             self.assertEqual(proof.call_args.kwargs, {'conclusion': 'failure'})
+            same_runner = copy.deepcopy(destination)
+            same_runner['cycle']['runner_sha'] = HEAD
+            same_runner['destination_waits'] = []
+            self.assertEqual(result(same_runner, NOW)[:2], ('REFUSAL', 'COMPLETE'))
             proof.side_effect = runner.Hold('SCHEDULE_ARTIFACT_ABSENT', 'no parent receipt')
             self.assertEqual(result(destination, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
 
             proof.reset_mock(side_effect=True)
             for name, change in (
                     ('admitted', lambda r: r.update(schedule_decision={'key': token.split('.')[-1]})),
+                    ('different runner', lambda r: r['cycle'].update(runner_sha=NEW)),
+                    ('governed resume', lambda r: r.update(governed_origin={'decision': token, 'child': run, 'attempt': 1})),
+                    ('DEV result', lambda r: r.update(dev_result={'units': [unit]})),
+                    ('destination wait', lambda r: r.update(destination_waits=[{'stage': 'build', 'units': [unit]}])),
                     ('dispatch', lambda r: r['hold'].update(dispatches=1)),
                     ('stage', lambda r: r['stages'].append(REAL['records']['45295882505']['stages'][0])),
                     ('alert', lambda r: r['finops'].update(alert={'emitted_levels': [50]})),
