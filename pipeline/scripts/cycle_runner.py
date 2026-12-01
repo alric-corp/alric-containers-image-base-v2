@@ -347,11 +347,11 @@ class Hold(Exception):
     """The cycle stops here. Nothing later is dispatched and nothing is repeated."""
 
     def __init__(self, code, detail, stage=None, units=None, expected_title=None, observed_title=None,
-                 evidence=None):
+                 evidence=None, cause=None):
         super().__init__(f'{code}: {detail}')
         self.code, self.detail, self.stage, self.units = code, detail, stage, units
         self.expected_title, self.observed_title = expected_title, observed_title
-        self.evidence = evidence    # identifiers and counts of the comparison of a head that was not proven
+        self.evidence, self.cause = evidence, cause
 
 
 class ListingNotes:
@@ -381,7 +381,11 @@ class ListingNotes:
             status, body = self._reader.get(path, query)
         except Exception as error:
             if watched:
-                self._note({'status': query.get('status'), 'page': query.get('page'), 'error': type(error).__name__})
+                note = {'status': query.get('status'), 'page': query.get('page'), 'error': type(error).__name__}
+                http = getattr(error, 'http_status', None)
+                if type(http) is int and 100 <= http <= 599:
+                    note['http'] = http
+                self._note(note)
             raise
         if watched:
             rows = body.get('workflow_runs') if isinstance(body, dict) else None
@@ -661,7 +665,6 @@ class _RateOpener:
         self._opener, self.last = opener, None
 
     def __call__(self, request, timeout=None):
-        self.last = None
         try:
             response = self._opener(request, timeout=timeout)
         except HTTPError as error:
@@ -672,12 +675,22 @@ class _RateOpener:
 
 
 class RateReader(adapter.HttpReader):
-    """The real reader of the adapter (GET only, the same ``get``), with the rate-limit numbers of its last answer in
-    ``last_rate``: what a HOLD of the destination wait needs to tell a limit from a transient read. The adapter is not changed."""
+    """The adapter's GET reader, with the rate numbers and HTTP status observed before a version refusal."""
 
     def __init__(self, opener=None, credential=None, timeout=adapter.CLIENT_TIMEOUT):
         self._rate_opener = _RateOpener(build_opener(_NoRedirect()).open if opener is None else opener)
         super().__init__(opener=self._rate_opener, credential=credential, timeout=timeout)
+
+    def get(self, path, query):
+        self._rate_opener.last = None
+        before = len(self.calls)
+        try:
+            return super().get(path, query)
+        except adapter.ClientError as error:
+            # The adapter records the HTTP status before checking the selected REST version.
+            if len(self.calls) > before:
+                error.http_status = self.calls[-1]['status']
+            raise
 
     @property
     def last_rate(self):
@@ -1104,11 +1117,19 @@ class Cycle:
             self.recovery_origin.rollout(writer=stage)
         origin = self.recovery_origin or self.schedule_origin
         readings, waits = [], 0
+        admission_hold = None
 
         def authorize(step):
+            nonlocal admission_hold
             if recovery_writer:
                 self.recovery_origin.rollout(writer=stage)
-            answer = self.authorize(step)
+            try:
+                answer = self.authorize(step)
+            except Hold as error:
+                # The adapter converts a refused authorizer to NOT_AUTHORIZED. Keep the live reading for its record.
+                if error.code == 'SCHEDULE_DESTINATION_NOT_FREE' and error.evidence:
+                    admission_hold = error
+                raise
             # Inherited runs never reach this method. Every new governed workflow request needs a current decision.
             if origin and answer:
                 origin.revalidate()
@@ -1151,10 +1172,15 @@ class Cycle:
                            'next_stage': stage, 'resume_from': self.run_id, 'required_for_new_dispatch':
                            'FRESH_POSITIVE_DECISION_AFTER_RECONCILIATION'})
         if result['outcome'] not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or identity is None:
+            evidence = {'destination': destination} if destination else None
+            cause = None
+            if result['outcome'] == 'NOT_AUTHORIZED' and result['dispatch_calls'] == 0 and admission_hold is not None:
+                evidence = {**(evidence or {}), **admission_hold.evidence}
+                cause = admission_hold.code
             raise Hold(result['outcome'] or 'NOT_DISPATCHED', result['reason'] or 'the dispatch was not settled',
                        stage, units, dispatch['correlation']['expected_display_title'],
                        _observed_title(result.get('run')),
-                       evidence={'destination': destination} if destination else None)   # what was read before this HOLD, whatever it is
+                       evidence=evidence, cause=cause)
         if destination:   # the destination was not free at first and was after the wait: the record says it happened
             self.record.setdefault('destination_waits', []).append(dict(destination, stage=stage, units=list(units)))
         entry.update(run_id=identity['run_id'], attempt=identity['attempt'],
@@ -1740,6 +1766,8 @@ class Cycle:
                                    'units': list(hold.units) if hold.units else None,
                                    'expected_title': hold.expected_title, 'observed_title': hold.observed_title,
                                    'evidence': hold.evidence}
+            if hold.cause:
+                self.record['hold']['cause'] = hold.cause
         self._alert()   # idempotent: a level is emitted once, also when the cycle held before it could say it
         if self.resume is not None:
             kinds = [entry.get('origin') for entry in self.record['stages']]
@@ -2358,6 +2386,12 @@ def _mask(values):
         print(f'::add-mask::{value}', flush=True)
 
 
+def _hold_diagnostic(code, evidence):
+    if code == 'SCHEDULE_DESTINATION_NOT_FREE' and evidence:
+        return ' ' + json.dumps(evidence, separators=(',', ':'))
+    return ''
+
+
 def _summary(record, environ):
     path = environ.get('GITHUB_STEP_SUMMARY')
     if not path:
@@ -2369,7 +2403,7 @@ def _summary(record, environ):
     if record['hold']:
         hold = record['hold']
         reason = f" ({hold['cause']})" if 'cause' in hold else ''
-        lines += ['', f"HOLD at {hold['stage']}: {hold['code']}{reason}"]
+        lines += ['', f"HOLD at {hold['stage']}: {hold['code']}{reason}" + _hold_diagnostic(hold.get('cause'), hold.get('evidence'))]
     with open(path, 'a', encoding='utf-8') as stream:
         stream.write('\n'.join(lines) + '\n')
 
@@ -2407,9 +2441,7 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
             service.handle(arguments, environ, transport or adapter.HttpTransport(), sleep)
         except (Hold, Refused, ValueError, OSError, KeyError) as error:
             code = error.code if isinstance(error, Hold) else 'SCHEDULE_INPUT_OR_EVIDENCE'
-            diagnostic = ''
-            if code == 'SCHEDULE_DESTINATION_NOT_FREE' and error.evidence:
-                diagnostic = ' ' + json.dumps(error.evidence, separators=(',', ':'))
+            diagnostic = _hold_diagnostic(code, error.evidence if isinstance(error, Hold) else None)
             print(f'::error::governed dispatch HOLD: {code}{diagnostic}', file=sys.stderr, flush=True)
             if environ.get('GITHUB_STEP_SUMMARY'):
                 with open(environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
@@ -2487,15 +2519,20 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
             token = arguments.decision if _full(DECISION_TOKEN, arguments.decision) else None
             cycle.record.update(outcome='HOLD', hold={'stage': stage, 'code': code, 'cause': reason, 'decision': token,
                 'dispatches': 0, 'detail': 'governed admission refused before the first effect'})
+            if reason == 'SCHEDULE_DESTINATION_NOT_FREE' and error.evidence:
+                cycle.record['hold']['evidence'] = error.evidence
             cycle.flush()
             _summary(cycle.record, environ)
-            print(f'::error::cycle HOLD before the first effect: {code} ({reason})', file=sys.stderr)
+            diagnostic = _hold_diagnostic(reason, cycle.record['hold'].get('evidence'))
+            print(f'::error::cycle HOLD before the first effect: {code} ({reason}){diagnostic}', file=sys.stderr)
             return 3
     record = cycle.run()
     _summary(record, environ)
     if record['outcome'] == 'HOLD':
         hold = record['hold']
-        print(f"::error::cycle HOLD at {hold['stage']}: {hold['code']}", file=sys.stderr)
+        cause = f" ({hold['cause']})" if 'cause' in hold else ''
+        diagnostic = _hold_diagnostic(hold.get('cause'), hold.get('evidence'))
+        print(f"::error::cycle HOLD at {hold['stage']}: {hold['code']}{cause}{diagnostic}", file=sys.stderr)
         return 3
     return 0
 

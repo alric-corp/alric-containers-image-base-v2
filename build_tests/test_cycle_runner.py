@@ -2037,6 +2037,7 @@ class DestinationSettlesTests(unittest.TestCase):
 
     def test_the_real_reader_keeps_the_rate_numbers_of_an_http_error_too_and_raises_as_before(self):
         from email.message import Message
+        from unittest.mock import patch
         from urllib.error import HTTPError
         headers = Message()
         headers['X-RateLimit-Remaining'] = '0'
@@ -2045,13 +2046,19 @@ class DestinationSettlesTests(unittest.TestCase):
         def opener(request, timeout=None):
             raise HTTPError(request.full_url, 403, 'rate limited', headers, io.BytesIO(b'{"message": "rate limit"}'))
         reader = runner.RateReader(opener=opener, credential=lambda: 'token')
-        with self.assertRaises(adapter.ClientError):   # an answer without the REST version asked for is refused, as before
-            reader.get(f'/repos/{R}/actions/runs', {})
-        self.assertEqual(reader.last_rate, {'remaining': 0, 'reset': 1700003600})
+        destination = runner.read_active_destination(reader, R, [runner.CYCLE_WORKFLOW_PATH])
+        self.assertEqual(destination['state'], 'UNKNOWN')
+        self.assertEqual(destination['readings'][0]['listings'], [{'status': 'in_progress', 'page': 1, 'http': 403,
+            'error': 'ClientError', 'rate': {'remaining': 0, 'reset': 1700003600}}])
+        self.assertEqual(len(reader.calls), 1)  # an HTTP error without a selected API version still refuses the scan
+        with patch.object(reader, '_credential', side_effect=adapter.ClientError('private credential error')):
+            destination = runner.read_active_destination(reader, R, [runner.CYCLE_WORKFLOW_PATH])
+        self.assertEqual(destination['readings'][0]['listings'], [{'status': 'in_progress', 'page': 1, 'error': 'ClientError'}])
+        self.assertEqual(len(reader.calls), 1)  # this failure preceded the request and has no HTTP status or old rate
 
     def test_the_real_reader_is_the_adapter_reader_and_the_cycle_uses_it_by_default(self):
         self.assertTrue(issubclass(runner.RateReader, adapter.HttpReader))
-        self.assertEqual({name for name in vars(runner.RateReader) if not name.startswith('__')}, {'last_rate'})   # only the numbers are new
+        self.assertEqual({name for name in vars(runner.RateReader) if not name.startswith('_')}, {'get', 'last_rate'})
         source = (ROOT / 'pipeline/scripts/cycle_runner.py').read_text(encoding='utf-8')
         self.assertIn('reader=reader if reader is not None else RateReader()', source)
         self.assertNotIn('adapter.HttpReader()', source)
@@ -4639,6 +4646,74 @@ class ScheduledDispatchTests(unittest.TestCase):
             self.assertEqual(evidence['state'], 'UNKNOWN')
             self.assertEqual(evidence['readings'][0]['listings'][0]['rate'], {'remaining': 0, 'reset': 1234})
             self.assertNotIn('private-marker', text)
+
+    def governed_child_readings(self, responses):
+        from unittest.mock import patch
+        self.mode = 'ack'
+        self.prepare()
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        self.service.rollout = lambda: None
+        self.github.last_rate = {'remaining': 19, 'reset': 1234, 'cookie': 'private-marker'}
+        live, scans = self.service.live, []
+        def observe(*args, **kwargs):
+            answer = responses.get(len(scans) + 1, lambda query, calls: None)
+            with self.active_pages(answer) as calls:
+                scans.append(calls)
+                return live(*args, **kwargs)
+        token = self.service.token_prefix + self.selected['key']
+        with patch.object(self.service, 'live', observe), patch.object(
+                runner.ScheduledDispatch, 'from_token', return_value=(self.service, self.selected['key'])):
+            status, _, err, record, summary = CommandTests().invoke(self.github, env=environment(run_id=str(self.child)),
+                                                                   extra=['--decision', token])
+        self.assertEqual((status, self.github.dispatches, len(self.posts)), (3, [], 1), err)
+        hold = record['hold']
+        self.assertEqual(hold['cause'], 'SCHEDULE_DESTINATION_NOT_FREE')
+        evidence = hold['evidence']
+        for report in (summary, err):
+            self.assertEqual(json.loads(report.split('(SCHEDULE_DESTINATION_NOT_FREE) ', 1)[1]), evidence)
+        self.assertNotIn('private-marker', err + summary + json.dumps(record))
+        return record, scans
+
+    def test_child_admission_retains_busy_or_unknown_in_record_summary_and_log(self):
+        def busy(query, calls):
+            if query['status'] == 'in_progress':
+                return 200, {'total_count': 2, 'workflow_runs': [
+                    {'id': self.child, 'path': runner.CYCLE_WORKFLOW_PATH}, {'id': 77, 'path': '.github/workflows/sign-dev.yml',
+                                                                            'display_title': 'private-marker'}]}
+        for state, response, active in [('BUSY', busy, [77, self.child]), ('UNKNOWN', lambda q, _: inconsistent(q), [])]:
+            with self.subTest(state=state):
+                if self.posts:
+                    self.setUp()
+                record, scans = self.governed_child_readings({1: response})
+                hold = record['hold']
+                self.assertEqual((hold['code'], hold['stage'], hold['dispatches'], record['stages']),
+                                 ('GOVERNED_ADMISSION_REFUSED', 'schedule', 0, []))
+                evidence = hold['evidence']
+                self.assertEqual(evidence['state'], state)
+                self.assertEqual([r['active_ids'] for r in evidence['readings']], [active] if state == 'BUSY' else [[], []])
+                self.assertEqual(scans, [[(status, 1) for status in adapter.ACTIVE_STATUSES]] if state == 'BUSY'
+                                 else [[('in_progress', 1)] * 2])
+                for observation in evidence['readings']:
+                    self.assertEqual(observation['listings'][0]['rate'], {'remaining': 19, 'reset': 1234})
+                # The evaluator also sees earlier records that lack these diagnostics.
+                for old in (False, True):
+                    doc = copy.deepcopy(record)
+                    if old:
+                        del doc['hold']['evidence']
+                    read = runner.check_record(doc)
+                    child = dict(self.github.body(self.github.runs[self.child]), conclusion='failure')
+                    self.assertFalse(self.service.schedule.Evaluation._governed_preflight_refusal(None, doc, child, read))
+
+    def test_final_child_build_authorization_keeps_unknown_after_its_one_allowed_rescan_was_used(self):
+        def transient(query, calls):
+            return inconsistent(query) if len(calls) == 1 else None
+        record, scans = self.governed_child_readings({1: transient, 3: lambda q, _: inconsistent(q)})
+        self.assertEqual((record['hold']['code'], record['hold']['stage'], record['hold']['evidence']['state']),
+                         ('NOT_AUTHORIZED', 'build', 'UNKNOWN'))
+        complete = [(s, 1) for s in adapter.ACTIVE_STATUSES]
+        self.assertEqual(scans, [[('in_progress', 1)] + complete, complete, [('in_progress', 1)]])
+        self.assertEqual([(row['dispatch_outcome'], row['run_id']) for row in record['stages']], [('NOT_AUTHORIZED', None)])
 
     def test_http_quota_timeout_malformed_and_truncated_listings_do_not_get_a_retry_or_expose_response_text(self):
         self.prepare()
