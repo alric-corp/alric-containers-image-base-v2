@@ -19,6 +19,7 @@
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-decision-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-dispatch-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-intent-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-pin-history-v1", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-pin-requests-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-platform-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-summary-r", "retention_days": 90, "basis": "RD-09"},
