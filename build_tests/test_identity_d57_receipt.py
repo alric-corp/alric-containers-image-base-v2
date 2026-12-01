@@ -25,7 +25,7 @@ def digest(text):
 
 def comment_for(body):
     cid = 1234567
-    return {'user': {'id': 27, 'type': 'User'}, 'id': cid,
+    return {'user': {'id': 27, 'type': 'User'}, 'performed_via_github_app': None, 'id': cid,
             'url': reader.API + '/issues/comments/' + str(cid), 'issue_url': reader.API + '/issues/41',
             'html_url': reader.ISSUE + '#issuecomment-' + str(cid), 'body': body,
             'created_at': '2026-11-30T13:45:00Z', 'updated_at': '2026-11-30T13:45:00Z'}
@@ -82,7 +82,7 @@ class Contract(unittest.TestCase):
 
     def test_github_comment_coordinates_author_and_content(self):
         cases = [('id', self.pin['issue_comment'] + 1), ('user', {'id': 28, 'type': 'User'}),
-                 ('user', {'id': 27, 'type': 'Bot'}), ('performed_via_github_app', {'id': 27}),
+                 ('user', {'id': 27, 'type': 'Bot'}),
                  ('url', self.comment['url'].replace('/repos/', '/other/')),
                  ('html_url', self.comment['html_url'].replace('issues/41', 'issues/42')),
                  ('issue_url', reader.API + '/issues/42'), ('body', self.body.rstrip()),
@@ -90,6 +90,17 @@ class Contract(unittest.TestCase):
         for key, value in cases:
             with self.subTest(key=key), self.assertRaises(reader.Hold):
                 reader.verify(self.pin, dict(self.comment, **{key: value}), self.now)
+
+    def test_github_confirms_an_explicitly_app_free_comment(self):
+        field = 'performed_via_github_app'
+        missing = self.comment.copy()
+        del missing[field]
+        for label, comment in [('missing', missing), ('app', dict(self.comment, **{field: {'id': 27}}))]:
+            with self.subTest(label=label), self.assertRaisesRegex(reader.Hold, 'COMMENT_AUTHOR'):
+                reader.verify(self.pin, comment, self.now)
+        self.assertIsNone(self.comment[field])
+        self.assertEqual(reader.verify(self.pin, self.comment, self.now)['read_back']['issue_comment'],
+                         self.pin['issue_comment'])
 
     def verify_pinned_body(self, body):
         # Re-pin the test body to exercise content semantics beyond digest and source validation.

@@ -85,7 +85,8 @@ def verify(pin, comment, now):
             'COMMENT_ORIGIN')
     author = comment.get('user')
     require(isinstance(author, dict) and type(author.get('id')) is int and author['id'] == pin['author_id']
-            and author.get('type') == 'User' and comment.get('performed_via_github_app') is None,
+            and author.get('type') == 'User' and 'performed_via_github_app' in comment
+            and comment['performed_via_github_app'] is None,
             'COMMENT_AUTHOR')
     posted = utc(comment.get('created_at'))
     require(posted == utc(comment.get('updated_at')) and posted <= now, 'COMMENT_PUBLICATION_TIME')
