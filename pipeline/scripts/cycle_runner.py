@@ -375,7 +375,9 @@ class ListingNotes:
         self.active_ids = set()
         self.can_reread = True
         self._totals = {}
+        self._status_rows = 0
         self.changed_total = False
+        self.excess_rows = False
         self.page_problem = None
 
     def get(self, path, query):
@@ -425,6 +427,11 @@ class ListingNotes:
         if not isinstance(rows, list):
             self.page_problem = self.page_problem or 'malformed active listing'
             return
+        # The adapter counts distinct IDs. A complete filter must also contain exactly
+        # total raw rows across its pages. The same run may appear again under a different status.
+        self._status_rows = (0 if page == 1 else self._status_rows) + len(rows)
+        if type(total) is int and self._status_rows > total:
+            self.excess_rows = True
         if len(rows) > adapter.PAGE_SIZE:
             self.page_problem = self.page_problem or 'oversized active listing page'
         for row in rows:
@@ -461,13 +468,17 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
     readings = []
     short_listing = 'the listing was not read to its end'
     changed_total = 'the reported total changed between pages'
+    excess_rows = 'one status returned more rows than its reported total'
     for attempt in range(2):
         notes = ListingNotes(reader, repository, clock, paths, except_child)
         state = adapter.destination_state(notes, repository, {'workflows': paths})
         # destination_state discards prior and partial pages when one listing fails.
         # An observed writer is still a reason to refuse, even if it disappears on another read.
         seen = notes.active_ids - {except_child}
-        if state['state'] != 'UNKNOWN' and seen - {row['id'] for row in state['active']}:
+        if notes.excess_rows:
+            reason = notes.page_problem or (changed_total if notes.changed_total else excess_rows)
+            state = {'state': 'UNKNOWN', 'active': [], 'reason': reason}
+        elif state['state'] != 'UNKNOWN' and seen - {row['id'] for row in state['active']}:
             state = {'state': 'UNKNOWN', 'active': [], 'reason': 'an active writer changed within the listing'}
         elif notes.page_problem and (state['state'] == 'UNKNOWN' or not seen):
             state = {'state': 'UNKNOWN', 'active': [], 'reason': notes.page_problem}
@@ -485,7 +496,7 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
         elif state['reason'] != short_listing:
             state['reason'] = 'the active listing could not be read'
         readings.append({'state': state['state'], 'reason': state['reason'], 'active_ids': sorted(notes.active_ids), 'listings': notes.take()})
-        if (attempt or state['state'] != 'UNKNOWN' or state['reason'] not in (short_listing, changed_total)
+        if (attempt or state['state'] != 'UNKNOWN' or state['reason'] not in (short_listing, changed_total, excess_rows)
                 or notes.page_problem or not notes.can_reread or seen):
             break
         if before_reread is not None and before_reread() is False:

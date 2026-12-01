@@ -4666,6 +4666,56 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.assertEqual(calls, [('in_progress', 1), ('in_progress', 2), ('in_progress', 1), ('pending', 1),
                                  ('pending', 2), ('queued', 1), ('requested', 1), ('waiting', 1)])
 
+    def test_duplicate_in_one_status_is_unknown_to_parent_and_child_even_when_distinct_ids_match_total(self):
+        child = {'id': self.child, 'path': runner.CYCLE_WORKFLOW_PATH}
+        unrelated = {'id': 42, 'path': '.github/workflows/ci.yml'}
+        reason = 'one status returned more rows than its reported total'
+        for split in (False, True):
+            def duplicates(q, _):
+                if q['status'] == 'in_progress':
+                    if not split:
+                        return 200, {'total_count': 1, 'workflow_runs': [child, child]}
+                    return 200, {'total_count': 2, 'workflow_runs': [child] if q['page'] == 1 else [child, unrelated]}
+            scan = [(s, 1) for s in adapter.ACTIVE_STATUSES]
+            if split:
+                scan.insert(1, ('in_progress', 2))
+            for caller, attempts in [(self.child, 2), (None, 1)]:
+                with self.subTest(split=split, caller=caller), self.active_pages(duplicates) as calls:
+                    result = runner.read_active_destination(self.github, R, [runner.CYCLE_WORKFLOW_PATH], except_child=caller)
+                self.assertEqual((result['state'], result['reason'], calls), ('UNKNOWN', reason, scan * attempts))
+                self.assertEqual([(r['state'], r['reason'], r['active_ids']) for r in result['readings']],
+                                 [('UNKNOWN', reason, [self.child])] * attempts)
+        record, _ = self.governed_child_readings({1: duplicates})
+        self.assertEqual((record['stages'], record['hold']['dispatches'], record['hold']['evidence']['reason']), ([], 0, reason))
+
+    def test_only_a_coherent_reread_can_clear_duplicate_child_rows_and_a_hidden_writer_forbids_it(self):
+        child = {'id': self.child, 'path': runner.CYCLE_WORKFLOW_PATH}
+        writer = {'id': 73, 'path': '.github/workflows/promote-dev.yml'}
+        paths = [child['path'], writer['path']]
+        for final, state in [(child, 'FREE'), (writer, 'BUSY')]:
+            def settles(q, calls):
+                if q['status'] == 'in_progress':
+                    return 200, {'total_count': 1, 'workflow_runs': [child, child] if len(calls) == 1 else [final]}
+            with self.subTest(final=final), self.active_pages(settles) as calls:
+                result = runner.read_active_destination(self.github, R, paths, except_child=self.child)
+            self.assertEqual([r['state'] for r in result['readings']], ['UNKNOWN', state])
+            self.assertEqual(calls, [(s, 1) for s in adapter.ACTIVE_STATUSES] * 2)
+
+        def hides_writer(q, _):
+            if q['status'] == 'in_progress':
+                rows = [writer] if q['page'] == 1 else [dict(writer, path='.github/workflows/ci.yml'), child]
+                return 200, {'total_count': 2, 'workflow_runs': rows}
+        with self.active_pages(hides_writer) as calls:
+            result = runner.read_active_destination(self.github, R, paths, except_child=self.child)
+        self.assertEqual(result['reason'], 'one status returned more rows than its reported total')
+        self.assertEqual([(r['state'], r['active_ids']) for r in result['readings']], [('UNKNOWN', [73, self.child])])
+        self.assertEqual(calls.count(('in_progress', 1)), 1)
+        self.prepare()
+        with self.active_pages(hides_writer), self.assertRaises(runner.Hold) as refusal:
+            self.handle()
+        self.assertEqual(refusal.exception.evidence['reason'], result['reason'])
+        self.assertEqual(self.posts, [])
+
     def test_apparently_free_result_with_invalid_id_or_over_the_filter_cap_cannot_release_the_sender(self):
         self.prepare()
         for oversized in (False, True):
