@@ -48,7 +48,9 @@ def unique_object(pairs):
 def parse(text):
     try:
         return json.loads(text, object_pairs_hook=unique_object)
-    except (json.JSONDecodeError, UnicodeError, RecursionError):
+    except Hold:
+        raise
+    except (ValueError, RecursionError):
         raise Hold('UNREADABLE_JSON') from None
 
 

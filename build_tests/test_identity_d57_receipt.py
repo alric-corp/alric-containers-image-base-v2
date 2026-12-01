@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -90,6 +91,22 @@ class Contract(unittest.TestCase):
         for key, value in cases:
             with self.subTest(key=key), self.assertRaises(reader.Hold):
                 reader.verify(self.pin, dict(self.comment, **{key: value}), self.now)
+
+    def test_cli_holds_on_unrepresentable_number_and_preserves_duplicate_key_reason(self):
+        original_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, original_limit)
+        sys.set_int_max_str_digits(sys.int_info.default_max_str_digits)
+        large = '9' * (sys.get_int_max_str_digits() + 1)
+        for text, reason in [('{"inline_count": ' + large + '}', 'UNREADABLE_JSON'),
+                             ('{"reads": {}, "reads": {}}', 'DUPLICATE_JSON_KEY')]:
+            pin = dict(self.pin, body_sha256=digest(text))
+            with self.subTest(reason=reason), patch.object(reader, 'base_config', return_value={'authorization': pin}), \
+                    patch.object(reader, 'github_comment', return_value=comment_for(text)), \
+                    patch.object(reader, 'datetime', wraps=reader.datetime) as clock, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                clock.now.return_value = self.now
+                self.assertEqual(reader.main(['--base-sha', '1' * 40]), 1)
+                self.assertEqual(json.loads(out.getvalue()), {'result': 'HOLD', 'reason': reason})
 
     def test_github_confirms_an_explicitly_app_free_comment(self):
         field = 'performed_via_github_app'
