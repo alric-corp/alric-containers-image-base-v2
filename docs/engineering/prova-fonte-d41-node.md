@@ -1,0 +1,136 @@
+# Prova de fonte D41 por cópia: zlib e os achados VulnCheck (nodejs22 e nodejs24)
+
+| Campo | Valor |
+| --- | --- |
+| Item | #217, recorte Node, fatia (c3) da D41. Reserva 7301490151; INICIO 7301625310 |
+| Ferramenta | `pipeline/scripts/d41_source_proof.py`; testes em `build_tests/test_d41_source_proof.py` |
+| Saída | **Proposta por advisory e por cópia, nunca o `assessment.json`** (`approval` `none`) |
+| Base de regras | `evidencia-d41-d46-automatica.md` §1.3, classe C: o trecho anterior ou o posterior à correção, no arquivo compilado, por cópia |
+| Fora desta fatia | A ligação com o `d41_closure.py` (#331), depois do merge dele. O V8 continua `INCONCLUSIVE`, sem catálogo de correções por versão do Chromium |
+
+A fatia (c1) deixou dois tipos de componente pendentes:
+- o `zlib` (classe C), `INCONCLUSIVE`;
+- três componentes `AFFECTED` só por regra de versão da CNA VulnCheck: `icu` CVE-2026-137326, `nghttp2` CVE-2026-58055 e `sqlite` CVE-2026-119586.
+
+Esta ferramenta decide esses advisories pelos bytes da fonte oficial de cada release aprovada, cópia por cópia.
+
+**Só uma prova por bytes tira um advisory da conta:**
+- sem ela, um `AFFECTED` da (c1) continua `AFFECTED`;
+- um registro que só tem texto não é interpretado.
+
+## 1. O que decide
+
+**A prova de cada advisory, nesta ordem:**
+1. **O commit de correção citado pelo registro CVE 5** (`github.com/<repo>/commit/<sha>` ou `chromium.googlesource.com/chromium/src/+/<sha>`): cada hunk de cada arquivo C que ele muda, o lado anterior ou o posterior à correção, na cópia.
+2. **Sem commit, o código que o registro cita** numa tag ou commit (`github.com/<repo>/blob/<ref>/<caminho>#L<a>-L<b>`).
+3. **Sem nenhum dos dois, só para o zlib:** o reconhecimento já aprovado do `d46_non_regression.py` (a guarda de `crc32_combine_gen64` da CVE-2026-27171).
+4. **No resto, `UNDETERMINED`.**
+
+Só valem referências aos repositórios do componente: `madler/zlib` e o `third_party/zlib` do Chromium, `nghttp2/nghttp2`, `sqlite/sqlite` e `unicode-org/icu`.
+
+**Estado por cópia:**
+
+| Estado | Quando |
+| --- | --- |
+| `FIXED` | Todo hunk que muda código tem o lado posterior onde ele pode rodar (fora de condicional do pré-processador, sem salto antes, fora de `if (0)`) e não tem o anterior. É a regra de patch do D46 |
+| `UNFIXED` | Os hunks têm só o lado anterior à correção |
+| `PRESENT` | O código citado está no arquivo compilado |
+| `ABSENT` | Nenhum arquivo afetado está na cópia, nem na lista de build dela, nem, num amálgama, na lista de arquivos concatenados. Num amálgama, o código da correção ou o citado também não pode aparecer sob outro nome |
+| `UNDETERMINED` | Os dois lados, nenhum, lista de build ilegível ou com entrada não expandida, fonte faltando |
+
+**O que é compilado, por componente:**
+- **`zlib`:** a leitura de gyp e GN do D46, nas duas cópias (`deps/zlib` e `deps/v8/third_party/zlib`). A cópia ligada tem de ser a que o `process.versions.zlib` do binário aprovado nomeia.
+- **`nghttp2`:** o `deps/nghttp2/nghttp2.gyp`.
+- **`sqlite`:** o amálgama `deps/sqlite/sqlite3.c` e os marcadores `Begin file` dele.
+- **`icu`:** todo arquivo C presente conta como compilado. A ferramenta nunca afirma ausência de um arquivo que existe.
+
+**Advisory e componente:**
+- O advisory é `AFFECTED` com qualquer cópia `UNFIXED` ou `PRESENT`; `NOT_AFFECTED` só com toda cópia `FIXED` ou `ABSENT`; `UNDETERMINED` no resto. Registro `REJECTED` é `EXCLUDED`.
+- **O `zlib` sai por componente,** sobre o conjunto derivado do pacote:
+  - `AFFECTED` com qualquer advisory afetado;
+  - `COMPLETE` só com todos `NOT_AFFECTED`;
+  - `INCONCLUSIVE` no resto.
+- **Para `icu`, `nghttp2` e `sqlite` sai a decisão do achado.** O estado do componente vem da composição com a (c1), na ligação.
+
+## 2. Procedimento
+
+| Modo | Rede | O que faz |
+| --- | --- | --- |
+| `capturar OUT [--local RÓTULO=CAMINHO]` | só GET, sem token | Com o coletor do #215, traz o `node-v<versão>.tar.xz` oficial de cada unidade e o pacote do `cvelistV5` fixado na ferramenta (tag, commit, tamanho e SHA-256, os mesmos da (c1)). O pacote é lido por streaming, com cada salto conferido. Depois, para os advisories em escopo, traz cada patch por commit e cada arquivo citado, no commit em que a tag é resolvida. `--local` registra uma cópia lida antes, só para as fontes do Node e para o pacote, cujo SHA-256 é conhecido antes da leitura |
+| `recortar CAPTURA OUT` | não | Confere a captura. Cada fonte do Node é conferida contra o `SHASUMS256.txt` aprovado no checkout; o pacote, contra o digest e o tamanho fixados e contra a tag; o resto, contra o `coleta.json`. Deriva do pacote os advisories em escopo e recorta os registros, os patches e os arquivos citados. De cada fonte do Node recorta os arquivos que a decisão lê e o inventário de cada cópia (`LISTA.json`). Escreve `ORIGENS.json` e `MANIFEST` |
+| `verificar FONTES CAPTURA` | não | Deriva o recorte de novo e compara arquivo a arquivo e o inventário |
+| `decidir FONTES [--json]` | não | Gera a proposta |
+
+**O conjunto do zlib** é todo registro do pacote cuja CNA cumpre uma destas condições:
+- nomeia o produto `zlib` com fornecedor `zlib`, `zlib software`, `madler` ou `Mark Adler` (ou o repositório `madler/zlib`);
+- não nomeia produto (`n/a`, como os registros antigos da MITRE) e cita `github.com/madler/zlib`.
+
+Forks e bindings com outro fornecedor ou produto são outro produto: o zlib da Cloudflare, o `zlib` do Ruby e o `Compress::Raw::Zlib`.
+
+## 3. Resultado com as fontes de 01/12/2026
+
+**Fontes:**
+- **Pacote `cvelistV5`:** tag `cve_2026-11-30_2300Z`, commit `6233d6226bc7e051298206d245205cc95c7a5148`, 676.424.176 bytes, SHA-256 `417a76d5…`. São 433.570 registros, dos quais 10 de zlib.
+- **Fontes do Node:**
+  - `node-v22.23.5.tar.xz`, SHA-256 `6cce7c58…`;
+  - `node-v24.22.3.tar.xz`, SHA-256 `48ca3aa8…`.
+
+  As duas são iguais ao `SHASUMS256.txt` aprovado.
+- **Patches por commit:** oito do `madler/zlib` (`6a043145`, `9aaec95e`, `e54e1299`, `d1d57749`, `5c44459c`, `eff308af`, `1eb7682f`, `df84af25`), dois do Chromium (`de29dd6c`, `d709fb23`) e um do `nghttp2` (`ab28105c`).
+- **Arquivos citados**, com as tags resolvidas em commits:
+  - `release-79.1` do ICU (`ddc6b669…`);
+  - `version-3.54.1` do SQLite (`57520227…`);
+  - `v1.3.2` do zlib (tag anotada, desreferenciada).
+
+| Advisory | Componente | nodejs22 (22.23.5) | nodejs24 (24.22.3) |
+| --- | --- | --- | --- |
+| CVE-2026-27171 | zlib | **`AFFECTED`**: as duas cópias sem a guarda | **`AFFECTED`**: `deps/zlib` com a guarda, a cópia do V8 sem ela |
+| CVE-2026-85091 | zlib | `UNDETERMINED`: nenhum lado do hunk nas cópias | **`AFFECTED`**: `deps/zlib` com o lado anterior do `df84af25` |
+| CVE-2016-9840, 9841, 9842, 9843; CVE-2018-25032; CVE-2022-37434 | zlib | `UNDETERMINED` | `UNDETERMINED` |
+| CVE-2023-45853 (minizip) | zlib | `UNDETERMINED`: ausente em `deps/zlib`; na cópia do V8, o `v8.gyp` tem entrada não expandida | idem |
+| CVE-2026-22184 (untgz) | zlib | `UNDETERMINED`: só texto | idem |
+| **`zlib`** | componente | **`AFFECTED`** | **`AFFECTED`** |
+| CVE-2026-137326 | icu | `AFFECTED`: o código citado (`ucnv_ct.cpp` L305–319) está em `deps/icu-small` | idem |
+| CVE-2026-58055 | nghttp2 | **`NOT_AFFECTED`**: os 7 arquivos do `ab28105c` são `src/shrpx_*` (o proxy `nghttpx`), e a cópia só tem `lib/` | idem |
+| CVE-2026-119586 | sqlite | **`NOT_AFFECTED`**: `ext/recover/sqlite3recover.c` e `src/shell.c.in` não estão na cópia nem entre os 139 arquivos do amálgama, e o código citado não aparece nele | idem |
+
+### 3.1 Leitura
+
+- **`zlib` passa de `INCONCLUSIVE` a `AFFECTED` nas duas unidades.** Bate com a D46 aprovada:
+  - a CVE-2026-27171 é regressão nas duas cópias da 22 e na cópia do V8 da 24;
+  - a CVE-2026-85091 está na `deps/zlib` da 24 e fica sem prova na 22.
+- **Os advisories antigos ficam `UNDETERMINED` pela regra conservadora do D46.** O lado posterior de alguns hunks está dentro de condicional do pré-processador (por exemplo, `#ifdef GUNZIP`), e o Chromium mudou o contexto de outros. Eles não mudam o estado.
+- **`nghttp2` CVE-2026-58055 sai da conta,** como a D46 já lia (`evidencia-d46-nodejs22.md` §2): o defeito é do `nghttpx`.
+- **`sqlite` CVE-2026-119586 sai da conta:** o Node embute o amálgama da biblioteca, sem o shell e sem o `.recover`.
+- **`icu` CVE-2026-137326 continua `AFFECTED`.**
+  - Os dois PRs de correção (#4297 e #4376 do ICU) não foram integrados.
+  - O código citado está na cópia.
+  - Observação lida e não provada pela ferramenta: o `configure.py` do Node compila todo `source/common`, e o `icu-generic.gyp` não define `UCONFIG_NO_LEGACY_CONVERSION`.
+
+**Composição com a (c1)** (leitura, a ligação mecânica vem depois do merge do #331):
+- o `nghttp2` passa a `INCONCLUSIVE`, pela CVE-2016-1544 sem decisão (CNA certcc);
+- o `sqlite` passa a `INCONCLUSIVE`, por 58 registros sem decisão;
+- o `icu` segue `AFFECTED`.
+
+**As duas unidades seguem `REJECT`,** pelo `openssl` 3.5.9, pelo `simdutf`, pelo `icu` e agora pelo `zlib`.
+
+## 4. Limites
+
+- **A saída é proposta, nunca o `assessment.json`.**
+- **Cada proposta vale para as fontes que cita:** o pacote fixado, as duas fontes do Node, os commits e o `MANIFEST`. Um pacote mais novo é uma mudança revisada da constante `CVELIST`.
+- **O texto dos registros não é lido.** Sem commit e sem código citado, o advisory fica `UNDETERMINED`.
+- **A regra de hunk é a do D46,** conservadora: só leva a `FIXED` quando o lado posterior está fora de condicional.
+- **O pré-processador não é avaliado.**
+- **No `icu`, a ferramenta nunca afirma ausência de arquivo presente.**
+- **Sem `.github/**`, AWS ou mecânico.** Nenhum arquivo do #326 nem do #331.
+
+## 5. Como reproduzir
+
+```sh
+python3 -I -B pipeline/scripts/d41_source_proof.py capturar /caminho/captura   # com rede
+python3 -I -B pipeline/scripts/d41_source_proof.py recortar /caminho/captura /caminho/fontes
+python3 -I -B pipeline/scripts/d41_source_proof.py verificar /caminho/fontes /caminho/captura
+python3 -I -B pipeline/scripts/d41_source_proof.py decidir /caminho/fontes --json
+```
+
+Para não baixar de novo as fontes do Node e o pacote, use `--local node-<versão>=<arquivo>` e `--local cvelist-bulk=<arquivo>`. Cada cópia só é aceita com o SHA-256 conhecido antes da leitura.

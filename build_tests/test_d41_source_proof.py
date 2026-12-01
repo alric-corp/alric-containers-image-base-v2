@@ -1,0 +1,471 @@
+"""Tests of the D41 source proof by copy (#217, slice (c3)): pipeline/scripts/d41_source_proof.py.
+
+Offline: no network, no AWS. A synthetic capture in the collector's format is cut and decided: two official Node
+sources (node-v<version>.tar.xz with both zlib copies, nghttp2, a sqlite amalgamation and ICU), a cvelistV5 release
+package (an archive of an archive of CVE 5 records), fix patches by commit (one from googlesource, in base64), tag
+references (one annotated) and the files the records cite. The pinned package and the approved releases of this
+checkout are replaced by the synthetic ones for the duration of each test.
+"""
+from contextlib import redirect_stdout
+import base64
+import copy
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("d41_source_proof", ROOT / "pipeline/scripts/d41_source_proof.py")
+proof = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proof)
+
+TAG = "cve_2026-12-01_0000Z"
+PACKAGE_COMMIT = "a" * 40
+C_INFLATE, C_GZWRITE, C_MINIZIP, C_NGHTTPX = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+ICU_COMMIT, SQLITE_TAG_OBJECT, SQLITE_COMMIT = "5" * 40, "6" * 40, "7" * 40
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def record(cve, *, vendor="n/a", product="n/a", refs=(), state="PUBLISHED", repo=None):
+    entry = {"vendor": vendor, "product": product, **({"repo": repo} if repo else {})}
+    return {"cveMetadata": {"cveId": cve, "state": state},
+            "containers": {"cna": {"affected": [entry], "references": [{"url": u} for u in refs]}}}
+
+
+GH = "https://github.com"
+RECORDS = {
+    # zlib, by d46's guard (no commit cited)
+    "CVE-2026-27171": record("CVE-2026-27171", vendor="zlib", product="zlib",
+                             refs=(f"{GH}/madler/zlib/issues/904", f"{GH}/madler/zlib/releases/tag/v1.3.2")),
+    # zlib (legacy n/a record citing madler/zlib): a fix both copies carry
+    "CVE-2026-90001": record("CVE-2026-90001", refs=(f"{GH}/madler/zlib/commit/{C_INFLATE}",)),
+    # zlib: a fix deps/zlib lacks
+    "CVE-2026-90002": record("CVE-2026-90002", vendor="zlib", product="zlib", refs=(f"{GH}/madler/zlib/commit/{C_GZWRITE}",)),
+    # zlib minizip, fixed by Chromium: no copy holds minizip
+    "CVE-2026-90003": record("CVE-2026-90003", refs=(f"{GH}/madler/zlib/pull/843",
+                                                     f"https://chromium.googlesource.com/chromium/src/+/{C_MINIZIP}")),
+    # zlib: text only
+    "CVE-2026-90004": record("CVE-2026-90004", vendor="zlib software", product="zlib", refs=("https://zlib.net/",)),
+    # zlib: rejected
+    "CVE-2026-90005": record("CVE-2026-90005", vendor="zlib", product="zlib", state="REJECTED"),
+    # not zlib (madler): a fork, a binding, a record that names no product and cites no madler/zlib
+    "CVE-2026-90006": record("CVE-2026-90006", vendor="Cloudflare", product="zlib", repo="https://github.com/cloudflare/zlib"),
+    "CVE-2026-90007": record("CVE-2026-90007", vendor="ruby", product="zlib"),
+    "CVE-2026-90008": record("CVE-2026-90008", refs=("https://mail.zlib.net/pigz-announce.html",)),
+    # the VulnCheck findings of (c1)
+    "CVE-2026-137326": record("CVE-2026-137326", vendor="Unicode", product="ICU4C", refs=(
+        f"{GH}/unicode-org/icu/pull/4297", f"{GH}/unicode-org/icu/blob/release-79.1/icu4c/source/common/ucnv_ct.cpp#L2-L3")),
+    "CVE-2026-58055": record("CVE-2026-58055", vendor="nghttp2", product="nghttp2",
+                             refs=(f"{GH}/nghttp2/nghttp2/commit/{C_NGHTTPX}",)),
+    "CVE-2026-119586": record("CVE-2026-119586", vendor="SQLite", product="SQLite", refs=(
+        f"{GH}/sqlite/sqlite/blob/version-3.54.1/ext/recover/sqlite3recover.c#L2-L3",
+        f"{GH}/sqlite/sqlite/blob/version-3.54.1/src/shell.c.in#L1-L2")),
+}
+
+PATCH_INFLATE = """From 1111 Mon Sep 17 00:00:00 2001
+Subject: fix
+
+diff --git a/inflate.c b/inflate.c
+--- a/inflate.c
++++ b/inflate.c
+@@ -1,5 +1,5 @@
+ int check(int len) {
+     int max = 10;
+-    if (len > 0) {
++    if (len > 0 && len < max) {
+         copy(len);
+     }
+diff --git a/README b/README
+--- a/README
++++ b/README
+@@ -1 +1 @@
+-old
++new
+"""
+PATCH_GZWRITE = """diff --git a/gzwrite.c b/gzwrite.c
+--- a/gzwrite.c
++++ b/gzwrite.c
+@@ -1,3 +1,4 @@
+ int put(int ret) {
+-    if (ret == -1)
++    if (ret == -1) {
++        reset();
+         return 0;
+"""
+PATCH_MINIZIP = """diff --git a/third_party/zlib/contrib/minizip/zip.c b/third_party/zlib/contrib/minizip/zip.c
+--- a/third_party/zlib/contrib/minizip/zip.c
++++ b/third_party/zlib/contrib/minizip/zip.c
+@@ -1,2 +1,2 @@
+ int open_zip(int n) {
+-    return grow(n);
++    return n > 0 ? grow(n) : 0;
+diff --git a/third_party/zlib/BUILD.gn b/third_party/zlib/BUILD.gn
+--- a/third_party/zlib/BUILD.gn
++++ b/third_party/zlib/BUILD.gn
+@@ -1 +1 @@
+-a
++b
+"""
+PATCH_NGHTTPX = """diff --git a/src/shrpx_downstream.cc b/src/shrpx_downstream.cc
+--- a/src/shrpx_downstream.cc
++++ b/src/shrpx_downstream.cc
+@@ -1,2 +1,2 @@
+ void forward() {
+-  keep_alive();
++  if (!upgrade) keep_alive();
+"""
+ICU_CT = "// header\nstatic void ct_clone(UConverter *c) {\n    c->extraInfo = shared(c);\n}\n"
+SQLITE_RECOVER = "/* recover */\nstatic void emit(const char *z) {\n    output_line(z, verbatim);\n}\n"
+SHELL_C_IN = "static int do_recover(void) {\n    return run_recover(p);\n}\n"
+
+CRC_GUARDED = "uLong crc32_combine_gen64(z_off64_t len2) {\n    if (len2 < 0)\n        return 0;\n    return x2nmodp(len2, 3);\n}\n"
+CRC_UNGUARDED = "uLong crc32_combine_gen64(z_off64_t len2) {\n    return x2nmodp(len2, 3);\n}\n"
+INFLATE_FIXED = ("int check(int len) {\n    int max = 10;\n    if (len > 0 && len < max) {\n        copy(len);\n    }\n"
+                 "    return 0;\n}\n")
+GZ_UNFIXED = "int put(int ret) {\n    if (ret == -1)\n        return 0;\n    return 1;\n}\n"
+GZ_FIXED = "int put(int ret) {\n    if (ret == -1) {\n        reset();\n        return 0;\n    }\n    return 1;\n}\n"
+ZLIB_GYP = "{'targets': [{'target_name': 'zlib', 'type': 'static_library', 'sources': ['crc32.c', 'gzwrite.c', 'inflate.c', 'zlib.h']}]}\n"
+V8_GYP = ("{'targets': [{'target_name': 'v8_zlib', 'type': 'static_library', 'sources': ["
+          "'<(V8_ROOT)/third_party/zlib/crc32.c', '<(V8_ROOT)/third_party/zlib/gzwrite.c', "
+          "'<(V8_ROOT)/third_party/zlib/inflate.c']}]}\n")
+NGHTTP2_GYP = "{'targets': [{'target_name': 'nghttp2', 'type': 'static_library', 'sources': ['lib/nghttp2_session.c']}]}\n"
+AMALGAMATION = ("/************** Begin file sqlite3.h ***************************************/\nint a;\n"
+                "/************** Begin file os.c *********************************************/\nint b(void) { return 0; }\n")
+
+
+def node_files(guarded_deps_zlib: bool) -> dict[str, str]:
+    return {
+        "deps/zlib/zlib.gyp": ZLIB_GYP, "deps/zlib/BUILD.gn": "# gn\n",
+        "deps/zlib/zlib.h": '#define ZLIB_VERSION "1.3.1"\n',
+        "deps/zlib/crc32.c": CRC_GUARDED if guarded_deps_zlib else CRC_UNGUARDED,
+        "deps/zlib/gzwrite.c": GZ_UNFIXED, "deps/zlib/inflate.c": INFLATE_FIXED,
+        "deps/v8/third_party/zlib/zlib.h": '#define ZLIB_VERSION "1.3.0.1-motley"\n',
+        "deps/v8/third_party/zlib/crc32.c": CRC_UNGUARDED, "deps/v8/third_party/zlib/gzwrite.c": GZ_FIXED,
+        "deps/v8/third_party/zlib/inflate.c": INFLATE_FIXED,
+        "tools/v8_gypfiles/v8.gyp": V8_GYP, "tools/v8_gypfiles/GN-scraper.py": "# scraper\n",
+        "deps/nghttp2/nghttp2.gyp": NGHTTP2_GYP, "deps/nghttp2/lib/nghttp2_session.c": "int s(void) { return 0; }\n",
+        "deps/sqlite/sqlite.gyp": "{'targets': [{'target_name': 'sqlite', 'sources': ['sqlite3.c']}]}\n",
+        "deps/sqlite/sqlite3.c": AMALGAMATION, "deps/sqlite/sqlite3.h": "int a;\n",
+        "deps/icu-small/source/common/ucnv_ct.cpp": "#include <x>\n" + ICU_CT,
+        "README.md": "node\n",
+    }
+
+
+def tarball(version: str, files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as archive:
+        for rel, text in sorted(files.items()):
+            data = text.encode()
+            info = tarfile.TarInfo(f"node-v{version}/{rel}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def package(records: dict[str, dict]) -> bytes:
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as archive:
+        for cve, doc in records.items():
+            archive.writestr(f"cves/{cve.split('-')[1]}/1xxx/{cve}.json", json.dumps(doc))
+        archive.writestr("cves/delta.json", "{}")
+    outer = io.BytesIO()
+    with zipfile.ZipFile(outer, "w") as archive:
+        archive.writestr("cves.zip", inner.getvalue())
+    return outer.getvalue()
+
+
+class Fixture:
+    """A capture in the collector's format, the approved releases and the pinned package swapped in."""
+
+    def __init__(self, root: Path, records=None, node=None, drop=(), patches=None, units=("nodejs22", "nodejs24"),
+                 inventory_zlib="1.3.1-abc1234"):
+        self.root = root
+        self.records = copy.deepcopy(RECORDS if records is None else records)
+        self.node = node or {"nodejs22": ("22.1.0", node_files(False)), "nodejs24": ("24.1.0", node_files(True))}
+        self.bodies: dict[str, tuple[str, bytes, dict]] = {}
+        for unit, (version, files) in self.node.items():
+            self.bodies[f"node-{version}"] = ("node-source", tarball(version, files), {"unit": unit})
+        bulk = package(self.records)
+        self.pinned = {"repo": "CVEProject/cvelistV5", "tag": TAG, "commit": PACKAGE_COMMIT, "asset": "a.zip.zip",
+                       "bytes": len(bulk), "sha256": sha(bulk)}
+        self.bodies["cvelist-tag"] = ("cvelist-tag", json.dumps(
+            {"ref": f"refs/tags/{TAG}", "object": {"sha": PACKAGE_COMMIT, "type": "commit"}}).encode(), {})
+        self.bodies["cvelist-bulk"] = ("cvelist-bulk", bulk, {})
+        patch_texts = {("github", "madler/zlib", C_INFLATE): PATCH_INFLATE, ("github", "madler/zlib", C_GZWRITE): PATCH_GZWRITE,
+                       ("googlesource", "chromium/src", C_MINIZIP): PATCH_MINIZIP,
+                       ("github", "nghttp2/nghttp2", C_NGHTTPX): PATCH_NGHTTPX, **(patches or {})}
+        for (host, repo, commit), text in patch_texts.items():
+            body = base64.b64encode(text.encode()) if host == "googlesource" else text.encode()
+            self.bodies[proof.patch_label(host, repo, commit)] = ("fix-patch", body, {})
+        self.bodies[proof.ref_label("unicode-org/icu", "release-79.1")] = ("tag-ref", json.dumps(
+            {"ref": "refs/tags/release-79.1", "object": {"sha": ICU_COMMIT, "type": "commit"}}).encode(), {})
+        self.bodies[proof.cited_label("unicode-org/icu", ICU_COMMIT, "icu4c/source/common/ucnv_ct.cpp")] = (
+            "cited-file", ICU_CT.encode(), {})
+        self.bodies[proof.ref_label("sqlite/sqlite", "version-3.54.1")] = ("tag-ref", json.dumps(
+            {"ref": "refs/tags/version-3.54.1", "object": {"sha": SQLITE_TAG_OBJECT, "type": "tag"}}).encode(), {})
+        self.bodies[proof.ref_label("sqlite/sqlite", "version-3.54.1") + "-deref"] = ("tag-object", json.dumps(
+            {"sha": SQLITE_TAG_OBJECT, "object": {"sha": SQLITE_COMMIT, "type": "commit"}}).encode(), {})
+        self.bodies[proof.cited_label("sqlite/sqlite", SQLITE_COMMIT, "ext/recover/sqlite3recover.c")] = (
+            "cited-file", SQLITE_RECOVER.encode(), {})
+        self.bodies[proof.cited_label("sqlite/sqlite", SQLITE_COMMIT, "src/shell.c.in")] = ("cited-file", SHELL_C_IN.encode(), {})
+        for label in drop:
+            self.bodies.pop(label)
+        self.units = units
+        self.inventory_zlib = inventory_zlib
+
+    def write_capture(self) -> Path:
+        cap = self.root / "capture"
+        (cap / "files").mkdir(parents=True)
+        records = []
+        for label, (kind, body, meta) in sorted(self.bodies.items()):
+            (cap / "files" / label).write_bytes(body)
+            records.append({"label": label, "kind": kind, "method": "GET", "url": f"https://example.test/{label}",
+                            "meta": meta, "started_at": "2026-12-01T00:00:00Z", "finished_at": "2026-12-01T00:00:01Z",
+                            "outcome": "ok", "status": 200, "bytes": len(body), "sha256": sha(body),
+                            "file": f"files/{label}"})
+        (cap / "coleta.json").write_text(json.dumps({"schema": 1, "records": records, "units": list(self.units)}))
+        return cap
+
+    def release(self, unit):
+        version, files = self.node[unit]
+        body = self.bodies.get(f"node-{version}", (None, tarball(version, files), None))[1]
+        return version, sha(body), {"zlib": self.inventory_zlib, "icu": "78.3", "nghttp2": "1.69.0", "sqlite": "3.54.1"}
+
+
+class SourceProofCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.saved = (proof.CVELIST, proof.unit_release)
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        proof.CVELIST, proof.unit_release = self.saved
+
+    def run_fixture(self, fixture: Fixture, name="fontes"):
+        proof.CVELIST = fixture.pinned
+        proof.unit_release = fixture.release
+        cap = fixture.write_capture()
+        out = self.tmp / name
+        proof.recortar(cap, out)
+        return cap, out, proof.decidir(proof.Sources(out))
+
+    @staticmethod
+    def advisory(proposal, unit, cve):
+        entry = proposal["units"][unit]
+        return next(a for a in entry["zlib"]["advisories"] + entry["findings"] if a["cve"] == cve)
+
+
+class DecisionTests(SourceProofCase):
+    def test_the_synthetic_sources_decide_each_proof(self):
+        _, _, proposal = self.run_fixture(Fixture(self.tmp))
+        self.assertEqual(proposal["approval"], "none")
+        for unit in ("nodejs22", "nodejs24"):
+            entry = proposal["units"][unit]
+            self.assertEqual(entry["zlib"]["state"], "AFFECTED")
+            self.assertEqual(entry["v8"]["state"], "INCONCLUSIVE")
+            decided = {a["cve"]: a["decision"] for a in entry["zlib"]["advisories"]}
+            self.assertEqual(decided, {"CVE-2026-27171": "AFFECTED", "CVE-2026-90001": "NOT_AFFECTED",
+                                       "CVE-2026-90002": "AFFECTED", "CVE-2026-90003": "NOT_AFFECTED",
+                                       "CVE-2026-90004": "UNDETERMINED", "CVE-2026-90005": "EXCLUDED"})
+            self.assertEqual({f["component"]: f["decision"] for f in entry["findings"]},
+                             {"icu": "AFFECTED", "nghttp2": "NOT_AFFECTED", "sqlite": "NOT_AFFECTED"})
+        guard = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs24", "CVE-2026-27171")["copies"]}
+        self.assertEqual(guard, {"deps/zlib": "FIXED", "deps/v8/third_party/zlib": "UNFIXED"})
+        guard22 = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-27171")["copies"]}
+        self.assertEqual(guard22, {"deps/zlib": "UNFIXED", "deps/v8/third_party/zlib": "UNFIXED"})
+        gz = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90002")["copies"]}
+        self.assertEqual(gz, {"deps/zlib": "UNFIXED", "deps/v8/third_party/zlib": "FIXED"})
+        sqlite = self.advisory(proposal, "nodejs22", "CVE-2026-119586")["copies"][0]
+        self.assertEqual([c["state"] for c in sqlite["cited"]], ["ABSENT", "ABSENT"])
+        self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-137326")["copies"][0]["state"], "PRESENT")
+        self.assertEqual([c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-58055")["copies"]], ["ABSENT"])
+        self.assertEqual([c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90003")["copies"]],
+                         ["ABSENT", "ABSENT"])
+
+    def test_the_zlib_set_is_derived_by_the_rule(self):
+        cap, out, _ = self.run_fixture(Fixture(self.tmp))
+        index = json.loads((out / "INDEX.json").read_bytes())
+        self.assertEqual(index["cvelist"]["by_component"]["zlib"],
+                         ["CVE-2026-27171", "CVE-2026-90001", "CVE-2026-90002", "CVE-2026-90003", "CVE-2026-90004",
+                          "CVE-2026-90005"])
+        self.assertTrue(proof.is_zlib_advisory(record("X", vendor="Mark Adler", product="zlib")))
+        self.assertFalse(proof.is_zlib_advisory(record("X", vendor="PMQS", product="Compress::Raw::Zlib",
+                                                       refs=(f"{GH}/madler/zlib",))))
+
+    def test_a_post_fix_side_inside_a_preprocessor_conditional_is_not_fixed(self):
+        files = node_files(False)
+        files["deps/zlib/inflate.c"] = "#ifdef STRICT\n" + INFLATE_FIXED + "#endif\n"
+        fixture = Fixture(self.tmp, node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",))
+        _, _, proposal = self.run_fixture(fixture)
+        copies = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90001")["copies"]}
+        self.assertEqual(copies["deps/zlib"], "UNDETERMINED")
+        self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-90001")["decision"], "UNDETERMINED")
+
+    def test_a_hunk_with_both_sides_present_is_undetermined(self):
+        files = node_files(False)
+        files["deps/zlib/gzwrite.c"] = GZ_UNFIXED + GZ_FIXED.replace("put", "put2")
+        fixture = Fixture(self.tmp, node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",))
+        _, _, proposal = self.run_fixture(fixture)
+        copies = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90002")["copies"]}
+        self.assertEqual(copies["deps/zlib"], "UNFIXED")  # the post-fix side differs by the function name
+        files["deps/zlib/gzwrite.c"] = GZ_UNFIXED + GZ_FIXED
+        fixture = Fixture(self.tmp / "b", node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",))
+        (self.tmp / "b").mkdir()
+        _, _, proposal = self.run_fixture(fixture, "fontes-b")
+        copies = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90002")["copies"]}
+        self.assertEqual(copies["deps/zlib"], "UNDETERMINED")
+
+    def test_a_missing_patch_never_gives_not_affected(self):
+        fixture = Fixture(self.tmp, drop=(proof.patch_label("github", "nghttp2/nghttp2", C_NGHTTPX),))
+        _, out, proposal = self.run_fixture(fixture)
+        self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-58055")["decision"], "UNDETERMINED")
+        self.assertIn(proof.patch_label("github", "nghttp2/nghttp2", C_NGHTTPX),
+                      json.loads((out / "INDEX.json").read_bytes())["missing"])
+
+    def test_a_missing_cited_file_or_tag_never_gives_not_affected(self):
+        for label in (proof.ref_label("sqlite/sqlite", "version-3.54.1") + "-deref",
+                      proof.cited_label("sqlite/sqlite", SQLITE_COMMIT, "src/shell.c.in")):
+            with self.subTest(label=label):
+                root = self.tmp / label
+                root.mkdir()
+                _, _, proposal = self.run_fixture(Fixture(root, drop=(label,)), label + "-fontes")
+                self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-119586")["decision"], "UNDETERMINED")
+
+    def test_cited_code_present_in_the_amalgamation_is_not_absent(self):
+        files = node_files(False)
+        files["deps/sqlite/sqlite3.c"] = AMALGAMATION + "static void emit(const char *z) {\n    output_line(z, verbatim);\n}\n"
+        _, _, proposal = self.run_fixture(Fixture(self.tmp, node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",)))
+        finding = self.advisory(proposal, "nodejs22", "CVE-2026-119586")
+        self.assertEqual(finding["decision"], "UNDETERMINED")
+        self.assertIn("in the amalgamation", finding["copies"][0]["cited"][0]["basis"])
+
+    def test_a_file_the_amalgamation_concatenates_is_read_inside_it(self):
+        files = node_files(False)
+        files["deps/sqlite/sqlite3.c"] = (AMALGAMATION + "/************** Begin file sqlite3recover.c "
+                                          "***********************************/\n" + SQLITE_RECOVER)
+        _, _, proposal = self.run_fixture(Fixture(self.tmp, node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",)))
+        finding = self.advisory(proposal, "nodejs22", "CVE-2026-119586")
+        self.assertEqual(finding["decision"], "AFFECTED")
+        self.assertEqual(finding["copies"][0]["cited"][0]["state"], "PRESENT")
+
+    def test_a_file_in_the_copy_but_in_no_build_list_is_absent_only_when_the_list_is_read(self):
+        files = node_files(False)
+        files["deps/nghttp2/src/shrpx_downstream.cc"] = "void forward() {\n  keep_alive();\n}\n"
+        _, _, proposal = self.run_fixture(Fixture(self.tmp, node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",)))
+        row = self.advisory(proposal, "nodejs22", "CVE-2026-58055")["copies"][0]["patches"][0]["files"][0]
+        self.assertEqual((row["state"], row["basis"]), ("ABSENT", "src/shrpx_downstream.cc is in no source list of deps/nghttp2/nghttp2.gyp"))
+        files["deps/nghttp2/nghttp2.gyp"] = "{'targets': [{'target_name': 'nghttp2', 'sources': ['<!@(ls lib)']}]}\n"
+        (self.tmp / "b").mkdir()
+        _, _, proposal = self.run_fixture(Fixture(self.tmp / "b", node={"nodejs22": ("22.1.0", files)}, units=("nodejs22",)), "b-fontes")
+        self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-58055")["decision"], "UNDETERMINED")
+
+    def test_the_linked_zlib_copy_must_be_the_one_the_binary_reports(self):
+        _, _, proposal = self.run_fixture(Fixture(self.tmp, inventory_zlib="1.2.13"))
+        copies = {c["copy"]: c for c in self.advisory(proposal, "nodejs22", "CVE-2026-90001")["copies"]}
+        self.assertEqual(copies["deps/zlib"]["state"], "UNDETERMINED")
+        self.assertEqual(copies["deps/zlib"]["proof"], "binding")
+
+
+class SourceTests(SourceProofCase):
+    def test_a_package_other_than_the_pinned_one_makes_everything_undecided(self):
+        fixture = Fixture(self.tmp)
+        cap = fixture.write_capture()
+        proof.unit_release = fixture.release
+        for change in ({"sha256": "0" * 64}, {"bytes": 1}, {"commit": "b" * 40}):
+            with self.subTest(change=change):
+                proof.CVELIST = {**fixture.pinned, **change}
+                out = self.tmp / f"fontes-{sorted(change)[0]}"
+                proof.recortar(cap, out)
+                proposal = proof.decidir(proof.Sources(out))
+                for entry in proposal["units"].values():
+                    self.assertEqual(entry["zlib"]["state"], "INCONCLUSIVE")
+                    self.assertEqual({f["decision"] for f in entry["findings"]}, {"UNDETERMINED"})
+
+    def test_a_node_source_that_is_not_the_approved_one_is_not_read(self):
+        fixture = Fixture(self.tmp)
+        proof.CVELIST = fixture.pinned
+        proof.unit_release = lambda unit: (fixture.release(unit)[0], "0" * 64, fixture.release(unit)[2])
+        cap = fixture.write_capture()
+        proof.recortar(cap, self.tmp / "fontes")
+        proposal = proof.decidir(proof.Sources(self.tmp / "fontes"))
+        self.assertEqual(proposal["units"]["nodejs22"]["zlib"]["state"], "INCONCLUSIVE")
+        self.assertIn("approved SHASUMS256.txt", proposal["units"]["nodejs22"]["zlib"]["basis"])
+
+    def test_verificar_reproduces_and_sees_a_change(self):
+        cap, out, _ = self.run_fixture(Fixture(self.tmp))
+        self.assertEqual(proof.verificar(out, cap), [])
+        index = json.loads((out / "INDEX.json").read_bytes())
+        (out / "INDEX.json").write_bytes(proof.dump({**index, "missing": {"x": "y"}}))
+        with self.assertRaisesRegex(proof.ProofError, "differs from MANIFEST"):
+            proof.verificar(out, cap)
+
+    def test_a_body_that_differs_from_the_capture_record_is_refused(self):
+        fixture = Fixture(self.tmp)
+        proof.CVELIST, proof.unit_release = fixture.pinned, fixture.release
+        cap = fixture.write_capture()
+        (cap / "files" / proof.patch_label("github", "madler/zlib", C_INFLATE)).write_bytes(b"other")
+        with self.assertRaisesRegex(proof.ProofError, "body differs from coleta.json"):
+            proof.recortar(cap, self.tmp / "fontes")
+
+    def test_the_cli_prints_one_result_line(self):
+        cap, out, _ = self.run_fixture(Fixture(self.tmp))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(proof.main(["decidir", str(out)]), 0)
+        self.assertRegex(buf.getvalue(), r"\ARESULT nodejs22=zlib:AFFECTED,icu:CVE-2026-137326:AFFECTED,"
+                                         r"nghttp2:CVE-2026-58055:NOT_AFFECTED,sqlite:CVE-2026-119586:NOT_AFFECTED .* approval=none\n\Z")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(proof.main(["verificar", str(out), str(cap)]), 0)
+        self.assertEqual(buf.getvalue(), "RESULT PASS reproduced\n")
+
+    def test_a_local_copy_of_the_package_needs_the_pinned_digest(self):
+        class Clock:
+            @staticmethod
+            def utc_now():
+                return None
+
+            @staticmethod
+            def iso(_):
+                return "2026-12-01T00:00:00Z"
+
+        local = self.tmp / "bulk"
+        local.write_bytes(b"not the package")
+        with self.assertRaisesRegex(proof.ProofError, "not the pinned one"):
+            proof._declare_package(Clock, local, self.tmp / "target")
+        self.assertFalse((self.tmp / "target").exists())
+        proof.CVELIST = {**proof.CVELIST, "sha256": sha(b"not the package"), "bytes": len(b"not the package")}
+        doc = proof._declare_package(Clock, local, self.tmp / "target")
+        self.assertEqual((doc["outcome"], (self.tmp / "target").read_bytes()), ("declared", b"not the package"))
+
+
+class ParserTests(unittest.TestCase):
+    def test_hunks_are_read_by_their_line_counts(self):
+        text = ("--- a/x.c\n+++ b/x.c\n@@ -1,3 +1,3 @@\n a;\n--- removed line that looks like a header\n"
+                "+++ added line that looks like a header\n b;\n")
+        self.assertEqual(proof.patch_files(text), {"x.c": [("a;\n-- removed line that looks like a header\nb;",
+                                                            "a;\n++ added line that looks like a header\nb;")]})
+        with self.assertRaisesRegex(proof.ProofError, "ends inside a hunk"):
+            proof.patch_files("--- a/x.c\n+++ b/x.c\n@@ -1,3 +1,3 @@\n a;\n")
+
+    def test_references_keep_only_the_component_repositories_and_c_files(self):
+        doc = record("X", refs=(f"{GH}/madler/zlib/commit/{'c' * 40}", f"{GH}/other/zlib/commit/{'d' * 40}",
+                                f"{GH}/madler/zlib/blob/v1/README#L1-L2", f"{GH}/madler/zlib/blob/v1/gzread.c#L5",
+                                f"{GH}/sqlite/sqlite/blob/t/src/shell.c.in#L1-L3"))
+        self.assertEqual(proof.references("zlib", doc), {"commits": [["github", "madler/zlib", "c" * 40]],
+                                                          "cited": [["madler/zlib", "v1", "gzread.c", 5, 5]]})
+        self.assertEqual(proof.references("sqlite", doc)["cited"], [["sqlite/sqlite", "t", "src/shell.c.in", 1, 3]])
+
+
+if __name__ == "__main__":
+    unittest.main()
