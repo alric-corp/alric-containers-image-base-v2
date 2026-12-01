@@ -152,7 +152,9 @@ def dispatch_problems(job):
     expected = ('Check dispatch authority', 'Check out evaluated source', 'Set up Python',
                 'Install the evaluated catalog', 'Verify the decision and prepare the handoff',
                 'Record the dispatch intent', 'Dispatch through the cycle runner', 'Record the dispatched cycle',
-                'Verify repetition of the manual proof', 'Publish pin update requests')
+                'Verify repetition of the manual proof', 'Publish pin update requests', 'Advance the PIN history checkpoint',
+                'Upload the PIN history checkpoint', 'Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}',
+                'Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}')
     if tuple(step.get('name') for step in steps) != expected:
         return out + ['closed governed dispatch step order']
     if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
@@ -165,7 +167,7 @@ def dispatch_problems(job):
         if 'continue-on-error' in step or '${{' in step.get('run', ''):
             out.append('dispatch cannot suppress failures or interpolate expressions into shell')
     for index, step in enumerate(steps):
-        if 'if' in step and index not in (5, 6, 7, 8, 9):
+        if 'if' in step and index < 5:
             out.append('required dispatch guard can be skipped')
     if 'secrets.' in json.dumps(job) or 'toJSON(vars)' in json.dumps(job):
         out.append('unexpected credential in dispatch')
@@ -175,6 +177,36 @@ def dispatch_problems(job):
 
 
 class CycleScheduleWorkflowContractTests(unittest.TestCase):
+    def test_pin_dispatch_uses_the_two_uploaded_zip_identities_only_on_the_authorized_cron(self):
+        dispatch = load(TEXT)['jobs']['dispatch']
+        publish, advance, upload, send, stopped = dispatch['steps'][-5:]
+        self.assertEqual(publish['id'], 'pin_record')
+        self.assertEqual(send['id'], 'pin_send')
+        self.assertEqual(stopped['if'], "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''")
+        self.assertEqual(publish['with']['name'], 'cycle-schedule-pin-requests-r${{ github.run_id }}-a${{ github.run_attempt }}')
+        authorized_cron = "!cancelled() && github.event_name == 'schedule' && github.run_attempt == '1' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true'"
+        self.assertEqual(advance['if'], authorized_cron + " && steps.catalog.outcome == 'success'")
+        self.assertIn('checkpoint-pin-history', advance['run'])
+        self.assertEqual(upload['if'], "!cancelled() && steps.pin_history.outcome == 'success' && steps.pin_history.outputs.history_written == 'true'")
+        self.assertEqual(upload['id'], 'pin_history_record')
+        self.assertEqual(upload['with'], {'name': 'cycle-schedule-pin-history-v1', 'path': '${{ runner.temp }}/cycle-handoff/pin-history.json',
+                                          'if-no-files-found': 'error', 'retention-days': 90})
+        self.assertEqual(send['if'], authorized_cron + " && steps.pin_record.outcome == 'success'")
+        self.assertEqual(send['env'], {'GITHUB_TOKEN': '${{ github.token }}', 'PIN_KEYS': '${{ steps.prepare.outputs.pin_keys }}',
+                                       'PIN_ID': '${{ steps.pin_record.outputs.artifact-id }}',
+                                       'PIN_SHA256': '${{ steps.pin_record.outputs.artifact-digest }}',
+                                       'PIN_HISTORY_ID': '${{ steps.pin_history_record.outputs.artifact-id }}',
+                                       'PIN_HISTORY_SHA256': '${{ steps.pin_history_record.outputs.artifact-digest }}',
+                                       'PIN_HISTORY_READS': '${{ steps.pin_history.outputs.history_reads }}'})
+        self.assertEqual(dispatch['env']['DECISION_ID'], '${{ needs.evaluate.outputs.decision_artifact_id }}')
+        self.assertEqual(dispatch['env']['DECISION_SHA256'], '${{ needs.evaluate.outputs.decision_artifact_sha256 }}')
+        self.assertIn('pipeline/scripts/cycle_runner.py dispatch-pin-requests', send['run'])
+        for pair in ('--decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT"',
+                     '--artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256"',
+                     '--request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"',
+                     '--history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256"'):
+            self.assertIn(pair, send['run'])
+
     def test_the_evaluation_exposes_the_uploaded_decision_identity(self):
         job = load(TEXT)['jobs']['evaluate']
         upload = job['steps'][-1]
@@ -209,7 +241,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_intent_precedes_post_and_child_receipt_follows_post(self):
         steps = load(TEXT)['jobs']['dispatch']['steps']
-        prepare, intent, send, receipt, repeat, pins = steps[-6:]
+        prepare, intent, send, receipt, repeat, pins = steps[4:10]
         self.assertIn('--prepare-intent "$RUNNER_TEMP/cycle-handoff/intent.json"', prepare['run'])
         self.assertEqual(intent['id'], 'intent')
         self.assertEqual(send['env']['INTENT_ID'], '${{ steps.intent.outputs.artifact-id }}')
