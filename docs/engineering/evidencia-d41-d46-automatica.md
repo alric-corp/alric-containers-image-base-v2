@@ -114,9 +114,31 @@ O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
 - **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
 - **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
-- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte. Com `--originais`, também contra a captura preservada, verificando de novo a assinatura.
+- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte.
+  - **Com `--originais`,** o recorte inteiro é derivado de novo da captura preservada, pela mesma derivação do `recortar`: a assinatura dos APKINDEX conferida de novo e cada seleção refeita (as correções da closure, os avisos do Node, os registros, as cópias e o `ORIGENS.json`). A comparação é arquivo a arquivo e também do inventário. Só o `EXCECOES.json` declarado fica fora, com a política própria. Sem `--originais`, a autenticidade das fontes não é provada: um par fontes e evidência forjado e coerente sai `reproduced`.
+  - **Com `--json`,** para o verificador da #218, sai uma única linha JSON de chaves ordenadas: `algorithm`, `code`, `differences`, `evidence_sha256`, `regressions`, `result`, `sources_manifest_sha256`, `unfixed_known_cves`, `unit` e `version`.
+  - O código de saída é 0 só com `result` `PASS` e `code` `reproduced`, isto é, quando a evidência é exatamente o recálculo das fontes.
+  - **`reproduced` não quer dizer "sem regressão".** As listas `regressions` (as decisões `REGRESSION`) e `unfixed_known_cves` vêm junto, e a regressão continua sendo HOLD pelo contrato D46 do gerador.
+  - Os outros códigos são `differs`, `evidence-missing`, `sources-missing`, `sources` e `internal`. O `sources` cobre a fonte adulterada, o `MANIFEST` ausente ou divergente, o `ORIGENS`, o recorte que não é o da captura e os dados de release recusados.
 - **`decisoes`:** a decisão de cada correção, com a base.
 - **`frescor`:** compara a evidência com uma captura mais nova (entradas assinadas do APKINDEX e correções do secdb). Qualquer diferença dá `RESULT STALE`.
+
+**Código e chave vêm do checkout da ferramenta (`TRUST_ROOT`), nunca do `REPO_ROOT`.**
+- O `REPO_ROOT` pode ser uma candidata lida como dado: o `PINS` e o `coverage/assessment.json` dela.
+- **A leitura da candidata é confinada à raiz** pelo `pipeline/recipe_generator/resolver` do checkout confiável (`candidate_directory` e `read_candidate`).
+  - Nenhum componente pode ser link simbólico, e o arquivo final é aberto sem seguir link.
+  - A release precisa ser um dos diretórios reais `v<x.y.z>` canônicos da linha da unidade. Uma versão vinda do `ORIGENS.json` que não esteja na enumeração é recusada antes de qualquer leitura.
+  - O mesmo vale para `SOURCES_DIR` e `EVIDENCE` dentro do `REPO_ROOT`. O caminho é percorrido componente a componente, como foi escrito, e o confinamento começa no primeiro diretório que é a raiz ou fica dentro dela. A raiz é reconhecida pela identidade (dispositivo e inode), não pelo nome: um link, um bind mount ou uma grafia de outra caixa são a mesma raiz.
+    - dali em diante, cada componente é conferido literalmente, antes de qualquer normalização;
+    - um `..` é recusado;
+    - o último componente nunca é resolvido;
+    - o leitor abre exatamente o caminho que o resolver conferiu, nunca a grafia recebida.
+  - Um caminho que não entra no `REPO_ROOT` é escolha do chamador.
+  - A evidência é aberta sem seguir link e sem bloquear. FIFO, socket ou dispositivo dão recusa com o código `sources` nos dois modos, sem travar o recibo.
+  - A evidência nunca é lida através de link.
+- O coletor e o leitor de APKINDEX (`tools/wolfi_monitor`) e a chave fixada do Wolfi (`pipeline/melange/keys/`) são sempre os do checkout protegido em que a ferramenta roda.
+- Um módulo carregado de fora desse checkout é recusado.
+- Uma candidata que traga o próprio `tools/wolfi_monitor` e a própria chave não muda nada: o código dela não roda, e a chave dela não é lida (teste `TrustedCheckoutTests`).
 
 As regras de decisão estão em `evidencia-d46-nodejs24.md`, §3. Desconhecido, ambíguo ou divergente nunca vale como corrigido: vai para `unfixed_known_cves` e vira HOLD. Para outra unidade da família, só muda a política (`UNITS`, regras de fonte), por PR revisado. A versão nunca muda no código.
 
@@ -146,6 +168,10 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
 ### 2.5 O que falta, cada parte com reserva própria
 
 1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
-2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2).
+2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2). Do lado D46, o `verificar --json` e a separação entre código e chave confiáveis e dados da candidata (§2.2) são a interface que o verificador consome. O encadeamento proposto, todo a partir do checkout protegido e com a candidata como dado, é:
+   1. o produtor (`release_evidence.py verificar --escopo release --json`) exige `reproduced`;
+   2. a D46 (`d46_non_regression.py verificar --json`) exige `reproduced`;
+   3. o `evidence_sha256` precisa ser o `non_regression_sha256` que o gerador registra;
+   4. o gerador decide o HOLD D46 pelas `unfixed_known_cves`.
 3. **Prova de fechamento da D41 e gate da nodejs24** (sessão 6, D41 (3)).
 4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.

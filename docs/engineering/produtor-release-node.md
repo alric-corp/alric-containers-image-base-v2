@@ -102,7 +102,7 @@ Todas são determinísticas para uma captura e um commit de confiança.
 - **No job `verify` da #218, condição da Claude A:**
   - o `adquirir` e o `montar` rodam do checkout protegido; os registros nunca vêm da candidata;
   - o `verificar --escopo release --json`, com a raiz do checkout candidato como `PRODUZIDO`, confere os três arquivos da candidata.
-- **`coverage_evidence`:** a classe é desenho conjunto com a Claude A, na #218. O produtor entrega os arquivos de release; a evidência D46 segue no `d46_non_regression.py`.
+- **`coverage_evidence`:** a classe é desenho conjunto com a Claude A, na #218. O produtor entrega os arquivos de release; a evidência D46 segue no `d46_non_regression.py`, cujo `verificar --json` roda do checkout protegido com a candidata só como dado. O encadeamento está em `evidencia-d41-d46-automatica.md` §2.5, item 2.
 
 ## 7. Controles com as releases fixadas (30/11/2026)
 
