@@ -20,6 +20,14 @@ from test_mechanical_update_open import CTX, FakeApi  # noqa: E402
 KEY = 'b' * 64
 
 
+def real_verdict(unit='nodejs22', version='22.1.1', **changes):
+    """The line ``release_evidence._verificar_json`` writes: sorted keys, compact, ~310 characters (more than the 300 a detail is cut to)."""
+    doc = {'code': 'reproduced', 'differences': [], 'pins_sha256': 'c' * 64, 'producao_sha256': 'd' * 64,
+           'producer': {'name': 'release_evidence', 'version': '1'}, 'result': 'PASS', 'unit': unit, 'version': version}
+    doc.update(changes)
+    return doc
+
+
 def plan(unit='nodejs22', version='22.1.1'):
     return {'unit': unit, 'key': KEY, 'version': version, 'pinned': f'{unit[-2:]}.1.0', 'request_sha': 'a' * 40}
 
@@ -34,7 +42,7 @@ class Chain:
 
     def __init__(self, unit='nodejs22', version='22.1.1', recorded=True, verdict=None, generator=None, fail=None, verify_rc=None):
         self.unit, self.version, self.recorded = unit, version, recorded
-        self.verdict = verdict or {'result': 'PASS', 'code': 'reproduced'}
+        self.verdict = verdict or real_verdict(unit, version)
         self.verify_rc = verify_rc
         self.generator, self.fail = generator, fail or {}
         self.calls = []
@@ -70,7 +78,7 @@ class Chain:
             return Proc(b'RESULT PASS assembly')
         if name == 'verificar':
             rc = self.verify_rc if self.verify_rc is not None else (0 if self.verdict.get('result') == 'PASS' else 1)
-            return Proc(json.dumps(self.verdict).encode() + b'\n', b'', rc)
+            return Proc(json.dumps(self.verdict, sort_keys=True, separators=(',', ':')).encode() + b'\n', b'', rc)
         if name == 'gerador':
             if self.generator is not None:
                 return self.generator
@@ -113,6 +121,21 @@ class ProduceTests(unittest.TestCase):
                 api = FakeApi(unit)
                 out = opener.execute_open(package, POLICY, api, expected_package_sha256=digest, run_context={**CTX, 'trusted_sha': TRUST})
                 self.assertEqual(out['result'], 'OPENED', out)
+
+    def test_the_real_verdict_line_is_longer_than_a_detail_and_is_read_whole(self):
+        line = json.dumps(real_verdict(), sort_keys=True, separators=(',', ':'))
+        self.assertGreater(len(line), 150)
+        long_line = json.dumps(real_verdict(differences=['x' * 400]), sort_keys=True, separators=(',', ':'))
+        self.assertGreater(len(long_line), produce_mod.last_line(long_line.encode()).__len__())  # the cut is for details only
+        self.assertEqual(json.loads(produce_mod.whole_line(long_line.encode() + b'\n')), json.loads(long_line))
+        chain = Chain('nodejs22', '22.1.1', verdict=real_verdict(differences=[]))
+        package, digest, extra = self.run_chain(chain)
+        self.assertIn('verificar', extra['steps'])
+        with self.assertRaises(elig.Hold) as caught:
+            produce_mod.whole_line(b'x' * (produce_mod.VERDICT_CEILING + 1))
+        self.assertEqual(caught.exception.code, 'EVIDENCE_NOT_READABLE')
+        with self.assertRaises(elig.Hold):
+            produce_mod.whole_line(b'')
 
     def test_the_generator_runs_on_the_candidate_copy_with_the_records_and_the_active_route_only_when_the_policy_says(self):
         chain = Chain('nodejs22', '22.1.1')
@@ -215,11 +238,43 @@ class ProduceTests(unittest.TestCase):
                                 base_sha=TRUST, runner=with_other_folder)
         self.assertEqual(caught.exception.code, 'PACKAGE_NOT_THE_REQUEST')
 
-    def test_a_candidate_that_already_has_the_release_folder_is_refused(self):
+    def test_a_release_already_present_with_other_bytes_is_refused(self):
         folder = self.trusted / 'pipeline/release/nodejs22/v22.1.1'
         folder.mkdir(parents=True)
         (folder / 'PINS').write_text('x')
-        self.held(Chain(), 'CANDIDATE_ALREADY_HAS_THE_RELEASE')
+        self.held(Chain(), 'RELEASE_PRESENT_AND_DIFFERENT')
+
+    def test_a_release_already_present_with_the_same_bytes_goes_on_to_the_package_and_the_opener_answers_noop(self):
+        chain = Chain('nodejs22', '22.1.1')
+        pins = next(a for a in chain.contract()['artifacts'] if a['kind'] == 'release_pins')['content']
+        folder = self.trusted / 'pipeline/release/nodejs22/v22.1.1'
+        folder.mkdir(parents=True)
+        (folder / 'PINS').write_text(pins)
+        (folder / 'SHASUMS256.txt').write_bytes(b'manifest')
+        (folder / 'SHASUMS256.txt.sig').write_bytes(b'\x89signature\x00')
+        package, digest, extra = self.run_chain(chain)
+        self.assertEqual(extra['steps'], ['adquirir', 'montar', 'verificar', 'gerador', 'pacote'])
+        api = FakeApi('nodejs22', current='22.1.1')  # the recipe of the base already pins the version
+        out = opener.execute_open(package, POLICY, api, expected_package_sha256=digest, run_context={**CTX, 'trusted_sha': TRUST})
+        self.assertEqual((out['result'], out['reasons']), ('NOOP', []), out)
+        self.assertFalse([c for c in api.calls if c[0] in ('blob', 'tree', 'commit', 'create_ref', 'create_pull')])
+
+    def test_a_release_with_an_extra_file_or_a_link_is_not_equal(self):
+        chain = Chain('nodejs22', '22.1.1')
+        pins = next(a for a in chain.contract()['artifacts'] if a['kind'] == 'release_pins')['content']
+        folder = self.trusted / 'pipeline/release/nodejs22/v22.1.1'
+        folder.mkdir(parents=True)
+        (folder / 'PINS').write_text(pins)
+        (folder / 'SHASUMS256.txt').write_bytes(b'manifest')
+        (folder / 'SHASUMS256.txt.sig').write_bytes(b'\x89signature\x00')
+        (folder / 'EXTRA').write_text('x')
+        self.held(chain, 'RELEASE_PRESENT_AND_DIFFERENT')
+        import shutil
+        shutil.rmtree(self.root / 'work')
+        (folder / 'EXTRA').unlink()
+        (folder / 'PINS').unlink()
+        (folder / 'PINS').symlink_to(self.trusted / 'README')
+        self.held(chain, 'RELEASE_PRESENT_AND_DIFFERENT')
 
     def test_a_work_dir_that_is_not_empty_is_refused(self):
         (self.root / 'work' / 'out').mkdir(parents=True)

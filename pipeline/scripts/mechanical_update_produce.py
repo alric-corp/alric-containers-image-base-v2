@@ -33,6 +33,7 @@ import mechanical_update_package as package_mod
 from mechanical_update_eligibility import Hold, load_policy, route_active, sha256
 
 STEP_TIMEOUT = 20 * 60
+VERDICT_CEILING = 256 * 1024  # the closed line of ``verificar --json`` is ~310 characters; the ceiling is only a bound
 EVIDENCE = 'pipeline/recipe_generator/release_evidence.py'
 PASSTHROUGH = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy')
 
@@ -58,6 +59,30 @@ def run_step(argv, *, cwd, env, runner=subprocess.run):
 def last_line(data):
     lines = [line for line in (data or b'').decode('utf-8', 'replace').splitlines() if line.strip()]
     return lines[-1][:300] if lines else ''
+
+
+def whole_line(data, ceiling=VERDICT_CEILING):
+    """The last non-empty line, whole: a JSON line is parsed from all of it, never from a cut of it (only ``detail`` texts are cut)."""
+    lines = [line for line in (data or b'').decode('utf-8', 'replace').splitlines() if line.strip()]
+    if not lines or len(lines[-1]) > ceiling:
+        raise Hold('EVIDENCE_NOT_READABLE', 'a saída de verificar está vazia ou passa do teto')
+    return lines[-1]
+
+
+def same_tree(left, right):
+    """True when two folders hold the same regular files with the same bytes (a link anywhere is not equal)."""
+    def files(root):
+        found = {}
+        for path in sorted(Path(root).rglob('*')):
+            if path.is_symlink():
+                return None
+            if path.is_file():
+                found[path.relative_to(root).as_posix()] = path.read_bytes()
+            elif not path.is_dir():
+                return None
+        return found
+    a, b = files(left), files(right)
+    return a is not None and a == b
 
 
 def evidence_step(name, argv, *, trusted, env, runner):
@@ -95,14 +120,18 @@ def produce(*, trusted_dir, work_dir, plan, policy_raw, base_sha, git_dir=None, 
         raise Hold('PRODUCED_FOLDER_NOT_THE_RELEASE', f'v{version}')
     shutil.copytree(trusted, candidate, ignore=shutil.ignore_patterns('.git'), symlinks=True)
     target = candidate / release_dir
-    if target.exists():
-        raise Hold('CANDIDATE_ALREADY_HAS_THE_RELEASE', release_dir)
-    shutil.copytree(produced_version, target, symlinks=True)
+    if target.exists() or target.is_symlink():
+        # The release is already in the protected base. With the very bytes the signed upstream just produced it is the authenticated
+        # equality (the opener ends in NOOP, with a receipt); with other bytes it is a conflicting release and it stays refused.
+        if target.is_symlink() or not same_tree(produced_version, target):
+            raise Hold('RELEASE_PRESENT_AND_DIFFERENT', release_dir)
+    else:
+        shutil.copytree(produced_version, target, symlinks=True)
 
     proc = run_step(py + ['verificar', str(capture), str(candidate), '--escopo', 'release', '--json'] + common, cwd=trusted, env=env, runner=runner)
     steps.append('verificar')
     try:
-        verdict = json.loads(last_line(proc.stdout))
+        verdict = json.loads(whole_line(proc.stdout))
     except ValueError as exc:
         raise Hold('EVIDENCE_NOT_READABLE', 'a saída de verificar não é uma linha JSON') from exc
     if proc.returncode != 0 or not isinstance(verdict, dict) or verdict.get('result') != 'PASS' or verdict.get('code') != 'reproduced':
