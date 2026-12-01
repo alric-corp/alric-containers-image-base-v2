@@ -532,10 +532,14 @@ class RealRunsTests(unittest.TestCase):
         record.update(stages=[], decisions=[], finops={'preflights': [], 'measurement': None},
                       hold={'code': 'GOVERNED_ADMISSION_REFUSED', 'stage': 'schedule', 'cause': 'GOVERNED_PREFLIGHT_FOUNDATION',
                             'detail': 'governed admission refused before the first effect', 'decision': token, 'dispatches': 0})
-        def result(data, current):
+        def result(data, current, attempt=1):
             sim = Sim()
             row = sim.add_run(run, unit, HEAD, data, conclusion='failure', created=NOW - 30)
             row['display_title'] += ' decision ' + token
+            if attempt != 1:
+                row['run_attempt'] = attempt
+                sim.artifacts[run] = sim.artifact_rows(run)
+                sim.artifacts[run][0]['name'] = schedule.runner.RECORD_ARTIFACT.format(run=run, attempt=attempt)
             ev = evaluation(sim, (unit,), now=current)
             ev.catalog = list(CATALOG)
             observed = ev.cycle_rows()[0]
@@ -552,6 +556,34 @@ class RealRunsTests(unittest.TestCase):
                 expected = ('REFUSAL', 'COMPLETE') if acknowledged else ('HOLD', 'OPEN_HOLD')
                 self.assertEqual(result(waiting, NOW)[:2], expected)
                 self.assertEqual(confirm.call_args.kwargs, {'token': token, 'sha': HEAD, 'unit': unit, 'child': run, 'attempt': 1})
+        # The failed child of 46541783924/a1 recorded no destination telemetry. Its
+        # immutable parent evidence may authenticate a pre-effect refusal after the fact.
+        destination = copy.deepcopy(record)
+        destination['finops']['alert'] = None
+        destination['hold']['cause'] = 'SCHEDULE_DESTINATION_NOT_FREE'
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent') as proof:
+            self.assertEqual(result(destination, NOW)[:2], ('REFUSAL', 'COMPLETE'))
+            self.assertEqual(proof.call_args.args[2:], (token, HEAD, [unit], run, 1))
+            self.assertEqual(proof.call_args.kwargs, {'conclusion': 'failure'})
+            proof.side_effect = runner.Hold('SCHEDULE_ARTIFACT_ABSENT', 'no parent receipt')
+            self.assertEqual(result(destination, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
+
+            proof.reset_mock(side_effect=True)
+            for name, change in (
+                    ('admitted', lambda r: r.update(schedule_decision={'key': token.split('.')[-1]})),
+                    ('dispatch', lambda r: r['hold'].update(dispatches=1)),
+                    ('stage', lambda r: r['stages'].append(REAL['records']['45295882505']['stages'][0])),
+                    ('alert', lambda r: r['finops'].update(alert={'emitted_levels': [50]})),
+                    ('unknown measurement', lambda r: r['finops'].pop('measurement')),
+                    ('unknown build', lambda r: r['continuity'].pop('build_sha'))):
+                with self.subTest(destination=name):
+                    changed = copy.deepcopy(destination)
+                    change(changed)
+                    self.assertEqual(result(changed, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
+            rerun = copy.deepcopy(destination)
+            rerun['cycle'].update(attempt='2', op_id=runner.cycle_op_id(str(run), '2'))
+            self.assertEqual(result(rerun, NOW, attempt=2)[:2], ('HOLD', 'OPEN_HOLD'))
+            proof.assert_not_called()
         for change in (lambda r: r['hold'].update(decision=token[:-1] + 'c'), lambda r: r['hold'].update(dispatches=1),
                        lambda r: r['hold'].update(cause='SCHEDULE_PRIOR_INTENT_UNKNOWN'),
                        lambda r: r['hold'].update(cause='SCHEDULE_ARTIFACT_ABSENT'), lambda r: r.update(schedule_decision={}),
