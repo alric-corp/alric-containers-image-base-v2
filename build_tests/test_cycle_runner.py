@@ -4609,7 +4609,62 @@ class ScheduledDispatchTests(unittest.TestCase):
             self.service.live(self.selected, except_child=self.child)
         self.assertEqual([(r['state'], r['active_ids']) for r in refused.exception.evidence['readings']],
                          [('UNKNOWN', [self.child]), ('UNKNOWN', [self.child])])
+        self.assertEqual(refused.exception.evidence['reason'], 'the reported total changed between pages')
         self.assertEqual(self.posts, [])
+
+    def test_each_complete_status_and_a_child_seen_in_two_statuses_are_free_only_for_its_consumer(self):
+        writer_path = '.github/workflows/promote-dev.yml'
+        paths = [runner.CYCLE_WORKFLOW_PATH, writer_path]
+        child_id = 46541924815  # hosted D54 child, attempt 1 (#179)
+        child = {'id': child_id, 'path': runner.CYCLE_WORKFLOW_PATH}
+        for statuses in [(s,) for s in adapter.ACTIVE_STATUSES] + [('in_progress', 'queued')]:
+            for caller, state, reason in [(child_id, 'FREE', 'only the authenticated child is active'),
+                                          (None, 'BUSY', 'a managed workflow is active')]:
+                def active(q, _):
+                    rows = [child] if q['status'] in statuses else []
+                    return 200, {'total_count': len(rows), 'workflow_runs': rows}
+                with self.subTest(statuses=statuses, caller=caller), self.active_pages(active) as calls:
+                    result = runner.read_active_destination(self.github, R, paths, except_child=caller)
+                self.assertEqual((result['state'], result['reason']), (state, reason))
+                self.assertEqual([r['id'] for r in result['active']], [] if caller else [child_id])
+                self.assertEqual([(r['reason'], r['active_ids']) for r in result['readings']], [(reason, [child_id])])
+                self.assertEqual(calls, [(s, 1) for s in adapter.ACTIVE_STATUSES])
+
+        def other_writer(q, _):
+            if q['status'] == 'pending':
+                rows = [child] if q['page'] == 1 else [{'id': child_id + 1, 'path': writer_path}]
+                return 200, {'total_count': 2, 'workflow_runs': rows}
+        with self.active_pages(other_writer):
+            result = runner.read_active_destination(self.github, R, paths, except_child=child_id)
+        self.assertEqual((result['state'], [r['id'] for r in result['active']]), ('BUSY', [child_id + 1]))
+
+        def contradictory(q, _):
+            rows = {'in_progress': [dict(child, path=writer_path)], 'queued': [child]}.get(q['status'], [])
+            return 200, {'total_count': len(rows), 'workflow_runs': rows}
+        with self.active_pages(contradictory):
+            result = runner.read_active_destination(self.github, R, paths, except_child=child_id)
+        self.assertEqual((result['state'], result['reason']), ('UNKNOWN', 'the child ID appeared under another workflow'))
+
+    def test_child_transition_during_pagination_requires_one_coherent_second_scan(self):
+        child_id = 46541924815  # hosted D54 child, attempt 1 (#179)
+        child = {'id': child_id, 'path': runner.CYCLE_WORKFLOW_PATH}
+        unrelated = {'id': 42, 'path': '.github/workflows/ci.yml'}
+        def moves(q, calls):
+            if len(calls) <= 2:  # the child leaves this status between pages
+                return 200, {'total_count': 2, 'workflow_runs': [child] if q['page'] == 1 else []}
+            if q['status'] == 'pending':  # it is now on the next status's second page
+                return 200, {'total_count': 2, 'workflow_runs': [unrelated] if q['page'] == 1 else [child]}
+            if q['status'] == 'queued':  # the same child can migrate again during this complete scan
+                return 200, {'total_count': 1, 'workflow_runs': [child]}
+            return 200, {'total_count': 0, 'workflow_runs': []}
+        with self.active_pages(moves) as calls:
+            result = runner.read_active_destination(self.github, R, [runner.CYCLE_WORKFLOW_PATH], except_child=child_id)
+        self.assertEqual([(r['state'], r['reason'], r['active_ids']) for r in result['readings']], [
+            ('UNKNOWN', 'the listing was not read to its end', [child_id]),
+            ('FREE', 'only the authenticated child is active', [child_id])])
+        self.assertEqual((result['state'], result['active']), ('FREE', []))
+        self.assertEqual(calls, [('in_progress', 1), ('in_progress', 2), ('in_progress', 1), ('pending', 1),
+                                 ('pending', 2), ('queued', 1), ('requested', 1), ('waiting', 1)])
 
     def test_apparently_free_result_with_invalid_id_or_over_the_filter_cap_cannot_release_the_sender(self):
         self.prepare()
@@ -4644,6 +4699,8 @@ class ScheduledDispatchTests(unittest.TestCase):
         for text in (summary.read_text(), err.getvalue()):
             evidence = json.loads(text.split('SCHEDULE_DESTINATION_NOT_FREE ', 1)[1])
             self.assertEqual(evidence['state'], 'UNKNOWN')
+            self.assertEqual(evidence['reason'], 'the listing was not read to its end')
+            self.assertEqual(evidence['readings'][0]['reason'], evidence['reason'])
             self.assertEqual(evidence['readings'][0]['listings'][0]['rate'], {'remaining': 0, 'reset': 1234})
             self.assertNotIn('private-marker', text)
 
@@ -4691,6 +4748,9 @@ class ScheduledDispatchTests(unittest.TestCase):
                                  ('GOVERNED_ADMISSION_REFUSED', 'schedule', 0, []))
                 evidence = hold['evidence']
                 self.assertEqual(evidence['state'], state)
+                reason = 'a managed workflow is active' if state == 'BUSY' else 'the listing was not read to its end'
+                self.assertEqual(evidence['reason'], reason)
+                self.assertTrue(all(r['reason'] == reason for r in evidence['readings']))
                 self.assertEqual([r['active_ids'] for r in evidence['readings']], [active] if state == 'BUSY' else [[], []])
                 self.assertEqual(scans, [[(status, 1) for status in adapter.ACTIVE_STATUSES]] if state == 'BUSY'
                                  else [[('in_progress', 1)] * 2])
@@ -4717,11 +4777,12 @@ class ScheduledDispatchTests(unittest.TestCase):
 
     def test_http_quota_timeout_malformed_and_truncated_listings_do_not_get_a_retry_or_expose_response_text(self):
         self.prepare()
-        cases = [TimeoutError('private-value'), (403, {'message': 'private-value'}), (429, {}),
-                 (200, {'total_count': 'private-value', 'workflow_runs': []}),
-                 (200, {'total_count': 1, 'workflow_runs': [{'id': 23}]}),
-                 (200, {'total_count': 1001, 'workflow_runs': []})]
-        for case in cases:
+        cases = [('TimeoutError', TimeoutError('private-value')), ('ReadError', type('private-value', (Exception,), {})()),
+                 ('HTTP 403', (403, {'message': 'private-value'})), ('HTTP 429', (429, {})),
+                 ('malformed active listing', (200, {'total_count': 'private-value', 'workflow_runs': []})),
+                 ('active run lacks a valid ID or workflow', (200, {'total_count': 1, 'workflow_runs': [{'id': 23}]})),
+                 ('active listing exceeds the readable limit', (200, {'total_count': 1001, 'workflow_runs': []}))]
+        for reason, case in cases:
             def fail(query, calls):
                 if isinstance(case, Exception):
                     raise case
@@ -4731,6 +4792,8 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.handle()
             self.assertEqual(len(calls), 1)
             self.assertEqual(refused.exception.evidence['state'], 'UNKNOWN')
+            self.assertEqual(refused.exception.evidence['reason'], reason)
+            self.assertEqual(refused.exception.evidence['readings'][0]['reason'], reason)
             self.assertNotIn('private-value', json.dumps(refused.exception.evidence))
         self.assertEqual(self.posts, [])
 

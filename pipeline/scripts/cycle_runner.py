@@ -364,16 +364,19 @@ class ListingNotes:
 
     LIMIT = 20
     FILTERED_LIMIT = 1000
+    READ_ERRORS = {'BudgetExceeded', 'DeadlineExceeded', 'ReadTimeout', 'TimeoutError', 'ClientError', 'OSError',
+                   'URLError', 'HTTPError', 'HTTPException', 'ConnectionError', 'ConnectionResetError', 'IncompleteRead'}
 
-    def __init__(self, reader, repository, clock=None, workflows=None):
+    def __init__(self, reader, repository, clock=None, workflows=None, except_child=None):
         self._reader, self._path, self.notes = reader, f'/repos/{repository}/actions/runs', []
         self._clock = clock
         self._workflows = workflows
+        self._except_child = except_child
         self.active_ids = set()
         self.can_reread = True
         self._totals = {}
         self.changed_total = False
-        self.invalid_page = False
+        self.page_problem = None
 
     def get(self, path, query):
         watched = path == self._path and 'status' in query
@@ -381,10 +384,14 @@ class ListingNotes:
             status, body = self._reader.get(path, query)
         except Exception as error:
             if watched:
-                note = {'status': query.get('status'), 'page': query.get('page'), 'error': type(error).__name__}
+                name = type(error).__name__
+                name = name if name in self.READ_ERRORS else 'ReadError'
+                note = {'status': query.get('status'), 'page': query.get('page'), 'error': name}
+                self.page_problem = name
                 http = getattr(error, 'http_status', None)
                 if type(http) is int and 100 <= http <= 599:
                     note['http'] = http
+                    self.page_problem = f'{name} reading HTTP {http}'
                 self._note(note)
             raise
         if watched:
@@ -407,20 +414,28 @@ class ListingNotes:
         if type(total) is int and self._totals.setdefault(query['status'], total) != total:
             self.changed_total = True
         limit = min(self.FILTERED_LIMIT, adapter.MAX_PAGES * adapter.PAGE_SIZE)
-        if status != 200 or type(total) is not int or not 0 <= total <= limit or (page - 1) * adapter.PAGE_SIZE >= limit:
-            self.invalid_page = True
+        if status != 200:
+            self.page_problem = f'HTTP {status}' if type(status) is int and 100 <= status <= 599 else 'invalid HTTP status'
+        elif type(total) is not int or total < 0:
+            self.page_problem = 'malformed active listing'
+        elif total > limit or (page - 1) * adapter.PAGE_SIZE >= limit:
+            self.page_problem = 'active listing exceeds the readable limit'
         if page >= adapter.MAX_PAGES or rate.get('remaining') == 0:
             self.can_reread = False
         if not isinstance(rows, list):
-            self.invalid_page = True
+            self.page_problem = self.page_problem or 'malformed active listing'
             return
         if len(rows) > adapter.PAGE_SIZE:
-            self.invalid_page = True
+            self.page_problem = self.page_problem or 'oversized active listing page'
         for row in rows:
             if not isinstance(row, dict) or not _whole(row.get('id')) or not isinstance(row.get('path'), str) or not row['path']:
-                self.invalid_page = True
-            elif row['path'].split('@', 1)[0] in self._workflows and len(self.active_ids) < self.LIMIT:
-                self.active_ids.add(row['id'])
+                self.page_problem = self.page_problem or 'active run lacks a valid ID or workflow'
+            else:
+                path = row['path'].split('@', 1)[0]
+                if row['id'] == self._except_child and path != CYCLE_WORKFLOW_PATH:
+                    self.page_problem = 'the child ID appeared under another workflow'
+                if path in self._workflows and len(self.active_ids) < self.LIMIT:
+                    self.active_ids.add(row['id'])
 
     def _note(self, note):
         if self._clock is not None:
@@ -447,22 +462,31 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
     short_listing = 'the listing was not read to its end'
     changed_total = 'the reported total changed between pages'
     for attempt in range(2):
-        notes = ListingNotes(reader, repository, clock, paths)
+        notes = ListingNotes(reader, repository, clock, paths, except_child)
         state = adapter.destination_state(notes, repository, {'workflows': paths})
         # destination_state discards prior and partial pages when one listing fails.
         # An observed writer is still a reason to refuse, even if it disappears on another read.
         seen = notes.active_ids - {except_child}
         if state['state'] != 'UNKNOWN' and seen - {row['id'] for row in state['active']}:
             state = {'state': 'UNKNOWN', 'active': [], 'reason': 'an active writer changed within the listing'}
-        elif state['state'] != 'UNKNOWN' and not seen and notes.invalid_page:
-            state = {'state': 'UNKNOWN', 'active': [], 'reason': 'an active listing is malformed or exceeds the readable limit'}
-        elif state['state'] != 'UNKNOWN' and not seen and notes.changed_total:
+        elif notes.page_problem and (state['state'] == 'UNKNOWN' or not seen):
+            state = {'state': 'UNKNOWN', 'active': [], 'reason': notes.page_problem}
+        elif notes.changed_total and (state['state'] == 'UNKNOWN' or not seen):
             # The adapter compares unique rows with the last total. Shrinkage can satisfy that
             # equality without the earlier total ever having been read.
             state = {'state': 'UNKNOWN', 'active': [], 'reason': changed_total}
-        readings.append({'state': state['state'], 'active_ids': sorted(notes.active_ids), 'listings': notes.take()})
+        elif state['state'] != 'UNKNOWN':
+            # Only a coherent scan can exclude the authenticated child. Keep its observed ID in the diagnostic.
+            active = [row for row in state['active'] if row['id'] != except_child]
+            reason = 'a managed workflow is active' if active else 'no managed workflow is active'
+            if not active and state['active']:
+                reason = 'only the authenticated child is active'
+            state = {'state': 'BUSY' if active else 'FREE', 'active': active, 'reason': reason}
+        elif state['reason'] != short_listing:
+            state['reason'] = 'the active listing could not be read'
+        readings.append({'state': state['state'], 'reason': state['reason'], 'active_ids': sorted(notes.active_ids), 'listings': notes.take()})
         if (attempt or state['state'] != 'UNKNOWN' or state['reason'] not in (short_listing, changed_total)
-                or notes.invalid_page or not notes.can_reread or seen):
+                or notes.page_problem or not notes.can_reread or seen):
             break
         if before_reread is not None and before_reread() is False:
             break
@@ -2057,10 +2081,10 @@ class ScheduledDispatch:
             raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the cycle workflow no longer declares its managed group')
         busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock,
                                        before_reread=self.before_destination_reread, except_child=except_child)
-        if busy['state'] == 'UNKNOWN' or any(row['id'] != except_child for row in busy['active']):
+        if busy['state'] != 'FREE':
             detail = 'the managed destination is busy' if busy['state'] == 'BUSY' else 'the managed destination is unreadable'
             raise Hold('SCHEDULE_DESTINATION_NOT_FREE', detail, 'schedule',
-                       evidence={'state': busy['state'], 'readings': busy['readings']})
+                       evidence={'state': busy['state'], 'reason': busy['reason'], 'readings': busy['readings']})
         if len(busy['readings']) == 2:
             self.revalidate()
             print('::notice::managed destination reread ' + json.dumps(busy['readings'], separators=(',', ':')), flush=True)
