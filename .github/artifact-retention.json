@@ -13,6 +13,8 @@
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "publish-evidence-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-dev.yml", "name_prefix": "cycle-dev-record-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "mechanical-update.yml", "name_prefix": "factory-v2-mechanical-update-decision-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "mechanical-update-open.yml", "name_prefix": "factory-v2-mechanical-update-open-package-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "mechanical-update-open.yml", "name_prefix": "factory-v2-mechanical-update-open-receipt-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-facts.yml", "name_prefix": "cycle-facts-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-decision-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-dispatch-", "retention_days": 90, "basis": "RD-09"},

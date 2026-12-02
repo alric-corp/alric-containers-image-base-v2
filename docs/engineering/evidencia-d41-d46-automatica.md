@@ -151,6 +151,17 @@ Quando, para todo componente, a versão (`process.versions`) e o digest da árvo
 
 A herança preserva o estado: a nodejs24 continua INCONCLUSIVE até haver prova de fechamento e o gate único.
 
+**Implementado (#217, fatia (b)), como proposta para revisão:**
+- O `release_evidence.py adquirir --source` traz o tarball de fonte assinado, e o `montar` escreve o `source.json` com o digest de cada `deps/<componente>`.
+- O `node_gate.py medir` mede o `bin/node` oficial cru em contêiner `--network none --read-only --cap-drop ALL`, conferido contra o `PINS` antes de rodar.
+- O `node_gate.py inventario` compara componente a componente com o `assessment.json` aprovado do checkout em que roda, nunca com o da candidata. O resultado é `SAME_RELEASE`, `INHERITABLE` ou `DIFFERS`.
+- Com `INHERITABLE`, a saída traz os sujeitos aprovados revinculados aos `bin/node` novos, com `approval: none`.
+- O detalhe e os controles estão no `produtor-release-node.md`, §9:
+  - a 22.23.5 e a 24.22.3 herdam a própria avaliação;
+  - a 22.23.2, contra o aprovado da 22, dá `DIFFERS`, com 7 versões e 2 árvores diferentes. `brotli` e `ncrypto` mudaram a árvore com a mesma versão.
+
+**A proposta nunca é aprovação.** O gerador continua exigindo o `assessment.json` do commit de confiança byte a byte, e o arquivo nunca é editado à mão.
+
 ### 2.4 O que cada parte já existente reaproveita
 
 | Necessidade | Mecanismo existente |
@@ -175,3 +186,7 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
    4. o gerador decide o HOLD D46 pelas `unfixed_known_cves`.
 3. **Prova de fechamento da D41 e gate da nodejs24** (sessão 6, D41 (3)).
 4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.
+5. **Admissão automática da herança D41.** O inventário (§2.3) produz a proposta, mas uma versão nova só tem evidência D41 admissível sem revisão por versão quando valem as três condições abaixo. **Sem elas, a existência do inventário não torna a Factory autônoma.**
+   1. **Uma regra aprovada pelo Owner e codificada no consumidor (#218).** A regra diria que uma proposta `INHERITABLE`, recalculada no job protegido a partir dos artefatos assinados (medição, produtor e fontes), pode entrar como sujeito aprovado sem revisão humana por versão. Hoje, um sujeito novo só entra por PR revisado no `assessment.json`.
+   2. **A prova de fechamento da D41 (item 3).** Os 21 componentes das duas unidades são `unresolved_v1`. A herança preserva o INCONCLUSIVE, e o gate dá `INDETERMINATE`.
+   3. **A D46 da mesma versão,** capturada no job protegido com `--originais` e sem regressão. As duas versões de controle estão em HOLD D46 por regressões reais do zlib.
