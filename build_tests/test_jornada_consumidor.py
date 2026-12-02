@@ -123,18 +123,38 @@ class JourneyTests(unittest.TestCase):
             self.assertNotIn('--certificate-oidc-issuer-regexp', block)
 
     def test_the_digest_guard_is_the_reference_rule_of_the_trust_check(self):
-        ere = re.search(r"grep -Eqx '([^']+)'", self.text).group(1)
+        ere = re.search(r"local re='\^([^']+)\$'", self.text).group(1)
         self.assertEqual(ere.replace('[^[:space:]]', r'[^\s]'), REFERENCE)
         guard = next(b for b in self.blocks if 'digest_ref() {' in b)
         function = guard[guard.index('digest_ref() {'):guard.index('\n}\n') + 3]
         good = 'registry.example/image-base-x@sha256:' + 'a' * 64
         cases = {good: 0, 'registry.example/image-base-x:stable': 1, good.replace('a' * 64, 'A' * 64): 1,
-                 good + ' ': 1, 'registry.example/image-base-x@sha256:' + 'a' * 63: 1, '@sha256:' + 'a' * 64: 1}
+                 good + ' ': 1, 'registry.example/image-base-x@sha256:' + 'a' * 63: 1, '@sha256:' + 'a' * 64: 1,
+                 'x\n' + good: 1, good + '\nx': 1}  # a value of several lines is never one reference
         for reference, expected in cases.items():
             with self.subTest(reference=reference):
                 proc = subprocess.run(['bash', '-c', function + '\ndigest_ref "$1"', 'jornada', reference],
                                       capture_output=True, text=True, check=False)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
+
+    def test_a_wrong_checksum_stops_before_the_install(self):
+        block = next(b for b in self.blocks if 'COSIGN_SHA256=' in b)
+        self.assertLess(block.index('set -euo pipefail'), block.index('curl '))
+        with tempfile.TemporaryDirectory() as name:
+            fake = Path(name) / 'bin'
+            fake.mkdir()
+            scripts = {'curl': 'while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { shift; : > "$1"; }; shift; done',
+                       'sha256sum': 'cat > /dev/null; exit "${FAKE_SUM:-1}"',
+                       'install': 'echo installed > "$MARK"'}
+            for command, body in scripts.items():
+                (fake / command).write_text('#!/bin/sh\n' + body + '\n')
+                (fake / command).chmod(0o755)
+            for verdict, expected in (('1', (False, True)), ('0', (True, False))):
+                with self.subTest(checksum_exit=verdict):
+                    mark = Path(name) / f'mark-{verdict}'
+                    proc = subprocess.run(['bash', '-c', block], capture_output=True, text=True, check=False, cwd=name,
+                                          env={'PATH': f'{fake}:/usr/bin:/bin', 'FAKE_SUM': verdict, 'MARK': str(mark)})
+                    self.assertEqual((mark.exists(), proc.returncode != 0), expected, proc.stderr)
 
     def test_every_shell_block_parses(self):
         for index, block in enumerate(self.blocks):
@@ -142,6 +162,9 @@ class JourneyTests(unittest.TestCase):
                 proc = subprocess.run(['bash', '-n'], input=block, capture_output=True, text=True, check=False)
                 # bash -n only warns (exit 0) on a here-document left open: any message is a failure here.
                 self.assertEqual((proc.returncode, proc.stderr), (0, ''))
+                # and some bash versions (3.2) do not even warn: every here-document must have its own closing line
+                for match in re.finditer(r"<<-?'?([A-Za-z_][A-Za-z0-9_]*)'?", block):
+                    self.assertIn('\n' + match.group(1) + '\n', block[match.end():] + '\n', f'here-document {match.group(1)} left open')
 
     def run_snippet(self, code, *args):
         return subprocess.run([sys.executable, '-I', '-', *args], input=code, capture_output=True, text=True,
@@ -198,6 +221,10 @@ class JourneyTests(unittest.TestCase):
             other['predicate']['invocation']['configSource']['uri'] = f'git+https://github.com/{REPO_NAME}@refs/heads/other'
             self.assertNotEqual(run(other, sbom).returncode, 0)
             self.assertNotEqual(run(provenance, {**sbom, 'predicate': {'packages': []}}).returncode, 0)
+            self.assertNotEqual(run({**provenance, 'predicateType': 'https://slsa.dev/provenance/v1'}, sbom).returncode, 0)
+            other_sbom = json.loads(json.dumps(sbom))
+            other_sbom['subject'][0]['digest']['sha256'] = 'e' * 64
+            self.assertNotEqual(run(provenance, other_sbom).returncode, 0)  # the SBOM of another digest
 
     def test_the_refusals_are_named(self):
         refusals = self.text[self.text.index('## 4. Recusas'):self.text.index('## 5.')]

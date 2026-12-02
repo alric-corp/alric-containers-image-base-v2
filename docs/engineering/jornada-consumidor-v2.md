@@ -23,6 +23,7 @@ O consumidor pega uma imagem da V2 pelo **digest do índice**. Antes de usá-la,
 O binário do cosign que o repositório fixa é o `cosign-linux-amd64` (o mesmo do `sign-dev.yml`):
 
 ```sh
+set -euo pipefail  # a recusa de qualquer passo encerra a sessão, antes de qualquer instalação
 COSIGN_VERSION=v3.1.3
 COSIGN_SHA256=4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71
 curl -fsSL -o cosign-linux-amd64 "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
@@ -30,6 +31,8 @@ echo "${COSIGN_SHA256}  cosign-linux-amd64" | sha256sum -c -
 install -m 0755 cosign-linux-amd64 ./cosign
 COSIGN=./cosign
 ```
+
+Um checksum diferente encerra o bloco antes do `install`: nenhum binário não conferido é instalado.
 
 Em outra plataforma, use a mesma versão, conferida pelo checksum publicado na release do cosign. **O repositório não fixa esse valor.**
 
@@ -40,8 +43,8 @@ A referência é `REPOSITÓRIO@sha256:<64 hex>`. A tag de build e `stable` são 
 ```sh
 set -euo pipefail  # a recusa de qualquer passo encerra a sessão
 digest_ref() {
-  printf '%s\n' "$1" | grep -Eqx '[^[:space:]]+@sha256:[0-9a-f]{64}' \
-    || { echo "recusa: '$1' não é REPOSITÓRIO@sha256:<64 hex>" >&2; return 1; }
+  local re='^[^[:space:]]+@sha256:[0-9a-f]{64}$'  # o valor inteiro, numa linha só
+  [[ $1 =~ $re ]] || { echo "recusa: '$1' não é REPOSITÓRIO@sha256:<64 hex>" >&2; return 1; }
 }
 REPO='<uri-do-repositório-ECR>'            # de describe-repositories; nunca deduzido
 INDEX_DIGEST='sha256:<64 hex do registro>' # do registro da release ou da evidência de publicação
