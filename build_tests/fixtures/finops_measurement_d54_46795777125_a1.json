@@ -1,0 +1,292 @@
+{
+ "finops": {
+  "alert": null,
+  "configured": false,
+  "financial": false,
+  "measurement": {
+   "architectures_not_measured": [],
+   "by_arch": {
+    "arm64": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 1
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 31
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "x64": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 10
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 7
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 387
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 5
+     }
+    }
+   },
+   "by_run": {
+    "46795880386": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 3
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 2
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 131
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "46796256575": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 2
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 80
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "46796486177": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 1
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 25
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "46796586960": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 3
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 3
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 84
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "46796748410": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 2
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 98
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    }
+   },
+   "by_unit": {
+    "nodejs24": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 11
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 8
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 418
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 5
+     }
+    }
+   },
+   "by_workflow": {
+    "approve-policy-dev.yml": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 2
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 98
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "build-scan-publish-dev.yml": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 3
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 2
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 131
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "consumer-smoke-dev.yml": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 3
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 3
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 84
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "release-register-dev.yml": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 1
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 25
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    },
+    "sign-dev.yml": {
+     "billable_minutes": {
+      "origin": "ESTIMADO",
+      "value": 2
+     },
+     "jobs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     },
+     "measured_seconds": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 80
+     },
+     "runs": {
+      "origin": "MEDIDO_API_RUNS",
+      "value": 1
+     }
+    }
+   },
+   "complete": false,
+   "jobs_not_counted": {},
+   "not_covered": [
+    "a measured time is not an invoice: minutes are the per-job round-up and no rate is applied",
+    "a run that is still in progress is not counted: its job has not ended",
+    "other repositories, storage, the included quota and larger runners"
+   ],
+   "peak_concurrent_jobs": {
+    "origin": "MEDIDO_API_RUNS",
+    "value": 2
+   },
+   "problems": [
+    "RUN_IN_PROGRESS_NOT_COUNTED run=46795777125"
+   ],
+   "runs_read": 5,
+   "schema": 1,
+   "total": {
+    "billable_minutes": {
+     "origin": "ESTIMADO",
+     "value": 11
+    },
+    "jobs": {
+     "origin": "MEDIDO_API_RUNS",
+     "value": 8
+    },
+    "measured_seconds": {
+     "origin": "MEDIDO_API_RUNS",
+     "value": 418
+    },
+    "runs": {
+     "origin": "MEDIDO_API_RUNS",
+     "value": 5
+    }
+   }
+  }
+ },
+ "provenance": {
+  "note": "partial measurement: the run of the cycle itself was in progress and is left out (complete false)",
+  "reduced_to": "finops.configured, financial, alert and measurement; no other field of the record",
+  "source": "finops section of the cycle record 46795777125/a1 (D54 cycle, nodejs24), as produced by the runner",
+  "source_zip_sha256": "20b5e9a55fccd3a1a12cc3fddbd92031ecc8c5817be08f96e2bccdf25d92ebfe"
+ }
+}
