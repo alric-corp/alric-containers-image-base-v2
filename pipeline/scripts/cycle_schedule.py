@@ -1273,6 +1273,7 @@ class Evaluation:
         self.repository = REPOSITORY
         self._rows = None           # the cycle runs, newest first, or the Stop that stopped the reading
         self._records = {}          # run id -> the classified record of a cycle run
+        self.hold_closures = {}     # unit -> evidence of the post-effect incident, open or terminal
         self._contents = {}         # sha -> ContentsAt
         self._basis = {}            # (sha, unit) -> the basis, or the Stop
         self.catalog = []
@@ -1528,7 +1529,8 @@ class Evaluation:
 
     def cycle_state(self, unit):
         """What the history says of the unit, newest run first: ('IN_FLIGHT', row), ('OPEN_HOLD', read, row),
-        ('COMPLETE', read, row) or ('NONE',). A refused resume is skipped: nothing ran."""
+        ('COMPLETE', read, row) or ('NONE',). A closed incident remains in the history and the budget.
+        Its release does not become a baseline: continue to the preceding proven baseline."""
         for row in self.cycle_rows():
             if unit not in row['units']:
                 continue
@@ -1544,6 +1546,12 @@ class Evaluation:
                 raise self._expired_baseline(unit, row, stop) from stop
             if kind == 'REFUSAL':
                 continue
+            if (kind == 'HOLD' and unit == runner.D17_HOLD_UNIT and row['id'] == runner.D17_HOLD_RUN):
+                if unit not in self.hold_closures:
+                    self.hold_closures[unit] = runner.d17_hold_status(
+                        self.reader, self.fetcher, row, self.catalog, self.sha, self.now)
+                if self.hold_closures[unit]['state'] == runner.D17_CLOSED:
+                    continue
             return (('OPEN_HOLD' if kind == 'HOLD' else 'COMPLETE'), read, row)
         return ('NONE',)
 
@@ -1954,6 +1962,11 @@ class Evaluation:
         # is the new baseline), so a cycle of the window that is not the baseline is older than the evidence and no duplicate of it.
         duplicates = self.started_in_window(unit, current) if second is None else []
         key = dedup_key(unit, key_basis, self.window)
+        closed = self.hold_closures.get(unit, {})
+        if closed.get('state') == runner.D17_CLOSED and (closed['window'], closed['key']) == (self.window, key):
+            # An abandoned release creates no baseline. Its natural key remains consumed,
+            # including when that key came from the second source.
+            duplicates = sorted(set(duplicates) | {closed['cycle_run']})
         if duplicates:
             raise Stop('KEY_ALREADY_STARTED', dedup_key=key, window=self.window, runs=duplicates)
         row.update(decision='ELIGIBLE', code='ELIGIBLE', reasons=changed, dedup_key=key,
@@ -2017,6 +2030,8 @@ class Evaluation:
         if self.deadline is not None and self.deadline.hit:
             self._expired(record, holds)
         record['baselines'] = self._baselines_record()
+        if self.hold_closures:
+            record['hold_closures'] = dict(self.hold_closures)
         record['budget']['requests'] = {'made': getattr(self.reader, 'made', None), 'limit': self.params['max_requests']}
         decided = 'stop' not in record['gates'] and not (self.deadline is not None and self.deadline.hit) \
             and not getattr(self.reader, 'exceeded', False)
@@ -2233,6 +2248,9 @@ def _summary(record, environ):
     for item in record['verdict'].get('pin_updates', []):
         lines.append(f"- {item['unit']}: {item['action']}, pin update, " + ', '.join(
             f"{pin['package']} {pin['pinned']} -> {pin['available']}" for pin in item['packages']))
+    for unit, incident in record.get('hold_closures', {}).items():
+        detail = incident.get('code') or incident['readback']['check'] + '=PASSED'
+        lines.append(f"- {unit}: {incident['state']} ({detail}), cycle {incident['cycle_run']}, release {incident['release']}")
     lines += [f"- evaluation: HOLD {hold['code']}" for hold in record['verdict']['holds'] if hold['unit'] is None]
     if record['verdict']['decision'] == 'DEFERRED':
         lines += ['', 'The next evaluation will reconsider the deferred units listed above.']
