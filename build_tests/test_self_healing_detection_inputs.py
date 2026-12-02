@@ -27,7 +27,6 @@ summary = load('resumo_diario')
 
 
 UNIT = 'nodejs24'
-FIXTURE = ROOT / 'build_tests' / 'baseline_real' / UNIT
 PRODUCER = inputs.ProducerIdentity(inputs.REPOSITORY, 1424800881, 178685987)
 
 
@@ -51,12 +50,56 @@ def api_attempt(run, workflow, sha, started, completed):
             'run_started_at': started, 'updated_at': completed}
 
 
+def independent_observation():
+    """Inert wire documents for the unit tests. The real replay is recorded separately."""
+    members = [UNIT, UNIT + '-dev']
+    release, op = 'r91-a1', 'op-promote-r92-a1'
+    checks = ['release_source_sha', 'release_exact_catalog_units', 'release_source_run_attempt',
+              'caller_matches_configured_account_and_role', 'source_github_origin_sha_attempt_workflow',
+              'operation_github_origin_sha_attempt_workflow', 'approval_binds_release', 'collection_interval',
+              'operation_develop_origin', 'positive_execution_evidence', 'closing_evidence',
+              'job_conclusion_matches_attestation', f'receipt_links:{UNIT}', f'event_links:{UNIT}']
+    checks += [f'{name}:{member}' for name in ('member_present', 'stable_links', 'promoted_state') for member in members]
+    namespace = f'{PRODUCER.repository_id}-{PRODUCER.owner_id}'
+    subjects = [f'v2/DEV/{kind}/{namespace}/{release}.json' for kind in ('releases', 'approvals')]
+    subjects += [f'v2/DEV/receipts/{UNIT}/{op}.json', f'v2/DEV/evidence/{UNIT}/{op}/COMPLETED.json']
+    subjects += [f'v2/DEV/state/{member}.json' for member in members]
+    reads = [{'service': 's3', 'operation': 'GetObject', 'result': 'FOUND', 'subject': subject,
+              'sha256': inputs.sha256(subject.encode())} for subject in subjects]
+    release_members, promoted, build_entries = [], [], []
+    for member in members:
+        digest = 'sha256:' + inputs.sha256(member.encode())
+        platforms = {platform: 'sha256:' + inputs.sha256(f'{member}/{platform}'.encode())
+                     for platform, _ in inputs.baseline.PLATFORMS}
+        release_members.append({'member': member, 'digest': digest, 'platforms': platforms})
+        promoted.append({'member': member, 'candidate_digest': digest, 'stable_digest': digest, 'hold': None})
+        sboms = []
+        subjects_by_path = {inputs.baseline.INDEX_SBOM: digest}
+        subjects_by_path.update({path: platforms[platform] for platform, path in inputs.baseline.PLATFORMS})
+        for name, subject in subjects_by_path.items():
+            raw = document({'spdxVersion': 'SPDX-2.3', 'name': f'{member}/{name}'})
+            build_entries.append((f'{member}.oci/{name}', raw))
+            sboms.append({'path': name, 'subject': subject, 'sha256': inputs.sha256(raw)})
+        build_entries.append((f'{member}.oci/validated-index.json',
+                              document({'digest': digest, 'platforms': platforms, 'sboms': sboms})))
+    report = {
+        'record': 'independent-promotion-observation-dev', 'schema_version': 1, 'environment': 'DEV',
+        'complete': True, 'exit_code': 0, 'account_matches_expected': True, 'units': [UNIT],
+        'checks': [{'check': check, 'matches': True} for check in checks],
+        'collection': {'complete': True, 'coherent': True}, 'release_id': release, 'source_sha': 'a' * 40,
+        'reads': reads, 'members': release_members, 'operation': op, 'operation_sha': 'b' * 40,
+        'started_at': '2026-11-19T12:00:00+00:00', 'completed_at': '2026-11-19T12:01:00+00:00',
+        'collector': {'run': 'r93-a1', 'sha': 'c' * 40},
+        'promotion': {'attestation_result': 'PROMOTED', 'successful': True, 'run_conclusion': 'success',
+                      'report_sha256': '9' * 64,
+                      'units': [{'unit': UNIT, 'outcome': 'PROMOTED', 'members': promoted}]},
+    }
+    return report, zipped(build_entries)
+
+
 class StableAssembly(unittest.TestCase):
     def setUp(self):
-        original = (FIXTURE / 'report.zip').read_bytes()
-        self.read = inputs.strict_document(inputs.zip_members(original, ('independent-read.json',), 300_000)
-                                           ['independent-read.json'])
-        self.sbom = (FIXTURE / 'sbom.zip').read_bytes()
+        self.read, self.sbom = independent_observation()
         self.reader_run = inputs.ReleaseId.parse(self.read['collector']['run']).build
         self.promotion_run = inputs.OperationId.parse(self.read['operation']).run
         self.build_run = inputs.ReleaseId.parse(self.read['release_id']).build
@@ -109,7 +152,7 @@ class StableAssembly(unittest.TestCase):
         return inputs.collect(self.github, f'{UNIT}={self.reader_run}', self.path / 'out', {UNIT, 'python3-14'},
                               self.now if now is None else now)
 
-    def test_binds_the_real_read_and_both_platform_sboms_of_both_members(self):
+    def test_binds_the_read_and_both_platform_sboms_of_both_members(self):
         got = self.stage_and_collect()
         self.assertEqual(got['indisponiveis'], {'python3-14': 'SEM_LEITURA_STABLE_ADMITIDA'})
         [unit] = got['unidades']
