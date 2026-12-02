@@ -1629,6 +1629,32 @@ class AssessmentProposalTests(unittest.TestCase):
             proposal = self.run_avaliar(plain, plain_paths, out='without-functions')
             self.assertNotIn('CVE-2026-27171', proposal['gate_preview']['amd64']['findings'])
 
+    def test_an_inherited_closure_proof_is_not_the_candidates_and_the_gate_refuses_it(self):
+        # The approved release proved by its closure (avaliar of the approved executables), then a candidate whose
+        # components and trees are the same: inventario proposes INHERITABLE and rebinds the approved proofs; the closure
+        # evidence is the approved release's, so the gate refuses the rebound subject. A new version needs its own
+        # closure, recomputed and judged by avaliar: the inheritance is a proposal, never the consumer's acceptance.
+        produced, paths, _ = self.candidate(version=self.APPROVED, same=True)
+        self.run_avaliar(produced, paths, version=self.APPROVED, out='approved')
+        approved = self.outside / 'approved'
+        (self.release / 'coverage/assessment.json').write_bytes((approved / 'assessment.proposto.json').read_bytes())
+        (self.release / 'coverage' / gate.CLOSURE_NAME).write_bytes((approved / gate.CLOSURE_NAME).read_bytes())
+        candidate = InventoryProposalTests.candidate(self, binaries={a: coverage_elf(a, {'next_' + a: b'\x90' * 6}) for a in gate.ARCHES})
+        proposal = gate.inventario('nodejs24', candidate / 'medicao.json', candidate, candidate / 'source.tar.xz',
+                                   self.outside / 'approved-source.tar.xz', self.outside / 'inherited')
+        self.assertEqual(proposal['result'], 'INHERITABLE')
+        checked = self.outside / 'checked-inherited'
+        checked.mkdir()
+        (checked / 'assessment.json').write_bytes((self.outside / 'inherited' / 'assessment.proposto.json').read_bytes())
+        (checked / gate.CLOSURE_NAME).write_bytes((approved / gate.CLOSURE_NAME).read_bytes())
+        context = gate.load_coverage(checked / 'assessment.json')
+        rebound = next(s for (a, h), s in context['subjects'].items() if a == 'amd64' and s.get('version') == self.CANDIDATE)
+        binary = next(b for b in [coverage_elf('amd64', {'next_amd64': b'\x90' * 6})] if gate.sha(b) == rebound['node_sha256'])
+        binding = {'platform': 'linux/amd64', 'index_digest': 'sha256:' + 'a' * 64, 'manifest_digest': 'sha256:' + 'b' * 64,
+                   'config_digest': 'sha256:' + 'c' * 64}
+        with self.assertRaisesRegex(ValueError, 'não é da release do sujeito'):
+            gate.coverage_subject(context, binary, 'amd64', INVENTORY, binding, version=self.CANDIDATE)
+
     def test_the_proposal_is_deterministic(self):
         produced, paths, _ = self.candidate()
         first, second = self.run_avaliar(produced, paths, out='first'), self.run_avaliar(produced, paths, out='second')
