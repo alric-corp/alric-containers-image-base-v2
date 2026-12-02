@@ -135,6 +135,26 @@ class OpenerAnswerTests(unittest.TestCase):
         noop = self.real(FakeApi(current='24.1.1'))
         self.assertEqual(self.of({**noop, 'pr': 5}, '0')['result'], 'OPEN_INCOMPLETE')  # a NOOP never carries a pull request
 
+    def test_a_success_needs_the_branch_of_its_unit_and_version(self):
+        good = self.real()
+        noop = self.real(FakeApi(current='24.1.1'))
+        self.assertEqual(self.of(good, '0')['branch'], 'mechanical/nodejs24-24.1.1')
+        for label, answer in (('opened without the branch', {k: v for k, v in good.items() if k != 'branch'}), ('opened with another version', {**good, 'branch': 'mechanical/nodejs24-24.1.2'}),
+                              ('opened with another unit', {**good, 'branch': 'mechanical/nodejs22-24.1.1'}), ('opened with a free branch', {**good, 'branch': 'main'}),
+                              ('noop without the branch', {k: v for k, v in noop.items() if k != 'branch'}), ('noop with a null branch', {**noop, 'branch': None}),
+                              ('noop with another version', {**noop, 'branch': 'mechanical/nodejs24-24.1.9'})):
+            with self.subTest(case=label):
+                doc = self.of(answer, '0')
+                self.assertEqual((doc['result'], doc['exit']), ('OPEN_INCOMPLETE', '3'), doc)
+                self.assertIn(doc['branch'], (None, 'mechanical/nodejs24-24.1.1'))  # a branch that is not the unit/version one is never carried
+
+    def test_a_hold_may_carry_no_branch_but_never_another_one(self):
+        held = self.real(FakeApi(current='24.1.9'))
+        self.assertEqual(self.of(held, '2')['result'], 'HOLD')
+        self.assertEqual(self.of({**held, 'branch': None}, '2')['result'], 'HOLD')
+        doc = self.of({**held, 'branch': 'mechanical/nodejs24-24.1.2'}, '2')
+        self.assertEqual((doc['result'], doc['branch']), ('OPEN_INCOMPLETE', None))
+
     def test_a_hold_with_a_pull_request_is_not_hidden(self):
         doc = self.of({'result': 'OPEN_INCOMPLETE', 'reasons': [{'code': 'BASE_ADVANCED_AFTER_WRITE', 'detail': ''}], 'pr': 7, 'branch': 'mechanical/nodejs24-24.1.1'}, '3')
         self.assertEqual((doc['pr'], doc['result']), (7, 'OPEN_INCOMPLETE'))

@@ -258,14 +258,16 @@ jobs:
           set -eu
           case "$TRUSTED_SHA" in *[!0123456789abcdef]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
           [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
-          mkdir -p "$RUNNER_TEMP/exec"
+          mkdir -p "$RUNNER_TEMP/exec" "$RUNNER_TEMP/fetched"
           for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_receipt.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
             want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
-            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/exec/${name}"
-            got="$(git hash-object "$RUNNER_TEMP/exec/${name}")"
-            [ "$got" = "$want" ] || { echo "::error::${name} is not the object of the protected SHA"; exit 2; }
+            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
+            got="$(git hash-object "$RUNNER_TEMP/fetched/${name}")"
+            # the bytes reach the path a later step executes only after the object id agrees; a refused blob is deleted
+            [ "$got" = "$want" ] || { rm -f "$RUNNER_TEMP/fetched/${name}"; echo "::error::${name} is not the object of the protected SHA"; exit 2; }
+            mv "$RUNNER_TEMP/fetched/${name}" "$RUNNER_TEMP/exec/${name}"
           done
 
       - name: Write the package of this run

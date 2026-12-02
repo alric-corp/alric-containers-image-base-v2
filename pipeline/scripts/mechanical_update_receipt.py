@@ -96,6 +96,11 @@ def whole_pr(value):
     return type(value) is int and value > 0
 
 
+def expected_branch(ids, version):
+    """The branch the opener names for this unit and version (``mechanical/<unit>-<version>``), as the emitter derives it."""
+    return f"mechanical/{ids['unit']}-{version}" if isinstance(version, str) and version else None
+
+
 def of_the_opener(ids, answer, exit_code):
     """The receipt of the opener's answer, with the run's verdict in ``exit``: a missing, unreadable or incoherent answer is never success."""
     if exit_code == '':  # the opener step never ran: nothing could have been written
@@ -103,26 +108,25 @@ def of_the_opener(ids, answer, exit_code):
     if not isinstance(answer, dict):
         return receipt(ids, 'OPEN_INCOMPLETE', [{'code': 'OPEN_RESULT_MISSING', 'detail': f'the opener ended with exit {exit_code[:8]} and left no readable answer'}])
     result = answer.get('result')
+    version = answer.get('version') if isinstance(answer.get('version'), str) else None
+    branch_ok = answer.get('branch') in (None, expected_branch(ids, version))  # a branch is the one of unit/version, or none
+    kept = {'pr': answer.get('pr') if whole_pr(answer.get('pr')) else None, 'branch': answer.get('branch') if branch_ok and isinstance(answer.get('branch'), str) else None}
     if result not in EXIT or exit_code != EXIT[result]:
-        return receipt(ids, 'OPEN_INCOMPLETE', [{'code': 'OPEN_RESULT_INCOHERENT', 'detail': 'the answer and the exit of the opener disagree'}],
-                       pr=answer.get('pr') if whole_pr(answer.get('pr')) else None,
-                       branch=answer.get('branch') if isinstance(answer.get('branch'), str) else None)
-    shaped = {'version': answer.get('version'), 'pr': answer.get('pr'), 'branch': answer.get('branch'), 'head_sha': answer.get('head_sha'),
+        return receipt(ids, 'OPEN_INCOMPLETE', [{'code': 'OPEN_RESULT_INCOHERENT', 'detail': 'the answer and the exit of the opener disagree'}], **kept)
+    shaped = {'version': version, 'pr': answer.get('pr'), 'branch': answer.get('branch'), 'head_sha': answer.get('head_sha'),
               'base_sha': answer.get('base_sha'), 'package_sha256': answer.get('package_sha256')}
+    ok = branch_ok
     if result in ('OPENED', 'EXISTING'):
-        ok = whole_pr(shaped['pr']) and isinstance(shaped['branch'], str) and isinstance(shaped['version'], str) and \
+        ok = ok and whole_pr(shaped['pr']) and isinstance(shaped['branch'], str) and isinstance(shaped['version'], str) and \
             isinstance(shaped['head_sha'], str) and SHA1.fullmatch(shaped['head_sha'])
     elif result == 'NOOP':
-        ok = shaped['pr'] is None and shaped['head_sha'] is None and isinstance(shaped['version'], str)
-    else:
-        ok = True
+        ok = ok and shaped['pr'] is None and shaped['head_sha'] is None and isinstance(shaped['version'], str) and isinstance(shaped['branch'], str)
     if result in ('OPENED', 'EXISTING', 'NOOP'):
         ok = ok and isinstance(shaped['base_sha'], str) and SHA1.fullmatch(shaped['base_sha']) and isinstance(shaped['package_sha256'], str) \
             and SHA256.fullmatch(shaped['package_sha256']) and ids['trusted_sha'] == shaped['base_sha']
     if not ok:
-        return receipt(ids, 'OPEN_INCOMPLETE', [{'code': 'OPEN_RESULT_INCOHERENT', 'detail': f'the {result} answer misses what it must carry'}],
-                       pr=shaped['pr'] if whole_pr(shaped['pr']) else None, branch=shaped['branch'] if isinstance(shaped['branch'], str) else None)
-    return receipt(ids, result, reasons_of(answer, 'NONE') if result in ('HOLD', 'OPEN_INCOMPLETE') else [], **shaped)
+        return receipt(ids, 'OPEN_INCOMPLETE', [{'code': 'OPEN_RESULT_INCOHERENT', 'detail': f'the {result} answer misses or contradicts what it must carry'}], **kept)
+    return receipt(ids, result, reasons_of(answer, 'NONE') if result in ('HOLD', 'OPEN_INCOMPLETE') else [], **{**shaped, 'branch': shaped['branch']})
 
 
 def main(argv=None):

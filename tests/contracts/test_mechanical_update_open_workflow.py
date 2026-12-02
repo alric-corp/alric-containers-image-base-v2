@@ -86,6 +86,10 @@ def problems(text):
         out.append('open must run only what it fetched from the protected SHA')
     if '[ "$got" = "$want" ]' not in open_ or 'git hash-object' not in open_ or 'contents/${f}?ref=${TRUSTED_SHA}' not in open_:
         out.append('open must compare each fetched file with its git object id')
+    fetching = open_.split('Fetch the opener')[1].split('Write the package of this run')[0]
+    compare, promote = fetching.find('[ "$got" = "$want" ]'), fetching.find('mv "$RUNNER_TEMP/fetched/${name}" "$RUNNER_TEMP/exec/${name}"')
+    if '> "$RUNNER_TEMP/fetched/${name}"' not in fetching or '> "$RUNNER_TEMP/exec/' in fetching or not 0 <= compare < promote or 'rm -f "$RUNNER_TEMP/fetched/${name}"' not in fetching:
+        out.append('open must write a fetched file to a temporary path and promote it to the executed path only after the git object id agrees (git object id)')
     for name in ('mechanical_update_open.py', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_receipt.py', 'D19.json'):
         if name not in open_.split('Write the package of this run')[0]:
             out.append(f'open must fetch {name}')
@@ -333,6 +337,44 @@ class OpenWorkflowContractTests(unittest.TestCase):
                 self.assertEqual((receipt['result'], receipt['exit'], receipt['reasons'][0]['code'], receipt['run_id']), ('HOLD', '2', code, '9'))
         proc, out, receipt = self.run_outcome(selection=selected, produced=produced, ref='refs/heads/other')
         self.assertEqual((out.strip(), receipt['reasons'][0]['code']), ('refused=true', 'MECHANICAL_UPDATE_DISABLED'))
+
+    def run_fetch(self, *, wrong=()):
+        """The fetch step of open with a gh that serves this repository's files; ``wrong`` names the files whose announced object id is false."""
+        import base64
+        import os
+        import subprocess
+        import tempfile
+        step = self.steps_of('open')['Fetch the opener, the eligibility module, the merge module and the policy from the protected SHA']
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / 'bin').mkdir()
+            gh = root / 'bin' / 'gh'
+            lines = ['#!/bin/sh', 'path="${2#repos/o/r/contents/}"', 'path="${path%%\\?ref=*}"', 'case "$path" in']
+            for rel in ('pipeline/scripts/mechanical_update_open.py', 'pipeline/scripts/mechanical_update_eligibility.py', 'pipeline/scripts/mechanical_update_merge.py',
+                        'pipeline/scripts/mechanical_update_receipt.py', 'pipeline/mechanical-update/D19.json'):
+                data = (ROOT / rel).read_bytes()
+                sha = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True, check=True).stdout.decode().strip()
+                if rel.rsplit('/', 1)[1] in wrong:
+                    sha = '0' * 40
+                body = json.dumps({'sha': sha, 'content': base64.b64encode(data).decode()})
+                lines.append(f"  {rel}) printf '%s' '{body}';;")
+            lines += ['  *) exit 9;;', 'esac']
+            gh.write_text('\n'.join(lines) + '\n')
+            os.chmod(gh, 0o755)
+            env = {'PATH': f"{root / 'bin'}:{os.environ['PATH']}", 'RUNNER_TEMP': str(root), 'GH_TOKEN': 't', 'REPO': 'o/r', 'TRUSTED_SHA': 'a' * 40}
+            proc = subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True, text=True, check=False)
+            return proc, sorted(p.name for p in (root / 'exec').glob('*')) if (root / 'exec').exists() else []
+
+    def test_the_fetch_puts_a_file_on_the_executed_path_only_after_its_object_id_agrees(self):
+        proc, files = self.run_fetch()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_open.py', 'mechanical_update_receipt.py'])
+        for name in ('mechanical_update_receipt.py', 'mechanical_update_open.py', 'D19.json'):
+            with self.subTest(refused=name):
+                proc, files = self.run_fetch(wrong=(name,))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(name, files)  # the refused bytes are nowhere on the path a later always() step would run
+        self.refused(self.mutated('> "$RUNNER_TEMP/fetched/${name}"', '> "$RUNNER_TEMP/exec/${name}"'), 'git object id')
 
     def test_record_only_uploads_the_receipt(self):
         self.refused(self.mutated('    needs: open\n    if: ${{ always() && !cancelled() }}', '    if: ${{ always() && !cancelled() }}'), 'whatever it did')
