@@ -100,6 +100,29 @@ class ExecutorAnswerTests(unittest.TestCase):
                 doc = self.of(None, code)
                 self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', '4', 'MERGE_RESULT_MISSING'))
 
+    def test_an_executor_that_started_and_left_no_exit_is_unknown_even_with_an_answer(self):
+        for answer in (None, self.answer()):
+            with self.subTest(answer=bool(answer)):
+                doc = self.of(answer, rc.NO_EXIT)
+                self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code']), ('MERGE_OUTCOME_UNKNOWN', '4', 'MERGER_NO_EXIT'))
+                self.assertIsNone(doc['merge_commit_sha'])
+
+    def test_a_merged_answer_whose_decision_carries_no_head_base_or_digest_is_never_green(self):
+        good = self.answer()
+        blank = {**good, 'head_sha': None, 'base_sha': None, 'decision_sha256': None}
+        for label, dec, sha in (('null on both sides', {'decision': 'ELIGIBLE'}, None), ('digest absent on both', decision(), None)):
+            with self.subTest(case=label):
+                doc = rc.of_the_merger(IDS, blank if dec == {'decision': 'ELIGIBLE'} else {**good, 'decision_sha256': None}, '0', dec, sha)
+                self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
+
+    def test_a_null_head_or_base_on_both_sides_is_no_agreement_even_with_a_valid_digest(self):
+        good = self.answer()
+        for key in ('head_sha', 'base_sha'):
+            with self.subTest(key=key):
+                dec = {**decision(), key: None}
+                doc = rc.of_the_merger(IDS, {**good, key: None, 'decision_sha256': 'a' * 64}, '0', dec, 'a' * 64)
+                self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
+
     def test_an_executor_that_never_ran_is_a_hold_because_nothing_could_have_been_written(self):
         doc = self.of(None, '')
         self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code']), ('HOLD', '2', 'MERGER_NOT_RUN'))

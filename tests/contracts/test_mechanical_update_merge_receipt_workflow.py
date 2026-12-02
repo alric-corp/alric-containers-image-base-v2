@@ -135,6 +135,28 @@ class ReceiptWorkflowTests(unittest.TestCase):
                 self.assertEqual((proc.returncode, out.strip()), (0, 'refused=true'), proc.stderr)
                 self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code'], doc['pr'], doc['run_id']), ('HOLD', '2', code, '301', '9'))
 
+    def run_receipt_step(self, *, exit_code, outcome):
+        step = steps_of('merge')['Write the receipt that binds the pull request to what happened']
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / 'exec').mkdir()
+            for script in ('mechanical_update_merge_receipt.py', 'mechanical_update_merge.py', 'mechanical_update_eligibility.py'):
+                (root / 'exec' / script).write_bytes((ROOT / 'pipeline' / 'scripts' / script).read_bytes())
+            (root / 'exec' / 'decision.json').write_text(json.dumps(decision()))
+            env = {'PATH': os.environ['PATH'], 'RUNNER_TEMP': str(root), 'EXIT_CODE': exit_code, 'MERGE_OUTCOME': outcome, 'DECISION_SHA256': '',
+                   'PR': '301', 'RUN_ID': '9', 'RUN_ATTEMPT': '1', 'TRUSTED_SHA': BASE, 'GITHUB_STEP_SUMMARY': str(root / 'sum'), 'GITHUB_OUTPUT': str(root / 'out')}
+            proc = subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True, text=True, check=False)
+            file = root / 'receipt' / 'merge-receipt.json'
+            return proc, json.loads(file.read_text()) if file.exists() else None
+
+    def test_an_executor_that_started_and_left_no_exit_is_unknown_and_one_that_never_started_is_a_hold(self):
+        for label, outcome, result, code in (('never started', 'skipped', 'HOLD', 'MERGER_NOT_RUN'), ('timed out', 'cancelled', 'MERGE_OUTCOME_UNKNOWN', 'MERGER_NO_EXIT'),
+                                             ('failed hard', 'failure', 'MERGE_OUTCOME_UNKNOWN', 'MERGER_NO_EXIT')):
+            with self.subTest(case=label):
+                proc, doc = self.run_receipt_step(exit_code='', outcome=outcome)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual((doc['result'], doc['reasons'][0]['code']), (result, code), proc.stderr)
+
     def run_record(self, *, merge_receipt='', sealed=None, listing='7', run='9000', attempt='1'):
         steps = steps_of('record')
         collect = steps['Collect the receipt (the one of the merge job, or the refusal the verify job sealed in its artifact)']['run']

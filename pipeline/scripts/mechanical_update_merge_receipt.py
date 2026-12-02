@@ -39,6 +39,7 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 DETAIL_LIMIT = 300
 MAX_LINE = 256 * 1024
+NO_EXIT = 'none'  # the workflow's word for an executor that started and recorded no exit
 IDENTITIES = ('pr', 'run_id', 'run_attempt', 'trusted_sha')
 
 
@@ -110,6 +111,9 @@ def of_the_merger(ids, answer, exit_code, decision, decision_sha256):
     """The receipt of the executor's answer, with the run's verdict in ``exit``: nothing ambiguous is ever success."""
     if exit_code == '':  # the executor step never ran: nothing could have been written
         return receipt(ids, 'HOLD', [{'code': 'MERGER_NOT_RUN', 'detail': 'a step before the executor ended the job'}], decision, decision_sha256)
+    if exit_code == NO_EXIT:  # it started and never recorded an exit (timeout, cancel): the write may have happened
+        return receipt(ids, 'MERGE_OUTCOME_UNKNOWN', [{'code': 'MERGER_NO_EXIT', 'detail': 'the executor started and left no exit (timeout or cancel)'}],
+                       decision, decision_sha256)
     if not isinstance(answer, dict):
         return receipt(ids, 'MERGE_OUTCOME_UNKNOWN', [{'code': 'MERGE_RESULT_MISSING', 'detail': f'the executor ended with exit {exit_code[:8]} and left no readable answer'}],
                        decision, decision_sha256)
@@ -122,8 +126,10 @@ def of_the_merger(ids, answer, exit_code, decision, decision_sha256):
     commit = answer.get('merge_commit_sha')
     ok = (str(answer.get('pr')) == ids['pr'] if answer.get('pr') is not None else not merged)
     if merged:
-        ok = ok and whole_pr(answer.get('pr')) and isinstance(commit, str) and SHA1.fullmatch(commit) and answer.get('decision_sha256') == decision_sha256 \
-            and answer.get('head_sha') == (decision or {}).get('head_sha') and answer.get('base_sha') == (decision or {}).get('base_sha')
+        known = of_the_decision(decision)  # what the decision itself carries in shape: a null on both sides is no agreement
+        ok = ok and whole_pr(answer.get('pr')) and isinstance(commit, str) and SHA1.fullmatch(commit) and bool(known['head_sha']) and bool(known['base_sha']) \
+            and isinstance(decision_sha256, str) and bool(SHA256.fullmatch(decision_sha256)) and answer.get('decision_sha256') == decision_sha256 \
+            and answer.get('head_sha') == known['head_sha'] and answer.get('base_sha') == known['base_sha']
     if not ok:
         return receipt(ids, 'MERGE_OUTCOME_UNKNOWN', [{'code': 'MERGE_RESULT_INCOHERENT', 'detail': f'the {result} answer misses or contradicts what it must carry'}],
                        decision, decision_sha256)

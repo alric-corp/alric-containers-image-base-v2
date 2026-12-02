@@ -237,6 +237,7 @@ jobs:
         if: ${{ always() && steps.guard.outputs.enabled == 'true' }}
         env:
           EXIT_CODE: ${{ steps.merge.outputs.exit }}
+          MERGE_OUTCOME: ${{ steps.merge.outcome }}
           DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
           PR: ${{ inputs.pr }}
           RUN_ID: ${{ github.run_id }}
@@ -245,6 +246,8 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/receipt"
+          # the executor step ran (any outcome but skipped) and wrote no exit (timeout, cancel): the write may have happened
+          if [ -z "$EXIT_CODE" ] && [ "$MERGE_OUTCOME" != "skipped" ]; then EXIT_CODE=none; fi
           rc=0
           python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge_receipt.py" merge --decision "$RUNNER_TEMP/exec/decision.json" --decision-sha256 "$DECISION_SHA256" \
             --result "$RUNNER_TEMP/exec/merge-result.json" --exit-code "$EXIT_CODE" --pr "$PR" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
