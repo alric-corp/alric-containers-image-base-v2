@@ -372,9 +372,9 @@ São passos planejados. **Nada é habilitado por este documento.** Cada passo di
 | # | Passo | Exige | Pressupõe |
 | --- | --- | --- | --- |
 | A-1 | Inventário dos consumidores: quem, de qual registry e por qual referência hoje | owner e donos dos consumidores | **[ND]** sem tarefa (D-KI38-2) |
-| A-2 | Jornada do consumidor publicada e contrato de verificação republicado | KI-40 aceita; DEC-35 | PC-01 |
+| A-2 | Jornada do consumidor publicada e contrato de verificação republicado. O texto verificável é [jornada-consumidor-v2.md](jornada-consumidor-v2.md); o destino da republicação é do Owner | KI-40 aceita; DEC-35 | PC-01 |
 | A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 e janela de adoção (D-KI38-1) | GR-1 a GR-5 e GR-7 cumpridos e os componentes de GR-6 anteriores à adoção (§5.2) |
-| A-4 | Verificação pelo consumidor: digest, assinatura, SPDX e provenance pelo contrato aceito | KI-40, critério 1 | PC-01 |
+| A-4 | Verificação pelo consumidor: digest, assinatura, SPDX e provenance pelo contrato aceito, pelos passos de [jornada-consumidor-v2.md](jornada-consumidor-v2.md) §2 a §4 | KI-40, critério 1 | PC-01 |
 | A-5 | Demais consumidores, na ordem decidida | D-KI38-2 | A-3 sem gatilho do §5.1 |
 
 **Dispatch.** **[REQ]** Os workflows rodam por dispatch no SHA autorizado, e o cron só vem depois dos runs manuais {RM:115}. Cada sessão AWS precisa da janela registrada pelo owner que a autoriza {CL09:834}. **[PROP]** A ordem abaixo segue a cadeia AWS-2 {RM:141-152} e a M4-01 {RM:115}:
