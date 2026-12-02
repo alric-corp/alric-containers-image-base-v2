@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Assemble the hosted #215 detector inputs from official DEV artifacts."""
+
+import argparse
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import hashlib
+from http.client import HTTPException
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+original_path = sys.path.copy()
+try:
+    # The hosted entry point has an exact checkout and uses Python -I. The test suite uses its installed package.
+    sys.path[:0] = [str(ROOT), str(ROOT / 'pipeline' / 'scripts')]
+    if __name__ == '__main__':
+        sys.path.insert(0, str(ROOT / 'src'))
+    import cycle_actions_adapter as actions
+    import cycle_baseline_produce as baseline
+    import independent_read_dev as reader
+    from distroless_factory.catalog.units import canonical_units
+    from distroless_factory.drivers.verifier_tools import TRIVY_PIN
+    from distroless_factory.lifecycle.identity import BuildTag, OperationId, ProducerIdentity, ReleaseId
+    from tools.wolfi_monitor import captura, detecta_diaria
+finally:
+    sys.path[:] = original_path
+
+
+REPOSITORY = reader.REPOSITORY
+REPO_API = f'/repos/{REPOSITORY}/actions'
+READ_WORKFLOW = 'independent-read-dev.yml'
+READ_ARTIFACT = 'factory-v2-dev-independent-read-reports'
+PROMOTION_ARTIFACT = 'factory-v2-dev-promote-reports'
+MAX_AGE = timedelta(hours=24)
+MAX_SPAN = re.compile(r'r[1-9][0-9]{0,17}-a[1-9][0-9]{0,2}')
+PLATFORMS = ('x86_64', 'aarch64')
+STAGED = 'stable.json'
+REPORT = 'deteccao.json'
+TOOL = 'tools/wolfi_monitor/detecta_diaria'
+
+
+class Unavailable(Exception):
+    """A bounded, sanitized reason to omit the input from evaluation."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Unavailable(reason)
+
+
+def sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def stamp(timestamp):
+    return timestamp.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def instant(value):
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise Unavailable('INSTANTE_INVALIDO') from None
+    require(timestamp.utcoffset() == timedelta(0), 'INSTANTE_INVALIDO')
+    return timestamp
+
+
+def inside_window(value, now):
+    return timedelta(0) <= now - instant(value) <= MAX_AGE
+
+
+def strict_document(raw):
+    try:
+        result = baseline.baseline.strict_json(raw)
+    except baseline.baseline.Unread:
+        raise Unavailable('JSON_INVALIDO') from None
+    require(isinstance(result, dict), 'JSON_INVALIDO')
+    return result
+
+
+def write_json(path, document):
+    with path.open('x', encoding='utf-8') as file:
+        json.dump(document, file, ensure_ascii=False, allow_nan=False)
+        file.write('\n')
+
+
+def read_file(path, limit=baseline.SBOM_LIMIT):
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit, 'ARQUIVO_FORA_DO_LIMITE')
+    return raw
+
+
+def zip_members(raw, wanted, limit):
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            require(len(set(names)) == len(names) and set(wanted) <= set(names), 'ZIP_MEMBROS_INVALIDOS')
+            result = {}
+            remaining = limit
+            for name in wanted:
+                info = archive.getinfo(name)
+                require(0 < info.file_size <= remaining, 'ZIP_FORA_DO_LIMITE')
+                with archive.open(info) as member:
+                    body = member.read(remaining + 1)
+                require(len(body) == info.file_size, 'ZIP_MEMBRO_INCOMPLETO')
+                result[name] = body
+                remaining -= len(body)
+            return result
+    except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+        raise Unavailable('ZIP_INVALIDO') from None
+
+
+class GitHubEvidence:
+    """GETs only. The token never reaches the separately fetched artifact URL."""
+
+    def __init__(self, producer, token):
+        self.producer = producer
+        self.token = token
+        self.get_attempt = reader.github_reader(token)
+        self.listing = actions.HttpReader(credential=lambda: token, timeout=25)
+        self.opener = build_opener(reader._NoRedirect()).open
+
+    def attempt(self, run, workflow, expected_sha=None):
+        item = self.get_attempt(f'{REPO_API}/runs/{run.run}/attempts/{run.attempt}')
+        head_sha = item.get('head_sha')
+        require(isinstance(head_sha, str) and reader.SHA.fullmatch(head_sha)
+                and (expected_sha is None or head_sha == expected_sha)
+                and item.get('head_branch') == 'develop'
+                and reader._run_matches(item, self.producer, run, head_sha, f'.github/workflows/{workflow}'),
+                'TENTATIVA_NAO_AUTENTICADA')
+        return item
+
+    def artifact(self, attempt, name, limit):
+        status, listing = self.listing.get(f'{REPO_API}/runs/{attempt["id"]}/artifacts', {'per_page': 100})
+        rows = listing.get('artifacts') if isinstance(listing, dict) else None
+        require(status == 200 and isinstance(rows, list)
+                and type(listing.get('total_count')) is int and listing['total_count'] == len(rows) <= 100,
+                'INVENTARIO_DE_ARTIFACTS_INCOMPLETO')
+        candidates = [item for item in rows if isinstance(item, dict) and item.get('name') == name]
+        require(len(candidates) == 1, 'ARTIFACT_AUSENTE_OU_AMBIGUO')
+        item = candidates[0]
+        reference = item.get('workflow_run')
+        repository_id = self.producer.repository_id
+        require(isinstance(reference, dict)
+                and reference.get('id') == attempt['id']
+                and reference.get('head_sha') == attempt['head_sha']
+                and reference.get('head_branch') == 'develop'
+                and reference.get('repository_id') == reference.get('head_repository_id') == repository_id
+                and type(item.get('id')) is int and item['id'] > 0 and item.get('expired') is False
+                and type(item.get('size_in_bytes')) is int and 0 < item['size_in_bytes'] <= limit
+                and isinstance(item.get('digest'), str) and baseline.baseline.DIGEST.fullmatch(item['digest'])
+                and instant(attempt['run_started_at']) <= instant(item.get('created_at')) <= instant(attempt['updated_at']),
+                'ARTIFACT_NAO_AUTENTICADO')
+        raw = self.download(item['id'], item['size_in_bytes'])
+        require(len(raw) == item['size_in_bytes'] and f'sha256:{sha256(raw)}' == item['digest'],
+                'ZIP_DIVERGE_DO_ARTIFACT')
+        return raw, {'id': item['id'], 'nome': name, 'digest': item['digest']}
+
+    def download(self, artifact_id, size):
+        request = Request(f'{actions.API}{REPO_API}/artifacts/{artifact_id}/zip', headers={
+            'Authorization': f'Bearer {self.token}', 'Accept': actions.ACCEPT,
+            'X-GitHub-Api-Version': actions.API_VERSION,
+        })
+        try:
+            with self.opener(request, timeout=25):
+                raise Unavailable('RESPOSTA_DO_ARTIFACT_INESPERADA')
+        except HTTPError as error:
+            with error:
+                require(error.code == 302 and bool(error.headers.get('Location')), 'ZIP_INDISPONIVEL')
+                location = urlsplit(error.headers['Location'])
+        require(location.scheme == 'https' and location.hostname is not None
+                and location.hostname.endswith('.blob.core.windows.net') and location.port is None
+                and location.username is None and location.password is None and not location.fragment,
+                'DESTINO_DO_ZIP_RECUSADO')
+        with self.opener(Request(location.geturl()), timeout=60) as response:
+            require(response.status == 200, 'ZIP_INDISPONIVEL')
+            return response.read(size + 1)
+
+
+def selection(raw, units):
+    result = {}
+    words = raw.split()
+    require(len(words) <= len(units), 'SELECAO_INVALIDA')
+    for word in words:
+        unit, _, release = word.partition('=')
+        require(unit in units and unit not in result and MAX_SPAN.fullmatch(release), 'SELECAO_INVALIDA')
+        result[unit] = ReleaseId.parse(release).build
+    return result
+
+
+def promotion_tags(document, producer, evidence, operation, operation_sha):
+    release = document['plan']['release']
+    digests = evidence['independent_read']['stable']
+    require(document.get('record') == 'operation-report'
+            and type(document.get('schema_version')) is int and document['schema_version'] in (1, 2, 3)
+            and document.get('command') == 'promote' and document.get('environment') == 'DEV'
+            and document.get('op_id') == operation and document.get('outcome') == 'DONE'
+            and document.get('exit_code') == 0 and document.get('error') is None
+            and document['provenance']['executor']['revision'] == operation_sha
+            and release['ref'] == {'release_id': evidence['release'], 'producer': asdict(producer)}
+            and release['source_sha'] == evidence['build_sha'] and release['units'] == [evidence['unit']],
+            'PROMOCAO_DIVERGENTE')
+    images = release['images']
+    require(isinstance(images, list) and len(images) == len(digests), 'PROMOCAO_DIVERGENTE')
+    tags = {}
+    for image in images:
+        member = image['artifact']
+        tag = BuildTag.parse(image['build_tag'])
+        require(member in digests and member not in tags and image['digest'] == digests[member]
+                and str(tag.release_id) == evidence['release'], 'PROMOCAO_DIVERGENTE')
+        tags[member] = str(tag)
+    return tags
+
+
+def collect_unit(github, unit, run, out, now):
+    attempt = github.attempt(run, READ_WORKFLOW)
+    raw, read_artifact = github.artifact(attempt, f'{READ_ARTIFACT}-{run}', baseline.REPORT_LIMIT)
+    read_raw = zip_members(raw, ('independent-read.json',), baseline.REPORT_LIMIT)['independent-read.json']
+    report = strict_document(read_raw)
+    require(report.get('record') == 'independent-promotion-observation-dev'
+            and report.get('collector') == {'run': str(run), 'sha': attempt['head_sha']}
+            and report.get('collection') == {'complete': True, 'coherent': True}
+            and report['promotion']['run_conclusion'] == 'success', 'LEITURA_STABLE_INSUFICIENTE')
+    evidence = baseline.report_evidence(unit, report)
+    started = instant(report.get('started_at'))
+    completed = instant(report.get('completed_at'))
+    require(instant(attempt['run_started_at']) <= started <= completed <= instant(attempt['updated_at'])
+            and inside_window(report['completed_at'], now), 'LEITURA_STABLE_FORA_DA_JANELA')
+
+    op = OperationId.parse(report['operation'])
+    promote = github.attempt(op.run, 'promote-dev.yml', report['operation_sha'])
+    promote_zip, promote_artifact = github.artifact(promote, f'{PROMOTION_ARTIFACT}-{op.run}', baseline.REPORT_LIMIT)
+    promote_raw = zip_members(promote_zip, ('3-promote.json',), baseline.REPORT_LIMIT)['3-promote.json']
+    require(sha256(promote_raw) == report['promotion']['report_sha256'], 'RELATORIO_DA_PROMOCAO_DIVERGENTE')
+    tags = promotion_tags(strict_document(promote_raw), github.producer, evidence, str(op), report['operation_sha'])
+
+    build = ReleaseId.parse(evidence['release']).build
+    build_attempt = github.attempt(build, actions.BUILD_WORKFLOW, evidence['build_sha'])
+    sbom_zip, sbom_artifact = github.artifact(build_attempt, f'sbom-and-build-inputs-{build.attempt}', baseline.SBOM_LIMIT)
+    members = sorted(evidence['independent_read']['stable'])
+    paths = [f'{member}.oci/{path}' for member in members for path in
+             ('validated-index.json', baseline.INDEX_SBOM, *(path for _, path in baseline.PLATFORMS))]
+    files = zip_members(sbom_zip, paths, baseline.SBOM_LIMIT)
+    baseline.bind_sbom(unit, report, sbom_zip)
+    platforms = {item['member']: item['platforms'] for item in report['members']}
+    unit_dir = out / unit
+    unit_dir.mkdir()
+    result = []
+    for member in members:
+        manifest = {'membro': member, 'digest': evidence['independent_read']['stable'][member],
+                    'tag': tags[member], 'plataformas': {}}
+        for arch, (platform, path) in zip(PLATFORMS, baseline.PLATFORMS, strict=True):
+            content = files[f'{member}.oci/{path}']
+            location = unit_dir / f'{member}-{arch}.spdx.json'
+            location.write_bytes(content)
+            manifest['plataformas'][arch] = {'sbom': {'arquivo': str(location), 'sha256': sha256(content)},
+                                            'digest_plataforma': platforms[member][platform]}
+        result.append(manifest)
+    return {'unidade': unit, 'release': evidence['release'], 'membros': result,
+            'procedencia': {
+                'leitura': {'run': str(run), 'sha': attempt['head_sha'], 'zip': read_artifact,
+                            'membro': 'independent-read.json', 'sha256': sha256(read_raw),
+                            'observada_em': evidence['independent_read']['completed_at']},
+                'promocao': {'operacao': str(op), 'sha': report['operation_sha'], 'zip': promote_artifact,
+                            'membro': '3-promote.json', 'sha256': sha256(promote_raw)},
+                'registro_da_release_sha256': evidence['release_record']['object_sha256'],
+                'sbom': {'run': str(build), 'sha': evidence['build_sha'], 'zip': sbom_artifact},
+            }}
+
+
+def collect(github, raw_selection, out, units, now):
+    out.mkdir()
+    result = {'unidades': [], 'indisponiveis': {}}
+    try:
+        selected = selection(raw_selection, units)
+    except Unavailable as error:
+        result['codigo'] = str(error)
+        return result
+    for unit in sorted(units):
+        if unit not in selected:
+            result['indisponiveis'][unit] = 'SEM_LEITURA_STABLE_ADMITIDA'
+            continue
+        try:
+            result['unidades'].append(collect_unit(github, unit, selected[unit], out, now))
+        except Unavailable as error:
+            result['indisponiveis'][unit] = str(error)
+        except (actions.ClientError, reader.GitHubReadError, reader.IncompleteRead, baseline.Refused,
+                OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
+            result['indisponiveis'][unit] = 'EVIDENCIA_DA_RELEASE_RECUSADA'
+    return result
+
+
+def command(args, folder):
+    # Only the binary and its public data are in scope for a scan.
+    return subprocess.run(args, cwd=folder, env={'PATH': os.defpath, 'HOME': str(folder), 'TZ': 'UTC'},
+                          capture_output=True, timeout=90, check=True).stdout
+
+
+def scanner_database(trivy, cache, folder, now):
+    version = strict_document(command([trivy, '--cache-dir', cache, '--version', '--format', 'json'], folder))
+    metadata = read_file(cache / 'db' / 'metadata.json', baseline.REPORT_LIMIT)
+    database = strict_document(metadata)
+    require(version.get('Version') == TRIVY_PIN and version.get('VulnerabilityDB') == database
+            and inside_window(database.get('UpdatedAt'), now), 'TRIVY_OU_BANCO_FORA_DO_CONTRATO')
+    return {'versao': TRIVY_PIN, 'atualizado_em': database['UpdatedAt'], 'metadata_sha256': sha256(metadata)}
+
+
+def scan_unit(unit, trivy, cache, folder):
+    result = {'unidade': unit['unidade'], 'release': unit['release'], 'membros': []}
+    members = []
+    for entry in unit['membros']:
+        member = {key: entry[key] for key in ('membro', 'digest', 'tag')}
+        member['plataformas'] = {}
+        for arch, detail in entry['plataformas'].items():
+            sbom = detail['sbom']
+            path = Path(sbom['arquivo'])
+            require(sha256(read_file(path)) == sbom['sha256'], 'SBOM_ALTERADO_ANTES_DO_SCAN')
+            target = folder / f'{entry["membro"]}-{arch}.trivy.json'
+            started = now_utc()
+            command([trivy, 'sbom', '--scanners', 'vuln', '--format', 'json', '--cache-dir', cache,
+                     '--skip-db-update', '--skip-java-db-update', '--offline-scan', '--disable-telemetry',
+                     '--skip-version-check', '--output', target, path], folder)
+            raw = read_file(target)
+            report = strict_document(raw)
+            require(report.get('ArtifactName') == str(path)
+                    and started <= instant(report.get('CreatedAt')) <= now_utc()
+                    and sha256(read_file(path)) == sbom['sha256'], 'SCAN_SPDX_DIVERGENTE')
+            try:
+                detecta_diaria.achados(report, TRIVY_PIN)
+            except detecta_diaria.EntradaInvalida:
+                raise Unavailable('SCAN_SPDX_DIVERGENTE') from None
+            scan = {'arquivo': str(target), 'sha256': sha256(raw)}
+            member['plataformas'][arch] = {'sbom': sbom, 'trivy': scan}
+        result['membros'].append(member)
+        members.append({
+            'membro': member['membro'], 'digest': member['digest'], 'tag': member['tag'],
+            'plataformas': {arch: {'digest': entry['plataformas'][arch]['digest_plataforma'],
+                                   'sbom_sha256': detail['sbom']['sha256'], 'trivy_sha256': detail['trivy']['sha256']}
+                            for arch, detail in member['plataformas'].items()},
+        })
+    return result, {'unidade': result['unidade'], 'release': result['release'],
+                    **unit['procedencia'], 'membros': members}
+
+
+def availability(state, **details):
+    return {'estado': state, 'run': os.environ.get('GITHUB_RUN_ID'), 'tentativa': os.environ.get('GITHUB_RUN_ATTEMPT'),
+            'source_sha': os.environ.get('GITHUB_SHA'), **details}
+
+
+def unavailable(out, code, failed=None):
+    # No unit array: even a consumer that ignores availability must refuse the document.
+    out.mkdir(exist_ok=True)
+    if not (out / REPORT).exists():
+        write_json(out / REPORT, {'esquema': 1, 'ferramenta': TOOL,
+                                  'agora': stamp(now_utc()),
+                                  'disponibilidade': availability('INDISPONIVEL', codigo=code, unidades=failed or {})})
+
+
+def apply_availability(report, evidence, missing, database):
+    for row in report['unidades']:
+        code = missing.get(row['unidade'])
+        if code is not None:
+            row.update(acao='INDETERMINADO', acoes={'INDETERMINADO': 1}, motivo=code, achados=[], gatilhos_seletor=[])
+    report['resumo'] = {row['unidade']: row['acao'] for row in report['unidades']}
+    report['disponibilidade'] = availability(
+        'PARCIAL' if missing or not report.get('fontes', {}).get('monitor') else 'DISPONIVEL',
+        unidades=missing, evidencias=evidence, banco_trivy=database,
+        monitor='DISPONIVEL' if report.get('fontes', {}).get('monitor') else 'INDISPONIVEL',
+    )
+
+
+def detect(inputs, trivy, cache, out):
+    staged = strict_document(read_file(inputs / STAGED, baseline.REPORT_LIMIT))
+    missing = staged['indisponiveis']
+    if not staged['unidades']:
+        unavailable(out, staged.get('codigo', 'SEM_EVIDENCIA_STABLE_AUTENTICADA'), missing)
+        return
+    work = out.parent / 'self-healing-capture'
+    work.mkdir()
+    database = scanner_database(trivy, cache, work, now_utc())
+    units, evidence = [], []
+    for item in staged['unidades']:
+        try:
+            require(inside_window(item['procedencia']['leitura']['observada_em'], now_utc()),
+                    'LEITURA_STABLE_FORA_DA_JANELA')
+            unit, proof = scan_unit(item, trivy, cache, work)
+        except Unavailable as error:
+            missing[item['unidade']] = str(error)
+            continue
+        except (OSError, subprocess.SubprocessError):
+            missing[item['unidade']] = 'SCAN_SPDX_INDISPONIVEL'
+            continue
+        units.append(unit)
+        evidence.append(proof)
+    if not units:
+        unavailable(out, 'SEM_SCAN_SPDX_AUTENTICADO', missing)
+        return
+    require(scanner_database(trivy, cache, work, now_utc()) == database, 'BANCO_TRIVY_MUDOU_NO_SCAN')
+    capture = work / 'fontes'
+    prepared = {'esquema': 1, 'trivy_versao': TRIVY_PIN, 'unidades': units}
+    try:
+        status = captura.capturar(prepared, str(capture), str(ROOT))
+    except (captura.CapturaInvalida, OSError, ValueError):
+        raise Unavailable('CAPTURA_OFICIAL_INDISPONIVEL') from None
+    require(status in (0, 11), 'CAPTURA_OFICIAL_INDISPONIVEL')
+    assessed = now_utc()
+    require(all(inside_window(item['leitura']['observada_em'], assessed) for item in evidence),
+            'LEITURA_STABLE_FORA_DA_JANELA')
+    result = work / 'resultado'
+    status = detecta_diaria.main(['--entrada', str(capture / 'manifesto.json'), '--agora', stamp(assessed),
+                                '--saida', str(result), '--chave-fixada', str(ROOT / captura.CHAVE_FIXADA)])
+    require(status in (0, 11), 'DETECCAO_RECUSADA')
+    document = strict_document(read_file(result / REPORT))
+    apply_availability(document, evidence, missing, database)
+    out.mkdir()
+    write_json(out / REPORT, document)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    steps = parser.add_subparsers(dest='step', required=True)
+    fetch = steps.add_parser('collect')
+    fetch.add_argument('--read-runs', required=True)
+    evaluate = steps.add_parser('detect')
+    for name in ('inputs', 'trivy', 'cache'):
+        evaluate.add_argument(f'--{name}', type=Path, required=True)
+    steps.add_parser('unavailable')
+    for step in steps.choices.values():
+        step.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.step == 'collect':
+        producer = ProducerIdentity(REPOSITORY, int(os.environ['GITHUB_REPOSITORY_ID']),
+                                    int(os.environ['GITHUB_REPOSITORY_OWNER_ID']))
+        github = GitHubEvidence(producer, os.environ['GITHUB_TOKEN'])
+        units = {item.unit_id for item in canonical_units()}
+        result = collect(github, args.read_runs, args.out.resolve(), units, now_utc())
+        write_json(args.out / STAGED, result)
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            print(f'available={str(bool(result["unidades"])).lower()}', file=output)
+    elif args.step == 'detect':
+        try:
+            detect(args.inputs.resolve(), args.trivy.resolve(), args.cache.resolve(), args.out.resolve())
+        except Unavailable as error:
+            unavailable(args.out, str(error))
+        except (OSError, subprocess.SubprocessError):
+            unavailable(args.out, 'CAPTURA_OU_SCAN_INDISPONIVEL')
+    else:
+        unavailable(args.out, 'EXECUCAO_INTERROMPIDA')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
