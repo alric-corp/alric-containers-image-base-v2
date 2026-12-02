@@ -481,7 +481,7 @@
       "window": "dev-2026102401"
     },
     "caller_arn": "arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
-    "config_sha256": "6eb7307ee28fc47b279b359f6457502cabe58dea098a641bb4bb1cb83c628f7b",
+    "config_sha256": "0fe9b881ec5bb02599727baef123806d8c16334fae93458405edd8c51ad34166",
     "executor": {
       "package": "distroless-factory",
       "revision": null,
