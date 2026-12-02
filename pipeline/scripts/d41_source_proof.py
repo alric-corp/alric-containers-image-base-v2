@@ -391,7 +391,10 @@ def tag_object_target(obj: dict, deref_body: bytes | None, ref: str) -> tuple[di
         doc = json.loads(deref_body) if deref_body else None
     except ValueError:
         doc = None
-    if not isinstance(doc, dict) or doc.get("sha") != obj.get("sha") or doc.get("tag") != ref:
+    announced = obj.get("sha")
+    if not isinstance(announced, str) or not _SHA40.fullmatch(announced):
+        return None, "the reference announces no valid tag object (40 hex)"
+    if not isinstance(doc, dict) or doc.get("sha") != announced or doc.get("tag") != ref:
         return None, "the tag object answered is not the one the reference announced"
     target = doc.get("object")
     return (target, None) if isinstance(target, dict) else (None, "the tag object has no target")
@@ -792,6 +795,20 @@ def _gyp_doc(text: str):
     return doc if isinstance(doc, dict) else None
 
 
+def _odd_source_lists(node) -> bool:
+    """Whether any 'sources' list of a gyp document (in any target or condition) holds something other than names:
+    d46's reader keeps strings only, so such an element would be dropped without a word."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("sources", "sources+") and (not isinstance(value, list) or not all(isinstance(v, str) for v in value)):
+                return True
+            if _odd_source_lists(value):
+                return True
+    elif isinstance(node, list):
+        return any(_odd_source_lists(v) for v in node)
+    return False
+
+
 def gyp_list(text: str, target: str) -> tuple[set[str] | None, str]:
     """The whole source list of a gyp target, every branch (d46's reading), with the list variables of the same file
     expanded (<@(name) of its top-level 'variables', a list of plain names). (None, why) when the file cannot be read
@@ -800,6 +817,8 @@ def gyp_list(text: str, target: str) -> tuple[set[str] | None, str]:
     doc = _gyp_doc(text)
     if listed is None or doc is None:
         return None, "cannot be read"
+    if _odd_source_lists(doc):
+        return None, "a source list holds something other than names"
     variables = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
     names: set[str] = set()
     for entry in sorted(listed):
@@ -826,6 +845,12 @@ def _unexpanded_by_d46(gyp_text: str) -> bool:
     return listed is None or any(_D46_MISSES.search(entry) for entry in listed)
 
 
+def _absent_listed(view: NodeView, copy: str, names) -> list[str]:
+    """The names of a build list that the copy does not hold (at most three, sorted): a list that names a missing file
+    is not the list of this copy, and no absence is read from it."""
+    return sorted(n for n in names if not view.has(f"{copy}/{n}"))[:3]
+
+
 def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | None, str, str]:
     """(state or None, basis, the Node file to read). The build list of the copy is read whole before anything is
     claimed: ABSENT only when the list is read whole and does not name the file (nor, for an amalgamation, its file
@@ -843,8 +868,12 @@ def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | N
         tool = d46()
         gyp = tool.ZLIB_COPIES[copy]["gyp"]
         listed = tool.compiled_sources(view, view.version, copy)
-        if listed is None or _unexpanded_by_d46(view.node_text(gyp)):
+        whole = tool.compiled_sources(view, view.version, copy, whole_file=True)
+        if listed is None or whole is None or _unexpanded_by_d46(view.node_text(gyp)) or _odd_source_lists(_gyp_doc(view.node_text(gyp)) or {}):
             return "UNDETERMINED", f"{gyp} cannot be read whole by this tool", path
+        absent = _absent_listed(view, copy, (listed[0] | whole[0]) - {rel})
+        if absent:
+            return "UNDETERMINED", f"{gyp} names {', '.join(absent)}, which the copy does not hold: the list is not the copy's", path
         if rel in listed[0]:
             if present:
                 return None, f"{rel} is in the build list of the copy", path
@@ -856,10 +885,11 @@ def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | N
     names, why = gyp_list(view.node_text(build[1]), build[2])
     if names is None:
         return "UNDETERMINED", f"{build[1]}: {why}", path
-    if rel in names:
-        if present:
-            return None, f"{rel} is in {build[1]}", path
-        return "UNDETERMINED", f"{rel} is in {build[1]}, but the copy does not hold it", path
+    absent = _absent_listed(view, copy, names)
+    if absent:
+        return "UNDETERMINED", f"{build[1]} names {', '.join(absent)}, which the copy does not hold: the list is not the copy's", path
+    if rel in names:  # every name of the list is in the copy (checked just above)
+        return None, f"{rel} is in {build[1]}", path
     if present and path.endswith(HEADER_SUFFIXES):
         return None, f"{path} is in the copy (a header, taken as built)", path
     if build[0] == "gyp":

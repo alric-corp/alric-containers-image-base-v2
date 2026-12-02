@@ -26,7 +26,7 @@ Esta ferramenta decide esses advisories pelos bytes da fonte oficial de cada rel
 3. **Sem nenhum dos dois, só para o zlib:** o reconhecimento já aprovado do `d46_non_regression.py` (a guarda de `crc32_combine_gen64` da CVE-2026-27171).
 4. **No resto, `UNDETERMINED`.**
 
-**Tags citadas.** A resposta da referência tem de ser a de `refs/tags/<ref>`. Numa tag anotada, o objeto lido na segunda resposta tem de ser o anunciado na primeira, com o mesmo nome de tag. Faltando qualquer vínculo, o código citado fica sem prova. A prova vale para o commit resolvido na captura, não para o nome da tag: uma tag movida muda o recorte, e o `verificar` mostra a diferença.
+**Tags citadas.** A resposta da referência tem de ser a de `refs/tags/<ref>`. Numa tag anotada, a primeira resposta anuncia um objeto com SHA Git válido (40 hex), e a segunda tem de ser esse mesmo objeto, com o mesmo nome de tag. Isso vale na captura e no recorte. Faltando qualquer vínculo, o código citado fica sem prova. A prova vale para o commit resolvido na captura, não para o nome da tag: uma tag movida muda o recorte, e o `verificar` mostra a diferença.
 
 Só valem referências aos repositórios do componente: `madler/zlib` e o `third_party/zlib` do Chromium, `nghttp2/nghttp2`, `sqlite/sqlite` e `unicode-org/icu`.
 
@@ -37,7 +37,15 @@ Só valem referências aos repositórios do componente: `madler/zlib` e o `third
 | `FIXED` | Todo hunk que muda código tem o lado posterior onde ele pode rodar (fora de condicional do pré-processador, sem salto antes, fora de `if (0)`) e não tem o anterior. É a regra de patch do D46 |
 | `UNFIXED` | Os hunks têm só o lado anterior à correção |
 | `PRESENT` | O código citado está no arquivo compilado |
-| `ABSENT` | A lista de build da cópia é lida por inteiro antes, mesmo quando o arquivo não está na cópia. Ela não nomeia nenhum arquivo afetado, e, num amálgama selecionado por ela, nenhum arquivo afetado está na lista de arquivos concatenados (`Begin file`). Lista ilegível, entrada não expandida (inclusive `<!@(...)` e `>!@(...)`, que a leitura do D46 não marca), lista que nomeia um arquivo ausente da cópia, lista que não seleciona o amálgama e amálgama sem lista de arquivos dão `UNDETERMINED`. As listas de variáveis do próprio arquivo (`<@(sqlite_sources)`, `<@(nghttp2_sources)`) são expandidas. Num amálgama, o código da correção ou o citado também não pode aparecer sob outro nome |
+| `ABSENT` | A lista de build da cópia é lida por inteiro antes, mesmo quando o arquivo não está na cópia. Ela não nomeia nenhum arquivo afetado, e, num amálgama selecionado por ela, nenhum arquivo afetado está na lista de arquivos concatenados (`Begin file`). Dão `UNDETERMINED`:
+- lista ilegível;
+- entrada não expandida, inclusive `<!@(...)` e `>!@(...)`, que a leitura do D46 não marca;
+- elemento que não é um nome numa lista `sources`;
+- **qualquer** fonte listada que falte na cópia, não só o arquivo citado;
+- lista que não seleciona o amálgama;
+- amálgama sem lista de arquivos.
+
+ As listas de variáveis do próprio arquivo (`<@(sqlite_sources)`, `<@(nghttp2_sources)`) são expandidas. Num amálgama, o código da correção ou o citado também não pode aparecer sob outro nome |
 | `UNDETERMINED` | Os dois lados, nenhum, lista de build ilegível ou com entrada não expandida, fonte faltando |
 
 **O que é compilado, por componente:**
