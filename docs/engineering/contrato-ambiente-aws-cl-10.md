@@ -969,7 +969,7 @@ Os testes e contagens abaixo são requisitos da entrega futura. Evidência hist�
 Nenhum comando abaixo lê credencial, acessa a AWS ou depende da data corrente. A rede só é usada pelo `init`, para baixar `hashicorp/aws` 6.70.0 do `registry.terraform.io`, conferido contra o lock por `-lockfile=readonly` ([F20], VERIFICADO).
 
 ```sh
-W=/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts   # implementação Terraform da CO-06 nesta rodada
+W=/Users/USER/Desktop/distroless-solution/worktrees-v2/kiro-contracts   # implementação Terraform da CO-06 nesta rodada
 terraform fmt -check -recursive "$W/infra"
 for ROOT in bootstrap dev; do
   terraform -chdir="$W/infra/$ROOT" init -backend=false -input=false -lockfile=readonly
@@ -1107,7 +1107,7 @@ Executor: só o owner, com o próprio perfil nomeado (D-A7, D-A12). A exceção 
 ```sh
 OWNER_PROFILE='<perfil nomeado do owner>'          # nunca "default"
 V2_SHA='<SHA integrado da CO-06>'
-REPO=/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain  # base integrada desta rodada
+REPO=/Users/USER/Desktop/distroless-solution/worktrees-v2/codex-domain  # base integrada desta rodada
 APPLY_DIR="$HOME/distroless-v2-apply/$(date -u +%Y%m%dT%H%M%SZ)"   # fora de qualquer repositório
 
 # Uma cópia limpa do SHA integrado, sem .git: o apply não escreve em nenhuma worktree.
@@ -1230,11 +1230,11 @@ owner terraform -chdir="$D" plan -input=false -detailed-exitcode; echo "rc=$?"
 - Toda sessão começa pelo I-00 (ou R-00). Conta ou ARN divergente encerra a sessão sem outra chamada.
 - `401`/`403` nunca é ausência: só 404 com o código esperado, ou a exceção de "não encontrado" de cada serviço, prova ausência. Um `AccessDenied` é achado, nunca GO.
 - Saída 254 da CLI é erro devolvido pelo serviço; 252, comando inválido; 253, configuração ou credencial inválida; 255, erro genérico ([F40], VERIFICADO). Só a 254 com o código esperado conta como resultado; as outras invalidam a verificação, que é repetida uma vez e, se falhar de novo, registrada como `NOT_PROVEN`.
-- As saídas brutas ficam fora do Git, em `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/ki09-<AAAAMMDD>/` (acordo §3 e §7).
+- As saídas brutas ficam fora do Git, em `/Users/USER/Developer/distroless-v2-worktrees/_out/kiro/ki09-<AAAAMMDD>/` (acordo §3 e §7).
 
 ```sh
 KI09_PROFILE='<perfil de leitura declarado na AUT-1>'
-OUT=/Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/ki09-<AAAAMMDD>
+OUT=/Users/USER/Developer/distroless-v2-worktrees/_out/kiro/ki09-<AAAAMMDD>
 mkdir -p "$OUT"
 ki09() { env -i HOME="$HOME" PATH="$PATH" AWS_PROFILE="$KI09_PROFILE" AWS_REGION=us-east-1 AWS_PAGER= aws "$@"; }
 run() { ID="$1"; shift; ki09 "$@" --output json >"$OUT/$ID.out" 2>"$OUT/$ID.err"; echo $? >"$OUT/$ID.rc"; }
@@ -1810,7 +1810,7 @@ A emenda não cria recurso, não muda permissão, não habilita lifecycle e não
 
 ## Anexo A. Fontes e estado de verificação
 
-`SCRATCH` = `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23`. `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/lib/python3.15/site-packages/botocore` (botocore 1.43.114). `CLI` = `/usr/local/aws-cli/awscli` (AWS CLI 2.34.41; só modelos e tópicos de ajuda lidos como arquivos, nenhuma chamada). Os itens com código da pesquisa (por exemplo SRV-02) foram verificados pelas pesquisas de 2026-10-23 (`SCRATCH/research-infra`, `SCRATCH/research-s3-boto3`); os marcados "nesta redação" foram conferidos na redação anterior, não repetidos nesta consolidação.
+`SCRATCH` = `/Users/USER/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23`. `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/lib/python3.15/site-packages/botocore` (botocore 1.43.114). `CLI` = `/usr/local/aws-cli/awscli` (AWS CLI 2.34.41; só modelos e tópicos de ajuda lidos como arquivos, nenhuma chamada). Os itens com código da pesquisa (por exemplo SRV-02) foram verificados pelas pesquisas de 2026-10-23 (`SCRATCH/research-infra`, `SCRATCH/research-s3-boto3`); os marcados "nesta redação" foram conferidos na redação anterior, não repetidos nesta consolidação.
 
 | Ref | Fato | Fonte | Estado |
 | --- | --- | --- | --- |

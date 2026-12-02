@@ -49,11 +49,11 @@ Quando uma tarefa exige mudar arquivo de outro responsável, o agente não o mod
 
 | Frente | Worktree | Branch |
 | --- | --- | --- |
-| Claude | `/Users/tomasalric/Developer/distroless-v2-worktrees/claude-foundation` | `v2-00/claude-foundation`, preservada durante esta rodada |
-| Codex | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain` | `v2-03/codex-kiro-aws-round` para coordenação; implementação em branch própria indicada no brief a partir do SHA publicado |
-| Kiro Crew | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-contracts` | branch nova por tarefa, indicada no brief; preservar as branches e commits anteriores |
+| Claude | `/Users/USER/Developer/distroless-v2-worktrees/claude-foundation` | `v2-00/claude-foundation`, preservada durante esta rodada |
+| Codex | `/Users/USER/Desktop/distroless-solution/worktrees-v2/codex-domain` | `v2-03/codex-kiro-aws-round` para coordenação; implementação em branch própria indicada no brief a partir do SHA publicado |
+| Kiro Crew | `/Users/USER/Desktop/distroless-solution/worktrees-v2/kiro-contracts` | branch nova por tarefa, indicada no brief; preservar as branches e commits anteriores |
 
-- **Checkout principal protegido:** `/Users/tomasalric/Desktop/distroless-solution/alric-containers-image-base-v2`, em `main`. Ninguém o modifica nesta etapa.
+- **Checkout principal protegido:** `/Users/USER/Desktop/distroless-solution/alric-containers-image-base-v2`, em `main`. Ninguém o modifica nesta etapa.
 - A Factory V1 é somente leitura.
 - Cada agente usa o próprio ambiente virtual em `.venv/`, dentro da própria worktree.
 - Saídas temporárias ficam na área própria da frente: `_out/codex/` ou `_out/kiro/` dentro da respectiva worktree, ou no diretório externo expressamente atribuído no brief. Uma saída de outro agente não é área de execução ou escrita.

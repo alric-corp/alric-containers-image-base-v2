@@ -498,7 +498,7 @@ PYTHONPATH=<worktree> <worktree>/.venv/bin/python -P -m hosted.s3_conformance ru
   --window ki08-20261024-01 \
   --base-prefix runs/ki08-20261024-01/ \
   --foundation-applied-at 2026-10-24T13:05:00Z \
-  --out /Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/ki08-20261024-01 \
+  --out /Users/USER/Developer/distroless-v2-worktrees/_out/kiro/ki08-20261024-01 \
   --confirm-window ki08-20261024-01
 ```
 
@@ -516,7 +516,7 @@ Validação antes de qualquer chamada AWS (saída 2, uso inválido):
 - `--base-prefix` igual a `runs/<window>/`;
 - `--bucket` e `--unversioned-bucket` iguais aos nomes de D-A4; qualquer outro, em especial o bucket de registros e o de estado do Terraform, é recusado;
 - `--foundation-applied-at` é um instante UTC (`AAAA-MM-DDTHH:MM:SSZ`), o fim do apply que ligou o versionamento, copiado da autorização (§11.2, item 1); o runner o confere no preflight (§9.3, passo 8);
-- `--out` ainda não existe e não fica dentro de nenhuma worktree Git (nenhum ancestral contém `.git`); por convenção, `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/<janela>/` (acordo §3);
+- `--out` ainda não existe e não fica dentro de nenhuma worktree Git (nenhum ancestral contém `.git`); por convenção, `/Users/USER/Developer/distroless-v2-worktrees/_out/kiro/<janela>/` (acordo §3);
 - a worktree está limpa (`git status --porcelain` vazio); o SHA (`git rev-parse HEAD`) vai para o relatório.
 
 ### 9.3 Preflight (GO ou NO_GO, saída 3)
@@ -785,7 +785,7 @@ O `report.json`, o `report.md` e tudo o que fica em `_out/` nunca entram em comm
 
 ## 15. Fontes e estado de verificação
 
-Abreviações: `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/lib/python3.15/site-packages/botocore` (1.43.114); `URLLIB3` = o mesmo diretório `site-packages/urllib3` (2.8.0); `RES` = `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23/research-s3-boto3`; `INF` = `.../research-infra`; `DRF` = `.../draft-cl11`; `REV` = `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23/review-cl11`. Nenhuma fonte foi lida com credencial, e nenhuma chamada AWS foi feita.
+Abreviações: `BOTOCORE` = `/Library/Frameworks/Python.framework/Versions/3.15/lib/python3.15/site-packages/botocore` (1.43.114); `URLLIB3` = o mesmo diretório `site-packages/urllib3` (2.8.0); `RES` = `/Users/USER/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23/research-s3-boto3`; `INF` = `.../research-infra`; `DRF` = `.../draft-cl11`; `REV` = `/Users/USER/Developer/distroless-v2-worktrees/_out/claude/aws-phase-2026-10-23/review-cl11`. Nenhuma fonte foi lida com credencial, e nenhuma chamada AWS foi feita.
 
 **Pesquisa de 2026-10-23 (IDs da pesquisa, com as fontes que ela registra).** Todas [V], salvo onde marcado.
 
