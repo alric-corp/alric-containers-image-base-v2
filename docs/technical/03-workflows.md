@@ -30,6 +30,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
+| `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
 
 **Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
 workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
@@ -1043,3 +1044,36 @@ como evidência; o `merge` não o lê.
 **Contrato.** `tests/contracts/test_mechanical_update_workflow.py` prende os gatilhos, as permissões, a ausência de
 segredo no `verify`, nenhuma action nem checkout nem artefato no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
 só como dado.
+
+## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
+
+Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O chamador saudável é o `cycle-schedule.yml` (o avaliador que publicou o
+artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflow); a recuperação é o mesmo despacho por uma pessoa. Não usa
+`workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
+
+**Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
+**decisão**), `request_artifact_id` e `request_artifact_sha256` (o ZIP do **pedido PIN**). Os dois ZIPs são identidades separadas.
+
+**Jobs.**
+- `produce` (`contents: read`, `actions: read`, nenhum secret): checkout confiável da `develop` no SHA que a API mostra; relê a tentativa de avaliação
+  (`actions/runs/{run}/attempts/{tentativa}`) e exige que seja o `cycle-schedule.yml` agendado na `develop` deste repositório; o SHA dela é o dos dois
+  artifacts (listagem: nome do run e da tentativa, não expirado, run e ramo, digest) e o `sha` do envelope; lê o ZIP PIN como dado
+  (`mechanical_update_request.py`); seleciona o pedido da `key`; roda `release_evidence.py adquirir`, `montar` e `verificar --escopo release --json` (só `PASS` e `reproduced`), o gerador v3 com
+  `--acquisitions` sobre uma cópia da árvore protegida com a pasta montada, e o construtor do pacote (`mechanical_update_produce.py`). Qualquer recusa
+  do gerador (incluindo `CVE_REGRESSION_D46_HOLD`) termina sem pacote. `reproduced` não é aprovação D46. A linha do `verificar --json` é lida inteira
+  (só o `detail` é cortado). Uma release já presente na base com os mesmos bytes que o produtor acabou de montar é a igualdade autenticada: a cadeia segue
+  e o abridor responde `NOOP`; com outros bytes é `RELEASE_PRESENT_AND_DIFFERENT`. Toda recusa anterior ao `open` (pedido não selecionado, HOLD do
+  `produce`, ou `MECHANICAL_UPDATE_DISABLED` quando a variável não é `true` na `develop`) escreve o recibo `HOLD` (`exit` `"2"`, a chave, as duas origens e os
+  motivos, por `mechanical_update_receipt.py`), o sela no artifact do `produce` e termina o run em falha.
+- `open` (Environment `factory-mechanical-update`, mesma PAT do merge, em um passo; `contents: read`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
+  `develop`, com pacote `PRODUCED`. Sem action e sem checkout; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
+  com o `git hash-object`; roda `mechanical_update_open.py`. Resultados: `OPENED`, `EXISTING`, `NOOP` (saída 0, run verde), `HOLD` (2) e `OPEN_INCOMPLETE` (3), vermelhos.
+  O recibo vem do mesmo escritor (buscado do SHA confiável): uma resposta ausente depois que o abridor rodou, ou que discorda da própria saída, é
+  `OPEN_INCOMPLETE` (3), nunca run verde; um abridor que nem rodou é `HOLD`.
+- `record` (sem credencial, `actions: read`; roda depois do `open`, mesmo pulado, salvo cancelamento): envia o recibo como artifact, o do `open` ou o recibo de
+  recusa selado pelo `produce`, e termina o run em falha se o recibo não for sucesso. É o único passo que envia o prefixo do recibo.
+
+**Artifacts** (90 dias): `factory-v2-mechanical-update-open-package-r<run>-a<tentativa>` (pacote, recibo do `produce`, evidência da produção) e
+`factory-v2-mechanical-update-open-receipt-r<run>-a<tentativa>` (`open-receipt.json`: resultado, `unit`, `key`, `version`, `pr`, `branch`, `head_sha`,
+`base_sha`, `package_sha256`, run, tentativa e as identidades dos dois ZIPs). A ligação chave → PR é `key` + `pr` + `branch`; o PR é julgado depois por
+`mechanical-update.yml` com o número do recibo.
