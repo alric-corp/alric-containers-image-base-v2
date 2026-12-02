@@ -33,11 +33,13 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | HOM | Planejado | `policies/promotion/HOM.json` desabilitada |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
 
-As unidades **demonstradas** são a `go1-26` (build e gates; e a cadeia com consumer smoke e
-aprovação por política, na prova da #219) e a `python3-13` (cadeia completa e consumo). As
-demais unidades têm definição de build, política e repositório
-declarados, mas este repositório não traz a evidência de uma cadeia completa para elas. O
-estado atual de cada uma está nos registros do projeto.
+As unidades **demonstradas por roteiro** neste capítulo são a `go1-26` (build e gates; e a cadeia
+com consumer smoke e aprovação por política, na prova da #219) e a `python3-13` (cadeia completa
+e consumo). **Esta frase não é o estado das demais unidades.** A seção 8.5 traz a cobertura por
+unidade do catálogo vigente, com a evidência que o repositório guarda para cada uma. Antes da
+seção 8.5, este parágrafo dizia que o repositório não trazia evidência de cadeia completa para
+as outras unidades; isso ficou superado pelas entradas de `pipeline/cycle-baselines.json`
+(substituído por 8.5, histórico preservado aqui).
 
 ## 8.1 Regras de operação
 
@@ -345,3 +347,75 @@ do `publish` sem assinatura, registro ou aprovação: as imagens ficam por diges
 `stable`, sem estado e sem recibo. Nenhum passo desta cadeia apaga imagem; a lifecycle policy dos
 repositórios `image-base-*` não tem regra para imagem sem tag
 (`build-scan-publish-dev-roteiro.md`, seção 7, item 6).
+
+## 8.5 Cobertura por unidade do catálogo vigente
+
+Esta seção responde, por família e por unidade, até onde o repositório prova a cadeia DEV. Ela
+**não muda o catálogo**, não decide política e não declara a V2 pronta. O estado é o **mais
+alto** que a fonte citada alcança (mesma regra do `README.md` deste guia).
+
+**Fontes lidas, com data.**
+
+1. `pipeline/cycle-baselines.json` e `pipeline/cycle-schedule-structural.json`, no commit de
+   base desta seção. Cada entrada de baseline guarda, por unidade, a release, a leitura
+   independente do destino (release, digests dos membros `{unidade, unidade-dev}` e `stable`
+   iguais) e o SBOM do build. A regra está no capítulo 3 (seção "O baseline por evidência").
+2. A matriz por unidade da KI-37 (#52, comentário 7032161750), lida em 2026-11-20 sobre um
+   catálogo de nove unidades. É **histórica**: foi substituída, para as unidades que têm
+   baseline, pelas entradas da fonte 1, que citam releases e leituras mais novas. Ela segue
+   válida só como registro do que existia naquela data (runs de assinatura, registro,
+   aprovação e promoção por release, e as lacunas de consumer smoke e de independent-read).
+   A matriz por cenário da KI-36 (`docs/engineering/matriz-paridade-ki-36.md`) é outra
+   visão e não foi substituída.
+
+### Famílias com baseline por evidência
+
+Leitura independente do `stable` em DEV, com os dois membros iguais ao digest da release. A
+entrada vale até 80 dias depois da leitura (`max_age_days`; o avaliador pode usar menos).
+
+| Família | Unidade | Release da entrada | Leitura independente (UTC) | Vale até (leitura + 80 dias) | Observação |
+| --- | --- | --- | --- | --- | --- |
+| dotnet | `dotnet10` | `r45119998752-a1` | 2026-11-23 | 2027-02-11 | Release mais nova que a da matriz de 11-20 (`r43075819645-a1`) |
+| go | `go1-25` | `r43077803316-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20. Linha sem suporte do fornecedor desde 2026-08-19 (fato da #52); a saída espera a D32 |
+| go | `go1-26` | `r44981190456-a1` | 2026-11-22 | 2027-02-10 | Release mais nova que a da matriz de 11-20 (`r43020204883-a1`) |
+| java | `java21` | `r43074218085-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20 |
+| nodejs | `nodejs24` | `r44453233335-a1` | 2026-11-19 | 2027-02-07 | Mesma release da matriz de 11-20, que já citava uma leitura independente dela |
+| python | `python3-13` | `r45294038230-a1` | 2026-11-24 | 2027-02-12 | Release mais nova que a da matriz de 11-20 (`r44539660562-a1`) |
+| python | `python3-14` | `r43079769916-a1` | 2026-11-26 | 2027-02-14 | Mesma release da matriz de 11-20 |
+
+O que a entrada **prova**: no momento da leitura, o destino tinha a release e o `stable` com os
+digests dos dois membros. O que **não prova**: que o destino siga assim hoje (o avaliador não
+tem AWS), nem assinatura, scan, consumer smoke ou promoção, que vêm dos runs de cada etapa.
+Para a cadeia até a promoção por release, vale a matriz da #52 apenas nas releases que ela cita.
+
+### Unidades sem baseline (`NO_BASELINE`)
+
+Nenhuma delas tem entrada em `pipeline/cycle-baselines.json`. O avaliador do ciclo não decide
+nada para elas, e o primeiro ciclo é um disparo manual até o Owner decidir a política.
+
+| Família | Unidade | Motivo registrado | Cadeia DEV neste repositório |
+| --- | --- | --- | --- |
+| go | `go1-27` | Unidade nova da D11, sem ciclo | Nenhuma lida. Sem release publicada presumida |
+| nodejs | `nodejs26` | Unidade nova da D11, sem ciclo | Nenhuma lida. Sem release publicada presumida |
+| python | `python3-15` | Unidade nova da D11, sem ciclo | Nenhuma lida. Sem release publicada presumida |
+| java | `java25` | Nenhum ciclo listado | A matriz de 11-20 registra build, assinatura, registro e aprovação em `success`, `promote` em `failure` e `stable` por fechamento excepcional decidido pelo Owner (#124, 6800773562), sem o atestado daquele promote. A exceção vale só para aquela ocorrência |
+| nodejs | `nodejs22` | Nenhum ciclo listado; a origem da rota está declarada e aprovada (`pipeline/route-origins.json`) | HOLD formal fora de `stable` (D9, #204, 6998944251). O capítulo 7 trata o caso |
+
+Estas cinco linhas são a lista que a OP 1 consolida para #240 e #54. Aqui ela só diz o estado
+lido e não propõe destino: levar uma unidade à fundação (primeira cadeia DEV e baseline) ou
+mantê-la com o motivo é decisão do Owner e da OP 1.
+
+### Lacunas que a leitura não fecha
+
+- **Consumer smoke em `linux/amd64` e `linux/arm64`.** A matriz de 11-20 não tinha
+  run de consumer smoke para nenhuma release vigente; as provas de consumo anteriores eram de
+  releases já substituídas. Depois dela, só consta neste capítulo o run 45034790464 da
+  `go1-26` (prova da #219, tabela de estado acima). Este guia não leu outro run de consumer
+  smoke, então não declara essa cobertura para as demais unidades.
+- **Releases mais novas que a matriz.** Para `dotnet10`, `go1-26` e `python3-13`, a entrada de
+  baseline cita release mais nova que a da matriz; os runs de assinatura, registro, aprovação
+  e promoção dessas releases não foram relidos para esta seção.
+- **Frescor.** Nenhuma das entradas foi relida contra o destino depois da data da tabela.
+- **Critérios de aceite.** A #52 (KI-37) tem como critério a prova real de todo cenário
+  hospedado ou exclusão aceita pelo Owner, com revisão independente; a #54 (KI-39) depende da
+  #52 e do GO ou NO_GO do Owner. Esta seção é insumo de leitura e não cumpre nenhum deles.
