@@ -10,6 +10,7 @@ import io
 import re
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -1314,6 +1315,342 @@ class InventoryProposalTests(unittest.TestCase):
         with patch('sys.stdout', out):
             code = gate.raw_main(argv + ['--out', str(self.outside / 'cli-2')])
         self.assertEqual((code, out.getvalue().split()[1]), (2, 'DIFFERS'))
+
+
+
+def closure_row(name, version, state, advisories=()):
+    return {'name': name, 'version': version, 'class': 'A', 'state': state, 'basis': 'fixture', 'advisories': [
+        {'id': ident, 'decision': decision, 'basis': 'fixture ' + ident, 'identity': 'UPSTREAM'} for ident, decision in advisories]}
+
+
+def closure_proposal(unit, version, components):
+    """A D41 closure proposal (d41_closure.py decidir --json) of one unit, in its schema."""
+    return {'schema': gate.CLOSURE_SCHEMA, 'approval': 'none', 'algorithm': {'name': 'd41_closure', 'version': '1'},
+            'policy': 'NODE_BUILD_ANY_VULNERABILITY', 'sources_manifest_sha256': 'c' * 64,
+            'cvelist': {'tag': 'cve_fixture', 'ref_object': 'a' * 40, 'sha256': 'b' * 64, 'usable': True},
+            'units': {unit: {'node_version': version, 'result': 'fixture', 'counts': {}, 'components': components}}}
+
+
+class ClosureProofTests(unittest.TestCase):
+    """d41_closure_v1: the state of a component comes from the D41 closure evidence next to the assessment, bound by its
+    SHA-256 to the proof and to the unit, the release and the component of the subject; never from the assessment."""
+
+    LABEL = '22.99.1'
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+        self.document, self.binaries, _ = coverage_fixture()
+
+    def prepare(self, rows=None, unit='nodejs22', version=None, label=LABEL, proof_unit=None, evidence=None, extra=None):
+        closure = closure_proposal(unit, version or self.LABEL,
+                                   [closure_row('ada', '2.9.2', 'COMPLETE')] if rows is None else rows)
+        raw = json.dumps(closure).encode() if evidence is None else evidence
+        (self.folder / gate.CLOSURE_NAME).write_bytes(raw)
+        document = copy.deepcopy(self.document)
+        for subject in document['subjects']:
+            if label is None:
+                subject.pop('version', None)
+            else:
+                subject['version'] = label
+            component = subject['components'][0]
+            component['proof'] = {'kind': 'd41_closure_v1', 'evidence_sha256': gate.sha(raw), 'unit': proof_unit or 'nodejs22',
+                                  **(extra or {})}
+            component['advisories'] = []
+        return document
+
+    def load(self, document, revision=None):
+        path = self.folder / 'assessment.json'
+        path.write_text(json.dumps(document))
+        bodies = {source['url']: base64.b64decode(source['content_b64']) for source in document['sources']}
+        with patch.object(gate, 'fetch_coverage_source', side_effect=lambda url: bodies[url]):
+            return gate.load_coverage(path, revision)
+
+    def evaluate(self, document, arch='amd64'):
+        binding = {'platform': 'linux/' + arch, 'index_digest': 'sha256:' + 'a' * 64,
+                   'manifest_digest': 'sha256:' + 'b' * 64, 'config_digest': 'sha256:' + 'c' * 64}
+        return gate.coverage_subject(self.load(document), self.binaries[arch], arch, {'ada': '2.9.2'}, binding)
+
+    def test_the_state_of_a_component_comes_from_the_evidence(self):
+        cases = {  # rows, result, policy, findings (and the state of the component, below)
+            'COMPLETE': ([closure_row('ada', '2.9.2', 'COMPLETE')], 'COMPLETE', 'PASS', []),
+            'AFFECTED': ([closure_row('ada', '2.9.2', 'AFFECTED', [('CVE-2099-10001', 'AFFECTED'), ('CVE-2099-10002', 'UNAFFECTED'),
+                                                                   ('GHSA-2hcf-vh97-g9vq', 'AFFECTED')])],
+                         'COMPLETE', 'REJECT', ['CVE-2099-10001', 'GHSA-2hcf-vh97-g9vq']),
+            'INCONCLUSIVE': ([closure_row('ada', '2.9.2', 'INCONCLUSIVE', [('CVE-2099-10001', 'UNDECIDED')])],
+                             'INCONCLUSIVE', 'INDETERMINATE', []),
+            'a state the gate does not know': ([closure_row('ada', '2.9.2', 'NOT_AFFECTED')], 'INCONCLUSIVE', 'INDETERMINATE', []),
+        }
+        for case, (rows, result, policy, findings) in cases.items():
+            with self.subTest(case=case):
+                outcome = self.evaluate(self.prepare(rows))
+                self.assertEqual((outcome['result'], outcome['policy']['result']), (result, policy))
+                self.assertEqual(sorted(f['id'] for f in outcome['manual_findings']), findings)
+                state = {'COMPLETE': 'COMPLETE', 'AFFECTED': 'AFFECTED_COMPONENT'}.get(case, 'INCONCLUSIVE')
+                self.assertEqual(outcome['components'][0]['states'], [state])
+
+    def test_the_evidence_is_the_one_the_proof_names(self):
+        document = self.prepare()
+        for subject in document['subjects']:
+            subject['components'][0]['proof']['evidence_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'sem a evidência do fechamento que ela nomeia'):
+            self.evaluate(document)
+        document = self.prepare()
+        (self.folder / gate.CLOSURE_NAME).unlink()
+        with self.assertRaisesRegex(ValueError, 'ausente, não regular ou excessivo'):
+            self.load(document)
+        target = self.folder / 'elsewhere.json'
+        target.write_text('{}')
+        (self.folder / gate.CLOSURE_NAME).symlink_to(target)
+        with self.assertRaisesRegex(ValueError, 'ausente, não regular ou excessivo'):
+            self.load(document)
+        (self.folder / gate.CLOSURE_NAME).unlink()
+        document = self.prepare()
+        with patch.object(gate, 'CLOSURE_LIMIT', 16), self.assertRaisesRegex(ValueError, 'ausente, não regular ou excessivo'):
+            self.load(document)
+        for field, value in (('schema', 'node-d41-closure-proposal-v0'), ('approval', 'approved'), ('algorithm', {'name': 'other'})):
+            with self.subTest(field=field):
+                closure = closure_proposal('nodejs22', self.LABEL, [closure_row('ada', '2.9.2', 'COMPLETE')])
+                closure[field] = value
+                with self.assertRaisesRegex(ValueError, 'não é uma proposta do fechamento'):
+                    self.load(self.prepare(evidence=json.dumps(closure).encode()))
+
+    def test_the_evidence_is_of_the_unit_the_release_and_the_component_of_the_subject(self):
+        cases = {
+            'another unit': ({'proof_unit': 'nodejs24'}, 'não tem a unidade nodejs24'),
+            'another release': ({'version': '22.99.2'}, 'não é da release do sujeito'),
+            'a subject without a label': ({'label': None}, 'não é da release do sujeito'),
+            'a release of another line': ({'unit': 'nodejs24', 'proof_unit': 'nodejs24'}, 'não é da release do sujeito'),
+            'another version of the component': ({'rows': [closure_row('ada', '2.9.3', 'COMPLETE')]}, 'não avalia ada 2.9.2'),
+            'the component absent': ({'rows': [closure_row('uv', '1.0.0', 'COMPLETE')]}, 'não avalia ada 2.9.2'),
+            'the component twice': ({'rows': [closure_row('ada', '2.9.2', 'COMPLETE')] * 2}, 'não avalia ada 2.9.2'),
+        }
+        for case, (kwargs, message) in cases.items():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, message):
+                self.evaluate(self.prepare(**kwargs))
+
+    def test_an_affected_component_names_its_affected_advisories(self):
+        for advisories in ([], [('CVE-2099-10001', 'UNAFFECTED')], [('not an id', 'AFFECTED')], [('CVE-2099-1', 'AFFECTED')]):
+            with self.subTest(advisories=advisories), self.assertRaisesRegex(ValueError, 'AFFECTED na evidência D41 sem advisory'):
+                self.evaluate(self.prepare([closure_row('ada', '2.9.2', 'AFFECTED', advisories)]))
+
+    def test_the_proof_is_closed(self):
+        with self.assertRaisesRegex(ValueError, 'schema de cobertura inválido'):
+            self.evaluate(self.prepare(extra={'state': 'COMPLETE'}))
+
+    def test_the_evidence_is_read_at_the_authorized_revision_of_the_assessment(self):
+        calls = []
+        with patch.object(gate, 'verify_coverage_revision', side_effect=lambda path, revision, raw=None: calls.append((path.name, revision))):
+            context = self.load(self.prepare(), revision='f' * 40)
+        self.assertEqual(calls, [('assessment.json', 'f' * 40), (gate.CLOSURE_NAME, 'f' * 40)])
+        self.assertEqual(context['closure']['sha256'], gate.sha((self.folder / gate.CLOSURE_NAME).read_bytes()))
+
+    def test_an_assessment_without_a_closure_proof_never_reads_one(self):
+        context = self.load(copy.deepcopy(self.document))
+        self.assertIsNone(context['closure'])
+
+
+class AssessmentProposalTests(unittest.TestCase):
+    """avaliar: the assessment the producer proposes for a measured release, each subject bound to the unit, the version,
+    the bin/node and the inventory measured and to the D41 closure evidence; a proposal (approval none), never written to
+    the checkout; the gate's own evaluation of it agrees with its preview."""
+
+    APPROVED, CANDIDATE = InventoryProposalTests.APPROVED, InventoryProposalTests.CANDIDATE
+    subject = InventoryProposalTests.subject
+    write_release = InventoryProposalTests.write_release
+
+    def setUp(self):
+        InventoryProposalTests.setUp(self)
+        # executables with sections, as the gate reads them (elf_functions): the approved release written again with them
+        shutil.rmtree(self.release / f'v{self.APPROVED}')
+        self.approved_binaries = {a: coverage_elf(a, {'approved_' + a: b'\x90' * 4}) for a in gate.ARCHES}
+        self.write_release(self.APPROVED, self.approved_binaries, self.approved_source, self.release)
+        self.assessment['subjects'] = [self.subject(a, gate.sha(self.approved_binaries[a])) for a in sorted(gate.ARCHES)]
+        (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment, indent=2))
+
+    ROWS = [closure_row('simdutf', '6.4.0', 'AFFECTED', [('GHSA-2hcf-vh97-g9vq', 'AFFECTED')]),
+            closure_row('uv', '1.52.1', 'COMPLETE'), closure_row('v8', '13.6.233.17-node.63', 'INCONCLUSIVE'),
+            closure_row('zlib', '1.3.2', 'COMPLETE')]
+
+    def candidate(self, version=None, binaries=None, same=False):
+        version = version or self.CANDIDATE
+        binaries = binaries or ({a: self.approved_binaries[a] for a in gate.ARCHES} if same else
+                                {a: coverage_elf(a, {'candidate_' + a: b'\x90' * 8}) for a in gate.ARCHES})
+        produced = self.outside / f'produced-{len(list(self.outside.iterdir()))}'
+        tarballs = self.write_release(version, binaries, source_tarball(version, DEPS), produced)
+        paths = {}
+        for arch in gate.ARCHES:
+            name = f'node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz'
+            (produced / name).write_bytes(tarballs[name])
+            paths[arch] = produced / name
+        pins = (produced / f'v{version}' / 'PINS').read_bytes()
+        measurement = {'schema': gate.MEASUREMENT_SCHEMA, 'unit': 'nodejs24', 'version': version, 'pins_sha256': gate.sha(pins),
+                       'runtime_image': gate.RAW_RUNTIME, 'subjects': [
+                           {'architecture': a, 'elf_machine': gate.ELF_MACHINES[a], 'node_sha256': gate.sha(binaries[a]),
+                            'tarball': f'node-v{version}-linux-{gate.PLATFORMS[a]}.tar.xz',
+                            'tarball_sha256': gate.sha(tarballs[f'node-v{version}-linux-{gate.PLATFORMS[a]}.tar.xz']),
+                            'versions': {}, 'inventory': dict(sorted(INVENTORY.items())), 'empty_keys': []}
+                           for a in sorted(gate.ARCHES)]}
+        (produced / 'medicao.json').write_text(json.dumps(measurement))
+        return produced, paths, binaries
+
+    def run_avaliar(self, produced, paths, closure=None, out='avaliacao', version=None):
+        closure_path = produced / 'fechamento.json'
+        closure_path.write_bytes(closure if isinstance(closure, bytes) else json.dumps(
+            closure or closure_proposal('nodejs24', version or self.CANDIDATE, self.ROWS)).encode())
+        return gate.avaliar('nodejs24', produced / 'medicao.json', closure_path, produced, paths, self.outside / out)
+
+    def test_each_subject_is_bound_to_the_measured_release_and_the_closure(self):
+        produced, paths, binaries = self.candidate()
+        proposal = self.run_avaliar(produced, paths)
+        folder = self.outside / 'avaliacao'
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ['assessment.proposto.json', 'd41-closure.json', 'proposta-avaliacao.json'])
+        self.assertEqual((folder / 'd41-closure.json').read_bytes(), (produced / 'fechamento.json').read_bytes())
+        closure_sha = gate.sha((produced / 'fechamento.json').read_bytes())
+        self.assertEqual((proposal['approval'], proposal['unit'], proposal['version']), ('none', 'nodejs24', self.CANDIDATE))
+        self.assertEqual(proposal['closure']['sha256'], closure_sha)
+        assessment = json.loads((folder / 'assessment.proposto.json').read_text())
+        self.assertEqual(gate.sha((folder / 'assessment.proposto.json').read_bytes()), proposal['proposed_assessment_sha256'])
+        new = [s for s in assessment['subjects'] if s.get('version') == self.CANDIDATE]
+        self.assertEqual({(s['architecture'], s['node_sha256']) for s in new}, {(a, gate.sha(binaries[a])) for a in gate.ARCHES})
+        for subject in new:
+            self.assertEqual(subject['inventory'], INVENTORY)
+            self.assertEqual({c['name']: c['proof'] for c in subject['components']},
+                             {n: {'kind': 'd41_closure_v1', 'evidence_sha256': closure_sha, 'unit': 'nodejs24'} for n in INVENTORY})
+        self.assertEqual(len(assessment['subjects']), 4)  # the approved subjects stay; none is replaced
+        self.assertEqual(proposal['replaced_subjects'], [])
+        for arch in gate.ARCHES:
+            self.assertEqual(proposal['gate_preview'][arch]['policy'], 'REJECT')
+            self.assertEqual(proposal['gate_preview'][arch]['findings'], ['GHSA-2hcf-vh97-g9vq'])
+
+    def test_the_gate_accepts_the_proposed_assessment_and_agrees_with_its_preview(self):
+        rows = {'REJECT': self.ROWS, 'INDETERMINATE': [dict(r, state='COMPLETE', advisories=[]) if r['name'] == 'simdutf' else r for r in self.ROWS],
+                'PASS': [dict(r, state='COMPLETE', advisories=[]) for r in self.ROWS]}
+        for expected, closure_rows in rows.items():
+            with self.subTest(policy=expected):
+                produced, paths, binaries = self.candidate()
+                out = 'gate-' + expected
+                proposal = self.run_avaliar(produced, paths, closure_proposal('nodejs24', self.CANDIDATE, closure_rows), out=out)
+                folder = self.outside / out
+                checked = self.outside / ('checked-' + expected)
+                checked.mkdir()
+                (checked / 'assessment.json').write_bytes((folder / 'assessment.proposto.json').read_bytes())
+                (checked / gate.CLOSURE_NAME).write_bytes((folder / gate.CLOSURE_NAME).read_bytes())
+                context = gate.load_coverage(checked / 'assessment.json')
+                for arch in gate.ARCHES:
+                    binding = {'platform': 'linux/' + arch, 'index_digest': 'sha256:' + 'a' * 64,
+                               'manifest_digest': 'sha256:' + 'b' * 64, 'config_digest': 'sha256:' + 'c' * 64}
+                    outcome = gate.coverage_subject(context, binaries[arch], arch, INVENTORY, binding, version=self.CANDIDATE)
+                    self.assertEqual(outcome['policy']['result'], expected)
+                    self.assertEqual(proposal['gate_preview'][arch]['policy'], expected)
+                    self.assertEqual(sorted(f['id'] for f in outcome['manual_findings']), proposal['gate_preview'][arch]['findings'])
+
+    def test_a_closure_of_another_release_or_inventory_is_refused(self):
+        def changed(change):
+            closure = closure_proposal('nodejs24', self.CANDIDATE, copy.deepcopy(self.ROWS))
+            change(closure)
+            return closure
+        cases = {
+            'another release': (changed(lambda c: c['units']['nodejs24'].update(node_version=self.APPROVED)), 'não é da release medida'),
+            'another unit': (changed(lambda c: c['units'].update(nodejs22=c['units'].pop('nodejs24'))), 'não é da release medida'),
+            'a component missing': (changed(lambda c: c['units']['nodejs24']['components'].pop()), 'não avalia exatamente o inventário'),
+            'another version of a component': (changed(lambda c: c['units']['nodejs24']['components'][1].update(version='1.52.2')),
+                                               'não avalia exatamente o inventário'),
+            'a component more': (changed(lambda c: c['units']['nodejs24']['components'].append(closure_row('ada', '1', 'COMPLETE'))),
+                                 'não avalia exatamente o inventário'),
+            'another schema': (changed(lambda c: c.update(schema='other')), 'não é uma proposta do fechamento'),
+        }
+        for case, (closure, message) in cases.items():
+            with self.subTest(case=case):
+                produced, paths, _ = self.candidate()
+                with self.assertRaisesRegex(ValueError, message):
+                    self.run_avaliar(produced, paths, closure)
+                self.assertFalse((self.outside / 'avaliacao').exists())
+
+    def test_every_executable_is_the_one_of_the_pins(self):
+        produced, paths, _ = self.candidate()
+        other = node_tarball(self.CANDIDATE, 'amd64', coverage_elf('amd64', {'other': b'\x90'}))
+        paths['amd64'].write_bytes(other)
+        with self.assertRaisesRegex(ValueError, 'o tarball não é o do PINS'):
+            self.run_avaliar(produced, paths)
+
+    def test_the_proposal_is_never_written_in_the_checkout_nor_over_another(self):
+        produced, paths, _ = self.candidate()
+        with self.assertRaisesRegex(ValueError, 'nunca é escrita no checkout'):
+            gate.avaliar('nodejs24', produced / 'medicao.json', produced / 'medicao.json', produced, paths, self.root / 'inside')
+        (self.outside / 'taken').mkdir()
+        with self.assertRaisesRegex(ValueError, 'já existe'):
+            self.run_avaliar(produced, paths, out='taken')
+        real = gate.closure_document
+        def create_then_read(raw):
+            (self.outside / 'raced').mkdir()
+            return real(raw)
+        with patch.object(gate, 'closure_document', side_effect=create_then_read), self.assertRaises(FileExistsError):
+            self.run_avaliar(produced, paths, out='raced')
+
+    def test_the_same_executables_replace_their_approved_subjects(self):
+        produced, paths, binaries = self.candidate(version=self.APPROVED, same=True)
+        proposal = self.run_avaliar(produced, paths, version=self.APPROVED)
+        assessment = json.loads((self.outside / 'avaliacao' / 'assessment.proposto.json').read_text())
+        self.assertEqual(len(assessment['subjects']), 2)
+        self.assertEqual(proposal['replaced_subjects'], sorted(f'{a}:{gate.sha(binaries[a])}' for a in gate.ARCHES))
+
+    def test_known_uncorrected_zlib_functions_keep_their_binary_proof(self):
+        body = {'amd64': b'\x90\xc3', 'arm64': b'\x1f\x20\x03\xd5\xc0\x03\x5f\xd6'}
+        known = {a: {'zfun': gate.sha(body[a])} for a in gate.ARCHES}
+        binaries = {a: coverage_elf(a, {'zfun': body[a]}) for a in gate.ARCHES}
+        advisory = {a: {'id': 'CVE-2026-27171', 'proof': {'kind': 'zlib_negative_length_signed_shift_v1', 'source_ids': [],
+                                                         'functions': [{'symbol': 'zfun', 'size': len(body[a]), 'body_sha256': gate.sha(body[a]),
+                                                                        'body_b64': base64.b64encode(body[a]).decode(), 'loop_spans': []}]}}
+                    for a in gate.ARCHES}
+        with patch.object(gate, 'ZLIB_UNCORRECTED', known):
+            produced, paths, _ = self.candidate(binaries=binaries)
+            with self.assertRaisesRegex(ValueError, 'não tem os fatos delas'):
+                self.run_avaliar(produced, paths)
+            other = {a: copy.deepcopy(advisory[a]) for a in gate.ARCHES}  # the facts of another body are not these
+            for a in gate.ARCHES:
+                other[a]['proof']['functions'][0]['body_sha256'] = '0' * 64
+            for subject in self.assessment['subjects']:
+                next(c for c in subject['components'] if c['name'] == 'zlib')['advisories'] = [other[subject['architecture']]]
+            (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment))
+            with self.assertRaisesRegex(ValueError, 'não tem os fatos delas'):
+                self.run_avaliar(produced, paths, out='other-facts')
+            for subject in self.assessment['subjects']:
+                next(c for c in subject['components'] if c['name'] == 'zlib')['advisories'] = [advisory[subject['architecture']]]
+            (self.release / 'coverage/assessment.json').write_text(json.dumps(self.assessment))
+            proposal = self.run_avaliar(produced, paths, out='with-facts')
+            assessment = json.loads((self.outside / 'with-facts' / 'assessment.proposto.json').read_text())
+            for subject in (s for s in assessment['subjects'] if s.get('version') == self.CANDIDATE):
+                zlib = next(c for c in subject['components'] if c['name'] == 'zlib')
+                self.assertEqual(zlib['advisories'], [advisory[subject['architecture']]])
+            self.assertIn('CVE-2026-27171', proposal['gate_preview']['amd64']['findings'])
+            plain, plain_paths, _ = self.candidate()
+            proposal = self.run_avaliar(plain, plain_paths, out='without-functions')
+            self.assertNotIn('CVE-2026-27171', proposal['gate_preview']['amd64']['findings'])
+
+    def test_the_proposal_is_deterministic(self):
+        produced, paths, _ = self.candidate()
+        first, second = self.run_avaliar(produced, paths, out='first'), self.run_avaliar(produced, paths, out='second')
+        self.assertEqual(first, second)
+        for name in ('assessment.proposto.json', 'proposta-avaliacao.json', 'd41-closure.json'):
+            self.assertEqual((self.outside / 'first' / name).read_bytes(), (self.outside / 'second' / name).read_bytes(), name)
+
+    def test_the_cli_prints_one_line(self):
+        produced, paths, _ = self.candidate()
+        (produced / 'fechamento.json').write_text(json.dumps(closure_proposal('nodejs24', self.CANDIDATE, self.ROWS)))
+        argv = ['avaliar', '--unit', 'nodejs24', '--medicao', str(produced / 'medicao.json'), '--fechamento', str(produced / 'fechamento.json'),
+                '--produzido', str(produced), '--tarball', f"amd64={paths['amd64']}", '--tarball', f"arm64={paths['arm64']}",
+                '--out', str(self.outside / 'cli')]
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            code = gate.raw_main(argv)
+        self.assertEqual(code, 0)
+        self.assertRegex(out.getvalue(), r'^RESULT PROPOSED nodejs24=24\.90\.2 amd64=REJECT arm64=REJECT assessment=[0-9a-f]{12} approval=none\n$')
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            code = gate.raw_main(argv[:-1] + [str(self.outside / 'cli')])
+        self.assertEqual((code, out.getvalue().split()[:2]), (1, ['RESULT', 'FAIL']))
 
 
 if __name__ == '__main__': unittest.main()
