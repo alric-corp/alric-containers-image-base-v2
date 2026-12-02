@@ -346,6 +346,65 @@ class RedundancyTests(unittest.TestCase):
         self.assertEqual(report(runs, self._jobs([1, 2]))['redundancy_candidates'], [])
 
 
+class RunnerClassTests(unittest.TestCase):
+    def test_only_exact_standard_hosted_labels_are_standard(self):
+        for labels in (['ubuntu-latest'], ['ubuntu-24.04'], ['ubuntu-24.04-arm'], ['windows-latest'], ['macos-14']):
+            with self.subTest(labels=labels):
+                self.assertEqual(U.classify_runner(labels), 'standard_hosted')
+        for labels in (['ubuntu-latest-4-cores'], ['macos-14-xlarge'], ['ubuntu-24.04', 'gpu'], ['x'], [], None):
+            with self.subTest(labels=labels):
+                self.assertEqual(U.classify_runner(labels), 'unclassified')
+        self.assertEqual(U.classify_runner(['self-hosted', 'linux']), 'self_hosted')
+
+
+class BillingConceptsTests(unittest.TestCase):
+    JOBS = {1: [job(10, '2026-11-20T10:00:00Z', '2026-11-20T10:00:50Z'),
+                job(11, '2026-11-20T10:00:00Z', '2026-11-20T10:01:10Z', labels=('ubuntu-24.04-arm',))]}
+
+    def view(self, jobs=None, **kw):
+        return report([run(1)], jobs or self.JOBS, **kw)['billing_concepts']
+
+    def test_three_concepts_are_separate_for_a_public_repository(self):
+        view = self.view(visibility='public')
+        self.assertEqual(view['technical_seconds'], {'value': 120, 'origin': 'MEDIDO_API_RUNS', 'partial': False})
+        self.assertEqual(view['rounded_minutes'], {'value': 3, 'origin': 'ESTIMADO'})
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value']), ('DETERMINADO', 0))
+        self.assertEqual(view['observed_charge']['status'], 'INDISPONIVEL')
+        self.assertIsNone(view['observed_charge']['value'])
+
+    def test_a_private_repository_bills_the_rounded_minutes_and_a_larger_runner_never_free(self):
+        self.assertEqual(self.view(visibility='private')['billable_minutes']['value'], 3)
+        larger = {1: [job(10, '2026-11-20T10:00:00Z', '2026-11-20T10:00:50Z', labels=('ubuntu-latest-8-cores',))]}
+        view = self.view(larger, visibility='public')
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['codes']),
+                         ('INDISPONIVEL', ['RUNNER_NAO_CLASSIFICADO']))
+
+    def test_unknown_visibility_is_unavailable_and_the_other_numbers_do_not_change(self):
+        view = self.view()
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value'],
+                          view['billable_minutes']['codes']), ('INDISPONIVEL', None, ['VISIBILIDADE_DESCONHECIDA']))
+        self.assertEqual(view['repository_visibility']['code'], 'VISIBILIDADE_DESCONHECIDA')
+        base = report([run(1)], self.JOBS)
+        self.assertEqual({k: v for k, v in base.items() if k != 'billing_concepts'},
+                         {k: v for k, v in report([run(1)], self.JOBS, visibility='public').items()
+                          if k != 'billing_concepts'})
+
+    def test_an_incomplete_measurement_is_partial_and_never_a_total(self):
+        view = report([run(1)], self.JOBS, visibility='private', complete=False)['billing_concepts']
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['codes']),
+                         ('PARCIAL', ['MEDICAO_INCOMPLETA']))
+        self.assertTrue(view['technical_seconds']['partial'])
+
+    def test_observed_charge_comes_only_from_the_injected_billing_read(self):
+        view = self.view(visibility='public', billing={'scope': 'org month', 'gross_usd': '1.5'})
+        self.assertEqual(view['observed_charge'], {'status': 'OBSERVADO', 'value': '1.5', 'origin': 'COBRANCA_REAL',
+                                                 'scope': 'org month'})
+        with self.assertRaises(U.FinopsError):
+            self.view(visibility='public', billing={'gross_usd': '1'})
+        with self.assertRaises(U.FinopsError):
+            self.view(visibility='open')
+
+
 class CliTests(unittest.TestCase):
     def test_main_reads_files_and_writes_json(self):
         with tempfile.TemporaryDirectory() as tmp:
