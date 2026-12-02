@@ -421,8 +421,16 @@ python3 -I -B pipeline/scripts/cycle_baseline_produce.py entry --unit "$UNIT" \
   --report independent-read-reports.zip --sbom sbom.zip --sbom-digest "$SBOM_DIGEST" > entry.json
 python3 -I -B pipeline/scripts/cycle_baseline_produce.py merge --file pipeline/cycle-baselines.json --entry entry.json
 mkdir -p evidence/"$UNIT" && cp independent-read-reports.zip evidence/"$UNIT"/report.zip && cp sbom.zip evidence/"$UNIT"/sbom.zip
-python3 -I -B pipeline/scripts/cycle_baseline_produce.py verify --file pipeline/cycle-baselines.json --evidence evidence
+jq --arg UNIT "$UNIT" '.baselines |= map(select(.unit==$UNIT))' pipeline/cycle-baselines.json > baseline-one.json
+python3 -I -B pipeline/scripts/cycle_baseline_produce.py verify --file baseline-one.json --evidence evidence
 ```
+
+O `verify` roda sobre um arquivo de uma entrada só (`baseline-one.json`, cópia filtrada, não vai para o PR). O
+`verify` do arquivo inteiro recalcula todas as entradas e exige `evidence/<unidade>/` de cada uma; com só a pasta da
+unidade nova ele termina em `refused:` (saída 2) por construção, e isso não é defeito da unidade nova. Fato a
+registrar para a OP 1: na `develop` `aa291460`, o arquivo tem entrada de `go1-26` e `build_tests/baseline_real/go1-26/`
+não existe, então o `verify` do arquivo inteiro também recusa apontando `--evidence build_tests/baseline_real`. Isso
+não é motivo de parada da unidade nova.
 
 Saída esperada: `entry` imprime a entrada; `merge` diz `<unit> written`; `verify` diz que as entradas foram provadas
 dos artifacts. O produtor recusa, com o motivo e sem escrever, relatório incompleto, release diferente do `stable`,
@@ -466,7 +474,7 @@ gh workflow run cycle-schedule.yml --repo "$REPO" --ref develop -f sha="$SHA" -f
 - Smoke: `tools/smoke/go1-27` (`Dockerfile`, `main.go`, `units` = `go1-27`).
 - Receitas: `go1-27.yaml` só inclui `distroless/runtime.yaml`; `go1-27-dev.yaml` traz `go-1.27` e `busybox`.
 - Origem: padrão Wolfi (a unidade não está em `pipeline/route-origins.json`).
-- B2 e B3 são obrigatórios. Pacote `go-1.27` presente no índice (B0).
+- B2 e o item 1 do B3 são obrigatórios (a falta do `config_sha256` deixa só o item 2 pendente). Pacote `go-1.27` presente no índice (B0).
 - Risco: primeira release da série. Um achado de scan em `go-1.27` para o build; sem exceção de CVE.
 
 ### 5.2 `nodejs26` (repositórios ausentes, baseline ausente)
@@ -475,7 +483,7 @@ gh workflow run cycle-schedule.yml --repo "$REPO" --ref develop -f sha="$SHA" -f
 - Receitas: `nodejs-26` no runtime; `nodejs-26`, `npm` e `busybox` no `-dev`.
 - Origem: padrão Wolfi. A rota oficial do Node (D46, HOLD por regressão no zlib embutido) vale para `nodejs24` e
   `nodejs22` e **não** é a desta unidade, que não está em `route-origins.json`.
-- B2 e B3 obrigatórios.
+- B2 e o item 1 do B3 obrigatórios (a falta do `config_sha256` deixa só o item 2 pendente).
 
 ### 5.3 `python3-15` (repositórios ausentes, baseline ausente)
 
@@ -483,7 +491,7 @@ gh workflow run cycle-schedule.yml --repo "$REPO" --ref develop -f sha="$SHA" -f
 - Receitas: `python-3.15` no runtime; `python-3.15`, `py3.15-pip` e `busybox` no `-dev`.
 - Versão do pacote no índice: `3.15.2_git20261127-r0`, um instantâneo. O relatório do build deve registrar a versão
   efetivamente instalada (SBOM). Se uma regra de versão mínima da unidade recusar, pare.
-- B2 e B3 obrigatórios.
+- B2 e o item 1 do B3 obrigatórios (a falta do `config_sha256` deixa só o item 2 pendente).
 
 ### 5.4 `java25` (baseline ausente; build histórico e `promote` falho)
 
@@ -551,7 +559,8 @@ O executor para e reporta (não repete) quando:
    ciclo não consegue correlacionar): isso é problema comum e vale parada global, não só da unidade;
 5. um passo exigiria IAM, Terraform fora do B2, exclusão de recurso, exceção de CVE ou mudança de política de scan ou
    de trust;
-6. o `config_sha256` ou a janela de um passo não foram dados por quem os registrou.
+6. a janela de um passo não foi dada por quem a registrou. A falta do `config_sha256` não é parada: deixa só o item 2
+   do B3 pendente para a OP 1.
 
 Cada parada vai para a #179 ou a #36 como fato: run, estágio, código do `HOLD`, artifact e SHA-256. A decisão de
 repetir, retomar ou mudar o plano é da OP 1 e do Owner.
@@ -560,7 +569,7 @@ repetir, retomar ou mudar o plano é da OP 1 e do Owner.
 
 - Os estados "não lido" do §1 (existência de `image-base-java25*`, `image-base-nodejs22*`, `stable` de `java25`) só
   se resolvem no B1.
-- O `config_sha256` da janela do B3 e a autorização de escrita de cada unidade não estão no repositório.
+- O `config_sha256` da janela do B3 (a falta dele deixa só o item 2 do B3 pendente) e a autorização de escrita de cada unidade não estão no repositório.
 - O `stable` atual da `java25` e a existência dos repositórios dela não foram relidos: o estado de 2026-11-20 vem
   da #124 (7032464166).
 - O índice do Wolfi foi lido só para `x86_64`.
