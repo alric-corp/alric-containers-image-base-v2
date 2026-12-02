@@ -62,7 +62,10 @@ echo "$SHA"            # 40 hexadecimais; releia antes de cada dispatch
 ```
 
 A CLI do mesmo commit está instalada conforme `docs/technical/05` e `08-cadeia-dev.md` §8.2 (a
-`distroless-factory` do `SHA`).
+`distroless-factory` do `SHA`). O `python3` dos comandos `python3 -I -B pipeline/scripts/...` tem de ser o do ambiente
+em que esse pacote está instalado (o `-I` ignora o diretório corrente e o `PYTHONPATH`): num interpretador sem o
+pacote, `consumer_smoke_dev.py` e `cycle_baseline_produce.py` falham com `ModuleNotFoundError`. Confira antes com
+`python3 -c "import distroless_factory"`; se falhar, ative o ambiente (venv) com a instalação do `SHA`.
 
 ## 4. Procedimento comum (B0 a B15)
 
@@ -118,6 +121,13 @@ gh run watch <databaseId> --repo "$REPO" --exit-status
 gh run download <databaseId> --repo "$REPO" -n "factory-v2-aws-readonly-proof-r<databaseId>-a1" -D ./evid-b1
 ```
 
+Janela: o workflow só exige `proof_start <= window_start <= window_end`, mas lê também CloudTrail, Config e versões de
+objetos dentro dela; uma janela curta que termine antes de agora e comece depois de `proof_start` é a escolha
+conservadora. Não há regra no repositório que fixe a janela: use os valores de um run anterior de
+`aws-readonly-proof.yml` em `success` como precedente (`gh run list --workflow aws-readonly-proof.yml --status success`
+e leia as entradas do run) ou os que a OP 1 der, e registre-os. Outra sonda pode falhar fora dessa janela: isso é
+resultado, não motivo para ampliar a janela até passar.
+
 Saída esperada: o relatório (`probes`, com `identity_matched: true`) traz a sonda `registry-repositories` com a lista
 de nomes `image-base-*` que existem e, por repositório, a sonda `registry-stable:<nome>` com os digests da tag `stable`.
 
@@ -152,7 +162,11 @@ python3 -I -B tools/infra_plan/verify_plan_increment.py --plan-json <plano.json>
    O manifesto padrão (`tools/infra_plan/plan-increment-d11.txt`) usa os endereços da política de ciclo de vida
    **sem** `[0]`. O verificador aceita o layout com `[0]` quando o manifesto traz `[0]`, e o layout tem de ser o do
    estado anterior. O `infra/dev/tests/expected/plan-addresses.txt` da `develop` já usa `[0]`. Releia o estado
-   antes de escolher o manifesto: não presuma.
+   antes de escolher o manifesto: não presuma. **Não existe, no repositório, manifesto com `[0]`**: o único é o
+   `plan-increment-d11.txt`, sem `[0]`. Se o estado já estiver migrado para `[0]`, o manifesto padrão falha na
+   conferência do estado anterior. Nesse caso o Owner (ou quem revisa o plano) produz o `--created` como cópia do
+   mesmo arquivo com `[0]` nas seis linhas de política de ciclo de vida (o `read_created` do verificador o aceita);
+   isso não exige parada nem decisão nova, mas o manifesto usado é registrado e revisado junto com o plano.
 3. Aplicar o plano exato **somente** se o verificador sair com 0 e o plano mostrar exatamente a criação dos doze
    endereços (por repositório, `aws_ecr_repository.this` e `aws_ecr_lifecycle_policy.this`), a mudança só do output
    `repositories` e nenhuma outra alteração, destruição ou substituição.
@@ -167,9 +181,13 @@ diferente de 0. Nesse caso nada é aplicado e o caso volta ao Owner. Nada é cri
 
 Duas leituras, nesta ordem.
 
-1. Repetir o B1 e conferir que os 24 `image-base-*` existem e que os seis novos não têm `stable`.
-2. A leitura que o próprio ciclo reconhece como prova do destino inteiro: `health-collect-dev.yml` no modo
-   `registry-readback`. O workflow só aceita a janela admitida do HOLD D17 e a primeira tentativa:
+1. Repetir o B1 e conferir que os 24 `image-base-*` existem e que os seis novos não têm `stable`. **Esta leitura é a
+   pré-condição do B5** das três unidades novas (é o mesmo gate `registry-repositories` que o B10 aplica).
+2. Confirmação adicional, **não** pré-condição do B5: a leitura que o ciclo reconhece como prova do destino inteiro,
+   `health-collect-dev.yml` no modo `registry-readback`. Pelo código, o artefato dela fecha o HOLD D17 da `nodejs24`
+   (`d17_hold_status`); a aprovação das unidades novas depende do gate lido pelo `approve-policy-dev.yml`, não dela.
+   Sem o `config_sha256` ela fica pendente para a OP 1, e isso não trava o B5. O workflow só aceita a janela admitida
+   do HOLD D17 e a primeira tentativa:
 
 ```sh
 gh workflow run health-collect-dev.yml --repo "$REPO" --ref develop \
@@ -178,13 +196,13 @@ gh workflow run health-collect-dev.yml --repo "$REPO" --ref develop \
 ```
 
    O título do run é `DEV registry readback dev-v2-hold-r46795777125`. O `config_sha256` dessa janela não está no
-   repositório: vem de quem registrou a janela (OP 1). Sem ele, pare e peça; não invente.
+   repositório: vem de quem registrou a janela (OP 1). Sem ele, não execute este item e peça; não invente.
 
 Saída esperada: run em `success` na tentativa 1 e o artifact com `registry-readback.json`. Esse é o artefato que
 `cycle_runner.py` (`d17_hold_status`) lê para fechar o HOLD da `nodejs24` (`CLOSED_AFTER_REMEDIATION`).
 
-Parar quando: algum dos 24 repositórios falta; o run não é a tentativa 1; o `config_sha256` não foi fornecido. Não
-repita o run para "passar".
+Parar quando: algum dos 24 repositórios falta (item 1); o run do item 2 não é a tentativa 1. Não repita o run para
+"passar". A falta do `config_sha256` só deixa o item 2 pendente para a OP 1.
 
 ### B4. Pré-condições de identidade (executor, sem escrita)
 
@@ -201,7 +219,7 @@ Parar quando: variável ausente, identidade divergente. Nada de IAM aqui.
 
 ### B5. Disparar a cadeia da unidade (executor)
 
-Pré-requisitos: B0, B1 e B4 limpos; para as três unidades novas, B2 e B3 concluídos; autorização de escrita DEV desta
+Pré-requisitos: B0, B1 e B4 limpos; para as três unidades novas, B2 e o item 1 do B3 concluídos; autorização de escrita DEV desta
 unidade registrada pela OP 1 (#36 ou #179). Um único workflow despacha, em ordem, build, assinatura, registro, smoke,
 aprovação, promoção e leitura independente, e gera janela, `config_sha256` e id do ciclo
 (`docs/technical/03-workflows.md` §3.12):
@@ -221,8 +239,34 @@ novo e manual (o primeiro ciclo de uma unidade sem baseline é, por definição,
 ```sh
 gh run watch "$CYCLE_RUN" --repo "$REPO" --exit-status
 gh run download "$CYCLE_RUN" --repo "$REPO" -n "cycle-dev-record-r${CYCLE_RUN}-a1" -D ./evid-cycle
-jq '{outcome, hold, units}' ./evid-cycle/cycle-record.json
+jq '{outcome, hold, units: .cycle.units}' ./evid-cycle/cycle-record.json
 ```
+
+Os run ids dos estágios filhos vêm do registro do ciclo (`stages[].run_id`). Defina as variáveis uma vez, antes do B6:
+
+```sh
+jq -r '.stages[] | "\(.stage)\t\(.units|join(","))\t\(.run_id)\t\(.conclusion)"' ./evid-cycle/cycle-record.json
+rid() { jq -r --arg s "$1" '[.stages[] | select(.stage == $s) | .run_id][0]' ./evid-cycle/cycle-record.json; }
+RUN=$(rid build); SIGN_RUN=$(rid sign); REGISTER_RUN=$(rid register); SMOKE_RUN=$(rid consumer_smoke)
+APPROVE_RUN=$(rid approve); PROMOTE_RUN=$(rid promote); READ_RUN=$(rid independent_read)
+echo "$RUN $SIGN_RUN $REGISTER_RUN $SMOKE_RUN $APPROVE_RUN $PROMOTE_RUN $READ_RUN"
+```
+
+Como o ciclo tem uma só unidade, cada estágio tem uma só linha; `null` quer dizer que o estágio não foi despachado
+(o ciclo parou antes). Confira cada id pelo título do run (`gh run view <id> --repo "$REPO" --json displayTitle`):
+
+| Variável | Estágio | Título esperado do run |
+| --- | --- | --- |
+| `RUN` | `build` | `build-scan-publish DEV <UNIT> window dev-v2-cycle-r<CYCLE_RUN>` |
+| `SIGN_RUN` | `sign` | `sign DEV <UNIT> build <RUN>` |
+| `REGISTER_RUN` | `register` | `register DEV Release r<RUN>-a1` |
+| `SMOKE_RUN` | `consumer_smoke` | `consumer smoke DEV <UNIT> r<RUN>-a1` |
+| `APPROVE_RUN` | `approve` | `approve DEV Release r<RUN>-a1 by policy` |
+| `PROMOTE_RUN` | `promote` | `promote DEV r<RUN>-a1 window <janela do ciclo>` |
+| `READ_RUN` | `independent_read` | `independent DEV release r<RUN>-a1` |
+
+Os títulos vêm dos `run-name` dos workflows; não foram vistos num ciclo real desta base. Se o título divergir, pare e
+não use o id.
 
 Saída esperada: `outcome` `COMPLETE`. `RUNNING` quer dizer que ainda está em execução. `HOLD` traz o estágio e o
 código, e é o fim da unidade.
@@ -237,7 +281,7 @@ aparecem, mesmo com o ciclo `COMPLETE`: o `COMPLETE` não prova o conteúdo de c
 ### B6. Build, scan e publicação por digest (workflow `build-scan-publish-dev.yml`)
 
 Entrada: dada pelo ciclo (`unit`, `sha`, janela `dev-v2-cycle-r<CYCLE_RUN>`, `publish=true`). Run filho com título
-`build-scan-publish DEV <UNIT> window dev-v2-cycle-r<CYCLE_RUN>`; `RUN=<databaseId do filho>`.
+`build-scan-publish DEV <UNIT> window dev-v2-cycle-r<CYCLE_RUN>`; `RUN` é o `run_id` do estágio `build`, definido no B5.
 
 ```sh
 gh run download "$RUN" --repo "$REPO" -n publish-evidence-1 -D ./evid-publish
@@ -259,7 +303,7 @@ sem tag, e não viram release.
 
 ### B7. Assinatura (workflow `sign-dev.yml`, um run por unidade)
 
-Entradas dadas pelo ciclo (`digests` do `publish-evidence`, `build_run`). Run filho `sign-dev`.
+Entradas dadas pelo ciclo (`digests` do `publish-evidence`, `build_run`). Run filho `sign-dev`, `SIGN_RUN` (B5).
 
 ```sh
 gh run download "$SIGN_RUN" --repo "$REPO" -n signing-evidence-1 -D ./evid-sign
@@ -273,6 +317,11 @@ há entradas públicas no Rekor; não há desfazer, e não se repete.
 ### B8. Registro da Release (workflow `release-register-dev.yml`)
 
 Release `r${RUN}-a1`, `source_run=$RUN`, `source_attempt=1`, referências de build, scan e assinatura geradas pelo ciclo.
+Run filho `REGISTER_RUN` (B5).
+
+```sh
+gh run download "$REGISTER_RUN" --repo "$REPO" -n "factory-v2-dev-register-reports-r${REGISTER_RUN}-a1" -D ./evid-register
+```
 
 Saída esperada: `success`; artifact `factory-v2-dev-register-reports-r<run>-a<n>` com a Release registrada e relida.
 O registro é criação única no S3.
@@ -284,6 +333,11 @@ arquivos de `publish-evidence-<n>` não bate com os membros.
 
 Lê os digests do registro da Release (B8), puxa os dois membros em `linux/amd64` e `linux/arm64` nativos e roda o
 smoke que `tools/smoke/<pasta>/units` declara (`go1-27`, `nodejs26`, `python3-15`; `java` para `java25`), sem rede.
+Run filho `SMOKE_RUN` (B5).
+
+```sh
+gh run download "$SMOKE_RUN" --repo "$REPO" -n "factory-v2-dev-consumer-smoke-summary-r${SMOKE_RUN}-a1" -D ./evid-smoke
+```
 
 Saída esperada: `success` nos dois jobs de plataforma e no resumo, que diz `consumer smoke: PASSED`; artifact
 `factory-v2-dev-consumer-smoke-summary-r<run>-a<n>`.
@@ -328,10 +382,17 @@ Parar quando: `Verdict` com atestado `BLOCKED`; plano `BLOCKED` (`APPROVAL_MISSI
 
 ### B12. Leitura independente do destino (workflow `independent-read-dev.yml`)
 
-É o último estágio do ciclo e a única fonte do baseline. Run com título `independent DEV release r${RUN}-a1`.
+É o último estágio do ciclo e a única fonte do baseline. Run com título `independent DEV release r${RUN}-a1`
+(`READ_RUN`, B5). Baixe o artifact como **zip** (`entry` do B13 exige o zip, e `gh run download` extrai uma pasta);
+o id vem da listagem do run, e o SHA-256 do zip tem de ser o `digest` da listagem:
 
 ```sh
-gh run download "$READ_RUN" --repo "$REPO" -n "factory-v2-dev-independent-read-reports-r${READ_RUN}-a1" -D ./evid-read
+READ_ART="factory-v2-dev-independent-read-reports-r${READ_RUN}-a1"
+READ_ID=$(gh api "repos/${REPO}/actions/runs/${READ_RUN}/artifacts" --jq ".artifacts[] | select(.name==\"${READ_ART}\") | .id")
+gh api "repos/${REPO}/actions/artifacts/${READ_ID}/zip" > independent-read-reports.zip
+gh api "repos/${REPO}/actions/runs/${READ_RUN}/artifacts" --jq ".artifacts[] | select(.name==\"${READ_ART}\") | .digest"
+shasum -a 256 independent-read-reports.zip   # o mesmo valor que o digest acima
+mkdir -p evid-read && unzip -o -q independent-read-reports.zip -d evid-read   # para ler o conteúdo
 ```
 
 Saída esperada: relatório completo e coerente: a release, o commit de origem, os digests dos dois membros, o `stable`
@@ -346,15 +407,20 @@ A leitura independente já veio no ciclo. Uma leitura extra, fora do ciclo, é u
 ### B13. Produzir a entrada de baseline, offline (executor, sem rede nem AWS)
 
 Só depois do B12 válido. A ferramenta é `pipeline/scripts/cycle_baseline_produce.py`. O SBOM é o do build **da
-mesma release** e o digest dele vem da listagem do artifact:
+mesma release** e o digest dele vem da listagem do artifact. O produtor lê os dois arquivos **como zip**: obtenha os
+dois por `gh api .../artifacts/<id>/zip`, não por `gh run download` (que extrai uma pasta). O relatório é o
+`independent-read-reports.zip` do B12; o SBOM é o do run `RUN` (B5):
 
 ```sh
-gh run download "$RUN" --repo "$REPO" -n sbom-and-build-inputs-1 -D ./sbom-zip
-SBOM_DIGEST=$(gh api "repos/${REPO}/actions/runs/${RUN}/artifacts" --jq '.artifacts[] | select(.name=="sbom-and-build-inputs-1") | .digest')
+SBOM_ART=$(gh api "repos/${REPO}/actions/runs/${RUN}/artifacts" --jq '.artifacts[] | select(.name=="sbom-and-build-inputs-1")')
+SBOM_ID=$(echo "$SBOM_ART" | jq -r .id)
+SBOM_DIGEST=$(echo "$SBOM_ART" | jq -r .digest)
+gh api "repos/${REPO}/actions/artifacts/${SBOM_ID}/zip" > sbom.zip
+shasum -a 256 sbom.zip   # igual ao SBOM_DIGEST (sem o prefixo sha256:)
 python3 -I -B pipeline/scripts/cycle_baseline_produce.py entry --unit "$UNIT" \
-  --report <independent-read-reports.zip> --sbom <sbom-and-build-inputs-1.zip> --sbom-digest "$SBOM_DIGEST" > entry.json
+  --report independent-read-reports.zip --sbom sbom.zip --sbom-digest "$SBOM_DIGEST" > entry.json
 python3 -I -B pipeline/scripts/cycle_baseline_produce.py merge --file pipeline/cycle-baselines.json --entry entry.json
-mkdir -p evidence/"$UNIT" && cp <report> evidence/"$UNIT"/report.zip && cp <sbom> evidence/"$UNIT"/sbom.zip
+mkdir -p evidence/"$UNIT" && cp independent-read-reports.zip evidence/"$UNIT"/report.zip && cp sbom.zip evidence/"$UNIT"/sbom.zip
 python3 -I -B pipeline/scripts/cycle_baseline_produce.py verify --file pipeline/cycle-baselines.json --evidence evidence
 ```
 
@@ -371,8 +437,13 @@ O precedente é o commit `9058d95` (Python 3.13): o PR contém, e só, estes cam
 - `pipeline/cycle-baselines.json` (a entrada nova);
 - `build_tests/baseline_real/<UNIT>/report.zip` e `sbom.zip` (a evidência retida, para o `verify` poder rodar sem o
   artifact que expira);
-- `pipeline/cycle-schedule-structural.json` (sai o par `NO_BASELINE` da unidade);
-- o teste que fixa a lista (`build_tests/test_cycle_schedule.py`), no mesmo molde dos PRs anteriores.
+- `pipeline/cycle-schedule-structural.json` (sai o par `NO_BASELINE` da unidade e entra o par `BASELINE_EXPIRED`
+  dela, que acompanha toda entrada de baseline);
+- o teste que fixa a lista (`build_tests/test_cycle_schedule.py`): acrescentar a unidade a `EVIDENCE_UNITS`, a
+  `RELEASES` e a `SBOMS`, trocar `StructuralTableTests.HASH` pelo SHA-256 novo da tabela estrutural e atualizar a
+  contagem de entradas reais. Leia o diff do precedente (`git show 9058d95 -- build_tests/test_cycle_schedule.py
+  pipeline/cycle-schedule-structural.json`) e siga-o; ele tem uma exceção própria para `python3-13` que **não** se
+  aplica a uma unidade sem par `NO_BASELINE` a retirar.
 
 Este texto não escreve nenhum deles: o PR é uma entrega separada, com reserva da OP 1 (o arquivo de baselines tem
 titular nas reservas da #36). Revisão por Codex e por um Kiro Worker sem autoria, CI verde no head exato, integração
