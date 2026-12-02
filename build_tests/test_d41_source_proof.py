@@ -421,6 +421,12 @@ class DecisionTests(SourceProofCase):
             "a second listed source the copy does not hold": ("{'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c', 'lib/ghost.c']}]}\n", "UNDETERMINED", "which the copy does not hold"),
             "an element that is not a name": ("{'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c', 42]}]}\n", "UNDETERMINED", "something other than names"),
             "a source list that is not a list": ("{'targets': [{'target_name': 'nghttp2', 'sources': 'lib/nghttp2_session.c'}]}\n", "UNDETERMINED", "something other than names"),
+            "a target_defaults source the copy does not hold": ("{'target_defaults': {'sources': ['lib/additional.c']}, 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "which the copy does not hold"),
+            "a target_defaults branch with the cited file": ("{'target_defaults': {'conditions': [['OS==\"linux\"', {'sources': ['src/shrpx_downstream.cc']}]]}, 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "which the copy does not hold"),
+            "a target_defaults with sources the copy holds": ("{'target_defaults': {'defines': ['_U_='], 'sources': ['lib/nghttp2_session.c']}, 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "NOT_AFFECTED", "is in no source list"),
+            "a target_defaults with dependencies": ("{'target_defaults': {'dependencies': ['other']}, 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}, {'target_name': 'other', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "target_defaults is not a plain list"),
+            "an included file": ("{'includes': ['common.gypi'], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "includes other gyp files"),
+            "an include in the target": ("{'targets': [{'target_name': 'nghttp2', 'includes': ['common.gypi'], 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "includes other gyp files"),
         }
         for case, (gyp, decision, why) in nghttp2.items():
             with self.subTest(component="nghttp2", case=case):
@@ -437,6 +443,8 @@ class DecisionTests(SourceProofCase):
             "a second listed source the copy does not hold": ({"deps/sqlite/sqlite.gyp": "{'targets': [{'target_name': 'sqlite', 'sources': ['sqlite3.c', 'ghost.c']}]}\n"}, "UNDETERMINED"),
             "an element that is not a name": ({"deps/sqlite/sqlite.gyp": "{'variables': {'sqlite_sources': ['sqlite3.c', None]}, 'targets': [{'target_name': 'sqlite', 'sources': ['<@(sqlite_sources)']}]}\n"}, "UNDETERMINED"),
             "an element that is not a name, in the target": ({"deps/sqlite/sqlite.gyp": "{'targets': [{'target_name': 'sqlite', 'sources': ['sqlite3.c', ['x.c']]}]}\n"}, "UNDETERMINED"),
+            "a target_defaults source the copy does not hold": ({"deps/sqlite/sqlite.gyp": "{'target_defaults': {'sources': ['additional.c']}, 'targets': [{'target_name': 'sqlite', 'sources': ['sqlite3.c']}]}\n"}, "UNDETERMINED"),
+            "an included file": ({"deps/sqlite/sqlite.gyp": "{'includes': ['common.gypi'], 'targets': [{'target_name': 'sqlite', 'sources': ['sqlite3.c']}]}\n"}, "UNDETERMINED"),
         }
         for case, (changed, decision) in sqlite.items():
             with self.subTest(component="sqlite", case=case):
@@ -449,6 +457,20 @@ class DecisionTests(SourceProofCase):
         files.pop("deps/icu-small/source/common/ucnv_ct.cpp")
         proposal = self.decide_with("icu-missing", files)
         self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-137326")["decision"], "UNDETERMINED")
+        # The minizip file of CVE-2026-90003 is ABSENT from deps/zlib: gyp would merge target_defaults and included
+        # files into the target, which d46's reader of this checkout does not read; a target_defaults with no
+        # source keeps the absence.
+        for case, (head, state) in {"target_defaults with a source": ("{'target_defaults': {'sources': ['crc32.c']}, 'targets':", "UNDETERMINED"),
+                                    "a branch of target_defaults with a source": ("{'target_defaults': {'conditions': [['OS==\"linux\"', {'sources': ['crc32.c']}]]}, 'targets':", "UNDETERMINED"),
+                                    "an include": ("{'includes': ['common.gypi'], 'targets':", "UNDETERMINED"),
+                                    "target_defaults without a source": ("{'target_defaults': {'defines': ['_U_=']}, 'targets':", "ABSENT")}.items():
+            with self.subTest(case=case):
+                files = {**node_files(False), "deps/zlib/zlib.gyp": ZLIB_GYP.replace("{'targets':", head, 1)}
+                proposal = self.decide_with("zlib-" + str(len(case)) + case[:6].replace(" ", "-"), files)
+                row = next(c for c in self.advisory(proposal, "nodejs22", "CVE-2026-90003")["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(row["state"], state)
+                if state == "UNDETERMINED":
+                    self.assertIn("does not read for absence", json.dumps(row))
         files = node_files(False)
         files["deps/zlib/zlib.gyp"] = ZLIB_GYP.replace("'zlib.h']", "'zlib.h', 'ghost.c']")  # a listed file the copy does not hold
         proposal = self.decide_with("zlib-ghost", files)

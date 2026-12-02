@@ -809,16 +809,42 @@ def _odd_source_lists(node) -> bool:
     return False
 
 
+def _gyp_has_key(node, key: str) -> bool:
+    if isinstance(node, dict):
+        return key in node or any(_gyp_has_key(v, key) for v in node.values())
+    return isinstance(node, list) and any(_gyp_has_key(v, key) for v in node)
+
+
+def _gyp_all_sources(node) -> set:
+    """Every entry of every 'sources' list under a node, in every branch (more than a build takes: a superset)."""
+    if isinstance(node, dict):
+        found = set()
+        for key, value in node.items():
+            if key in ("sources", "sources+") and isinstance(value, list):
+                found.update(value)
+            found |= _gyp_all_sources(value)
+        return found
+    return set().union(*(_gyp_all_sources(v) for v in node)) if isinstance(node, list) else set()
+
+
 def gyp_list(text: str, target: str) -> tuple[set[str] | None, str]:
-    """The whole source list of a gyp target, every branch (d46's reading), with the list variables of the same file
-    expanded (<@(name) of its top-level 'variables', a list of plain names). (None, why) when the file cannot be read
-    or any entry stays unexpanded: absence is then never claimed."""
+    """The whole source list of a gyp target, every branch (d46's reading), with what the file's target_defaults gives
+    every target (any branch of it) and the list variables of the same file expanded (<@(name) of its top-level
+    'variables', a list of plain names). (None, why) when the file cannot be read, includes other files, or any entry
+    stays unexpanded: absence is then never claimed."""
     listed = d46()._gyp_sources(text, target)
     doc = _gyp_doc(text)
     if listed is None or doc is None:
         return None, "cannot be read"
     if _odd_source_lists(doc):
         return None, "a source list holds something other than names"
+    if _gyp_has_key(doc, "includes"):
+        return None, "it includes other gyp files, which this tool does not read"
+    defaults = doc.get("target_defaults")
+    if defaults is not None:  # gyp merges it into every target of the file
+        if not isinstance(defaults, dict) or _gyp_has_key(defaults, "dependencies"):
+            return None, "its target_defaults is not a plain list of sources this tool reads"
+        listed = set(listed) | _gyp_all_sources(defaults)
     variables = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
     names: set[str] = set()
     for entry in sorted(listed):
@@ -881,7 +907,16 @@ def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | N
         if present and path.endswith(HEADER_SUFFIXES):
             return None, f"{path} is in the copy (a header, taken as built)", path
         state, basis = tool._not_compiled(view, view.version, copy, rel)
-        return ("ABSENT", basis + missing, path) if state == "NOT_COMPILED" else ("UNDETERMINED", basis, path)
+        if state != "NOT_COMPILED":
+            return "UNDETERMINED", basis, path
+        doc = _gyp_doc(view.node_text(gyp)) or {}
+        defaults = doc.get("target_defaults")
+        if _gyp_has_key(doc, "includes") or (defaults is not None and (
+                not isinstance(defaults, dict) or _gyp_all_sources(defaults) or _gyp_has_key(defaults, "dependencies"))):
+            # gyp merges included files and target_defaults into the targets; d46's reader of this checkout reads
+            # neither, so its NOT_COMPILED would not cover them.
+            return "UNDETERMINED", f"{gyp} includes files or has target_defaults that this tool does not read for absence", path
+        return "ABSENT", basis + missing, path
     names, why = gyp_list(view.node_text(build[1]), build[2])
     if names is None:
         return "UNDETERMINED", f"{build[1]}: {why}", path
