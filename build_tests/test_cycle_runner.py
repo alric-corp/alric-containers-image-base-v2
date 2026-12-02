@@ -5387,9 +5387,9 @@ class PinDeliveryTests(unittest.TestCase):
                 self.assertEqual((code, self.posts), (3, []))
                 self.assertIn('PIN_ARTIFACT_IDENTITY', output)
 
-    def opened_merge(self):
+    def opened_merge(self, open_base=SHA):
         self.assertEqual(self.invoke()[0], 0)
-        self.complete(46390000001, self.pins[0], 'OPENED')
+        self.complete(46390000001, self.pins[0], 'OPENED', base_sha=open_base, trusted_sha=open_base)
         self.complete(46390000002, self.pins[1], 'NOOP')
         self.github.runs[self.parent]['created_at'] = '2026-12-01T11:18:40Z'
         self.steps[self.parent].extend([
@@ -5403,6 +5403,7 @@ class PinDeliveryTests(unittest.TestCase):
         unit = self.pins[0]['unit']
         version = self.pins[0]['pins'][0]['available']
         self.merge_commit = 'e' * 40
+        self.merge_base = SHA
         self.pr = {'number': 373, 'state': 'open', 'merged': False, 'draft': False, 'mergeable_state': 'clean',
                    'head': {'sha': OTHER_SHA, 'ref': f'mechanical/{unit}-{version}', 'repo': {'full_name': R}},
                    'base': {'sha': SHA, 'ref': 'develop', 'repo': {'full_name': R}}}
@@ -5427,7 +5428,7 @@ class PinDeliveryTests(unittest.TestCase):
             if path == base + f'/commits/{OTHER_SHA}/check-runs':
                 return self.github.page('check_runs', self.checks, query)
             if path == base + '/commits/' + self.merge_commit:
-                return 200, {'sha': self.merge_commit, 'parents': [{'sha': SHA}, {'sha': OTHER_SHA}]}
+                return 200, {'sha': self.merge_commit, 'parents': [{'sha': self.merge_base}, {'sha': OTHER_SHA}]}
             return read(path, query)
 
         self.github.get = mechanical_get
@@ -5454,7 +5455,7 @@ class PinDeliveryTests(unittest.TestCase):
                 conclusion='success' if result in ('MERGED', 'ALREADY_MERGED') else 'failure')
         doc = {'receipt': 'mechanical-update-merge', 'schema_version': 1, 'run_id': str(identifier), 'run_attempt': '1',
                'pr': '373', 'unit': self.pins[0]['unit'], 'version': self.pins[0]['pins'][0]['available'], 'head_sha': OTHER_SHA,
-               'base_sha': SHA, 'trusted_sha': SHA, 'decision_sha256': 'a' * 64,
+               'expected_head_sha': OTHER_SHA, 'base_sha': self.merge_base, 'trusted_sha': self.merge_base, 'decision_sha256': 'a' * 64,
                'merge_commit_sha': self.merge_commit if result in ('MERGED', 'ALREADY_MERGED') else None,
                'result': result, 'exit': runner.PIN_MERGE_EXITS[result], 'reasons': [{'code': code, 'detail': ''} for code in reasons]}
         doc.update(changes)
@@ -5484,7 +5485,7 @@ class PinDeliveryTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             self.assertIn('"result":"MERGED"', output)
             self.assertIn('"merge_run":46390000003', output)
-            self.assertEqual(self.posts[-1]['body'], {'ref': 'develop', 'inputs': {'pr': '373'}})
+            self.assertEqual(self.posts[-1]['body'], {'ref': 'develop', 'inputs': {'pr': '373', 'expected_head_sha': OTHER_SHA}})
             self.assertEqual(len(self.posts), 3)
             code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
             self.assertEqual((code, len(self.posts)), (0, 3), output)
@@ -5540,6 +5541,50 @@ class PinDeliveryTests(unittest.TestCase):
         self.assertEqual((code, len(self.posts)), (0, 2), output)
         self.assertIn('PIN_MERGE_RECEIPT_UNKNOWN', output)
         self.assertFalse(path.exists())
+
+    def test_mechanical_merge_preserves_binding_across_a_new_base(self):
+        self.opened_merge(open_base='a' * 40)
+        intent, fields = self.prepare_merge_attempt()
+        self.assertEqual(intent['subject']['base_sha'], 'a' * 40)
+        self.assertEqual(intent['producer']['sha'], SHA)
+        identifier = 46390000003
+        base_seen_by_verifier = 'b' * 40
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.merge_base = base_seen_by_verifier
+                self.seal_merge_child(identifier, 'MERGED')
+                self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+                self.github.head = self.merge_commit
+                return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (0, 3), output)
+        self.assertIn('"result":"MERGED"', output)
+        self.assertIn(f'"merge_base_sha":"{base_seen_by_verifier}"', output)
+
+    def test_mechanical_merge_head_moved_before_verify_stays_held(self):
+        self.opened_merge()
+        _, fields = self.prepare_merge_attempt()
+        identifier = 46390000003
+        observed_head = 'f' * 40
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.seal_merge_child(identifier, 'HOLD', ['EXPECTED_HEAD_MISMATCH'], head_sha=observed_head)
+                self.pr['head']['sha'] = observed_head
+                return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (0, 3), output)
+        self.assertIn('"result":"HOLD"', output)
+        self.assertIn(f'"observed_head_sha":"{observed_head}"', output)
+        self.assertIn('EXPECTED_HEAD_MISMATCH', output)
+        self.assertEqual(self.pr['merged'], False)
 
     def test_mechanical_merge_cannot_clear_old_attempt_if_the_child_was_rerun(self):
         self.opened_merge()

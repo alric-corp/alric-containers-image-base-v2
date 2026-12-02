@@ -2769,16 +2769,16 @@ class ScheduledPinMerge(ScheduledPins):
                                                        'open_origin_run')},
                 'key': pin['key'], 'unit': pin['unit']}
 
-    def merge_request(self, subject):
+    def merge_request(self, subject, workflow_sha):
         title = f"mechanical update PR {subject['pr']}"
         return {'repository': REPOSITORY, 'workflow': PIN_MERGE_WORKFLOW, 'workflow_path': '.github/workflows/' + PIN_MERGE_WORKFLOW,
-                'ref': 'develop', 'workflow_sha': subject['base_sha'], 'correlation': {'expected_display_title': title},
+                'ref': 'develop', 'workflow_sha': workflow_sha, 'correlation': {'expected_display_title': title},
                 'request': {'method': 'POST', 'path': f'/repos/{REPOSITORY}/actions/workflows/{PIN_MERGE_WORKFLOW}/dispatches',
-                            'body': {'ref': 'develop', 'inputs': {'pr': str(subject['pr'])}}}}
+                            'body': {'ref': 'develop', 'inputs': {'pr': str(subject['pr']), 'expected_head_sha': subject['head_sha']}}}}
 
-    def merge_receipt(self, child, subject):
-        dispatch = self.merge_request(subject)
-        if not _whole(child.get('id')) or child.get('run_attempt') != 1 or any(
+    def merge_receipt(self, child, subject, workflow_sha):
+        dispatch = self.merge_request(subject, workflow_sha)
+        if not _whole(child.get('id')) or not _whole(child.get('run_attempt')) or child['run_attempt'] != 1 or any(
                 child.get(field) != value for field, value in adapter._expect(dispatch).items() if value is not None):
             raise _schedule_hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the merge run differs from the admitted first attempt')
         evidence = {'merge_run': child['id'], 'merge_attempt': 1}
@@ -2791,14 +2791,14 @@ class ScheduledPinMerge(ScheduledPins):
             name = f"factory-v2-mechanical-update-merge-receipt-r{child['id']}-a1"
             doc = self.pin_document(child['id'], child['head_sha'], name, 'merge-receipt.json', proof=artifact)
             result, commit, decision = doc['result'], doc['merge_commit_sha'], doc['decision_sha256']
-            fields = ('unit', 'version', 'head_sha', 'base_sha')
+            fields = ('unit', 'version')
             merged = result in ('MERGED', 'ALREADY_MERGED')
             reasons = doc['reasons']
             if set(doc) != {'receipt', 'schema_version', 'pr', 'result', 'exit', 'reasons', 'merge_commit_sha',
-                            'decision_sha256', 'run_id', 'run_attempt', 'trusted_sha', *fields} \
+                            'decision_sha256', 'run_id', 'run_attempt', 'trusted_sha', 'expected_head_sha', 'head_sha', 'base_sha', *fields} \
                     or doc['receipt'] != 'mechanical-update-merge' or type(doc['schema_version']) is not int or doc['schema_version'] != 1 \
-                    or (doc['pr'], doc['run_id'], doc['run_attempt'], doc['trusted_sha']) != (
-                        str(subject['pr']), str(child['id']), '1', child['head_sha']) \
+                    or (doc['pr'], doc['run_id'], doc['run_attempt'], doc['expected_head_sha']) != (
+                        str(subject['pr']), str(child['id']), '1', subject['head_sha']) \
                     or result not in PIN_MERGE_EXITS or doc['exit'] != PIN_MERGE_EXITS[result] \
                     or child['conclusion'] != ('success' if merged else 'failure') \
                     or not isinstance(reasons, list) or bool(reasons) == merged \
@@ -2806,14 +2806,21 @@ class ScheduledPinMerge(ScheduledPins):
                                and _full(r'[A-Z0-9_]+', reason['code']) and isinstance(reason['detail'], str) for reason in reasons) \
                     or any(doc[field] != subject[field] and (merged or doc[field] is not None) for field in fields) \
                     or (decision is not None and not _full(adapter.SHA256, decision)) \
-                    or (merged and not (_full(adapter.SHA, commit) and _full(adapter.SHA256, decision))) \
+                    or not _full(adapter.SHA, doc['trusted_sha']) \
+                    or (doc['base_sha'] is not None and doc['base_sha'] != doc['trusted_sha']) \
+                    or (doc['head_sha'] is not None and not _full(adapter.SHA, doc['head_sha'])) \
+                    or (merged and not (_full(adapter.SHA, commit) and _full(adapter.SHA256, decision) \
+                                        and doc['head_sha'] == subject['head_sha'] and doc['base_sha'] == doc['trusted_sha'])) \
                     or (not merged and commit is not None):
                 raise ValueError('the receipt does not bind the admitted pull request and its workflow')
+            codes = [reason['code'] for reason in reasons]
+            if result == 'HOLD' and set(codes) <= PIN_MERGE_RETRY and doc['head_sha'] != subject['head_sha']:
+                raise ValueError('a temporary refusal did not read the expected head')
         except (Hold, ValueError, KeyError, TypeError, OSError, HTTPException) as error:
             raise Hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the terminal attempt lacks a coherent nominal merge receipt',
                        'schedule', evidence=evidence) from error
         return dict(evidence, result=result, merge_commit_sha=commit, decision_sha256=decision,
-                    merge_artifact=artifact, reasons=[reason['code'] for reason in reasons])
+                    merge_artifact=artifact, reasons=codes, observed_head_sha=doc['head_sha'], merge_base_sha=doc['base_sha'])
 
     def merge_get(self, endpoint):
         state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/{endpoint}')
@@ -2830,16 +2837,18 @@ class ScheduledPinMerge(ScheduledPins):
             raise _schedule_hold('PIN_MERGE_PR_CHANGED', 'the PR no longer identifies the opened head, branch and destination')
         return pr
 
-    def merge_confirm(self, subject, pr, promised=None):
+    def merge_confirm(self, subject, pr, promised=None, recorded_base=None):
         commit = pr.get('merge_commit_sha')
         if pr.get('state') != 'closed' or pr.get('merged') is not True or not _full(adapter.SHA, commit) \
                 or (promised is not None and promised != commit):
             raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the PR does not corroborate the merge')
         detail = self.merge_get(f'commits/{commit}')
         parents = detail.get('parents')
-        if detail.get('sha') != commit or not isinstance(parents, list) or len(parents) != 2 or {
-                adapter._object(parent).get('sha') for parent in parents} != {subject['base_sha'], subject['head_sha']}:
-            raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the merge does not have the admitted base and head as parents')
+        parents = [adapter._object(parent).get('sha') for parent in parents] if isinstance(parents, list) else []
+        if detail.get('sha') != commit or len(parents) != 2 or parents[1] != subject['head_sha'] \
+                or not _full(adapter.SHA, parents[0]) or parents[0] == parents[1] \
+                or (recorded_base is not None and parents[0] != recorded_base):
+            raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the merge parents do not prove the expected head and observed base')
         tip = adapter._ref_head(self.reader, REPOSITORY, 'develop')
         if not _full(adapter.SHA, tip):
             raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the protected destination was not read')
@@ -2851,14 +2860,13 @@ class ScheduledPinMerge(ScheduledPins):
                     or any(adapter._object(compare.get(key)).get('sha') != commit for key in ('base_commit', 'merge_base_commit')) \
                     or not all(_full(adapter.SHA, adapter._object(item).get('sha')) for item in commits) or commits[-1]['sha'] != tip:
                 raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the admitted merge is not proven on develop')
-        return {'merge_commit_sha': commit, 'develop_sha': tip}
+        return {'merge_commit_sha': commit, 'merge_base_sha': parents[0], 'develop_sha': tip}
 
     def merge_ready(self, subject, pr):
         if (pr.get('state'), pr.get('merged'), pr.get('draft'), pr.get('mergeable_state')) != ('open', False, False, 'clean'):
             raise _schedule_hold('PR_NOT_CLEAN', 'the mechanical PR is still waiting to be clean and open')
-        if (adapter._object(pr.get('base')).get('sha') != subject['base_sha'] or subject['base_sha'] != self.sha
-                or adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha):
-            raise _schedule_hold('PIN_MERGE_BASE_CHANGED', 'the base of the open is no longer the evaluated protected SHA')
+        if adapter._object(pr.get('base')).get('sha') != self.sha or adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
+            raise _schedule_hold('PIN_MERGE_BASE_CHANGED', 'the pull request does not target the currently evaluated protected SHA')
         eligibility = _sibling('mechanical_update_eligibility')
         policy = eligibility.load_policy((Path(__file__).resolve().parents[1] / 'mechanical-update/D19.json').read_bytes())
         state, rows = adapter._listing(self.reader, f"/repos/{REPOSITORY}/commits/{subject['head_sha']}/check-runs", {}, 'check_runs')
@@ -2924,7 +2932,7 @@ class ScheduledPinMerge(ScheduledPins):
         names = {'branch': 'develop', 'event': 'workflow_dispatch', 'created': '>=' + subject['open_created_at']}
         rows = self.pages(f'workflows/{PIN_MERGE_WORKFLOW}/runs', names, 'workflow_runs')
         runs = []
-        title = self.merge_request(subject)['correlation']['expected_display_title']
+        title = self.merge_request(subject, self.sha)['correlation']['expected_display_title']
         for row in rows:
             run, _ = adapter._run_facts(row, REPOSITORY)
             if not run or (run['path'], run['head_branch'], run['event']) != (
@@ -2934,11 +2942,11 @@ class ScheduledPinMerge(ScheduledPins):
                 runs.append(run)
         return runs
 
-    def merge_child(self, subject, step, candidates, known):
+    def merge_child(self, subject, workflow_sha, step, candidates, known):
         started, ended = map(adapter._epoch, (step.get('started_at'), step.get('completed_at')))
         if step.get('status') != 'completed' or started is None or ended is None or ended < started:
             raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the older merge sender did not leave a proven closed interval')
-        dispatch = self.merge_request(subject)
+        dispatch = self.merge_request(subject, workflow_sha)
         attempt = {'not_before': started, 'not_after': ended, 'known': known, 'actor': 'github-actions[bot]'}
         children = [r for r in candidates if not adapter._not_this_dispatch(r, dispatch, attempt)]
         if len(children) != 1:
@@ -2950,7 +2958,7 @@ class ScheduledPinMerge(ScheduledPins):
         run, _ = adapter._run_facts(self.merge_get(f'actions/runs/{run_id}/attempts/1'), REPOSITORY)
         if not run or run['id'] != run_id or adapter._not_this_dispatch(run, dispatch, attempt):
             raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the indexed merge child has an incompatible first attempt')
-        return self.merge_receipt(run, subject)
+        return self.merge_receipt(run, subject, workflow_sha)
 
     def merge_sender(self, run, operation, with_sender):
         jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
@@ -3039,11 +3047,11 @@ class ScheduledPinMerge(ScheduledPins):
                         raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the published intent is not the current authenticated handoff')
                 self.merge_ready(subject, pr)
                 return {'result': 'MERGE_READY', 'operation': operation, 'previous': previous, 'known': known}
-            _, step = self.merge_archive(rows[0], operation, subject, previous)
-            receipt = self.merge_child(subject, step, candidates, known)
+            doc, step = self.merge_archive(rows[0], operation, subject, previous)
+            receipt = self.merge_child(subject, doc['producer']['sha'], step, candidates, known)
             result = receipt['result']
             if result in ('MERGED', 'ALREADY_MERGED'):
-                return dict(receipt, **self.merge_confirm(subject, self.merge_pr(subject), receipt['merge_commit_sha']))
+                return dict(receipt, **self.merge_confirm(subject, self.merge_pr(subject), receipt['merge_commit_sha'], receipt['merge_base_sha']))
             if result in ('MERGED_UNVERIFIED', 'MERGE_OUTCOME_UNKNOWN'):
                 return dict(receipt, **self.merge_confirm(subject, self.merge_pr(subject)), result='MERGE_RECONCILED')
             if result != 'HOLD' or not receipt['decision_sha256'] or not set(receipt['reasons']) <= PIN_MERGE_RETRY:
@@ -3115,9 +3123,9 @@ class ScheduledPinMerge(ScheduledPins):
             if not run or run['id'] != child['id']:
                 raise _schedule_hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the admitted merge run could not be reread')
             child = run
-        receipt = self.merge_receipt(child, subject)
+        receipt = self.merge_receipt(child, subject, self.sha)
         if receipt['result'] in ('MERGED', 'ALREADY_MERGED'):
-            receipt.update(self.merge_confirm(subject, self.merge_pr(subject), receipt['merge_commit_sha']))
+            receipt.update(self.merge_confirm(subject, self.merge_pr(subject), receipt['merge_commit_sha'], receipt['merge_base_sha']))
         elif receipt['result'] in ('MERGED_UNVERIFIED', 'MERGE_OUTCOME_UNKNOWN'):
             receipt.update(self.merge_confirm(subject, self.merge_pr(subject)), result='MERGE_RECONCILED')
         return receipt
@@ -3139,7 +3147,7 @@ class ScheduledPinMerge(ScheduledPins):
         if plan['result'] != 'MERGE_READY':
             self.merge_report(env, subject, plan)
             return
-        dispatch = self.merge_request(subject)
+        dispatch = self.merge_request(subject, self.sha)
         workflows = adapter.Workflows(Path(__file__).resolve().parents[2] / '.github/workflows')
         paths = set(workflows.sharing(OWN_GROUP)) | set(workflows.sharing(adapter.DESTINATION_GROUP.format(destination='DEV')))
         paths.update((dispatch['workflow_path'], '.github/workflows/' + PIN_WORKFLOW))
