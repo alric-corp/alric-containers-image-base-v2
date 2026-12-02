@@ -161,10 +161,10 @@ Após a integração, usar o SHA de `develop` e o run de detecção admitido. O 
 sem captura fresca. Usar `first_run=true` enquanto a #214 estiver sem marcador. Conferir o id e o SHA-256 do corpo
 relido, a identidade das capturas e da avaliação, e os avisos. Despachos seguintes seguem com `first_run=false`.
 
-## 8. O que não está coberto
+## 8. Limites da prova
 
-- A prova contra GitHub real: os testes usam um GitHub de mentira com as formas documentadas das respostas; nenhum despacho foi
-  feito por esta entrega.
+- A montagem por GET foi conferida com a API real. A fixture `resumo_diario_receipts_20261202.json` deriva somente os campos
+  usados dos ZIPs originais e conserva seus digests para conferência. A prova de publicação usa a releitura do comentário da #214.
 - A detecção em si (#215) e o seletor (#216): consumidos, não reimplementados.
 - Marcador reescrito por administrador com hash recalculado (seção 3).
-- O aviso por canal fora do GitHub: o aviso ao Owner é o comentário na #214 e a falha do run (notificação do GitHub).
+- O aviso ao Owner aparece na seção de avisos do comentário na #214. O resultado do workflow registra a montagem e a publicação.

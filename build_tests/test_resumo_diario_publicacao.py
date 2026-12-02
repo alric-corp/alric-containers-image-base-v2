@@ -664,6 +664,34 @@ class BuildTests(unittest.TestCase):
         posted = pub.publish(github, out)
         self.assertEqual((posted, github.posted), (2001, [body]))
 
+    def test_replays_the_sanitized_hosted_hold_and_d54_without_inventing_finops(self):
+        source = ROOT / 'build_tests' / 'fixtures' / 'resumo_diario_receipts_20261202.json'
+        samples = json.loads(source.read_text(encoding='utf-8'))
+        cron, cycle = samples['schedule'], samples['cycle']
+        cycle_id = cycle['run']['id']
+        artifact_id = cycle['source_artifact']['id']
+        name = f'cycle-dev-record-r{cycle_id}-a1'
+        github = FakeGitHub(producer_runs=None, chain_runs=[cycle['run']],
+                            schedule_cases=[(cron['run'], cron['payload'])],
+                            cycle_artifacts={cycle_id: [{'id': artifact_id, 'name': name, 'expired': False}]},
+                            cycle_zips={artifact_id: zipped(cycle['payload'], name=pub.CHAIN_RECORD_MEMBER)})
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / 'summary'
+            plan = pub.build(github, rd._instant(samples['seen_at'], 'replay clock'), first_run=True, out_dir=out)
+            record = json.loads((out / 'record.json').read_text())
+            body = (out / 'body.md').read_text()
+        self.assertTrue(plan['avisar'])
+        self.assertEqual(record['agendamento']['estado'], 'CRON_AUSENTE')
+        [observed] = record['agendamento']['avaliacoes']
+        self.assertEqual((observed['run'], observed['resultado'], observed['atraso_segundos']),
+                         (46847404589, 'HOLD', 78499))
+        [consumption] = record['resumo']['consumo']
+        self.assertEqual((consumption['run'], consumption['estado'], consumption['codigo'], consumption['nivel']),
+                         (46795777125, 'SEM_DADO', 'CAMPO_AUSENTE', None))
+        self.assertIn('Detecção **INDISPONIVEL**', body)
+        self.assertIn('GATE_REPROVADO', body)
+        self.assertIn('CADEIA_PARADA', body)
+
     def test_newer_unavailable_detector_run_is_not_replaced_by_an_older_success(self):
         github = world(previous_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
         github.producer_runs[0]['conclusion'] = 'failure'
