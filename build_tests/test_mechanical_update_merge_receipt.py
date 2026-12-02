@@ -154,6 +154,15 @@ class ExecutorAnswerTests(unittest.TestCase):
                 doc = rc.of_the_merger(IDS, good, '0', dec, self.sha)
                 self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
 
+    def test_the_pr_of_a_merged_answer_must_be_a_whole_number_not_its_text(self):
+        """P3-1 of the review of #336: '301' says the same as 301 in text, and is still not what the executor answers."""
+        good = self.answer()
+        for label, pr in (('text', '301'), ('float', 301.0), ('text with space', ' 301'), ('missing', None)):
+            with self.subTest(pr=label):
+                doc = rc.of_the_merger(IDS, {**good, 'pr': pr}, '0', self.dec, self.sha)
+                self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
+        self.assertEqual(rc.of_the_merger(IDS, good, '0', self.dec, self.sha)['result'], 'MERGED')
+
     def test_an_executor_that_never_ran_is_a_hold_because_nothing_could_have_been_written(self):
         doc = self.of(None, '')
         self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code']), ('HOLD', '2', 'MERGER_NOT_RUN'))
