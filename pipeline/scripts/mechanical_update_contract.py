@@ -46,10 +46,13 @@ DECLARED_GATES = {'TRUST_ROOT', 'GENERATOR_CODE'}
 PASS_GATES = {'CANDIDATE_TREE', 'ORIGIN_URLS', 'ARCHITECTURES', 'DEPENDENCIES', 'SIGNATURE', 'CHECKSUMS', 'TEMPLATES',
               'PINS_CHECK', 'D41_EVIDENCE', 'D46_NON_REGRESSION'}
 # Informational, never counted as approved and never satisfying another gate: what a collector observed of the
-# download path. The generator CLI that the verifier runs passes no acquisition records, so the real contract always
-# has it NOT_OBSERVED; RECORDED_BY_COLLECTOR (documented by #296, only reachable with records the CLI cannot supply)
-# is not accepted, and neither is any other state.
+# download path. The generator run by the verifier passes no acquisition records, so its contract is always NOT_OBSERVED
+# (the default of ``check``). The ``produce`` job runs the generator with the records its own protected collector wrote
+# (``release_evidence.py montar``) and asks ``check`` for RECORDED_BY_COLLECTOR, which the generator emits only when all
+# four artifact URLs have a record; a partial record is NOT_OBSERVED and is refused there. Never any other state, and the
+# gate stays unverified in both: it is a record, not an approval.
 INFORMATIONAL = {'ACQUISITION_PATH': 'NOT_OBSERVED'}
+OBSERVED_PATH_STATES = ('NOT_OBSERVED', 'RECORDED_BY_COLLECTOR')
 TRUST_BINDING = 'CALLER_ASSERTED'
 KINDS_ALLOWED = {'melange_recipe', 'release_pins', 'apko_config'}
 
@@ -65,7 +68,7 @@ def parse(raw):
     return contract
 
 
-def check(contract, *, spec, trust_commit):
+def check(contract, *, spec, trust_commit, observed_path='NOT_OBSERVED'):
     """Validate the contract for one unit against the policy ``spec`` and the trust commit observed on the API."""
     if (contract['contract'] != CONTRACT or contract['schema_version'] != 3 or type(contract['schema_version']) is not int
             or contract['generator_version'] not in spec['generator_versions']):
@@ -93,9 +96,11 @@ def check(contract, *, spec, trust_commit):
     if (not isinstance(gates, dict) or not isinstance(verified, dict) or set(gates) != set(verified)
             or set(gates) != PASS_GATES | DECLARED_GATES | DOWNSTREAM | set(INFORMATIONAL)):
         raise Hold('GATES_INCOHERENT', 'os gates do gerador não são o conjunto exato do esquema 3')
+    if observed_path not in OBSERVED_PATH_STATES:
+        raise Hold('GATES_INCOHERENT', f'estado de caminho de aquisição não previsto: {observed_path!r}')
     for gate, state in gates.items():
         expected = ('PASS' if gate in PASS_GATES else 'DECLARED' if gate in DECLARED_GATES
-                    else INFORMATIONAL.get(gate, 'REQUIRED_DOWNSTREAM'))
+                    else observed_path if gate in INFORMATIONAL else 'REQUIRED_DOWNSTREAM')
         if state != expected or verified[gate] is not (gate in PASS_GATES):
             raise Hold('GATES_INCOHERENT', f'{gate}: {state}, verificado {verified[gate]!r}; esperado {expected}')
     pending = el['downstream_gates_required']
