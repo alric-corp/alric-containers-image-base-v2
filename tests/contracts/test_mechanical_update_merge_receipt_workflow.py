@@ -181,6 +181,21 @@ class ReceiptWorkflowTests(unittest.TestCase):
         self.assertNotIn('${{ inputs.expected_head_sha }}"', TEXT)
         self.assertEqual(TEXT.count('[ "$sha" = "$EXPECTED" ]'), 1)
 
+    def test_the_receipt_step_env_and_the_executor_id_are_pinned(self):
+        """P3-2 of the review of #336: the receipt reads the exit and the outcome of the step with id ``merge``, and of no other."""
+        merge_steps = load(TEXT)['jobs']['merge']['steps']
+        executor = [step for step in merge_steps if step.get('id') == 'merge']
+        self.assertEqual(len(executor), 1)
+        self.assertIn('mechanical_update_merge.py', executor[0]['run'])
+        self.assertEqual(executor[0]['if'], "${{ steps.guard.outputs.enabled == 'true' }}")
+        receipt_step = steps_of('merge')['Write the receipt that binds the pull request to what happened']
+        self.assertEqual(receipt_step['id'], 'receipt')
+        self.assertEqual(receipt_step['if'], "${{ always() && steps.guard.outputs.enabled == 'true' }}")
+        self.assertEqual(receipt_step['env']['EXIT_CODE'], '${{ steps.merge.outputs.exit }}')
+        self.assertEqual(receipt_step['env']['MERGE_OUTCOME'], '${{ steps.merge.outcome }}')
+        self.assertIn('--exit-code "$EXIT_CODE"', receipt_step['run'])
+        self.assertIn('echo "exit=${rc}" >> "$GITHUB_OUTPUT"', executor[0]['run'])
+
     def run_record(self, *, merge_receipt='', sealed=None, listing='7', run='9000', attempt='1'):
         steps = steps_of('record')
         collect = steps['Collect the receipt (the one of the merge job, or the refusal the verify job sealed in its artifact)']['run']
