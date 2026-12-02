@@ -213,7 +213,7 @@ class Fixture:
         self.bodies[proof.ref_label("sqlite/sqlite", "version-3.54.1")] = ("tag-ref", json.dumps(
             {"ref": "refs/tags/version-3.54.1", "object": {"sha": SQLITE_TAG_OBJECT, "type": "tag"}}).encode(), {})
         self.bodies[proof.ref_label("sqlite/sqlite", "version-3.54.1") + "-deref"] = ("tag-object", json.dumps(
-            {"sha": SQLITE_TAG_OBJECT, "object": {"sha": SQLITE_COMMIT, "type": "commit"}}).encode(), {})
+            {"sha": SQLITE_TAG_OBJECT, "tag": "version-3.54.1", "object": {"sha": SQLITE_COMMIT, "type": "commit"}}).encode(), {})
         self.bodies[proof.cited_label("sqlite/sqlite", SQLITE_COMMIT, "ext/recover/sqlite3recover.c")] = (
             "cited-file", SQLITE_RECOVER.encode(), {})
         self.bodies[proof.cited_label("sqlite/sqlite", SQLITE_COMMIT, "src/shell.c.in")] = ("cited-file", SHELL_C_IN.encode(), {})
@@ -400,6 +400,62 @@ class DecisionTests(SourceProofCase):
         for rel in files:
             self.assertEqual((first / rel).read_bytes(), (self.tmp / "fontes-2" / rel).read_bytes(), rel)
         self.assertEqual(proof.dump(proposal), proof.dump(proof.decidir(proof.Sources(self.tmp / "fontes-2"))))
+
+    def decide_with(self, name, files=None, bodies=None, units=("nodejs22",)):
+        root = self.tmp / name
+        root.mkdir()
+        fixture = Fixture(root, node={"nodejs22": ("22.1.0", files or node_files(False))}, units=units)
+        for label, body in (bodies or {}).items():
+            fixture.bodies[label] = (fixture.bodies[label][0], body, {})
+        return self.run_fixture(fixture, name + "-fontes")[2]
+
+    def test_absence_is_claimed_only_from_a_build_list_read_whole(self):
+        nghttp2 = {
+            "an unreadable gyp": ("{'targets': [", "UNDETERMINED"),
+            "an unexpanded entry": ("{'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c', '<(extra)']}]}\n", "UNDETERMINED"),
+            "a list that names the missing file": ("{'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c', 'src/shrpx_downstream.cc']}]}\n", "UNDETERMINED"),
+            "the list in a variable of the file": ("{'variables': {'nghttp2_sources': ['lib/nghttp2_session.c']}, 'targets': [{'target_name': 'nghttp2', 'sources': ['<@(nghttp2_sources)']}]}\n", "NOT_AFFECTED"),
+            "a variable the file does not hold": ("{'targets': [{'target_name': 'nghttp2', 'sources': ['<@(nghttp2_sources)']}]}\n", "UNDETERMINED"),
+        }
+        for case, (gyp, decision) in nghttp2.items():
+            with self.subTest(component="nghttp2", case=case):
+                files = {**node_files(False), "deps/nghttp2/nghttp2.gyp": gyp}
+                proposal = self.decide_with("n-" + str(len(case)) + case[:6].replace(" ", "-"), files)
+                self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-58055")["decision"], decision)
+        sqlite = {
+            "an amalgamation that lists no file": ({"deps/sqlite/sqlite3.c": "int a;\nint b(void) { return 0; }\n"}, "UNDETERMINED"),
+            "an unreadable gyp": ({"deps/sqlite/sqlite.gyp": "{'targets': "}, "UNDETERMINED"),
+            "a list that does not select the amalgamation": ({"deps/sqlite/sqlite.gyp": "{'targets': [{'target_name': 'sqlite', 'sources': ['other.c']}]}\n"}, "UNDETERMINED"),
+            "the real form, a variable of the file": ({"deps/sqlite/sqlite.gyp": "{'variables': {'sqlite_sources': ['sqlite3.c']}, 'targets': [{'target_name': 'sqlite', 'sources': ['<@(sqlite_sources)']}]}\n"}, "NOT_AFFECTED"),
+        }
+        for case, (changed, decision) in sqlite.items():
+            with self.subTest(component="sqlite", case=case):
+                proposal = self.decide_with("s-" + str(len(case)) + case[:6].replace(" ", "-"), {**node_files(False), **changed})
+                self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-119586")["decision"], decision)
+        files = node_files(False)
+        files.pop("deps/icu-small/source/common/ucnv_ct.cpp")
+        proposal = self.decide_with("icu-missing", files)
+        self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-137326")["decision"], "UNDETERMINED")
+        files = node_files(False)
+        files.pop("deps/zlib/gzwrite.c")  # still in zlib.gyp
+        proposal = self.decide_with("zlib-listed-missing", files)
+        copies = {c["copy"]: c["state"] for c in self.advisory(proposal, "nodejs22", "CVE-2026-90002")["copies"]}
+        self.assertEqual(copies["deps/zlib"], "UNDETERMINED")
+
+    def test_a_tag_answer_must_be_the_one_of_the_tag_and_of_the_object_asked(self):
+        ref, deref = proof.ref_label("sqlite/sqlite", "version-3.54.1"), proof.ref_label("sqlite/sqlite", "version-3.54.1") + "-deref"
+        cases = {
+            "the answer of another tag": {ref: json.dumps({"ref": "refs/tags/version-3.0.0",
+                                                          "object": {"sha": SQLITE_TAG_OBJECT, "type": "tag"}}).encode()},
+            "another tag object": {deref: json.dumps({"sha": "9" * 40, "tag": "version-3.54.1",
+                                                     "object": {"sha": SQLITE_COMMIT, "type": "commit"}}).encode()},
+            "the object of another tag name": {deref: json.dumps({"sha": SQLITE_TAG_OBJECT, "tag": "version-3.0.0",
+                                                                 "object": {"sha": SQLITE_COMMIT, "type": "commit"}}).encode()},
+        }
+        for case, bodies in cases.items():
+            with self.subTest(case=case):
+                proposal = self.decide_with("t-" + str(len(case)) + case[:5].replace(" ", "-"), bodies=bodies)
+                self.assertEqual(self.advisory(proposal, "nodejs22", "CVE-2026-119586")["decision"], "UNDETERMINED")
 
     def test_the_linked_zlib_copy_must_be_the_one_the_binary_reports(self):
         _, _, proposal = self.run_fixture(Fixture(self.tmp, inventory_zlib="1.2.13"))

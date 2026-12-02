@@ -43,9 +43,11 @@ product zlib of zlib/madler, or whose CNA names no product (n/a) and cites githu
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -55,6 +57,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import tokenize
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -80,14 +83,15 @@ C_SUFFIXES = (".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".inc", ".c.in")
 HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".inc")
 
 # The components of this slice: the copies in the Node source, how the build selects their files ("zlib": the gyp/GN
-# reading of d46_non_regression; a gyp file and target; an amalgamation; None: every C file present counts as built),
+# reading of d46_non_regression; a gyp file and target; a gyp file and target that select an amalgamation; None: no
+# build list is read, every C file present counts as built and absence is never claimed),
 # and the upstream repositories a reference may name, each with the prefix that maps an upstream path into a copy.
 COMPONENTS = {
     "zlib": {"copies": ("deps/zlib", "deps/v8/third_party/zlib"), "build": ("zlib",),
              "repos": {("github", "madler/zlib"): "", ("googlesource", "chromium/src"): "third_party/zlib/"}},
     "nghttp2": {"copies": ("deps/nghttp2",), "build": ("gyp", "deps/nghttp2/nghttp2.gyp", "nghttp2"),
                 "repos": {("github", "nghttp2/nghttp2"): ""}},
-    "sqlite": {"copies": ("deps/sqlite",), "build": ("amalgamation", "deps/sqlite/sqlite3.c"),
+    "sqlite": {"copies": ("deps/sqlite",), "build": ("amalgamation", "deps/sqlite/sqlite.gyp", "sqlite", "deps/sqlite/sqlite3.c"),
                "repos": {("github", "sqlite/sqlite"): ""}},
     "icu": {"copies": ("deps/icu-small",), "build": None, "repos": {("github", "unicode-org/icu"): "icu4c/"}},
 }
@@ -369,13 +373,38 @@ def _commit_of(obj: dict | None) -> str | None:
     return sha if isinstance(sha, str) and _SHA40.fullmatch(sha) else None
 
 
+def tag_target(ref_body: bytes | None, ref: str) -> tuple[dict | None, str | None]:
+    """The object of the answer for refs/tags/<ref>, only when the answer names that very reference."""
+    try:
+        doc = json.loads(ref_body) if ref_body else None
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict) or doc.get("ref") != f"refs/tags/{ref}":
+        return None, f"the answer is not the one of refs/tags/{ref}"
+    obj = doc.get("object")
+    return (obj, None) if isinstance(obj, dict) else (None, "the answer has no object")
+
+
+def tag_object_target(obj: dict, deref_body: bytes | None, ref: str) -> tuple[dict | None, str | None]:
+    """The target of an annotated tag, only when the second answer is the very tag object the first announced."""
+    try:
+        doc = json.loads(deref_body) if deref_body else None
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict) or doc.get("sha") != obj.get("sha") or doc.get("tag") != ref:
+        return None, "the tag object answered is not the one the reference announced"
+    target = doc.get("object")
+    return (target, None) if isinstance(target, dict) else (None, "the tag object has no target")
+
+
 def _resolve_tag(get, repo: str, ref: str) -> str | None:
-    """The commit a tag points to (a lightweight tag, or an annotated tag dereferenced once)."""
-    obj = _object(get(ref_label(repo, ref), "tag-ref", f"https://api.github.com/repos/{repo}/git/ref/tags/{ref}",
-                      {"repo": repo, "ref": ref}))
+    """The commit a tag points to (a lightweight tag, or an annotated tag dereferenced once), each answer bound to the
+    reference and the object asked."""
+    obj, _ = tag_target(get(ref_label(repo, ref), "tag-ref", f"https://api.github.com/repos/{repo}/git/ref/tags/{ref}",
+                            {"repo": repo, "ref": ref}), ref)
     if obj and obj.get("type") == "tag" and _SHA40.fullmatch(str(obj.get("sha"))):
-        obj = _object(get(ref_label(repo, ref) + "-deref", "tag-object",
-                          f"https://api.github.com/repos/{repo}/git/tags/{obj['sha']}", {"repo": repo, "ref": ref}))
+        obj, _ = tag_object_target(obj, get(ref_label(repo, ref) + "-deref", "tag-object",
+                                            f"https://api.github.com/repos/{repo}/git/tags/{obj['sha']}", {"repo": repo, "ref": ref}), ref)
     return _commit_of(obj)
 
 
@@ -533,15 +562,21 @@ def _cut_tag(capture, repo, ref, files, origins, missing) -> str | None:
         return None
     rel = f"refs/{repo}/{ref}.json"
     files[rel], origins[rel] = body, capture.origin(label, "full response")
-    obj = _object(body)
-    if obj and obj.get("type") == "tag":
+    obj, why = tag_target(body, ref)
+    if obj is None:
+        missing[label] = why
+        return None
+    if obj.get("type") == "tag":
         deref = capture.body(label + "-deref")
         if deref is None:
             missing[label + "-deref"] = capture.missing.get(label + "-deref", "not captured")
             return None
         files[f"refs/{repo}/{ref}.deref.json"] = deref
         origins[f"refs/{repo}/{ref}.deref.json"] = capture.origin(label + "-deref", "full response")
-        obj = _object(deref)
+        obj, why = tag_object_target(obj, deref, ref)
+        if obj is None:
+            missing[label + "-deref"] = why
+            return None
     commit = _commit_of(obj)
     if commit is None:
         missing[label] = "the tag does not resolve to a commit"
@@ -739,9 +774,46 @@ def _amalgamated(view: NodeView, component: str, path: str) -> bool | None:
     build = COMPONENTS[component]["build"]
     if not build or build[0] != "amalgamation":
         return None
-    names = set(_MARKER.findall(view.node_text(build[1])))
+    names = set(_MARKER.findall(view.node_text(build[3])))
     base = posixpath.basename(path)
     return bool({base, base.removesuffix(".in")} & names)
+
+
+_UNEXPANDED = re.compile(r"[<>]!?@?\(")  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v), >!(cmd), >!@(cmd)
+
+
+def _gyp_doc(text: str):
+    """A gyp file as Python data (comments dropped), or None."""
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        doc = ast.literal_eval(tokenize.untokenize(tokens))
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def gyp_list(text: str, target: str) -> tuple[set[str] | None, str]:
+    """The whole source list of a gyp target, every branch (d46's reading), with the list variables of the same file
+    expanded (<@(name) of its top-level 'variables', a list of plain names). (None, why) when the file cannot be read
+    or any entry stays unexpanded: absence is then never claimed."""
+    listed = d46()._gyp_sources(text, target)
+    doc = _gyp_doc(text)
+    if listed is None or doc is None:
+        return None, "cannot be read"
+    variables = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
+    names: set[str] = set()
+    for entry in sorted(listed):
+        match = re.fullmatch(r"<@\(([A-Za-z0-9_]+)\)", entry)
+        if match:
+            value = variables.get(match.group(1))
+            if not (isinstance(value, list) and all(isinstance(v, str) and not _UNEXPANDED.search(v) for v in value)):
+                return None, f"<@({match.group(1)}) is not a list of plain names of the file"
+            names.update(posixpath.normpath(v) for v in value)
+        elif _UNEXPANDED.search(entry):
+            return None, f"entry {entry!r} is not expanded by this tool"
+        else:
+            names.add(posixpath.normpath(entry))
+    return names, ""
 
 
 _D46_MISSES = re.compile(r"[<>]!@\(")  # <!@(cmd) and >!@(cmd): forms d46's "[<>][@!]?\(" does not see as unexpanded
@@ -755,42 +827,52 @@ def _unexpanded_by_d46(gyp_text: str) -> bool:
 
 
 def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | None, str, str]:
-    """(state or None, basis, the Node file to read): ABSENT when the file is not in the copy (nor in its
-    amalgamation), or in no build list; None when it is built, or taken as built; UNDETERMINED when that cannot be
-    read."""
+    """(state or None, basis, the Node file to read). The build list of the copy is read whole before anything is
+    claimed: ABSENT only when the list is read whole and does not name the file (nor, for an amalgamation, its file
+    list); a list that cannot be read or holds an unexpanded entry, or that names a file the copy does not hold, is
+    UNDETERMINED; None when the file is built, or taken as built. Without a build list (icu) absence is never claimed."""
     build = COMPONENTS[component]["build"]
-    if not view.has(path):
-        inside = _amalgamated(view, component, path)
-        if inside:
-            return None, f"{posixpath.basename(path)} is concatenated into {build[1]}", build[1]
-        where = f" nor in the file list of {build[1]}" if inside is False else ""
-        return "ABSENT", f"{path} is not in the copy{where}", path
     rel = path[len(copy) + 1:]
-    if path.endswith(HEADER_SUFFIXES) or build is None:
-        return None, f"{path} is in the copy (taken as built)", path
+    present = view.has(path)
+    missing = "" if present else "; the file is not in the copy either"
+    if build is None:
+        if present:
+            return None, f"{path} is in the copy (taken as built)", path
+        return "UNDETERMINED", f"{path} is not in the copy, and no build list of this copy is read: absence is never claimed", path
     if build[0] == "zlib":
         tool = d46()
-        listed = tool.compiled_sources(view, view.version, copy)
-        if listed is None:
-            return "UNDETERMINED", "the build list of the copy cannot be read", path
-        if rel in listed[0]:
-            return None, f"{rel} is in the build list of the copy", path
-        state, basis = tool._not_compiled(view, view.version, copy, rel)
         gyp = tool.ZLIB_COPIES[copy]["gyp"]
-        if state == "NOT_COMPILED" and _unexpanded_by_d46(view.node_text(gyp)):
-            return "UNDETERMINED", f"{rel} is in no source list d46 reads, but {gyp} has entries it does not expand", path
-        return ("ABSENT" if state == "NOT_COMPILED" else "UNDETERMINED"), basis, path
-    if build[0] == "gyp":
-        listed = d46()._gyp_sources(view.node_text(build[1]), build[2])
-        if listed is None:
-            return "UNDETERMINED", f"{build[1]} cannot be read", path
-        names = {posixpath.normpath(e) for e in listed}
-        if rel in names:
+        listed = tool.compiled_sources(view, view.version, copy)
+        if listed is None or _unexpanded_by_d46(view.node_text(gyp)):
+            return "UNDETERMINED", f"{gyp} cannot be read whole by this tool", path
+        if rel in listed[0]:
+            if present:
+                return None, f"{rel} is in the build list of the copy", path
+            return "UNDETERMINED", f"{rel} is in the build list of the copy, which does not hold it", path
+        if present and path.endswith(HEADER_SUFFIXES):
+            return None, f"{path} is in the copy (a header, taken as built)", path
+        state, basis = tool._not_compiled(view, view.version, copy, rel)
+        return ("ABSENT", basis + missing, path) if state == "NOT_COMPILED" else ("UNDETERMINED", basis, path)
+    names, why = gyp_list(view.node_text(build[1]), build[2])
+    if names is None:
+        return "UNDETERMINED", f"{build[1]}: {why}", path
+    if rel in names:
+        if present:
             return None, f"{rel} is in {build[1]}", path
-        if any(re.search(r"[<>]!?@?\(", e) for e in listed):  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v)
-            return "UNDETERMINED", f"{build[1]} has entries this tool does not expand", path
-        return "ABSENT", f"{rel} is in no source list of {build[1]}", path
-    return None, f"{path} is in the copy (taken as built)", path
+        return "UNDETERMINED", f"{rel} is in {build[1]}, but the copy does not hold it", path
+    if present and path.endswith(HEADER_SUFFIXES):
+        return None, f"{path} is in the copy (a header, taken as built)", path
+    if build[0] == "gyp":
+        return "ABSENT", f"{rel} is in no source list of {build[1]}{missing}", path
+    amalgamation = build[3]
+    if amalgamation[len(copy) + 1:] not in names or not view.has(amalgamation):
+        return "UNDETERMINED", f"{build[1]} does not select the amalgamation {amalgamation}", path
+    listed_files = set(_MARKER.findall(view.node_text(amalgamation)))
+    if not listed_files:
+        return "UNDETERMINED", f"{amalgamation} lists no file it concatenates", path
+    if _amalgamated(view, component, path):
+        return None, f"{posixpath.basename(path)} is concatenated into {amalgamation}", amalgamation
+    return "ABSENT", f"{rel} is in no source list of {build[1]} nor in the file list of {amalgamation}{missing}", path
 
 
 def _hunk_state(tokens: list[str], conditional: list[bool], old: list[str], new: list[str]) -> str | None:
@@ -832,7 +914,7 @@ def patch_state(view: NodeView, component: str, copy: str, host: str, repo: str,
                 state, basis = "UNDETERMINED", f"{basis}; hunks {states}"
         elif state == "ABSENT" and _amalgamated(view, component, mapped[0]) is False:
             # the code must not be in the amalgamation under another file name either
-            tokens = tool._c_tokens(view.node_text(COMPONENTS[component]["build"][1]))
+            tokens = tool._c_tokens(view.node_text(COMPONENTS[component]["build"][3]))
             if any(tool._contains(tokens, tool._c_tokens(o)) for o, _ in hunks if tool._c_tokens(o)):
                 state, basis = "UNDETERMINED", f"{basis}, but code of the fix is in the amalgamation"
         rows.append({"file": path, "node_file": node_file, "state": state, "basis": basis})
@@ -852,7 +934,7 @@ def cited_state(view: NodeView, component: str, copy: str, repo: str, path: str,
         return {"state": "UNDETERMINED", "basis": "the cited lines hold no code token"}
     state, basis, node_file = built(view, component, copy, mapped[0])
     if state == "ABSENT" and _amalgamated(view, component, mapped[0]) is False:
-        if tool._contains(tool._c_tokens(view.node_text(COMPONENTS[component]["build"][1])), cited):
+        if tool._contains(tool._c_tokens(view.node_text(COMPONENTS[component]["build"][3])), cited):
             return {"state": "UNDETERMINED", "basis": f"{basis}, but the cited code is in the amalgamation"}
     if state is not None:
         return {"state": state, "basis": basis, "node_file": node_file}
