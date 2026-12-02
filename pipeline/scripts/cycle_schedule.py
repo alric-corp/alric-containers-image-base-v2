@@ -1496,6 +1496,8 @@ class Evaluation:
                        reason=f'the artifact {name} is not listed and the run is {self._age_days(row["created"])} days old')
         if len(listed) != 1 or listed[0].get('expired'):
             raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
+        if run == runner.D17_HOLD_RUN and isinstance(self.reader, CountingReader):
+            self.reader.charge(2)
         try:
             document = runner.read_record(self.fetcher.artifact_zip(self.repository, listed[0]['id']),
                                           listed[0].get('digest'))
@@ -1534,6 +1536,7 @@ class Evaluation:
         for row in self.cycle_rows():
             if unit not in row['units']:
                 continue
+            d17_incident = unit == runner.D17_HOLD_UNIT and row['id'] == runner.D17_HOLD_RUN
             if row['status'] in adapter.ACTIVE_STATUSES:
                 return ('IN_FLIGHT', row)
             if row['status'] != 'completed':
@@ -1543,10 +1546,15 @@ class Evaluation:
             except Stop as stop:
                 if stop.code != 'RECORD_EXPIRED':
                     raise
+                if d17_incident:
+                    self.hold_closures[unit] = {'state': 'OPEN_HOLD', 'cycle_run': row['id'],
+                                                'release': runner.D17_HOLD_RELEASE, 'code': stop.code}
+                    raise Stop('UNIT_OPEN_HOLD', **dict(stop.data, window=runner.cycle_window(str(row['id'])),
+                                                       stage='approve', hold_code=stop.code, outcome='HOLD')) from stop
                 raise self._expired_baseline(unit, row, stop) from stop
             if kind == 'REFUSAL':
                 continue
-            if (kind == 'HOLD' and unit == runner.D17_HOLD_UNIT and row['id'] == runner.D17_HOLD_RUN):
+            if kind == 'HOLD' and d17_incident:
                 if unit not in self.hold_closures:
                     self.hold_closures[unit] = runner.d17_hold_status(
                         self.reader, self.fetcher, row, self.catalog, self.sha, self.now)

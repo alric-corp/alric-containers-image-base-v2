@@ -41,9 +41,11 @@ CONFIG_SHA256 = 'c' * 64
 WINDOW = 'dev-v2-health-collect'
 READBACK_WINDOW = 'dev-v2-hold-r46795777125'
 READBACK_STEP = 'Read the DEV registry gate under OIDC'
+PLAN_OR_REGISTRY = ("${{ inputs.mode == 'registry-readback' && 'Read the DEV registry gate under OIDC' || "
+                    "'Read 1 of 3 - plan (the CLI in-process, under the guard)' }}")
 TOKEN = 'aaa.bbb.ccc'
 
-READS = {'plan': 'Read 1 of 3 - plan (the CLI in-process, under the guard)',
+READS = {'plan': PLAN_OR_REGISTRY,
          'inspect': 'Read 2 of 3 - reconcile --mode inspect (the CLI in-process, under the guard)',
          'catalog': 'Read 3 of 3 - the catalog through the ports (under the guard)'}
 LABELS = {'plan': 'h1-plan', 'inspect': 'h2-inspect', 'catalog': 'h3-catalog'}
@@ -53,7 +55,7 @@ STEP_NAMES = (
     'Install the pinned CLI (shared with promote-dev)', 'Read back the CLI identity (shared with promote-dev)',
     'Install the pinned AWS SDK (shared with promote-dev)',
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
-    READBACK_STEP, *READS.values(), 'Verdict', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
+    *READS.values(), 'Verdict', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 INPUTS = ('sha', 'window', 'config_sha256')
 TRIGGERS = ('schedule', 'push', 'pull_request', 'workflow_run')
 
@@ -132,8 +134,10 @@ class StructureTests(unittest.TestCase):
         self.assertEqual((mode['required'], mode['type'], mode['default']), (False, 'string', 'health'))
 
     def test_the_readback_and_normal_collection_are_separate(self):
-        self.assertEqual(_step(READBACK_STEP)['if'], "inputs.mode == 'registry-readback'")
-        for name in (*READS.values(), 'Verdict'):
+        first = _step(PLAN_OR_REGISTRY)
+        self.assertNotIn('if', first)
+        self.assertIn(f"inputs.mode == 'registry-readback' && '{READBACK_STEP}'", first['name'])
+        for name in (READS['inspect'], READS['catalog'], 'Verdict'):
             self.assertEqual(_step(name)['if'], "inputs.mode != 'registry-readback'")
         self.assertIn("format('DEV registry readback {0}', inputs.window)", DOC['run-name'])
 
@@ -162,10 +166,7 @@ class StructureTests(unittest.TestCase):
                     self.assertEqual(ref.split()[0], PINS[action])
 
     def test_the_step_limits_fit_the_job_limit(self):
-        groups = ((READBACK_STEP,), (*READS.values(), 'Verdict'))
-        for excluded in groups:
-            self.assertGreaterEqual(JOB['timeout-minutes'],
-                                    sum(step['timeout-minutes'] for step in STEPS if step['name'] not in excluded))
+        self.assertGreaterEqual(JOB['timeout-minutes'], sum(step['timeout-minutes'] for step in STEPS))
         for step in STEPS:
             with self.subTest(step=step['name']):
                 self.assertLessEqual(step['timeout-minutes'], 50)
@@ -229,11 +230,12 @@ FORBIDDEN = (
     r'prefetch_candidate\.py', r'window_attestation\.py', r'check_report\.py', r'inspect_dev_checks\.py',
 )
 SUBCOMMANDS = re.compile(r'health_collect_sources\.py" ([a-z-]+)\b')
+READ_ARGUMENTS = re.compile(r'\bread_args=\(([a-z-]+)\b')
 
 
 def write_violations(text):
     found = [pattern for pattern in FORBIDDEN if re.search(pattern, text)]
-    return found + [f'step {name}' for name in SUBCOMMANDS.findall(text)
+    return found + [f'step {name}' for name in SUBCOMMANDS.findall(text) + READ_ARGUMENTS.findall(text)
                     if name not in ('plan', 'inspect', 'catalog', 'verdict', 'registry-readback')]
 
 
@@ -242,11 +244,12 @@ class NoWriteTests(unittest.TestCase):
         self.assertEqual(write_violations(_all_run_text()), [])
 
     def test_the_steps_run_the_three_readings_and_the_verdict_in_order(self):
-        self.assertEqual(SUBCOMMANDS.findall(_all_run_text()), ['registry-readback', 'plan', 'inspect', 'catalog', 'verdict'])
-        self.assertEqual(SUBCOMMANDS.findall(_step(READBACK_STEP)['run']), ['registry-readback'])
+        self.assertEqual(SUBCOMMANDS.findall(_all_run_text()), ['inspect', 'catalog', 'verdict'])
+        self.assertEqual(READ_ARGUMENTS.findall(_step(PLAN_OR_REGISTRY)['run']), ['plan', 'registry-readback'])
         for reading, name in READS.items():
-            with self.subTest(reading=reading):
-                self.assertEqual(SUBCOMMANDS.findall(_step(name)['run']), [reading])
+            if reading != 'plan':
+                with self.subTest(reading=reading):
+                    self.assertEqual(SUBCOMMANDS.findall(_step(name)['run']), [reading])
 
     def test_an_introduced_write_is_refused(self):
         run = _all_run_text()
@@ -438,12 +441,12 @@ class StepsRunTests(unittest.TestCase):
         self.assertIn('the OIDC token request failed', done.stdout + done.stderr)
 
     def test_the_registry_step_uses_a_fresh_guarded_profile_and_only_the_admitted_read(self):
-        done = self.run_step(READBACK_STEP, DISPATCH_WINDOW=READBACK_WINDOW)
+        done = self.run_step(PLAN_OR_REGISTRY, DISPATCH_MODE='registry-readback', DISPATCH_WINDOW=READBACK_WINDOW)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(len(self.calls()), 1)
         call = self.calls()[0]
-        self.assertEqual(call['argv'], ['registry-readback', '--config', f'{self.base}/config/dev.toml',
-                                        '--sha', SHA, '--op-id', OP_ID, '--window', READBACK_WINDOW,
+        self.assertEqual(call['argv'], ['registry-readback', '--sha', SHA, '--config', f'{self.base}/config/dev.toml',
+                                        '--op-id', OP_ID, '--window', READBACK_WINDOW,
                                         '--out', f'{self.base}/reports'])
         self.assertEqual(call['env']['AWS_CONFIG_FILE'], f'{self.base}/identity/h0-registry/aws-config')
         self.assertEqual(call['token'], TOKEN)

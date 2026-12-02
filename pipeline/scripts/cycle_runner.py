@@ -2016,7 +2016,10 @@ def _hold_artifact(reader, run, name, member, pin=None):
             'name': name, 'digest': artifact['digest'], 'member': member}
 
 
-def _hold_member(fetcher, artifact, *, approval=False):
+def _hold_member(reader, fetcher, artifact, *, approval=False):
+    charge = getattr(reader, 'charge', None)
+    if charge is not None:
+        charge(2)  # one GET for the redirect and one for the authenticated ZIP
     data = fetcher.artifact_zip(REPOSITORY, artifact['id'])
     if len(data) > MAX_EVIDENCE_BYTES or 'sha256:' + hashlib.sha256(data).hexdigest() != artifact['digest']:
         raise Hold('HOLD_PROOF_DIGEST', 'the downloaded ZIP does not match its authenticated digest')
@@ -2088,7 +2091,7 @@ def _d17_approval(reader, fetcher, cycle, build, started, ended, names):
         raise Hold('HOLD_PROOF_RUN', 'the approval is outside the observed cycle')
     artifact = _hold_artifact(reader, run, f'factory-v2-dev-approve-policy-reports-r{run["id"]}-a1',
                               'p1-ready.json', D17_APPROVAL_REPORT)
-    report, evidence = _hold_member(fetcher, artifact, approval=True)
+    report, evidence = _hold_member(reader, fetcher, artifact, approval=True)
     operation = f'op-promote-r{run["id"]}-a1'
     release, provenance = (adapter._object(report.get(name)) for name in ('release', 'provenance'))
     expected_report = {'record': 'approval-policy-report', 'schema_version': 1, 'command': 'approve-by-policy',
@@ -2133,14 +2136,19 @@ def _d17_readback(reader, fetcher, ended, head, now, names):
     candidates = [row for row in rows if row.get('display_title') == D17_READBACK_TITLE]
     if not candidates:
         raise Hold('HOLD_PROOF_READBACK_MISSING', 'the OIDC readback for this closure has not been published')
-    completed = [row for row in candidates if (row.get('status'), row.get('conclusion')) == ('completed', 'success')]
-    if not completed:
-        raise Hold('HOLD_PROOF_READBACK_NOT_PASSED', 'none of the readback runs proved a successful measurement')
-    # A successful measurement closes this historical incident. A subsequent observation
-    # cannot reopen it. The next DEV approval makes its own CL-13 read.
-    row = completed[0]
+    # The listing presents the latest attempt. The first successful, authenticated a1
+    # is the closure proof, even if an unrelated or rejected observation came later.
+    for row in candidates:
+        try:
+            return _d17_readback_attempt(reader, fetcher, row, ended, head, now, names)
+        except Hold as refused:
+            failure = refused
+    raise failure
+
+
+def _d17_readback_attempt(reader, fetcher, row, ended, head, now, names):
     sha = row.get('head_sha')
-    if row.get('run_attempt') != 1 or not _full(adapter.SHA, sha) or not _d17_ancestor(reader, sha, head):
+    if not _full(adapter.SHA, sha) or not _d17_ancestor(reader, sha, head):
         raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the readback is not a first attempt at a protected ancestor')
     run = _hold_attempt(reader, row['id'], D17_READBACK_WORKFLOW, sha, D17_READBACK_TITLE, 'success')
     if not ended < run['started'] <= run['ended'] <= now:
@@ -2150,15 +2158,21 @@ def _d17_readback(reader, fetcher, ended, head, now, names):
         raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the run did not execute the guarded OIDC readback')
     artifact = _hold_artifact(reader, run, f'factory-v2-dev-health-collect-reports-r{run["id"]}-a1',
                               'registry-readback.json')
-    report, evidence = _hold_member(fetcher, artifact)
+    report, evidence = _hold_member(reader, fetcher, artifact)
     operation = f'op-promote-r{run["id"]}-a1'
     expected = {'record': 'dev-registry-readback', 'schema_version': 1, 'environment': 'DEV', 'source_sha': sha,
                 'op_id': operation, 'window': D17_READBACK_WINDOW, 'oidc_session': f'github-r{run["id"]}-a1-h0-registry',
                 'failure': None}
     guard = adapter._object(report.get('guard'))
+    allowlist = _sibling('health_collect_guard').READ_OPERATIONS
+    allowed = {f'{service} {operation}' for service, operations in allowlist.items() for operation in operations}
+    required = {'sts AssumeRoleWithWebIdentity', 'sts GetCallerIdentity', 'ecr DescribeRepositories'}
+    seen = guard.get('seen')
     if (any(key not in report or type(report[key]) is not type(value) or report[key] != value for key, value in expected.items())
             or not _full(adapter.SHA256, report.get('config_sha256')) or guard.get('refused') != []
-            or not isinstance(guard.get('seen'), list) or 'sts GetCallerIdentity' not in guard['seen']
+            or guard.get('allowed') != {service: sorted(operations) for service, operations in allowlist.items()}
+            or not isinstance(seen, list) or not all(isinstance(operation, str) and operation in allowed for operation in seen)
+            or seen != sorted(set(seen)) or not required <= set(seen)
             or type(guard.get('describe_repositories')) is not int or guard['describe_repositories'] != len(names)):
         raise Hold('HOLD_PROOF_READBACK', 'the report does not bind the OIDC session, operation, commit and read coverage')
     started, finished = (adapter._epoch(report.get(key)) for key in ('started_at', 'finished_at'))
@@ -2181,7 +2195,7 @@ def d17_hold_status(reader, fetcher, row, catalog, head, now):
             raise Hold('HOLD_PROOF_SCOPE', 'the admitted D17 attempt and its 24-repository catalog are required')
         run = _hold_attempt(reader, D17_HOLD_RUN, WORKFLOW_FILE, D17_HOLD_SHA, row['display_title'], 'failure')
         artifact = _hold_artifact(reader, run, RECORD_ARTIFACT.format(run=run['id'], attempt=1), RECORD_FILE, D17_HOLD_RECORD)
-        document, evidence = _hold_member(fetcher, artifact)
+        document, evidence = _hold_member(reader, fetcher, artifact)
         read = check_record(document)
         cycle, entries, hold = read['cycle'], read['entries'], adapter._object(read['hold'])
         intent = adapter._object(document.get('schedule_decision'))

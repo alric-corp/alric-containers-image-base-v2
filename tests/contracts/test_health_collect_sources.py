@@ -704,7 +704,8 @@ class StepTests(Offline):
                 sources.main(argv)
             self.assertEqual(refused.exception.code, 2)
         source = (SCRIPTS / 'health_collect_sources.py').read_text(encoding='utf-8')
-        self.assertEqual(set(re.findall(r"add_argument\('(--[a-z-]+)'", source)), {'--config', '--op-id', '--window', '--out'})
+        self.assertEqual(set(re.findall(r"add_argument\('(--[a-z-]+)'", source)),
+                         {'--config', '--sha', '--op-id', '--window', '--out'})
         self.assertEqual(sources.READINGS, ('plan', 'inspect', 'catalog'))
         # The profile of a reading is the environment its step gives: the module never sets one.
         self.assertIsNone(re.search(r'\bimport os\b|\benviron\b|putenv', source))

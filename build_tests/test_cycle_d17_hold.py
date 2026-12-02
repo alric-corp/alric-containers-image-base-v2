@@ -21,6 +21,9 @@ CATALOG = [(unit, (unit, unit + '-dev')) for unit in (
     'dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25',
     'nodejs22', 'nodejs24', 'nodejs26', 'python3-13', 'python3-14', 'python3-15')]
 NAMES = sorted('image-base-' + member for _, members in CATALOG for member in members)
+GUARDED = {service: sorted(operations)
+           for service, operations in runner._sibling('health_collect_guard').READ_OPERATIONS.items()}
+REQUIRED = ['ecr DescribeRepositories', 'sts AssumeRoleWithWebIdentity', 'sts GetCallerIdentity']
 NOW = adapter._epoch('2026-12-02T16:10:00Z')
 PREFIX = f'/repos/{runner.REPOSITORY}/actions'
 
@@ -53,6 +56,7 @@ class Evidence:
         }
         self.artifacts = {}
         self.bytes = {}
+        self.latest_attempt = {}
         self.add_zip(HELD, runner.D17_HOLD_RECORD[0], f'cycle-dev-record-r{HELD}-a1', cycle)
         self.add_zip(APPROVE, runner.D17_APPROVAL_REPORT[0], f'factory-v2-dev-approve-policy-reports-r{APPROVE}-a1', approval)
         self.jobs = [dict(id=14315000000, run_id=APPROVE, run_attempt=1, head_sha=runner.D17_HOLD_SHA,
@@ -61,6 +65,7 @@ class Evidence:
                               {'name': 'Invocation 2 of 2 - approve-by-policy (the only write)', 'conclusion': 'skipped'},
                           ])]
         self.reads = []
+        self.downloads = []
 
     @staticmethod
     def run(run, workflow, title, sha, conclusion, started, ended):
@@ -86,7 +91,7 @@ class Evidence:
                   'op_id': f'op-promote-r{READBACK}-a1', 'source_sha': HEAD, 'config_sha256': 'b' * 64,
                   'window': runner.D17_READBACK_WINDOW, 'oidc_session': f'github-r{READBACK}-a1-h0-registry',
                   'started_at': '2026-12-02T16:00:15Z', 'finished_at': '2026-12-02T16:01:23Z', 'failure': None,
-                  'guard': {'seen': ['sts GetCallerIdentity'], 'refused': [], 'describe_repositories': len(NAMES)},
+                  'guard': {'allowed': GUARDED, 'seen': REQUIRED, 'refused': [], 'describe_repositories': len(NAMES)},
                   'destination_gates': {'checks': [{'check': 'registry-repositories', 'permission': 'ecr:DescribeRepositories',
                                                     'result': result, 'detail': scope + 'every image-base repository is as expected'}]}}
         report.update(overrides)
@@ -98,8 +103,9 @@ class Evidence:
         if path.startswith(f'{PREFIX}/runs/'):
             run, op, *rest = path.removeprefix(f'{PREFIX}/runs/').split('/')
             run = int(run)
-            if op == 'artifacts' and run in self.artifacts:
-                return 200, {'total_count': 1, 'artifacts': [deepcopy(self.artifacts[run])]}
+            if op == 'artifacts' and run in self.runs:
+                artifacts = [deepcopy(self.artifacts[run])] if run in self.artifacts else []
+                return 200, {'total_count': len(artifacts), 'artifacts': artifacts}
             if op == 'attempts' and rest == ['1'] and run in self.runs:
                 return 200, deepcopy(self.runs[run])
             if op == 'attempts' and rest == ['1', 'jobs'] and run == APPROVE:
@@ -113,13 +119,14 @@ class Evidence:
         if path == f'{PREFIX}/workflows/{runner.D17_READBACK_WORKFLOW}/runs':
             assert query['branch'] == 'develop' and query['event'] == 'workflow_dispatch'
             assert query['created'] == '>=2026-12-02T02:41:45Z'
-            rows = [deepcopy(run) for run in self.runs.values()
+            rows = [dict(deepcopy(run), **self.latest_attempt.get(run['id'], {})) for run in self.runs.values()
                     if run['path'] == '.github/workflows/' + runner.D17_READBACK_WORKFLOW]
             return 200, {'total_count': len(rows), 'workflow_runs': rows}
         return 404, {}
 
     def artifact_zip(self, repository, identifier):
         assert repository == runner.REPOSITORY
+        self.downloads.append(identifier)
         return self.bytes[identifier]
 
     def classify(self, *, now=NOW):
@@ -153,6 +160,7 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertNotIn('dev_result', closed)
         retry_read = dict(self.fixture.runs[READBACK], id=READBACK + 2, conclusion='failure')
         self.fixture.runs[retry_read['id']] = retry_read
+        self.fixture.latest_attempt[READBACK] = {'run_attempt': 2, 'conclusion': 'failure'}
         self.assertEqual(closed, self.fixture.classify())
 
     def test_one_missing_repository_duplicates_or_failed_result_keep_hold(self):
@@ -168,11 +176,14 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_ARTIFACT')
         self.fixture.readback()
         self.fixture.runs[READBACK]['run_attempt'] = 2
-        self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK_ORIGIN')
+        self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_RUN')
         self.fixture.readback(member='another.json')
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_MEMBER')
-        self.fixture.readback(guard={'seen': ['sts GetCallerIdentity'], 'refused': [], 'describe_repositories': 23})
+        self.fixture.readback(guard={'allowed': GUARDED, 'seen': REQUIRED, 'refused': [], 'describe_repositories': 23})
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK')
+        for seen in (REQUIRED[1:], ['ecr PutImage', *REQUIRED]):
+            self.fixture.readback(guard={'allowed': GUARDED, 'seen': seen, 'refused': [], 'describe_repositories': 24})
+            self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK')
         self.fixture.readback(source_sha='f' * 40)
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK')
         self.fixture.readback()
@@ -230,6 +241,38 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(history.hold_closures['nodejs24']['state'], runner.D17_CLOSED)
         self.assertEqual(history.record_of(row)[0], 'HOLD')
         self.assertEqual(history.cycle_rows(), [row])
+
+    def test_the_expired_or_missing_d17_record_does_not_fall_back_to_a_baseline(self):
+        row = dict(self.fixture.runs[HELD], units=['nodejs24'], created=adapter._epoch('2026-12-02T02:32:06Z'))
+        for removed in (False, True):
+            if removed:
+                self.fixture.artifacts.pop(HELD)
+            else:
+                self.fixture.artifacts[HELD]['expired'] = True
+            history = schedule.Evaluation(sha=HEAD, context={}, params={'window_seconds': 86400, 'max_baseline_age_days': 90},
+                                          units=['nodejs24'], reader=self.fixture, fetcher=self.fixture, ask=None,
+                                          workflows=ROOT / '.github/workflows', root=ROOT, now=NOW + 90 * 86400)
+            history.catalog, history._rows = CATALOG, [row]
+            with self.assertRaises(schedule.Stop) as stopped:
+                history.baseline_state('nodejs24')
+            self.assertEqual((stopped.exception.code, stopped.exception.data['hold_code']),
+                             ('UNIT_OPEN_HOLD', 'RECORD_EXPIRED'))
+            self.assertEqual(history.hold_closures['nodejs24']['state'], 'OPEN_HOLD')
+
+    def test_the_closure_charges_downloads_before_crossing_the_request_budget(self):
+        self.fixture.readback()
+        counted = schedule.CountingReader(self.fixture, 400)
+        counted.made = 391
+        try:
+            closure = runner.d17_hold_status(counted, self.fixture, self.fixture.runs[HELD], CATALOG, HEAD, NOW)
+        except schedule.BudgetExceeded:
+            pass
+        else:
+            self.assertEqual(closure['state'], 'OPEN_HOLD')
+        self.assertTrue(counted.exceeded)
+        spent = len(self.fixture.reads) + 2 * len(self.fixture.downloads)
+        self.assertEqual(counted.made, 391 + spent)
+        self.assertLessEqual(counted.made, 400)
 
     def test_a_closed_run_consumes_its_second_source_key_without_consuming_the_next_window(self):
         row = dict(self.fixture.runs[HELD], units=['nodejs24'], created=adapter._epoch('2026-12-02T02:32:06Z'))

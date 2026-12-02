@@ -352,7 +352,8 @@ def registry_readback(args, guard, out):
     recorded_guard['describe_repositories'] = guard.seen.count(('ecr', 'DescribeRepositories'))
     count = sum(len(unit.members) for unit in canonical_units())
     registry = [check for check in (gates or {}).get('checks', []) if check['check'] == 'registry-repositories']
-    passed = (failure is None and recorded_guard['refused'] == [] and 'sts GetCallerIdentity' in recorded_guard['seen']
+    required = {'sts AssumeRoleWithWebIdentity', 'sts GetCallerIdentity', 'ecr DescribeRepositories'}
+    passed = (failure is None and recorded_guard['refused'] == [] and required <= set(recorded_guard['seen'])
               and count == recorded_guard['describe_repositories'] == 24 and len(registry) == 1
               and registry[0]['result'] == 'PASSED')
     _write_json(out / 'registry-readback.json', {

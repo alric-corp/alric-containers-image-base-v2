@@ -236,32 +236,17 @@ jobs:
           install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_sources.py" "$base/bin/health_collect_sources.py"
           echo "configuration, profiles and helpers ready"
 
-      - name: Read the DEV registry gate under OIDC
-        if: inputs.mode == 'registry-readback'
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          base="$RUNNER_TEMP/factory-v2"
-          label=h0-registry
-          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
-          umask 077
-          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
-          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
-          cd "$base/run"
-          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
-            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
-            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
-            "$base/venv/bin/python" -I "$base/bin/health_collect_sources.py" registry-readback \
-            --config "$base/config/dev.toml" --sha "$DISPATCH_SHA" --op-id "$op_id" \
-            --window "$DISPATCH_WINDOW" --out "$base/reports"
-
-      - name: Read 1 of 3 - plan (the CLI in-process, under the guard)
-        if: inputs.mode != 'registry-readback'
+      - name: ${{ inputs.mode == 'registry-readback' && 'Read the DEV registry gate under OIDC' || 'Read 1 of 3 - plan (the CLI in-process, under the guard)' }}
         timeout-minutes: 50
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
           label=h1-plan
+          read_args=(plan)
+          if [ "${DISPATCH_MODE:-health}" = registry-readback ]; then
+            label=h0-registry
+            read_args=(registry-readback --sha "$DISPATCH_SHA")
+          fi
           op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
           umask 077
           # P3-02: the token leaves the disk on any exit of this shell (a SIGKILL cannot run the trap).
@@ -276,7 +261,7 @@ jobs:
           env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
             AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
             AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
-            "$base/venv/bin/python" -I "$base/bin/health_collect_sources.py" plan --config "$base/config/dev.toml" \
+            "$base/venv/bin/python" -I "$base/bin/health_collect_sources.py" "${read_args[@]}" --config "$base/config/dev.toml" \
             --op-id "$op_id" --window "$DISPATCH_WINDOW" --out "$base/reports"
           rm -f -- "$base/identity/$label/oidc-token"
 
