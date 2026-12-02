@@ -945,7 +945,8 @@ def _gyp_walk(node, variables: dict, visit) -> None:
 
 def _gyp_sources(text: str, target: str | None) -> set[str] | None:
     """Every source of the target and of the targets of the same file it depends on (target None: of every
-    target of the file), in every branch a build may take; None when the file or a condition cannot be read."""
+    target of the file), with what the file's target_defaults gives every target, in every branch a build may take;
+    None when the file or a condition cannot be read."""
     try:
         tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
         doc = ast.literal_eval(tokenize.untokenize(tokens))
@@ -960,20 +961,26 @@ def _gyp_sources(text: str, target: str | None) -> set[str] | None:
             return None
         found: set[str] = set()
         pending, seen = [target] if target is not None else list(targets), set()
+
+        def visit(node: dict) -> None:
+            for key in ("sources", "sources+"):
+                if isinstance(node.get(key), list):
+                    found.update(v for v in node[key] if isinstance(v, str))
+            for dep in node.get("dependencies") or []:
+                if isinstance(dep, str) and dep in targets:  # a target of this file
+                    pending.append(dep)
+
+        defaults = doc.get("target_defaults")
+        if defaults is not None:  # gyp merges it into every target of the file
+            if not isinstance(defaults, dict):
+                return None
+            if pending:
+                _gyp_walk(defaults, variables, visit)
         while pending:
             name = pending.pop()
             if name in seen:
                 continue
             seen.add(name)
-
-            def visit(node: dict) -> None:
-                for key in ("sources", "sources+"):
-                    if isinstance(node.get(key), list):
-                        found.update(v for v in node[key] if isinstance(v, str))
-                for dep in node.get("dependencies") or []:
-                    if isinstance(dep, str) and dep in targets:  # a target of this file
-                        pending.append(dep)
-
             for definition in targets.get(name, []):
                 _gyp_walk(definition, variables, visit)
         return found
@@ -993,6 +1000,20 @@ def _gyp_odd_sources(text: str) -> bool:
     try:
         tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
         return odd(ast.literal_eval(tokenize.untokenize(tokens)))
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
+        return True
+
+
+def _gyp_includes(text: str) -> bool:
+    """Whether a gyp file includes other files (an 'includes' anywhere): gyp merges them into the file, and this
+    tool does not read them, so the lists of the file alone are not the whole build list (unreadable: True)."""
+    def has(node) -> bool:
+        if isinstance(node, dict):
+            return "includes" in node or any(has(v) for v in node.values())
+        return isinstance(node, list) and any(has(v) for v in node)
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        return has(ast.literal_eval(tokenize.untokenize(tokens)))
     except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
         return True
 
@@ -1469,6 +1490,8 @@ def _not_compiled(src: Sources, version: str, copy: str, file_name: str) -> tupl
         return "UNDETERMINED", f"{file_name} is in another target of {gyp}"
     if whole[1]:
         return "UNDETERMINED", f"{file_name} is not in the copy's target, but {gyp} has entries this tool does not expand"
+    if _gyp_includes(src.text(f"node-v{version}/{gyp}")):
+        return "UNDETERMINED", f"{file_name} is in no source list of {gyp}, but {gyp} includes files this tool does not read"
     return "NOT_COMPILED", f"{file_name} is in no source list of {gyp}"
 
 
