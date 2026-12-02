@@ -287,6 +287,46 @@ class StepTests(Offline):
 
     A new process is a fresh copy of the guard module and botocore put back as it was (``fresh``)."""
 
+    def registry_readback(self, repositories='all', session='github-r900-a1-h0-registry'):
+        self.fresh()
+        sources = load('health_collect_sources')
+        world = first_promotion()
+        world.objects.clear()  # the registry gate must work without a release or approval
+        if repositories == 'missing':
+            world.repositories = world.repositories[:-1]
+        simulator = self.simulate(world)
+        out = self.tmp / 'registry'
+        self.config.write_text(self.config.read_text(encoding='utf-8').replace(WINDOW, sources.REGISTRY_WINDOW),
+                               encoding='utf-8')
+        with mock.patch('tests.contracts.test_health_collect_guard.SESSION', session):
+            token = self.tmp / 'oidc-token'
+            os.environ['AWS_CONFIG_FILE'] = str(self.profile('h0-registry', token))
+            code = sources.main(['registry-readback', '--config', str(self.config), '--op-id', str(OP),
+                                 '--sha', 'b' * 40, '--window', sources.REGISTRY_WINDOW, '--out', str(out)])
+        self.assertEqual(sorted(path.name for path in out.iterdir()), ['registry-readback.json'])
+        return code, json.loads((out / 'registry-readback.json').read_bytes()), simulator
+
+    def test_registry_readback_uses_the_real_cl13_gate_without_an_approved_release(self):
+        for availability, code, result in (('all', 0, 'PASSED'), ('missing', 1, 'FAILED')):
+            with self.subTest(availability=availability):
+                observed, report, calls = self.registry_readback(availability)
+                self.assertEqual(observed, code, report)
+                self.assertEqual((report['record'], report['environment'], report['oidc_session'], report['failure']),
+                                 ('dev-registry-readback', 'DEV', 'github-r900-a1-h0-registry', None))
+                registry = [check for check in report['destination_gates']['checks'] if check['check'] == 'registry-repositories']
+                self.assertEqual([(check['result'], check['permission']) for check in registry],
+                                 [(result, 'ecr:DescribeRepositories')])
+                self.assertEqual(calls.requests.count(('ecr', 'DescribeRepositories')), 24)
+                self.assertEqual((report['guard']['describe_repositories'], report['guard']['refused']), (24, []))
+                self.assertNotIn(('s3', 'GetObject'), calls.requests)
+                self.assertNotIn(('s3', 'ListObjectVersions'), calls.requests)
+
+    def test_registry_readback_stops_before_ecr_when_the_role_session_is_another(self):
+        code, report, calls = self.registry_readback(session='github-r900-a1-h1-plan')
+        self.assertEqual((code, report['failure'], report['oidc_session'], report['destination_gates']),
+                         (1, 'OIDC_SESSION_MISMATCH', None, None))
+        self.assertNotIn(('ecr', 'DescribeRepositories'), calls.requests)
+
     def step(self, reading, out, world, *, guard_module=None, source_module=None):
         self.fresh()
         sources = source_module or load('health_collect_sources')
@@ -664,7 +704,8 @@ class StepTests(Offline):
                 sources.main(argv)
             self.assertEqual(refused.exception.code, 2)
         source = (SCRIPTS / 'health_collect_sources.py').read_text(encoding='utf-8')
-        self.assertEqual(set(re.findall(r"add_argument\('(--[a-z-]+)'", source)), {'--config', '--op-id', '--window', '--out'})
+        self.assertEqual(set(re.findall(r"add_argument\('(--[a-z-]+)'", source)),
+                         {'--config', '--sha', '--op-id', '--window', '--out'})
         self.assertEqual(sources.READINGS, ('plan', 'inspect', 'catalog'))
         # The profile of a reading is the environment its step gives: the module never sets one.
         self.assertIsNone(re.search(r'\bimport os\b|\benviron\b|putenv', source))
