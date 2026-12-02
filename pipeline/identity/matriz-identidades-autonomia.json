@@ -102,6 +102,7 @@
   "functions": [
     {"id": "detection", "env": "DEV", "read_only": true, "status": "DEV completo", "workflows": ["cycle-observe-dev.yml", "health-collect-dev.yml", "inspect-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketVersioning", "s3:ListBucket", "s3:ListBucketVersions"], "P-2": ["s3:GetObject", "s3:GetObjectVersion"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]}},
+    {"id": "self_healing_detection", "env": "DEV", "read_only": true, "status": "despacho manual na develop protegida; contents: read para o checkout e actions: read somente na etapa de evidencia para verificar e ler os artifacts da leitura independente DEV e do build; Trivy e fontes oficiais sem credencial de operacao; publica somente o artifact de deteccao do proprio run", "workflows": ["self-healing-detection-dev.yml"], "needs": {}},
     {"id": "planning", "env": "DEV", "read_only": true, "status": "sem AWS", "workflows": ["cycle-facts.yml"], "needs": {}},
     {"id": "cycle_orchestration", "env": "DEV", "read_only": true, "status": "sem AWS; so o GITHUB_TOKEN do proprio run com actions: write (despachar e ler runs) e contents: read; os workflows que despacha mantem a role e os gates (#179 corte 1)", "workflows": ["cycle-dev.yml"], "needs": {}},
     {"id": "cycle_schedule_evaluation", "env": "DEV", "read_only": true, "status": "GITHUB_TOKEN do run, sem OIDC ou role AWS. Em evaluate, contents: read e actions: read para avaliar a decisao. Em dispatch, contents: read e actions: write para despachar cycle-dev.yml em develop apos decisao elegivel (schedule habilitado ou workflow_dispatch com execute_selected=true). Somente no evento schedule com CYCLE_DEV_SCHEDULE_ENABLED=true e upload PIN bem-sucedido, despacha mechanical-update-open.yml em develop com a unidade, a chave e os dois artifacts vinculados ao run e a tentativa. A recuperacao manual de PIN despacha diretamente o consumidor com as mesmas oito entradas. O emissor usa somente o token do run (#239, corte 3c-3)", "workflows": ["cycle-schedule.yml"], "needs": {}},
@@ -165,6 +166,7 @@
     {"file": "promote-dev.yml", "function": "promote_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "release-register-dev.yml", "function": "release_register", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "resumo-diario.yml", "function": "daily_summary", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
+    {"file": "self-healing-detection-dev.yml", "function": "self_healing_detection", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
     {"file": "sign-dev.yml", "function": "sign", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true}
   ],
   "risks": [
