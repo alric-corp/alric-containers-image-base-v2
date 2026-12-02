@@ -1045,6 +1045,13 @@ como evidência; o `merge` não o lê.
 segredo no `verify`, nenhuma action nem checkout nem artefato no `merge`, o uso único da PAT, o pino das ações por SHA e a pasta `candidate`
 só como dado.
 
+**Recibo do merge (#218).** Cada run termina com um recibo fechado `mechanical-update-merge` (`pipeline/scripts/mechanical_update_merge_receipt.py`), o artifact
+`factory-v2-mechanical-update-merge-receipt-r<run>-a<tentativa>` (`merge-receipt.json`, 90 dias), lido pelo ciclo (#179). Resultados do executor, em texto:
+`MERGED` e `ALREADY_MERGED` (`exit` `"0"`, run verde, `merge_commit_sha`), `HOLD` (`"2"`, nada escrito), `MERGED_UNVERIFIED` (`"3"`) e `MERGE_OUTCOME_UNKNOWN` (`"4"`). O
+`verify` com decisão `HOLD`, ou o merge não ativado para o ref (`MECHANICAL_UPDATE_DISABLED`), escreve o recibo `HOLD` (selado no artifact da decisão) e termina em
+falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da própria saída ou da decisão, é `MERGE_OUTCOME_UNKNOWN`, nunca verde. O job `record`
+(`actions: read`, sem secret) é o único passo que envia o prefixo do recibo e termina o run em falha se o recibo não for sucesso. A entrada do workflow continua sendo só `pr`.
+
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
 Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O chamador saudável é o `cycle-schedule.yml` (o avaliador que publicou o

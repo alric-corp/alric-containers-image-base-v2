@@ -1037,6 +1037,113 @@ class DecisionMechanismTests(unittest.TestCase):
         self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNDETERMINED")
         self.assertEqual(rows["CVE-2026-27171"]["decision"], "UNDETERMINED")
 
+    def test_every_unexpanded_gyp_form_leaves_absence_unproven(self) -> None:
+        # deps/zlib without gzwrite.c in the GN list is NOT_COMPILED; an entry of zlib.gyp that this tool does not
+        # expand (the command forms <!@( and >!@( included) may name it: absence is then not proven. The expansion
+        # may come after the prefix of the copy, or anywhere in the entry.
+        anchor = r'''"\\"zlib\\".*?sources = ")'''
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        for entry in ("<!@(ls extra)", ">!@(ls extra)", "<!(ls extra)", "<@(extra_sources)",
+                      "<(ZLIB_ROOT)/<!@(ls)", "./>!@(ls)", "<(ZLIB_ROOT)/<(x).c",
+                      "foo<!@(ls)", "x.c <!@(ls)", "<!@(ls <!@(echo a))", "<!@(ls"):
+            with self.subTest(entry=entry):
+                extra = replace_in(f"{V}/deps/zlib/zlib.gyp", anchor, anchor + "',\n            '" + entry)
+
+                def change(root: Path) -> None:
+                    drop(root)
+                    extra(root)
+                rows = rows_after(change)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(zlib["state"], "UNDETERMINED")
+                self.assertIn("does not expand", zlib["basis"])
+
+    def test_an_expansion_after_the_prefix_of_the_v8_copy_leaves_its_list_unresolved(self) -> None:
+        gyp = f"{V}/tools/v8_gypfiles/v8.gyp"
+        line = "'<(V8_ROOT)/third_party/zlib/crc32.c',"
+        for entry in (None, "<(V8_ROOT)/third_party/zlib/<!@(ls)", "<(V8_ROOT)/third_party/zlib/>!@(ls)",
+                      "<(V8_ROOT)/third_party/zlib/<(x).c"):
+            with self.subTest(entry=entry):
+                tmp, root = copy_sources()
+                with tmp:
+                    if entry:
+                        replace_in(gyp, line, line + "\n        '" + entry + "',")(root)
+                    seal(root)
+                    names, unresolved = d46.compiled_sources(d46.Sources(root), V.removeprefix("node-v"),
+                                                             "deps/v8/third_party/zlib")
+                self.assertIn("crc32.c", names)
+                self.assertEqual(unresolved, entry is not None)
+
+    def test_a_source_list_that_is_not_a_list_of_names_cannot_be_read(self) -> None:
+        # gyp keeps names only: an element of another type (in any target), or a 'sources' that is not a list,
+        # would be dropped without a word and the list read as whole.
+        gyp = f"{V}/deps/zlib/zlib.gyp"
+        anchor = r'''"\\"zlib\\".*?sources = ")'''
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        cases = {
+            "a number in the copy's target": replace_in(gyp, anchor, anchor + "', 42, 'crc32.c"),
+            "a nested list in the copy's target": replace_in(gyp, anchor, anchor + "', ['gzwrite.c'], 'crc32.c"),
+            "a 'sources' that is a string": replace_in(gyp, "'sources': [ '<(ZLIB_ROOT)/inflate.c' ],",
+                                                       "'sources': '<(ZLIB_ROOT)/inflate.c',"),
+            "a number in another target": replace_in(gyp, "'sources': [ '<(ZLIB_ROOT)/slide_hash_simd.h' ]",
+                                                     "'sources': [ 7 ]"),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                def both(root: Path) -> None:
+                    drop(root)
+                    change(root)
+                rows = rows_after(both)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual((zlib["state"], zlib["basis"]), ("UNDETERMINED", "the build list of the copy cannot be read"))
+
+    def test_what_target_defaults_or_an_include_may_add_to_a_list_is_read(self) -> None:
+        # gyp merges the file's target_defaults into every target, and an included file into the file: a source
+        # there is compiled even if no target names it, so neither may leave it NOT_COMPILED.
+        gyp = f"{V}/deps/zlib/zlib.gyp"
+        top = "{\n  'variables': {\n    'ZLIB_ROOT': '.',"
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        cases = {
+            "target_defaults names it": ("{\n  'target_defaults': {'sources': ['gzwrite.c']},\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                         "UNFIXED", None),
+            "a branch of target_defaults names it": (
+                "{\n  'target_defaults': {'conditions': [['OS==\"linux\"', {'sources': ['<(ZLIB_ROOT)/gzwrite.c']}]]},"
+                "\n  'variables': {\n    'ZLIB_ROOT': '.',", "UNFIXED", None),
+            "target_defaults names another file": ("{\n  'target_defaults': {'sources': ['crc32.c']},\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                                   "NOT_COMPILED", None),
+            "the file includes another": ("{\n  'includes': ['extra.gypi'],\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                          "UNDETERMINED", "includes files this tool does not read"),
+            "target_defaults in the true branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\".\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in the else branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {}, {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in a branch no build takes": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "NOT_COMPILED", None),
+            "a target includes another": (None, "UNDETERMINED", "includes files this tool does not read"),
+        }
+        for case, (head, state, why) in cases.items():
+            with self.subTest(case=case):
+                if head is None:
+                    change = replace_in(gyp, "'target_name': 'zlib',", "'target_name': 'zlib',\n          'includes': ['extra.gypi'],")
+                elif isinstance(head, tuple):
+                    change = replace_in(gyp, *head)
+                else:
+                    change = replace_in(gyp, top, head)
+
+                def both(root: Path) -> None:
+                    drop(root)
+                    change(root)
+                rows = rows_after(both)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(zlib["state"], state)
+                if why:
+                    self.assertIn(why, zlib["basis"])
+
     def test_build_entries_are_normalized_inside_the_copy(self) -> None:
         gn = f"{V}/deps/zlib/BUILD.gn"
         rows = rows_after(replace_in(gn, '    "gzwrite.c",\n', '    "sub/../gzwrite.c",\n'))
