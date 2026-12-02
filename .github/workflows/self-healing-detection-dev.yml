@@ -1,0 +1,121 @@
+name: Factory - Detecção diária DEV (manual)
+run-name: detecta DEV at ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: SHA completo de develop para a detecção
+        required: true
+        type: string
+      stable_reads:
+        description: Leituras DEV admitidas no formato unidade=r<run>-a<tentativa>, separadas por espaço
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  detect:
+    name: Read stable evidence and emit the detection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      STABLE_READS: ${{ inputs.stable_reads }}
+    steps:
+      - name: Verify the protected dispatch
+        env:
+          DETECTOR_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ]
+          [ "$GITHUB_REF" = refs/heads/develop ]
+          [ "$GITHUB_REF_PROTECTED" = true ]
+          [ "$DETECTOR_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/self-healing-detection-dev.yml@$GITHUB_REF" ]
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ && "$DISPATCH_SHA" = "$GITHUB_SHA" ]]
+
+      - name: Check out the authorized commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        id: checkout_verified
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$DISPATCH_SHA" ]
+          [ -z "$(git status --porcelain)" ]
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Authenticate the stable reports and SPDX
+        id: stable
+        timeout-minutes: 8
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B pipeline/scripts/self_healing_detection_inputs.py collect \
+            --read-runs "$STABLE_READS" --out "$RUNNER_TEMP/self-healing-stable"
+
+      - name: Prepare the pinned Trivy and its current database
+        if: steps.stable.outputs.available == 'true'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/self-healing-tools"
+          mkdir "$work"
+          pins="$(PYTHONPATH="$GITHUB_WORKSPACE/src" python3 -B -c \
+            'from distroless_factory.drivers.verifier_tools import TRIVY_PIN, TRIVY_SHA256; print(TRIVY_PIN, TRIVY_SHA256)')"
+          read -r version sha <<< "$pins"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+          archive="trivy_${version}_Linux-64bit.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 2 --max-time 180 --output "$work/$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v$version/$archive"
+          echo "$sha  $work/$archive" | sha256sum -c -
+          tar -xzf "$work/$archive" -C "$work" trivy
+          "$work/trivy" image --download-db-only --disable-telemetry \
+            --cache-dir "$work/cache" --db-repository ghcr.io/aquasecurity/trivy-db:2
+
+      - name: Scan the SPDX and capture the detection
+        timeout-minutes: 24
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/self-healing-tools"
+          python3 -I -B pipeline/scripts/self_healing_detection_inputs.py detect \
+            --inputs "$RUNNER_TEMP/self-healing-stable" --trivy "$work/trivy" \
+            --cache "$work/cache" --out "$RUNNER_TEMP/self-healing-report"
+
+      - name: Record missing detection evidence
+        if: ${{ failure() && steps.checkout_verified.outcome == 'success' }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          python3 -I -B pipeline/scripts/self_healing_detection_inputs.py unavailable \
+            --out "$RUNNER_TEMP/self-healing-report"
+
+      - name: Upload the detection receipt
+        if: ${{ always() && steps.checkout_verified.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-healing-detection-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/self-healing-report/deteccao.json
+          if-no-files-found: error
+          retention-days: 90
