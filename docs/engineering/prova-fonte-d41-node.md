@@ -146,3 +146,12 @@ python3 -I -B pipeline/scripts/d41_source_proof.py decidir /caminho/fontes --jso
 ```
 
 Para não baixar de novo as fontes do Node e o pacote, use `--local node-<versão>=<arquivo>` e `--local cvelist-bulk=<arquivo>`. Cada cópia só é aceita com o SHA-256 conhecido antes da leitura.
+
+## 6. Uma candidata (fatia c4)
+
+Sem parâmetros, a prova é da release aprovada do checkout, como antes: `06ab1e7a…` nas fontes de 01/12. Com `--repo REPO --version V --medicao M` em `capturar`, `recortar` e `verificar`, os três juntos e de uma só unidade, a prova é da candidata (`d41_source_proof.candidate_release`):
+
+- **O inventário** é o da medição, ligado ao `PINS` de `REPO/v<V>`, como na (c1) (`fechamento-d41-node.md` §5).
+- **A fonte do Node** (`node-v<V>.tar.xz`) é a do `SHASUMS256.txt` de `REPO/v<V>`. Ela só vale depois que a assinatura destacada (`SHASUMS256.txt.sig`) é verificada pelo verificador do produtor (`crypto.verify_manifest_signature`), com as chaves fixadas no commit de confiança do checkout (`resolver.load_trust_policy` sobre o `HEAD` do `TRUST_ROOT`), nunca com chaves da árvore avaliada.
+- **Sem GnuPG** (`gpg` e `gpgv`), a verificação não roda e a prova é recusada (`SIGNATURE_VERIFIER_UNAVAILABLE`). Nunca é aceita sem assinatura. Com uma assinatura que não confere, a recusa é `INVALID_SIGNATURE`.
+- **O teste com o verificador real** (`CandidateSignatureTests`) roda na CI. A release assinada do checkout, dada como candidata, é verificada com as chaves fixadas. Um byte trocado no manifesto é recusado.

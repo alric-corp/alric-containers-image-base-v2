@@ -635,7 +635,7 @@ class CompositionTests(unittest.TestCase):
                 calls.append(("decidir", Path(src).name))
                 return self.proof
 
-            def unit_release(self, unit):
+            def unit_release(self, unit, candidate=None):
                 calls.append(("unit_release", unit))
                 return (*self.approved[unit], {})
 
@@ -663,6 +663,76 @@ class CompositionTests(unittest.TestCase):
                         self.assertNotIn('"units"', buffer.getvalue())
         finally:
             closure.Sources, closure.decidir, closure.source_proof = original_sources, original_decidir, original_tool
+
+
+class CandidateClosureTests(unittest.TestCase):
+    """(c4): the closure of a candidate: its release and its measured inventory, bound to its PINS and measurement,
+    with the code of this checkout; the same derivation in recortar and verificar; decidir and the composition refuse
+    a closure that is not the cut of the candidate named. Without a candidate, the approved release as before."""
+
+    VERSION = "22.99.1"
+
+    def setUp(self):
+        from build_tests.test_d41_source_proof import candidate_tree
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.inventory = closure.unit_inventory("nodejs22")[1]
+        self.candidate, self.made = candidate_tree(self.base / "cand", "nodejs22", self.VERSION, self.inventory,
+                                                   assessment_inventory={"zlib": "0.0.1"})
+        self.make = candidate_tree
+
+    def cut(self, candidate):
+        capture = Fixture(self.base / f"f{len(list(self.base.iterdir()))}").root
+        doc = json.loads((capture / "coleta.json").read_text())
+        (capture / "coleta.json").write_text(json.dumps({**doc, "units": ["nodejs22"]}))
+        out = capture.parent / "sources"
+        closure.recortar(capture, out, candidate)
+        return capture, out
+
+    def test_the_cut_of_a_candidate_is_its_release_and_measured_inventory(self):
+        capture, out = self.cut(self.candidate)
+        index = json.loads((out / "INDEX.json").read_text())
+        binding = {"pins_sha256": sha(self.made["pins"]), "medicao_sha256": sha(self.candidate["medicao"].read_bytes())}
+        self.assertEqual(index["units"], {"nodejs22": {"version": self.VERSION, "inventory": self.inventory, "candidate": binding}})
+        proposal = closure.decidir(closure.Sources(out))
+        self.assertEqual((list(proposal["units"]), proposal["units"]["nodejs22"]["node_version"], proposal["units"]["nodejs22"]["candidate"]),
+                         (["nodejs22"], self.VERSION, binding))
+        self.assertEqual(closure.verificar(out, capture, self.candidate), [])
+        self.assertIn("INDEX.json: differs", closure.verificar(out, capture, None))  # the approved release is another
+        other, _ = self.make(self.base / "other", "nodejs22", self.VERSION, {**self.inventory, "zlib": "1.3.2"})
+        self.assertIn("INDEX.json: differs", closure.verificar(out, capture, other))
+
+    def test_a_run_of_a_candidate_is_of_its_unit_alone(self):
+        with self.assertRaisesRegex(closure.ClosureError, "evaluated alone"):
+            closure._candidate_units(["nodejs22", "nodejs24"], self.candidate)
+        capture = Fixture(self.base / "both").root
+        with self.assertRaisesRegex(closure.ClosureError, "evaluated alone"):
+            closure.recortar(capture, self.base / "both-out", self.candidate)
+
+    def test_decidir_takes_only_the_cut_of_the_candidate_it_names(self):
+        _, out = self.cut(self.candidate)
+        flags = ["--repo", str(self.candidate["repo"]), "--version", self.VERSION, "--medicao", str(self.candidate["medicao"])]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(closure.main(["decidir", str(out), *flags]), 0, buffer.getvalue())
+        self.assertRegex(buffer.getvalue(), r"\ARESULT nodejs22=REJECT")
+        other, _ = self.make(self.base / "other", "nodejs22", self.VERSION, {**self.inventory, "zlib": "1.3.2"})
+        for case, argv, message in (
+                ("another measurement", ["--repo", str(other["repo"]), "--version", self.VERSION, "--medicao", str(other["medicao"])],
+                 "not the cut of this candidate"),
+                ("a partial candidate", ["--repo", str(self.candidate["repo"])], "together")):
+            with self.subTest(case=case):
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    self.assertEqual(closure.main(["decidir", str(out), *argv]), 1)
+                self.assertIn(message, buffer.getvalue())
+        approved = self.base / "approved"
+        closure.recortar(Fixture(self.base / "approved-capture").root, approved)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):  # the closure of the approved releases (two units) is not a candidate's
+            self.assertEqual(closure.main(["decidir", str(approved), *flags]), 1)
+        self.assertIn("alone", buffer.getvalue())
 
 
 if __name__ == "__main__":

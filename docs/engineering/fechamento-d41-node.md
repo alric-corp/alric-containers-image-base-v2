@@ -220,3 +220,38 @@ python3 -I -B pipeline/scripts/d41_closure.py decidir /caminho/fontes --prova-fo
 O recorte da (c3) sai do `d41_source_proof.py recortar`, que tem o próprio `verificar`.
 
 Uma nova captura traz um pacote do `cvelistV5` mais novo e feeds atuais, e por isso pode dar outro resultado. Cada proposta vale para as fontes que ela cita: a tag do pacote, o SHA-256 do `MANIFEST` e as instantes no `ORIGENS.json`.
+
+## 5. Uma candidata (fatia c4)
+
+Sem parâmetros, a ferramenta avalia a release aprovada do checkout em que roda, como antes. Os bytes são os mesmos: `b3f7f929…` na (c1), `06ab1e7a…` na (c3) e `437fee09…` na composição.
+
+Para uma candidata, `capturar`, `recortar`, `verificar` e `decidir` recebem os três parâmetros juntos. Faltar um é recusa.
+
+| Parâmetro | O que é |
+| --- | --- |
+| `--repo REPO` | a árvore da candidata, lida só como dado. Nunca é um link, e nunca é o próprio checkout. Os caminhos dentro dela são lidos componente a componente, sem seguir link (`resolver.candidate_directory`) |
+| `--version V` | a release da candidata: um diretório real `v<V>` de `REPO`, cujo `PINS` declara `V` |
+| `--medicao M` | a medição do `node_gate.py medir` |
+
+**O inventário é o medido.**
+- A medição precisa ser da unidade e da versão, com `pins_sha256` igual ao do `PINS` de `REPO/v<V>` e com os `node_sha256` e `tarball_sha256` de cada arquitetura iguais aos desse `PINS`.
+- O assessment da candidata nunca é lido.
+- O código e as chaves vêm do checkout (`TRUST_ROOT`).
+
+**Uma candidata se avalia sozinha.** A captura tem só a unidade dela.
+- O `INDEX.json` do recorte e a proposta trazem `candidate`, com o `pins_sha256` e o `medicao_sha256`. No modo padrão, nenhum dos dois ganha chave.
+- O `decidir` com os parâmetros recusa um recorte que não seja o dessa candidata: da release aprovada, de outra medição ou de outro `PINS`.
+- A composição (`--prova-fonte`) liga a prova à release e à fonte da candidata: o `SHASUMS256.txt` de `REPO/v<V>`, com a assinatura verificada pelas chaves do checkout. Ver `prova-fonte-d41-node.md` §6.
+
+```sh
+python3 -I -B pipeline/scripts/d41_closure.py capturar /caminho/captura --units U --repo REPO --version V --medicao M
+python3 -I -B pipeline/scripts/d41_closure.py recortar /caminho/captura /caminho/fontes --repo REPO --version V --medicao M
+python3 -I -B pipeline/scripts/d41_closure.py verificar /caminho/fontes /caminho/captura --repo REPO --version V --medicao M
+python3 -I -B pipeline/scripts/d41_closure.py decidir /caminho/fontes --prova-fonte /caminho/fontes-c3 --json --repo REPO --version V --medicao M
+```
+
+**Controle real em 02/12.** A release aprovada foi dada como candidata, para cada unidade. A árvore é a saída do produtor (`PINS` `a1db00dd…` na 22 e `a24d88f3…` na 24), e a medição é a real.
+- O recorte, o `verificar` (`reproduced`) e o `decidir` dão as mesmas decisões, componente a componente, do fechamento aprovado: `REJECT`, com 5 `AFFECTED`, 9 `COMPLETE` e 7 `INCONCLUSIVE`, só com a (c1).
+- O resultado é ligado ao `PINS` e à medição da candidata.
+
+Nenhuma candidata real é admitida por isso. A aceitação continua com o consumidor, no ato 7.

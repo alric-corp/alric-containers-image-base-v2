@@ -13,11 +13,13 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -235,7 +237,7 @@ class Fixture:
         (cap / "coleta.json").write_text(json.dumps({"schema": 1, "records": records, "units": list(self.units)}))
         return cap
 
-    def release(self, unit):
+    def release(self, unit, candidate=None):
         version, files = self.node[unit]
         body = self.bodies.get(f"node-{version}", (None, tarball(version, files), None))[1]
         return version, sha(body), {"zlib": self.inventory_zlib, "icu": "78.3", "nghttp2": "1.69.0", "sqlite": "3.54.1"}
@@ -534,7 +536,7 @@ class SourceTests(SourceProofCase):
     def test_a_node_source_that_is_not_the_approved_one_is_not_read(self):
         fixture = Fixture(self.tmp)
         proof.CVELIST = fixture.pinned
-        proof.unit_release = lambda unit: (fixture.release(unit)[0], "0" * 64, fixture.release(unit)[2])
+        proof.unit_release = lambda unit, candidate=None: (fixture.release(unit)[0], "0" * 64, fixture.release(unit)[2])
         cap = fixture.write_capture()
         proof.recortar(cap, self.tmp / "fontes")
         proposal = proof.decidir(proof.Sources(self.tmp / "fontes"))
@@ -606,6 +608,195 @@ class ParserTests(unittest.TestCase):
                                                           "cited": [["madler/zlib", "v1", "gzread.c", 5, 5]]})
         self.assertEqual(proof.references("sqlite", doc)["cited"], [["sqlite/sqlite", "t", "src/shell.c.in", 1, 3]])
 
+
+
+def candidate_tree(base: Path, unit: str, version: str, inventory: dict, *, pins_version=None, assessment_inventory=None):
+    """(c4) A candidate as data: <repo>/pipeline/release/<unit>/v<version>/ with PINS, SHASUMS256.txt and its signature,
+    and the measurement of node_gate.py medir bound to that PINS. ``assessment_inventory`` also writes a coverage
+    assessment in the candidate tree (bound to the same executables), which the tools must never read."""
+    gate = proof.node_gate()
+    repo = base / "repo"
+    release = repo / "pipeline" / "release" / unit / f"v{version}"
+    release.mkdir(parents=True)
+    binaries = {arch: sha(f"{unit}-{version}-{arch}".encode()) for arch in gate.ARCHES}
+    names = {arch: f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+    tarballs = {names[arch]: sha(f"tarball-{arch}-{version}".encode()) for arch in gate.ARCHES}
+    source = sha(f"source-{version}".encode())
+    pins = (f"version {pins_version or version}\n" + "".join(f"tarball {n} {h}\n" for n, h in sorted(tarballs.items()))
+            + "".join(f"binary {gate.ARCHES[a]} {binaries[a]}\n" for a in sorted(gate.ARCHES))).encode()
+    (release / "PINS").write_bytes(pins)
+    (release / "SHASUMS256.txt").write_text(f"{source}  node-v{version}.tar.xz\n" + "".join(f"{h}  {n}\n" for n, h in sorted(tarballs.items())))
+    (release / "SHASUMS256.txt.sig").write_bytes(b"fixture signature")
+    measured = {"schema": gate.MEASUREMENT_SCHEMA, "unit": unit, "version": version, "pins_sha256": sha(pins),
+                "runtime_image": "fixture", "subjects": [
+                    {"architecture": a, "elf_machine": gate.ELF_MACHINES[a], "node_sha256": binaries[a], "tarball": names[a],
+                     "tarball_sha256": tarballs[names[a]], "versions": {}, "inventory": dict(inventory), "empty_keys": []}
+                    for a in sorted(gate.ARCHES)]}
+    medicao = base / "medicao.json"
+    medicao.write_text(json.dumps(measured))
+    if assessment_inventory is not None:
+        coverage = repo / "pipeline" / "release" / unit / "coverage"
+        coverage.mkdir(parents=True)
+        (coverage / "assessment.json").write_text(json.dumps({"subjects": [
+            {"architecture": a, "node_sha256": binaries[a], "inventory": dict(assessment_inventory)} for a in sorted(gate.ARCHES)]}))
+    return {"unit": unit, "repo": repo, "version": version, "medicao": medicao}, {"source": source, "pins": pins, "measured": measured}
+
+
+class CandidateTests(unittest.TestCase):
+    """(c4): a candidate is read with the code and keys of this checkout and the candidate tree only as data; its
+    inventory is the authenticated measurement bound to its PINS, never its own assessment; anything partial, other
+    or divergent is refused (ProofError), never read in part. Without a candidate, the approved release as before."""
+
+    INVENTORY = {"zlib": "1.3.2", "icu": "78.4", "nghttp2": "1.70.1", "sqlite": "3.54.2"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def tree(self, **options):
+        return candidate_tree(self.base / f"c{len(list(self.base.iterdir()))}", "nodejs22", "22.99.1", self.INVENTORY, **options)
+
+    def test_the_inventory_is_the_measured_one_bound_to_the_pins_never_the_candidate_assessment(self):
+        candidate, made = self.tree(assessment_inventory={"zlib": "0.0.1"})
+        version, inventory, binding = proof.candidate_inventory("nodejs22", candidate)
+        self.assertEqual((version, inventory), ("22.99.1", self.INVENTORY))
+        self.assertEqual(binding, {"pins_sha256": sha(made["pins"]), "medicao_sha256": sha(candidate["medicao"].read_bytes())})
+        # the candidate's assessment given as the measurement is not a measurement: refused
+        assessment = candidate["repo"] / "pipeline/release/nodejs22/coverage/assessment.json"
+        with self.assertRaisesRegex(proof.ProofError, "cannot be read"):
+            proof.candidate_inventory("nodejs22", {**candidate, "medicao": assessment})
+
+    def test_a_candidate_whose_pins_diverges_from_the_measurement_is_refused(self):
+        cases = {
+            "another PINS": (lambda m, made: m.update(pins_sha256="0" * 64), "not of the PINS of the candidate"),
+            "another executable": (lambda m, made: m["subjects"][0].update(node_sha256="0" * 64), "not of the executables"),
+            "another tarball": (lambda m, made: m["subjects"][1].update(tarball_sha256="0" * 64), "not of the executables"),
+            "another version": (lambda m, made: m.update(version="22.99.2"), "is not of the candidate"),
+            "another unit": (lambda m, made: m.update(unit="nodejs24"), "cannot be read"),
+        }
+        for case, (change, message) in cases.items():
+            with self.subTest(case=case):
+                candidate, made = self.tree()
+                measured = json.loads(candidate["medicao"].read_text())
+                change(measured, made)
+                candidate["medicao"].write_text(json.dumps(measured))
+                with self.assertRaisesRegex(proof.ProofError, message):
+                    proof.candidate_inventory("nodejs22", candidate)
+        candidate, _ = self.tree(pins_version="22.99.2")  # a PINS that declares another version than its directory
+        with self.assertRaisesRegex(proof.ProofError, "PINS of v22.99.1 declares"):
+            proof.candidate_inventory("nodejs22", candidate)
+
+    def test_a_partial_or_other_candidate_is_refused(self):
+        candidate, _ = self.tree()
+        cases = {
+            "no measurement": ({**candidate, "medicao": None}, "needs --repo, --version and --medicao"),
+            "no version": ({**candidate, "version": None}, "needs --repo, --version and --medicao"),
+            "another unit": ({**candidate, "unit": "nodejs24"}, "not of nodejs22"),
+            "a version that is not a directory of the candidate": ({**candidate, "version": "22.99.3"}, "is not a release directory"),
+            "the trusted checkout as the candidate": ({**candidate, "repo": proof.TRUST_ROOT}, "is the trusted checkout"),
+        }
+        for case, (given, message) in cases.items():
+            with self.subTest(case=case), self.assertRaisesRegex(proof.ProofError, message):
+                proof.candidate_inventory("nodejs22", given)
+        link = self.base / "linked"
+        link.symlink_to(candidate["repo"], target_is_directory=True)
+        with self.assertRaisesRegex(proof.ProofError, "is a link"):  # the candidate tree itself is never followed
+            proof.candidate_inventory("nodejs22", {**candidate, "repo": link})
+        inner, _ = self.tree()  # a release directory that is a link inside the candidate tree is not one of its releases
+        real = inner["repo"] / "pipeline/release/nodejs22/v22.99.1"
+        moved = self.base / "elsewhere"
+        real.rename(moved)
+        real.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(proof.ProofError, "is not a release directory"):
+            proof.candidate_inventory("nodejs22", inner)
+
+    def test_the_source_of_a_candidate_comes_from_its_manifest_once_the_trusted_keys_verify_it(self):
+        candidate, made = self.tree()
+        tool = proof.d46()
+        crypto = tool._trusted_module("pipeline.recipe_generator.crypto")
+        resolver = tool._trusted_module("pipeline.recipe_generator.resolver")
+        models = tool._trusted_module("pipeline.recipe_generator.models")
+        seen = {}
+
+        def trust(**kwargs):
+            seen["trust"] = kwargs
+            return "the trust of the checkout"
+
+        def verify(**kwargs):
+            seen["verify"] = kwargs
+
+        with patch.object(resolver, "load_trust_policy", side_effect=trust), patch.object(crypto, "verify_manifest_signature", side_effect=verify):
+            version, source, inventory = proof.candidate_release("nodejs22", candidate)
+        self.assertEqual((version, source, inventory), ("22.99.1", made["source"], self.INVENTORY))
+        self.assertEqual(seen["trust"]["git_dir"], proof.TRUST_ROOT)  # the keys of this checkout, never of the candidate
+        self.assertRegex(seen["trust"]["trust_commit"], "^[0-9a-f]{40}$")
+        self.assertEqual((seen["verify"]["trust"], seen["verify"]["pins_text"], seen["verify"]["signature_bytes"]),
+                         ("the trust of the checkout", made["pins"].decode(), b"fixture signature"))
+        refusal = models.RecipeGenerationError("INVALID_SIGNATURE", "the verifier rejects the signature")
+        with patch.object(resolver, "load_trust_policy", side_effect=trust), \
+                patch.object(crypto, "verify_manifest_signature", side_effect=refusal), \
+                self.assertRaisesRegex(proof.ProofError, "not proven: INVALID_SIGNATURE"):
+            proof.candidate_release("nodejs22", candidate)
+        self.assertEqual(proof.unit_release("nodejs22")[0], proof.d46().release_version(proof.TRUST_ROOT, "nodejs22", None))
+
+    def test_a_run_of_a_candidate_is_of_its_unit_alone(self):
+        candidate, _ = self.tree()
+        with self.assertRaisesRegex(proof.ProofError, "evaluated alone"):
+            proof._candidate_units(["nodejs22", "nodejs24"], candidate)
+        with self.assertRaisesRegex(proof.ProofError, "evaluated alone"):
+            proof._candidate_units(["nodejs24"], candidate)
+        self.assertEqual(proof._candidate_units(["nodejs22"], candidate), ["nodejs22"])
+        self.assertEqual(proof._candidate_units(("nodejs22", "nodejs24"), None), ["nodejs22", "nodejs24"])
+
+    def test_the_arguments_name_a_whole_candidate_or_none(self):
+        parse = lambda *argv: proof.argparse.Namespace(repo=argv[0], version=argv[1], medicao=argv[2])
+        self.assertIsNone(proof.candidate_of(parse(None, None, None), ["nodejs22", "nodejs24"]))
+        with self.assertRaisesRegex(proof.ProofError, "together"):
+            proof.candidate_of(parse(Path("r"), None, None), ["nodejs22"])
+        with self.assertRaisesRegex(proof.ProofError, "alone"):
+            proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22", "nodejs24"])
+        self.assertEqual(proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22"])["unit"], "nodejs22")
+
+
+GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
+requires_gnupg = unittest.skipUnless(
+    all(shutil.which(tool) for tool in GNUPG_TOOLS) or os.environ.get("CI") == "true",
+    "GnuPG (gpg and gpgv) is not installed here; CI runs these tests",
+)
+
+
+@requires_gnupg
+class CandidateSignatureTests(unittest.TestCase):
+    """(c4), the real verifier: the signed release of this checkout (its PINS, SHASUMS256.txt and Node's detached
+    signature) given as a candidate tree is verified with the pinned keys of the trust commit, and its source is the
+    approved one; one byte changed in the manifest is rejected by GnuPG. In CI this always runs (CI=true)."""
+
+    def test_the_real_signed_manifest_of_a_release_verifies_and_a_changed_one_does_not(self):
+        tool, gate = proof.d46(), proof.node_gate()
+        version, source, inventory = proof.unit_release("nodejs22")
+        rel = f"{tool.unit_policy('nodejs22')['release_dir']}/v{version}"
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            release = base / "repo" / rel
+            release.mkdir(parents=True)
+            for file in ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig"):
+                (release / file).write_bytes(tool.release_file(proof.TRUST_ROOT, f"{rel}/{file}"))
+            pins = (release / "PINS").read_bytes()
+            _, tarballs, binaries = gate.release_pins(pins.decode())
+            names = {arch: f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+            measured = {"schema": gate.MEASUREMENT_SCHEMA, "unit": "nodejs22", "version": version, "pins_sha256": sha(pins),
+                        "runtime_image": "fixture", "subjects": [
+                            {"architecture": a, "elf_machine": gate.ELF_MACHINES[a], "node_sha256": binaries[gate.ARCHES[a]],
+                             "tarball": names[a], "tarball_sha256": tarballs[names[a]], "versions": {}, "inventory": dict(inventory),
+                             "empty_keys": []} for a in sorted(gate.ARCHES)]}
+            (base / "medicao.json").write_text(json.dumps(measured))
+            candidate = {"unit": "nodejs22", "repo": base / "repo", "version": version, "medicao": base / "medicao.json"}
+            self.assertEqual(proof.candidate_release("nodejs22", candidate), (version, source, inventory))
+            manifest = (release / "SHASUMS256.txt").read_bytes()
+            (release / "SHASUMS256.txt").write_bytes(manifest.replace(source.encode(), ("0" * 64).encode(), 1))
+            with self.assertRaisesRegex(proof.ProofError, "not proven"):
+                proof.candidate_release("nodejs22", candidate)
 
 if __name__ == "__main__":
     unittest.main()

@@ -123,8 +123,16 @@ def source_proof():
     return _trusted("d41_closure_source_proof", "pipeline/scripts/d41_source_proof.py")
 
 
-def unit_inventory(unit: str) -> tuple[str, dict]:
-    """(Node version, inventory) of the approved assessment of ``unit`` in this checkout, bound to its PINS."""
+def unit_inventory(unit: str, candidate: dict | None = None) -> tuple[str, dict]:
+    """(Node version, inventory) of the approved assessment of ``unit`` in this checkout, bound to its PINS; with
+    ``candidate``, the candidate's release and measured inventory (d41_source_proof.candidate_inventory: the code of
+    this checkout, the candidate tree only as data, never its assessment)."""
+    if candidate is not None:
+        try:
+            version, inventory, _ = source_proof().candidate_inventory(unit, candidate)
+        except source_proof().ProofError as exc:
+            raise ClosureError(str(exc)) from None
+        return version, inventory
     tool = d46()
     version = tool.release_version(TRUST_ROOT, unit, None)
     _, inventory = tool.release_inputs(TRUST_ROOT, unit, version)
@@ -224,9 +232,18 @@ def _stream(fetch, url: str, target: Path, ceiling: int) -> dict:
     return record
 
 
-def capturar(out: Path, units=UNITS, gh_feed=_gh_feed) -> dict:
+def _candidate_units(units, candidate):
+    """The units of a run: with a candidate, exactly its unit (a candidate is of one unit)."""
+    units = list(units)
+    if candidate is not None and units != [candidate.get("unit")]:
+        raise ClosureError(f"a candidate is evaluated alone: units {units} for a candidate of {candidate.get('unit')}")
+    return units
+
+
+def capturar(out: Path, units=UNITS, gh_feed=_gh_feed, candidate: dict | None = None) -> dict:
     fetch = d46()._trusted_module("tools.wolfi_monitor.fetch")  # #215, from this checkout only
-    components = sorted({name for unit in units for name in unit_inventory(unit)[1]})
+    units = _candidate_units(units, candidate)
+    components = sorted({name for unit in units for name in unit_inventory(unit, candidate)[1]})
     previous = fetch.ALLOWED_HOSTS
     fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS | CVELIST_HOSTS  # this process only; every hop checked
     try:
@@ -412,10 +429,12 @@ def package_problems(release: bytes, tag_ref: bytes, bulk: dict) -> tuple[list[s
     return problems, tag, commit, published, asset_name
 
 
-def derive_cut(capture: Capture) -> dict[str, bytes]:
-    """Every file of the cut (ORIGENS.json included, MANIFEST not): the one derivation of recortar and verificar."""
-    units = capture.doc.get("units") or list(UNITS)
-    inventories = {unit: unit_inventory(unit) for unit in units}
+def derive_cut(capture: Capture, candidate: dict | None = None) -> dict[str, bytes]:
+    """Every file of the cut (ORIGENS.json included, MANIFEST not): the one derivation of recortar and verificar.
+    With ``candidate``, the unit's release and inventory are the candidate's, and its entry names the PINS and the
+    measurement they are bound to."""
+    units = _candidate_units(capture.doc.get("units") or list(UNITS), candidate)
+    inventories = {unit: unit_inventory(unit, candidate) for unit in units}
     components = sorted({name for _, inventory in inventories.values() for name in inventory})
     files: dict[str, bytes] = {}
     origins: dict[str, dict] = {}
@@ -472,14 +491,16 @@ def derive_cut(capture: Capture) -> dict[str, bytes]:
         for label in ("cvelist-release", "cvelist-tag"):
             files[f"cvelist/{label}.json"] = capture.body(label)
             origins[f"cvelist/{label}.json"] = capture.origin(label, "full response")
-    files["INDEX.json"] = dump({"units": {u: {"version": v, "inventory": inv} for u, (v, inv) in inventories.items()},
+    bound = {unit: source_proof().candidate_inventory(unit, candidate)[2] for unit in units} if candidate is not None else {}
+    files["INDEX.json"] = dump({"units": {u: {"version": v, "inventory": inv, **({"candidate": bound[u]} if u in bound else {})}
+                                          for u, (v, inv) in inventories.items()},
                                 "cvelist": cvelist, "missing": missing, "algorithm": ALGORITHM})
     files["ORIGENS.json"] = dump({"capture_sha256": sha256(capture.raw), "files": origins})
     return files
 
 
-def recortar(capture_dir: Path, out: Path) -> None:
-    files = derive_cut(Capture(capture_dir))
+def recortar(capture_dir: Path, out: Path, candidate: dict | None = None) -> None:
+    files = derive_cut(Capture(capture_dir), candidate)
     out.mkdir(parents=True, exist_ok=False)
     for rel, data in files.items():
         (out / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -526,10 +547,10 @@ class Sources:
         return (self.root / rel).read_text(errors="replace")
 
 
-def verificar(sources: Path, capture_dir: Path) -> list[str]:
+def verificar(sources: Path, capture_dir: Path, candidate: dict | None = None) -> list[str]:
     """Differences between the sources and a new derivation of the capture (empty: the cut is the capture's)."""
     src = Sources(sources)
-    expected = derive_cut(Capture(capture_dir))
+    expected = derive_cut(Capture(capture_dir), candidate)
     diffs = [f"{rel}: {'missing' if rel not in src.files else 'differs'}" for rel in sorted(expected)
              if rel not in src.files or (sources / rel).read_bytes() != expected[rel]]
     return diffs + [f"{rel}: not derived from the capture" for rel in sorted(src.files - set(expected))]
@@ -903,10 +924,30 @@ def decidir(src: Sources) -> dict:
         states = {c["state"] for c in components}
         result = "REJECT" if "AFFECTED" in states else "PASS" if states == {"COMPLETE"} else "INDETERMINATE"
         units[unit] = {"node_version": data["version"], "result": result, "components": components,
-                       "counts": {s: sum(1 for c in components if c["state"] == s) for s in sorted(states)}}
+                       "counts": {s: sum(1 for c in components if c["state"] == s) for s in sorted(states)},
+                       **({"candidate": data["candidate"]} if "candidate" in data else {})}
     return {"schema": PROPOSAL_SCHEMA, "algorithm": ALGORITHM, "approval": "none",
             "policy": "NODE_BUILD_ANY_VULNERABILITY", "sources_manifest_sha256": src.manifest_sha256,
             "cvelist": {k: v for k, v in index["cvelist"].items() if k != "by_component"}, "units": units}
+
+
+def add_candidate_arguments(p) -> None:
+    p.add_argument("--repo", type=Path, default=None, help="a candidate tree, read as data only (the code and keys are this checkout's)")
+    p.add_argument("--version", default=None, help="the candidate release: a real v<version> directory of --repo")
+    p.add_argument("--medicao", type=Path, default=None, help="the measurement of the candidate (node_gate.py medir)")
+
+
+def candidate_of(args, units) -> dict | None:
+    """The candidate the arguments name, or None for the approved release of this checkout; a partial one is refused."""
+    given = [value is not None for value in (args.repo, args.version, args.medicao)]
+    if not any(given):
+        return None
+    if not all(given):
+        raise ClosureError("a candidate needs --repo, --version and --medicao together")
+    units = list(units)
+    if len(units) != 1:
+        raise ClosureError(f"a candidate is evaluated alone: one unit, not {units}")
+    return {"unit": units[0], "repo": args.repo, "version": args.version, "medicao": args.medicao}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -915,39 +956,48 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("capturar")
     p.add_argument("out", type=Path)
     p.add_argument("--units", default=",".join(UNITS))
+    add_candidate_arguments(p)
     p = sub.add_parser("recortar")
     p.add_argument("capture", type=Path)
     p.add_argument("out", type=Path)
+    add_candidate_arguments(p)
     p = sub.add_parser("verificar")
     p.add_argument("sources", type=Path)
     p.add_argument("capture", type=Path)
+    add_candidate_arguments(p)
     p = sub.add_parser("decidir")
     p.add_argument("sources", type=Path)
     p.add_argument("--prova-fonte", type=Path, help="the sources of the source proof (c3), checked by its own Sources")
     p.add_argument("--json", action="store_true", help="the whole proposal as one JSON document")
+    add_candidate_arguments(p)
     args = parser.parse_args(argv)
     try:
         if args.mode == "capturar":
             units = tuple(args.units.split(","))
             if set(units) - set(UNITS):
                 raise ClosureError(f"units outside {UNITS}")
-            doc = capturar(args.out, units)
+            doc = capturar(args.out, units, candidate=candidate_of(args, units))
             failed = [r["label"] for r in doc["records"] if r.get("outcome") not in ("ok", "declared")]
             print(f"RESULT PASS captured into {args.out}" + (f" (not captured: {', '.join(failed)})" if failed else ""))
             return 0
         if args.mode == "recortar":
-            recortar(args.capture, args.out)
+            recortar(args.capture, args.out, candidate_of(args, Capture(args.capture).doc.get("units") or UNITS))
             print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
             return 0
         if args.mode == "verificar":
-            diffs = verificar(args.sources, args.capture)
+            diffs = verificar(args.sources, args.capture, candidate_of(args, Capture(args.capture).doc.get("units") or UNITS))
             print("RESULT FAIL differs: " + "; ".join(diffs) if diffs else "RESULT PASS reproduced")
             return 1 if diffs else 0
         proposal = decidir(Sources(args.sources))
+        candidate = candidate_of(args, proposal["units"])
+        if candidate is not None:  # the closure must be the cut of this very candidate (its PINS and measurement)
+            bound = source_proof().candidate_inventory(candidate["unit"], candidate)[2]
+            if proposal["units"][candidate["unit"]].get("candidate") != bound:
+                raise ClosureError("the closure is not the cut of this candidate (another PINS or measurement, or the approved release)")
         if args.prova_fonte is not None:
             tool = source_proof()
             proof = tool.decidir(tool.Sources(args.prova_fonte))
-            approved = {unit: tool.unit_release(unit)[:2] for unit in proposal["units"]}
+            approved = {unit: tool.unit_release(unit, candidate)[:2] for unit in proposal["units"]}
             proposal = compose(proposal, proof, sha256(tool.dump(proof)), approved)
         if args.json:
             sys.stdout.write(dump(proposal).decode())
