@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""The class ``coverage_evidence`` of the mechanical update (#218, act 7/8): the consumer that recomputes, never reads.
+
+A pull request of this class carries the coverage evidence of a new Node release of the OFFICIAL binary route. It is
+eligible only when every file it holds is, byte for byte, what the protected code recomputes from the signed upstream and the
+public sources; no value of it is taken on trust. Nothing here approves anything: ``approval`` stays ``none`` in the producer's
+proposal, and acceptance is the Owner's rule (act 7/8). This module only decides ELIGIBLE or HOLD on recomputed bytes.
+
+Four parts, each a plain function (the steps run by an injected ``runner``, like the producer's):
+
+- ``official_route``: the first check, before any calculation. At the protected SHA the unit's framework installs the official
+  package (``image-base-nodejs-<major>``); a unit that installs the Wolfi ``nodejs-<major>`` has no subject (refused), and
+  evidence of the official route is never applied to Wolfi members;
+- ``allowed_path``: the closed set of paths a PR of the class may hold, under ``pipeline/release/<unit>/``; any other path refuses;
+- ``recalculate``: the nine steps of the chain, in order, every one with its own condition to pass. Code and keys are those of
+  the protected checkout (``trusted_dir``); the candidate is data. The first step that does not pass ends the chain (HOLD);
+- ``compare``: the bytes of the PR against the recomputed ones: the assessment, each closure file (named by the SHA-256 of its
+  bytes; the new one recomputed, the carried ones the very approved bytes of the protected checkout), at most 8, and the
+  ``source_proof.sha256`` inside the composed closure against the recomputed proof.
+
+``inventario`` (the inheritance of the producer) is informational and never a step that passes or refuses: ``INHERITABLE`` is
+not acceptance, and the closure of a new version is its own.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from mechanical_update_eligibility import Hold, sha256
+
+CLASS = 'coverage_evidence'
+MAX_CLOSURES = 8
+STEP_TIMEOUT = 45 * 60
+VERDICT_CEILING = 256 * 1024
+UNIT = re.compile(r'nodejs[0-9]{2}')
+HEX64 = re.compile(r'[0-9a-f]{64}')
+VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
+ARCHES = ('amd64', 'arm64')
+STEPS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
+
+
+def official_route(unit, frameworks_dir):
+    """Refuse a unit whose framework, at the protected SHA, does not install the official binary package."""
+    if not isinstance(unit, str) or not UNIT.fullmatch(unit):
+        raise Hold('UNIT_NOT_NODE', 'a unidade não é uma unidade Node')
+    major = unit[len('nodejs'):]
+    official, wolfi = f'image-base-nodejs-{major}', f'nodejs-{major}'
+    seen = {}
+    for name in (unit, f'{unit}-dev'):
+        path = Path(frameworks_dir) / f'{name}.yaml'
+        if path.is_symlink() or not path.is_file():
+            raise Hold('FRAMEWORK_NOT_READABLE', f'{name}.yaml')
+        packages = [line.strip()[2:].strip() for line in path.read_text(encoding='utf-8').splitlines() if line.strip().startswith('- ')]
+        seen[name] = packages
+        if wolfi in packages or official not in packages:
+            raise Hold('ROUTE_NOT_OFFICIAL', f'{name}.yaml instala {sorted(set(packages) & {official, wolfi}) or "outro pacote"}: a classe é só da rota do binário oficial')
+
+
+def allowed_path(unit, path):
+    """True for the closed set of paths a coverage_evidence PR may hold (nothing else enters)."""
+    if not isinstance(unit, str) or not UNIT.fullmatch(unit) or not isinstance(path, str):
+        return False
+    base = f'pipeline/release/{unit}/'
+    if not path.startswith(base) or '..' in path.split('/') or path != path.strip():
+        return False
+    rest = path[len(base):]
+    patterns = (r'coverage/assessment\.json', r'coverage/non-regression\.json', r'coverage/d41-closure/[0-9a-f]{64}\.json',
+                r'coverage/d46-sources/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*', r'v[0-9]+\.[0-9]+\.[0-9]+/(PINS|SHASUMS256\.txt|SHASUMS256\.txt\.sig)')
+    return any(re.fullmatch(pattern, rest) for pattern in patterns)
+
+
+def whole_line(data):
+    lines = [line for line in (data or b'').decode('utf-8', 'replace').splitlines() if line.strip()]
+    if not lines or len(lines[-1]) > VERDICT_CEILING:
+        raise Hold('STEP_OUTPUT_UNREADABLE', 'a saída do passo está vazia ou passa do teto')
+    return lines[-1]
+
+
+def run(step, argv, *, cwd, env, runner):
+    try:
+        proc = runner([str(part) for part in argv], cwd=str(cwd), capture_output=True, timeout=STEP_TIMEOUT, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise Hold(f'{step.upper()}_TIMEOUT', step) from exc
+    except OSError as exc:
+        raise Hold(f'{step.upper()}_NOT_RUNNABLE', type(exc).__name__) from exc
+    return proc
+
+
+def result_line(step, proc, *, want):
+    """The closed RESULT line of a tool: it must start with ``want`` and the step must exit 0."""
+    line = whole_line(proc.stdout)
+    if proc.returncode != 0 or not line.startswith(want):
+        raise Hold(f'{step.upper()}_NOT_PASSED', f'{line[:200]!r}, saída {proc.returncode}')
+    return line
+
+
+def read_plain(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise Hold('FILE_NOT_PLAIN', path.name)
+    return path.read_bytes()
+
+
+def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None):
+    """Run the chain; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
+
+    ``trusted_dir`` holds the code (protected checkout); ``repo_dir`` is the tree the closure tools read the release from; ``produced_dir``
+    is the output of the producer's ``montar`` (PINS, SHASUMS256.txt, .sig); ``tarballs`` maps ``amd64``/``arm64`` to the files
+    ``adquirir`` downloaded. Every step runs in ``trusted_dir`` with the given clean environment."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version) or set(tarballs) != set(ARCHES):
+        raise Hold('RECALC_INPUT_INVALID', 'versão ou tarballs fora do contrato')
+    trusted, work, produced = Path(trusted_dir), Path(work_dir), Path(produced_dir)
+    env = {} if env is None else env
+    scripts = trusted / 'pipeline' / 'scripts'
+    py = [sys.executable, '-B']
+    facts = {}
+    for name in ('measure', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
+        if (work / name).exists():
+            raise Hold('WORKDIR_NOT_EMPTY', name)
+    work.mkdir(parents=True, exist_ok=True)
+
+    # 1. the producer's evidence of the release (PINS, manifest, signature): reproduced, never an approval
+    proc = run('verificar_release', py + [trusted / 'pipeline/recipe_generator/release_evidence.py', 'verificar', produced, repo_dir,
+                                         '--escopo', 'release', '--json', '--unit', unit], cwd=trusted, env=env, runner=runner)
+    try:
+        verdict = json.loads(whole_line(proc.stdout))
+    except ValueError as exc:
+        raise Hold('VERIFICAR_RELEASE_NOT_PASSED', 'a saída não é uma linha JSON') from exc
+    if proc.returncode != 0 or not isinstance(verdict, dict) or verdict.get('result') != 'PASS' or verdict.get('code') != 'reproduced':
+        raise Hold('VERIFICAR_RELEASE_NOT_PASSED', f"{verdict.get('code') if isinstance(verdict, dict) else 'unreadable'}, saída {proc.returncode}")
+    facts['verificar_release'] = 'reproduced'
+
+    # 2. the measurement of the official bin/node, offline (the tool runs its own container without network)
+    measurement = work / 'measure'
+    pins = produced / f'v{version}' / 'PINS'
+    proc = run('medir', py + [scripts / 'node_gate.py', 'medir', '--unit', unit, '--pins', pins, '--out', measurement]
+               + [part for arch in ARCHES for part in ('--tarball', f'{arch}={tarballs[arch]}')], cwd=trusted, env=env, runner=runner)
+    result_line('medir', proc, want='RESULT PASS measured')
+    facts['medir'] = 'measured'
+
+    # 3. (inventario is informational: INHERITABLE is never acceptance, so it is not a step that passes or refuses)
+
+    # 4. D46 of the same version, with the originals captured by this very job; a regression is a HOLD
+    originals = work / 'd46'
+    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'capturar', repo_dir, originals, '--unit', unit, '--version', version],
+               cwd=trusted, env=env, runner=runner)
+    result_line('d46', proc, want='RESULT PASS')
+    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'verificar', repo_dir / f'pipeline/release/{unit}/coverage/d46-sources', repo_dir,
+                           repo_dir / f'pipeline/release/{unit}/coverage/non-regression.json', '--unit', unit, '--originais', originals, '--json'],
+               cwd=trusted, env=env, runner=runner)
+    try:
+        d46 = json.loads(whole_line(proc.stdout))
+    except ValueError as exc:
+        raise Hold('D46_NOT_PASSED', 'a saída não é uma linha JSON') from exc
+    if (proc.returncode != 0 or not isinstance(d46, dict) or d46.get('result') != 'PASS' or d46.get('code') != 'reproduced'
+            or d46.get('differences') != [] or d46.get('regressions') != []):
+        raise Hold('D46_NOT_PASSED', f"{d46.get('code') if isinstance(d46, dict) else 'unreadable'}, regressões e diferenças têm de ser vazias")
+    facts['d46'] = 'reproduced'
+
+    # 5. the closure (c1) and 6. the source proof (c3): each captured by this job, cut offline and verified
+    outputs = {}
+    for step, tool, folder in (('fechamento_c1', 'd41_closure.py', 'closure'), ('prova_c3', 'd41_source_proof.py', 'proof')):
+        capture, sources = work / folder / 'capture', work / folder / 'sources'
+        (work / folder).mkdir()
+        for mode, args, want in (('capturar', [capture, '--units', unit], 'RESULT PASS'), ('recortar', [capture, sources], 'RESULT PASS'),
+                                 ('verificar', [sources, capture], 'RESULT PASS reproduced')):
+            proc = run(step, py + [scripts / tool, mode] + args, cwd=trusted, env=env, runner=runner)
+            result_line(step, proc, want=want)
+        outputs[step] = sources
+        facts[step] = 'reproduced'
+
+    # 7. the closure composed with the source proof, twice: the same bytes
+    decided = []
+    for _ in range(2):
+        proc = run('decidir', py + [scripts / 'd41_closure.py', 'decidir', outputs['fechamento_c1'], '--prova-fonte', outputs['prova_c3'], '--json'],
+                   cwd=trusted, env=env, runner=runner)
+        if proc.returncode != 0 or (proc.stdout or b'').startswith(b'RESULT FAIL') or not proc.stdout:
+            raise Hold('DECIDIR_NOT_PASSED', (whole_line(proc.stdout)[:200] if proc.stdout else f'saída {proc.returncode}'))
+        decided.append(proc.stdout)
+    if decided[0] != decided[1]:
+        raise Hold('DECIDIR_NOT_DETERMINISTIC', 'duas execuções deram bytes diferentes')
+    composed = decided[0]
+    closure_file = work / 'closure' / 'composed.json'
+    closure_file.write_bytes(composed)
+    try:
+        proposal = json.loads(composed)
+        proof_sha = proposal['source_proof']['sha256']
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Hold('DECIDIR_NOT_PASSED', 'a proposta composta não é legível') from exc
+    facts['decidir'] = 'deterministic'
+    facts['source_proof_sha256'] = proof_sha
+
+    # 8. the assessment proposal: the gate preview must pass on both architectures
+    gate = work / 'gate'
+    proc = run('avaliar', py + [scripts / 'node_gate.py', 'avaliar', '--unit', unit, '--medicao', measurement / 'medicao.json',
+                               '--fechamento', closure_file, '--produzido', produced,
+                               ] + [part for arch in ARCHES for part in ('--tarball', f'{arch}={tarballs[arch]}')] + ['--out', gate],
+               cwd=trusted, env=env, runner=runner)
+    line = result_line('avaliar', proc, want='RESULT PROPOSED')
+    if not all(f'{arch}=PASS' in line for arch in ARCHES):
+        raise Hold('GATE_PREVIEW_NOT_PASS', line[:200])
+    proposal_doc = json.loads(read_plain(gate / 'proposta-avaliacao.json'))
+    if proposal_doc.get('approval') != 'none':
+        raise Hold('PROPOSAL_NOT_NONE_APPROVAL', 'a proposta não traz approval none')
+    facts['avaliar'] = 'PASS'
+
+    files = {f'pipeline/release/{unit}/coverage/assessment.json': read_plain(gate / 'assessment.proposto.json')}
+    closures = sorted((gate / 'd41-closure').glob('*.json'))
+    if not closures or len(closures) > MAX_CLOSURES:
+        raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos (1 a {MAX_CLOSURES})')
+    for path in closures:
+        files[f'pipeline/release/{unit}/coverage/d41-closure/{path.name}'] = read_plain(path)
+    return files, {**facts, 'composed_closure_sha256': sha256(composed), 'approved_assessment_sha256': proposal_doc.get('approved_assessment_sha256'),
+                   'carried_closures': proposal_doc.get('carried_closures'), 'closure_sha256': (proposal_doc.get('closure') or {}).get('sha256')}
+
+
+def compare(*, unit, pr_files, recomputed, facts, approved_closures_dir):
+    """The bytes of the PR against the recomputed ones; ``pr_files`` maps each path the PR changes under the class to its bytes.
+
+    Returns the sorted list of paths (the ``files`` of the decision) or raises a ``Hold``. The PR may hold only paths of the closed set;
+    each recomputed file is in the PR with the very bytes; each closure is named by the SHA-256 of its bytes and the carried ones
+    are the approved bytes of the protected checkout; the composed closure names the recomputed source proof."""
+    for path in pr_files:
+        if not allowed_path(unit, path):
+            raise Hold('PATH_NOT_OF_THE_CLASS', path)
+    closure_prefix = f'pipeline/release/{unit}/coverage/d41-closure/'
+    for path, raw in recomputed.items():
+        if not allowed_path(unit, path):
+            raise Hold('PATH_NOT_OF_THE_CLASS', path)
+        if path not in pr_files:
+            raise Hold('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', path)
+        if pr_files[path] != raw:
+            raise Hold('BYTES_NOT_THE_RECOMPUTED', path)
+        if path.startswith(closure_prefix) and Path(path).stem != sha256(raw):
+            raise Hold('CLOSURE_NAME_NOT_ITS_DIGEST', path)
+    closures = [p for p in pr_files if p.startswith(closure_prefix)]
+    if len(closures) > MAX_CLOSURES:
+        raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos')
+    new = facts.get('closure_sha256')
+    carried = facts.get('carried_closures')
+    if not isinstance(new, str) or not HEX64.fullmatch(new) or not isinstance(carried, list) or any(not isinstance(d, str) or not HEX64.fullmatch(d) for d in carried):
+        raise Hold('FACTS_INVALID', 'a proposta não nomeia os fechamentos')
+    if {Path(p).stem for p in closures} != {new, *carried}:
+        raise Hold('CLOSURES_NOT_THE_PROPOSAL', 'os fechamentos do PR não são o novo e os levados que a proposta nomeia')
+    for digest in carried:  # a carried closure is the approved one of the protected checkout, byte for byte
+        approved = Path(approved_closures_dir) / f'{digest}.json'
+        if approved.is_symlink() or not approved.is_file() or sha256(approved.read_bytes()) != digest:
+            raise Hold('CARRIED_CLOSURE_NOT_APPROVED', digest[:12])
+    try:
+        recomputed_closure = recomputed[closure_prefix + f'{new}.json']
+        named = json.loads(recomputed_closure)['source_proof']['sha256']
+    except (KeyError, ValueError, TypeError) as exc:
+        raise Hold('CLOSURE_NOT_READABLE', 'o fechamento novo não é a proposta composta') from exc
+    if named != facts.get('source_proof_sha256'):
+        raise Hold('SOURCE_PROOF_NOT_THE_RECOMPUTED', 'o fechamento nomeia outra prova de fonte')
+    return sorted(pr_files)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--unit', required=True)
+    parser.add_argument('--frameworks-dir', type=Path, required=True)
+    args = parser.parse_args(argv)
+    out = {'result': 'ELIGIBLE_SCOPE', 'reasons': []}
+    try:
+        official_route(args.unit, args.frameworks_dir)
+    except Hold as hold:
+        out = {'result': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}]}
+    print(json.dumps(out, sort_keys=True))
+    return 0 if out['result'] != 'HOLD' else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

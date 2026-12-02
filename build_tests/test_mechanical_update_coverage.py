@@ -1,0 +1,335 @@
+"""The class coverage_evidence of the mechanical update (#218): the scope, the closed paths, the chain of nine steps and the bytes.
+
+Only fixtures and an injected runner: no network, no candidate fabricated, no acceptance. Each tool's real argument parser also
+checks the command line this module builds (a usage error is exit 2; the tools answer a missing input with a RESULT line instead)."""
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
+import mechanical_update_coverage as cov  # noqa: E402
+from mechanical_update_eligibility import Hold  # noqa: E402
+
+UNIT, VERSION = 'nodejs22', '22.99.1'
+PROOF = 'f' * 64
+RELEASE = f'pipeline/release/{UNIT}/'
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+COMPOSED = json.dumps({'schema': 'd41-closure-proposal', 'source_proof': {'sha256': PROOF}, 'units': {}}, sort_keys=True).encode()
+CARRIED_RAW = b'{"approved":"closure"}\n'
+CARRIED = sha(CARRIED_RAW)
+ASSESSMENT = b'{"subjects": []}\n'
+
+
+class Fake:
+    """A runner that answers each tool the way the real one does and records what it was asked, in order."""
+
+    def __init__(self, work, *, override=None):
+        self.calls, self.override = [], override or {}
+        self.work = Path(work)
+
+    def __call__(self, argv, cwd, capture_output, timeout, check, env):
+        tool = Path(argv[2]).name
+        mode = argv[3] if len(argv) > 3 else ''
+        key = f'{tool}:{mode}'
+        self.calls.append(key)
+        if key in self.override:
+            return self.override[key](argv)
+        out = lambda text, code=0: subprocess.CompletedProcess(argv, code, (text if isinstance(text, bytes) else text.encode()) + b'', b'')  # noqa: E731
+        if tool == 'release_evidence.py':
+            return out(json.dumps({'result': 'PASS', 'code': 'reproduced'}))
+        if key == 'node_gate.py:medir':
+            return out('RESULT PASS measured amd64=aaaaaaaaaaaa arm64=bbbbbbbbbbbb inventory=3 empty=-')
+        if key == 'd46_non_regression.py:capturar':
+            return out('RESULT PASS captured')
+        if key == 'd46_non_regression.py:verificar':
+            return out(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': [], 'regressions': []}))
+        if tool in ('d41_closure.py', 'd41_source_proof.py') and mode in ('capturar', 'recortar'):
+            return out('RESULT PASS')
+        if tool in ('d41_closure.py', 'd41_source_proof.py') and mode == 'verificar':
+            return out('RESULT PASS reproduced')
+        if key == 'd41_closure.py:decidir':
+            return out(COMPOSED)
+        if key == 'node_gate.py:avaliar':
+            gate = Path(argv[argv.index('--out') + 1])
+            (gate / 'd41-closure').mkdir(parents=True)
+            (gate / 'assessment.proposto.json').write_bytes(ASSESSMENT)
+            (gate / 'd41-closure' / f'{sha(COMPOSED)}.json').write_bytes(COMPOSED)
+            (gate / 'd41-closure' / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
+            (gate / 'proposta-avaliacao.json').write_text(json.dumps({'approval': 'none', 'approved_assessment_sha256': 'a' * 64,
+                                                                        'carried_closures': [CARRIED], 'closure': {'sha256': sha(COMPOSED)}}))
+            return out('RESULT PROPOSED nodejs22=22.99.1 amd64=PASS arm64=PASS assessment=aaaaaaaaaaaa approval=none')
+        raise AssertionError(key)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.trusted, self.repo, self.produced = self.root / 'trusted', self.root / 'repo', self.root / 'produced'
+        for folder in (self.trusted, self.repo, self.produced / f'v{VERSION}'):
+            folder.mkdir(parents=True)
+        (self.produced / f'v{VERSION}' / 'PINS').write_text('pins')
+        self.tarballs = {arch: self.root / f'{arch}.tar.xz' for arch in cov.ARCHES}
+        self.n = 0
+
+    def recalc(self, runner=None, **over):
+        self.n += 1
+        runner = runner or Fake(self.root)
+        args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
+                    work_dir=self.root / f'work{self.n}', runner=runner, env={})
+        args.update(over)
+        return cov.recalculate(**args), runner
+
+
+class RouteAndPathTests(unittest.TestCase):
+    def frameworks(self, root, unit, packages, dev=None):
+        for name, pkgs in ((unit, packages), (f'{unit}-dev', packages if dev is None else dev)):
+            (root / f'{name}.yaml').write_text('# x\npackages:\n' + ''.join(f'    - {p}\n' for p in pkgs))
+
+    def test_the_official_route_is_the_only_subject_and_the_real_frameworks_agree(self):
+        cov.official_route('nodejs22', ROOT / 'pipeline' / 'frameworks')
+        for unit in ('nodejs24', 'nodejs26'):  # Wolfi nodejs-24 / nodejs-26: no subject
+            with self.assertRaises(Hold) as caught:
+                cov.official_route(unit, ROOT / 'pipeline' / 'frameworks')
+            self.assertEqual(caught.exception.code, 'ROUTE_NOT_OFFICIAL', unit)
+
+    def test_a_unit_that_mixes_the_routes_or_has_no_framework_is_refused(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.frameworks(root, 'nodejs22', ['image-base-nodejs-22', 'nodejs-22'])
+            with self.assertRaises(Hold) as caught:
+                cov.official_route('nodejs22', root)
+            self.assertEqual(caught.exception.code, 'ROUTE_NOT_OFFICIAL')
+            self.frameworks(root, 'nodejs22', ['image-base-nodejs-22'], dev=['nodejs-22'])  # the -dev framework counts too
+            with self.assertRaises(Hold):
+                cov.official_route('nodejs22', root)
+            self.frameworks(root, 'nodejs22', ['busybox'])  # neither route: not the official package
+            with self.assertRaises(Hold) as caught:
+                cov.official_route('nodejs22', root)
+            self.assertEqual(caught.exception.code, 'ROUTE_NOT_OFFICIAL')
+            (root / 'nodejs22-dev.yaml').unlink()
+            with self.assertRaises(Hold) as caught:
+                cov.official_route('nodejs22', root)
+            self.assertEqual(caught.exception.code, 'FRAMEWORK_NOT_READABLE')
+            for unit in ('python3-14', '', None, 'nodejs2', 'nodejs22/../x'):
+                with self.assertRaises(Hold) as caught:
+                    cov.official_route(unit, root)
+                self.assertEqual(caught.exception.code, 'UNIT_NOT_NODE')
+
+    def test_only_the_closed_set_of_paths_is_allowed(self):
+        good = [RELEASE + 'coverage/assessment.json', RELEASE + 'coverage/non-regression.json', RELEASE + f'coverage/d41-closure/{PROOF}.json',
+                RELEASE + 'coverage/d46-sources/MANIFEST', RELEASE + 'coverage/d46-sources/a/b.json', RELEASE + 'v22.99.1/PINS',
+                RELEASE + 'v22.99.1/SHASUMS256.txt', RELEASE + 'v22.99.1/SHASUMS256.txt.sig']
+        for path in good:
+            self.assertTrue(cov.allowed_path(UNIT, path), path)
+        bad = [RELEASE + 'coverage/bundled-components.tsv', RELEASE + 'verify-release.sh', RELEASE + 'coverage/d41-closure/short.json',
+               RELEASE + 'coverage/d41-closure/' + 'F' * 64 + '.json', RELEASE + 'v22.99/PINS', RELEASE + 'v22.99.1/other', RELEASE + 'coverage/../keys/x',
+               RELEASE + 'coverage/d46-sources/../x', RELEASE + 'coverage/d46-sources/ x', 'pipeline/release/nodejs24/coverage/assessment.json',
+               'pipeline/melange/image-base-nodejs-22.yaml', '.github/workflows/x.yml', ' ' + RELEASE + 'coverage/assessment.json']
+        for path in bad:
+            self.assertFalse(cov.allowed_path(UNIT, path), path)
+        self.assertFalse(cov.allowed_path(None, good[0]))
+        self.assertFalse(cov.allowed_path(UNIT, None))
+
+
+class ChainTests(Base):
+    def test_the_nine_steps_run_in_order_with_the_tools_of_the_protected_checkout(self):
+        (files, facts), fake = self.recalc()
+        self.assertEqual(fake.calls, ['release_evidence.py:verificar', 'node_gate.py:medir', 'd46_non_regression.py:capturar',
+                                      'd46_non_regression.py:verificar', 'd41_closure.py:capturar', 'd41_closure.py:recortar', 'd41_closure.py:verificar',
+                                      'd41_source_proof.py:capturar', 'd41_source_proof.py:recortar', 'd41_source_proof.py:verificar',
+                                      'd41_closure.py:decidir', 'd41_closure.py:decidir', 'node_gate.py:avaliar'])
+        self.assertEqual(sorted(files), sorted([RELEASE + 'coverage/assessment.json', RELEASE + f'coverage/d41-closure/{sha(COMPOSED)}.json',
+                                                RELEASE + f'coverage/d41-closure/{CARRIED}.json']))
+        self.assertEqual((facts['source_proof_sha256'], facts['closure_sha256'], facts['carried_closures']), (PROOF, sha(COMPOSED), [CARRIED]))
+
+    def refused(self, override, code, **over):
+        with self.assertRaises(Hold) as caught:
+            self.recalc(Fake(self.root, override=override), **over)
+        self.assertEqual(caught.exception.code, code, caught.exception.detail)
+
+    def test_each_step_that_does_not_pass_ends_the_chain_with_its_own_code(self):
+        bad = lambda text, code=0: (lambda argv: subprocess.CompletedProcess(argv, code, text.encode(), b''))  # noqa: E731
+        cases = {
+            'release not reproduced': ({'release_evidence.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'differs'}))}, 'VERIFICAR_RELEASE_NOT_PASSED'),
+            'release unreadable': ({'release_evidence.py:verificar': bad('not json')}, 'VERIFICAR_RELEASE_NOT_PASSED'),
+            'measurement failed': ({'node_gate.py:medir': bad('RESULT FAIL ValueError: x', 1)}, 'MEDIR_NOT_PASSED'),
+            'measurement not a measurement': ({'node_gate.py:medir': bad('RESULT PASS something else')}, 'MEDIR_NOT_PASSED'),
+            'd46 capture failed': ({'d46_non_regression.py:capturar': bad('RESULT FAIL x', 1)}, 'D46_NOT_PASSED'),
+            'd46 regression': ({'d46_non_regression.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': [],
+                                                                                      'regressions': ['CVE-2026-1']}))}, 'D46_NOT_PASSED'),
+            'd46 differences': ({'d46_non_regression.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': ['x'],
+                                                                                      'regressions': []}))}, 'D46_NOT_PASSED'),
+            'd46 hold': ({'d46_non_regression.py:verificar': bad(json.dumps({'result': 'HOLD', 'code': 'cve_regression'}), 2)}, 'D46_NOT_PASSED'),
+            'closure not reproduced': ({'d41_closure.py:verificar': bad('RESULT FAIL differs: x', 1)}, 'FECHAMENTO_C1_NOT_PASSED'),
+            'closure reproduced is not enough without the word': ({'d41_closure.py:verificar': bad('RESULT PASS')}, 'FECHAMENTO_C1_NOT_PASSED'),
+            'proof not reproduced': ({'d41_source_proof.py:verificar': bad('RESULT FAIL differs', 1)}, 'PROVA_C3_NOT_PASSED'),
+            'composition fails': ({'d41_closure.py:decidir': bad('RESULT FAIL ClosureError: another cvelistV5 package', 1)}, 'DECIDIR_NOT_PASSED'),
+            'composition empty': ({'d41_closure.py:decidir': bad('')}, 'DECIDIR_NOT_PASSED'),
+            'gate rejects': ({'node_gate.py:avaliar': bad('RESULT PROPOSED nodejs22=22.99.1 amd64=REJECT arm64=PASS assessment=aaaaaaaaaaaa approval=none')}, 'GATE_PREVIEW_NOT_PASS'),
+            'gate one arch indeterminate': ({'node_gate.py:avaliar': bad('RESULT PROPOSED nodejs22=22.99.1 amd64=PASS arm64=INDETERMINATE assessment=aaaaaaaaaaaa approval=none')},
+                                            'GATE_PREVIEW_NOT_PASS'),
+            'gate failed': ({'node_gate.py:avaliar': bad('RESULT FAIL ValueError: x', 1)}, 'AVALIAR_NOT_PASSED'),
+        }
+        for label, (override, code) in cases.items():
+            with self.subTest(case=label):
+                self.refused(override, code)
+
+    def test_the_composition_is_run_twice_and_different_bytes_stop_the_chain(self):
+        count = []
+
+        def decide(argv):
+            count.append(1)
+            return subprocess.CompletedProcess(argv, 0, COMPOSED + (b' ' if len(count) == 2 else b''), b'')
+        self.refused({'d41_closure.py:decidir': decide}, 'DECIDIR_NOT_DETERMINISTIC')
+
+    def test_a_step_that_never_ran_or_hung_is_a_hold_and_the_later_steps_do_not_run(self):
+        calls = []
+
+        def hang(argv):
+            raise subprocess.TimeoutExpired(argv, 1)
+
+        def missing(argv):
+            raise FileNotFoundError('docker')
+        for override, code in (({'node_gate.py:medir': hang}, 'MEDIR_TIMEOUT'), ({'node_gate.py:medir': missing}, 'MEDIR_NOT_RUNNABLE')):
+            with self.subTest(code=code):
+                fake = Fake(self.root, override=override)
+                with self.assertRaises(Hold) as caught:
+                    self.recalc(fake)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(fake.calls[-1], 'node_gate.py:medir')
+                calls.append(1)
+
+    def test_the_inputs_must_have_the_contract_shape_and_the_workdir_must_be_new(self):
+        for over in ({'version': '22.99'}, {'version': None}, {'tarballs': {'amd64': Path('a')}}, {'tarballs': {**self.tarballs, 'riscv': Path('r')}}):
+            with self.subTest(over=list(over)):
+                with self.assertRaises(Hold) as caught:
+                    self.recalc(**over)
+                self.assertEqual(caught.exception.code, 'RECALC_INPUT_INVALID')
+        work = self.root / 'reused'
+        (work / 'gate').mkdir(parents=True)
+        with self.assertRaises(Hold) as caught:
+            self.recalc(work_dir=work)
+        self.assertEqual(caught.exception.code, 'WORKDIR_NOT_EMPTY')
+
+    def test_an_assessment_proposal_that_does_not_say_approval_none_is_refused(self):
+        def avaliar(argv):
+            proc = Fake(self.root)(argv, None, True, 1, False, {})
+            gate = Path(argv[argv.index('--out') + 1])
+            document = json.loads((gate / 'proposta-avaliacao.json').read_text())
+            document['approval'] = 'approved'
+            (gate / 'proposta-avaliacao.json').write_text(json.dumps(document))
+            return proc
+        self.refused({'node_gate.py:avaliar': avaliar}, 'PROPOSAL_NOT_NONE_APPROVAL')
+
+    def test_more_than_eight_closures_are_refused(self):
+        def avaliar(argv):
+            proc = Fake(self.root)(argv, None, True, 1, False, {})
+            gate = Path(argv[argv.index('--out') + 1])
+            for index in range(cov.MAX_CLOSURES):
+                (gate / 'd41-closure' / f'{index:064x}.json').write_bytes(b'{}')
+            return proc
+        self.refused({'node_gate.py:avaliar': avaliar}, 'CLOSURES_OUT_OF_BOUNDS')
+
+
+class CompareTests(Base):
+    def setUp(self):
+        super().setUp()
+        (files, self.facts), _ = self.recalc()
+        self.recomputed = files
+        self.approved = self.root / 'approved'
+        self.approved.mkdir()
+        (self.approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
+
+    def compare(self, pr=None, recomputed=None, facts=None, approved=None):
+        return cov.compare(unit=UNIT, pr_files=dict(self.recomputed if pr is None else pr), recomputed=self.recomputed if recomputed is None else recomputed,
+                           facts=self.facts if facts is None else facts, approved_closures_dir=approved or self.approved)
+
+    def refused(self, code, **kwargs):
+        with self.assertRaises(Hold) as caught:
+            self.compare(**kwargs)
+        self.assertEqual(caught.exception.code, code, caught.exception.detail)
+
+    def test_the_very_recomputed_bytes_are_eligible(self):
+        self.assertEqual(self.compare(), sorted(self.recomputed))
+
+    def test_every_deviation_of_the_pr_is_refused_with_its_own_code(self):
+        names = sorted(self.recomputed)
+        assessment, new_closure = RELEASE + 'coverage/assessment.json', RELEASE + f'coverage/d41-closure/{sha(COMPOSED)}.json'
+        carried = RELEASE + f'coverage/d41-closure/{CARRIED}.json'
+        edited = lambda path, data: {**self.recomputed, path: data}  # noqa: E731
+        self.refused('BYTES_NOT_THE_RECOMPUTED', pr=edited(assessment, ASSESSMENT + b' '))
+        self.refused('BYTES_NOT_THE_RECOMPUTED', pr=edited(new_closure, COMPOSED + b' '))
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', pr={p: self.recomputed[p] for p in names if p != assessment})
+        self.refused('PATH_NOT_OF_THE_CLASS', pr=edited(RELEASE + 'verify-release.sh', b'#!/bin/sh\n'))
+        self.refused('PATH_NOT_OF_THE_CLASS', pr=edited('.github/workflows/x.yml', b'x'))
+        self.refused('BYTES_NOT_THE_RECOMPUTED', pr=edited(carried, CARRIED_RAW + b' '))  # the carried one is also recomputed, from the approved bytes
+        self.refused('CLOSURES_NOT_THE_PROPOSAL', pr=edited(RELEASE + f'coverage/d41-closure/{"1" * 64}.json', b'{}'))
+        self.refused('CLOSURES_NOT_THE_PROPOSAL', pr={p: self.recomputed[p] for p in names if p != carried}, recomputed={p: self.recomputed[p] for p in names if p != carried})
+        self.refused('CLOSURE_NAME_NOT_ITS_DIGEST', recomputed={**self.recomputed, RELEASE + f'coverage/d41-closure/{"2" * 64}.json': b'{}'},
+                     pr={**self.recomputed, RELEASE + f'coverage/d41-closure/{"2" * 64}.json': b'{}'})
+
+    def test_a_carried_closure_must_be_the_approved_one_of_the_protected_checkout(self):
+        empty = self.root / 'empty'
+        empty.mkdir()
+        self.refused('CARRIED_CLOSURE_NOT_APPROVED', approved=empty)
+        (empty / f'{CARRIED}.json').write_bytes(b'tampered')
+        self.refused('CARRIED_CLOSURE_NOT_APPROVED', approved=empty)
+        (empty / f'{CARRIED}.json').unlink()
+        (empty / 'real.json').write_bytes(CARRIED_RAW)
+        (empty / f'{CARRIED}.json').symlink_to(empty / 'real.json')
+        self.refused('CARRIED_CLOSURE_NOT_APPROVED', approved=empty)
+
+    def test_the_composed_closure_must_name_the_recomputed_source_proof_and_the_facts_must_be_whole(self):
+        self.refused('SOURCE_PROOF_NOT_THE_RECOMPUTED', facts={**self.facts, 'source_proof_sha256': '0' * 64})
+        self.refused('FACTS_INVALID', facts={**self.facts, 'closure_sha256': None})
+        self.refused('FACTS_INVALID', facts={**self.facts, 'carried_closures': 'x'})
+        self.refused('FACTS_INVALID', facts={**self.facts, 'carried_closures': ['nothex']})
+
+    def test_more_than_eight_closures_in_the_pr_are_refused(self):
+        pr = dict(self.recomputed)
+        for index in range(cov.MAX_CLOSURES):
+            pr[RELEASE + f'coverage/d41-closure/{index:064x}.json'] = b'{}'
+        self.refused('CLOSURES_OUT_OF_BOUNDS', pr=pr)
+
+
+class ToolArgumentsTests(unittest.TestCase):
+    """The real parsers accept the command lines the module builds. A usage error is exit 2 with ``usage:``; the tools answer a missing input
+    with their own RESULT line. The modes that use the network (``capturar``) are never run here."""
+
+    def test_the_command_lines_are_accepted_by_the_real_parsers(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            lines = []
+
+            def recording(argv, cwd, capture_output, timeout, check, env):
+                lines.append(argv)
+                return Fake(root)(argv, cwd, capture_output, timeout, check, env)
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', produced_dir=root / 'produced',
+                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={})
+            self.assertEqual(len(lines), 13)
+            checked = 0
+            for argv in lines:
+                tool, mode = Path(argv[2]).name, argv[3]
+                if tool == 'release_evidence.py' or mode == 'capturar':
+                    continue
+                done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
+                self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
+                self.assertNotEqual(done.returncode, 2 if not done.stdout.startswith('RESULT') else -1, (tool, mode, done.stdout[-200:]))
+                checked += 1
+            self.assertGreaterEqual(checked, 7)
+
+
+if __name__ == '__main__':
+    unittest.main()
