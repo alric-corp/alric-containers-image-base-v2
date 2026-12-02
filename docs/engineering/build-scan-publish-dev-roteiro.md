@@ -6,7 +6,7 @@
 | Unidade | a da entrada `unit`, qualquer unidade do catálogo; na janela J1, a `go1-26` (par `go1-26` + `go1-26-dev`) |
 | Workflow | `.github/workflows/build-scan-publish-dev.yml` |
 | Base | branch `v2-158/kiro-release-unit-minima` sobre `d113cea7d4a6a6e14bf903538c3ad572ae65abe9` |
-| Alvo | conta DEV `712107929769`, região `us-east-1`, role externa `itau-github-repo-factory-distroless-v2` |
+| Alvo | conta DEV `712107929769`, região `us-east-1`, role externa `factory-distroless-pipeline-role` |
 | Escrita AWS | só a publicação por digest no repositório `image-base-<membro>` de cada membro da unidade; na janela J1, `image-base-go1-26` e `image-base-go1-26-dev` |
 | Emenda F-0 (#116), 2026-11-13 | §7: o recorte DEV de um lote com várias unidades, contrato para a F-2, ainda não implementado. As seções 1 a 6 continuam descrevendo o run de uma unidade da base |
 

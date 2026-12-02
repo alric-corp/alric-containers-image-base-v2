@@ -1313,7 +1313,7 @@
         "patterns": [
           "*/aws-reserved/*",
           "arn:aws:iam::{account}:role/distroless-v2-*",
-          "arn:aws:iam::{account}:role/itau-github-repo-factory-distroless-v2"
+          "arn:aws:iam::{account}:role/factory-distroless-pipeline-role"
         ]
       },
       "source": "synthetic, after the CL-10 amendment \u00a74.10 map (07611e5, not accepted)"

@@ -246,7 +246,7 @@ class PermissionTests(unittest.TestCase):
     def test_no_identifier_of_an_account_a_role_or_a_bucket(self):
         self.assertNotRegex(TEXT, r'(?<![0-9])[0-9]{12}(?![0-9])')
         self.assertNotRegex(TEXT, r'arn:aws:(?!iam::\(\[0-9\]\{12\}\))')
-        for value in ('itau-', 'alric-github', 'conformance-dev', 'records-dev', 'tfstate'):
+        for value in ('factory-distroless-pipeline-role', 'alric-github', 'conformance-dev', 'records-dev', 'tfstate'):
             self.assertNotIn(value, TEXT)
 
     def test_the_variables_come_only_into_the_step_that_checks_them(self):

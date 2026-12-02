@@ -7,7 +7,7 @@
     "environment": "DEV",
     "fixed_now": null,
     "policies_dir": "../../../policies",
-    "profile": "itau-github-repo-factory-distroless-v2",
+    "profile": "factory-distroless-pipeline-role",
     "records": {
       "base_prefix": "",
       "bucket": "712107929769-distroless-v2-records-dev",
@@ -24,11 +24,11 @@
     "registry": {
       "repository_prefix": "image-base-"
     },
-    "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+    "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
   },
   "environment": "DEV",
   "error": {
-    "detail": "preflight: MISMATCH: assumed role other-role of account 712107929769 (Account 712107929769), expected role itau-github-repo-factory-distroless-v2 of account 712107929769",
+    "detail": "preflight: MISMATCH: assumed role other-role of account 712107929769 (Account 712107929769), expected role factory-distroless-pipeline-role of account 712107929769",
     "kind": "PREFLIGHT",
     "type": "PreflightRefused"
   },
@@ -39,10 +39,10 @@
   "outcome": "INVALID_INVOCATION",
   "plan": null,
   "preflight": {
-    "detail": "assumed role other-role of account 712107929769 (Account 712107929769), expected role itau-github-repo-factory-distroless-v2 of account 712107929769",
+    "detail": "assumed role other-role of account 712107929769 (Account 712107929769), expected role factory-distroless-pipeline-role of account 712107929769",
     "expected": {
       "account": "712107929769",
-      "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+      "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
     },
     "observed": {
       "account": "712107929769",

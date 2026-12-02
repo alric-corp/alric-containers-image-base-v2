@@ -46,7 +46,7 @@ V1_PROMOTE_DEV = (
 V1_SIGNING_IDENTITIES = (
     b'{\n  "alric-corp/alric-containers-image-base": {\n    "repository_id": "1360616627",\n'
     b'    "owner_id": "178685987",\n'
-    b'    "previous_names": ["alric-corp/itau-xj7-containers-image-base"]\n  }\n}\n'
+    b'    "previous_names": ["alric-corp/legacy-containers-image-base"]\n  }\n}\n'
 )
 V1_PROMOTION_QUARANTINE = (
     b'{\n  "_comment": "M15: digests retirados de \'stable\' por recover-stable.yml. Sem uma entrada '

@@ -7,7 +7,7 @@
     "environment": "DEV",
     "fixed_now": null,
     "policies_dir": "../../../policies",
-    "profile": "itau-github-repo-factory-distroless-v2",
+    "profile": "factory-distroless-pipeline-role",
     "records": {
       "base_prefix": "",
       "bucket": "712107929769-distroless-v2-records-dev",
@@ -24,7 +24,7 @@
     "registry": {
       "repository_prefix": "image-base-"
     },
-    "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+    "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
   },
   "environment": "DEV",
   "error": null,
@@ -75,11 +75,11 @@
     "detail": "",
     "expected": {
       "account": "712107929769",
-      "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+      "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
     },
     "observed": {
       "account": "712107929769",
-      "arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+      "arn": "arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
       "user_id": "AROAEXAMPLE:github-r200-a1"
     },
     "result": "MATCH"
@@ -96,7 +96,7 @@
       "resume": false,
       "window": null
     },
-    "caller_arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+    "caller_arn": "arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
     "config_sha256": "6eb7307ee28fc47b279b359f6457502cabe58dea098a641bb4bb1cb83c628f7b",
     "executor": {
       "package": "distroless-factory",

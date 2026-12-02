@@ -539,7 +539,7 @@ BOOTSTRAP_BACKEND_COMMENT = ('# First apply: local state through an uncommitted 
 LOCK_HASHES = ('h1:HCr4MYgxlkFBOAeWKOoktNNzZaQX8ZZY4YTxmL/1V/Y=', 'h1:L+05gOXA+kdYTtayIw0WxdaTp3JryZCMZpfrJVhoJA0=')
 V1_IDENTIFIERS = (
     '1360616627', 'alric-containers-image-base-tfstate', 'image-base-releases', 'distroless-sbom-analytics',
-    'alric-distroless-sbom', 'itau-github-repo-factory-distroless-v1', 'alric-image-base-factory',
+    'alric-distroless-sbom', 'factory-distroless-pipeline-role-v1', 'alric-image-base-factory',
     'alric-github-repo', 'github-actions-pipeline', 'AlricDev', 'factory-distroless-v1',
 )
 ECR_NAME = re.compile(r'[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*')
@@ -893,7 +893,7 @@ def role_leftovers(infra):
                     break
         if path.name.endswith(('.tf', '.tftest.hcl')):
             code = hcl_code(path.read_text(encoding='ascii'))
-            for word in ('aws_iam_', 'operator_role', 'itau-github-repo-factory-distroless-v2', 'output "roles"'):
+            for word in ('aws_iam_', 'operator_role', 'factory-distroless-pipeline-role', 'output "roles"'):
                 if word in code:
                     found.append(f'{name}: {word}')
     return found
@@ -934,8 +934,8 @@ class RoleRequirementTests(unittest.TestCase):
             'roles output back': ('dev/outputs_roles.tf', 'output "roles" {\n  value = {}\n}\n', 'output "roles"'),
             'operator local back': ('dev/locals_role.tf', 'locals {\n  operator_role_name = "x"\n}\n',
                                     'operator_role'),
-            'role name in HCL': ('dev/data_role.tf', 'locals {\n  name = "itau-github-repo-factory-distroless-v2"\n}\n',
-                                 'itau-github-repo-factory-distroless-v2'),
+            'role name in HCL': ('dev/data_role.tf', 'locals {\n  name = "factory-distroless-pipeline-role"\n}\n',
+                                 'factory-distroless-pipeline-role'),
         }
         for name, (relative, content, expected) in mutants.items():
             with self.subTest(mutant=name):

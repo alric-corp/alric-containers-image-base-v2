@@ -31,7 +31,7 @@ Convenção: o que está marcado **(fato)** foi lido no código ou na configura�
 | `repository` | `alric-corp/alric-containers-image-base` | Gravado em **todo manifesto** (`manifest['repository']`) e exigido igual na validação (`release_manifest.validate`). Um manifesto produzido por outro repositório é recusado | **A** com compat: V2 aceita produtores históricos listados; ver armadilha T1 | |
 | `branch` | `develop`, **hard-coded** em `configuration()` (`require(cfg['branch'] == 'develop')`) | Guardas `github.ref == refs/heads/develop` em todos os jobs privilegiados | **A**: V2 decide seu modelo de branch; não herdar a constante | |
 | `subject_prefix` | `repo:alric-corp@178685987/alric-containers-image-base@1360616627` | Subject OIDC imutável (IDs de org e repo) nas trusts IAM e nas identidades de assinatura | **A** obrigatório: o repo V2 tem outro ID; exige nova trust IAM (ação externa) | |
-| DEV | conta `712107929769`, `us-east-1`, bucket `712107929769-image-base-releases-dev`; role legada `alric-image-base-factory-dev`; role operacional efetiva `itau-github-repo-factory-distroless-v1` (`factory.operational_role_name`) | Recursos compartilhados com a V1 em operação | **P** até o cutover; V2 só lê (modo sombra) | |
+| DEV | conta `712107929769`, `us-east-1`, bucket `712107929769-image-base-releases-dev`; role legada `alric-image-base-factory-dev`; role operacional efetiva `factory-distroless-pipeline-role-v1` (`factory.operational_role_name`) | Recursos compartilhados com a V1 em operação | **P** até o cutover; V2 só lê (modo sombra) | |
 | HOM | conta `248908662184`, `sa-east-1`, bucket `248908662184-image-base-releases-hom`, role `alric-image-base-factory-hom` | Idem; a role HOM lê `releases/*` do bucket DEV | **P** até o cutover | |
 | `infra` | `plan_enabled: false`; roles `alric-github-repo-1360616627-infra-{plan,apply}`; backend `712107929769-alric-containers-image-base-tfstate` (`us-east-2`, key `alric-containers-image-base/terraform.tfstate`) | Terraform da V1 continua dono da infra | **P**: o plano V2 diz "não alterar infra da V1 na construção inicial" | |
 | `analytics.bucket` | `distroless-sbom-analytics` | Bucket próprio com Deny de PUT incondicional (`infra/s3/main.tf`) | **P** | |
@@ -178,7 +178,7 @@ Os controles que ele reutilizava são classificados separadamente. Diretriz do o
 
 | Item | Valor (fato) | Impacto V2 |
 | --- | --- | --- |
-| DEV | role central `itau-github-repo-factory-distroless-v1` desde 2026-10-10; também usada por `Infra - Apply` | Trust amarra subject imutável do repo V1 + Environment |
+| DEV | role central `factory-distroless-pipeline-role-v1` desde 2026-10-10; também usada por `Infra - Apply` | Trust amarra subject imutável do repo V1 + Environment |
 | HOM | `alric-image-base-factory-hom`; lê catálogo e manifestos DEV, escreve só nos próprios recursos; não cria repositórios nem apaga releases | idem |
 | Infra | roles plan/apply distintas; `plan_enabled: false` em PR | |
 | Política desejada | `policies/aws/github-actions-image-base-trust.json`, `factory-distroless-v1.*.json` | |
