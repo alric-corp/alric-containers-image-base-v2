@@ -36,19 +36,30 @@ Contagem das provas nas duas avaliações:
 | `zlib_negative_length_signed_shift_v1` | a CVE-2026-27171, pelo corpo das 4 funções das duas cópias | digests por arquitetura só da nodejs22 (`ZLIB_UNCORRECTED`) |
 | `d41_closure_v1` (D41 c2) | o componente inteiro, pelo estado da proposta do fechamento D41 (`d41_closure.py decidir --json`; depois da ligação, composta com a prova de fonte da (c3)) | o gate liga a evidência e mapeia o estado; não refaz o fechamento (§1.4) |
 
-**`d41_closure_v1`.** A prova traz só `kind`, `evidence_sha256` e `unit`. A evidência é o arquivo `d41-closure.json` ao lado do `assessment.json`, lido da mesma revisão autorizada (`verify_coverage_revision`). O gate recusa uma evidência:
-- de outro SHA-256 que o da prova;
+**`d41_closure_v1`.** A prova traz só `kind`, `evidence_sha256` e `unit`.
+
+**Onde fica a evidência:** em `d41-closure/<sha256>.json`, ao lado do `assessment.json`, um arquivo por fechamento, com o nome igual ao SHA-256 dos bytes.
+- Cada prova acha a evidência pelo digest que nomeia. Assim, os sujeitos que o assessment mantém de uma release anterior continuam com a própria evidência depois de uma avaliação nova.
+- Cada arquivo é lido da mesma revisão autorizada (`verify_coverage_revision`), com no máximo 8 fechamentos e sem link no diretório nem no arquivo.
+
+**O gate recusa uma evidência:**
+- ausente, ou cujos bytes não têm o SHA-256 do nome;
 - de outro esquema, de outro algoritmo ou com `approval` diferente de `none`;
-- sem a unidade da prova;
+- sem a unidade da prova, ou de uma prova de outra unidade que a avaliada pelo gate;
 - de outra release que a do rótulo do sujeito, ou de outra linha que a da unidade. O sujeito sem rótulo também é recusado;
-- que não avalie o componente exatamente nessa versão.
+- que não avalie o componente exatamente nessa versão;
+- **incoerente:**
+  - um advisory malformado, repetido ou com decisão fora de `AFFECTED`, `UNAFFECTED`, `UNDECIDED` e `EXCLUDED`;
+  - um estado que contradiz os advisories pela regra do próprio fechamento (`AFFECTED` com algum afetado; senão `INCONCLUSIVE` com algum sem decisão; senão `COMPLETE`, ou `INCONCLUSIVE` por fonte ausente).
 
-O estado vem da evidência, nunca do assessment:
+  A recusa vem antes de mapear o estado, e a evidência nunca é lida em parte.
+
+**O estado vem da evidência, nunca do assessment:**
 - `COMPLETE` não gera achado;
-- `AFFECTED` gera um achado por advisory afetado (CVE ou GHSA) e dá `REJECT`. Um `AFFECTED` sem advisory afetado é recusado;
-- qualquer outro estado dá `INCONCLUSIVE`.
+- `AFFECTED` gera um achado por advisory afetado (CVE ou GHSA) e dá `REJECT`;
+- `INCONCLUSIVE` dá `INDETERMINATE`.
 
-A prova zlib por função continua exigida onde o binário tem as funções conhecidas.
+**A prova zlib por função** continua exigida onde o binário tem as funções conhecidas. O achado do fechamento com o mesmo ID não a substitui: o gate exige o achado da própria prova por função.
 
 **Política** `NODE_BUILD_ANY_VULNERABILITY`: `PASS` só sem achado e sem `INCONCLUSIVE`; qualquer achado dá `REJECT`.
 
@@ -116,7 +127,7 @@ O plano original tinha dois tipos de prova no gate, um por classe. A implementa�
    - o tipo `d41_closure_v1` (§1.1) liga cada componente à proposta do fechamento, já composta ou não;
    - a nodejs24 é avaliada pelo mesmo tipo, sem os digests de função;
    - o modo `avaliar` gera a avaliação (§2.5).
-4. **A recomputação do fechamento** não é do gate. É do job da classe `coverage_evidence`: `d41_closure.py verificar`, com o recorte contra a captura, e o `decidir`, com os mesmos bytes do `d41-closure.json` integrado.
+4. **A recomputação do fechamento** não é do gate. É do job da classe `coverage_evidence`: `d41_closure.py verificar`, com o recorte contra a captura, e o `decidir`, com os mesmos bytes do `d41-closure/<sha256>.json` integrado.
 5. **Fora da (c2):** ligar o `scan` aos membros `nodejs24`. Para isso, o `node_freshness` precisa da linha 24, e a evidência de aprovação precisa exigir o `node_gate` da 24. Também pararia os builds DEV da 24 no gate, com `REJECT` até haver release limpa. A decisão é da coordenação.
 
 ## 2. Produção e verificação automáticas
@@ -214,11 +225,11 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
    node_gate.py avaliar --unit U --medicao medicao.json --fechamento proposta.json \
      --produzido DIR --tarball amd64=... --tarball arm64=... --out NOVO
    ```
-   - **Saída:** num diretório novo, fora do checkout, saem três arquivos:
+   - **Saída:** num diretório novo, fora do checkout, sai o seguinte:
      - `assessment.proposto.json`: os sujeitos das duas arquiteturas, com rótulo da versão, `node_sha256` e inventário medidos, e cada componente com `d41_closure_v1`. Um sujeito do mesmo executável substitui o aprovado; os outros ficam;
-     - `d41-closure.json`: os bytes da evidência;
+     - `d41-closure/`: um `<sha256>.json` com os bytes do fechamento novo. Junto vai a cópia de cada fechamento aprovado que os sujeitos mantidos nomeiam (`carried_closures`). Essa cópia é lida do checkout e conferida pelo digest. Se um deles falta ou difere, o `avaliar` recusa;
      - `proposta-avaliacao.json`: `approval` `none`, as ligações e a prévia do gate.
-   - **Como entra:** os dois primeiros entram juntos, só pela classe `coverage_evidence` (ato 8).
+   - **Como entra:** o assessment proposto e o diretório `d41-closure/` entram juntos, só pela classe `coverage_evidence` (ato 8).
    - **A prévia** é a do próprio `coverage_subject` (conferida nos testes e na avaliação real).
    - **Herança:** a proposta de herança (`INHERITABLE`, §2.3) continua outra coisa, distinta do aceite pelo consumidor.
 4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.

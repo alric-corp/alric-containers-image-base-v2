@@ -32,6 +32,7 @@ ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
 ELF_MACHINES = {'amd64': 62, 'arm64': 183}
 COVERAGE_LIMIT = 2 * 1024 * 1024
 MAX_SUBJECTS = 8  # the current version and a few candidates, per both architectures
+MAX_CLOSURES = MAX_SUBJECTS  # at most one closure per subject an assessment may keep
 SOURCE_LIMIT = 512 * 1024
 INVENTORY_METADATA = {'node', 'modules', 'napi', 'cldr', 'unicode', 'tz'}
 # What a Node process says of itself, the same for the built image (load_process) and the raw binary (medir).
@@ -58,7 +59,9 @@ ZLIB_UNCORRECTED = {
 
 # D41 (c2): a component proved by the D41 closure proposal (d41_closure.py decidir --json; after the link, composed with
 # the source proof of the slice c3), kept next to the assessment and read from the same authorized revision.
-CLOSURE_NAME = 'd41-closure.json'
+CLOSURE_DIR = 'd41-closure'  # next to the assessment: one <sha256>.json per closure a d41_closure_v1 proof names
+CLOSURE_DECISIONS = {'AFFECTED', 'UNAFFECTED', 'UNDECIDED', 'EXCLUDED'}
+CLOSURE_ADVISORY = re.compile(r'(CVE-[0-9]{4}-[0-9]{4,}|GHSA(-[23456789cfghjmpqrvwx]{4}){3})')
 CLOSURE_LIMIT = 8 * 1024 * 1024
 CLOSURE_SCHEMA = 'node-d41-closure-proposal-v1'
 ASSESSMENT_PROPOSAL_SCHEMA = 'node-d41-assessment-proposal-v1'
@@ -132,22 +135,29 @@ def closure_document(raw):
     return doc
 
 
-def load_closure(path, source_revision=None):
-    """The D41 closure evidence next to the assessment, which a d41_closure_v1 proof names by its SHA-256, read from the
-    same authorized revision. The gate does not recompute the closure (its sources are not in the checkout): the
-    coverage_evidence job does; the gate binds the evidence and maps its states, never the assessment's copy of them."""
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > CLOSURE_LIMIT:
-        raise ValueError(f'{CLOSURE_NAME} ausente, não regular ou excessivo, e o assessment o usa como prova')
+def load_closure(folder, digest, source_revision=None):
+    """The D41 closure evidence a d41_closure_v1 proof names by its SHA-256: <folder>/<digest>.json, folder being the
+    d41-closure directory next to the assessment, read from the same authorized revision, and whose bytes have that
+    digest. One file per closure, so the subjects an assessment keeps of an older release keep their own evidence. The
+    gate does not recompute the closure (its sources are not in the checkout): the coverage_evidence job does; the gate
+    binds the evidence and maps its states, never the assessment's copy of them."""
+    path = folder / f'{digest}.json'
+    if folder.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size > CLOSURE_LIMIT:
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json ausente, não regular ou excessivo, e o assessment o usa como prova')
     with path.open('rb') as stream:
         raw = stream.read(CLOSURE_LIMIT + 1)
     if len(raw) > CLOSURE_LIMIT:
-        raise ValueError(f'{CLOSURE_NAME} excede o limite durante a leitura')
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json excede o limite durante a leitura')
+    if sha(raw) != digest:
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json não tem os bytes do SHA-256 que o nomeia')
     if source_revision is not None:
         verify_coverage_revision(path, source_revision, raw)
-    return {'sha256': sha(raw), 'document': closure_document(raw)}
+    return {'sha256': digest, 'document': closure_document(raw)}
 
 
-def load_coverage(path, source_revision=None):
+def load_coverage(path, source_revision=None, unit=None):
+    if unit is not None and unit not in UNIT_LINES:
+        raise ValueError(f'unidade do gate desconhecida: {unit}')
     if path.is_symlink() or not path.is_file() or path.stat().st_size > COVERAGE_LIMIT:
         raise ValueError('assessment ausente, não regular ou excessivo')
     with path.open('rb') as stream:
@@ -243,11 +253,13 @@ def load_coverage(path, source_revision=None):
         subjects[(arch, subject['node_sha256'])] = subject
     if {arch for arch, _ in subjects} != set(ARCHES):
         raise ValueError('assessment sem sujeito para alguma arquitetura')
-    uses_closure = any(isinstance(c['proof'], dict) and c['proof'].get('kind') == 'd41_closure_v1'
-                       for subject in subjects.values() for c in subject['components'])
-    closure = load_closure(path.parent / CLOSURE_NAME, source_revision) if uses_closure else None
+    named = {c['proof'].get('evidence_sha256') for subject in subjects.values() for c in subject['components']
+             if isinstance(c['proof'], dict) and c['proof'].get('kind') == 'd41_closure_v1'}
+    if any(not isinstance(d, str) or not re.fullmatch('[0-9a-f]{64}', d) for d in named) or len(named) > MAX_CLOSURES:
+        raise ValueError('prova D41 sem o SHA-256 do fechamento, ou fechamentos demais para os sujeitos')
+    closures = {digest: load_closure(path.parent / CLOSURE_DIR, digest, source_revision) for digest in sorted(named)}
     return {'document': document, 'sources': sources, 'subjects': subjects, 'raw': raw,
-            'sha256': sha(raw), 'source_revision': source_revision, 'closure': closure}
+            'sha256': sha(raw), 'source_revision': source_revision, 'closures': closures, 'unit': unit}
 
 
 def elf_functions(binary, machine, names):
@@ -354,8 +366,11 @@ def primary_version_proof(proof, component, sources):
 
 def closure_component(closure, unit, label, name, version):
     """(state, findings) of one component by the D41 closure evidence: COMPLETE, AFFECTED_COMPONENT with one finding per
-    affected advisory, or INCONCLUSIVE for any other state. The evidence must be of this unit, of the release the
-    subject is labelled with, and of this component at this version: otherwise it is another release's, refused."""
+    affected advisory, or INCONCLUSIVE. The evidence must be of this unit, of the release the subject is labelled with,
+    and of this component at this version: otherwise it is another release's, refused. Before any state is mapped,
+    the entry must be coherent: every advisory well formed and once, and the state the one the closure's own rule gives
+    its advisories (AFFECTED with any affected; else INCONCLUSIVE with any undecided; else COMPLETE, or INCONCLUSIVE when
+    a source was missing). A contradictory or malformed entry is refused, never read in part."""
     row = closure['document']['units'].get(unit) if unit in UNIT_LINES else None
     if not isinstance(row, dict):
         raise ValueError(f'a evidência D41 não tem a unidade {unit}')
@@ -366,14 +381,21 @@ def closure_component(closure, unit, label, name, version):
     if len(rows) != 1 or rows[0].get('version') != version:
         raise ValueError(f'a evidência D41 não avalia {name} {version}')
     entry = rows[0]
-    if entry.get('state') == 'COMPLETE':
+    advisories = entry.get('advisories')
+    if (not isinstance(advisories, list)
+            or any(not isinstance(a, dict) or not isinstance(a.get('id'), str) or not CLOSURE_ADVISORY.fullmatch(a['id'])
+                   or a.get('decision') not in CLOSURE_DECISIONS for a in advisories)
+            or len({a['id'] for a in advisories}) != len(advisories)):
+        raise ValueError(f'{name}: advisory malformado ou repetido na evidência D41')
+    decisions = {a['decision'] for a in advisories}
+    derived = 'AFFECTED' if 'AFFECTED' in decisions else 'INCONCLUSIVE' if 'UNDECIDED' in decisions else 'COMPLETE'
+    state = entry.get('state')
+    if state != derived and (state, derived) != ('INCONCLUSIVE', 'COMPLETE'):
+        raise ValueError(f'{name}: o estado {state!r} da evidência D41 contradiz os advisories dela ({derived})')
+    if state == 'COMPLETE':
         return 'COMPLETE', []
-    if entry.get('state') == 'AFFECTED':
-        affected = [a for a in entry.get('advisories') or []
-                    if isinstance(a, dict) and a.get('decision') == 'AFFECTED' and isinstance(a.get('id'), str)
-                    and re.fullmatch(r'(CVE-[0-9]{4}-[0-9]{4,}|GHSA(-[23456789cfghjmpqrvwx]{4}){3})', a['id'])]
-        if not affected:
-            raise ValueError(f'{name}: AFFECTED na evidência D41 sem advisory afetado')
+    if state == 'AFFECTED':
+        affected = [a for a in advisories if a['decision'] == 'AFFECTED']
         return 'AFFECTED_COMPONENT', [
             {'id': a['id'], 'component': name, 'version': version, 'scope': 'D41 closure, ' + str(a.get('basis') or '')[:200],
              'severity': 'UNKNOWN', 'source_ids': [], 'closure_sha256': closure['sha256']} for a in affected]
@@ -397,6 +419,7 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
     functions = elf_functions(binary, ELF_MACHINES[arch], set(ZLIB_UNCORRECTED[arch]))
     sources = context['sources']
     results, findings = [], []
+    by_function = []  # the findings of the zlib function proof itself: no other finding stands for it
     def evaluate(proof, component):
         if not isinstance(proof, dict) or not isinstance(proof.get('kind'), str):
             raise ValueError('prova de cobertura malformada')
@@ -439,18 +462,22 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
                 at = loop['offset']
                 if type(at) is not int or at < 0 or not expected or body[at:at + len(expected)] != expected:
                     raise ValueError('span de fluxo zlib não corresponde aos bytes da função')
-        return 'AFFECTED_COMPONENT', {
+        finding = {
             'id': 'CVE-2026-27171', 'component': 'zlib', 'version': component['version'],
             'scope': 'both embedded copies, native len2<0 operation', 'severity': 'LOW',
             'node_api_exposure': 'NOT_DEMONSTRATED', 'fixed_component_version': '1.3.2',
             'fixed_node_release': None, 'source_ids': proof['source_ids'],
         }
+        by_function.append(finding)
+        return 'AFFECTED_COMPONENT', finding
     for component in subject['components']:
         proof = component['proof']
         if isinstance(proof, dict) and proof.get('kind') == 'd41_closure_v1':
             closed(proof, {'kind', 'evidence_sha256', 'unit'})
-            closure = context.get('closure')
-            if closure is None or proof['evidence_sha256'] != closure['sha256']:
+            if context.get('unit') is not None and proof['unit'] != context['unit']:
+                raise ValueError(f"a prova D41 é da unidade {proof['unit']}, e o gate avalia {context['unit']}")
+            closure = (context.get('closures') or {}).get(proof['evidence_sha256'])
+            if closure is None:
                 raise ValueError('prova D41 sem a evidência do fechamento que ela nomeia')
             state, found = closure_component(closure, proof['unit'], subject.get('version'), component['name'],
                                              component['version'])
@@ -474,8 +501,8 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
     # A changed JSON cannot erase the mechanically recognized uncorrected functions.
     if 'zlib' in inventory and functions and all(
             functions.get(name, {}).get('sha256') == h for name, h in ZLIB_UNCORRECTED[arch].items()):
-        if not any(f['id'] == 'CVE-2026-27171' for f in findings):
-            raise ValueError('assessment omitiu a operação zlib afetada reconhecida no executável')
+        if not by_function:
+            raise ValueError('assessment omitiu a prova por função da operação zlib afetada reconhecida no executável')
     findings = list({(f['id'], f['component']): f for f in findings}.values())
     incomplete = any('INCONCLUSIVE' in r['states'] for r in results)
     return {'result': 'INCONCLUSIVE' if incomplete else 'COMPLETE', 'components': results,
@@ -1240,7 +1267,7 @@ def avaliar(unit, medicao_path, fechamento_path, produced, tarballs, out):
 
     closure_raw = plain_file(fechamento_path)
     if len(closure_raw) > CLOSURE_LIMIT:
-        raise ValueError(f'{CLOSURE_NAME} excede o limite')
+        raise ValueError('a proposta do fechamento excede o limite')
     closure = {'sha256': sha(closure_raw), 'document': closure_document(closure_raw)}
     row = closure['document']['units'].get(unit)
     if not isinstance(row, dict) or row.get('node_version') != version:
@@ -1267,6 +1294,18 @@ def avaliar(unit, medicao_path, fechamento_path, produced, tarballs, out):
                          'findings': sorted(set(findings)), 'components': states}
     new = {(s['architecture'], s['node_sha256']) for s in subjects}
     kept = [s for s in assessment.get('subjects') or [] if (s.get('architecture'), s.get('node_sha256')) not in new]
+    # the subjects kept keep their own evidence: each closure they name, read from the checkout by its digest
+    carried_names = sorted({c['proof'].get('evidence_sha256') for s in kept for c in s.get('components') or []
+                            if isinstance(c, dict) and isinstance(c.get('proof'), dict) and c['proof'].get('kind') == 'd41_closure_v1'}
+                           - {closure['sha256']})
+    if any(not isinstance(d, str) or not re.fullmatch('[0-9a-f]{64}', d) for d in carried_names):
+        raise ValueError('um sujeito aprovado tem prova D41 sem o SHA-256 do fechamento')
+    approved_closures = HERE.parent / 'release' / unit / 'coverage' / CLOSURE_DIR
+    for digest in carried_names:  # present, regular, bounded, of its digest and a closure proposal: else refused
+        load_closure(approved_closures, digest)
+    carried = {d: plain_file(approved_closures / f'{d}.json') for d in carried_names}
+    if any(sha(raw) != d for d, raw in carried.items()):
+        raise ValueError('um fechamento aprovado mudou durante a leitura')
     proposed = copy_json(assessment)
     proposed['subjects'] = kept + subjects
     if len(proposed['subjects']) > MAX_SUBJECTS:
@@ -1280,15 +1319,18 @@ def avaliar(unit, medicao_path, fechamento_path, produced, tarballs, out):
                               'tarball_sha256': by_arch[a]['tarball_sha256']} for a in sorted(ARCHES)],
                 'closure': {'sha256': closure['sha256'], 'sources_manifest_sha256': closure['document'].get('sources_manifest_sha256'),
                             'cvelist': {k: cvelist.get(k) for k in ('tag', 'ref_object', 'sha256', 'usable')}},
+                'carried_closures': carried_names,
                 'approved_assessment_sha256': sha(assessment_raw),
                 'replaced_subjects': sorted(f'{a}:{h}' for a, h in new
                                             if any((s.get('architecture'), s.get('node_sha256')) == (a, h)
                                                    for s in assessment.get('subjects') or [])),
                 'proposed_assessment_sha256': sha(proposed_bytes), 'gate_preview': preview,
-                'adoption': 'assessment.proposto.json and d41-closure.json enter together through coverage_evidence (act 8); never by hand'}
+                'adoption': 'assessment.proposto.json and the d41-closure directory enter together through coverage_evidence (act 8); never by hand'}
     out.mkdir(parents=True, exist_ok=False)
     (out / 'assessment.proposto.json').write_bytes(proposed_bytes)
-    (out / CLOSURE_NAME).write_bytes(closure_raw)
+    (out / CLOSURE_DIR).mkdir()
+    for digest, raw in {**carried, closure['sha256']: closure_raw}.items():
+        (out / CLOSURE_DIR / f'{digest}.json').write_bytes(raw)
     write(out / 'proposta-avaliacao.json', proposal)
     return proposal
 
@@ -1380,7 +1422,7 @@ def main():
         else:
             if args.source_revision is None:
                 raise ValueError('scan Node exige a revisão autorizada do assessment')
-            coverage = load_coverage(args.coverage_assessment, args.source_revision)
+            coverage = load_coverage(args.coverage_assessment, args.source_revision, unit='nodejs22')
             (out / 'coverage-assessment.json').write_bytes(coverage['raw'])
             decision['coverage_input'] = {
                 'sha256': coverage['sha256'], 'source_revision': coverage['source_revision'],
