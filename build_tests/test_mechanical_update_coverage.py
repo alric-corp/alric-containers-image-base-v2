@@ -18,6 +18,7 @@ from mechanical_update_eligibility import Hold  # noqa: E402
 UNIT, VERSION = 'nodejs22', '22.99.1'
 PROOF = 'f' * 64
 RELEASE = f'pipeline/release/{UNIT}/'
+READY = frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'})  # a future state of the tools; today only D46 is ready
 
 
 def sha(data):
@@ -87,7 +88,7 @@ class Base(unittest.TestCase):
         self.n += 1
         runner = runner or Fake(self.root)
         args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
-                    work_dir=self.root / f'work{self.n}', runner=runner, env={})
+                    work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY)
         args.update(over)
         return cov.recalculate(**args), runner
 
@@ -243,6 +244,22 @@ class ChainTests(Base):
         self.refused({'node_gate.py:avaliar': avaliar}, 'CLOSURES_OUT_OF_BOUNDS')
 
 
+class CandidateToolsTests(Base):
+    def test_today_the_closure_and_the_proof_tools_cannot_evaluate_a_candidate_so_the_chain_refuses_before_any_step(self):
+        fake = Fake(self.root)
+        with self.assertRaises(Hold) as caught:
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
+                            work_dir=self.root / 'w', runner=fake, env={})
+        self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
+        self.assertEqual(fake.calls, [])  # nothing ran, nothing was fetched
+        self.assertEqual(cov.CANDIDATE_READY, frozenset({'d46_non_regression.py'}))
+        for ready in (frozenset(), frozenset({'d41_closure.py'}), frozenset({'d41_source_proof.py'})):
+            with self.assertRaises(Hold) as caught:
+                cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced,
+                                tarballs=self.tarballs, work_dir=self.root / 'w', runner=fake, env={}, ready=ready)
+            self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
+
+
 class CompareTests(Base):
     def setUp(self):
         super().setUp()
@@ -317,7 +334,7 @@ class ToolArgumentsTests(unittest.TestCase):
                 lines.append(argv)
                 return Fake(root)(argv, cwd, capture_output, timeout, check, env)
             cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', produced_dir=root / 'produced',
-                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={})
+                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={}, ready=READY)
             self.assertEqual(len(lines), 13)
             checked = 0
             for argv in lines:

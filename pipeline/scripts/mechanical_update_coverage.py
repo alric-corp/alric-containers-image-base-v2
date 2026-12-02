@@ -40,6 +40,11 @@ HEX64 = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 ARCHES = ('amd64', 'arm64')
 STEPS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
+# The tools that can evaluate a CANDIDATE release (code from the protected checkout, the candidate as data plus --version, the inventory from
+# the authenticated measurement). D46 already can; the closure (c1) and the source proof (c3) today evaluate only the release of the tree they
+# run from (OP 3, 02/12): until a D41 slice changes them, the chain refuses (TOOL_NOT_FOR_CANDIDATE) instead of building on a circular reading.
+CANDIDATE_READY = frozenset({'d46_non_regression.py'})
+NEEDS_CANDIDATE = ('d41_closure.py', 'd41_source_proof.py')
 
 
 def official_route(unit, frameworks_dir):
@@ -104,14 +109,17 @@ def read_plain(path):
     return path.read_bytes()
 
 
-def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None):
+def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None, ready=CANDIDATE_READY):
     """Run the chain; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
 
     ``trusted_dir`` holds the code (protected checkout); ``repo_dir`` is the tree the closure tools read the release from; ``produced_dir``
-    is the output of the producer's ``montar`` (PINS, SHASUMS256.txt, .sig); ``tarballs`` maps ``amd64``/``arm64`` to the files
+    is the output of the producer's ``montar`` (PINS, SHASUMS256.txt, .sig); ``ready`` names the tools that can evaluate a candidate (default: only D46); ``tarballs`` maps ``amd64``/``arm64`` to the files
     ``adquirir`` downloaded. Every step runs in ``trusted_dir`` with the given clean environment."""
     if not isinstance(version, str) or not VERSION.fullmatch(version) or set(tarballs) != set(ARCHES):
         raise Hold('RECALC_INPUT_INVALID', 'versão ou tarballs fora do contrato')
+    missing = [tool for tool in NEEDS_CANDIDATE if tool not in ready]
+    if missing:  # before any step that uses the network: the chain cannot end in PASS
+        raise Hold('TOOL_NOT_FOR_CANDIDATE', f"{', '.join(missing)} avalia só a release da árvore em que roda, não uma candidata")
     trusted, work, produced = Path(trusted_dir), Path(work_dir), Path(produced_dir)
     env = {} if env is None else env
     scripts = trusted / 'pipeline' / 'scripts'
