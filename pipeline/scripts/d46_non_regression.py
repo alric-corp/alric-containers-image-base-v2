@@ -1012,7 +1012,7 @@ def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = F
         prefix = next((p for p in info["prefixes"] if entry.startswith(p)), None)
         if prefix is not None:
             unresolved |= not _add_name(names, entry[len(prefix):])
-        elif re.search(r"[<>][@!]?\(", entry):
+        elif re.search(r"[<>]!?@?\(", entry):  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v), >!(cmd), >!@(cmd)
             unresolved = True  # an expansion this tool does not resolve
         elif info["relative_in_copy"]:
             unresolved |= not _add_name(names, entry)

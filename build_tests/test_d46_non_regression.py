@@ -1037,6 +1037,23 @@ class DecisionMechanismTests(unittest.TestCase):
         self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNDETERMINED")
         self.assertEqual(rows["CVE-2026-27171"]["decision"], "UNDETERMINED")
 
+    def test_every_unexpanded_gyp_form_leaves_absence_unproven(self) -> None:
+        # deps/zlib without gzwrite.c in the GN list is NOT_COMPILED; an entry of zlib.gyp that this tool does not
+        # expand (the command forms <!@( and >!@( included) may name it: absence is then not proven.
+        anchor = r'''"\\"zlib\\".*?sources = ")'''
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        for entry in ("<!@(ls extra)", ">!@(ls extra)", "<!(ls extra)", "<@(extra_sources)"):
+            with self.subTest(entry=entry):
+                extra = replace_in(f"{V}/deps/zlib/zlib.gyp", anchor, anchor + "',\n            '" + entry)
+
+                def change(root: Path) -> None:
+                    drop(root)
+                    extra(root)
+                rows = rows_after(change)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(zlib["state"], "UNDETERMINED")
+                self.assertIn("does not expand", zlib["basis"])
+
     def test_build_entries_are_normalized_inside_the_copy(self) -> None:
         gn = f"{V}/deps/zlib/BUILD.gn"
         rows = rows_after(replace_in(gn, '    "gzwrite.c",\n', '    "sub/../gzwrite.c",\n'))
