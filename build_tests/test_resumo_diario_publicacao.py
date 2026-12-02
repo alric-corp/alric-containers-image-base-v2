@@ -7,7 +7,8 @@ count passes through the published body each time, as it does in the workflow. R
 
     <python> -m unittest discover -s build_tests -t build_tests -p 'test_resumo_diario_publicacao.py' -v
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import importlib.util
 import json
@@ -42,8 +43,15 @@ def finding(cve, action='REGISTRAR'):
     return {'id': cve, 'acao': action, 'severidade': 'HIGH'}
 
 
-def detection(*units, seen=SEEN):
-    return {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria', 'agora': seen, 'unidades': list(units)}
+def detection(*units, seen=SEEN, number=500, attempt=1, state='DISPONIVEL', missing=None):
+    document = {'esquema': 1, 'ferramenta': rd.DETECTION_TOOL, 'agora': seen,
+                'disponibilidade': {'estado': state, 'run': str(number), 'tentativa': str(attempt),
+                                    'source_sha': 'a' * 40, 'unidades': missing or {}}}
+    if state == 'INDISPONIVEL':
+        document['disponibilidade']['codigo'] = 'SEM_EVIDENCIA_STABLE_AUTENTICADA'
+    else:
+        document['unidades'] = list(units)
+    return document
 
 
 def zipped(document, name='deteccao.json'):
@@ -66,16 +74,40 @@ def published_yesterday(*units, number=1000):
 
 
 def run_of(number, *, conclusion='success', branch='develop', event='workflow_dispatch',
-           created='2026-11-24T09:00:00Z', title=None, updated=None):
+           created='2026-11-24T09:00:00Z', title=None, updated=None, attempt=1, workflow=pub.DETECTION_WORKFLOW):
+    repo = {'full_name': pub.schedule.REPOSITORY, 'id': 1424800881}
     return {'id': number, 'conclusion': conclusion, 'head_branch': branch, 'event': event, 'created_at': created,
-            'updated_at': updated or created, 'display_title': title}
+            'updated_at': updated or created, 'display_title': title, 'run_started_at': created,
+            'status': 'completed' if conclusion is not None else 'in_progress', 'head_sha': 'a' * 40,
+            'run_attempt': attempt, 'repository': repo, 'head_repository': repo, 'path': f'.github/workflows/{workflow}'}
+
+
+def scheduled(number=601, *, at='2026-11-24T11:18:00Z', cron='17 11 * * *', holds=()):
+    tick = rd._instant(at, 'fixture instant')
+    result = 'HOLD' if holds else 'NO_CHANGE'
+    row = run_of(number, event='schedule', workflow=pub.SCHEDULE_WORKFLOW, created=at,
+                 conclusion='failure' if holds else 'success', updated=rd._text(tick + timedelta(minutes=1)))
+    document = {'record': pub.schedule.RECORD, 'schema_version': pub.schedule.SCHEMA, 'mode': pub.schedule.MODE,
+                'repository': pub.schedule.REPOSITORY,
+                'evaluation': {'run_id': str(number), 'attempt': '1', 'sha': row['head_sha'], 'evaluated_at': at},
+                'trigger': pub.schedule.trigger_of({'event': row['event'], 'cron': cron}, tick.timestamp()),
+                'verdict': {'decision': result, 'indeterminate': list(holds)}}
+    return row, document
+
+
+def artifact_metadata(row, item, raw):
+    return {'created_at': row['updated_at'], 'size_in_bytes': len(raw),
+            'digest': 'sha256:' + hashlib.sha256(raw).hexdigest(), 'workflow_run': {
+                'id': row['id'], 'head_sha': row['head_sha'], 'head_branch': row['head_branch'],
+                'repository_id': row['repository']['id'], 'head_repository_id': row['head_repository']['id'],
+            }, **item}
 
 
 class FakeGitHub:
     """Answers by path, in the form of the REST API; records every call."""
 
     def __init__(self, comments=(), producer_runs=None, chain_runs=(), artifacts=None, archive=None,
-                 post_echo=None, fail=None, cycle_artifacts=None, cycle_zips=None):
+                 post_echo=None, fail=None, cycle_artifacts=None, cycle_zips=None, schedule_cases=None):
         self.cycle_artifacts = cycle_artifacts or {}      # cycle run id -> its artifact list
         self.cycle_zips = cycle_zips or {}                # artifact id -> zip bytes
         self.comments = list(comments)
@@ -83,6 +115,15 @@ class FakeGitHub:
         self.chain_runs = list(chain_runs)
         self.artifacts = artifacts
         self.archive = archive
+        self.schedule_rows, self.schedule_documents, self.schedule_zips = [], {}, {}
+        for row, decision in [scheduled()] if schedule_cases is None else schedule_cases:
+            self.schedule_rows.append(row)
+            if decision is not None:
+                raw = zipped(decision, name=pub.SCHEDULE_MEMBER)
+                identifier = row['id'] + 7000
+                self.schedule_zips[identifier] = raw
+                item = {'id': identifier, 'name': f'{pub.SCHEDULE_ARTIFACT}{row["id"]}-a1', 'expired': False}
+                self.schedule_documents[row['id']] = [artifact_metadata(row, item, raw)]
         self.post_echo = post_echo
         self.fail = fail or {}
         self.calls = []
@@ -105,11 +146,25 @@ class FakeGitHub:
             return absent if self.producer_runs is None else {'workflow_runs': self.producer_runs}
         if path == f'/actions/workflows/{pub.CHAIN_WORKFLOW}/runs':
             return {'workflow_runs': self.chain_runs}
+        if path == f'/actions/workflows/{pub.SCHEDULE_WORKFLOW}/runs':
+            return {'workflow_runs': self.schedule_rows, 'total_count': len(self.schedule_rows)}
+        if path.startswith('/actions/runs/') and not path.endswith('/artifacts'):
+            parts = path.split('/')
+            number = int(parts[3])
+            rows = list(self.producer_runs or []) + self.schedule_rows
+            return next((row for row in rows if row['id'] == number), {})
         if path.endswith('/artifacts'):
             run = int(path.split('/')[3])
             if run in self.cycle_artifacts:
                 return {'artifacts': self.cycle_artifacts[run]}
-            return {'artifacts': self.artifacts if self.artifacts is not None else []}
+            schedule_ids = {row['id'] for row in self.schedule_rows}
+            if run in schedule_ids:
+                artifacts = self.schedule_documents.get(run, [])
+            else:
+                row = next((item for item in self.producer_runs or [] if isinstance(item, dict) and item['id'] == run), None)
+                raw = self.archive or b''
+                artifacts = [artifact_metadata(row, item, raw) for item in self.artifacts or []] if row else []
+            return {'artifacts': artifacts, 'total_count': len(artifacts)}
         raise AssertionError(f'unexpected {method} {path}')
 
     def pages(self, path, query, key=None):
@@ -124,10 +179,11 @@ class FakeGitHub:
         if path in self.fail:
             raise pub.ReadFailed('CADEIA', self.fail[path])
         number = int(path.split('/')[3])
-        return self.cycle_zips.get(number, self.archive)
+        return self.schedule_zips.get(number, self.cycle_zips.get(number, self.archive))
 
 
 def producer(number=500, **options):
+    options.setdefault('updated', '2026-11-24T10:01:00Z')
     return [run_of(number, **options)], [{'id': 9000, 'name': f'{pub.DETECTION_ARTIFACT}{number}-a1', 'expired': False}]
 
 
@@ -294,44 +350,46 @@ class DetectionTests(unittest.TestCase):
                 run_of(5, created='2026-11-23T00:00:00Z', event='pull_request'),
                 run_of(6, created='2026-11-23T00:00:00Z', event='push'),
                 run_of(7, created='2026-11-23T00:00:00Z', conclusion=None), 'x', {'id': 'q'}]
-        self.assertEqual(pub.pick_detection_run(runs)['id'], 2)
+        self.assertEqual(pub.pick_detection_run(runs)['id'], 3)
         self.assertEqual(pub.pick_detection_run(runs + [run_of(8, event='schedule', created='2026-11-23T05:00:00Z')])['id'], 8)
         self.assertEqual(pub.pick_detection_run(runs, 1)['id'], 1)
-        for override in (3, 4, 5, 6, 7, 99):          # a run that is not accepted cannot be named either
+        self.assertEqual(pub.pick_detection_run(runs, 3)['id'], 3)
+        for override in (4, 5, 6, 7, 99):          # a run that is not accepted cannot be named either
             with self.subTest(override=override), self.assertRaises(pub.ReadFailed) as raised:
                 pub.pick_detection_run(runs, override)
             self.assertEqual(raised.exception.code, 'EXECUCAO_NAO_ACEITA')
         with self.assertRaises(pub.ReadFailed) as raised:
-            pub.pick_detection_run([runs[2], runs[3]])
+            pub.pick_detection_run([runs[3], runs[5]])
         self.assertEqual(raised.exception.code, 'SEM_EXECUCAO_DO_PRODUTOR')
 
     def test_which_artifact_of_the_run_is_read(self):
         good = {'id': 1, 'name': 'self-healing-detection-r500-a1', 'expired': False}
-        self.assertEqual(pub.pick_artifact([good], 500)['id'], 1)
+        other = dict(good, id=2, name='self-healing-detection-r500-a2')
+        self.assertEqual(pub.pick_artifact([good, other], good['name'], 'DETECCAO')['id'], 1)
         for name, artifacts, code in (
                 ('none', [], 'SEM_ARTIFACT'),
-                ('expired', [dict(good, expired=True)], 'SEM_ARTIFACT'),
+                ('expired', [dict(good, expired=True)], 'ARTIFACT_EXPIRADO'),
                 ('another run', [dict(good, name='self-healing-detection-r501-a1')], 'SEM_ARTIFACT'),
                 ('a longer run id', [dict(good, name='self-healing-detection-r5000-a1')], 'SEM_ARTIFACT'),
                 ('another name', [dict(good, name='other-r500-a1')], 'SEM_ARTIFACT'),
                 ('no attempt', [dict(good, name='self-healing-detection-r500-a')], 'SEM_ARTIFACT'),
-                ('expired unknown', [{k: v for k, v in good.items() if k != 'expired'}], 'SEM_ARTIFACT'),
-                ('two attempts', [good, dict(good, id=2, name='self-healing-detection-r500-a2')], 'ARTIFACT_AMBIGUO')):
+                ('expired unknown', [{k: v for k, v in good.items() if k != 'expired'}], 'ARTIFACT_EXPIRADO'),
+                ('two of the same attempt', [good, dict(good, id=2)], 'ARTIFACT_AMBIGUO')):
             with self.subTest(case=name), self.assertRaises(pub.ReadFailed) as raised:
-                pub.pick_artifact(artifacts, 500)
+                pub.pick_artifact(artifacts, good['name'], 'DETECCAO')
             self.assertEqual(raised.exception.code, code)
 
     def test_the_zip_is_read_as_bounded_strict_json(self):
-        self.assertEqual(pub.read_zip(zipped({'a': 1})), {'a': 1})
+        self.assertEqual(pub.read_member(zipped({'a': 1}), pub.DETECTION_MEMBER, 'DETECCAO'), {'a': 1})
         cases = {'not a zip': b'PK nothing', 'no member': zipped({}, name='other.json'),
                  'duplicate key': zipped('{"a": 1, "a": 2}'), 'NaN': zipped('{"a": NaN}'),
                  'not utf-8': zipped(b'\xff\xfe'), 'not JSON': zipped('{x'),
                  'too big': zipped(b'[' + b'0,' * pub.DETECTION_LIMIT + b'0]')}
         for name, data in cases.items():
             with self.subTest(case=name), self.assertRaises(pub.ReadFailed):
-                pub.read_zip(data)
+                pub.read_member(data, pub.DETECTION_MEMBER, 'DETECCAO')
         with self.assertRaises(pub.ReadFailed) as raised:
-            pub.read_zip(cases['too big'])
+            pub.read_member(cases['too big'], pub.DETECTION_MEMBER, 'DETECCAO')
         self.assertEqual(raised.exception.code, 'MEMBRO_GRANDE')
 
     def test_a_member_far_over_the_limit_is_never_read_whole(self):
@@ -341,7 +399,7 @@ class DetectionTests(unittest.TestCase):
         tracemalloc.start()
         try:
             with self.assertRaises(pub.ReadFailed) as raised:
-                pub.read_zip(data)
+                pub.read_member(data, pub.DETECTION_MEMBER, 'DETECCAO')
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
@@ -350,12 +408,13 @@ class DetectionTests(unittest.TestCase):
 
     def test_the_detection_read_end_to_end_and_the_absent_producer(self):
         github = world()
-        found, number = pub.read_detection(github)
-        self.assertEqual((found['agora'], number), (SEEN, 500))
+        found, proof = pub.read_detection(github, NOW)
+        self.assertEqual((found['agora'], proof['run'], proof['tentativa'], proof['artifact_id']),
+                         (SEEN, 500, 1, 9000))
         self.assertIn(('GET', '/actions/artifacts/9000/zip'), github.calls)
         absent = FakeGitHub(producer_runs=None)
         with self.assertRaises(pub.ReadFailed) as raised:
-            pub.read_detection(absent)
+            pub.read_detection(absent, NOW)
         self.assertEqual(raised.exception.code, 'PRODUTOR_AUSENTE')
 
 
@@ -594,6 +653,99 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(json.loads((out / 'plan.json').read_text()), plan)
         self.assertFalse([call for call in github.calls if call[0] == 'POST'])         # build writes nothing
 
+    def test_healthy_day_names_both_receipts_and_does_not_alert(self):
+        github = world()
+        plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertFalse(plan['avisar'])
+        self.assertIn('Detecção **DISPONIVEL** · `r500-a1` · ZIP `artifact#9000`', body)
+        self.assertIn('**OBSERVADO** · slot `2026-11-24T11:17:00Z`', body)
+        self.assertIn('| `r601-a1` | 2026-11-24T11:17:00Z | NO_CHANGE |', body)
+        posted = pub.publish(github, out)
+        self.assertEqual((posted, github.posted), (2001, [body]))
+
+    def test_newer_unavailable_detector_run_is_not_replaced_by_an_older_success(self):
+        github = world(previous_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
+        github.producer_runs[0]['conclusion'] = 'failure'
+        github.producer_runs.append(run_of(499, created='2026-11-24T08:00:00Z'))
+        github.archive = zipped(detection(state='INDISPONIVEL', missing={'go1-25': 'SEM_LEITURA_STABLE_ADMITIDA'}))
+        plan, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertTrue(plan['avisar'])
+        self.assertIn('**INDISPONIVEL** · `r500-a1`', body)
+        self.assertIn('SEM_EVIDENCIA_STABLE_AUTENTICADA', body)
+        self.assertNotIn(('GET', '/actions/runs/499/artifacts'), github.calls)
+        self.assertEqual(rd.read_marker(body)['contagens'][0]['confirmado_em'], YESTERDAY_SEEN)
+        self.assertIn('INDETERMINADA (DETECCAO_INDISPONIVEL)', body)
+
+    def test_exact_attempt_and_zip_digest_are_required(self):
+        github = world()
+        github.producer_runs[0]['run_attempt'] = 2
+        github.artifacts.append({'id': 9001, 'name': 'self-healing-detection-r500-a2', 'expired': False})
+        github.archive = zipped(detection(unit('go1-25'), attempt=2))
+        _, out = self.build(github)
+        self.assertIn('`r500-a2` · ZIP `artifact#9001`', (out / 'body.md').read_text())
+        self.assertNotIn(('GET', '/actions/artifacts/9000/zip'), github.calls)
+        github.artifacts[1]['digest'] = 'sha256:' + '0' * 64
+        plan, out = self.build(github)
+        self.assertTrue(plan['avisar'])
+        self.assertIn('ZIP_DIVERGENTE', (out / 'body.md').read_text())
+
+    def test_partial_missing_unit_cannot_be_marked_healthy(self):
+        github = world(previous_units=[unit('go1-25', 'REGISTRAR', [finding('CVE-1')])])
+        missing = {'go1-25': 'SEM_LEITURA_STABLE_ADMITIDA'}
+        github.archive = zipped(detection(unit('go1-25', 'INDETERMINADO'), unit('nodejs24'),
+                                        state='PARCIAL', missing=missing))
+        plan, out = self.build(github)
+        self.assertTrue(plan['avisar'])
+        self.assertIn('Detecção **PARCIAL**', (out / 'body.md').read_text())
+        self.assertIn('| go1-25 | WOLFI | INDETERMINADO | INDETERMINADO |', (out / 'body.md').read_text())
+        github.archive = zipped(detection(unit('go1-25'), state='PARCIAL', missing=missing))
+        _, out = self.build(github)
+        body = (out / 'body.md').read_text()
+        self.assertIn('UNIDADE_SEM_EVIDENCIA', body)
+        self.assertNotIn('SEM_PENDENCIA', body)
+
+    def test_missing_slot_and_late_hold_are_separate_observations(self):
+        hold = scheduled(at='2026-11-24T09:05:19Z', holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
+        github = world(schedule_cases=[hold])
+        plan, out = self.build(github)
+        record = json.loads((out / 'record.json').read_text())
+        body = (out / 'body.md').read_text()
+        self.assertTrue(plan['avisar'])
+        self.assertEqual(record['agendamento']['estado'], 'CRON_AUSENTE')
+        self.assertEqual(record['agendamento']['slot_devido'], '2026-11-24T11:17:00Z')
+        self.assertIn('leitura falhou: AGENDAMENTO, CRON_AUSENTE', body)
+        self.assertIn('| `r601-a1` | 2026-11-23T11:17:00Z | HOLD | 78499 s |', body)
+        self.assertIn('nodejs24: GATE_REPROVADO em `avaliação do cron DEV`', body)
+        self.assertNotIn('CADEIA_PARADA', body)
+
+    def test_a_late_hold_of_the_due_slot_does_not_count_as_a_missing_cron(self):
+        hold = scheduled(at='2026-11-24T11:58:00Z', holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
+        plan, out = self.build(world(schedule_cases=[hold]))
+        body = (out / 'body.md').read_text()
+        self.assertTrue(plan['avisar'])
+        self.assertIn('**ATRASADO**', body)
+        self.assertIn('GATE_REPROVADO', body)
+        self.assertNotIn('CRON_AUSENTE', body)
+
+    def test_unreadable_artifact_and_pending_run_do_not_prove_absence(self):
+        path = f'/actions/runs/{scheduled()[0]["id"]}/artifacts'
+        for github, status in ((world(fail={path: 'HTTP_503'}), 'INDISPONIVEL'),
+                               (world(schedule_cases=[(dict(scheduled()[0], status='in_progress',
+                                                            conclusion=None), None)]), 'AGUARDANDO_DECISAO')):
+            with self.subTest(status=status):
+                _, out = self.build(github)
+                body = (out / 'body.md').read_text()
+                self.assertIn(f'Cadência da avaliação DEV **{status}**', body)
+                self.assertNotIn('CRON_AUSENTE', body)
+
+    def test_a_slot_only_becomes_due_after_the_evaluators_late_start_limit(self):
+        early = rd._instant('2026-11-24T11:46:59Z', 'before deadline')
+        boundary = early + timedelta(seconds=1)
+        self.assertEqual(pub.latest_slot(early), '2026-11-23T23:17:00Z')
+        self.assertEqual(pub.latest_slot(boundary), '2026-11-24T11:17:00Z')
+
     def test_the_origin_of_each_unit_comes_from_the_selector_into_the_summary(self):
         github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25'), unit('python3-13')])
         asked = []
@@ -670,9 +822,9 @@ class BuildTests(unittest.TestCase):
         github.archive = zipped(old)
         plan, out = self.build(github)
         body = (out / 'body.md').read_text()
-        self.assertIn('leitura falhou: DETECCAO, DETECCAO_RECUSADA', body)
+        self.assertIn('leitura falhou: DETECCAO, DETECCAO_FORA_DA_JANELA', body)
         self.assertEqual(rd.read_marker(body)['contagens'][0]['estado'], 'INDETERMINADA')
-        self.assertIn('deteccao_recusada', json.loads((out / 'record.json').read_text()))
+        self.assertEqual(json.loads((out / 'record.json').read_text())['deteccao']['estado'], 'INDISPONIVEL')
 
     def test_a_detection_that_is_not_an_object_is_refused_like_any_other(self):
         github = world(previous_units=[unit('go1-25')])
