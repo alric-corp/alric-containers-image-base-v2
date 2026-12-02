@@ -72,10 +72,28 @@ class ReadbackStepTests(unittest.TestCase):
         self.git('update-ref', DEVELOP, self.base)
         self.summary = directory / 'summary.md'
         self.arguments = directory / 'reader-arguments.txt'
-        self.stub = directory / 'reader'
+        self.branch_queries = directory / 'branch-queries.txt'
+        binary_dir = directory / 'bin'
+        binary_dir.mkdir()
+        self.stub = binary_dir / 'reader'
         self.stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$PROBE_ARGS"\n'
                              'printf "%s" "$PROBE_RESULT"\nexit "$PROBE_STATUS"\n', encoding='utf-8')
         self.stub.chmod(0o700)
+        gh = binary_dir / 'gh'
+        gh.write_text(dedent("""\
+            #!/bin/bash
+            set -eu
+            if [[ -e "$PROBE_QUERIES" ]]; then
+              sha="$PROBE_AFTER"
+            else
+              sha="$PROBE_BEFORE"
+            fi
+            echo "$*" >> "$PROBE_QUERIES"
+            [[ -n "$sha" ]] || exit 1
+            printf "%s\\n" "$sha"
+            """), encoding='utf-8')
+        gh.chmod(0o700)
+        self.step_path = os.pathsep.join((str(binary_dir), self.git_env['PATH']))
 
     def git(self, *args):
         return subprocess.check_output(
@@ -83,9 +101,11 @@ class ReadbackStepTests(unittest.TestCase):
             cwd=self.repository, env=self.git_env, text=True, stderr=subprocess.PIPE,
         ).strip()
 
-    def execute(self, expected_code, report, *, sha=None, reader=None, reader_status=None):
+    def execute(self, expected_code, report, *, sha=None, reader=None, reader_status=None,
+                before=None, after=None):
         variables = {
             **self.git_env,
+            'PATH': self.step_path,
             'GITHUB_SHA': self.base if sha is None else sha,
             'GITHUB_WORKSPACE': str(self.repository),
             'GITHUB_RUN_ID': '12001',
@@ -95,6 +115,9 @@ class ReadbackStepTests(unittest.TestCase):
             'PROBE_ARGS': str(self.arguments),
             'PROBE_RESULT': json.dumps(report) if report is not None else '',
             'PROBE_STATUS': str(expected_code if reader_status is None else reader_status),
+            'PROBE_QUERIES': str(self.branch_queries),
+            'PROBE_BEFORE': self.base if before is None else before,
+            'PROBE_AFTER': self.base if after is None else after,
         }
         result = subprocess.run(['bash', '-c', self.shell], cwd=self.repository, env=variables,
                                 capture_output=True, text=True, check=False)
@@ -111,6 +134,10 @@ class ReadbackStepTests(unittest.TestCase):
         self.assertEqual(self.arguments.read_text(encoding='utf-8').splitlines(), [
             '-I', '-B', str(self.repository / READER), '--base-sha', self.base,
         ])
+        query = ('api --hostname github.com --method GET '
+                 'repos/alric-corp/alric-containers-image-base-v2/branches/develop '
+                 '--jq select(.name == "develop" and .protected == true) | .commit.sha')
+        self.assertEqual(self.branch_queries.read_text(encoding='utf-8').splitlines(), [query, query])
 
     def test_wrong_dispatch_sha_holds_without_invoking_the_reader(self):
         self.assertEqual(self.execute(1, None, sha='1' * 40), {
@@ -128,6 +155,25 @@ class ReadbackStepTests(unittest.TestCase):
         self.assertEqual(self.execute(1, None, reader=sys.executable), {
             'result': 'HOLD', 'reason': 'NO_D57_AUTHORIZATION',
         })
+
+    def test_live_develop_advanced_after_checkout_holds_before_the_reader(self):
+        self.assertEqual(self.execute(1, None, before='1' * 40), {
+            'result': 'HOLD', 'reason': 'DISPATCH_BASE_MISMATCH',
+        })
+        self.assertFalse(self.arguments.exists())
+
+    def test_unavailable_branch_check_holds_before_the_reader(self):
+        self.assertEqual(self.execute(1, None, before=''), {
+            'result': 'HOLD', 'reason': 'DISPATCH_BASE_MISMATCH',
+        })
+        self.assertFalse(self.arguments.exists())
+
+    def test_develop_moving_during_readback_overrides_reader_pass(self):
+        report = {'result': 'PASS', 'base_sha': self.base}
+        self.assertEqual(self.execute(1, report, reader_status=0, after='1' * 40), {
+            'result': 'HOLD', 'reason': 'DEVELOP_CHANGED_DURING_READBACK',
+        })
+        self.assertTrue(self.arguments.exists())
 
     def test_unavailable_receipt_keeps_the_reader_failure(self):
         hold = {'result': 'HOLD', 'reason': 'COMMENT_UNAVAILABLE'}
