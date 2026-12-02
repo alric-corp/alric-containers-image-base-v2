@@ -25,7 +25,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.workflow = WORKFLOW.read_text(encoding='utf-8')
 
     def test_only_manual_dispatch_on_the_official_protected_develop(self):
-        self.assertRegex(self.workflow, r'(?m)^on:\n  workflow_dispatch:\n\npermissions: \{\}\n\njobs:\n')
+        self.assertRegex(self.workflow, r'(?m)^on:\n  workflow_dispatch: null\n\npermissions:\n')
         self.assertEqual(re.findall(r'(?m)^  ([a-z0-9_-]+):\s*$', self.workflow.split('jobs:\n', 1)[1]),
                          ['readback'])
         self.assertEqual(re.findall(r'(?m)^    if: (.+)$', self.workflow), [
@@ -34,6 +34,7 @@ class WorkflowContractTests(unittest.TestCase):
         ])
 
     def test_only_contents_and_issues_read_then_the_runner_token(self):
+        self.assertRegex(self.workflow, r'(?m)^permissions:\n  contents: read\n\njobs:\n')
         self.assertEqual(re.findall(r'(?m)^\s+permissions:\n((?:      [\w-]+: [\w-]+\n)+)', self.workflow),
                          ['      contents: read\n      issues: read\n'])
         self.assertNotRegex(self.workflow, r'(?m)^\s*(?:environment|token|id-token):')

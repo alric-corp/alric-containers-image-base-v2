@@ -2,9 +2,10 @@
 name: Factory - Read-back D57 da HOM
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: null
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   readback:
