@@ -109,7 +109,7 @@ def read_plain(path):
     return path.read_bytes()
 
 
-def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None, ready=CANDIDATE_READY):
+def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None, ready=CANDIDATE_READY, frameworks_dir=None):
     """Run the chain; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
 
     ``trusted_dir`` holds the code (protected checkout); ``repo_dir`` is the tree the closure tools read the release from; ``produced_dir``
@@ -121,10 +121,11 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs,
     if missing:  # before any step that uses the network: the chain cannot end in PASS
         raise Hold('TOOL_NOT_FOR_CANDIDATE', f"{', '.join(missing)} avalia só a release da árvore em que roda, não uma candidata")
     trusted, work, produced = Path(trusted_dir), Path(work_dir), Path(produced_dir)
+    official_route(unit, frameworks_dir if frameworks_dir is not None else trusted / 'pipeline' / 'frameworks')  # the first check, before any step
     env = {} if env is None else env
     scripts = trusted / 'pipeline' / 'scripts'
     py = [sys.executable, '-B']
-    facts = {}
+    facts = {'route': 'official'}
     for name in ('measure', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
         if (work / name).exists():
             raise Hold('WORKDIR_NOT_EMPTY', name)
@@ -251,7 +252,7 @@ def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed,
             'chain': {key: facts.get(key) for key in STEPS_FACTS}}
 
 
-STEPS_FACTS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
+STEPS_FACTS = ('route', 'verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
 REMOVABLE = 'coverage/d46-sources/'  # a new release replaces the cut of the D46 sources: the files of the old cut may go
 STATUSES = ('added', 'modified', 'removed')
 MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 400, 8 * 1024 * 1024, 32 * 1024 * 1024  # of the class; the D19 limits are of the recipe update

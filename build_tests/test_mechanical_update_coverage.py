@@ -18,6 +18,7 @@ from mechanical_update_eligibility import Hold  # noqa: E402
 UNIT, VERSION = 'nodejs22', '22.99.1'
 PROOF = 'f' * 64
 RELEASE = f'pipeline/release/{UNIT}/'
+FRAMEWORKS = ROOT / 'pipeline' / 'frameworks'
 READY = frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'})  # a future state of the tools; today only D46 is ready
 
 
@@ -88,7 +89,7 @@ class Base(unittest.TestCase):
         self.n += 1
         runner = runner or Fake(self.root)
         args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
-                    work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY)
+                    work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
         args.update(over)
         return cov.recalculate(**args), runner
 
@@ -245,19 +246,29 @@ class ChainTests(Base):
         self.refused({'node_gate.py:avaliar': avaliar}, 'CLOSURES_OUT_OF_BOUNDS')
 
 
+class RouteInTheChainTests(Base):
+    def test_a_wolfi_unit_ends_the_chain_before_any_step(self):
+        fake = Fake(self.root)
+        with self.assertRaises(Hold) as caught:
+            self.recalc(fake, unit='nodejs24')
+        self.assertEqual((caught.exception.code, fake.calls), ('ROUTE_NOT_OFFICIAL', []))
+        (_, facts), _ = self.recalc()
+        self.assertEqual(facts['route'], 'official')
+
+
 class CandidateToolsTests(Base):
     def test_today_the_closure_and_the_proof_tools_cannot_evaluate_a_candidate_so_the_chain_refuses_before_any_step(self):
         fake = Fake(self.root)
         with self.assertRaises(Hold) as caught:
             cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
-                            work_dir=self.root / 'w', runner=fake, env={})
+                            work_dir=self.root / 'w', runner=fake, env={}, frameworks_dir=FRAMEWORKS)
         self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
         self.assertEqual(fake.calls, [])  # nothing ran, nothing was fetched
         self.assertEqual(cov.CANDIDATE_READY, frozenset({'d46_non_regression.py'}))
         for ready in (frozenset(), frozenset({'d41_closure.py'}), frozenset({'d41_source_proof.py'})):
             with self.assertRaises(Hold) as caught:
                 cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced,
-                                tarballs=self.tarballs, work_dir=self.root / 'w', runner=fake, env={}, ready=ready)
+                                tarballs=self.tarballs, work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
             self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
 
 
@@ -403,6 +414,93 @@ class DecisionTests(Base):
         self.refused('SOURCE_PROOF_NOT_THE_RECOMPUTED', {**self.facts(), 'closure_source_proof_sha256': None, 'source_proof_sha256': None})  # None on both sides is no agreement
 
 
+class EligibilityClassTests(DecisionTests):
+    """The class through ``mechanical_update_eligibility.decide``: its own facts, the controls of the recipe update kept."""
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(ROOT / 'build_tests'))
+        import test_mechanical_update_eligibility as base
+        self.base = base
+        self.coverage_facts = self.facts()
+        self.paths = sorted(self.pr)
+
+    def doc(self, **over):
+        b = self.base
+        facts = {'pr': {'number': 302, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop', 'head_sha': b.HEAD, 'base_sha': b.BASE,
+                        'develop_sha': b.BASE, 'head_repo_id': 7, 'base_repo_id': 7, 'head_ref': cov.head_ref(UNIT, VERSION), 'author_id': b.AUTHOR,
+                        'changed_files': len(self.paths), 'commits': 1},
+                 'commit_details': [{'sha': b.HEAD, 'author_id': b.AUTHOR, 'committer_id': b.AUTHOR, 'message': 'chore: coverage evidence\n', 'parents': 1,
+                                     'files': self.paths}],
+                 'checks': [{'name': b.CHECK, 'head_sha': b.HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': b.APP}],
+                 'proposal': {'unit': UNIT, 'old_version': '22.23.5', 'new_version': VERSION, 'change_class': cov.CLASS},
+                 'coverage': self.coverage_facts}
+        for key, value in over.items():
+            facts[key] = value
+        return self.base.decide(facts)
+
+    def held(self, code, **over):
+        out = self.doc(**over)
+        self.assertEqual((out['decision'], out['reasons'][0]['code'] if out['reasons'] else None), ('HOLD', code), out)
+        self.assertNotIn('files', out)
+
+    def test_the_class_is_eligible_with_the_decision_shape_the_executor_validates(self):
+        out = self.doc()
+        self.assertEqual((out['decision'], out['reasons'], out['unit'], out['old_version'], out['new_version'], out['files']),
+                         ('ELIGIBLE', [], UNIT, '22.23.5', VERSION, self.paths), out)
+        self.assertEqual((out['pr'], out['head_sha'], out['base_sha']), (302, self.base.HEAD, self.base.BASE))
+        for key in ('policy_sha256', 'facts_sha256', 'author_id', 'checks'):
+            self.assertIn(key, out)
+
+    def test_every_control_of_the_recipe_update_still_holds_for_the_class(self):
+        b = self.base
+        base_pr = {'number': 302, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop', 'head_sha': b.HEAD, 'base_sha': b.BASE,
+                   'develop_sha': b.BASE, 'head_repo_id': 7, 'base_repo_id': 7, 'head_ref': cov.head_ref(UNIT, VERSION), 'author_id': b.AUTHOR,
+                   'changed_files': len(self.paths), 'commits': 1}
+        self.held('HEAD_REF_NOT_THE_OPENER', pr={**base_pr, 'head_ref': f'mechanical/{UNIT}-{VERSION}'})  # the branch of the recipe update is not the class's
+        self.held('HEAD_REF_NOT_THE_OPENER', pr={**base_pr, 'head_ref': 'feature/x'})
+        self.held('AUTHOR_NOT_ALLOWED', pr={**base_pr, 'author_id': 1})
+        self.held('PR_NOT_OPEN', pr={**base_pr, 'draft': True})
+        self.held('BASE_NOT_CURRENT', pr={**base_pr, 'develop_sha': 'c' * 40})
+        self.held('FILES_INCOMPLETE', pr={**base_pr, 'changed_files': len(self.paths) + 1})
+        self.held('CI_FAILED', checks=[{'name': b.CHECK, 'head_sha': b.HEAD, 'status': 'completed', 'conclusion': 'failure', 'app_slug': b.APP}])
+        self.held('CI_INCONCLUSIVE', checks=[])
+        files = [*self.paths, '.github/workflows/x.yml']
+        self.held('COMMIT_TOUCHES_OUTSIDE_THE_UPDATE', commit_details=[{'sha': b.HEAD, 'author_id': b.AUTHOR, 'committer_id': b.AUTHOR, 'message': 'x\n',
+                                                                        'parents': 1, 'files': files}])
+        self.held('COMMIT_HAS_CO_AUTHOR', commit_details=[{'sha': b.HEAD, 'author_id': b.AUTHOR, 'committer_id': b.AUTHOR,
+                                                           'message': 'x\n\nCo-authored-by: y <y@z>\n', 'parents': 1, 'files': self.paths}])
+
+    def test_the_proposal_and_the_facts_of_the_class_must_agree(self):
+        good = {'unit': UNIT, 'old_version': '22.23.5', 'new_version': VERSION, 'change_class': cov.CLASS}
+        self.held('CHANGE_CLASS_NOT_SUPPORTED', proposal={**good, 'change_class': 'version_update'})
+        self.held('FACTS_INVALID', proposal={**good, 'extra': 1})
+        self.held('UNIT_MISMATCH', proposal={**good, 'unit': 'python3-14'})
+        self.held('FACTS_INVALID', proposal={**good, 'unit': 'nodejs24'})  # the facts are of nodejs22
+        self.held('FACTS_INVALID', proposal={**good, 'new_version': '22.99.2'})
+        self.held('VERSION_NOT_NEWER', proposal={**good, 'old_version': '22.99.1'},
+                  coverage={**self.coverage_facts, 'old_version': '22.99.1'})
+        self.held('VERSION_NOT_NEWER', proposal={**good, 'old_version': '23.0.0'}, coverage={**self.coverage_facts, 'old_version': '23.0.0'})
+
+    def test_a_hold_of_the_class_check_reaches_the_decision_with_its_code(self):
+        cf = self.facts()
+        cf['chain'] = {**cf['chain'], 'd46': None}
+        self.held('CHAIN_NOT_PASSED', coverage=cf)
+        cf = self.facts()
+        cf['pr_sha256'] = {**cf['pr_sha256'], RELEASE + 'coverage/assessment.json': '0' * 64}
+        self.held('BYTES_NOT_THE_RECOMPUTED', coverage=cf)
+
+    def test_the_two_sets_of_facts_do_not_mix(self):
+        facts = {'pr': {}, 'commit_details': [], 'checks': [], 'proposal': {}, 'coverage': {}, 'files': []}
+        out = self.base.decide(facts)
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'FACTS_INVALID'))
+        update = self.base.update()
+        incomplete = {k: v for k, v in self.base.update().items() if k != 'contract_optional'}
+        out = self.base.decide(incomplete)
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'FACTS_INVALID'))  # the recipe update keeps its exact set
+        self.assertEqual(self.base.decide(update)['decision'], 'ELIGIBLE')  # the recipe update is unchanged
+
+
 class ToolArgumentsTests(unittest.TestCase):
     """The real parsers accept the command lines the module builds. A usage error is exit 2 with ``usage:``; the tools answer a missing input
     with their own RESULT line. The modes that use the network (``capturar``) are never run here."""
@@ -416,7 +514,7 @@ class ToolArgumentsTests(unittest.TestCase):
                 lines.append(argv)
                 return Fake(root)(argv, cwd, capture_output, timeout, check, env)
             cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', produced_dir=root / 'produced',
-                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={}, ready=READY)
+                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
             self.assertEqual(len(lines), 13)
             checked = 0
             for argv in lines:

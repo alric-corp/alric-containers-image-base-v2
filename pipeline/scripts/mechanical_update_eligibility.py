@@ -48,6 +48,7 @@ FORBIDDEN_FLOOR = {'.github/', 'infra/', 'policies/', 'pipeline/identity/', 'pip
 POLICY_KEYS = {'marker', 'schema_version', 'base_ref', 'required_checks', 'required_checks_app', 'authors',
                'max_files', 'max_commits', 'max_file_bytes', 'forbidden_prefixes', 'contract', 'paths'}
 CHANGE_CLASS = 'version_update'
+COVERAGE_FACT_KEYS = {'pr', 'commit_details', 'checks', 'proposal', 'coverage'}
 # CR, VT, FF, FS, GS, RS, NEL, LS and PS also end a line for str.splitlines and for some YAML readers.
 FOREIGN_TERMINATORS = re.compile('[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]')
 SHA1 = re.compile(r'[0-9a-f]{40}')
@@ -360,18 +361,53 @@ def check_pr(policy, pr):
         raise Hold('FACTS_INVALID', 'contagem de arquivos ou de commits fora do contrato')
 
 
+def decide_coverage(policy, facts, pr):
+    """The class coverage_evidence (#218, act 7/8): eligible only on the bytes the protected code recomputed (mechanical_update_coverage.check).
+
+    The same controls of the recipe update stay (author, commits, checks, the branch of the opener); only the file rules are the class's own."""
+    import mechanical_update_coverage as cov  # a late import: the module of the class imports the Hold of this one
+    proposal = facts['proposal']
+    if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version', 'change_class'}:
+        raise Hold('FACTS_INVALID', 'proposta fora do contrato')
+    if proposal['change_class'] != cov.CLASS:
+        raise Hold('CHANGE_CLASS_NOT_SUPPORTED', str(proposal['change_class']))
+    unit, old, new = proposal['unit'], proposal['old_version'], proposal['new_version']
+    if unit not in policy['contract']['units'] or not isinstance(old, str) or not isinstance(new, str):
+        raise Hold('UNIT_MISMATCH', f'{unit} não é uma unidade do contrato do gerador')
+    detail = facts['coverage']
+    if not isinstance(detail, dict) or (detail.get('unit'), detail.get('version'), detail.get('old_version')) != (unit, new, old):
+        raise Hold('FACTS_INVALID', 'a proposta e os fatos da classe não são da mesma unidade e versões')
+    if not version_tuple(new) > version_tuple(old):
+        raise Hold('VERSION_NOT_NEWER', f'{old} -> {new}')
+    # the opener creates exactly this branch and no other; a PR from any other head is not its work
+    if pr['head_ref'] != cov.head_ref(unit, new):
+        raise Hold('HEAD_REF_NOT_THE_OPENER', f'o head do PR é {pr["head_ref"]!r}')
+    paths = cov.check(unit, detail)
+    if pr['changed_files'] != len(detail['changed']):
+        raise Hold('FILES_INCOMPLETE', f'o PR altera {pr["changed_files"]} arquivos e os fatos trazem {len(detail["changed"])}')
+    check_commits(policy, facts['commit_details'], pr['commits'], set(paths), pr['head_sha'])
+    check_checks(policy, facts['checks'], pr['head_sha'])
+    checks = facts['checks']
+    return {'decision': 'ELIGIBLE', 'unit': unit, 'old_version': old, 'new_version': new, 'files': paths, 'author_id': pr['author_id'],
+            'checks': sorted((c['name'], c['conclusion']) for c in checks)}
+
+
 def decide(policy_raw, facts_raw):
     """The decision for one PR. Never raises: every failure is a HOLD with its code."""
     result = {'decision': 'HOLD', 'reasons': [], 'policy_sha256': sha256(policy_raw), 'facts_sha256': sha256(facts_raw)}
     try:
         policy = load_policy(policy_raw)
         facts = strict_json(facts_raw, 'fatos')
-        if not isinstance(facts, dict) or set(facts) != {'pr', 'files', 'commit_details', 'checks', 'proposal', 'evidence', 'contract_files',
-                                                         'contract_optional'}:
+        coverage = isinstance(facts, dict) and set(facts) == COVERAGE_FACT_KEYS  # the class coverage_evidence has its own, closed, set of facts
+        if not isinstance(facts, dict) or (not coverage and set(facts) != {'pr', 'files', 'commit_details', 'checks', 'proposal', 'evidence',
+                                                                           'contract_files', 'contract_optional'}):
             raise Hold('FACTS_INVALID', 'fatos fora do contrato')
         pr = facts['pr']
         check_pr(policy, pr)
         result.update(pr=pr['number'], head_sha=pr['head_sha'], base_sha=pr['base_sha'])
+        if coverage:
+            result.update(decide_coverage(policy, facts, pr))
+            return result
         proposal = facts['proposal']
         if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version', 'change_class'}:
             raise Hold('FACTS_INVALID', 'proposta fora do contrato')
