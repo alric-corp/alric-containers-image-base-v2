@@ -41,7 +41,7 @@ Só valem referências aos repositórios do componente: `madler/zlib` e o `third
 - lista ilegível;
 - entrada não expandida, inclusive `<!@(...)` e `>!@(...)`, que a leitura do D46 não marca;
 - elemento que não é um nome numa lista `sources`;
-- **qualquer** fonte listada que falte na cópia, não só o arquivo citado, inclusive as do `target_defaults`, que o gyp junta a cada alvo;
+- **qualquer** fonte listada que falte na cópia, não só o arquivo citado, inclusive as do `target_defaults`, que o gyp junta a cada alvo, esteja ele na raiz ou num ramo de uma condição do projeto;
 - arquivo gyp que inclui outros (`includes`), ou `target_defaults` com dependências;
 - no zlib, `NOT_COMPILED` do D46 de um gyp com `includes` ou com fontes no `target_defaults`, que o leitor do D46 deste checkout não lê;
 - lista que não seleciona o amálgama;

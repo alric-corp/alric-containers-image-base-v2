@@ -427,11 +427,15 @@ class DecisionTests(SourceProofCase):
             "a target_defaults with dependencies": ("{'target_defaults': {'dependencies': ['other']}, 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}, {'target_name': 'other', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "target_defaults is not a plain list"),
             "an included file": ("{'includes': ['common.gypi'], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "includes other gyp files"),
             "an include in the target": ("{'targets': [{'target_name': 'nghttp2', 'includes': ['common.gypi'], 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "includes other gyp files"),
+            "a target_defaults in the true branch of a project condition": ("{'conditions': [['1==1', {'target_defaults': {'sources': ['lib/additional.c']}}]], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "which the copy does not hold"),
+            "a target_defaults in the else branch of a project condition": ("{'conditions': [['1==0', {}, {'target_defaults': {'sources': ['lib/additional.c']}}]], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "which the copy does not hold"),
+            "a target_defaults in a project condition, with dependencies": ("{'conditions': [['OS==\"linux\"', {'target_defaults': {'dependencies': ['other']}}]], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}, {'target_name': 'other', 'sources': ['lib/nghttp2_session.c']}]}\n", "UNDETERMINED", "target_defaults is not a plain list"),
+            "a target_defaults in a project condition, with sources the copy holds": ("{'conditions': [['1==1', {'target_defaults': {'sources': ['lib/nghttp2_session.c']}}]], 'targets': [{'target_name': 'nghttp2', 'sources': ['lib/nghttp2_session.c']}]}\n", "NOT_AFFECTED", "is in no source list"),
         }
-        for case, (gyp, decision, why) in nghttp2.items():
+        for number, (case, (gyp, decision, why)) in enumerate(nghttp2.items()):
             with self.subTest(component="nghttp2", case=case):
                 files = {**node_files(False), "deps/nghttp2/nghttp2.gyp": gyp}
-                proposal = self.decide_with("n-" + str(len(case)) + case[:6].replace(" ", "-"), files)
+                proposal = self.decide_with(f"n-{number}", files)
                 row = self.advisory(proposal, "nodejs22", "CVE-2026-58055")
                 self.assertEqual(row["decision"], decision)
                 self.assertIn(why, json.dumps(row))
@@ -463,6 +467,8 @@ class DecisionTests(SourceProofCase):
         for case, (head, state) in {"target_defaults with a source": ("{'target_defaults': {'sources': ['crc32.c']}, 'targets':", "UNDETERMINED"),
                                     "a branch of target_defaults with a source": ("{'target_defaults': {'conditions': [['OS==\"linux\"', {'sources': ['crc32.c']}]]}, 'targets':", "UNDETERMINED"),
                                     "an include": ("{'includes': ['common.gypi'], 'targets':", "UNDETERMINED"),
+                                    "target_defaults with a source in a project condition": ("{'conditions': [['1==1', {'target_defaults': {'sources': ['crc32.c']}}]], 'targets':", "UNDETERMINED"),
+                                    "target_defaults with a source in the else branch": ("{'conditions': [['1==0', {}, {'target_defaults': {'sources': ['crc32.c']}}]], 'targets':", "UNDETERMINED"),
                                     "target_defaults without a source": ("{'target_defaults': {'defines': ['_U_=']}, 'targets':", "ABSENT")}.items():
             with self.subTest(case=case):
                 files = {**node_files(False), "deps/zlib/zlib.gyp": ZLIB_GYP.replace("{'targets':", head, 1)}

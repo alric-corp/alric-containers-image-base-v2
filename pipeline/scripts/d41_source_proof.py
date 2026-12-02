@@ -815,6 +815,19 @@ def _gyp_has_key(node, key: str) -> bool:
     return isinstance(node, list) and any(_gyp_has_key(v, key) for v in node)
 
 
+def _gyp_values(node, key: str) -> list:
+    """Every value of a key anywhere in a gyp document (in every branch: a superset of what a build takes)."""
+    if isinstance(node, dict):
+        return ([node[key]] if key in node else []) + [v for value in node.values() for v in _gyp_values(value, key)]
+    return [v for value in node for v in _gyp_values(value, key)] if isinstance(node, list) else []
+
+
+def _defaults_unread(doc) -> bool:
+    """Whether a gyp document has a target_defaults (anywhere: gyp merges the project conditions first) that
+    is not a plain dict, or that adds dependencies."""
+    return any(not isinstance(d, dict) or _gyp_has_key(d, "dependencies") for d in _gyp_values(doc, "target_defaults"))
+
+
 def _gyp_all_sources(node) -> set:
     """Every entry of every 'sources' list under a node, in every branch (more than a build takes: a superset)."""
     if isinstance(node, dict):
@@ -840,11 +853,9 @@ def gyp_list(text: str, target: str) -> tuple[set[str] | None, str]:
         return None, "a source list holds something other than names"
     if _gyp_has_key(doc, "includes"):
         return None, "it includes other gyp files, which this tool does not read"
-    defaults = doc.get("target_defaults")
-    if defaults is not None:  # gyp merges it into every target of the file
-        if not isinstance(defaults, dict) or _gyp_has_key(defaults, "dependencies"):
-            return None, "its target_defaults is not a plain list of sources this tool reads"
-        listed = set(listed) | _gyp_all_sources(defaults)
+    if _defaults_unread(doc):  # gyp merges target_defaults (at the root or in a project condition) into every target
+        return None, "its target_defaults is not a plain list of sources this tool reads"
+    listed = set(listed).union(*(_gyp_all_sources(d) for d in _gyp_values(doc, "target_defaults")))
     variables = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
     names: set[str] = set()
     for entry in sorted(listed):
@@ -910,9 +921,8 @@ def built(view: NodeView, component: str, copy: str, path: str) -> tuple[str | N
         if state != "NOT_COMPILED":
             return "UNDETERMINED", basis, path
         doc = _gyp_doc(view.node_text(gyp)) or {}
-        defaults = doc.get("target_defaults")
-        if _gyp_has_key(doc, "includes") or (defaults is not None and (
-                not isinstance(defaults, dict) or _gyp_all_sources(defaults) or _gyp_has_key(defaults, "dependencies"))):
+        if _gyp_has_key(doc, "includes") or _defaults_unread(doc) or any(
+                _gyp_all_sources(d) for d in _gyp_values(doc, "target_defaults")):
             # gyp merges included files and target_defaults into the targets; d46's reader of this checkout reads
             # neither, so its NOT_COMPILED would not cover them.
             return "UNDETERMINED", f"{gyp} includes files or has target_defaults that this tool does not read for absence", path
