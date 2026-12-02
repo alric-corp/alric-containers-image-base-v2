@@ -1,0 +1,420 @@
+"""Tests of the D41 closure by component (#217, slice (c1)): pipeline/scripts/d41_closure.py.
+
+Offline: no network, no AWS. A synthetic capture in the collector's format (feeds, vendor pages, the Node index, a
+cvelistV5 release package as an archive of an archive of CVE 5 records) is cut and decided against the approved
+inventories of this checkout (nodejs22 and nodejs24, 21 components each).
+"""
+from contextlib import redirect_stdout
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("d41_closure", ROOT / "pipeline/scripts/d41_closure.py")
+closure = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(closure)
+
+TAG = "cve_2026-12-01_0000Z"
+ASSET = "2026-12-01_all_CVEs_at_midnight.zip.zip"
+COMMIT = "a" * 40
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+UPSTREAM_VENDOR = {"c-ares": "c-ares", "openssl": "OpenSSL", "sqlite": "SQLite", "brotli": "Google", "zstd": "Facebook"}
+
+
+def cve_record(cve, product, versions=None, default=None, state="PUBLISHED", assigner="test", extra=None, vendor=None):
+    vendor = vendor if vendor is not None else UPSTREAM_VENDOR.get(product.lower(), "someone")
+    entry = {"vendor": vendor, "product": product, **({"versions": versions} if versions is not None else {}),
+             **({"defaultStatus": default} if default else {}), **(extra or {})}
+    return {"cveMetadata": {"cveId": cve, "state": state, "assignerShortName": assigner},
+            "containers": {"cna": {"affected": [entry]}}}
+
+
+def bulk(records: dict[str, dict]) -> bytes:
+    """The release package: an archive holding one archive of cves/<year>/<n>xxx/<CVE>.json."""
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as archive:
+        for cve, record in records.items():
+            year = cve.split("-")[1]
+            archive.writestr(f"cves/{year}/1xxx/{cve}.json", json.dumps(record))
+        archive.writestr("cves/delta.json", "{}")
+    outer = io.BytesIO()
+    with zipfile.ZipFile(outer, "w") as archive:
+        archive.writestr("cves.zip", inner.getvalue())
+    return outer.getvalue()
+
+
+RECORDS = {
+    # c-ares: the CNA bounds the range below 1.34.9 but states no defaultStatus (silent); the feed's patched 1.34.7
+    # decides it.
+    "CVE-2026-33630": cve_record("CVE-2026-33630", "c-ares", [{"version": ">= 1.32.3, < 1.34.7", "status": "affected"}]),
+    # OpenSSL: affected by the CNA's own rule.
+    "CVE-2026-90001": cve_record("CVE-2026-90001", "OpenSSL", [{"version": "3.5.0", "lessThan": "3.5.10", "status": "affected"}],
+                                 default="unaffected", assigner="openssl"),
+    # OpenSSL: an older line only, unaffected by its defaultStatus.
+    "CVE-2016-0001": cve_record("CVE-2016-0001", "openssl", [{"version": "1.0.2", "lessThan": "1.0.2h", "status": "affected"}],
+                                default="unaffected", assigner="openssl"),
+    # SQLite: an unreadable start, an upper bound that excludes 3.54.1: the rule does not apply; defaultStatus decides.
+    "CVE-2019-0002": cve_record("CVE-2019-0002", "SQLite", [{"version": "unspecified", "lessThan": "3.30.0", "status": "affected"}],
+                                default="unaffected"),
+    # brotli: the CNA puts 1.1.0 affected, but a Node security release names it: the Node index decides.
+    "CVE-2026-111497": cve_record("CVE-2026-111497", "brotli", [{"version": "1.1.0", "lessThan": "1.1.1", "status": "affected"}],
+                                  default="unaffected"),
+    # zstd: a rule that does not reach 1.5.7 and no defaultStatus: silent, and no repository advisory decides it.
+    "CVE-2019-0003": cve_record("CVE-2019-0003", "zstd", [{"version": "1.0.0", "lessThan": "1.3.8", "status": "affected"}]),
+    # A rejected record of a product: never an advisory.
+    "CVE-2026-90002": cve_record("CVE-2026-90002", "OpenSSL", [], state="REJECTED"),
+    # A record of an unrelated product with a name no component uses: never kept.
+    "CVE-2026-90003": cve_record("CVE-2026-90003", "something-else", [{"version": "1.0", "status": "affected"}]),
+}
+FEEDS = {
+    "ares": [{"ghsa_id": "GHSA-6wfj-rwm7-3542", "cve_id": "CVE-2026-33630", "state": "published",
+              "vulnerabilities": [{"package": {"name": "c-ares"}, "vulnerable_version_range": "> 1.32.3",
+                                   "patched_versions": "1.34.7"}]}],
+    "simdutf": [{"ghsa_id": "GHSA-2hcf-vh97-g9vq", "cve_id": None, "state": "published",
+                 "vulnerabilities": [{"package": {"name": "simdutf"}, "vulnerable_version_range": ">= 5.6.4, < 9.2.1",
+                                      "patched_versions": "9.2.1"}]}],
+    "uv": [{"ghsa_id": "GHSA-f74f-cvh7-c6q6", "cve_id": "CVE-2024-24806", "state": "published",
+            "vulnerabilities": [{"package": {"name": ""}, "vulnerable_version_range": ">= v1.24.0",
+                                 "patched_versions": "v1.48.0"}]}],
+}
+PAGES = {"openssl": b"<html>CVE-2026-90001 CVE-2016-0001 CVE-2026-90002</html>",
+         "sqlite": b"<html><td>CVE-2019-0002</td></html>"}
+NODE_INDEX = {"204": {"cve": ["CVE-2026-111497"], "vulnerable": "22.x || 24.x", "patched": "^22.23.0 || ^24.10.0"}}
+
+
+class Fixture:
+    def __init__(self, base: Path, *, records=None, feeds=None, pages=None, node=NODE_INDEX, package=None,
+                 published=None, asset_size=None, drop=(), release_tag=TAG, assets=None, asset_url=None, tag_type="commit"):
+        self.root = base / "capture"
+        files = self.root / "files"
+        files.mkdir(parents=True)
+        self.records = []
+        units = ["nodejs22", "nodejs24"]
+        components = sorted({n for u in units for n in closure.unit_inventory(u)[1]})
+        feeds = {**{n: [] for n in components if closure.COMPONENTS.get(n, {}).get("class") == "A"}, **(feeds if feeds is not None else FEEDS)}
+        package = bulk(records if records is not None else RECORDS) if package is None else package
+        bodies = {closure.feed_label(n): json.dumps(items).encode() for n, items in feeds.items()}
+        bodies.update({f"page-{n}": data for n, data in (pages if pages is not None else PAGES).items()})
+        if node is not None:
+            bodies["node-index"] = json.dumps(node).encode()
+        asset = {"name": ASSET, "browser_download_url": asset_url or "https://example.invalid/cvelist-bulk",
+                 "size": len(package) if asset_size is None else asset_size,
+                 **({} if published == "" else {"digest": f"sha256:{sha(package)}" if published is None else published})}
+        bodies["cvelist-release"] = json.dumps({"tag_name": release_tag,
+                                                "assets": [asset] if assets is None else assets(asset)}).encode()
+        bodies["cvelist-tag"] = json.dumps({"ref": f"refs/tags/{TAG}", "object": {"sha": COMMIT, "type": tag_type}}).encode()
+        for i, (label, body) in enumerate(bodies.items()):
+            if label in drop:
+                continue
+            self.add(label, body, i)
+        if "cvelist-bulk" not in drop:
+            self.add("cvelist-bulk", package, 99, meta={
+                "tag": TAG, "asset": ASSET, "asset_size": len(package) if asset_size is None else asset_size,
+                "asset_digest": f"sha256:{sha(package)}" if published is None else published})
+        (self.root / "coleta.json").write_text(json.dumps({"schema": 1, "records": self.records, "units": units}))
+
+    def add(self, label, body, i, meta=None):
+        (self.root / "files" / label).write_bytes(body)
+        self.records.append({"label": label, "kind": label.split("-")[0], "method": "GET",
+                             "url": f"https://example.invalid/{label}", "outcome": "ok", "status": 200,
+                             "started_at": f"2026-12-01T00:00:{i % 60:02d}.000000Z",
+                             "finished_at": f"2026-12-01T00:00:{i % 60:02d}.500000Z",
+                             "bytes": len(body), "sha256": sha(body), "file": f"files/{label}", "meta": meta or {}})
+
+
+class ClosureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def decide(self, **fixture):
+        capture = Fixture(self.base / f"f{len(list(self.base.iterdir()))}", **fixture).root
+        out = capture.parent / "sources"
+        closure.recortar(capture, out)
+        return capture, out, closure.decidir(closure.Sources(out))
+
+    def component(self, proposal, unit, name):
+        return next(c for c in proposal["units"][unit]["components"] if c["name"] == name)
+
+    def advisory(self, row, ident):
+        return next(a for a in row["advisories"] if a["id"] == ident)
+
+    def test_the_proposal_per_component_and_unit(self):
+        _, _, proposal = self.decide()
+        self.assertEqual((proposal["approval"], proposal["schema"]), ("none", closure.PROPOSAL_SCHEMA))
+        openssl = self.component(proposal, "nodejs22", "openssl")
+        self.assertEqual(openssl["state"], "AFFECTED")
+        self.assertEqual(self.advisory(openssl, "CVE-2026-90001")["decision"], "AFFECTED")
+        self.assertEqual(self.advisory(openssl, "CVE-2016-0001")["decision"], "UNAFFECTED")
+        self.assertEqual(self.advisory(openssl, "CVE-2026-90002")["decision"], "EXCLUDED")  # rejected record
+        self.assertEqual(self.component(proposal, "nodejs22", "sqlite")["state"], "COMPLETE")  # upper bound rule
+        self.assertEqual(self.component(proposal, "nodejs22", "acorn")["state"], "COMPLETE")  # empty set, both sources read
+        zstd = self.component(proposal, "nodejs22", "zstd")  # silent and nothing else: never "unaffected"
+        self.assertEqual((zstd["state"], self.advisory(zstd, "CVE-2019-0003")["decision"]), ("INCONCLUSIVE", "UNDECIDED"))
+        for unit in ("nodejs22", "nodejs24"):
+            self.assertEqual(self.component(proposal, unit, "v8")["state"], "INCONCLUSIVE")
+            self.assertEqual(self.component(proposal, unit, "zlib")["state"], "INCONCLUSIVE")
+            self.assertEqual(proposal["units"][unit]["result"], "REJECT")  # OpenSSL affected
+
+    def test_a_silent_cna_falls_back_to_the_advisory_range_and_its_patched_version(self):
+        _, _, proposal = self.decide()
+        ares = self.component(proposal, "nodejs22", "ares")
+        self.assertEqual(self.advisory(ares, "CVE-2026-33630")["decision"], "UNAFFECTED")  # patched 1.34.7 <= 1.34.9
+        self.assertEqual(ares["state"], "COMPLETE")
+        uv = self.component(proposal, "nodejs22", "uv")
+        self.assertEqual(self.advisory(uv, "CVE-2024-24806")["decision"], "UNAFFECTED")  # "v1.48.0" read
+        simdutf = self.component(proposal, "nodejs24", "simdutf")
+        self.assertEqual((simdutf["state"], self.advisory(simdutf, "GHSA-2hcf-vh97-g9vq")["decision"]), ("AFFECTED", "AFFECTED"))
+
+    def test_a_node_security_release_decides_never_the_label(self):
+        _, _, proposal = self.decide()
+        brotli = self.component(proposal, "nodejs22", "brotli")
+        row = self.advisory(brotli, "CVE-2026-111497")
+        self.assertEqual(row["decision"], "UNAFFECTED")
+        self.assertIn("Node advisory 204", row["basis"])
+        _, _, proposal = self.decide(node={"204": {**NODE_INDEX["204"], "patched": "^22.99.0 || ^24.99.0"}})
+        self.assertEqual(self.advisory(self.component(proposal, "nodejs22", "brotli"), "CVE-2026-111497")["decision"], "AFFECTED")
+
+    def test_an_unusable_package_makes_every_a_and_b_component_inconclusive(self):
+        cases = {
+            "another digest": {"published": "sha256:" + "0" * 64},
+            "truncated": {"asset_size": 10 ** 9},
+            "not an archive": {"package": b"not a zip"},
+            "not captured": {"drop": ("cvelist-bulk",)},
+            "another tag": {"release_tag": "cve_2026-11-30_2300Z"},
+            "no published digest": {"published": ""},
+            "a digest that is not sha256:<64 hex>": {"published": "sha256:abc"},
+            "two packages in the release": {"assets": lambda a: [a, {**a, "name": "other" + ASSET}]},
+            "downloaded from another URL": {"asset_url": "https://example.invalid/elsewhere"},
+            "a tag that is not a commit": {"tag_type": "tag"},
+        }
+        for name, fixture in cases.items():
+            with self.subTest(case=name):
+                _, _, proposal = self.decide(**fixture)
+                for unit, data in proposal["units"].items():
+                    states = {c["name"]: c["state"] for c in data["components"]}
+                    self.assertEqual(set(states.values()), {"INCONCLUSIVE"}, (unit, states))
+                    self.assertEqual(data["result"], "INDETERMINATE")
+                self.assertFalse(proposal["cvelist"]["usable"])
+
+    def test_a_missing_or_full_feed_and_a_missing_page_are_inconclusive(self):
+        full = [{"ghsa_id": f"GHSA-{i:04d}", "cve_id": None, "vulnerabilities": []} for i in range(closure.FEED_PAGE)]
+        _, _, proposal = self.decide(feeds={**FEEDS, "acorn": full}, drop=(closure.feed_label("ada"), "page-sqlite"))
+        acorn, ada, sqlite = (self.component(proposal, "nodejs22", n) for n in ("acorn", "ada", "sqlite"))
+        self.assertEqual((acorn["state"], ada["state"], sqlite["state"]), ("INCONCLUSIVE",) * 3)
+        self.assertIn("may be truncated", acorn["basis"])
+        self.assertIn("was not captured", ada["basis"])
+        _, _, proposal = self.decide(node=None)
+        self.assertIn("Node security index", self.component(proposal, "nodejs22", "acorn")["basis"])
+
+    def test_the_cut_keeps_only_the_records_of_the_products(self):
+        _, out, proposal = self.decide()
+        kept = sorted(p.name for p in (out / "cvelist").glob("CVE-*.json"))
+        self.assertEqual(kept, sorted(f"{c}.json" for c in RECORDS if c != "CVE-2026-90003"))
+        self.assertEqual(proposal["cvelist"]["scanned"], len(RECORDS))
+        index = json.loads((out / "INDEX.json").read_text())
+        self.assertEqual(index["cvelist"]["by_component"]["openssl"], ["CVE-2016-0001", "CVE-2026-90001", "CVE-2026-90002"])
+
+    def test_verificar_derives_the_cut_again(self):
+        capture, out, _ = self.decide()
+        self.assertEqual(closure.verificar(out, capture), [])
+        (out / "feeds/acorn.json").write_text("[]\n")
+        closure.d46().write_manifest(out)
+        self.assertEqual(closure.verificar(out, capture), ["feeds/acorn.json: differs"])
+        (out / "feeds/acorn.json").write_bytes((capture / "files/feed-acorn").read_bytes())
+        (out / "feeds/extra.json").write_text("[]\n")
+        closure.d46().write_manifest(out)
+        self.assertEqual(closure.verificar(out, capture), ["feeds/extra.json: not derived from the capture"])
+
+    def test_a_body_that_is_not_the_recorded_one_is_refused(self):
+        capture = Fixture(self.base / "altered").root
+        (capture / "files/feed-acorn").write_text('[{"ghsa_id": "x"}]')
+        with self.assertRaisesRegex(closure.ClosureError, "feed-acorn: body differs from coleta.json"):
+            closure.recortar(capture, self.base / "altered-out")
+
+    def test_a_product_name_alone_is_no_identity(self):
+        homonyms = {
+            # the Rust crate "openssl": its entry names no repository; the record's sfackler/rust-openssl is another
+            # product's entry (rust-openssl), so the shared owner is no link to this one: not proven
+            "CVE-2023-53159": {"cveMetadata": {"cveId": "CVE-2023-53159", "state": "PUBLISHED", "assignerShortName": "mitre"},
+                               "containers": {"cna": {"affected": [
+                                   {"vendor": "sfackler", "product": "openssl", "defaultStatus": "unaffected",
+                                    "versions": [{"version": "0.10.0", "lessThan": "0.10.48", "status": "affected"}]},
+                                   {"packageName": "rust-openssl", "collectionURL": "https://github.com/sfackler/rust-openssl",
+                                    "defaultStatus": "unaffected", "versions": [{"version": "0", "lessThan": "0.10.48", "status": "affected"}]}]}}},
+            # a distribution package of the same name: identity not proven, never decided by its versions
+            "CVE-2026-90010": cve_record("CVE-2026-90010", "Red Hat Enterprise Linux 9", [{"version": "0", "lessThan": "1:3.0.7", "status": "affected"}],
+                                         default="unaffected", vendor="Red Hat", extra={"packageName": "openssl"}),
+            # PHP's extension "openssl": another vendor without a repository: not proven
+            "CVE-2026-90011": cve_record("CVE-2026-90011", "php", [{"version": "8.0", "lessThan": "8.1", "status": "affected"}],
+                                         default="unaffected", vendor="php", extra={"packageName": "openssl"}),
+            # the upstream's repository proves the identity even with an unknown vendor spelling
+            "CVE-2026-90012": cve_record("CVE-2026-90012", "openssl", [{"version": "3.5.0", "lessThan": "3.5.10", "status": "affected"}],
+                                         default="unaffected", vendor="OpenSSL Inc", extra={"repo": "https://github.com/openssl/openssl"}),
+            # a fork that keeps the product name but names its own repository: another project
+            "CVE-2026-90014": cve_record("CVE-2026-90014", "openssl", [{"version": "0", "lessThan": "1.0", "status": "affected"}],
+                                         default="unaffected", vendor="someone", extra={"repo": "https://github.com/someone/openssl-fork"}),
+            # a legacy n/a vendor: not proven
+            "CVE-2026-90013": cve_record("CVE-2026-90013", "openssl", [{"version": "0", "lessThan": "1.0", "status": "affected"}],
+                                         default="unaffected", vendor="n/a"),
+        }
+        _, _, proposal = self.decide(records={**RECORDS, **homonyms})
+        openssl = self.component(proposal, "nodejs22", "openssl")
+        rows = {a["id"]: (a["decision"], a.get("identity")) for a in openssl["advisories"]}
+        self.assertEqual(rows["CVE-2023-53159"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90010"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90011"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90012"], ("AFFECTED", "UPSTREAM"))
+        self.assertEqual(rows["CVE-2026-90013"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90014"], ("EXCLUDED", "OTHER"))
+        self.assertEqual(rows["CVE-2026-90001"], ("AFFECTED", "UPSTREAM"))
+        self.assertIn("vendor sfackler", self.advisory(openssl, "CVE-2023-53159")["basis"])
+        self.assertIn("someone/openssl-fork", self.advisory(openssl, "CVE-2026-90014")["basis"])
+        # a record the vendor page names is the component's even when its CNA entry is of another project
+        _, _, proposal = self.decide(records={**RECORDS, **homonyms},
+                                     pages={**PAGES, "openssl": PAGES["openssl"] + b" CVE-2026-90014"})
+        row = self.advisory(self.component(proposal, "nodejs22", "openssl"), "CVE-2026-90014")
+        self.assertEqual(row["decision"], "UNDECIDED")
+
+    def test_only_the_entries_that_name_the_product_speak_for_it(self):
+        def record(cve, *entries):
+            return {"cveMetadata": {"cveId": cve, "state": "PUBLISHED", "assignerShortName": "mitre"},
+                    "containers": {"cna": {"affected": list(entries)}}}
+        brotli = {"product": "brotli", "defaultStatus": "unaffected",
+                  "versions": [{"version": "1.0.0", "lessThan": "1.2.0", "status": "affected"}]}
+        cases = {
+            # Codex C's case: a legacy n/a entry for brotli and an OpenSSL entry with OpenSSL's repository: the
+            # second explains its own provenance, not brotli's
+            "an entry of another product": (record("CVE-2026-90020", {**brotli, "vendor": "n/a"},
+                                                   {"vendor": "OpenSSL", "product": "openssl", "repo": "https://github.com/openssl/openssl",
+                                                    "versions": [{"version": "3.0.0", "lessThan": "3.0.1", "status": "affected"}]}),
+                                            ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
+            # the brotli entry's vendor owns the repository another product's entry names: the same owner of two
+            # products is no link from this entry to that repository (Codex C, 7355000014): not proven
+            "the vendor owns the other repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone"},
+                                                            {"packageName": "brotli-rs", "collectionURL": "https://github.com/someone/brotli-rs"}),
+                                                     ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
+            # a homonym proven by its own entry, which names its own repository: another project
+            "a homonym with its own repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone", "repo": "https://github.com/someone/brotli-fork"}),
+                                                  ("EXCLUDED", "OTHER"), "COMPLETE"),
+            # a repository of another owner says nothing of this entry
+            "another owner's repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone"},
+                                                  {"packageName": "x", "collectionURL": "https://github.com/other/x"}),
+                                           ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
+            # one entry of the product is another project's, a second one is not proven: not proven
+            "one product entry proven other, one not": (record("CVE-2026-90020", {**brotli, "vendor": "n/a"},
+                                                               {**brotli, "vendor": "someone", "repo": "https://github.com/someone/brotli-fork"}),
+                                                        ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
+        }
+        for case, (doc, decision, state) in cases.items():
+            with self.subTest(case=case):
+                _, _, proposal = self.decide(records={**RECORDS, "CVE-2026-90020": doc})
+                row = self.component(proposal, "nodejs22", "brotli")
+                advisory = self.advisory(row, "CVE-2026-90020")
+                self.assertEqual((advisory["decision"], advisory.get("identity")), decision)
+                self.assertEqual(row["state"], state)
+
+    def test_a_second_product_of_the_same_owner_never_proves_the_first_is_another_project(self):
+        """Codex C, 7355000014: the same CNA record before and after an entry of another product (Undici, with its
+        repository nodejs/undici) of the vendor that the brotli entry names without a repository. The brotli entry is
+        not proven another project's by it: UNDECIDED / INCONCLUSIVE before and after, with the brotli entry's bytes
+        the same."""
+        brotli = {"vendor": "nodejs", "product": "brotli", "defaultStatus": "unaffected",
+                  "versions": [{"version": "1.0.0", "lessThan": "1.2.0", "status": "affected"}]}
+        undici = {"vendor": "nodejs", "product": "undici", "repo": "https://github.com/nodejs/undici",
+                  "versions": [{"version": "6.0.0", "lessThan": "6.0.1", "status": "affected"}]}
+
+        def record(*entries):
+            return {"cveMetadata": {"cveId": "CVE-2026-90021", "state": "PUBLISHED", "assignerShortName": "mitre"},
+                    "containers": {"cna": {"affected": [dict(e) for e in entries]}}}
+
+        seen = []
+        for case, doc in (("brotli alone", record(brotli)), ("brotli and undici", record(brotli, undici))):
+            with self.subTest(case=case):
+                _, _, proposal = self.decide(records={**RECORDS, "CVE-2026-90021": doc})
+                row = self.component(proposal, "nodejs22", "brotli")
+                advisory = self.advisory(row, "CVE-2026-90021")
+                self.assertEqual((advisory["decision"], advisory.get("identity"), row["state"]), ("UNDECIDED", "UNPROVEN", "INCONCLUSIVE"))
+                self.assertNotIn("nodejs/undici", advisory["basis"])
+                seen.append(json.dumps(doc["containers"]["cna"]["affected"][0], sort_keys=True))
+        self.assertEqual(seen[0], seen[1])
+
+    def test_the_authenticated_copy_of_a_feed_is_bounded_and_never_follows_a_refusal_for_size(self):
+        write = "import sys; sys.stdout.buffer.write(b'a' * {})"
+        self.assertEqual(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", write.format(10)]), b"a" * 10)
+        self.assertIsNone(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", write.format(11)]))
+        self.assertIsNone(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", "raise SystemExit(1)"]))
+
+        class Collector:
+            def __init__(self, outcome):
+                self.outcome, self.declared = outcome, []
+
+            def get(self, label, kind, url, meta=None):
+                return {"label": label, "outcome": self.outcome}, None
+
+            def add_declared(self, label, *args):
+                self.declared.append(label)
+
+        class Fetch:
+            @staticmethod
+            def utc_now():
+                return None
+
+            @staticmethod
+            def iso(_):
+                return "2026-12-01T00:00:00Z"
+
+        calls = []
+        for outcome, copies in (("too_large", []), ("http_403", ["feed-acorn-gh"])):
+            with self.subTest(outcome=outcome):
+                collector = Collector(outcome)
+                closure._capture_feed(collector, Fetch, self.base, "acorn", "acornjs/acorn",
+                                      lambda repo: calls.append(repo) or b"[]")
+                self.assertEqual(collector.declared, copies)
+        self.assertEqual(calls, ["acornjs/acorn"])  # never called after a body refused for its size
+
+    def test_the_inner_archive_and_each_record_are_bounded(self):
+        for name in ("CVELIST_INNER_MAX_BYTES", "CVELIST_RECORD_MAX_BYTES"):
+            with self.subTest(ceiling=name):
+                saved = getattr(closure, name)
+                setattr(closure, name, 64)
+                try:
+                    _, _, proposal = self.decide()
+                finally:
+                    setattr(closure, name, saved)
+                self.assertFalse(proposal["cvelist"]["usable"])
+                self.assertIn("passes 64 bytes", proposal["cvelist"]["reason"])
+
+    def test_rules_and_ranges(self):
+        state = closure.cna_state
+        record = cve_record("CVE-1", "zstd", [{"version": "1.4.1", "lessThan": "unspecified", "status": "affected"}])
+        self.assertEqual(state(record, ("zstd",), "1.5.7")[2], "ambiguous")  # no orderable bound: never decided
+        record = cve_record("CVE-1", "zstd", [{"version": "stable", "lessThan": "1.0.7", "status": "affected"}])
+        self.assertEqual(state(record, ("zstd",), "1.1.0")[2], "silent")  # excluded by the bound; no defaultStatus
+        self.assertEqual(closure._patched("9.2.1", (6, 4, 2)), False)
+        self.assertEqual(closure._patched("1.34.7", (1, 34, 9)), True)
+        self.assertIsNone(closure._patched("2.0.0", (3, 1, 0)))  # another line, older: never guessed
+
+    def test_the_cli_prints_one_line(self):
+        _, out, _ = self.decide()
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(closure.main(["decidir", str(out)]), 0)
+        self.assertRegex(buffer.getvalue(), r"\ARESULT nodejs22=REJECT\(.*\) nodejs24=REJECT\(.*\) approval=none\n\Z")
+
+
+if __name__ == "__main__":
+    unittest.main()
