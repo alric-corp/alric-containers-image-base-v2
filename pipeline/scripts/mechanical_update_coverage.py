@@ -217,7 +217,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs,
 
     files = {f'pipeline/release/{unit}/coverage/assessment.json': read_plain(gate / 'assessment.proposto.json')}
     closures = sorted((gate / 'd41-closure').glob('*.json'))
-    if False:
+    if not closures or len(closures) > MAX_CLOSURES:
         raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos (1 a {MAX_CLOSURES})')
     for path in closures:
         files[f'pipeline/release/{unit}/coverage/d41-closure/{path.name}'] = read_plain(path)
