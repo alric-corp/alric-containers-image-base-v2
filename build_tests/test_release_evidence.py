@@ -76,6 +76,8 @@ URLS = {
     "tarball-amd64": ("tarball", RELEASE_URL + TARBALL["amd64"]),
     "tarball-arm64": ("tarball", RELEASE_URL + TARBALL["arm64"]),
 }
+SOURCE_NAME = f"node-v{VERSION}.tar.xz"
+SOURCE_URL = RELEASE_URL + SOURCE_NAME  # the source label: written here by hand, never read from the producer
 ARM64_HOP = RELEASE_URL + "mirror/" + TARBALL["arm64"]  # a hop inside the release path, on the allowed host
 # The arm64 tarball of every fixture capture is redirected to ARM64_HOP and back to its canonical URL: the only kind
 # of redirect the generator's acquisition rule admits (every hop authorized, the canonical URL last).
@@ -216,9 +218,10 @@ def make_tarball(arch: str, node: bytes | None = None, *, members: list[tuple[st
     return buf.getvalue()
 
 
-def make_manifest(tarballs: dict[str, bytes]) -> bytes:
-    """SHASUMS256.txt: the two tarballs plus a line the producer does not use, sorted by name like the real one."""
-    entries = {f"node-v{VERSION}.tar.xz": sha(b"fixture source tarball\n")}
+def make_manifest(tarballs: dict[str, bytes], source: bytes | None = None) -> bytes:
+    """SHASUMS256.txt: the two tarballs plus the source tarball line (used only with the source label), sorted by
+    name like the real one."""
+    entries = {f"node-v{VERSION}.tar.xz": sha(b"fixture source tarball\n" if source is None else source)}
     entries.update({TARBALL[arch]: sha(data) for arch, data in tarballs.items()})
     return "".join(f"{digest}  {name}\n" for name, digest in sorted(entries.items())).encode()
 
@@ -231,6 +234,42 @@ def make_index(*entries: dict) -> bytes:
 
 
 TARBALLS = {arch: make_tarball(arch) for arch in PLATFORM}
+
+SRC = f"node-v{VERSION}"
+# (path, kind, data, mode): a small deps/ with a regular file, an executable, a directory and a link in zlib, a second
+# component, a file directly under deps/ and a file outside deps/ (which no digest reads).
+SOURCE_MEMBERS = [
+    (SRC, "dir", b"", 0o755), (f"{SRC}/deps", "dir", b"", 0o755), (f"{SRC}/deps/zlib", "dir", b"", 0o755),
+    (f"{SRC}/deps/zlib/zlib.h", "file", b'#define ZLIB_VERSION "1.3.2"\n', 0o644),
+    (f"{SRC}/deps/zlib/configure", "file", b"#!/bin/sh\n", 0o755),
+    (f"{SRC}/deps/zlib/contrib", "dir", b"", 0o755),
+    (f"{SRC}/deps/zlib/contrib/link.h", "symlink", b"../zlib.h", 0o777),
+    (f"{SRC}/deps/uv", "dir", b"", 0o755), (f"{SRC}/deps/uv/include", "dir", b"", 0o755),
+    (f"{SRC}/deps/uv/include/uv.h", "file", b"#define UV_VERSION_MINOR 52\n", 0o644),
+    (f"{SRC}/deps/README.md", "file", b"# deps\n", 0o644),
+    (f"{SRC}/src", "dir", b"", 0o755), (f"{SRC}/src/node.cc", "file", b"int main() {}\n", 0o644),
+]
+
+
+def make_source(members=None) -> bytes:
+    """A .tar.xz source tarball of (path, kind, data, mode) members; kind file, dir, symlink, hardlink or fifo."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as archive:
+        for name, kind, data, mode in (SOURCE_MEMBERS if members is None else members):
+            info = tarfile.TarInfo(name)
+            info.mtime, info.uid, info.gid, info.uname, info.gname, info.mode = 1_700_000_000, 0, 0, "", "", mode
+            if kind == "file":
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+                continue
+            info.type = {"dir": tarfile.DIRTYPE, "symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE,
+                         "fifo": tarfile.FIFOTYPE}[kind]
+            info.linkname = data.decode() if kind in ("symlink", "hardlink") else ""
+            archive.addfile(info)
+    return buf.getvalue()
+
+
+SOURCE = make_source()
 INDEX = make_index(INDEX_ENTRY)
 
 
@@ -244,7 +283,8 @@ def write_capture(root: Path, bodies: dict[str, bytes], *, commit: str, unit: st
     files = root / "files"
     files.mkdir(parents=True)
     records = []
-    for position, (label, (kind, url)) in enumerate(URLS.items()):
+    labels = {**URLS, **({"source": ("source", SOURCE_URL)} if "source" in bodies else {})}
+    for position, (label, (kind, url)) in enumerate(labels.items()):
         body = bodies[label]
         (files / label).write_bytes(body)
         hops = ARM64_HOPS if label == "tarball-arm64" else []
@@ -1449,6 +1489,175 @@ class SignedProducerTests(ProducerCase):
         self.assertEqual([item["observed_urls"] for item in json.loads((out / "acquisitions.json").read_bytes())],
                          [[URLS[label][1]] for label in ("manifest", "signature", "tarball-amd64", "tarball-arm64")])
         self.assertEqual(self.verificar(acquired, out), (0, "RESULT PASS reproduced"))
+
+
+# --- the source label: deps/<component> digests for the D41 inventory (#217, slice (b)) ---------------------------
+
+def tree_digest(lines: list[str]) -> str:
+    """The digest the producer documents (format deps-tree-v2), computed here from JSON lines written by hand."""
+    return sha(("deps-tree-v2\n" + "".join(line + "\n" for line in lines)).encode())
+
+
+EXPECTED_DEPS = {
+    "uv": tree_digest(['["dir","-","-","include"]', f'["file","-","{sha(b"#define UV_VERSION_MINOR 52" + bytes([10]))}","include/uv.h"]']),
+    "zlib": tree_digest([f'["file","x","{sha(b"#!/bin/sh" + bytes([10]))}","configure"]', '["dir","-","-","contrib"]',
+                         '["symlink","-","../zlib.h","contrib/link.h"]',
+                         f'["file","-","{sha(b"#define ZLIB_VERSION " + bytes([34]) + b"1.3.2" + bytes([34, 10]))}","zlib.h"]']),
+}
+EXPECTED_DEPS_FILES = {"README.md": sha(b"# deps" + bytes([10]))}
+
+
+class SourceInventoryTests(ProducerCase):
+    """Offline: the policy of the source label and the digest of each deps/<component> of a source tarball."""
+
+    def test_the_source_url_comes_from_the_registry_and_a_fixed_name(self) -> None:
+        with_source = rel.ReleasePolicy(self.trust, VERSION, source=True)
+        self.assertEqual(with_source.labels(), {**URLS, "source": ("source", SOURCE_URL)})
+        self.assertEqual(with_source.source, {"name": SOURCE_NAME, "url": SOURCE_URL})
+        self.assertEqual(rel.ReleasePolicy(self.trust, VERSION).labels(), URLS)  # without the label: as before
+        self.assertIsNone(rel.ReleasePolicy(self.trust, VERSION).source)
+
+    def test_deps_digests_cover_paths_types_execute_bits_contents_and_link_targets(self) -> None:
+        self.assertEqual(rel.deps_digests(SOURCE, SRC), (EXPECTED_DEPS, EXPECTED_DEPS_FILES))
+
+    def test_a_link_target_or_a_path_never_moves_the_boundary_of_a_field(self) -> None:
+        def tree(*members):
+            return rel.deps_digests(make_source([(SRC, "dir", b"", 0o755), (f"{SRC}/deps", "dir", b"", 0o755),
+                                                 (f"{SRC}/deps/c", "dir", b"", 0o755), *members]), SRC)[0]["c"]
+        x = sha(b"x")
+        # Claude A's pair (#326 P3-1): one link whose target holds a line break and a forged second line, against a
+        # link and a file whose name holds a space. In the space-separated lines of before, both gave one digest.
+        forged = tree((f"{SRC}/deps/c/r", "symlink", f"x p\nfile - {x} q".encode(), 0o777))
+        honest = tree((f"{SRC}/deps/c/p", "symlink", b"x", 0o777), (f"{SRC}/deps/c/q r", "file", b"x", 0o644))
+        self.assertNotEqual(forged, honest)
+        # a space in a link target against a space in a path: "symlink - a b c" was both
+        self.assertNotEqual(tree((f"{SRC}/deps/c/c", "symlink", b"a b", 0o777)),
+                            tree((f"{SRC}/deps/c/b c", "symlink", b"a", 0o777)))
+        self.assertEqual(rel.DEPS_TREE_FORMAT, "deps-tree-v2")
+
+    def test_each_change_moves_only_the_digest_of_its_component(self) -> None:
+        def changed(path: str, kind: str, data: bytes, mode: int) -> dict[str, str]:
+            members = [m for m in SOURCE_MEMBERS if m[0] != path] + [(path, kind, data, mode)]
+            return rel.deps_digests(make_source(members), SRC)[0]
+        cases = {
+            "content": (f"{SRC}/deps/zlib/zlib.h", "file", b'#define ZLIB_VERSION "1.3.1"\n', 0o644),
+            "execute bit": (f"{SRC}/deps/zlib/zlib.h", "file", b'#define ZLIB_VERSION "1.3.2"\n', 0o755),
+            "link target": (f"{SRC}/deps/zlib/contrib/link.h", "symlink", b"../configure", 0o777),
+            "file added": (f"{SRC}/deps/zlib/new.c", "file", b"", 0o644),
+            "link turned file": (f"{SRC}/deps/zlib/contrib/link.h", "file", b'#define ZLIB_VERSION "1.3.2"\n', 0o644),
+        }
+        for name, member in cases.items():
+            with self.subTest(change=name):
+                digests = changed(*member)
+                self.assertNotEqual(digests["zlib"], EXPECTED_DEPS["zlib"])
+                self.assertEqual(digests["uv"], EXPECTED_DEPS["uv"])
+        outside = changed(f"{SRC}/src/node.cc", "file", b"int main() { return 1; }\n", 0o644)
+        self.assertEqual(outside, EXPECTED_DEPS)  # nothing outside deps/ is read
+        reordered = rel.deps_digests(make_source(list(reversed(SOURCE_MEMBERS))), SRC)
+        self.assertEqual(reordered, (EXPECTED_DEPS, EXPECTED_DEPS_FILES))  # the archive order does not matter
+
+    def test_an_unsafe_or_unexpected_tarball_is_refused(self) -> None:
+        cases = {
+            "outside the prefix": [*SOURCE_MEMBERS, ("other/deps/x/y.c", "file", b"", 0o644)],
+            "a parent component": [*SOURCE_MEMBERS, (f"{SRC}/deps/zlib/../../escape.c", "file", b"", 0o644)],
+            "an absolute path": [*SOURCE_MEMBERS, ("/etc/passwd", "file", b"", 0o644)],
+            "a member twice": [*SOURCE_MEMBERS, (f"{SRC}/deps/uv/include/uv.h", "file", b"again\n", 0o644)],
+            "a FIFO in deps": [*SOURCE_MEMBERS, (f"{SRC}/deps/zlib/pipe", "fifo", b"", 0o644)],
+            "a FIFO outside deps": [*SOURCE_MEMBERS, (f"{SRC}/src/pipe", "fifo", b"", 0o644)],
+            "no deps tree": [m for m in SOURCE_MEMBERS if "/deps" not in m[0]],
+            "a component name that is not plain": [*SOURCE_MEMBERS, (f"{SRC}/deps/bad name/x.c", "file", b"", 0o644)],
+        }
+        for name, members in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(rel.ProducerError) as caught:
+                    rel.deps_digests(make_source(members), SRC)
+                self.assertEqual(caught.exception.code, "source")
+        with self.assertRaises(rel.ProducerError):
+            rel.deps_digests(b"not an xz archive", SRC)
+
+    def test_a_capture_with_the_source_holds_exactly_its_url(self) -> None:
+        capture = self.capture({"source": SOURCE})
+        policy = rel.ReleasePolicy(self.trust, VERSION, source=True)
+        self.assertEqual(rel.Capture(capture, policy).bodies["source"], SOURCE)
+        with self.assertRaisesRegex(rel.ProducerError, "labels .* are not exactly"):
+            rel.Capture(capture, self.policy)  # a source record the policy does not name
+        moved = self.capture({"source": SOURCE}, edit=lambda d: capture_record(d, "source").update(
+            url=RELEASE_URL + "node-v24.99.0.tar.xz"))
+        with self.assertRaisesRegex(rel.ProducerError, "source requested"):
+            rel.Capture(moved, policy)
+        self.assertEqual(rel._capture_release(capture), (VERSION, True))
+        self.assertEqual(rel._capture_release(self.capture()), (VERSION, False))
+
+
+@requires_gnupg
+class SignedSourceTests(ProducerCase):
+    """montar and verificar with the source label, over a manifest signed by a throwaway pinned test key."""
+
+    @classmethod
+    def prepare(cls) -> None:
+        cls.keys = GnuPGKeys(cls.base)
+        cls.signer, cls.signer_asc = cls.keys.generate("Release Evidence Source Signer <source@example.invalid>")
+        cls.trust_files = with_keys(cls.files, [(cls.signer, cls.signer_asc)])
+        manifest = make_manifest(TARBALLS, SOURCE)
+        cls.bodies = {"index": INDEX, "manifest": manifest, "signature": cls.keys.sign(cls.signer, manifest),
+                      "tarball-amd64": TARBALLS["amd64"], "tarball-arm64": TARBALLS["arm64"], "source": SOURCE}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.keys.close()
+        super().tearDownClass()
+
+    def without_source(self) -> Path:
+        return write_capture(self.fresh("capture"), {k: v for k, v in self.bodies.items() if k != "source"},
+                             commit=self.commit)
+
+    def test_montar_writes_source_json_next_to_the_release_material(self) -> None:
+        capture, out = self.capture(), self.fresh("out")
+        code, line = self.montar(capture, out)
+        self.assertEqual(code, 0, line)
+        self.assertEqual(set(tree_bytes(out)), OUTPUT | {"source.json"})
+        self.assertEqual(json.loads((out / "source.json").read_bytes()), {
+            "name": SOURCE_NAME, "url": SOURCE_URL, "sha256": sha(SOURCE), "prefix": SRC,
+            "deps": EXPECTED_DEPS, "deps_files": EXPECTED_DEPS_FILES, "deps_format": "deps-tree-v2"})
+        production = json.loads((out / "PRODUCAO.json").read_bytes())
+        self.assertEqual(production["source"], {"name": SOURCE_NAME, "url": SOURCE_URL, "sha256": sha(SOURCE)})
+        # The release material is the same with and without the label: only source.json and its PRODUCAO entry differ.
+        plain = self.fresh("plain")
+        self.assertEqual(self.montar(self.without_source(), plain)[0], 0)
+        self.assertEqual(set(tree_bytes(plain)), OUTPUT)
+        for rel_path in OUTPUT - {"PRODUCAO.json"}:
+            self.assertEqual((out / rel_path).read_bytes(), (plain / rel_path).read_bytes(), rel_path)
+        plain_production = json.loads((plain / "PRODUCAO.json").read_bytes())
+        self.assertNotIn("source", plain_production)
+        self.assertEqual({k: v for k, v in production.items() if k not in ("source", "capture")},
+                         {k: v for k, v in plain_production.items() if k != "capture"})
+
+    def test_a_source_that_differs_from_the_signed_manifest_is_refused(self) -> None:
+        other = make_source([*SOURCE_MEMBERS, (f"{SRC}/deps/zlib/extra.c", "file", b"", 0o644)])
+        code, line = self.montar(self.capture({"source": other}))
+        self.assertEqual(code, 1)
+        self.assertEqual(line, f"RESULT FAIL source: {SOURCE_NAME} is {sha(other)}, the signed manifest says {sha(SOURCE)}")
+
+    def test_verificar_reproduces_source_json_and_finds_a_change(self) -> None:
+        capture, out = self.capture(), self.fresh("out")
+        self.assertEqual(self.montar(capture, out)[0], 0)
+        self.assertEqual(self.verificar(capture, out), (0, "RESULT PASS reproduced"))
+        doc = json.loads((out / "source.json").read_bytes())
+        doc["deps"]["zlib"] = EXPECTED_DEPS["uv"]
+        (out / "source.json").write_bytes(rel.dump(doc))
+        self.assertEqual(self.verificar(capture, out), (1, "RESULT FAIL differs: source.json: differs"))
+
+    def test_adquirir_with_the_source_label_then_montar(self) -> None:
+        served = {url: self.bodies[label] for label, (_, url) in URLS.items()} | {SOURCE_URL: SOURCE}
+        requests, patch = self.fake_network(served)
+        acquired = self.fresh("acquired")
+        with patch:
+            result = self.run_main("adquirir", acquired, "--version", VERSION, "--source", *self.trust_args())
+        self.assertEqual(result, (0, f"RESULT PASS captured into {acquired}"))
+        self.assertEqual([url for url, _, _ in requests], [url for _, url in URLS.values()] + [SOURCE_URL])
+        out = self.fresh("out")
+        self.assertEqual(self.montar(acquired, out)[0], 0)
+        self.assertEqual(json.loads((out / "source.json").read_bytes())["deps"], EXPECTED_DEPS)
 
 
 if __name__ == "__main__":

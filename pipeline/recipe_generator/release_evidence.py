@@ -9,11 +9,12 @@ captured material, which is data.
 
 Modes (each prints one RESULT line: PASS or FAIL <code>: <reason>):
 
-  adquirir OUT --unit U --version X --trust-commit SHA [--trust-git-dir DIR]
+  adquirir OUT --unit U --version X --trust-commit SHA [--trust-git-dir DIR] [--source]
       The only mode that uses the network. GETs, with the collector of #215 (tools/wolfi_monitor/fetch.Collector:
       https only, every redirect checked, start and end instant and the SHA-256 of each body in coleta.json),
       the release index, the signed manifest, its detached signature and the tarball of each required
-      architecture. Hosts are widened, for this process only, to the family's allowed hosts (nodejs.org).
+      architecture; with --source, also the signed source tarball node-v<version>.tar.xz (label "source"), for the
+      D41 inventory. Hosts are widened, for this process only, to the family's allowed hosts (nodejs.org).
   montar CAPTURE OUT --unit U --trust-commit SHA [--trust-git-dir DIR]
       Offline. Checks the capture (every body against its SHA-256, the requested URLs exactly the ones of the
       policy, every observed path by the generator's own rule, renderer.check_observed_path), discovers the signer among the pinned keys with the trusted
@@ -26,7 +27,11 @@ Modes (each prints one RESULT line: PASS or FAIL <code>: <reason>):
         acquisitions.json               one record per artifact URL, for the generator's --acquisitions;
         subjects.json                   architecture, ELF machine and SHA-256 of each bin/node;
         PRODUCAO.json                   what was produced from what: the capture, the index entry, the digests.
-      Every file is deterministic for one capture and one trust commit.
+        source.json                     only when the capture holds the source tarball: its SHA-256 (checked against
+                                        the signed manifest) and the digest of each deps/<component> tree, read
+                                        from the tarball's members, nothing extracted, no link followed.
+      Every file is deterministic for one capture and one trust commit. A capture without the source tarball
+      produces exactly the files above it, byte for byte as before the source label existed.
   verificar CAPTURE PRODUCED --unit U --trust-commit SHA [--trust-git-dir DIR] [--escopo tudo|release] [--json]
       Offline. Runs montar again in memory and compares every file, byte for byte. With --escopo release,
       PRODUCED is the root of a candidate checkout, read as data: only <release_dir>/v<version>/ of the trusted
@@ -36,8 +41,9 @@ Modes (each prints one RESULT line: PASS or FAIL <code>: <reason>):
 The version, from --version or from the capture, is checked in every mode, before any URL is built, by the
 generator's own rule (renderer.check_release_version): canonical x.y.z of the unit's major line.
 
-What it does not do: it measures no inventory (process.versions needs the binary to run; node_gate measures it
-on the built image), decides no D41/D46 (d46_non_regression.py), opens no PR and moves no release.
+What it does not do: it measures no inventory (process.versions needs the binary to run: node_gate.py medir runs
+the official bin/node and node_gate.py inventario compares it with the approved assessment), decides no D41/D46
+(d46_non_regression.py), opens no PR and moves no release.
 """
 from __future__ import annotations
 
@@ -75,6 +81,10 @@ MAX_TARBALL_BYTES = 64 * 1024 * 1024  # the collector's own limit
 _SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _MANIFEST_LINE_RE = re.compile(r"\A([0-9a-f]{64})  (\S+)\Z")
 OUTPUT_FILES = ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig")
+SOURCE_FILENAME_TEMPLATE = "node-v{version}.tar.xz"  # the signed source tarball, under package_url_template
+MAX_SOURCE_UNPACKED = 3 * 1024 * 1024 * 1024  # bytes of all members together: an archive past it is refused
+MAX_SOURCE_MEMBERS = 400_000
+DEPS_TREE_FORMAT = "deps-tree-v2"  # one JSON array per member: [kind, mode, digest or link target, path]
 
 
 # Reasons a redirect target is refused for, matched on the generator's hop message with the URL taken out. Only the
@@ -122,7 +132,7 @@ def dump(doc) -> bytes:
 class ReleasePolicy:
     """The URLs and names of one release, from the trust commit's registry; never from the capture."""
 
-    def __init__(self, trust: TrustPolicy, version: str) -> None:
+    def __init__(self, trust: TrustPolicy, version: str, source: bool = False) -> None:
         family = trust.origins["families"][trust.family]
         unit = family["units"][trust.unit]
         try:  # the generator's own rule, before any URL: canonical x.y.z of this unit's major line
@@ -150,12 +160,21 @@ class ReleasePolicy:
             }
         if set(self.tarballs) != set(ELF_MACHINE):
             raise ProducerError("policy", f"architectures {sorted(self.tarballs)} have no ELF rule here")
+        self.source: dict[str, str] | None = None
+        if source:  # the release directory of the registry, the file name fixed here
+            base = family["package_url_template"].format(version=version)
+            if not base.endswith("/"):
+                raise ProducerError("policy", "package_url_template does not name a release directory")
+            name = SOURCE_FILENAME_TEMPLATE.format(version=version)
+            self.source = {"name": name, "url": base + name}
 
     def labels(self) -> dict[str, tuple[str, str]]:
         """label -> (kind, url) of every body montar needs."""
         out = {"index": ("index", self.index_url), "manifest": ("manifest", self.manifest_url),
                "signature": ("signature", self.signature_url)}
         out.update({f"tarball-{arch}": ("tarball", t["url"]) for arch, t in self.tarballs.items()})
+        if self.source is not None:
+            out["source"] = ("source", self.source["url"])
         return out
 
     def hop_prefix(self, label: str) -> str:
@@ -379,6 +398,72 @@ def extract_binary(tarball: bytes, member: str) -> bytes:
         raise ProducerError("binary", f"the tarball cannot be read: {exc}") from exc
 
 
+def deps_digests(tarball: bytes, prefix: str) -> tuple[dict[str, str], dict[str, str]]:
+    """The digest of each deps/<component> tree of a signed source tarball, read from its members (nothing is
+    extracted, no link is followed), and the SHA-256 of the files directly under deps/.
+
+    The digest of a tree (format DEPS_TREE_FORMAT) is the SHA-256 of the line "deps-tree-v2" followed by one line
+    per member below deps/<component>/, sorted by that relative path. Each line is a JSON array with escaped,
+    delimited fields (no field can end another, whatever spaces or line breaks a path or a link target holds):
+    ["file", "x"|"-", <sha256>, <path>], ["dir", "-", "-", <path>], ["symlink", "-", <target>, <path>],
+    ["hardlink", "-", <target>, <path>] (x: any execute bit). Every member of the tarball must lie under <prefix>/,
+    once, with a plain path, and be a regular file, a directory or a link: any other type (device, FIFO) is refused
+    wherever it is. Two tarballs give the same digest exactly when the trees hold the same paths, types, execute
+    bits, contents and link targets."""
+    base = f"{prefix}/deps/"
+    trees: dict[str, list[tuple[str, str]]] = {}
+    files: dict[str, str] = {}
+    seen: set[str] = set()
+    total = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball), mode="r|xz") as archive:
+            for member in archive:
+                name = member.name.removeprefix("./").rstrip("/")
+                parts = name.split("/")
+                if (not name or name.startswith("/") or any(p in ("", ".", "..") for p in parts)
+                        or "\n" in name or (name != prefix and not name.startswith(prefix + "/"))):
+                    raise ProducerError("source", f"member {member.name[:120]!r} is not a plain path under {prefix}/")
+                if name in seen:
+                    raise ProducerError("source", f"member {name[:120]!r} appears twice")
+                seen.add(name)
+                total += max(member.size, 0)
+                if len(seen) > MAX_SOURCE_MEMBERS or total > MAX_SOURCE_UNPACKED:
+                    raise ProducerError("source", "the source tarball exceeds the producer's limits")
+                if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                    raise ProducerError("source", f"member {name[:120]!r} is a special file")
+                if not name.startswith(base):
+                    continue
+                component, _, inner = name[len(base):].partition("/")
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", component):
+                    raise ProducerError("source", f"deps/{component[:64]!r} is not a plain component name")
+                if not inner:  # deps/<component> itself, or a file directly under deps/
+                    if member.isreg():
+                        handle = archive.extractfile(member)
+                        files[component] = hashlib.sha256(handle.read() if handle else b"").hexdigest()
+                    elif not member.isdir():
+                        raise ProducerError("source", f"deps/{component} is neither a directory nor a regular file")
+                    continue
+                if member.isreg():
+                    handle = archive.extractfile(member)
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest() if handle else sha256(b"")
+                    fields = ["file", "x" if member.mode & 0o111 else "-", digest, inner]
+                elif member.isdir():
+                    fields = ["dir", "-", "-", inner]
+                elif member.issym():
+                    fields = ["symlink", "-", member.linkname, inner]
+                else:
+                    fields = ["hardlink", "-", member.linkname, inner]
+                trees.setdefault(component, []).append(
+                    (inner, json.dumps(fields, ensure_ascii=True, separators=(",", ":"))))
+    except (tarfile.TarError, lzma.LZMAError, EOFError) as exc:
+        raise ProducerError("source", f"the source tarball cannot be read: {exc}") from exc
+    if not trees:
+        raise ProducerError("source", f"the source tarball has no {base} tree")
+    digests = {component: sha256((DEPS_TREE_FORMAT + "\n" + "".join(line + "\n" for _, line in sorted(lines))).encode())
+               for component, lines in sorted(trees.items())}
+    return digests, dict(sorted(files.items()))
+
+
 def elf_machine(binary: bytes) -> int:
     if len(binary) < 64 or binary[:4] != b"\x7fELF" or binary[4] != 2 or binary[5] != 1:
         raise ProducerError("binary", "bin/node is not a 64-bit little-endian ELF")
@@ -417,6 +502,18 @@ def montar(capture_dir: Path, out: Path, policy: ReleasePolicy) -> dict[str, byt
         subjects.append({"architecture": arch, "elf_machine": machine, "node_sha256": binaries[arch],
                          "version": version})
 
+    # 2b. With the source label: the signed source tarball and the digest of each deps/<component> (D41 inventory).
+    source = None
+    if policy.source is not None:
+        name, body = policy.source["name"], capture.bodies["source"]
+        if name not in signed:
+            raise ProducerError("source", f"{name} is not in the signed manifest")
+        if sha256(body) != signed[name]:
+            raise ProducerError("source", f"{name} is {sha256(body)}, the signed manifest says {signed[name]}")
+        deps, deps_files = deps_digests(body, f"node-v{version}")
+        source = {"name": name, "url": policy.source["url"], "sha256": signed[name], "prefix": f"node-v{version}",
+                  "deps": deps, "deps_files": deps_files, "deps_format": DEPS_TREE_FORMAT}
+
     # 3. PINS in the generator's own bytes, then the whole chain again in the verifier's pinned mode.
     pins_text = format_pins_text(
         version=version, signer=discovered.signer, x64_tarball_sha256=tarballs["amd64"],
@@ -453,6 +550,8 @@ def montar(capture_dir: Path, out: Path, policy: ReleasePolicy) -> dict[str, byt
                             "sha256": tarballs[arch]} for arch in sorted(tarballs)},
         "binaries": {arch: binaries[arch] for arch in sorted(binaries)},
     }
+    if source is not None:
+        production["source"] = {"name": source["name"], "url": source["url"], "sha256": source["sha256"]}
     files = {
         f"v{version}/PINS": pins_text.encode("utf-8"),
         f"v{version}/SHASUMS256.txt": manifest,
@@ -461,6 +560,8 @@ def montar(capture_dir: Path, out: Path, policy: ReleasePolicy) -> dict[str, byt
         "subjects.json": dump(subjects),
         "PRODUCAO.json": dump(production),
     }
+    if source is not None:
+        files["source.json"] = dump(source)
     if out is not None:
         out.mkdir(parents=True, exist_ok=False)
         for rel, data in files.items():
@@ -543,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--trust-git-dir", default=None)
         if name == "adquirir":
             p.add_argument("--version", required=True)
+            p.add_argument("--source", action="store_true",
+                           help="also the signed source tarball, for the D41 inventory (deps/<component> digests)")
         if name == "verificar":
             p.add_argument("--escopo", choices=("tudo", "release"), default="tudo")
             p.add_argument("--json", action="store_true",
@@ -553,10 +656,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         trust = trust_policy(args)
         if args.mode == "adquirir":
-            adquirir(ReleasePolicy(trust, args.version), args.out)
+            adquirir(ReleasePolicy(trust, args.version, source=args.source), args.out)
             print(f"RESULT PASS captured into {args.out}")
             return 0
-        policy = ReleasePolicy(trust, _capture_release(args.capture))
+        policy = ReleasePolicy(trust, *_capture_release(args.capture))
         if args.mode == "montar":
             files = montar(args.capture, args.out, policy)
             print(f"RESULT PASS pins_sha256={sha256(files[f'v{policy.version}/PINS'])} "
@@ -576,12 +679,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def _capture_release(capture: Path):
+def _capture_release(capture: Path) -> tuple[str, bool]:
+    """The release a capture names and whether it holds the source tarball (a record labelled "source"). The
+    policy built from them requires exactly its labels, so the label set is still checked whole by Capture."""
     path = capture / "coleta.json"
     if path.is_symlink() or not path.is_file():
         raise ProducerError("capture-missing", f"{path} is not a regular file")
     try:
-        return json.loads(path.read_bytes()).get("release")
+        doc = json.loads(path.read_bytes())
+        records = doc.get("records") or []
+        return doc.get("release"), any(isinstance(r, dict) and r.get("label") == "source" for r in records)
     except (OSError, ValueError, AttributeError) as exc:
         raise ProducerError("capture", f"coleta.json cannot be read: {exc}") from exc
 
@@ -591,7 +698,7 @@ def _verificar_json(args) -> int:
     doc = {"result": "FAIL", "code": "internal", "unit": args.unit, "version": None, "pins_sha256": None,
            "producao_sha256": None, "differences": [], "producer": PRODUCER}
     try:
-        policy = ReleasePolicy(trust_policy(args), _capture_release(args.capture))
+        policy = ReleasePolicy(trust_policy(args), *_capture_release(args.capture))
         doc["version"] = policy.version
         diffs, expected = verificar(args.capture, args.produced, policy, args.escopo)
         doc.update(pins_sha256=sha256(expected[f"v{policy.version}/PINS"]), differences=diffs,
