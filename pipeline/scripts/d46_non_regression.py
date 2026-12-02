@@ -945,7 +945,8 @@ def _gyp_walk(node, variables: dict, visit) -> None:
 
 def _gyp_sources(text: str, target: str | None) -> set[str] | None:
     """Every source of the target and of the targets of the same file it depends on (target None: of every
-    target of the file), in every branch a build may take; None when the file or a condition cannot be read."""
+    target of the file), with what the file's target_defaults gives every target, in every branch a build may take;
+    None when the file or a condition cannot be read."""
     try:
         tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
         doc = ast.literal_eval(tokenize.untokenize(tokens))
@@ -960,25 +961,64 @@ def _gyp_sources(text: str, target: str | None) -> set[str] | None:
             return None
         found: set[str] = set()
         pending, seen = [target] if target is not None else list(targets), set()
+
+        def visit(node: dict) -> None:
+            for key in ("sources", "sources+"):
+                if isinstance(node.get(key), list):
+                    found.update(v for v in node[key] if isinstance(v, str))
+            for dep in node.get("dependencies") or []:
+                if isinstance(dep, str) and dep in targets:  # a target of this file
+                    pending.append(dep)
+
+        # gyp merges target_defaults into every target of the file, also when a branch of a project condition holds
+        # it (the project conditions are merged first): every target_defaults a build may take is read
+        defaults: list = []
+        _gyp_walk(doc, variables, lambda d: "target_defaults" in d and defaults.append(d["target_defaults"]))
+        if any(not isinstance(d, dict) for d in defaults):
+            return None
+        if pending:
+            for found_defaults in defaults:
+                _gyp_walk(found_defaults, variables, visit)
         while pending:
             name = pending.pop()
             if name in seen:
                 continue
             seen.add(name)
-
-            def visit(node: dict) -> None:
-                for key in ("sources", "sources+"):
-                    if isinstance(node.get(key), list):
-                        found.update(v for v in node[key] if isinstance(v, str))
-                for dep in node.get("dependencies") or []:
-                    if isinstance(dep, str) and dep in targets:  # a target of this file
-                        pending.append(dep)
-
             for definition in targets.get(name, []):
                 _gyp_walk(definition, variables, visit)
         return found
     except (ValueError, SyntaxError, tokenize.TokenError, _GypUnreadable, RecursionError):
         return None
+
+
+def _gyp_odd_sources(text: str) -> bool:
+    """Whether a 'sources' list anywhere in a gyp file (any target, any condition) is not a list of names:
+    _gyp_sources keeps names only, so such an element would be dropped without a word and the list read as whole."""
+    def odd(node) -> bool:
+        if isinstance(node, dict):
+            return any((key in ("sources", "sources+") and (not isinstance(value, list)
+                                                         or not all(isinstance(v, str) for v in value)))
+                       or odd(value) for key, value in node.items())
+        return isinstance(node, list) and any(odd(v) for v in node)
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        return odd(ast.literal_eval(tokenize.untokenize(tokens)))
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
+        return True
+
+
+def _gyp_includes(text: str) -> bool:
+    """Whether a gyp file includes other files (an 'includes' anywhere): gyp merges them into the file, and this
+    tool does not read them, so the lists of the file alone are not the whole build list (unreadable: True)."""
+    def has(node) -> bool:
+        if isinstance(node, dict):
+            return "includes" in node or any(has(v) for v in node.values())
+        return isinstance(node, list) and any(has(v) for v in node)
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        return has(ast.literal_eval(tokenize.untokenize(tokens)))
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
+        return True
 
 
 def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = False) -> tuple[set[str], bool] | None:
@@ -987,8 +1027,9 @@ def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = F
     than the pinned GN-scraper of the copy), so it may name any file. None when the list cannot be read."""
     info = ZLIB_COPIES[copy]
     base = f"node-v{version}/"
-    listed = _gyp_sources(src.text(base + info["gyp"]), None if whole_file else info["gyp_target"])
-    if listed is None:
+    gyp = src.text(base + info["gyp"])
+    listed = _gyp_sources(gyp, None if whole_file else info["gyp_target"])
+    if listed is None or _gyp_odd_sources(gyp):
         return None
     names: set[str] = set()
     unresolved = False
@@ -1010,10 +1051,11 @@ def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = F
                 unresolved = True
             continue
         prefix = next((p for p in info["prefixes"] if entry.startswith(p)), None)
-        if prefix is not None:
-            unresolved |= not _add_name(names, entry[len(prefix):])
-        elif re.search(r"[<>][@!]?\(", entry):
+        rest = entry[len(prefix):] if prefix is not None else entry  # the prefix of the copy is the only expansion read
+        if re.search(r"[<>]!?@?\(", rest):  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v), >!(cmd), >!@(cmd), anywhere
             unresolved = True  # an expansion this tool does not resolve
+        elif prefix is not None:
+            unresolved |= not _add_name(names, rest)
         elif info["relative_in_copy"]:
             unresolved |= not _add_name(names, entry)
     return names, unresolved
@@ -1451,6 +1493,8 @@ def _not_compiled(src: Sources, version: str, copy: str, file_name: str) -> tupl
         return "UNDETERMINED", f"{file_name} is in another target of {gyp}"
     if whole[1]:
         return "UNDETERMINED", f"{file_name} is not in the copy's target, but {gyp} has entries this tool does not expand"
+    if _gyp_includes(src.text(f"node-v{version}/{gyp}")):
+        return "UNDETERMINED", f"{file_name} is in no source list of {gyp}, but {gyp} includes files this tool does not read"
     return "NOT_COMPILED", f"{file_name} is in no source list of {gyp}"
 
 
