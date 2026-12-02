@@ -1943,7 +1943,7 @@ def _schedule_hold(code, detail):
     return Hold(code, detail, 'schedule')
 
 
-def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=False):
+def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=False, one_line=False):
     data = fetcher.artifact_zip(REPOSITORY, row['id'])
     if len(data) > limit or row.get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest():
         raise _schedule_hold('SCHEDULE_ARTIFACT_DIGEST', 'the downloaded ZIP does not match the digest of its listing')
@@ -1953,7 +1953,10 @@ def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=Fa
             if len(entries) != 1 or entries[0].filename != member or entries[0].file_size > limit \
                     or (regular and entries[0].external_attr >> 28 not in (0, 8)):
                 raise ValueError(member)
-            document = _sibling('route_select').strict_json(archive.read(entries[0]))
+            raw = archive.read(entries[0])
+            if one_line and len(raw.splitlines()) != 1:
+                raise ValueError(member)
+            document = _sibling('route_select').strict_json(raw)
         if not isinstance(document, dict):
             raise ValueError(member)
         return document
@@ -2421,7 +2424,7 @@ class ScheduledPins(ScheduledDispatch):
     def document(self, name, member, artifact_id=None, digest=None):
         return self.pin_document(self.run, self.sha, name, member, artifact_id, digest)
 
-    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None, *, proof=None):
+    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None, *, proof=None, one_line=False):
         found = [row for row in self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if row.get('name') == name]
         if len(found) != 1:
             raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the named artifact of the attempt is absent or ambiguous')
@@ -2438,7 +2441,7 @@ class ScheduledPins(ScheduledDispatch):
         except self.schedule.BudgetExceeded as error:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the artifact would exceed the read budget') from error
         limit = MAX_EVIDENCE_BYTES if member == 'cycle-schedule-decision.json' else 256 * 1024
-        document = _artifact_json(self.fetcher, row, member, limit=limit, regular=True)
+        document = _artifact_json(self.fetcher, row, member, limit=limit, regular=True, one_line=one_line)
         if proof is not None:
             proof.update(id=row['id'], digest=row['digest'], name=name, member=member)
         return document
@@ -2789,38 +2792,44 @@ class ScheduledPinMerge(ScheduledPins):
         try:
             artifact = {}
             name = f"factory-v2-mechanical-update-merge-receipt-r{child['id']}-a1"
-            doc = self.pin_document(child['id'], child['head_sha'], name, 'merge-receipt.json', proof=artifact)
+            doc = self.pin_document(child['id'], child['head_sha'], name, 'merge-receipt.json', proof=artifact, one_line=True)
             result, commit, decision = doc['result'], doc['merge_commit_sha'], doc['decision_sha256']
             fields = ('unit', 'version')
             merged = result in ('MERGED', 'ALREADY_MERGED')
             reasons = doc['reasons']
+            expected = subject['head_sha']
+            observed, decided = doc['observed_head_sha'], doc['head_sha']
             if set(doc) != {'receipt', 'schema_version', 'pr', 'result', 'exit', 'reasons', 'merge_commit_sha',
-                            'decision_sha256', 'run_id', 'run_attempt', 'trusted_sha', 'expected_head_sha', 'head_sha', 'base_sha', *fields} \
-                    or doc['receipt'] != 'mechanical-update-merge' or type(doc['schema_version']) is not int or doc['schema_version'] != 1 \
+                            'decision_sha256', 'run_id', 'run_attempt', 'trusted_sha', 'expected_head_sha', 'observed_head_sha',
+                            'head_sha', 'base_sha', *fields} \
+                    or doc['receipt'] != 'mechanical-update-merge' or type(doc['schema_version']) is not int or doc['schema_version'] != 2 \
                     or (doc['pr'], doc['run_id'], doc['run_attempt'], doc['expected_head_sha']) != (
-                        str(subject['pr']), str(child['id']), '1', subject['head_sha']) \
+                        str(subject['pr']), str(child['id']), '1', expected) \
                     or result not in PIN_MERGE_EXITS or doc['exit'] != PIN_MERGE_EXITS[result] \
                     or child['conclusion'] != ('success' if merged else 'failure') \
                     or not isinstance(reasons, list) or bool(reasons) == merged \
                     or not all(isinstance(reason, dict) and set(reason) == {'code', 'detail'}
-                               and _full(r'[A-Z0-9_]+', reason['code']) and isinstance(reason['detail'], str) for reason in reasons) \
+                               and _full(r'[A-Z0-9_]+', reason['code']) and isinstance(reason['detail'], str)
+                               and len(reason['detail']) <= 300 for reason in reasons) \
                     or any(doc[field] != subject[field] and (merged or doc[field] is not None) for field in fields) \
                     or (decision is not None and not _full(adapter.SHA256, decision)) \
                     or not _full(adapter.SHA, doc['trusted_sha']) \
-                    or (doc['base_sha'] is not None and doc['base_sha'] != doc['trusted_sha']) \
-                    or (doc['head_sha'] is not None and not _full(adapter.SHA, doc['head_sha'])) \
-                    or (merged and not (_full(adapter.SHA, commit) and _full(adapter.SHA256, decision) \
-                                        and doc['head_sha'] == subject['head_sha'] and doc['base_sha'] == doc['trusted_sha'])) \
+                    or (doc['base_sha'] is not None and not _full(adapter.SHA, doc['base_sha'])) \
+                    or (observed is not None and not _full(adapter.SHA, observed)) or decided not in (None, expected) \
+                    or (merged and not (_full(adapter.SHA, commit) and _full(adapter.SHA256, decision)
+                                        and _full(adapter.SHA, doc['base_sha']) and observed == decided == expected)) \
                     or (not merged and commit is not None):
                 raise ValueError('the receipt does not bind the admitted pull request and its workflow')
             codes = [reason['code'] for reason in reasons]
-            if result == 'HOLD' and set(codes) <= PIN_MERGE_RETRY and doc['head_sha'] != subject['head_sha']:
+            if 'EXPECTED_HEAD_DIVERGED' in codes and (result != 'HOLD' or observed in (None, expected) or decided is not None):
+                raise ValueError('the reported head divergence was not observed before the decision')
+            if result == 'HOLD' and set(codes) <= PIN_MERGE_RETRY and observed != expected:
                 raise ValueError('a temporary refusal did not read the expected head')
         except (Hold, ValueError, KeyError, TypeError, OSError, HTTPException) as error:
             raise Hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the terminal attempt lacks a coherent nominal merge receipt',
                        'schedule', evidence=evidence) from error
         return dict(evidence, result=result, merge_commit_sha=commit, decision_sha256=decision,
-                    merge_artifact=artifact, reasons=codes, observed_head_sha=doc['head_sha'], merge_base_sha=doc['base_sha'])
+                    merge_artifact=artifact, reasons=codes, observed_head_sha=observed, merge_base_sha=doc['base_sha'])
 
     def merge_get(self, endpoint):
         state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/{endpoint}')

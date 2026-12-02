@@ -5450,17 +5450,20 @@ class PinDeliveryTests(unittest.TestCase):
         return intent, {'merge_operation': op, 'merge_intent_id': identifier, 'merge_intent_sha256': self.digest(identifier),
                         'merge_reads': intent['reads']}
 
-    def seal_merge_child(self, identifier, result, reasons=(), **changes):
+    def seal_merge_child(self, identifier, result, reasons=(), *, multiline=False, **changes):
         add_run(self.github, identifier, runner.PIN_MERGE_WORKFLOW, 'mechanical update PR 373', SHA, self.created,
                 conclusion='success' if result in ('MERGED', 'ALREADY_MERGED') else 'failure')
-        doc = {'receipt': 'mechanical-update-merge', 'schema_version': 1, 'run_id': str(identifier), 'run_attempt': '1',
+        doc = {'receipt': 'mechanical-update-merge', 'schema_version': 2, 'run_id': str(identifier), 'run_attempt': '1',
                'pr': '373', 'unit': self.pins[0]['unit'], 'version': self.pins[0]['pins'][0]['available'], 'head_sha': OTHER_SHA,
-               'expected_head_sha': OTHER_SHA, 'base_sha': self.merge_base, 'trusted_sha': self.merge_base, 'decision_sha256': 'a' * 64,
+               'expected_head_sha': OTHER_SHA, 'observed_head_sha': OTHER_SHA, 'base_sha': self.merge_base,
+               'trusted_sha': self.merge_base, 'decision_sha256': 'a' * 64,
                'merge_commit_sha': self.merge_commit if result in ('MERGED', 'ALREADY_MERGED') else None,
                'result': result, 'exit': runner.PIN_MERGE_EXITS[result], 'reasons': [{'code': code, 'detail': ''} for code in reasons]}
         doc.update(changes)
-        artifact = add_artifact(self.github, identifier, SHA, f'factory-v2-mechanical-update-merge-receipt-r{identifier}-a1',
-                                record_zip(doc, 'merge-receipt.json'))
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('merge-receipt.json', json.dumps(doc, sort_keys=True, indent=2 if multiline else None) + '\n')
+        artifact = add_artifact(self.github, identifier, SHA, f'factory-v2-mechanical-update-merge-receipt-r{identifier}-a1', buffer.getvalue())
         self.github.artifacts[artifact]['workflow_run'].update(head_branch='develop', repository_id=12345, head_repository_id=12345)
         return artifact
 
@@ -5533,7 +5536,7 @@ class PinDeliveryTests(unittest.TestCase):
         self.opened_merge()
         self.prepare_merge_attempt()
         self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
-        self.seal_merge_child(46390000003, 'HOLD', ['PR_NOT_CLEAN'], head_sha='f' * 40)
+        self.seal_merge_child(46390000003, 'HOLD', ['PR_NOT_CLEAN'], observed_head_sha='f' * 40)
         self.admit(self.parent + 2)
         self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
         path = self.root / 'prepared.json'
@@ -5574,7 +5577,8 @@ class PinDeliveryTests(unittest.TestCase):
         class MergeTransport:
             def dispatch(transport, request):
                 self.posts.append(request)
-                self.seal_merge_child(identifier, 'HOLD', ['EXPECTED_HEAD_MISMATCH'], head_sha=observed_head)
+                self.seal_merge_child(identifier, 'HOLD', ['EXPECTED_HEAD_DIVERGED'], observed_head_sha=observed_head, head_sha=None,
+                                      unit=None, version=None, base_sha=None, decision_sha256=None)
                 self.pr['head']['sha'] = observed_head
                 return {'status': 200, 'body': {'workflow_run_id': identifier}}
 
@@ -5583,8 +5587,30 @@ class PinDeliveryTests(unittest.TestCase):
         self.assertEqual((code, len(self.posts)), (0, 3), output)
         self.assertIn('"result":"HOLD"', output)
         self.assertIn(f'"observed_head_sha":"{observed_head}"', output)
-        self.assertIn('EXPECTED_HEAD_MISMATCH', output)
+        self.assertIn('EXPECTED_HEAD_DIVERGED', output)
         self.assertEqual(self.pr['merged'], False)
+
+    def test_mechanical_merge_only_accepts_the_v2_receipt_bound_to_the_opened_head(self):
+        self.opened_merge()
+        intent, _ = self.prepare_merge_attempt()
+        identifier = 46390000003
+        service = runner.ScheduledPinMerge(SHA, self.parent + 1, 1, self.did, self.digest(self.did),
+                                           self.github, self.github, lambda: self.now)
+        service.authorize_cron(self.env)
+        for change in ({'schema_version': 1}, {'expected_head_sha': 'f' * 40}, {'observed_head_sha': None}, {'head_sha': 'f' * 40},
+                       {'exit': '3'}, {'merge_commit_sha': 'abcd'}, {'run_id': '1'}, {'pr': 373}, {'extra': 'unknown'}, {'multiline': True}):
+            with self.subTest(change=change):
+                artifact = self.seal_merge_child(identifier, 'MERGED', **change)
+                try:
+                    with self.assertRaises(runner.Hold) as hold:
+                        service.merge_receipt(self.github.runs[identifier], intent['subject'], SHA)
+                    self.assertEqual(hold.exception.code, 'PIN_MERGE_RECEIPT_UNKNOWN')
+                finally:
+                    del self.github.artifacts[artifact]
+        artifact = self.seal_merge_child(identifier, 'ALREADY_MERGED')
+        receipt = service.merge_receipt(self.github.runs[identifier], intent['subject'], SHA)
+        self.assertEqual((receipt['result'], receipt['observed_head_sha'], receipt['merge_artifact']['id']),
+                         ('ALREADY_MERGED', OTHER_SHA, artifact))
 
     def test_mechanical_merge_cannot_clear_old_attempt_if_the_child_was_rerun(self):
         self.opened_merge()
