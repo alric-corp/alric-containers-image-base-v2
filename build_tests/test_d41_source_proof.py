@@ -469,8 +469,8 @@ class DecisionTests(SourceProofCase):
                 proposal = self.decide_with("zlib-" + str(len(case)) + case[:6].replace(" ", "-"), files)
                 row = next(c for c in self.advisory(proposal, "nodejs22", "CVE-2026-90003")["copies"] if c["copy"] == "deps/zlib")
                 self.assertEqual(row["state"], state)
-                if state == "UNDETERMINED":
-                    self.assertIn("does not read for absence", json.dumps(row))
+                if state == "UNDETERMINED":  # this module's reason, or d46's own once it reads includes (#335)
+                    self.assertIn("this tool does not read", json.dumps(row))
         files = node_files(False)
         files["deps/zlib/zlib.gyp"] = ZLIB_GYP.replace("'zlib.h']", "'zlib.h', 'ghost.c']")  # a listed file the copy does not hold
         proposal = self.decide_with("zlib-ghost", files)
