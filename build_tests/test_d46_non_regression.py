@@ -1112,12 +1112,26 @@ class DecisionMechanismTests(unittest.TestCase):
                                                    "NOT_COMPILED", None),
             "the file includes another": ("{\n  'includes': ['extra.gypi'],\n  'variables': {\n    'ZLIB_ROOT': '.',",
                                           "UNDETERMINED", "includes files this tool does not read"),
+            "target_defaults in the true branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\".\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in the else branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {}, {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in a branch no build takes": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "NOT_COMPILED", None),
             "a target includes another": (None, "UNDETERMINED", "includes files this tool does not read"),
         }
         for case, (head, state, why) in cases.items():
             with self.subTest(case=case):
                 if head is None:
                     change = replace_in(gyp, "'target_name': 'zlib',", "'target_name': 'zlib',\n          'includes': ['extra.gypi'],")
+                elif isinstance(head, tuple):
+                    change = replace_in(gyp, *head)
                 else:
                     change = replace_in(gyp, top, head)
 

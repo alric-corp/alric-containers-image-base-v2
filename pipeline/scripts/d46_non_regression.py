@@ -970,12 +970,15 @@ def _gyp_sources(text: str, target: str | None) -> set[str] | None:
                 if isinstance(dep, str) and dep in targets:  # a target of this file
                     pending.append(dep)
 
-        defaults = doc.get("target_defaults")
-        if defaults is not None:  # gyp merges it into every target of the file
-            if not isinstance(defaults, dict):
-                return None
-            if pending:
-                _gyp_walk(defaults, variables, visit)
+        # gyp merges target_defaults into every target of the file, also when a branch of a project condition holds
+        # it (the project conditions are merged first): every target_defaults a build may take is read
+        defaults: list = []
+        _gyp_walk(doc, variables, lambda d: "target_defaults" in d and defaults.append(d["target_defaults"]))
+        if any(not isinstance(d, dict) for d in defaults):
+            return None
+        if pending:
+            for found_defaults in defaults:
+                _gyp_walk(found_defaults, variables, visit)
         while pending:
             name = pending.pop()
             if name in seen:
