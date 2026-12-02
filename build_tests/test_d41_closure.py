@@ -11,6 +11,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -29,8 +30,12 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def cve_record(cve, product, versions=None, default=None, state="PUBLISHED", assigner="test", extra=None):
-    entry = {"vendor": "v", "product": product, **({"versions": versions} if versions is not None else {}),
+UPSTREAM_VENDOR = {"c-ares": "c-ares", "openssl": "OpenSSL", "sqlite": "SQLite", "brotli": "Google", "zstd": "Facebook"}
+
+
+def cve_record(cve, product, versions=None, default=None, state="PUBLISHED", assigner="test", extra=None, vendor=None):
+    vendor = vendor if vendor is not None else UPSTREAM_VENDOR.get(product.lower(), "someone")
+    entry = {"vendor": vendor, "product": product, **({"versions": versions} if versions is not None else {}),
              **({"defaultStatus": default} if default else {}), **(extra or {})}
     return {"cveMetadata": {"cveId": cve, "state": state, "assignerShortName": assigner},
             "containers": {"cna": {"affected": [entry]}}}
@@ -91,7 +96,7 @@ NODE_INDEX = {"204": {"cve": ["CVE-2026-111497"], "vulnerable": "22.x || 24.x", 
 
 class Fixture:
     def __init__(self, base: Path, *, records=None, feeds=None, pages=None, node=NODE_INDEX, package=None,
-                 published=None, asset_size=None, drop=(), release_tag=TAG):
+                 published=None, asset_size=None, drop=(), release_tag=TAG, assets=None, asset_url=None, tag_type="commit"):
         self.root = base / "capture"
         files = self.root / "files"
         files.mkdir(parents=True)
@@ -104,8 +109,12 @@ class Fixture:
         bodies.update({f"page-{n}": data for n, data in (pages if pages is not None else PAGES).items()})
         if node is not None:
             bodies["node-index"] = json.dumps(node).encode()
-        bodies["cvelist-release"] = json.dumps({"tag_name": release_tag, "assets": [{"name": ASSET}]}).encode()
-        bodies["cvelist-tag"] = json.dumps({"ref": f"refs/tags/{TAG}", "object": {"sha": COMMIT}}).encode()
+        asset = {"name": ASSET, "browser_download_url": asset_url or "https://example.invalid/cvelist-bulk",
+                 "size": len(package) if asset_size is None else asset_size,
+                 **({} if published == "" else {"digest": f"sha256:{sha(package)}" if published is None else published})}
+        bodies["cvelist-release"] = json.dumps({"tag_name": release_tag,
+                                                "assets": [asset] if assets is None else assets(asset)}).encode()
+        bodies["cvelist-tag"] = json.dumps({"ref": f"refs/tags/{TAG}", "object": {"sha": COMMIT, "type": tag_type}}).encode()
         for i, (label, body) in enumerate(bodies.items()):
             if label in drop:
                 continue
@@ -186,6 +195,11 @@ class ClosureTests(unittest.TestCase):
             "not an archive": {"package": b"not a zip"},
             "not captured": {"drop": ("cvelist-bulk",)},
             "another tag": {"release_tag": "cve_2026-11-30_2300Z"},
+            "no published digest": {"published": ""},
+            "a digest that is not sha256:<64 hex>": {"published": "sha256:abc"},
+            "two packages in the release": {"assets": lambda a: [a, {**a, "name": "other" + ASSET}]},
+            "downloaded from another URL": {"asset_url": "https://example.invalid/elsewhere"},
+            "a tag that is not a commit": {"tag_type": "tag"},
         }
         for name, fixture in cases.items():
             with self.subTest(case=name):
@@ -230,6 +244,94 @@ class ClosureTests(unittest.TestCase):
         (capture / "files/feed-acorn").write_text('[{"ghsa_id": "x"}]')
         with self.assertRaisesRegex(closure.ClosureError, "feed-acorn: body differs from coleta.json"):
             closure.recortar(capture, self.base / "altered-out")
+
+    def test_a_product_name_alone_is_no_identity(self):
+        homonyms = {
+            # the Rust crate "openssl" (sfackler/rust-openssl): another project, proven by its repository
+            "CVE-2023-53159": {"cveMetadata": {"cveId": "CVE-2023-53159", "state": "PUBLISHED", "assignerShortName": "mitre"},
+                               "containers": {"cna": {"affected": [
+                                   {"vendor": "sfackler", "product": "openssl", "defaultStatus": "unaffected",
+                                    "versions": [{"version": "0.10.0", "lessThan": "0.10.48", "status": "affected"}]},
+                                   {"packageName": "rust-openssl", "collectionURL": "https://github.com/sfackler/rust-openssl",
+                                    "defaultStatus": "unaffected", "versions": [{"version": "0", "lessThan": "0.10.48", "status": "affected"}]}]}}},
+            # a distribution package of the same name: identity not proven, never decided by its versions
+            "CVE-2026-90010": cve_record("CVE-2026-90010", "Red Hat Enterprise Linux 9", [{"version": "0", "lessThan": "1:3.0.7", "status": "affected"}],
+                                         default="unaffected", vendor="Red Hat", extra={"packageName": "openssl"}),
+            # PHP's extension "openssl": another vendor without a repository: not proven
+            "CVE-2026-90011": cve_record("CVE-2026-90011", "php", [{"version": "8.0", "lessThan": "8.1", "status": "affected"}],
+                                         default="unaffected", vendor="php", extra={"packageName": "openssl"}),
+            # the upstream's repository proves the identity even with an unknown vendor spelling
+            "CVE-2026-90012": cve_record("CVE-2026-90012", "openssl", [{"version": "3.5.0", "lessThan": "3.5.10", "status": "affected"}],
+                                         default="unaffected", vendor="OpenSSL Inc", extra={"repo": "https://github.com/openssl/openssl"}),
+            # a fork that keeps the product name but names its own repository: another project
+            "CVE-2026-90014": cve_record("CVE-2026-90014", "openssl", [{"version": "0", "lessThan": "1.0", "status": "affected"}],
+                                         default="unaffected", vendor="someone", extra={"repo": "https://github.com/someone/openssl-fork"}),
+            # a legacy n/a vendor: not proven
+            "CVE-2026-90013": cve_record("CVE-2026-90013", "openssl", [{"version": "0", "lessThan": "1.0", "status": "affected"}],
+                                         default="unaffected", vendor="n/a"),
+        }
+        _, _, proposal = self.decide(records={**RECORDS, **homonyms})
+        openssl = self.component(proposal, "nodejs22", "openssl")
+        rows = {a["id"]: (a["decision"], a.get("identity")) for a in openssl["advisories"]}
+        self.assertEqual(rows["CVE-2023-53159"], ("EXCLUDED", "OTHER"))
+        self.assertEqual(rows["CVE-2026-90010"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90011"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90012"], ("AFFECTED", "UPSTREAM"))
+        self.assertEqual(rows["CVE-2026-90013"], ("UNDECIDED", "UNPROVEN"))
+        self.assertEqual(rows["CVE-2026-90014"], ("EXCLUDED", "OTHER"))
+        self.assertEqual(rows["CVE-2026-90001"], ("AFFECTED", "UPSTREAM"))
+        self.assertIn("sfackler/rust-openssl", self.advisory(openssl, "CVE-2023-53159")["basis"])
+        # a record the vendor page names is the component's even when its CNA entry is of another project
+        _, _, proposal = self.decide(records={**RECORDS, **homonyms},
+                                     pages={**PAGES, "openssl": PAGES["openssl"] + b" CVE-2023-53159"})
+        row = self.advisory(self.component(proposal, "nodejs22", "openssl"), "CVE-2023-53159")
+        self.assertEqual(row["decision"], "UNDECIDED")
+
+    def test_the_authenticated_copy_of_a_feed_is_bounded_and_never_follows_a_refusal_for_size(self):
+        write = "import sys; sys.stdout.buffer.write(b'a' * {})"
+        self.assertEqual(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", write.format(10)]), b"a" * 10)
+        self.assertIsNone(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", write.format(11)]))
+        self.assertIsNone(closure._gh_feed("o/r", limit=10, command=[sys.executable, "-c", "raise SystemExit(1)"]))
+
+        class Collector:
+            def __init__(self, outcome):
+                self.outcome, self.declared = outcome, []
+
+            def get(self, label, kind, url, meta=None):
+                return {"label": label, "outcome": self.outcome}, None
+
+            def add_declared(self, label, *args):
+                self.declared.append(label)
+
+        class Fetch:
+            @staticmethod
+            def utc_now():
+                return None
+
+            @staticmethod
+            def iso(_):
+                return "2026-12-01T00:00:00Z"
+
+        calls = []
+        for outcome, copies in (("too_large", []), ("http_403", ["feed-acorn-gh"])):
+            with self.subTest(outcome=outcome):
+                collector = Collector(outcome)
+                closure._capture_feed(collector, Fetch, self.base, "acorn", "acornjs/acorn",
+                                      lambda repo: calls.append(repo) or b"[]")
+                self.assertEqual(collector.declared, copies)
+        self.assertEqual(calls, ["acornjs/acorn"])  # never called after a body refused for its size
+
+    def test_the_inner_archive_and_each_record_are_bounded(self):
+        for name in ("CVELIST_INNER_MAX_BYTES", "CVELIST_RECORD_MAX_BYTES"):
+            with self.subTest(ceiling=name):
+                saved = getattr(closure, name)
+                setattr(closure, name, 64)
+                try:
+                    _, _, proposal = self.decide()
+                finally:
+                    setattr(closure, name, saved)
+                self.assertFalse(proposal["cvelist"]["usable"])
+                self.assertIn("passes 64 bytes", proposal["cvelist"]["reason"])
 
     def test_rules_and_ranges(self):
         state = closure.cna_state

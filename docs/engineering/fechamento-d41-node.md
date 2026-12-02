@@ -17,23 +17,31 @@ As duas avaliações aprovadas têm 21 componentes cada, todos `unresolved_v1` (
 
 | Modo | Rede | O que faz |
 | --- | --- | --- |
-| `capturar OUT` | só GET | O coletor do #215 traz o feed de advisories de cada repositório da classe A (uma página de 100; página cheia é truncamento possível), a página do fornecedor de cada componente da classe B (OpenSSL e SQLite) e o índice de segurança do Node. Em seguida, o pacote de release do `cvelistV5`, fixado por tag e commit e lido por streaming até um teto próprio (`CVELIST_MAX_BYTES`, 1,5 GiB). Cada salto passa pelo verificador de redirecionamento do coletor. O SHA-256 é calculado durante a escrita. |
-| `recortar CAPTURA OUT` | não | Confere a captura: cada corpo contra o SHA-256, e o pacote por streaming. Confere também o pacote contra o digest publicado pelo GitHub, o tamanho da release e a tag resolvida num objeto. Varre o pacote por streaming e guarda só os registros CNA dos produtos dos componentes. Escreve `INDEX.json`, `ORIGENS.json` e `MANIFEST`. |
+| `capturar OUT` | só GET | O coletor do #215 traz o feed de advisories de cada repositório da classe A (uma página de 100; página cheia é truncamento possível), a página do fornecedor de cada componente da classe B (OpenSSL e SQLite) e o índice de segurança do Node. Quando o GET de um feed é recusado por outro motivo que o tamanho, uma cópia autenticada e só de leitura (`gh api`) é lida por streaming com o mesmo teto de 64 MiB; acima dele, o feed fica indisponível. Em seguida, o pacote de release do `cvelistV5` da release mais recente (`releases/latest`: a tag é a que a release tem na hora da captura, e outra captura pode trazer outra), lido por streaming até um teto próprio (`CVELIST_MAX_BYTES`, 1,5 GiB). Cada salto passa pelo verificador de redirecionamento do coletor. O SHA-256 é calculado durante a escrita. |
+| `recortar CAPTURA OUT` | não | Confere a captura: cada corpo contra o SHA-256, e o pacote por streaming. Autentica o pacote pela resposta da release capturada, nunca por campos copiados na captura (§1, abaixo). Varre o pacote por streaming, com teto para o arquivo interno (1,5 GiB) e para cada registro (64 MiB), e guarda os registros CNA que nomeiam o produto de um componente. Escreve `INDEX.json`, `ORIGENS.json` e `MANIFEST`. |
 | `verificar FONTES CAPTURA` | não | Deriva o recorte de novo e compara arquivo a arquivo e o inventário. |
 | `decidir FONTES [--json]` | não | Gera a proposta. O resultado da unidade segue `NODE_BUILD_ANY_VULNERABILITY`: `REJECT` com qualquer `AFFECTED`, `PASS` só com todos `COMPLETE`, `INDETERMINATE` no resto. |
 
 **O inventário** e a versão do Node de cada unidade são os do `assessment.json` aprovado e do `PINS` do checkout em que a ferramenta roda. São lidos pelos leitores confinados do `d46_non_regression.py`, nunca de uma candidata.
 
-**O pacote do `cvelistV5` torna o conjunto inutilizável** (`INCONCLUSIVE` em todo componente A ou B) quando:
-- difere do digest publicado;
-- tem tamanho diferente do da release (truncado);
-- não é legível;
-- foi capturado sem a tag resolvida.
+**O pacote do `cvelistV5` torna o conjunto inutilizável** (`INCONCLUSIVE` em todo componente A ou B, antes da varredura) quando a resposta da release capturada não o autentica:
+- não lista exatamente um asset do pacote;
+- a URL baixada não é a do asset;
+- o tamanho difere do do asset (truncado);
+- o asset não publica um `digest` `sha256:<64 hex>`, ou ele difere dos bytes medidos;
+- a tag da release não resolve num commit (`object.type` igual a `commit`).
+
+Também fica inutilizável quando não é legível ou passa de um teto.
 
 ### 1.1 Decisão de cada advisory, nesta ordem
 
 1. **CVE nomeado por uma release de segurança do Node** (índice `nodejs/security-wg`): decide a faixa `patched` dela (`node_patched` do D46), **nunca o rótulo do componente** (§1.3).
-2. **Registro CNA do produto,** pela semântica CVE 5 do D46 (`cna_state`), com um passo conservador a mais: uma regra cujo limite superior ordenável já exclui a versão não se aplica, seja qual for o início dela.
+2. **Registro CNA do produto, só pelas entradas com a identidade do upstream.** Um nome de produto sozinho não prova identidade:
+   - **upstream:** a entrada nomeia o repositório do upstream, ou um fornecedor dele (por exemplo `OpenSSL`, `Unicode`, `c-ares`);
+   - **outro projeto:** a entrada (ou outra do mesmo registro) nomeia um repositório de outro projeto. O advisory é `EXCLUDED`, salvo se o feed do repositório ou a página do fornecedor o nomeia. Exemplo: o crate Rust `sfackler/rust-openssl`;
+   - **identidade não provada:** `n/a`, pacote de distribuição (Red Hat), outro fornecedor sem repositório (a extensão `openssl` do PHP). Não decide: o advisory fica `UNDECIDED`, salvo pelo advisory do repositório (passo 3).
+
+   As entradas do upstream seguem a semântica CVE 5 do D46 (`cna_state`), com um passo conservador a mais: uma regra cujo limite superior ordenável já exclui a versão não se aplica, seja qual for o início dela.
    - Sem regra casada e sem `defaultStatus`, o registro é "silencioso", nunca "não afetado".
    - Uma regra em texto livre, ou com condições de plataforma ou de módulo, é "ambígua": não decide.
 3. **CNA silenciosa:** decide o advisory do repositório.
@@ -91,6 +99,14 @@ Entre parênteses está o número de advisories do conjunto.
   - `brotli` (CNA Google sem `defaultStatus`);
   - `simdjson` (CNA CERT-PL com condições de plataforma e módulo).
 - **`COMPLETE` com conjunto vazio:** `acorn`, `ada`, `amaro`, `cjs_module_lexer`, `llhttp`, `merve`, `nbytes`, `ncrypto` e `uvwasi`. Têm o feed do repositório lido e vazio, e nenhum registro CNA do produto no pacote.
+
+### 2.2 Efeito da identidade do upstream (corretivo de 02/12)
+
+Com a mesma captura, os estados dos componentes não mudam. Duas decisões de advisory do `openssl` mudam:
+- a CVE-2023-53159, do crate Rust `openssl` (fornecedor `sfackler`, sem repositório), passa de `UNAFFECTED` (pelo `defaultStatus` de outro produto) a `UNDECIDED`;
+- a CVE-2025-3416, que nomeia o repositório `sfackler/rust-openssl`, passa a `EXCLUDED`.
+
+Os registros de distribuição (Red Hat) e os `n/a` já eram `UNDECIDED`. Continuam assim, agora com a base "identidade não provada".
 
 ## 3. Para o ato 8 (#36)
 
