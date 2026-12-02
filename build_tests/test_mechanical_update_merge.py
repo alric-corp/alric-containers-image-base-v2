@@ -92,6 +92,16 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual((out['result'], [r['code'] for r in out['reasons']]), ('HOLD', [code]), out)
         self.assertEqual(api.merges(), [])
 
+    def test_a_decision_whose_expected_or_observed_head_is_not_the_decided_head_is_never_executed(self):
+        for key in ('expected_head_sha', 'observed_head_sha'):
+            for value in ('c' * 40, None, 'abc'):
+                with self.subTest(key=key, value=value):
+                    dec = {**decision(), key: value}
+                    self.held(FakeApi(), 'DECISION_INVALID', dec)
+        dec = decision()
+        del dec['expected_head_sha']
+        self.held(FakeApi(), 'DECISION_INVALID', dec)
+
     def test_an_eligible_decision_is_merged_with_the_decided_head_and_read_back(self):
         api = FakeApi()
         out = run(api)
