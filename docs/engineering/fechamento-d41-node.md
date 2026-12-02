@@ -38,7 +38,7 @@ Também fica inutilizável quando não é legível ou passa de um teto.
 1. **CVE nomeado por uma release de segurança do Node** (índice `nodejs/security-wg`): decide a faixa `patched` dela (`node_patched` do D46), **nunca o rótulo do componente** (§1.3).
 2. **Registro CNA do produto, só pelas entradas com a identidade do upstream.** Um nome de produto sozinho não prova identidade:
    - **upstream:** a entrada nomeia o repositório do upstream, ou um fornecedor dele (por exemplo `OpenSSL`, `Unicode`, `c-ares`);
-   - **outro projeto:** a entrada (ou outra do mesmo registro) nomeia um repositório de outro projeto. O advisory é `EXCLUDED`, salvo se o feed do repositório ou a página do fornecedor o nomeia. Exemplo: o crate Rust `sfackler/rust-openssl`;
+   - **outro projeto:** toda entrada que nomeia o produto é de outro projeto, pelo próprio repositório ou porque o fornecedor dela é o dono de um repositório que o registro nomeia (`sfackler` e `sfackler/rust-openssl`). O advisory é `EXCLUDED`, salvo se o feed do repositório ou a página do fornecedor o nomeia. A entrada de outro produto no mesmo registro nunca decide, e basta uma entrada do produto sem esse vínculo para o registro ficar com identidade não provada;
    - **identidade não provada:** `n/a`, pacote de distribuição (Red Hat), outro fornecedor sem repositório (a extensão `openssl` do PHP). Não decide: o advisory fica `UNDECIDED`, salvo pelo advisory do repositório (passo 3).
 
    As entradas do upstream seguem a semântica CVE 5 do D46 (`cna_state`), com um passo conservador a mais: uma regra cujo limite superior ordenável já exclui a versão não se aplica, seja qual for o início dela.
@@ -104,7 +104,7 @@ Entre parênteses está o número de advisories do conjunto.
 
 Com a mesma captura, os estados dos componentes não mudam. Duas decisões de advisory do `openssl` mudam:
 - a CVE-2023-53159, do crate Rust `openssl` (fornecedor `sfackler`, sem repositório), passa de `UNAFFECTED` (pelo `defaultStatus` de outro produto) a `UNDECIDED`;
-- a CVE-2025-3416, que nomeia o repositório `sfackler/rust-openssl`, passa a `EXCLUDED`.
+- a CVE-2025-3416 nomeia o repositório `sfackler/rust-openssl` só numa entrada que não é o produto (o pacote `rust-openssl`). A entrada que nomeia o produto é a do pacote `openssl` da Red Hat, sem repositório. Por isso o advisory fica `UNDECIDED` (identidade não provada), e não `EXCLUDED`.
 
 Os registros de distribuição (Red Hat) e os `n/a` já eram `UNDECIDED`. Continuam assim, agora com a base "identidade não provada".
 
