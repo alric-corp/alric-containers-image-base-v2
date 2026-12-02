@@ -1052,6 +1052,8 @@ só como dado.
 falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da própria saída ou da decisão, é `MERGE_OUTCOME_UNKNOWN`, nunca verde. O job `record`
 (`actions: read`, sem secret) é o único passo que envia o prefixo do recibo e termina o run em falha se o recibo não for sucesso. A entrada do workflow continua sendo só `pr`.
 
+**Head esperado (#218).** O `workflow_dispatch` exige `expected_head_sha`, um SHA completo (40 hex minúsculos), em todo despacho, inclusive o manual. O primeiro passo que lê o PR (`head`) encerra o run com HOLD se o head lido for outro, antes de qualquer checkout ou decisão; o `verify` recusa de novo (`EXPECTED_HEAD_DIVERGED`) em vez de produzir decisão elegível, e o executor mantém o PUT condicional ao `sha`, de modo que um head que mude entre a leitura e a escrita não entra. Campo ausente ou fora do formato é `EXPECTED_HEAD_INVALID`. A decisão e o recibo (`schema_version` 2) registram `expected_head_sha` e `observed_head_sha`; o `head_sha` decidido é sempre o esperado, e é `null` na recusa. A base fica apenas registrada.
+
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
 Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O chamador saudável é o `cycle-schedule.yml` (o avaliador que publicou o

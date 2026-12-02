@@ -84,26 +84,48 @@ def of_the_decision(decision):
     decision = decision if isinstance(decision, dict) else {}
     version = decision.get('new_version')
     unit = decision.get('unit')
+    expected, observed = decision.get('expected_head_sha'), decision.get('observed_head_sha')
     return {'unit': unit if isinstance(unit, str) and re.fullmatch(r'[a-z0-9]+', unit) else None,
             'version': version if isinstance(version, str) and VERSION.fullmatch(version) else None,
             'head_sha': decision.get('head_sha') if isinstance(decision.get('head_sha'), str) and SHA1.fullmatch(decision['head_sha']) else None,
-            'base_sha': decision.get('base_sha') if isinstance(decision.get('base_sha'), str) and SHA1.fullmatch(decision['base_sha']) else None}
+            'base_sha': decision.get('base_sha') if isinstance(decision.get('base_sha'), str) and SHA1.fullmatch(decision['base_sha']) else None,
+            'expected_head_sha': expected if isinstance(expected, str) and SHA1.fullmatch(expected) else None,
+            'observed_head_sha': observed if isinstance(observed, str) and SHA1.fullmatch(observed) else None}
 
 
 def receipt(ids, result, reasons, decision=None, decision_sha256=None, **fields):
-    doc = {'receipt': RECEIPT, 'schema_version': 1, 'result': result, 'reasons': reasons, 'pr': ids['pr'], **of_the_decision(decision),
+    doc = {'receipt': RECEIPT, 'schema_version': 2, 'result': result, 'reasons': reasons, 'pr': ids['pr'], **of_the_decision(decision),
            'merge_commit_sha': None, 'decision_sha256': decision_sha256 if isinstance(decision_sha256, str) and SHA256.fullmatch(decision_sha256) else None,
            'exit': EXIT[result], 'run_id': ids['run_id'], 'run_attempt': ids['run_attempt'], 'trusted_sha': ids['trusted_sha']}
     doc.update(fields)
     return doc
 
 
-def refusal(ids, *, decision, decision_sha256, enabled, ref):
-    """The HOLD receipt of a run that must not merge, or None when the merge may go on."""
-    if not isinstance(decision, dict) or decision.get('decision') != 'ELIGIBLE':
-        return receipt(ids, 'HOLD', reasons_of(decision, 'DECISION_NOT_READ', 'verify left no readable decision'), decision, decision_sha256)
+def sha_or_none(value):
+    return value if isinstance(value, str) and SHA1.fullmatch(value) else None
+
+
+def refusal(ids, *, decision, decision_sha256, enabled, ref, expected='', observed=''):
+    """The HOLD receipt of a run that must not merge, or None when the merge may go on.
+
+    ``expected`` is the head the dispatch carried and ``observed`` the one the run read before the verifier. The receipt names both: a
+    dispatch without a full expected sha is refused first, and so is a head other than the expected (also if the decision is ELIGIBLE)."""
+    if sha_or_none(expected) is None:
+        return receipt(ids, 'HOLD', [{'code': 'EXPECTED_HEAD_INVALID', 'detail': 'the expected head is not a full commit sha'}], None, decision_sha256)
+    given = decision if isinstance(decision, dict) else {}
+    seen = sha_or_none(given.get('observed_head_sha')) or sha_or_none(observed)
+    facts = {**given, 'expected_head_sha': expected, 'observed_head_sha': seen}
+    diverged = receipt(ids, 'HOLD', [{'code': 'EXPECTED_HEAD_DIVERGED', 'detail': f'expected {expected[:12]}, observed {str(seen)[:12]}'}],
+                       {'expected_head_sha': expected, 'observed_head_sha': seen}, decision_sha256)
+    if given.get('decision') != 'ELIGIBLE':
+        say = given.get('reasons') if isinstance(given.get('reasons'), list) and given['reasons'] else None
+        if say is None and seen is not None and seen != expected:  # the run stopped on the head before the verifier decided
+            return diverged
+        return receipt(ids, 'HOLD', reasons_of(given, 'DECISION_NOT_READ', 'verify left no readable decision'), facts, decision_sha256)
+    if seen != expected:
+        return diverged
     if enabled != 'true' or ref != 'refs/heads/develop':
-        return receipt(ids, 'HOLD', [{'code': 'MECHANICAL_UPDATE_DISABLED', 'detail': 'the merge is not enabled for this ref'}], decision, decision_sha256)
+        return receipt(ids, 'HOLD', [{'code': 'MECHANICAL_UPDATE_DISABLED', 'detail': 'the merge is not enabled for this ref'}], facts, decision_sha256)
     return None
 
 
@@ -129,7 +151,8 @@ def of_the_merger(ids, answer, exit_code, decision, decision_sha256):
         known = of_the_decision(decision)  # what the decision itself carries in shape: a null on both sides is no agreement
         ok = ok and whole_pr(answer.get('pr')) and isinstance(commit, str) and SHA1.fullmatch(commit) and bool(known['head_sha']) and bool(known['base_sha']) \
             and isinstance(decision_sha256, str) and bool(SHA256.fullmatch(decision_sha256)) and answer.get('decision_sha256') == decision_sha256 \
-            and answer.get('head_sha') == known['head_sha'] and answer.get('base_sha') == known['base_sha']
+            and answer.get('head_sha') == known['head_sha'] and answer.get('base_sha') == known['base_sha'] \
+            and known['expected_head_sha'] == known['observed_head_sha'] == known['head_sha']
     if not ok:
         return receipt(ids, 'MERGE_OUTCOME_UNKNOWN', [{'code': 'MERGE_RESULT_INCOHERENT', 'detail': f'the {result} answer misses or contradicts what it must carry'}],
                        decision, decision_sha256)
@@ -150,6 +173,8 @@ def main(argv=None):
         if name == 'refusal':
             one.add_argument('--enabled', required=True)
             one.add_argument('--ref', required=True)
+            one.add_argument('--expected-head-sha', default='')
+            one.add_argument('--observed-head-sha', default='')
         else:
             one.add_argument('--result', type=Path, required=True)
             one.add_argument('--exit-code', required=True, help='the exit of the executor step; empty when it never ran')
@@ -157,7 +182,8 @@ def main(argv=None):
     ids = {field: getattr(args, field) for field in IDENTITIES}
     decision = read_json(args.decision)
     if args.mode == 'refusal':
-        doc = refusal(ids, decision=decision, decision_sha256=args.decision_sha256, enabled=args.enabled, ref=args.ref)
+        doc = refusal(ids, decision=decision, decision_sha256=args.decision_sha256, enabled=args.enabled, ref=args.ref,
+                      expected=args.expected_head_sha, observed=args.observed_head_sha)
         if doc is None:
             print(json.dumps({'refused': False}, sort_keys=True))
             return 0
