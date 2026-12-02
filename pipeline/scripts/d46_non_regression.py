@@ -981,14 +981,31 @@ def _gyp_sources(text: str, target: str | None) -> set[str] | None:
         return None
 
 
+def _gyp_odd_sources(text: str) -> bool:
+    """Whether a 'sources' list anywhere in a gyp file (any target, any condition) is not a list of names:
+    _gyp_sources keeps names only, so such an element would be dropped without a word and the list read as whole."""
+    def odd(node) -> bool:
+        if isinstance(node, dict):
+            return any((key in ("sources", "sources+") and (not isinstance(value, list)
+                                                         or not all(isinstance(v, str) for v in value)))
+                       or odd(value) for key, value in node.items())
+        return isinstance(node, list) and any(odd(v) for v in node)
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type != tokenize.COMMENT]
+        return odd(ast.literal_eval(tokenize.untokenize(tokens)))
+    except (ValueError, SyntaxError, tokenize.TokenError, RecursionError):
+        return True
+
+
 def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = False) -> tuple[set[str], bool] | None:
     """(names, unresolved): the file names (relative to the copy) in the build list of the copy (whole_file: of
     every target of its gyp file), and whether an entry could not be expanded (a list variable, a script other
     than the pinned GN-scraper of the copy), so it may name any file. None when the list cannot be read."""
     info = ZLIB_COPIES[copy]
     base = f"node-v{version}/"
-    listed = _gyp_sources(src.text(base + info["gyp"]), None if whole_file else info["gyp_target"])
-    if listed is None:
+    gyp = src.text(base + info["gyp"])
+    listed = _gyp_sources(gyp, None if whole_file else info["gyp_target"])
+    if listed is None or _gyp_odd_sources(gyp):
         return None
     names: set[str] = set()
     unresolved = False
@@ -1010,10 +1027,11 @@ def compiled_sources(src: Sources, version: str, copy: str, whole_file: bool = F
                 unresolved = True
             continue
         prefix = next((p for p in info["prefixes"] if entry.startswith(p)), None)
-        if prefix is not None:
-            unresolved |= not _add_name(names, entry[len(prefix):])
-        elif re.search(r"[<>]!?@?\(", entry):  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v), >!(cmd), >!@(cmd)
+        rest = entry[len(prefix):] if prefix is not None else entry  # the prefix of the copy is the only expansion read
+        if re.search(r"[<>]!?@?\(", rest):  # <(v), <@(v), <!(cmd), <!@(cmd), >(v), >@(v), >!(cmd), >!@(cmd), anywhere
             unresolved = True  # an expansion this tool does not resolve
+        elif prefix is not None:
+            unresolved |= not _add_name(names, rest)
         elif info["relative_in_copy"]:
             unresolved |= not _add_name(names, entry)
     return names, unresolved
