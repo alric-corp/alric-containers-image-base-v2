@@ -93,7 +93,7 @@ O bloco `role_hom` do JSON declara a role operacional da conta HOM: `count` 1, `
 
 1. A sessão administrativa independente relê a role, a trust, a inline e as associações conforme CL-10 §4.10, após a janela de consistência. Codex C publica o recibo sanitizado na #41.
 2. A coordenação confere o dossiê privado e integra, com dupla revisão, a autorização em `pipeline/identity/d57-readback.json`. O contrato do leitor define os dados esperados do plano e a vinculação ao comentário.
-3. A coordenação despacha `hom-d57-readback.yml` na `develop` que contém o job e essa autorização. O job confere `HEAD` e `origin/develop` contra o SHA do evento antes de chamar o leitor. Codex A registra o run, a tentativa, o SHA e o resultado `PASS` na #234. Um `HOLD` conserva a V-12 fechada.
+3. A coordenação despacha `hom-d57-readback.yml` na `develop` que contém o job e essa autorização. O job confere `HEAD` e `origin/develop` contra o SHA do evento. Também relê a branch protegida no GitHub antes e depois de executar a CLI. Codex A confere o workflow, a ref, o SHA e a conclusão na tentativa oficial e registra o resultado `PASS` na #234. Um `HOLD` conserva a V-12 fechada.
 4. A coordenação usa os três campos `read_back` do resultado para revisar o PR de transição para `READ_BACK` e instalação dos três workflows HOM. A prova do job pertence ao SHA e à tentativa publicados.
 
 [Formato do recibo e da autorização](../../pipeline/identity/recibo-d57.md).
