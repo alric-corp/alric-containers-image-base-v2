@@ -273,6 +273,19 @@ PROMOTE = 'promote-dev.yml'
 RECORD_FILE = 'cycle-record.json'
 RECORD_ARTIFACT = 'cycle-dev-record-r{run}-a{attempt}'
 CYCLE_WORKFLOW_PATH = f'.github/workflows/{WORKFLOW_FILE}'
+# Pins of the one post-effect HOLD admitted for closure by #179/7333766417.
+# They identify existing evidence and never serve as dispatch or resume inputs.
+D17_HOLD_RUN = 46795777125
+D17_HOLD_SHA = '1f1f72e5ca5c82b4909bc34bb59353e3a2999e44'
+D17_HOLD_RECORD = (15564970515, 'sha256:20b5e9a55fccd3a1a12cc3fddbd92031ecc8c5817be08f96e2bccdf25d92ebfe')
+D17_APPROVAL_RUN = 46796748410
+D17_APPROVAL_REPORT = (15565005417, 'sha256:a3c148e10f29d0f39938089774c7787b5ef3f4c13e740c62ed23e1403ac258c6')
+D17_HOLD_UNIT = 'nodejs24'
+D17_HOLD_RELEASE = 'r46795880386-a1'
+D17_READBACK_WORKFLOW = 'health-collect-dev.yml'
+D17_READBACK_WINDOW = f'dev-v2-hold-r{D17_HOLD_RUN}'
+D17_READBACK_TITLE = f'DEV registry readback {D17_READBACK_WINDOW}'
+D17_CLOSED = 'CLOSED_AFTER_REMEDIATION'
 RESUME_INPUT = re.compile(r'([1-9][0-9]{0,18})(?:-a([1-9][0-9]{0,18}))?')
 SCHEDULE_ID = r'[1-9][0-9]{0,18}'
 DECISION_TOKEN = rf'r{SCHEDULE_ID}-a{SCHEDULE_ID}\.{SCHEDULE_ID}\.{adapter.SHA256}\.{adapter.SHA256}'
@@ -1966,6 +1979,288 @@ def _outputs(environ, **values):
         with open(environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             for name, value in values.items():
                 output.write(f'{name}={value}\n')
+
+
+# ---- closing the D17 incident, with immutable read-only evidence -------------------------------
+
+def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
+    path = f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}'
+    state, body = adapter._get(reader, path)
+    facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
+    repository_id = adapter._object(body.get('repository')).get('id') if facts else None
+    times = [adapter._epoch(body.get(field)) for field in ('created_at', 'run_started_at', 'updated_at')] if facts else []
+    if (not facts or not _whole(repository_id) or adapter._object(body.get('head_repository')).get('id') != repository_id
+            or (facts['id'], facts['run_attempt'], facts['path'], facts['head_sha'], facts['head_branch'],
+                facts['event'], facts['display_title'], facts['status'], facts['conclusion']) != (
+                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', 'workflow_dispatch', title, 'completed', conclusion)
+            or None in times or times != sorted(times)):
+        raise Hold('HOLD_PROOF_RUN', 'the workflow attempt does not have the required identity or completion')
+    return dict(facts, repository_id=repository_id, started=times[1], ended=times[2])
+
+
+def _hold_artifact(reader, run, name, member, pin=None):
+    path = f"/repos/{REPOSITORY}/actions/runs/{run['id']}/artifacts"
+    state, entries = adapter._listing(reader, path, {}, 'artifacts')
+    matches = [entry for entry in entries if entry.get('name') == name] if state == 'OK' else []
+    if len(matches) != 1:
+        raise Hold('HOLD_PROOF_ARTIFACT', f'the run has no unique {name} artifact')
+    artifact = matches[0]
+    expected = {'id': run['id'], 'head_sha': run['head_sha'], 'head_branch': 'develop',
+                'repository_id': run['repository_id'], 'head_repository_id': run['repository_id']}
+    origin = adapter._object(artifact.get('workflow_run'))
+    if (artifact.get('expired') is not False or not _whole(artifact['id']) or not _full(DIGEST, artifact.get('digest'))
+            or any(origin.get(key) != value for key, value in expected.items())
+            or (pin is not None and (artifact['id'], artifact['digest']) != pin)):
+        raise Hold('HOLD_PROOF_ARTIFACT', f'{name} does not bind to the required attempt or immutable digest')
+    return {'run': run['id'], 'attempt': run['run_attempt'], 'workflow': run['path'], 'sha': run['head_sha'], 'id': artifact['id'],
+            'name': name, 'digest': artifact['digest'], 'member': member}
+
+
+def _hold_member(reader, fetcher, artifact, *, approval=False):
+    charge = getattr(reader, 'charge', None)
+    if charge is not None:
+        charge(2)  # one GET for the redirect and one for the authenticated ZIP
+    data = fetcher.artifact_zip(REPOSITORY, artifact['id'])
+    if len(data) > MAX_EVIDENCE_BYTES or 'sha256:' + hashlib.sha256(data).hexdigest() != artifact['digest']:
+        raise Hold('HOLD_PROOF_DIGEST', 'the downloaded ZIP does not match its authenticated digest')
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
+            if (len(set(names)) != len(names) or artifact['member'] not in names or
+                    any('/' in entry.filename or entry.is_dir() or entry.external_attr >> 28 not in (0, 8)
+                        or entry.file_size > MAX_EVIDENCE_BYTES for entry in entries)):
+                raise ValueError('unexpected members')
+            if approval:
+                if 'p1-ready.exit' not in names or archive.read('p1-ready.exit') != b'1\n' \
+                        or any(name.startswith('p2-approve.') for name in names):
+                    raise ValueError('the archive does not prove a first-invocation refusal only')
+            elif names != [artifact['member']]:
+                raise ValueError('unexpected members')
+            content = archive.read(artifact['member'])
+        document = _sibling('route_select').strict_json(content)
+        if not isinstance(document, dict):
+            raise ValueError('the member is not an object')
+    except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+        raise Hold('HOLD_PROOF_MEMBER', f'the ZIP lacks a readable {artifact["member"]}') from error
+    return document, dict(artifact, member_sha256=hashlib.sha256(content).hexdigest())
+
+
+def _registry_check(gates, names, result):
+    checks = gates.get('checks')
+    if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
+        raise Hold('HOLD_PROOF_REGISTRY', 'the report has no structured destination checks')
+    registry = [check for check in checks if check.get('check') == 'registry-repositories']
+    scope = f'checked {len(names)} of {len(names)} catalog repositories: ' + ', '.join(names) + '; '
+    if (len(registry) != 1 or registry[0].get('result') != result
+            or registry[0].get('permission') != 'ecr:DescribeRepositories'
+            or not isinstance(registry[0].get('detail'), str) or not registry[0]['detail'].startswith(scope)
+            or (result == 'PASSED' and registry[0]['detail'] != scope + 'every image-base repository is as expected')):
+        raise Hold('HOLD_PROOF_REGISTRY', 'the CL-13 check does not prove the required result for the entire catalog')
+    return registry[0]
+
+
+def _d17_ancestor(reader, base, head):
+    if base == head:
+        return True
+    target = f'/compare/{base}...{head}'
+    state, body = adapter._get(reader, f'/repos/{REPOSITORY}{target}')
+    return (state == 'OK' and body.get('status') == 'ahead' and _whole(body.get('ahead_by'))
+            and type(body.get('behind_by')) is int and body['behind_by'] == 0
+            and all(adapter._object(body.get(key)).get('sha') == base for key in ('base_commit', 'merge_base_commit'))
+            and all(isinstance(body.get(key), str) and body[key].endswith(target) for key in ('url', 'html_url')))
+
+
+def _hold_job(reader, run, name, conclusion):
+    path = f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs'
+    state, jobs = adapter._listing(reader, path, {}, 'jobs')
+    job = jobs[0] if state == 'OK' and len(jobs) == 1 else {}
+    steps = job.get('steps')
+    return steps if ((job.get('run_id'), job.get('run_attempt'), job.get('head_sha'), job.get('name'), job.get('conclusion'))
+                     == (run['id'], run['run_attempt'], run['head_sha'], name, conclusion) and isinstance(steps, list)) else []
+
+
+def _step_conclusions(steps, name):
+    return [step.get('conclusion') for step in steps if adapter._object(step).get('name') == name]
+
+
+def _d17_approval(reader, fetcher, cycle, build, started, ended, names):
+    run = _hold_attempt(reader, D17_APPROVAL_RUN, STAGE_WORKFLOW['approve'], D17_HOLD_SHA,
+                        f'approve DEV Release {D17_HOLD_RELEASE} by policy', 'failure')
+    if not started <= run['started'] <= run['ended'] <= ended:
+        raise Hold('HOLD_PROOF_RUN', 'the approval is outside the observed cycle')
+    artifact = _hold_artifact(reader, run, f'factory-v2-dev-approve-policy-reports-r{run["id"]}-a1',
+                              'p1-ready.json', D17_APPROVAL_REPORT)
+    report, evidence = _hold_member(reader, fetcher, artifact, approval=True)
+    operation = f'op-promote-r{run["id"]}-a1'
+    release, provenance = (adapter._object(report.get(name)) for name in ('release', 'provenance'))
+    expected_report = {'record': 'approval-policy-report', 'schema_version': 1, 'command': 'approve-by-policy',
+                       'environment': 'DEV', 'op_id': operation, 'decision': 'REFUSED', 'outcome': 'DECLINED',
+                       'exit_code': 1, 'write': None, 'verifier': None}
+    expected_release = {'release_id': D17_HOLD_RELEASE, 'source_run': str(build['run_id']),
+                        'source_attempt': str(build['attempt']), 'source_sha': build['sha'], 'units': cycle['units']}
+    if (any(name not in report or type(report[name]) is not type(value) or report[name] != value
+            for name, value in expected_report.items())
+            or any(release.get(name) != value for name, value in expected_release.items())
+            or not _full(adapter.SHA256, release.get('release_sha256'))
+            or provenance.get('config_sha256') != cycle['config_sha256']
+            or adapter._object(provenance.get('executor')).get('revision') != run['head_sha']):
+        raise Hold('HOLD_PROOF_APPROVAL', 'the refusal does not bind the release, operation, config and absence of write')
+    if report.get('refusals') != [
+            {'gate': 'TRUST', 'detail': 'not evaluated'}, {'gate': 'SCAN', 'detail': 'not evaluated'},
+            {'gate': 'DESTINATION', 'detail': 'the gates of the destination did not pass'}]:
+        raise Hold('HOLD_PROOF_APPROVAL', 'the approval is not the destination-only refusal before TRUST and SCAN')
+    gates = adapter._object(report.get('destination_gates'))
+    registry = _registry_check(gates, names, 'FAILED')
+    missing = [REGISTRY_PREFIX + member for unit in ('go1-27', 'nodejs26', 'python3-15')
+               for member in (unit, unit + '-dev')]
+    if gates.get('passed') is not False or any(check.get('result') != 'PASSED' for check in gates['checks'] if check != registry) \
+            or any(f"The repository with name '{name}' does not exist" not in registry['detail'] for name in missing):
+        raise Hold('HOLD_PROOF_APPROVAL', 'the refusal does not prove the six D17 repository absences')
+    steps = _hold_job(reader, run, 'Approve DEV Release by policy', 'failure')
+    first = 'Invocation 1 of 2 - approve-by-policy --before-verifier'
+    write = 'Invocation 2 of 2 - approve-by-policy (the only write)'
+    if _step_conclusions(steps, first) != ['failure'] or _step_conclusions(steps, write) != ['skipped']:
+        raise Hold('HOLD_PROOF_APPROVAL_EFFECT', 'the jobs do not prove that the only approval write was skipped')
+    return dict(evidence, operation=operation, release_sha256=release['release_sha256'], gate='DESTINATION',
+                check='registry-repositories', result='FAILED', missing=missing, approval_write=False)
+
+
+def _d17_readback(reader, fetcher, ended, head, now, names):
+    path = f'/repos/{REPOSITORY}/actions/workflows/{D17_READBACK_WORKFLOW}/runs'
+    since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(ended))
+    state, rows = adapter._listing(reader, path, {'branch': 'develop', 'event': 'workflow_dispatch',
+                                                 'created': '>=' + since}, 'workflow_runs')
+    if state != 'OK':
+        raise Hold('HOLD_PROOF_READBACK_HISTORY', 'the readback workflow listing is not complete')
+    candidates = [row for row in rows if row.get('display_title') == D17_READBACK_TITLE]
+    if not candidates:
+        raise Hold('HOLD_PROOF_READBACK_MISSING', 'the OIDC readback for this closure has not been published')
+    # The listing presents the latest attempt. The first successful, authenticated a1
+    # is the closure proof, even if an unrelated or rejected observation came later.
+    for row in candidates:
+        try:
+            return _d17_readback_attempt(reader, fetcher, row, ended, head, now, names)
+        except Hold as refused:
+            failure = refused
+    raise failure
+
+
+def _d17_readback_attempt(reader, fetcher, row, ended, head, now, names):
+    sha = row.get('head_sha')
+    if not _full(adapter.SHA, sha) or not _d17_ancestor(reader, sha, head):
+        raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the readback is not a first attempt at a protected ancestor')
+    run = _hold_attempt(reader, row['id'], D17_READBACK_WORKFLOW, sha, D17_READBACK_TITLE, 'success')
+    if not ended < run['started'] <= run['ended'] <= now:
+        raise Hold('HOLD_PROOF_READBACK_TIME', 'the readback did not run after the held cycle and before the evaluation')
+    steps = _hold_job(reader, run, 'Health collection DEV', 'success')
+    if _step_conclusions(steps, 'Read the DEV registry gate under OIDC') != ['success']:
+        raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the run did not execute the guarded OIDC readback')
+    artifact = _hold_artifact(reader, run, f'factory-v2-dev-health-collect-reports-r{run["id"]}-a1',
+                              'registry-readback.json')
+    report, evidence = _hold_member(reader, fetcher, artifact)
+    operation = f'op-promote-r{run["id"]}-a1'
+    expected = {'record': 'dev-registry-readback', 'schema_version': 1, 'environment': 'DEV', 'source_sha': sha,
+                'op_id': operation, 'window': D17_READBACK_WINDOW, 'oidc_session': f'github-r{run["id"]}-a1-h0-registry',
+                'failure': None}
+    guard = adapter._object(report.get('guard'))
+    allowlist = _sibling('health_collect_guard').READ_OPERATIONS
+    allowed = {f'{service} {operation}' for service, operations in allowlist.items() for operation in operations}
+    required = {'sts AssumeRoleWithWebIdentity', 'sts GetCallerIdentity', 'ecr DescribeRepositories'}
+    seen = guard.get('seen')
+    if (any(key not in report or type(report[key]) is not type(value) or report[key] != value for key, value in expected.items())
+            or not _full(adapter.SHA256, report.get('config_sha256')) or guard.get('refused') != []
+            or guard.get('allowed') != {service: sorted(operations) for service, operations in allowlist.items()}
+            or not isinstance(seen, list) or not all(isinstance(operation, str) and operation in allowed for operation in seen)
+            or seen != sorted(set(seen)) or not required <= set(seen)
+            or type(guard.get('describe_repositories')) is not int or guard['describe_repositories'] != len(names)):
+        raise Hold('HOLD_PROOF_READBACK', 'the report does not bind the OIDC session, operation, commit and read coverage')
+    started, finished = (adapter._epoch(report.get(key)) for key in ('started_at', 'finished_at'))
+    if started is None or finished is None or not run['started'] <= started <= finished <= run['ended']:
+        raise Hold('HOLD_PROOF_READBACK_TIME', 'the measured reads are outside this attempt')
+    gates = adapter._object(report.get('destination_gates'))
+    _registry_check(gates, names, 'PASSED')
+    return dict(evidence, operation=operation, config_sha256=report['config_sha256'], checked_repositories=names,
+                check='registry-repositories', result='PASSED', started_at=report['started_at'],
+                finished_at=report['finished_at'])
+
+
+def _d17_later_refusals(reader, fetcher, original, latest, cycle, decision, now):
+    """The pinned incident is a1. Any later attempt needs its own authenticated pre-effect refusal."""
+    proofs, ended = [], original['ended']
+    run_id, title = original['id'], original['display_title']
+    for attempt in range(2, latest + 1):
+        try:
+            run = _hold_attempt(reader, run_id, WORKFLOW_FILE, D17_HOLD_SHA, title, 'failure', attempt=attempt)
+            artifact = _hold_artifact(reader, run, RECORD_ARTIFACT.format(run=run_id, attempt=attempt), RECORD_FILE)
+            document, evidence = _hold_member(reader, fetcher, artifact)
+            read = check_record(document)
+            hold, finops = adapter._object(read['hold']), adapter._object(document.get('finops'))
+            steps = _hold_job(reader, run, 'Run the DEV cycle', 'failure')
+            expected = dict(cycle, attempt=str(attempt), op_id=cycle_op_id(str(run_id), str(attempt)))
+            if (not ended <= run['started'] <= run['ended'] <= now or read['cycle'] != expected
+                    or read['outcome'] != 'HOLD' or read['entries'] or read['links'] or read['build_sha'] is not None
+                    or read['advances'] or document.get('decisions') != [] or document.get('destination_waits', []) != []
+                    or any(field in document for field in ('schedule_decision', 'resumed_from', 'governed_origin', 'dev_result'))
+                    or finops.get('preflights') != [] or any(field not in finops or finops[field] is not None
+                                                            for field in ('measurement', 'alert'))
+                    or (hold.get('stage'), hold.get('code'), hold.get('decision'), hold.get('detail')) != (
+                        'schedule', 'GOVERNED_ADMISSION_REFUSED', decision, 'governed admission refused before the first effect')
+                    or not _full(r'[A-Z][A-Z0-9_]*', hold.get('cause')) or type(hold.get('dispatches')) is not int or hold['dispatches'] != 0
+                    or _step_conclusions(steps, 'Run the cycle') != ['failure']
+                    or _step_conclusions(steps, 'Upload the cycle record') != ['success']):
+                raise Hold('LATER_ATTEMPT_EFFECT_NOT_PROVEN', 'the record and job do not prove an admission refusal before effect')
+        except Hold as error:
+            raise Hold('HOLD_PROOF_LATER_ATTEMPT', f'a{attempt}: {error.code}: {error.detail}') from error
+        proofs.append(dict(evidence, cause=hold['cause'], dispatches=0))
+        ended = run['ended']
+    return proofs
+
+
+def d17_hold_status(reader, fetcher, row, catalog, head, now):
+    """Reconstruct the terminal fact from the original refusal and the admitted OIDC read, without a write."""
+    result = {'state': 'OPEN_HOLD', 'cycle_run': D17_HOLD_RUN, 'unit': D17_HOLD_UNIT, 'release': D17_HOLD_RELEASE}
+    names = sorted(REGISTRY_PREFIX + member for _, members in catalog for member in members)
+    try:
+        latest = row['run_attempt']
+        if (len(names) != 24 or len(set(names)) != len(names) or not _whole(latest)
+                or (row['id'], row['head_sha']) != (D17_HOLD_RUN, D17_HOLD_SHA)):
+            raise Hold('HOLD_PROOF_SCOPE', 'the admitted D17 attempt and its 24-repository catalog are required')
+        if latest > 1 and (row['status'], row['conclusion']) != ('completed', 'failure'):
+            raise Hold('HOLD_PROOF_LATER_ATTEMPT', 'the latest listed attempt did not conclude with a refusal')
+        run = _hold_attempt(reader, D17_HOLD_RUN, WORKFLOW_FILE, D17_HOLD_SHA, row['display_title'], 'failure')
+        artifact = _hold_artifact(reader, run, RECORD_ARTIFACT.format(run=run['id'], attempt=1), RECORD_FILE, D17_HOLD_RECORD)
+        document, evidence = _hold_member(reader, fetcher, artifact)
+        read = check_record(document)
+        cycle, entries, hold = read['cycle'], read['entries'], adapter._object(read['hold'])
+        intent = adapter._object(document.get('schedule_decision'))
+        title = CYCLE_TITLE.fullmatch(run['display_title'])
+        if (read['outcome'] != 'HOLD' or read['links'] or cycle['units'] != [D17_HOLD_UNIT]
+                or cycle['run_id'] != str(run['id']) or cycle['attempt'] != '1'
+                or cycle['op_id'] != cycle_op_id(str(run['id']), '1') or cycle['window'] != cycle_window(str(run['id']))
+                or cycle['source_sha'] != D17_HOLD_SHA or read['build_sha'] != D17_HOLD_SHA
+                or title is None or title.groups()[:2] != (D17_HOLD_UNIT, D17_HOLD_SHA) or title[4] is None
+                or title[4] != intent.get('decision') or intent.get('key') != title[4].rsplit('.', 1)[-1]
+                or intent.get('window') != '2026-12-02T00:00:00Z'
+                or (hold.get('stage'), hold.get('code')) != ('approve', 'RETRY_NOT_AUTHORIZED')
+                or 'dev_result' in document
+                or [(entry['stage'], entry['units']) for entry in entries] != planned(cycle['units'])[:5]
+                or any(entry['conclusion'] != 'success' for entry in entries[:4])
+                or (entries[-1]['run_id'], entries[-1]['attempt'], entries[-1]['sha'], entries[-1]['conclusion']) != (
+                    D17_APPROVAL_RUN, 1, D17_HOLD_SHA, 'failure')):
+            raise Hold('HOLD_PROOF_CYCLE', 'the record is not the bound post-effect approval HOLD')
+        result.update(cycle=dict(evidence, operation=cycle['op_id']), window=intent['window'], key=intent['key'],
+                      attempts_used=len(read['links']) + 1, max_attempts=retry.DEFAULT_LIMITS.max_attempts)
+        result['refusal'] = _d17_approval(reader, fetcher, cycle, entries[0], run['started'], run['ended'], names)
+        later = _d17_later_refusals(reader, fetcher, run, latest, cycle, title[4], now)
+        if later:
+            result['later_refusals'] = later
+        result['readback'] = _d17_readback(reader, fetcher, run['ended'], head, now, names)
+    except Hold as error:
+        return dict(result, code=error.code, detail=error.detail)
+    except (OSError, ValueError, HTTPException) as error:
+        return dict(result, code='HOLD_PROOF_NOT_READ', detail=type(error).__name__)
+    return dict(result, state=D17_CLOSED)
 
 
 class ScheduledDispatch:
