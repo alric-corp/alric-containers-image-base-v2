@@ -416,5 +416,179 @@ class ClosureTests(unittest.TestCase):
         self.assertRegex(buffer.getvalue(), r"\ARESULT nodejs22=REJECT\(.*\) nodejs24=REJECT\(.*\) approval=none\n\Z")
 
 
+
+PACKAGE = {"tag": "cve_fixture", "sha256": "e" * 64, "ref_object": "f" * 40, "usable": True}
+SOURCE = "c" * 64
+APPROVED = {"nodejs22": ("22.99.1", SOURCE)}
+
+
+def closure_component(name, advisories, klass="A"):
+    rows = [{"id": i, "decision": d, "basis": "closure " + i} for i, d in advisories]
+    decisions = {d for _, d in advisories}
+    state = "AFFECTED" if "AFFECTED" in decisions else "INCONCLUSIVE" if "UNDECIDED" in decisions or klass == "C" else "COMPLETE"
+    return {"name": name, "version": "1.0.0", "class": klass, "state": state, "basis": "fixture", "advisories": rows}
+
+
+def closure_of(components, version="22.99.1"):
+    states = {c["state"] for c in components}
+    return {"schema": closure.PROPOSAL_SCHEMA, "algorithm": closure.ALGORITHM, "approval": "none",
+            "policy": "NODE_BUILD_ANY_VULNERABILITY", "sources_manifest_sha256": "a" * 64, "cvelist": dict(PACKAGE),
+            "units": {"nodejs22": {"node_version": version, "result": "REJECT" if "AFFECTED" in states else "INDETERMINATE",
+                                   "components": components, "counts": {}}}}
+
+
+def proof_of(findings=(), zlib=(), version="22.99.1", package=None, source=SOURCE):
+    package = package or {"tag": PACKAGE["tag"], "sha256": PACKAGE["sha256"], "commit": PACKAGE["ref_object"], "usable": True}
+    return {"schema": closure.source_proof().PROPOSAL_SCHEMA, "approval": "none", "sources_manifest_sha256": "b" * 64,
+            "cvelist": package, "units": {"nodejs22": {
+                "node_version": version, "node_source_sha256": source,
+                "zlib": {"set": "fixture", "state": "fixture", "advisories": [
+                    {"cve": c, "decision": d, "copies": [{"copy": "deps/zlib", "state": s}]} for c, d, s in zlib]},
+                "v8": {"state": "INCONCLUSIVE", "basis": "fixture"},
+                "findings": [{"component": n, "cve": c, "decision": d, "copies": [{"copy": "deps/" + n, "state": s}]}
+                             for n, c, d, s in findings]}}}
+
+
+class CompositionTests(unittest.TestCase):
+    """The link of the slice c3 to the closure: the source proof is taken only for the same cvelistV5 package and the
+    approved release and Node source of this checkout, else refused; and an absence proved for one advisory never
+    approves the rest of its component."""
+
+    def composed(self, components, proof):
+        return closure.compose(closure_of(components), proof, "d" * 64, APPROVED)["units"]["nodejs22"]
+
+    def states(self, unit):
+        return {c["name"]: c["state"] for c in unit["components"]}
+
+    def test_an_absence_proved_for_one_advisory_never_approves_its_component(self):
+        proof = proof_of(findings=[("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")])
+        cases = {
+            "another advisory still undecided": ([("CVE-2026-58055", "AFFECTED"), ("CVE-2016-1544", "UNDECIDED")], "INCONCLUSIVE", "INDETERMINATE"),
+            "every other advisory decided": ([("CVE-2026-58055", "AFFECTED"), ("CVE-2016-1544", "UNAFFECTED")], "COMPLETE", "PASS"),
+            "another advisory affected": ([("CVE-2026-58055", "AFFECTED"), ("CVE-2016-1545", "AFFECTED")], "AFFECTED", "REJECT"),
+        }
+        for case, (advisories, state, result) in cases.items():
+            with self.subTest(case=case):
+                unit = self.composed([closure_component("nghttp2", advisories)], proof)
+                row = next(a for a in unit["components"][0]["advisories"] if a["id"] == "CVE-2026-58055")
+                self.assertEqual(row["decision"], "UNAFFECTED")
+                self.assertIn("deps/nghttp2 ABSENT", row["basis"])
+                self.assertEqual((unit["components"][0]["state"], unit["result"]), (state, result))
+
+    def test_a_present_cited_code_keeps_the_advisory_affected_and_an_undecided_proof_changes_nothing(self):
+        proof = proof_of(findings=[("icu", "CVE-2026-137326", "AFFECTED", "PRESENT"), ("sqlite", "CVE-2026-119586", "UNDETERMINED", "UNDETERMINED"),
+                                   ("nghttp2", "CVE-2026-58055", "EXCLUDED", "ABSENT")])
+        unit = self.composed([closure_component("icu", [("CVE-2026-137326", "AFFECTED")]),
+                              closure_component("sqlite", [("CVE-2026-119586", "AFFECTED")]),
+                              closure_component("nghttp2", [("CVE-2026-58055", "UNDECIDED")])], proof)
+        icu, sqlite, nghttp2 = unit["components"]
+        self.assertEqual((icu["state"], icu["advisories"][0]["decision"]), ("AFFECTED", "AFFECTED"))
+        self.assertIn("deps/icu PRESENT", icu["advisories"][0]["basis"])
+        self.assertEqual((sqlite["advisories"][0]["decision"], sqlite["advisories"][0]["basis"]), ("AFFECTED", "closure CVE-2026-119586"))
+        self.assertEqual((nghttp2["state"], nghttp2["advisories"][0]["decision"]), ("INCONCLUSIVE", "UNDECIDED"))
+
+    def test_zlib_takes_the_per_copy_decisions_of_the_source_proof(self):
+        cases = {
+            "one copy unfixed": ([("CVE-2026-27171", "AFFECTED", "UNFIXED"), ("CVE-2016-9840", "UNDETERMINED", "UNDETERMINED")], "AFFECTED"),
+            "undetermined left": ([("CVE-2016-9840", "UNDETERMINED", "UNDETERMINED"), ("CVE-2026-90001", "NOT_AFFECTED", "FIXED")], "INCONCLUSIVE"),
+            "every advisory decided": ([("CVE-2026-90001", "NOT_AFFECTED", "FIXED")], "COMPLETE"),
+            "a rejected record and the rest decided": ([("CVE-2026-90002", "EXCLUDED", "ABSENT"), ("CVE-2026-90001", "NOT_AFFECTED", "FIXED")], "COMPLETE"),
+            "a rejected record and one undetermined": ([("CVE-2026-90002", "EXCLUDED", "ABSENT"), ("CVE-2016-9840", "UNDETERMINED", "UNDETERMINED")], "INCONCLUSIVE"),
+            "a decision outside the vocabulary": ([("CVE-2026-90003", "MAYBE", "FIXED")], "INCONCLUSIVE"),
+        }
+        for case, (zlib, state) in cases.items():
+            with self.subTest(case=case):
+                unit = self.composed([closure_component("zlib", [], klass="C"), closure_component("v8", [], klass="C")], proof_of(zlib=zlib))
+                self.assertEqual(self.states(unit), {"zlib": state, "v8": "INCONCLUSIVE"})
+                self.assertEqual([a["id"] for a in unit["components"][0]["advisories"]], [c for c, _, _ in zlib])
+
+    def test_a_proof_of_another_package_release_or_source_is_refused_never_half_applied(self):
+        components = [closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")]), closure_component("zlib", [], klass="C")]
+        findings, zlib = [("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")], [("CVE-2026-90001", "NOT_AFFECTED", "FIXED")]
+        good = {"tag": PACKAGE["tag"], "sha256": PACKAGE["sha256"], "commit": PACKAGE["ref_object"], "usable": True}
+        package, release, source = "another cvelistV5 package", "approved release", "another Node source"
+        cases = {
+            "another tag": (closure_of(components), proof_of(findings, zlib, package={**good, "tag": "cve_other"}), APPROVED, package),
+            "another package digest": (closure_of(components), proof_of(findings, zlib, package={**good, "sha256": "0" * 64}), APPROVED, package),
+            "another commit": (closure_of(components), proof_of(findings, zlib, package={**good, "commit": "0" * 40}), APPROVED, package),
+            "an unusable package in the proof": (closure_of(components), proof_of(findings, zlib, package={**good, "usable": False}), APPROVED, package),
+            "an unusable package in the closure": ({**closure_of(components), "cvelist": {**PACKAGE, "usable": False}}, proof_of(findings, zlib), APPROVED, package),
+            "another schema": (closure_of(components), {**proof_of(findings, zlib), "schema": "other"}, APPROVED, "not a proposal"),
+            "not a proposal": (closure_of(components), {**proof_of(findings, zlib), "approval": "approved"}, APPROVED, "not a proposal"),
+            "the unit missing in the proof": (closure_of(components), {**proof_of(findings, zlib), "units": {}}, APPROVED, "has no nodejs22"),
+            "a proof of another release": (closure_of(components), proof_of(findings, zlib, version="22.99.2"), APPROVED, release),
+            "a closure of another release": (closure_of(components, version="22.99.2"), proof_of(findings, zlib, version="22.99.2"), APPROVED, release),
+            "no approved release in the checkout": (closure_of(components), proof_of(findings, zlib), {}, release),
+            "another Node source": (closure_of(components), proof_of(findings, zlib, source="0" * 64), APPROVED, source),
+            "no Node source": (closure_of(components), proof_of(findings, zlib, source=None), APPROVED, source),
+        }
+        for case, (given, proof, approved, reason) in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(closure.ClosureError, reason):
+                    closure.compose(given, proof, "d" * 64, approved)
+        composed = closure.compose(closure_of(components), proof_of(findings, zlib), "d" * 64, APPROVED)
+        self.assertEqual(composed["source_proof"]["units"]["nodejs22"], {"node_version": "22.99.1", "node_source_sha256": SOURCE})
+        self.assertEqual((composed["source_proof"]["sha256"], composed["source_proof"]["sources_manifest_sha256"]), ("d" * 64, "b" * 64))
+        self.assertEqual(self.states(composed["units"]["nodejs22"]), {"nghttp2": "COMPLETE", "zlib": "COMPLETE"})
+
+    def test_the_composition_never_touches_the_closure_it_was_given_and_is_deterministic(self):
+        given = closure_of([closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")])])
+        before = closure.dump(given)
+        proof = proof_of(findings=[("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")])
+        first, second = closure.compose(given, proof, "d" * 64, APPROVED), closure.compose(given, proof, "d" * 64, APPROVED)
+        self.assertEqual(closure.dump(given), before)
+        self.assertEqual(closure.dump(first), closure.dump(second))
+
+    def test_the_cli_reads_the_proof_from_its_checked_sources_and_binds_it_to_the_checkout(self):
+        """decidir --prova-fonte: the proof is decided again from its own Sources (never a JSON taken as given), bound to
+        the approved release of the checkout, and a refusal prints one RESULT FAIL line and no proposal."""
+        real = closure.source_proof()
+        calls = []
+
+        class Tool:
+            PROPOSAL_SCHEMA = real.PROPOSAL_SCHEMA
+            dump = staticmethod(real.dump)
+
+            def __init__(self, proof, approved):
+                self.proof, self.approved = proof, approved
+
+            def Sources(self, root):
+                calls.append(("Sources", Path(root).name))
+                return root
+
+            def decidir(self, src):
+                calls.append(("decidir", Path(src).name))
+                return self.proof
+
+            def unit_release(self, unit):
+                calls.append(("unit_release", unit))
+                return (*self.approved[unit], {})
+
+        given = closure_of([closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")])])
+        original_sources, original_decidir, original_tool = closure.Sources, closure.decidir, closure.source_proof
+        try:
+            closure.Sources = lambda root: calls.append(("closure Sources", Path(root).name)) or root
+            closure.decidir = lambda src: json.loads(closure.dump(given))
+            for case, approved, code, line in (
+                    ("bound", APPROVED, 0, r'"source_proof":'),
+                    ("another approved source", {"nodejs22": ("22.99.1", "0" * 64)}, 1, r"\ARESULT FAIL sources: nodejs22: the source proof read another Node source")):
+                with self.subTest(case=case):
+                    calls.clear()
+                    tool = Tool(proof_of(findings=[("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")]), approved)
+                    closure.source_proof = lambda tool=tool: tool
+                    buffer = io.StringIO()
+                    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(buffer):
+                        (Path(tmp) / "c1").mkdir()
+                        (Path(tmp) / "c3").mkdir()
+                        rc = closure.main(["decidir", str(Path(tmp) / "c1"), "--prova-fonte", str(Path(tmp) / "c3"), "--json"])
+                    self.assertEqual(rc, code, buffer.getvalue())
+                    self.assertRegex(buffer.getvalue(), line)
+                    self.assertEqual(calls, [("closure Sources", "c1"), ("Sources", "c3"), ("decidir", "c3"), ("unit_release", "nodejs22")])
+                    if code:
+                        self.assertNotIn('"units"', buffer.getvalue())
+        finally:
+            closure.Sources, closure.decidir, closure.source_proof = original_sources, original_decidir, original_tool
+
+
 if __name__ == "__main__":
     unittest.main()
