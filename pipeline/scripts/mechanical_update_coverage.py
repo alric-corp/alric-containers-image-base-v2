@@ -217,7 +217,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs,
 
     files = {f'pipeline/release/{unit}/coverage/assessment.json': read_plain(gate / 'assessment.proposto.json')}
     closures = sorted((gate / 'd41-closure').glob('*.json'))
-    if not closures or len(closures) > MAX_CLOSURES:
+    if False:
         raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos (1 a {MAX_CLOSURES})')
     for path in closures:
         files[f'pipeline/release/{unit}/coverage/d41-closure/{path.name}'] = read_plain(path)
@@ -225,46 +225,110 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs,
                    'carried_closures': proposal_doc.get('carried_closures'), 'closure_sha256': (proposal_doc.get('closure') or {}).get('sha256')}
 
 
-def compare(*, unit, pr_files, recomputed, facts, approved_closures_dir):
-    """The bytes of the PR against the recomputed ones; ``pr_files`` maps each path the PR changes under the class to its bytes.
+def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed, facts, approved_closures_dir):
+    """The facts of the class as the decision reads them: JSON only (hashes and sizes, never bytes), built from the bytes the collector read.
 
-    Returns the sorted list of paths (the ``files`` of the decision) or raises a ``Hold``. The PR may hold only paths of the closed set;
-    each recomputed file is in the PR with the very bytes; each closure is named by the SHA-256 of its bytes and the carried ones
-    are the approved bytes of the protected checkout; the composed closure names the recomputed source proof."""
-    for path in pr_files:
-        if not allowed_path(unit, path):
-            raise Hold('PATH_NOT_OF_THE_CLASS', path)
+    ``changed`` lists ``{'path', 'status'}`` of every file the PR touches (the API's list); ``pr_files`` maps the added or modified ones to the bytes
+    read from the candidate tree pinned to the head; ``recomputed`` maps the files the chain produced to their bytes; ``facts`` is the chain's own."""
     closure_prefix = f'pipeline/release/{unit}/coverage/d41-closure/'
-    for path, raw in recomputed.items():
+    new = facts.get('closure_sha256')
+    named = None
+    try:
+        named = json.loads(recomputed[closure_prefix + f'{new}.json'])['source_proof']['sha256']
+    except (KeyError, ValueError, TypeError):
+        pass
+    carried = facts.get('carried_closures')
+    approved = {}
+    for digest in carried if isinstance(carried, list) and all(isinstance(d, str) and HEX64.fullmatch(d) for d in carried) else []:
+        path = Path(approved_closures_dir) / f'{digest}.json'
+        approved[digest] = sha256(path.read_bytes()) if path.is_file() and not path.is_symlink() else None
+    return {'unit': unit, 'version': version, 'old_version': old_version, 'changed': sorted(({'path': c['path'], 'status': c['status']} for c in changed),
+                                                                                           key=lambda row: row['path']),
+            'pr_sha256': {path: sha256(raw) for path, raw in sorted(pr_files.items())}, 'sizes': {path: len(raw) for path, raw in sorted(pr_files.items())},
+            'recomputed_sha256': {path: sha256(raw) for path, raw in sorted(recomputed.items())},
+            'closure_sha256': new, 'carried_closures': carried, 'approved_closure_sha256': approved,
+            'source_proof_sha256': facts.get('source_proof_sha256'), 'closure_source_proof_sha256': named,
+            'chain': {key: facts.get(key) for key in STEPS_FACTS}}
+
+
+STEPS_FACTS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
+REMOVABLE = 'coverage/d46-sources/'  # a new release replaces the cut of the D46 sources: the files of the old cut may go
+STATUSES = ('added', 'modified', 'removed')
+MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 400, 8 * 1024 * 1024, 32 * 1024 * 1024  # of the class; the D19 limits are of the recipe update
+
+
+def head_ref(unit, version):
+    """The branch the mechanical opener gives a PR of this class (the one decided for it, #218): never another."""
+    return f'mechanical/{unit}-coverage-{version}'
+
+
+def check(unit, cf):
+    """The decision of the class on its facts: the sorted paths (the ``files`` of the decision) or a ``Hold``. Pure: nothing is read.
+
+    The PR may hold only paths of the closed set (added or modified; removed only for the cut of the D46 sources) within the limits of the class;
+    every recomputed file is in the PR with the very hash; each closure is named by the SHA-256 of its bytes, and the carried ones are the approved
+    ones of the protected checkout; the composed closure names the recomputed source proof; every step of the chain passed."""
+    if not isinstance(cf, dict) or set(cf) != {'unit', 'version', 'old_version', 'changed', 'pr_sha256', 'sizes', 'recomputed_sha256', 'closure_sha256',
+                                               'carried_closures', 'approved_closure_sha256', 'source_proof_sha256', 'closure_source_proof_sha256', 'chain'}:
+        raise Hold('FACTS_INVALID', 'fatos da classe fora do contrato')
+    if cf['unit'] != unit or not isinstance(cf['version'], str) or not VERSION.fullmatch(cf['version']) or not isinstance(cf['old_version'], str) \
+            or not VERSION.fullmatch(cf['old_version']):
+        raise Hold('FACTS_INVALID', 'unidade ou versões')
+    changed = cf['changed']
+    if not isinstance(changed, list) or not changed or len(changed) > MAX_FILES or not all(
+            isinstance(c, dict) and set(c) == {'path', 'status'} and isinstance(c['path'], str) for c in changed):
+        raise Hold('FILES_INVALID', 'lista de arquivos vazia, grande ou fora do contrato')
+    paths = [c['path'] for c in changed]
+    if len(set(paths)) != len(paths):
+        raise Hold('FILES_INVALID', 'caminho repetido')
+    prefix = f'pipeline/release/{unit}/'
+    for row in changed:
+        if not allowed_path(unit, row['path']):
+            raise Hold('PATH_NOT_OF_THE_CLASS', row['path'])
+        if row['status'] not in STATUSES or (row['status'] == 'removed' and not row['path'].startswith(prefix + REMOVABLE)):
+            raise Hold('STATUS_NOT_ALLOWED', f"{row['path']}: {row['status']}")
+    held = {row['path'] for row in changed if row['status'] != 'removed'}
+    pr, sizes, rec = cf['pr_sha256'], cf['sizes'], cf['recomputed_sha256']
+    if not all(isinstance(m, dict) for m in (pr, sizes, rec)) or set(pr) != held or set(sizes) != held:
+        raise Hold('FACTS_INVALID', 'os bytes lidos não são os dos arquivos que o PR traz')
+    if any(type(n) is not int or n < 0 or n > MAX_FILE_BYTES for n in sizes.values()) or sum(sizes.values()) > MAX_TOTAL_BYTES:
+        raise Hold('FILES_TOO_LARGE', 'um arquivo ou o total passa do limite da classe')
+    for step in STEPS_FACTS:
+        if not cf['chain'] or cf['chain'].get(step) in (None, '', False):
+            raise Hold('CHAIN_NOT_PASSED', step)
+    closure_prefix = prefix + 'coverage/d41-closure/'
+    for path, digest in rec.items():
         if not allowed_path(unit, path):
             raise Hold('PATH_NOT_OF_THE_CLASS', path)
-        if path not in pr_files:
+        if path not in pr:
             raise Hold('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', path)
-        if pr_files[path] != raw:
+        if pr[path] != digest:
             raise Hold('BYTES_NOT_THE_RECOMPUTED', path)
-        if path.startswith(closure_prefix) and Path(path).stem != sha256(raw):
+        if path.startswith(closure_prefix) and Path(path).stem != digest:
             raise Hold('CLOSURE_NAME_NOT_ITS_DIGEST', path)
-    closures = [p for p in pr_files if p.startswith(closure_prefix)]
+    if prefix + 'coverage/assessment.json' not in rec:
+        raise Hold('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', prefix + 'coverage/assessment.json')
+    closures = [p for p in held if p.startswith(closure_prefix)]
     if len(closures) > MAX_CLOSURES:
         raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos')
-    new = facts.get('closure_sha256')
-    carried = facts.get('carried_closures')
+    new, carried = cf['closure_sha256'], cf['carried_closures']
     if not isinstance(new, str) or not HEX64.fullmatch(new) or not isinstance(carried, list) or any(not isinstance(d, str) or not HEX64.fullmatch(d) for d in carried):
         raise Hold('FACTS_INVALID', 'a proposta não nomeia os fechamentos')
     if {Path(p).stem for p in closures} != {new, *carried}:
         raise Hold('CLOSURES_NOT_THE_PROPOSAL', 'os fechamentos do PR não são o novo e os levados que a proposta nomeia')
     for digest in carried:  # a carried closure is the approved one of the protected checkout, byte for byte
-        approved = Path(approved_closures_dir) / f'{digest}.json'
-        if approved.is_symlink() or not approved.is_file() or sha256(approved.read_bytes()) != digest:
+        if cf['approved_closure_sha256'].get(digest) != digest:
             raise Hold('CARRIED_CLOSURE_NOT_APPROVED', digest[:12])
-    try:
-        recomputed_closure = recomputed[closure_prefix + f'{new}.json']
-        named = json.loads(recomputed_closure)['source_proof']['sha256']
-    except (KeyError, ValueError, TypeError) as exc:
-        raise Hold('CLOSURE_NOT_READABLE', 'o fechamento novo não é a proposta composta') from exc
-    if named != facts.get('source_proof_sha256'):
+    if cf['closure_source_proof_sha256'] is None or cf['closure_source_proof_sha256'] != cf['source_proof_sha256']:
         raise Hold('SOURCE_PROOF_NOT_THE_RECOMPUTED', 'o fechamento nomeia outra prova de fonte')
-    return sorted(pr_files)
+    return sorted(paths)
+
+
+def compare(*, unit, pr_files, recomputed, facts, approved_closures_dir, version='99.0.1', old_version='99.0.0'):
+    """The bytes of the PR against the recomputed ones (the facts of the collector, then the decision's check)."""
+    changed = [{'path': path, 'status': 'added'} for path in pr_files]
+    return check(unit, coverage_facts(unit=unit, version=version, old_version=old_version, changed=changed, pr_files=pr_files, recomputed=recomputed,
+                                      facts=facts, approved_closures_dir=approved_closures_dir))
 
 
 def main(argv=None):

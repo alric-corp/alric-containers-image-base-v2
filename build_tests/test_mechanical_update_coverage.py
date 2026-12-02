@@ -322,6 +322,87 @@ class CompareTests(Base):
         self.refused('CLOSURES_OUT_OF_BOUNDS', pr=pr)
 
 
+class DecisionTests(Base):
+    """The pure decision of the class on its facts (what the collector reads and the decision checks)."""
+
+    def setUp(self):
+        super().setUp()
+        (files, self.chain), _ = self.recalc()
+        self.recomputed = files
+        self.approved = self.root / 'approved'
+        self.approved.mkdir()
+        (self.approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
+        extra = {RELEASE + 'coverage/non-regression.json': b'{"d46":1}\n', RELEASE + f'v{VERSION}/PINS': b'pins\n'}
+        self.pr = {**self.recomputed, **extra}
+        self.changed = [{'path': p, 'status': 'added' if 'd41-closure' in p or '/v22' in p else 'modified'} for p in self.pr]
+
+    def facts(self, **over):
+        args = dict(unit=UNIT, version=VERSION, old_version='22.23.5', changed=self.changed, pr_files=self.pr, recomputed=self.recomputed, facts=self.chain,
+                    approved_closures_dir=self.approved)
+        args.update(over)
+        return cov.coverage_facts(**args)
+
+    def refused(self, code, cf):
+        with self.assertRaises(Hold) as caught:
+            cov.check(UNIT, cf)
+        self.assertEqual(caught.exception.code, code, caught.exception.detail)
+
+    def test_the_head_ref_is_the_one_decided_for_the_class(self):
+        self.assertEqual(cov.head_ref(UNIT, VERSION), 'mechanical/nodejs22-coverage-22.99.1')
+
+    def test_the_recomputed_files_plus_the_validated_ones_are_eligible_and_the_facts_are_json(self):
+        cf = self.facts()
+        json.dumps(cf)
+        self.assertEqual(cov.check(UNIT, cf), sorted(self.pr))
+
+    def test_statuses_and_removals(self):
+        removed = RELEASE + 'coverage/d46-sources/old/MANIFEST'
+        ok = self.facts(changed=[*self.changed, {'path': removed, 'status': 'removed'}])
+        self.assertIn(removed, cov.check(UNIT, ok))
+        for path, status, code in ((RELEASE + 'coverage/assessment.json', 'removed', 'STATUS_NOT_ALLOWED'), (removed, 'renamed', 'STATUS_NOT_ALLOWED'),
+                                   (removed, 'copied', 'STATUS_NOT_ALLOWED')):
+            with self.subTest(path=path, status=status):
+                changed = [c for c in self.changed if c['path'] != path] + [{'path': path, 'status': status}]
+                pr = {p: b for p, b in self.pr.items() if p != path}
+                self.refused(code, self.facts(changed=changed, pr_files=pr))
+
+    def test_a_path_outside_the_class_the_limits_and_a_repeated_path_are_refused(self):
+        self.refused('PATH_NOT_OF_THE_CLASS', self.facts(changed=[*self.changed, {'path': '.github/x.yml', 'status': 'added'}], pr_files={**self.pr, '.github/x.yml': b'x'}))
+        self.refused('FILES_INVALID', self.facts(changed=[*self.changed, self.changed[0]]))
+        self.refused('FILES_INVALID', self.facts(changed=[]))
+        many = [{'path': RELEASE + f'coverage/d46-sources/f{index}', 'status': 'added'} for index in range(cov.MAX_FILES + 1)]
+        self.refused('FILES_INVALID', self.facts(changed=many, pr_files={}))
+        big = RELEASE + 'coverage/d46-sources/big'
+        self.refused('FILES_TOO_LARGE', self.facts(changed=[*self.changed, {'path': big, 'status': 'added'}], pr_files={**self.pr, big: b'x' * (cov.MAX_FILE_BYTES + 1)}))
+        cf = self.facts()
+        cf['sizes'] = {path: cov.MAX_FILE_BYTES for path in cf['sizes']}
+        self.refused('FILES_TOO_LARGE', cf)
+
+    def test_the_facts_must_be_exactly_the_files_the_pr_holds(self):
+        cf = self.facts()
+        self.refused('FACTS_INVALID', {**cf, 'pr_sha256': {p: h for p, h in cf['pr_sha256'].items() if 'PINS' not in p}})
+        self.refused('FACTS_INVALID', {**cf, 'extra': 1})
+        self.refused('FACTS_INVALID', {**cf, 'unit': 'nodejs24'})
+        self.refused('FACTS_INVALID', {**cf, 'version': 'x'})
+        self.refused('FACTS_INVALID', {**cf, 'old_version': None})
+        self.refused('FACTS_INVALID', None)
+
+    def test_every_step_of_the_chain_must_have_passed(self):
+        for step in cov.STEPS_FACTS:
+            with self.subTest(step=step):
+                cf = self.facts()
+                cf['chain'] = {**cf['chain'], step: None}
+                self.refused('CHAIN_NOT_PASSED', cf)
+        self.refused('CHAIN_NOT_PASSED', {**self.facts(), 'chain': {}})
+
+    def test_the_assessment_must_be_among_the_recomputed_files_and_the_closure_digest_must_match(self):
+        assessment = RELEASE + 'coverage/assessment.json'
+        recomputed = {p: b for p, b in self.recomputed.items() if p != assessment}
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', self.facts(recomputed=recomputed))
+        self.refused('SOURCE_PROOF_NOT_THE_RECOMPUTED', {**self.facts(), 'closure_source_proof_sha256': None})
+        self.refused('SOURCE_PROOF_NOT_THE_RECOMPUTED', {**self.facts(), 'closure_source_proof_sha256': None, 'source_proof_sha256': None})  # None on both sides is no agreement
+
+
 class ToolArgumentsTests(unittest.TestCase):
     """The real parsers accept the command lines the module builds. A usage error is exit 2 with ``usage:``; the tools answer a missing input
     with their own RESULT line. The modes that use the network (``capturar``) are never run here."""
