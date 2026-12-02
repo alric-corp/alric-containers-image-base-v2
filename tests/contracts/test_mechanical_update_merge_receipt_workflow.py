@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 sys.path.insert(0, str(ROOT / 'build_tests'))
 import mechanical_update_merge as merge  # noqa: E402
 import mechanical_update_merge_receipt as receipt_mod  # noqa: E402
-from test_mechanical_update_eligibility import BASE  # noqa: E402
+from test_mechanical_update_eligibility import BASE, HEAD  # noqa: E402
 from test_mechanical_update_merge import FakeApi, decision, run as run_merge  # noqa: E402
 
 
@@ -105,7 +105,7 @@ class ReceiptWorkflowTests(unittest.TestCase):
         self.refused(self.mutated('MERGE_RECEIPT: ${{ needs.merge.outputs.receipt }}', 'MERGE_RECEIPT: x'), 'fail the run unless')
         self.refused(self.mutated('          name: factory-v2-mechanical-update-merge-receipt-r${{ github.run_id }}-a${{ github.run_attempt }}\n', '          name: other-r${{ github.run_id }}\n'), 'once')
 
-    def run_outcome(self, *, decision_doc=None, sha='', enabled='true', ref='refs/heads/develop'):
+    def run_outcome(self, *, decision_doc=None, sha='', enabled='true', ref='refs/heads/develop', expected=HEAD, observed=HEAD):
         step = steps_of('verify')['Decide whether this run may merge (a refusal ends in a HOLD receipt and a failed run)']
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -116,7 +116,7 @@ class ReceiptWorkflowTests(unittest.TestCase):
             if sha:
                 (root / 'decision' / 'decision.sha256').write_text(sha + '\n')
             env = {'PATH': os.environ['PATH'], 'RUNNER_TEMP': str(root), 'GITHUB_OUTPUT': str(root / 'out'), 'GITHUB_STEP_SUMMARY': str(root / 'sum'), 'ENABLED': enabled,
-                   'REF': ref, 'PR': '301', 'RUN_ID': '9', 'RUN_ATTEMPT': '1', 'TRUSTED_SHA': BASE}
+                   'REF': ref, 'PR': '301', 'RUN_ID': '9', 'RUN_ATTEMPT': '1', 'TRUSTED_SHA': BASE, 'EXPECTED': expected, 'OBSERVED': observed}
             proc = subprocess.run(['bash', '-c', step['run']], cwd=root, env=env, capture_output=True, text=True, check=False)
             file = root / 'decision' / 'receipt' / 'merge-receipt.json'
             return proc, (root / 'out').read_text(), json.loads(file.read_text()) if file.exists() else None
@@ -156,6 +156,30 @@ class ReceiptWorkflowTests(unittest.TestCase):
                 proc, doc = self.run_receipt_step(exit_code='', outcome=outcome)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual((doc['result'], doc['reasons'][0]['code']), (result, code), proc.stderr)
+
+    def test_the_outcome_step_names_both_heads_and_refuses_a_head_that_is_not_the_expected(self):
+        moved = 'c' * 40
+        cases = {'moved before the first read, no decision': dict(decision_doc=None, observed=moved, code='EXPECTED_HEAD_DIVERGED'),
+                 'expected absent': dict(decision_doc=decision(), expected='', code='EXPECTED_HEAD_INVALID'),
+                 'expected short': dict(decision_doc=decision(), expected='abc', code='EXPECTED_HEAD_INVALID'),
+                 'the verifier saw another head': dict(decision_doc={'decision': 'HOLD', 'reasons': [{'code': 'EXPECTED_HEAD_DIVERGED', 'detail': ''}],
+                                                                    'policy_sha256': 'a' * 64, 'expected_head_sha': HEAD, 'observed_head_sha': moved},
+                                                       code='EXPECTED_HEAD_DIVERGED')}
+        for label, spec in cases.items():
+            with self.subTest(case=label):
+                code = spec.pop('code')
+                proc, out, doc = self.run_outcome(**spec)
+                self.assertEqual((proc.returncode, out.strip(), doc['result'], doc['reasons'][0]['code'], doc['head_sha']), (0, 'refused=true', 'HOLD', code, None), proc.stderr)
+                self.assertEqual(doc['schema_version'], 2)
+        proc, out, doc = self.run_outcome(decision_doc=None, observed=moved)
+        self.assertEqual((doc['expected_head_sha'], doc['observed_head_sha']), (HEAD, moved))
+
+    def test_the_expected_head_reaches_the_verifier_the_outcome_and_only_from_the_input(self):
+        self.assertEqual(TEXT.count('--expected-head-sha "$EXPECTED"'), 2)  # the verifier and the outcome writer
+        self.assertEqual(TEXT.count('--observed-head-sha "$OBSERVED"'), 1)
+        self.assertEqual(TEXT.count('EXPECTED: ${{ inputs.expected_head_sha }}'), 4)  # guard, head, verify, outcome: never inlined in a script
+        self.assertNotIn('${{ inputs.expected_head_sha }}"', TEXT)
+        self.assertEqual(TEXT.count('[ "$sha" = "$EXPECTED" ]'), 1)
 
     def run_record(self, *, merge_receipt='', sealed=None, listing='7', run='9000', attempt='1'):
         steps = steps_of('record')

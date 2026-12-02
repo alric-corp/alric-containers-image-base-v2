@@ -43,7 +43,7 @@ MAX_PAGES = 20
 SHA1 = re.compile(r'[0-9a-f]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DECISION_KEYS = {'decision', 'reasons', 'policy_sha256', 'facts_sha256', 'pr', 'head_sha', 'base_sha', 'unit',
-                 'old_version', 'new_version', 'files', 'author_id', 'checks', 'run', 'trust_binding'}
+                 'old_version', 'new_version', 'files', 'author_id', 'checks', 'run', 'trust_binding', 'expected_head_sha', 'observed_head_sha'}
 RUN_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
 TRUST_BINDING_KEYS = {'gate', 'satisfied_by', 'trust_commit', 'base_sha'}
 RUN_CONTEXT_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
@@ -157,6 +157,7 @@ def validate_decision(decision):
           and decision['reasons'] == []
           and all(isinstance(decision[k], str) and SHA256.fullmatch(decision[k]) for k in ('policy_sha256', 'facts_sha256'))
           and all(isinstance(decision[k], str) and SHA1.fullmatch(decision[k]) for k in ('head_sha', 'base_sha'))
+          and decision['expected_head_sha'] == decision['observed_head_sha'] == decision['head_sha']
           and type(decision['pr']) is int and decision['pr'] >= 1 and type(decision['author_id']) is int
           and all(isinstance(decision[k], str) and decision[k] for k in ('unit', 'old_version', 'new_version'))
           and isinstance(decision['files'], list) and decision['files'] and all(isinstance(f, str) for f in decision['files'])

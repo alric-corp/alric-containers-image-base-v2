@@ -74,6 +74,7 @@ def refusal(code, status):
 def decision(facts=None):
     out = elig.decide(POLICY, json.dumps(facts or update()).encode())
     if out['decision'] == 'ELIGIBLE':
+        out['expected_head_sha'] = out['observed_head_sha'] = out['head_sha']
         out['run'] = dict(RUN)
         out['trust_binding'] = {'gate': 'TRUST_BINDING', 'satisfied_by': 'mechanical-update-verify', 'trust_commit': BASE, 'base_sha': BASE}
     return out
