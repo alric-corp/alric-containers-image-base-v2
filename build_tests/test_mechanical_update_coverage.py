@@ -119,6 +119,7 @@ class RouteAndPathTests(unittest.TestCase):
             with self.assertRaises(Hold) as caught:
                 cov.official_route('nodejs22', root)
             self.assertEqual(caught.exception.code, 'ROUTE_NOT_OFFICIAL')
+            self.frameworks(root, 'nodejs22', ['image-base-nodejs-22'])
             (root / 'nodejs22-dev.yaml').unlink()
             with self.assertRaises(Hold) as caught:
                 cov.official_route('nodejs22', root)
