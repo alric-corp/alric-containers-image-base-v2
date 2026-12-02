@@ -984,6 +984,8 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
     checkout = HERE.parent.parent.resolve()
     if out.resolve().is_relative_to(checkout):
         raise ValueError('a proposta nunca é escrita no checkout: escolha um diretório fora dele')
+    if out.exists() or out.is_symlink():
+        raise ValueError(f'{out} já existe: a proposta sai inteira num diretório novo, nunca sobre outra')
     measured = coverage_json(plain_file(medicao_path))
     if measured.get('schema') != MEASUREMENT_SCHEMA or measured.get('unit') != unit:
         raise ValueError('medição de outro esquema ou de outra unidade')
@@ -1078,6 +1080,7 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
                                           for a in sorted(ARCHES)],
                              'source': {'name': approved_name, 'sha256': sha(approved_bytes), 'deps': approved_deps}},
                 'components': components, 'proposed_assessment_sha256': None, 'reproven_by_the_gate': []}
+    proposed_bytes = None
     if result == 'INHERITABLE':
         # The approved subjects rebound to the new bin/node: same inventory, same components and proofs (the state is
         # kept: unresolved stays INCONCLUSIVE). A proof bound to one executable is listed for the gate to prove again.
@@ -1091,13 +1094,15 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
         if len(proposed['subjects']) > MAX_SUBJECTS:
             raise ValueError(f'o assessment proposto passaria de {MAX_SUBJECTS} sujeitos: retire um sujeito antigo por revisão')
         proposed_bytes = (json.dumps(proposed, indent=2, sort_keys=True, ensure_ascii=False) + '\n').encode()
-        out.mkdir(parents=True, exist_ok=True)
-        (out / 'assessment.proposto.json').write_bytes(proposed_bytes)
         proposal['proposed_assessment_sha256'] = sha(proposed_bytes)
         proposal['reproven_by_the_gate'] = sorted(
             {c['name'] for s in rebound for c in s['components']
              for proof in [c['proof']] + [a['proof'] for a in c['advisories']]
              if isinstance(proof, dict) and proof.get('kind') in BINARY_BOUND_PROOFS})
+    # The whole set, in a destination that did not exist: a proposal never shares a directory with an earlier one.
+    out.mkdir(parents=True, exist_ok=False)
+    if proposed_bytes is not None:
+        (out / 'assessment.proposto.json').write_bytes(proposed_bytes)
     write(out / 'proposta.json', proposal)
     return proposal
 

@@ -84,6 +84,7 @@ OUTPUT_FILES = ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig")
 SOURCE_FILENAME_TEMPLATE = "node-v{version}.tar.xz"  # the signed source tarball, under package_url_template
 MAX_SOURCE_UNPACKED = 3 * 1024 * 1024 * 1024  # bytes of all members together: an archive past it is refused
 MAX_SOURCE_MEMBERS = 400_000
+DEPS_TREE_FORMAT = "deps-tree-v2"  # one JSON array per member: [kind, mode, digest or link target, path]
 
 
 # Reasons a redirect target is refused for, matched on the generator's hop message with the URL taken out. Only the
@@ -401,11 +402,14 @@ def deps_digests(tarball: bytes, prefix: str) -> tuple[dict[str, str], dict[str,
     """The digest of each deps/<component> tree of a signed source tarball, read from its members (nothing is
     extracted, no link is followed), and the SHA-256 of the files directly under deps/.
 
-    The digest of a tree is the SHA-256 of its lines, one per member below deps/<component>/, sorted by that
-    relative path: "file <x|-> <sha256> <path>", "dir - - <path>", "symlink - <target> <path>", "hardlink - <target>
-    <path>" (x: any execute bit). Every member must lie under <prefix>/, once, with a plain path; any other type
-    (device, FIFO) is refused. Two tarballs give the same digest exactly when the trees hold the same paths, types,
-    execute bits, contents and link targets."""
+    The digest of a tree (format DEPS_TREE_FORMAT) is the SHA-256 of the line "deps-tree-v2" followed by one line
+    per member below deps/<component>/, sorted by that relative path. Each line is a JSON array with escaped,
+    delimited fields (no field can end another, whatever spaces or line breaks a path or a link target holds):
+    ["file", "x"|"-", <sha256>, <path>], ["dir", "-", "-", <path>], ["symlink", "-", <target>, <path>],
+    ["hardlink", "-", <target>, <path>] (x: any execute bit). Every member of the tarball must lie under <prefix>/,
+    once, with a plain path, and be a regular file, a directory or a link: any other type (device, FIFO) is refused
+    wherever it is. Two tarballs give the same digest exactly when the trees hold the same paths, types, execute
+    bits, contents and link targets."""
     base = f"{prefix}/deps/"
     trees: dict[str, list[tuple[str, str]]] = {}
     files: dict[str, str] = {}
@@ -425,6 +429,8 @@ def deps_digests(tarball: bytes, prefix: str) -> tuple[dict[str, str], dict[str,
                 total += max(member.size, 0)
                 if len(seen) > MAX_SOURCE_MEMBERS or total > MAX_SOURCE_UNPACKED:
                     raise ProducerError("source", "the source tarball exceeds the producer's limits")
+                if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                    raise ProducerError("source", f"member {name[:120]!r} is a special file")
                 if not name.startswith(base):
                     continue
                 component, _, inner = name[len(base):].partition("/")
@@ -440,21 +446,20 @@ def deps_digests(tarball: bytes, prefix: str) -> tuple[dict[str, str], dict[str,
                 if member.isreg():
                     handle = archive.extractfile(member)
                     digest = hashlib.file_digest(handle, "sha256").hexdigest() if handle else sha256(b"")
-                    line = f"file {'x' if member.mode & 0o111 else '-'} {digest} {inner}"
+                    fields = ["file", "x" if member.mode & 0o111 else "-", digest, inner]
                 elif member.isdir():
-                    line = f"dir - - {inner}"
+                    fields = ["dir", "-", "-", inner]
                 elif member.issym():
-                    line = f"symlink - {member.linkname} {inner}"
-                elif member.islnk():
-                    line = f"hardlink - {member.linkname} {inner}"
+                    fields = ["symlink", "-", member.linkname, inner]
                 else:
-                    raise ProducerError("source", f"deps/{component}/{inner[:100]} is a special file")
-                trees.setdefault(component, []).append((inner, line))
+                    fields = ["hardlink", "-", member.linkname, inner]
+                trees.setdefault(component, []).append(
+                    (inner, json.dumps(fields, ensure_ascii=True, separators=(",", ":"))))
     except (tarfile.TarError, lzma.LZMAError, EOFError) as exc:
         raise ProducerError("source", f"the source tarball cannot be read: {exc}") from exc
     if not trees:
         raise ProducerError("source", f"the source tarball has no {base} tree")
-    digests = {component: sha256("".join(line + "\n" for _, line in sorted(lines)).encode())
+    digests = {component: sha256((DEPS_TREE_FORMAT + "\n" + "".join(line + "\n" for _, line in sorted(lines))).encode())
                for component, lines in sorted(trees.items())}
     return digests, dict(sorted(files.items()))
 
@@ -507,7 +512,7 @@ def montar(capture_dir: Path, out: Path, policy: ReleasePolicy) -> dict[str, byt
             raise ProducerError("source", f"{name} is {sha256(body)}, the signed manifest says {signed[name]}")
         deps, deps_files = deps_digests(body, f"node-v{version}")
         source = {"name": name, "url": policy.source["url"], "sha256": signed[name], "prefix": f"node-v{version}",
-                  "deps": deps, "deps_files": deps_files}
+                  "deps": deps, "deps_files": deps_files, "deps_format": DEPS_TREE_FORMAT}
 
     # 3. PINS in the generator's own bytes, then the whole chain again in the verifier's pinned mode.
     pins_text = format_pins_text(

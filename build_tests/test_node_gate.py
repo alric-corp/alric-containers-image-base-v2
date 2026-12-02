@@ -1197,6 +1197,39 @@ class InventoryProposalTests(unittest.TestCase):
                 self.assertIsNone(proposal['proposed_assessment_sha256'])
                 self.assertFalse((self.outside / f'p-{state}' / 'assessment.proposto.json').exists())
 
+    def test_a_proposal_never_shares_a_directory_with_an_earlier_one(self):
+        produced = self.candidate()
+        first = self.run_inventory(produced, out='same')
+        self.assertEqual(first['result'], 'INHERITABLE')
+        before = {p.name: p.read_bytes() for p in (self.outside / 'same').iterdir()}
+        self.assertEqual(set(before), {'proposta.json', 'assessment.proposto.json'})
+        differs = self.candidate(inventory={**INVENTORY, 'uv': '1.53.0'})
+        with self.assertRaisesRegex(ValueError, 'já existe'):
+            self.run_inventory(differs, out='same')
+        self.assertEqual({p.name: p.read_bytes() for p in (self.outside / 'same').iterdir()}, before)  # untouched
+        fresh = self.run_inventory(differs, out='fresh')
+        self.assertEqual(fresh['result'], 'DIFFERS')
+        self.assertEqual({p.name for p in (self.outside / 'fresh').iterdir()}, {'proposta.json'})  # the whole set
+        (self.outside / 'dangling').symlink_to(self.outside / 'nowhere')
+        with self.assertRaisesRegex(ValueError, 'já existe'):
+            self.run_inventory(differs, out='dangling')
+
+    def test_a_destination_created_while_the_proposal_is_computed_is_refused(self):
+        differs = self.candidate(inventory={**INVENTORY, 'uv': '1.53.0'})
+        target = self.outside / 'raced'
+        original = gate.coverage_json
+
+        def plant_then_read(raw):  # runs after the first check: another writer creates the destination meanwhile
+            if not target.exists():
+                target.mkdir()
+                (target / 'assessment.proposto.json').write_text('stale\n')
+            return original(raw)
+
+        with patch.object(gate, 'coverage_json', side_effect=plant_then_read):
+            with self.assertRaises(FileExistsError):
+                self.run_inventory(differs, out='raced')
+        self.assertEqual({p.name for p in target.iterdir()}, {'assessment.proposto.json'})  # nothing joined it
+
     def test_a_tree_moved_to_another_directory_is_a_change(self):
         moved = {**{k: v for k, v in DEPS.items()}, 'simdutf': {'simdutf.h': b'// simdutf\n'}}
         proposal = self.run_inventory(self.candidate(deps=moved))

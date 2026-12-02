@@ -1494,15 +1494,15 @@ class SignedProducerTests(ProducerCase):
 # --- the source label: deps/<component> digests for the D41 inventory (#217, slice (b)) ---------------------------
 
 def tree_digest(lines: list[str]) -> str:
-    """The digest the producer documents, computed here from lines written by hand."""
-    return sha("".join(line + "\n" for line in lines).encode())
+    """The digest the producer documents (format deps-tree-v2), computed here from JSON lines written by hand."""
+    return sha(("deps-tree-v2\n" + "".join(line + "\n" for line in lines)).encode())
 
 
 EXPECTED_DEPS = {
-    "uv": tree_digest(["dir - - include", f"file - {sha(b'#define UV_VERSION_MINOR 52' + bytes([10]))} include/uv.h"]),
-    "zlib": tree_digest([f"file x {sha(b'#!/bin/sh' + bytes([10]))} configure", "dir - - contrib",
-                         "symlink - ../zlib.h contrib/link.h",
-                         f"file - {sha(b'#define ZLIB_VERSION \"1.3.2\"' + bytes([10]))} zlib.h"]),
+    "uv": tree_digest(['["dir","-","-","include"]', f'["file","-","{sha(b"#define UV_VERSION_MINOR 52" + bytes([10]))}","include/uv.h"]']),
+    "zlib": tree_digest([f'["file","x","{sha(b"#!/bin/sh" + bytes([10]))}","configure"]', '["dir","-","-","contrib"]',
+                         '["symlink","-","../zlib.h","contrib/link.h"]',
+                         f'["file","-","{sha(b"#define ZLIB_VERSION " + bytes([34]) + b"1.3.2" + bytes([34, 10]))}","zlib.h"]']),
 }
 EXPECTED_DEPS_FILES = {"README.md": sha(b"# deps" + bytes([10]))}
 
@@ -1519,6 +1519,21 @@ class SourceInventoryTests(ProducerCase):
 
     def test_deps_digests_cover_paths_types_execute_bits_contents_and_link_targets(self) -> None:
         self.assertEqual(rel.deps_digests(SOURCE, SRC), (EXPECTED_DEPS, EXPECTED_DEPS_FILES))
+
+    def test_a_link_target_or_a_path_never_moves_the_boundary_of_a_field(self) -> None:
+        def tree(*members):
+            return rel.deps_digests(make_source([(SRC, "dir", b"", 0o755), (f"{SRC}/deps", "dir", b"", 0o755),
+                                                 (f"{SRC}/deps/c", "dir", b"", 0o755), *members]), SRC)[0]["c"]
+        x = sha(b"x")
+        # Claude A's pair (#326 P3-1): one link whose target holds a line break and a forged second line, against a
+        # link and a file whose name holds a space. In the space-separated lines of before, both gave one digest.
+        forged = tree((f"{SRC}/deps/c/r", "symlink", f"x p\nfile - {x} q".encode(), 0o777))
+        honest = tree((f"{SRC}/deps/c/p", "symlink", b"x", 0o777), (f"{SRC}/deps/c/q r", "file", b"x", 0o644))
+        self.assertNotEqual(forged, honest)
+        # a space in a link target against a space in a path: "symlink - a b c" was both
+        self.assertNotEqual(tree((f"{SRC}/deps/c/c", "symlink", b"a b", 0o777)),
+                            tree((f"{SRC}/deps/c/b c", "symlink", b"a", 0o777)))
+        self.assertEqual(rel.DEPS_TREE_FORMAT, "deps-tree-v2")
 
     def test_each_change_moves_only_the_digest_of_its_component(self) -> None:
         def changed(path: str, kind: str, data: bytes, mode: int) -> dict[str, str]:
@@ -1548,6 +1563,7 @@ class SourceInventoryTests(ProducerCase):
             "an absolute path": [*SOURCE_MEMBERS, ("/etc/passwd", "file", b"", 0o644)],
             "a member twice": [*SOURCE_MEMBERS, (f"{SRC}/deps/uv/include/uv.h", "file", b"again\n", 0o644)],
             "a FIFO in deps": [*SOURCE_MEMBERS, (f"{SRC}/deps/zlib/pipe", "fifo", b"", 0o644)],
+            "a FIFO outside deps": [*SOURCE_MEMBERS, (f"{SRC}/src/pipe", "fifo", b"", 0o644)],
             "no deps tree": [m for m in SOURCE_MEMBERS if "/deps" not in m[0]],
             "a component name that is not plain": [*SOURCE_MEMBERS, (f"{SRC}/deps/bad name/x.c", "file", b"", 0o644)],
         }
@@ -1602,7 +1618,7 @@ class SignedSourceTests(ProducerCase):
         self.assertEqual(set(tree_bytes(out)), OUTPUT | {"source.json"})
         self.assertEqual(json.loads((out / "source.json").read_bytes()), {
             "name": SOURCE_NAME, "url": SOURCE_URL, "sha256": sha(SOURCE), "prefix": SRC,
-            "deps": EXPECTED_DEPS, "deps_files": EXPECTED_DEPS_FILES})
+            "deps": EXPECTED_DEPS, "deps_files": EXPECTED_DEPS_FILES, "deps_format": "deps-tree-v2"})
         production = json.loads((out / "PRODUCAO.json").read_bytes())
         self.assertEqual(production["source"], {"name": SOURCE_NAME, "url": SOURCE_URL, "sha256": sha(SOURCE)})
         # The release material is the same with and without the label: only source.json and its PRODUCAO entry differ.

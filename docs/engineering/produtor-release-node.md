@@ -147,14 +147,17 @@ Por isso o `verificar --escopo release` contra o repositório aponta só o `PINS
 ## 9. Inventário D41 de candidata nova (#217, fatia (b))
 
 **O produtor entrega a fonte.** O `adquirir --source` e o `montar` entregam o tarball de fonte assinado e o `source.json`.
+- **Teto:** o tarball de fonte passa pelo mesmo coletor e pelo mesmo teto dos tarballs binários (`MAX_TARBALL_BYTES`, 64 MiB). As fontes de 22.23.5 e 24.22.3 têm 50,5 MB e 56,8 MB.
+- **Acima do teto,** o `adquirir --source` falha fechado: HOLD, nada é perdido. Subir o teto é mudança revisada.
+- **Membros especiais:** um membro que não seja arquivo, diretório ou link (dispositivo, FIFO) é recusado em qualquer ponto do tarball.
 
-**O digest de cada árvore `deps/<componente>`** é o SHA-256 das linhas:
-- `file <x|-> <sha256> <caminho>`;
-- `dir - - <caminho>`;
-- `symlink - <alvo> <caminho>`;
-- `hardlink - <alvo> <caminho>`.
+**O digest de cada árvore `deps/<componente>`** (formato `deps-tree-v2`, registrado no `source.json`) é o SHA-256 da linha `deps-tree-v2` seguida de uma linha por membro. Cada linha é um array JSON, com campos escapados e delimitados:
+- `["file","x"|"-",<sha256>,<caminho>]`;
+- `["dir","-","-",<caminho>]`;
+- `["symlink","-",<alvo>,<caminho>]`;
+- `["hardlink","-",<alvo>,<caminho>]`.
 
-As linhas são ordenadas pelo caminho relativo à pasta do componente. Dois tarballs dão o mesmo digest exatamente quando as árvores têm os mesmos caminhos, tipos, bits de execução, conteúdos e alvos de link. A ordem do arquivo e as datas não contam.
+Um espaço ou uma quebra de linha num caminho ou num alvo nunca desloca a fronteira de um campo. As linhas são ordenadas pelo caminho relativo à pasta do componente. Dois tarballs dão o mesmo digest exatamente quando as árvores têm os mesmos caminhos, tipos, bits de execução, conteúdos e alvos de link. A ordem do arquivo e as datas não contam.
 
 **O `node_gate.py` mede e compara** (`pipeline/scripts/node_gate.py`).
 
