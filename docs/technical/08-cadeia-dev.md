@@ -388,6 +388,12 @@ digests dos dois membros. O que **não prova**: que o destino siga assim hoje (o
 tem AWS), nem assinatura, scan, consumer smoke ou promoção, que vêm dos runs de cada etapa.
 Para a cadeia até a promoção por release, vale a matriz da #52 apenas nas releases que ela cita.
 
+**Ressalva sobre a D54 (`nodejs24`).** A D54 de 2026-12-02 (run `46795880386`) publicou e assinou
+a release `r46795880386-a1` de `nodejs24`, que parou na aprovação DEV (recusada pelo gate de
+destino, #36, comentário 7333152043). Essa release **não é baseline nova**: a entrada de
+`nodejs24` da tabela acima segue sendo `r44453233335-a1`, e nenhuma linha desta seção passa a
+citar a D54 como baseline.
+
 ### Unidades sem baseline (`NO_BASELINE`)
 
 Nenhuma delas tem entrada em `pipeline/cycle-baselines.json`. O avaliador do ciclo não decide
