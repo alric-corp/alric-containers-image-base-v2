@@ -38,7 +38,10 @@ Também fica inutilizável quando não é legível ou passa de um teto.
 1. **CVE nomeado por uma release de segurança do Node** (índice `nodejs/security-wg`): decide a faixa `patched` dela (`node_patched` do D46), **nunca o rótulo do componente** (§1.3).
 2. **Registro CNA do produto, só pelas entradas com a identidade do upstream.** Um nome de produto sozinho não prova identidade:
    - **upstream:** a entrada nomeia o repositório do upstream, ou um fornecedor dele (por exemplo `OpenSSL`, `Unicode`, `c-ares`);
-   - **outro projeto:** toda entrada que nomeia o produto é de outro projeto, pelo próprio repositório ou porque o fornecedor dela é o dono de um repositório que o registro nomeia (`sfackler` e `sfackler/rust-openssl`). O advisory é `EXCLUDED`, salvo se o feed do repositório ou a página do fornecedor o nomeia. A entrada de outro produto no mesmo registro nunca decide, e basta uma entrada do produto sem esse vínculo para o registro ficar com identidade não provada;
+   - **outro projeto:** toda entrada que nomeia o produto nomeia um repositório próprio, outro que o do upstream (um homônimo provado pela própria entrada). O advisory é `EXCLUDED`, salvo se o feed do repositório ou a página do fornecedor o nomeia.
+     - A entrada de outro produto no mesmo registro nunca decide, nem empresta o repositório dela.
+     - O fornecedor sozinho não prova nada, mesmo sendo o dono de um repositório que a entrada de outro produto nomeia. Exemplos: `sfackler` e `sfackler/rust-openssl`; `nodejs` e `nodejs/undici` (Codex C, 7355000014).
+     - Basta uma entrada do produto sem repositório próprio para o registro ficar com identidade não provada;
    - **identidade não provada:** `n/a`, pacote de distribuição (Red Hat), outro fornecedor sem repositório (a extensão `openssl` do PHP). Não decide: o advisory fica `UNDECIDED`, salvo pelo advisory do repositório (passo 3).
 
    As entradas do upstream seguem a semântica CVE 5 do D46 (`cna_state`), com um passo conservador a mais: uma regra cujo limite superior ordenável já exclui a versão não se aplica, seja qual for o início dela.
@@ -107,6 +110,8 @@ Com a mesma captura, os estados dos componentes não mudam. Duas decisões de ad
 - a CVE-2025-3416 nomeia o repositório `sfackler/rust-openssl` só numa entrada que não é o produto (o pacote `rust-openssl`). A entrada que nomeia o produto é a do pacote `openssl` da Red Hat, sem repositório. Por isso o advisory fica `UNDECIDED` (identidade não provada), e não `EXCLUDED`.
 
 Os registros de distribuição (Red Hat) e os `n/a` já eram `UNDECIDED`. Continuam assim, agora com a base "identidade não provada".
+
+**Segundo corretivo (02/12).** O dono comum de dois produtos do mesmo registro deixou de valer como vínculo. Com a mesma captura, a proposta real é a mesma, byte a byte (`b3f7f929…`), porque nenhum registro real dependia desse vínculo.
 
 ## 3. Para o ato 8 (#36)
 

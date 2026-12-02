@@ -247,7 +247,8 @@ class ClosureTests(unittest.TestCase):
 
     def test_a_product_name_alone_is_no_identity(self):
         homonyms = {
-            # the Rust crate "openssl" (sfackler/rust-openssl): another project, proven by its repository
+            # the Rust crate "openssl": its entry names no repository; the record's sfackler/rust-openssl is another
+            # product's entry (rust-openssl), so the shared owner is no link to this one: not proven
             "CVE-2023-53159": {"cveMetadata": {"cveId": "CVE-2023-53159", "state": "PUBLISHED", "assignerShortName": "mitre"},
                                "containers": {"cna": {"affected": [
                                    {"vendor": "sfackler", "product": "openssl", "defaultStatus": "unaffected",
@@ -273,18 +274,19 @@ class ClosureTests(unittest.TestCase):
         _, _, proposal = self.decide(records={**RECORDS, **homonyms})
         openssl = self.component(proposal, "nodejs22", "openssl")
         rows = {a["id"]: (a["decision"], a.get("identity")) for a in openssl["advisories"]}
-        self.assertEqual(rows["CVE-2023-53159"], ("EXCLUDED", "OTHER"))
+        self.assertEqual(rows["CVE-2023-53159"], ("UNDECIDED", "UNPROVEN"))
         self.assertEqual(rows["CVE-2026-90010"], ("UNDECIDED", "UNPROVEN"))
         self.assertEqual(rows["CVE-2026-90011"], ("UNDECIDED", "UNPROVEN"))
         self.assertEqual(rows["CVE-2026-90012"], ("AFFECTED", "UPSTREAM"))
         self.assertEqual(rows["CVE-2026-90013"], ("UNDECIDED", "UNPROVEN"))
         self.assertEqual(rows["CVE-2026-90014"], ("EXCLUDED", "OTHER"))
         self.assertEqual(rows["CVE-2026-90001"], ("AFFECTED", "UPSTREAM"))
-        self.assertIn("sfackler/rust-openssl", self.advisory(openssl, "CVE-2023-53159")["basis"])
+        self.assertIn("vendor sfackler", self.advisory(openssl, "CVE-2023-53159")["basis"])
+        self.assertIn("someone/openssl-fork", self.advisory(openssl, "CVE-2026-90014")["basis"])
         # a record the vendor page names is the component's even when its CNA entry is of another project
         _, _, proposal = self.decide(records={**RECORDS, **homonyms},
-                                     pages={**PAGES, "openssl": PAGES["openssl"] + b" CVE-2023-53159"})
-        row = self.advisory(self.component(proposal, "nodejs22", "openssl"), "CVE-2023-53159")
+                                     pages={**PAGES, "openssl": PAGES["openssl"] + b" CVE-2026-90014"})
+        row = self.advisory(self.component(proposal, "nodejs22", "openssl"), "CVE-2026-90014")
         self.assertEqual(row["decision"], "UNDECIDED")
 
     def test_only_the_entries_that_name_the_product_speak_for_it(self):
@@ -300,10 +302,14 @@ class ClosureTests(unittest.TestCase):
                                                    {"vendor": "OpenSSL", "product": "openssl", "repo": "https://github.com/openssl/openssl",
                                                     "versions": [{"version": "3.0.0", "lessThan": "3.0.1", "status": "affected"}]}),
                                             ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
-            # the brotli entry's vendor owns the repository the record names: another project, bound to the product
+            # the brotli entry's vendor owns the repository another product's entry names: the same owner of two
+            # products is no link from this entry to that repository (Codex C, 7355000014): not proven
             "the vendor owns the other repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone"},
                                                             {"packageName": "brotli-rs", "collectionURL": "https://github.com/someone/brotli-rs"}),
-                                                     ("EXCLUDED", "OTHER"), "COMPLETE"),
+                                                     ("UNDECIDED", "UNPROVEN"), "INCONCLUSIVE"),
+            # a homonym proven by its own entry, which names its own repository: another project
+            "a homonym with its own repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone", "repo": "https://github.com/someone/brotli-fork"}),
+                                                  ("EXCLUDED", "OTHER"), "COMPLETE"),
             # a repository of another owner says nothing of this entry
             "another owner's repository": (record("CVE-2026-90020", {**brotli, "vendor": "someone"},
                                                   {"packageName": "x", "collectionURL": "https://github.com/other/x"}),
@@ -320,6 +326,31 @@ class ClosureTests(unittest.TestCase):
                 advisory = self.advisory(row, "CVE-2026-90020")
                 self.assertEqual((advisory["decision"], advisory.get("identity")), decision)
                 self.assertEqual(row["state"], state)
+
+    def test_a_second_product_of_the_same_owner_never_proves_the_first_is_another_project(self):
+        """Codex C, 7355000014: the same CNA record before and after an entry of another product (Undici, with its
+        repository nodejs/undici) of the vendor that the brotli entry names without a repository. The brotli entry is
+        not proven another project's by it: UNDECIDED / INCONCLUSIVE before and after, with the brotli entry's bytes
+        the same."""
+        brotli = {"vendor": "nodejs", "product": "brotli", "defaultStatus": "unaffected",
+                  "versions": [{"version": "1.0.0", "lessThan": "1.2.0", "status": "affected"}]}
+        undici = {"vendor": "nodejs", "product": "undici", "repo": "https://github.com/nodejs/undici",
+                  "versions": [{"version": "6.0.0", "lessThan": "6.0.1", "status": "affected"}]}
+
+        def record(*entries):
+            return {"cveMetadata": {"cveId": "CVE-2026-90021", "state": "PUBLISHED", "assignerShortName": "mitre"},
+                    "containers": {"cna": {"affected": [dict(e) for e in entries]}}}
+
+        seen = []
+        for case, doc in (("brotli alone", record(brotli)), ("brotli and undici", record(brotli, undici))):
+            with self.subTest(case=case):
+                _, _, proposal = self.decide(records={**RECORDS, "CVE-2026-90021": doc})
+                row = self.component(proposal, "nodejs22", "brotli")
+                advisory = self.advisory(row, "CVE-2026-90021")
+                self.assertEqual((advisory["decision"], advisory.get("identity"), row["state"]), ("UNDECIDED", "UNPROVEN", "INCONCLUSIVE"))
+                self.assertNotIn("nodejs/undici", advisory["basis"])
+                seen.append(json.dumps(doc["containers"]["cna"]["affected"][0], sort_keys=True))
+        self.assertEqual(seen[0], seen[1])
 
     def test_the_authenticated_copy_of_a_feed_is_bounded_and_never_follows_a_refusal_for_size(self):
         write = "import sys; sys.stdout.buffer.write(b'a' * {})"

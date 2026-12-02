@@ -693,27 +693,20 @@ def entry_identity(entry: dict, info: dict) -> str | None:
 
 def record_identity(record: dict, info: dict) -> tuple[str, list[dict], str]:
     """(UPSTREAM, the upstream entries, basis) | (OTHER, [], the other project) | (UNPROVEN, [], basis). Only the
-    entries that name the product speak for it: an entry of another product in the same record never decides. A
-    record with no upstream entry is OTHER only when every entry that names the product is another project's, by its
-    own repository or by its vendor being the owner of a repository the record names (sfackler and
-    sfackler/rust-openssl); any other entry naming the product leaves it UNPROVEN."""
+    entries that name the product speak for it: an entry of another product in the same record never decides, nor
+    lends its repository to them. A record with no upstream entry is OTHER only when every entry that names the
+    product names a repository of its own, another than the upstream's (a homonym proven by itself). A vendor alone
+    proves nothing, even when it owns a repository that another product's entry of the record names (the same owner
+    of two products is no link between the evaluated entry and that repository): any other entry naming the product
+    leaves it UNPROVEN."""
     entries = [e for e in record.get("containers", {}).get("cna", {}).get("affected", []) or [] if isinstance(e, dict)]
     named = [(k, e) for k, e in ((entry_identity(e, info), e) for e in entries) if k is not None]
     upstream = [e for k, e in named if k == "UPSTREAM"]
     if upstream:
         return "UPSTREAM", upstream, "the CNA names the upstream (vendor or repository)"
-    own = info.get("repo", "").lower()
-    in_record = {r for e in entries for r in _repos_of(e)} - {own}
-    others: set[str] = set()
-    for kind, entry in named:
-        vendor = entry.get("vendor").strip().lower() if isinstance(entry.get("vendor"), str) else ""
-        bound = _repos_of(entry) - {own} if kind == "OTHER" else {r for r in in_record if vendor and r.split("/")[0] == vendor}
-        if not bound:
-            break
-        others |= bound
-    else:
-        if named:
-            return "OTHER", [], f"the record is of another project ({', '.join(sorted(others))})"
+    if named and all(kind == "OTHER" for kind, _ in named):
+        others = {r for _, entry in named for r in _repos_of(entry)} - {info.get("repo", "").lower()}
+        return "OTHER", [], f"the record is of another project ({', '.join(sorted(others))})"
     vendors = sorted({str(e.get("vendor")) for k, e in named if k == "UNPROVEN"})
     return "UNPROVEN", [], f"the CNA names the product but not its upstream (vendor {', '.join(vendors) or 'absent'})"
 
