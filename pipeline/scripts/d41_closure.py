@@ -830,8 +830,10 @@ def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> d
     of the closure, of the approved release: the same Node version on the three sides and the approved Node source.
     Then: zlib (class C) takes the per-copy decisions of the proof; an advisory of the closure the proof decides
     takes its decision (NOT_AFFECTED: UNAFFECTED; AFFECTED stays AFFECTED); anything else the proof says decides
-    nothing; and every state is recomputed by the closure's own rule, so an absence proved for one advisory never
-    approves the rest of its component."""
+    nothing; and the state of a component whose state comes from its advisories is recomputed by the closure's own
+    rule, so an absence proved for one advisory never approves the rest of its component. A component the closure
+    did not read (INCONCLUSIVE with no list) is never touched by a finding: no state better than the closure's or
+    the proof's ever comes out."""
     if not (isinstance(proof, dict) and proof.get("schema") == source_proof().PROPOSAL_SCHEMA and proof.get("approval") == "none"
             and isinstance(proof.get("units"), dict)):
         raise ClosureError("the source proof is not a proposal of d41_source_proof")
@@ -876,7 +878,11 @@ def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> d
             decision = SOURCE_PROOF_DECISION.get(finding.get("decision")) if component else None
             if decision is None:
                 continue  # the proof decides nothing: the closure's decision stays
-            for advisory in component["advisories"]:
+            if _component_state(component["advisories"]) != component["state"]:
+                # a state that does not come from the component's advisories (a source not captured, no rule, class C:
+                # INCONCLUSIVE with no list): the closure did not read it, and no finding touches it
+                continue
+            for advisory in component["advisories"]:  # a finding that matches no advisory changes nothing
                 if advisory["id"] == finding.get("cve"):
                     advisory.update(decision=decision, basis=f"source proof per compiled copy: {_copies(finding)}")
             component["state"] = _component_state(component["advisories"])

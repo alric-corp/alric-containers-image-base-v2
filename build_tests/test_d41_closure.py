@@ -549,6 +549,34 @@ class CompositionTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(closure.ClosureError, "the source proof of zlib contradicts itself"):
                 self.composed(copy.deepcopy(components), proof_of(zlib_doc=doc))
 
+    def test_a_finding_never_touches_a_component_the_closure_did_not_read(self):
+        """Claude A, 7358729144 (P2): a component the closure left INCONCLUSIVE with no list (a feed or a page not
+        captured, no rule, class C) is not read; a decided finding of the proof has no advisory there to decide, and
+        recomputing its empty list would give COMPLETE. The loop of the findings touches a component only when an
+        advisory of the closure matches the finding and the component's state comes from its own advisories; else the
+        closure's component stays as it was. A read component with the matched advisory still recomputes."""
+        unread = {"name": "nghttp2", "version": "1.0.0", "class": "A", "state": "INCONCLUSIVE",
+                  "basis": "the repository feed was not captured", "advisories": []}
+        not_from_list = {**closure_component("sqlite", [("CVE-2026-119586", "UNAFFECTED")], klass="B"), "state": "INCONCLUSIVE",
+                         "basis": "the vendor page was not captured"}
+        untouched = {
+            "an unread component and a NOT_AFFECTED finding": ([unread], [("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")]),
+            "an unread component and an AFFECTED finding": ([unread], [("nghttp2", "CVE-2026-58055", "AFFECTED", "PRESENT")]),
+            "a state that does not come from the list": ([not_from_list], [("sqlite", "CVE-2026-119586", "NOT_AFFECTED", "ABSENT")]),
+            "a finding of an advisory the closure did not list": ([closure_component("icu", [("CVE-2026-1", "AFFECTED")])],
+                                                                  [("icu", "CVE-2026-137326", "NOT_AFFECTED", "ABSENT")]),
+        }
+        for case, (components, findings) in untouched.items():
+            with self.subTest(case=case):
+                given = copy.deepcopy(components)
+                unit = self.composed(copy.deepcopy(components), proof_of(findings=findings))
+                self.assertEqual(unit["components"], given)
+                self.assertNotEqual(unit["result"], "PASS")
+        read = [closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED"), ("CVE-2016-1544", "UNAFFECTED")])]
+        unit = self.composed(read, proof_of(findings=[("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")]))
+        self.assertEqual((unit["components"][0]["state"], unit["result"]), ("COMPLETE", "PASS"))
+        self.assertIn("deps/nghttp2 ABSENT", unit["components"][0]["advisories"][0]["basis"])
+
     def test_a_proof_of_another_package_release_or_source_is_refused_never_half_applied(self):
         components = [closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")]), closure_component("zlib", [], klass="C")]
         findings, zlib = [("nghttp2", "CVE-2026-58055", "NOT_AFFECTED", "ABSENT")], [("CVE-2026-90001", "NOT_AFFECTED", "FIXED")]

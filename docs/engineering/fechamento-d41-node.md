@@ -141,7 +141,8 @@ Os registros de distribuição (Red Hat) e os `n/a` já eram `UNDECIDED`. Contin
   - **Prova que se contradiz:** um estado que a própria lista não dá (por exemplo, `COMPLETE` com um registro afetado, ou um estado fora de `AFFECTED`, `COMPLETE` e `INCONCLUSIVE`) é recusado inteiro, com `RESULT FAIL`.
   - **Conjunto do zlib:** são todos os registros do pacote do `cvelistV5` que a CNA liga ao zlib (`is_zlib_advisory` da (c3)), sem feed de repositório nem página do fornecedor. Um `COMPLETE` do zlib vale para esse conjunto.
 - **Os advisories que a prova decide nos outros componentes** (icu, nghttp2 e sqlite) recebem a decisão dela, pelo mesmo mapa. Os que ela não decide ficam como estavam no fechamento.
-- **O estado de cada componente** é recalculado pela regra do §1. Por isso, a ausência provada de um trecho afasta só o advisory que cita esse trecho, nunca o componente inteiro.
+- **O estado de cada componente** é recalculado pela regra do §1 quando vem dos próprios advisories. Por isso, a ausência provada de um trecho afasta só o advisory que cita esse trecho, nunca o componente inteiro.
+- **Um finding só toca um componente** quando um advisory do fechamento casa com o CVE dele e o estado do componente vem desses advisories. Um componente que o fechamento não leu (`INCONCLUSIVE` sem lista, por fonte não capturada, sem regra ou da classe C) fica como está (Claude A, 7358729144). Nunca sai um estado melhor que o do fechamento ou o da prova.
 
 A saída leva `source_proof`, com:
 - o SHA-256 da prova recalculada;
