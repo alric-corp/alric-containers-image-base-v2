@@ -163,6 +163,10 @@ def problems(text):
         out.append('the receipt of merge comes from the fetched writer and fails the run unless it is a success')
     if 'mechanical_update_merge_receipt.py' not in str(fetch.get('run', '')) if fetch else True:
         out.append('merge must fetch the receipt writer from the protected SHA too')
+    fetching = (fetch or {}).get('run', '')
+    compare, promote = fetching.find('[ "$got" = "$want" ]'), fetching.find('mv "$RUNNER_TEMP/fetched/${name}" "$RUNNER_TEMP/exec/${name}"')
+    if '> "$RUNNER_TEMP/fetched/${name}"' not in fetching or '> "$RUNNER_TEMP/exec/' in fetching or not 0 <= compare < promote or 'rm -f "$RUNNER_TEMP/fetched/${name}"' not in fetching:
+        out.append('merge must write a fetched file to a temporary path and promote it to the executed path only after the git object id agrees (git object id)')
     if record.get('needs') != 'merge' or 'always()' not in record.get('if', '') or '!cancelled()' not in record.get('if', '') \
             or record.get('permissions') != {'contents': 'read', 'actions': 'read'}:
         out.append('record must run after merge whatever it did (not cancelled), with contents and actions in read')

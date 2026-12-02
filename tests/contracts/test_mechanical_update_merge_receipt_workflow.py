@@ -40,6 +40,41 @@ class ReceiptWorkflowTests(unittest.TestCase):
     def test_the_contract_holds(self):
         self.assertEqual(problems(TEXT), [])
 
+    def run_fetch(self, *, wrong=()):
+        """The fetch step of merge with a gh that serves this repository's files; ``wrong`` names the files whose announced object id is false."""
+        import base64
+        step = steps_of('merge')['Fetch the executor and the policy from the protected SHA']
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / 'bin').mkdir()
+            gh = root / 'bin' / 'gh'
+            lines = ['#!/bin/sh', 'path="${2#repos/o/r/contents/}"', 'path="${path%%\\?ref=*}"', 'case "$path" in']
+            for rel in ('pipeline/scripts/mechanical_update_eligibility.py', 'pipeline/scripts/mechanical_update_merge.py',
+                        'pipeline/scripts/mechanical_update_merge_receipt.py', 'pipeline/mechanical-update/D19.json'):
+                data = (ROOT / rel).read_bytes()
+                sha = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True, check=True).stdout.decode().strip()
+                if rel.rsplit('/', 1)[1] in wrong:
+                    sha = '0' * 40
+                body = json.dumps({'sha': sha, 'content': base64.b64encode(data).decode()})
+                lines.append(f"  {rel}) printf '%s' '{body}';;")
+            lines += ['  *) exit 9;;', 'esac']
+            gh.write_text('\n'.join(lines) + '\n')
+            os.chmod(gh, 0o755)
+            env = {'PATH': f"{root / 'bin'}:{os.environ['PATH']}", 'RUNNER_TEMP': str(root), 'GH_TOKEN': 't', 'REPO': 'o/r', 'TRUSTED_SHA': 'a' * 40}
+            proc = subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True, text=True, check=False)
+            return proc, sorted(p.name for p in (root / 'exec').glob('*')) if (root / 'exec').exists() else []
+
+    def test_the_fetch_puts_a_file_on_the_executed_path_only_after_its_object_id_agrees(self):
+        proc, files = self.run_fetch()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_merge_receipt.py'])
+        for name in ('mechanical_update_merge_receipt.py', 'mechanical_update_merge.py', 'D19.json'):
+            with self.subTest(refused=name):
+                proc, files = self.run_fetch(wrong=(name,))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn(name, files)  # the refused bytes are nowhere on the path a later always() step would run
+        self.refused(self.mutated('> "$RUNNER_TEMP/fetched/${name}"', '> "$RUNNER_TEMP/exec/${name}"'), 'git object id')
+
     def test_every_script_parses(self):
         for job in ('verify', 'merge', 'record'):
             for name, step in steps_of(job).items():
