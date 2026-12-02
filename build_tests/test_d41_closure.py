@@ -5,6 +5,7 @@ cvelistV5 release package as an archive of an archive of CVE 5 records) is cut a
 inventories of this checkout (nodejs22 and nodejs24, 21 components each).
 """
 from contextlib import redirect_stdout
+import copy
 import hashlib
 import importlib.util
 import io
@@ -437,12 +438,18 @@ def closure_of(components, version="22.99.1"):
                                    "components": components, "counts": {}}}}
 
 
-def proof_of(findings=(), zlib=(), version="22.99.1", package=None, source=SOURCE):
+def c3_state(zlib):
+    """The state d41_source_proof.decidir gives zlib for these decisions (EXCLUDED aside)."""
+    decisions = {d for _, d, _ in zlib} - {"EXCLUDED"}
+    return "AFFECTED" if "AFFECTED" in decisions else "COMPLETE" if decisions <= {"NOT_AFFECTED"} else "INCONCLUSIVE"
+
+
+def proof_of(findings=(), zlib=(), version="22.99.1", package=None, source=SOURCE, zlib_doc=None):
     package = package or {"tag": PACKAGE["tag"], "sha256": PACKAGE["sha256"], "commit": PACKAGE["ref_object"], "usable": True}
     return {"schema": closure.source_proof().PROPOSAL_SCHEMA, "approval": "none", "sources_manifest_sha256": "b" * 64,
             "cvelist": package, "units": {"nodejs22": {
                 "node_version": version, "node_source_sha256": source,
-                "zlib": {"set": "fixture", "state": "fixture", "advisories": [
+                "zlib": zlib_doc if zlib_doc is not None else {"set": "fixture", "state": c3_state(zlib), "advisories": [
                     {"cve": c, "decision": d, "copies": [{"copy": "deps/zlib", "state": s}]} for c, d, s in zlib]},
                 "v8": {"state": "INCONCLUSIVE", "basis": "fixture"},
                 "findings": [{"component": n, "cve": c, "decision": d, "copies": [{"copy": "deps/" + n, "state": s}]}
@@ -501,6 +508,46 @@ class CompositionTests(unittest.TestCase):
                 unit = self.composed([closure_component("zlib", [], klass="C"), closure_component("v8", [], klass="C")], proof_of(zlib=zlib))
                 self.assertEqual(self.states(unit), {"zlib": state, "v8": "INCONCLUSIVE"})
                 self.assertEqual([a["id"] for a in unit["components"][0]["advisories"]], [c for c, _, _ in zlib])
+
+    def test_a_proof_that_did_not_read_zlib_never_makes_it_complete(self):
+        """Claude A, 7358060221 (P2): the c3 proof of a unit it could not read gives zlib INCONCLUSIVE with an empty list
+        and every finding UNDETERMINED. The composition never gives zlib a state better than the proof's own: the
+        closure's INCONCLUSIVE stays, with the proof's reason, and the findings decide nothing. A legitimate COMPLETE
+        (an empty set read, or only not affected and excluded records) still composes to COMPLETE; a proof whose state
+        is not the one its own list gives contradicts itself and is refused whole."""
+        components = [closure_component("zlib", [], klass="C"), closure_component("v8", [], klass="C"),
+                      closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")])]
+        unread = {"state": "INCONCLUSIVE", "basis": "the unit is unusable", "advisories": []}
+        undetermined = [("nghttp2", "CVE-2026-58055", "UNDETERMINED", "UNDETERMINED")]
+        entry = lambda c, d: {"cve": c, "decision": d, "copies": [{"copy": "deps/zlib", "state": "FIXED"}]}
+        composed = {
+            "a unit the proof could not read": (proof_of(undetermined, zlib_doc=unread), "INCONCLUSIVE", "the unit is unusable"),
+            "INCONCLUSIVE over records all read not affected": (
+                proof_of(zlib_doc={"state": "INCONCLUSIVE", "advisories": [entry("CVE-2026-90001", "NOT_AFFECTED")]}), "INCONCLUSIVE", "gives zlib INCONCLUSIVE"),
+            "INCONCLUSIVE with an undetermined record": (proof_of(zlib=[("CVE-2016-9840", "UNDETERMINED", "UNDETERMINED")]),
+                                                         "INCONCLUSIVE", "by the rule of the source proof"),
+            "an empty set read": (proof_of(zlib_doc={"state": "COMPLETE", "advisories": []}), "COMPLETE", "by the rule of the source proof"),
+            "only not affected and excluded": (proof_of(zlib=[("CVE-2026-90001", "NOT_AFFECTED", "FIXED"), ("CVE-2026-90002", "EXCLUDED", "ABSENT")]),
+                                               "COMPLETE", "by the rule of the source proof"),
+        }
+        for case, (proof, state, basis) in composed.items():
+            with self.subTest(case=case):
+                unit = self.composed(copy.deepcopy(components), proof)
+                zlib = next(c for c in unit["components"] if c["name"] == "zlib")
+                self.assertEqual(zlib["state"], state)
+                self.assertIn(basis, zlib["basis"])
+                self.assertEqual(self.states(unit)["nghttp2"], "AFFECTED")  # a finding that decides nothing changes nothing
+        refused = {
+            "COMPLETE claimed over an affected record": {"state": "COMPLETE", "advisories": [entry("CVE-2026-27171", "AFFECTED")]},
+            "AFFECTED claimed with none affected": {"state": "AFFECTED", "advisories": [entry("CVE-2026-90001", "NOT_AFFECTED")]},
+            "INCONCLUSIVE over an affected record": {"state": "INCONCLUSIVE", "advisories": [entry("CVE-2026-27171", "AFFECTED")]},
+            "COMPLETE over an undetermined record": {"state": "COMPLETE", "advisories": [entry("CVE-2016-9840", "UNDETERMINED")]},
+            "no state": {"advisories": []},
+            "a state c3 does not give": {"state": "NOT_AFFECTED", "advisories": []},
+        }
+        for case, doc in refused.items():
+            with self.subTest(case=case), self.assertRaisesRegex(closure.ClosureError, "the source proof of zlib contradicts itself"):
+                self.composed(copy.deepcopy(components), proof_of(zlib_doc=doc))
 
     def test_a_proof_of_another_package_release_or_source_is_refused_never_half_applied(self):
         components = [closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")]), closure_component("zlib", [], klass="C")]

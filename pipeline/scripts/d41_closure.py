@@ -859,8 +859,18 @@ def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> d
             advisories = [{"id": a["cve"], "decision": ZLIB_DECISION.get(a.get("decision"), "UNDECIDED"),
                            "basis": f"source proof per compiled copy: {_copies(a)}"}
                           for a in zlib["advisories"] if isinstance(a, dict) and isinstance(a.get("cve"), str)]
-            by_name["zlib"].update(advisories=advisories, state=_component_state(advisories),
-                                   basis=f"{len(advisories)} advisories of zlib by the rule of the source proof (c3), per compiled copy")
+            # Never a state better than the proof's own. Its list must give its state, save one case: INCONCLUSIVE over
+            # a list that would read COMPLETE, a proof that did not read the unit (empty list): the closure's
+            # INCONCLUSIVE stays, with the proof's reason. Any other disagreement is a proof that contradicts itself.
+            proof_state, derived = zlib.get("state"), _component_state(advisories)
+            if derived != proof_state and (proof_state, derived) != ("INCONCLUSIVE", "COMPLETE"):  # an unknown state too
+                raise ClosureError(f"{unit}: the source proof of zlib contradicts itself (state {proof_state!r}, its advisories give {derived})")
+            if derived == proof_state:
+                by_name["zlib"].update(advisories=advisories, state=proof_state,
+                                       basis=f"{len(advisories)} advisories of zlib by the rule of the source proof (c3), per compiled copy")
+            else:
+                reason = str(zlib.get("basis") or "")[:300]
+                by_name["zlib"]["basis"] = f"{by_name['zlib'].get('basis')}; the source proof gives zlib INCONCLUSIVE" + (f": {reason}" if reason else "")
         for finding in theirs_unit.get("findings") or []:
             component = by_name.get(finding.get("component")) if isinstance(finding, dict) else None
             decision = SOURCE_PROOF_DECISION.get(finding.get("decision")) if component else None

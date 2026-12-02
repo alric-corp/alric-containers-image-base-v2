@@ -135,6 +135,11 @@ Os registros de distribuição (Red Hat) e os `n/a` já eram `UNDECIDED`. Contin
   - `NOT_AFFECTED` vira `UNAFFECTED`;
   - `EXCLUDED` (registro rejeitado pela CNA) continua `EXCLUDED`;
   - qualquer outra decisão fica `UNDECIDED`.
+
+  **Quando a lista entra:** só quando o estado que ela dá, pela regra do §1, é o próprio estado que a prova dá ao zlib. Nunca sai um estado melhor que o da prova.
+  - **Prova que não leu a unidade** (lista vazia e `INCONCLUSIVE`): o zlib fica `INCONCLUSIVE`, com o motivo da prova na base. Uma lista vazia que significa "não li" nunca vira `COMPLETE` (Claude A, 7358060221). O mesmo vale para um `INCONCLUSIVE` sobre uma lista que leria `COMPLETE`.
+  - **Prova que se contradiz:** um estado que a própria lista não dá (por exemplo, `COMPLETE` com um registro afetado, ou um estado fora de `AFFECTED`, `COMPLETE` e `INCONCLUSIVE`) é recusado inteiro, com `RESULT FAIL`.
+  - **Conjunto do zlib:** são todos os registros do pacote do `cvelistV5` que a CNA liga ao zlib (`is_zlib_advisory` da (c3)), sem feed de repositório nem página do fornecedor. Um `COMPLETE` do zlib vale para esse conjunto.
 - **Os advisories que a prova decide nos outros componentes** (icu, nghttp2 e sqlite) recebem a decisão dela, pelo mesmo mapa. Os que ela não decide ficam como estavam no fechamento.
 - **O estado de cada componente** é recalculado pela regra do §1. Por isso, a ausência provada de um trecho afasta só o advisory que cita esse trecho, nunca o componente inteiro.
 
