@@ -7,7 +7,8 @@
 # pipeline/scripts/health_collect_guard.py, installed in each reading process before the CLI is
 # imported, refuses before signing every AWS operation outside its measured list of reads.
 #
-# Three readings, each in its own process, with its own profile and its own fresh OIDC token:
+# The explicit registry-readback mode uses the same guard for the D17 CL-13 read.
+# Normal collection runs three readings, each with its own process, profile and fresh OIDC token:
 #   1. plan                         the CLI in-process, under the guard
 #   2. reconcile --mode inspect     the CLI in-process, under the guard
 #   3. the catalog through the ports of the composition: states, stable, receipt histories and, only
@@ -26,7 +27,7 @@
 # variables of promote-dev.yml, are masked, and are replaced in the reports before the upload.
 name: Factory - Saúde DEV (manual)
 
-run-name: health collection DEV window ${{ inputs.window }}
+run-name: ${{ inputs.mode == 'registry-readback' && format('DEV registry readback {0}', inputs.window) || format('health collection DEV window {0}', inputs.window) }}
 
 on:
   workflow_dispatch:
@@ -46,6 +47,11 @@ on:
         required: true
         type: string
         default: ''
+      mode:
+        description: Collect health or check the DEV registry for the admitted D17 HOLD
+        required: false
+        type: string
+        default: health
 
 permissions:
   contents: read
@@ -72,6 +78,7 @@ jobs:
       DISPATCH_SHA: ${{ inputs.sha }}
       DISPATCH_WINDOW: ${{ inputs.window }}
       DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      DISPATCH_MODE: ${{ inputs.mode || 'health' }}
       # CL-17 §3.2.3: the public part of the version, as in promote-dev.yml.
       FACTORY_PUBLIC_VERSION: 0.1.0.dev0
     steps:
@@ -108,6 +115,14 @@ jobs:
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "sha is not the head of the dispatched branch"
           [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "window does not match ^[a-z0-9][a-z0-9-]{2,62}$"
           [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "config_sha256 must be 64 lowercase hexadecimal digits"
+          case "${DISPATCH_MODE:-health}" in
+            health) ;;
+            registry-readback)
+              [[ "$DISPATCH_WINDOW" == dev-v2-hold-r46795777125 && "$GITHUB_RUN_ATTEMPT" == 1 ]] \
+                || fail "registry readback requires the admitted HOLD window and first attempt"
+              ;;
+            *) fail "unknown health collection mode" ;;
+          esac
           echo "inputs accepted"
 
       - name: Check out the authorized commit
@@ -199,7 +214,9 @@ jobs:
           bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
           # One profile per reading of this job, from the inspect profile of the shared step: only the
           # token file and the session name change, so CloudTrail tells each reading apart.
-          for label in h1-plan h2-inspect h3-catalog; do
+          labels=(h1-plan h2-inspect h3-catalog)
+          if [ "${DISPATCH_MODE:-health}" = registry-readback ]; then labels=(h0-registry); fi
+          for label in "${labels[@]}"; do
             mkdir -p "$base/identity/$label"
             python3 -I - "$base/identity/1-inspect/aws-config" "$base/identity/$label/aws-config" "$label" <<'PY'
           import sys
@@ -219,7 +236,27 @@ jobs:
           install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_sources.py" "$base/bin/health_collect_sources.py"
           echo "configuration, profiles and helpers ready"
 
+      - name: Read the DEV registry gate under OIDC
+        if: inputs.mode == 'registry-readback'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=h0-registry
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          cd "$base/run"
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            AWS_CONFIG_FILE="$base/identity/$label/aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$base/identity/$label/no-credentials" \
+            "$base/venv/bin/python" -I "$base/bin/health_collect_sources.py" registry-readback \
+            --config "$base/config/dev.toml" --sha "$DISPATCH_SHA" --op-id "$op_id" \
+            --window "$DISPATCH_WINDOW" --out "$base/reports"
+
       - name: Read 1 of 3 - plan (the CLI in-process, under the guard)
+        if: inputs.mode != 'registry-readback'
         timeout-minutes: 50
         run: |
           set -euo pipefail
@@ -244,6 +281,7 @@ jobs:
           rm -f -- "$base/identity/$label/oidc-token"
 
       - name: Read 2 of 3 - reconcile --mode inspect (the CLI in-process, under the guard)
+        if: inputs.mode != 'registry-readback'
         timeout-minutes: 50
         run: |
           set -euo pipefail
@@ -262,6 +300,7 @@ jobs:
           rm -f -- "$base/identity/$label/oidc-token"
 
       - name: Read 3 of 3 - the catalog through the ports (under the guard)
+        if: inputs.mode != 'registry-readback'
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -282,6 +321,7 @@ jobs:
           rm -f -- "$base/identity/$label/oidc-token"
 
       - name: Verdict
+        if: inputs.mode != 'registry-readback'
         timeout-minutes: 5
         run: |
           # No network, no token and no AWS profile: the three readings completed, each with its own

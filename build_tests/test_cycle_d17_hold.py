@@ -85,7 +85,8 @@ class Evidence:
         report = {'record': 'dev-registry-readback', 'schema_version': 1, 'environment': 'DEV',
                   'op_id': f'op-promote-r{READBACK}-a1', 'source_sha': HEAD, 'config_sha256': 'b' * 64,
                   'window': runner.D17_READBACK_WINDOW, 'oidc_session': f'github-r{READBACK}-a1-h0-registry',
-                  'guard': {'refused': [], 'describe_repositories': len(NAMES)},
+                  'started_at': '2026-12-02T16:00:15Z', 'finished_at': '2026-12-02T16:01:23Z', 'failure': None,
+                  'guard': {'seen': ['sts GetCallerIdentity'], 'refused': [], 'describe_repositories': len(NAMES)},
                   'destination_gates': {'checks': [{'check': 'registry-repositories', 'permission': 'ecr:DescribeRepositories',
                                                     'result': result, 'detail': scope + 'every image-base repository is as expected'}]}}
         report.update(overrides)
@@ -103,10 +104,17 @@ class Evidence:
                 return 200, deepcopy(self.runs[run])
             if op == 'attempts' and rest == ['1', 'jobs'] and run == APPROVE:
                 return 200, {'total_count': len(self.jobs), 'jobs': deepcopy(self.jobs)}
+            if op == 'attempts' and rest == ['1', 'jobs'] and run == READBACK:
+                return 200, {'total_count': 1, 'jobs': [
+                    {'id': READBACK + 1, 'run_id': READBACK, 'run_attempt': 1, 'head_sha': HEAD,
+                     'name': 'Health collection DEV', 'conclusion': 'success',
+                     'steps': [{'name': 'Read the DEV registry gate under OIDC', 'conclusion': 'success'}]},
+                ]}
         if path == f'{PREFIX}/workflows/{runner.D17_READBACK_WORKFLOW}/runs':
             assert query['branch'] == 'develop' and query['event'] == 'workflow_dispatch'
             assert query['created'] == '>=2026-12-02T02:41:45Z'
-            rows = [deepcopy(self.runs[READBACK])] if READBACK in self.runs else []
+            rows = [deepcopy(run) for run in self.runs.values()
+                    if run['path'] == '.github/workflows/' + runner.D17_READBACK_WORKFLOW]
             return 200, {'total_count': len(rows), 'workflow_runs': rows}
         return 404, {}
 
@@ -143,6 +151,9 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(self.fixture.artifacts, artifacts)
         self.assertEqual(self.fixture.document['outcome'], 'HOLD')
         self.assertNotIn('dev_result', closed)
+        retry_read = dict(self.fixture.runs[READBACK], id=READBACK + 2, conclusion='failure')
+        self.fixture.runs[retry_read['id']] = retry_read
+        self.assertEqual(closed, self.fixture.classify())
 
     def test_one_missing_repository_duplicates_or_failed_result_keep_hold(self):
         for names, result in ((NAMES[:-1], 'PASSED'), (NAMES[:-1] + [NAMES[0]], 'PASSED'), (NAMES, 'FAILED')):
@@ -160,7 +171,9 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK_ORIGIN')
         self.fixture.readback(member='another.json')
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_MEMBER')
-        self.fixture.readback(guard={'refused': [], 'describe_repositories': 23})
+        self.fixture.readback(guard={'seen': ['sts GetCallerIdentity'], 'refused': [], 'describe_repositories': 23})
+        self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK')
+        self.fixture.readback(source_sha='f' * 40)
         self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK')
         self.fixture.readback()
         self.fixture.bytes[15808700613] += b'tampered'
@@ -198,6 +211,8 @@ class D17EvidenceTests(unittest.TestCase):
         self.fixture.readback()
         self.assertEqual(self.fixture.classify(now=adapter._epoch('2026-12-02T16:01:00Z'))['code'],
                          'HOLD_PROOF_READBACK_TIME')
+        self.fixture.readback(started_at='2026-12-02T02:41:00Z')
+        self.assertEqual(self.fixture.classify()['code'], 'HOLD_PROOF_READBACK_TIME')
 
     def test_closed_incident_keeps_history_and_uses_the_previous_baseline(self):
         row = dict(self.fixture.runs[HELD], units=['nodejs24'], created=adapter._epoch('2026-12-02T02:32:06Z'))
@@ -215,3 +230,29 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(history.hold_closures['nodejs24']['state'], runner.D17_CLOSED)
         self.assertEqual(history.record_of(row)[0], 'HOLD')
         self.assertEqual(history.cycle_rows(), [row])
+
+    def test_a_closed_run_consumes_its_second_source_key_without_consuming_the_next_window(self):
+        row = dict(self.fixture.runs[HELD], units=['nodejs24'], created=adapter._epoch('2026-12-02T02:32:06Z'))
+        basis = {part: '1' * 64 for part in schedule.BASIS}
+        second = {'reasons': ['WOLFI_CHANGED'], 'upstream': [], 'wolfi': {'changed_count': 1, 'changed': [
+            {'package': 'libssl3', 'arch': 'x86_64', 'available': '3.5.10-r0'},
+        ]}}
+        key_basis = schedule._second_source_basis(basis, second)
+        old_window = self.fixture.document['schedule_decision']['window']
+        old_key = schedule.dedup_key('nodejs24', key_basis, old_window)
+        closure = {'state': runner.D17_CLOSED, 'cycle_run': HELD, 'window': old_window, 'key': old_key}
+        for now in (NOW, NOW + 86400):
+            history = schedule.Evaluation(sha=HEAD, context={}, params={'window_seconds': 86400, 'max_baseline_age_days': 90},
+                                          units=['nodejs24'], reader=self.fixture, fetcher=self.fixture, ask=None,
+                                          workflows=ROOT / '.github/workflows', root=ROOT, now=now)
+            history.catalog, history._rows = CATALOG, [row]
+            with (patch.object(runner, 'd17_hold_status', return_value=closure),
+                  patch.object(history, 'basis', return_value=basis),
+                  patch.object(history, 'second_source', return_value=second)):
+                decision = history.decide('nodejs24')
+            if now == NOW:
+                self.assertEqual((decision['code'], decision['data']['runs']), ('KEY_ALREADY_STARTED', [HELD]))
+            else:
+                self.assertEqual((decision['decision'], decision['action']), ('ELIGIBLE', 'CYCLE'))
+                self.assertEqual(decision['dedup_key'], schedule.dedup_key('nodejs24', key_basis, history.window))
+                self.assertNotEqual(decision['dedup_key'], old_key)

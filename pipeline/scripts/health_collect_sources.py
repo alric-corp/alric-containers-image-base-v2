@@ -38,6 +38,7 @@ into ``collection.json``. The job judges the collection only, never health.
 import argparse
 import contextlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import io
@@ -54,6 +55,8 @@ from distroless_factory.lifecycle.ports import PortError
 ENVIRONMENT = 'DEV'
 READINGS = ('plan', 'inspect', 'catalog')
 READING_RECORD = 'health-collection-reading'
+REGISTRY_READBACK = 'registry-readback'
+REGISTRY_WINDOW = 'dev-v2-hold-r46795777125'
 _WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
 
 
@@ -290,10 +293,12 @@ _OP = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
 def _arguments(argv):
     parser = argparse.ArgumentParser(prog='health_collect_sources.py')
     steps = parser.add_subparsers(dest='step', required=True)
-    for step in READINGS + ('verdict',):
+    for step in READINGS + ('verdict', REGISTRY_READBACK):
         sub = steps.add_parser(step)
         if step != 'verdict':
             sub.add_argument('--config', required=True)
+        if step == REGISTRY_READBACK:
+            sub.add_argument('--sha', required=True)
         sub.add_argument('--op-id', required=True)
         sub.add_argument('--window', required=True)
         sub.add_argument('--out', required=True)
@@ -304,6 +309,9 @@ def _arguments(argv):
     OperationId.parse(args.op_id)
     if _WINDOW.fullmatch(args.window) is None:
         parser.error('--window does not match ^[a-z0-9][a-z0-9-]{2,62}$')
+    if args.step == REGISTRY_READBACK and (args.window != REGISTRY_WINDOW or not args.op_id.endswith('-a1')
+                                           or re.fullmatch(r'[0-9a-f]{40}', args.sha) is None):
+        parser.error('registry-readback requires the admitted HOLD window, first attempt and commit')
     return args
 
 
@@ -317,6 +325,47 @@ def guard_module():
     return module
 
 
+def registry_readback(args, guard, out):
+    """Run the same CL-13 gate as approval, under the already installed read guard."""
+    from distroless_factory.adapters.destination import gates_passed
+    from distroless_factory.catalog.units import canonical_units
+    from distroless_factory.cli import _gates
+    from distroless_factory.composition import Command, Invocation as Call, compose
+    from distroless_factory.lifecycle.model import Environment
+
+    started = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    expected_session = 'github-' + args.op_id.removeprefix('op-promote-') + '-h0-registry'
+    gates = failure = config_sha256 = oidc_session = None
+    try:
+        composed = compose(Call(Command.PLAN, args.config, Environment.DEV, OperationId.parse(args.op_id),
+                                window=args.window))
+        config_sha256 = composed.config_sha256
+        if composed.preflight.operator == expected_session:
+            oidc_session = expected_session
+            checks = composed.destination()
+            gates = _gates(checks, gates_passed(checks))
+        else:
+            failure = 'OIDC_SESSION_MISMATCH'
+    except Exception as error:   # fail closed and publish only the class, never AWS identifiers
+        failure = type(error).__name__
+    recorded_guard = guard_entry(guard)
+    recorded_guard['describe_repositories'] = guard.seen.count(('ecr', 'DescribeRepositories'))
+    count = sum(len(unit.members) for unit in canonical_units())
+    registry = [check for check in (gates or {}).get('checks', []) if check['check'] == 'registry-repositories']
+    passed = (failure is None and recorded_guard['refused'] == [] and 'sts GetCallerIdentity' in recorded_guard['seen']
+              and count == recorded_guard['describe_repositories'] == 24 and len(registry) == 1
+              and registry[0]['result'] == 'PASSED')
+    _write_json(out / 'registry-readback.json', {
+        'record': 'dev-registry-readback', 'schema_version': 1, 'environment': ENVIRONMENT,
+        'source_sha': args.sha, 'op_id': args.op_id, 'window': args.window, 'config_sha256': config_sha256,
+        'oidc_session': oidc_session,
+        'started_at': started, 'finished_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'destination_gates': gates, 'guard': recorded_guard, 'failure': failure,
+    })
+    print(json.dumps({'registry_repositories_passed': passed, 'failure': failure}, sort_keys=True))
+    return 0 if passed else 1
+
+
 def main(argv=None, *, guard=None):
     """One step of health-collect-dev.yml: a reading (``plan``, ``inspect`` or ``catalog``), in its own
     process and under the guard, or the ``verdict``. Exit 0 when the step completed (for a reading: its
@@ -327,6 +376,9 @@ def main(argv=None, *, guard=None):
     if args.step == 'verdict':
         return verdict(out, op_id=args.op_id, window=args.window)
     guard = (guard or guard_module()).install()   # before the CLI is imported
+    if args.step == REGISTRY_READBACK:
+        out.mkdir(parents=True, exist_ok=True)
+        return registry_readback(args, guard, out)
     from distroless_factory import cli
     from distroless_factory.catalog.units import canonical_units
     from distroless_factory.composition import Command, Invocation as Call, compose

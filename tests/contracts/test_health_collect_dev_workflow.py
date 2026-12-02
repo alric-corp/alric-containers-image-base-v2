@@ -39,6 +39,8 @@ OP_ID = f'op-promote-r{RUN_ID}-a{ATTEMPT}'
 SHA = 'b' * 40
 CONFIG_SHA256 = 'c' * 64
 WINDOW = 'dev-v2-health-collect'
+READBACK_WINDOW = 'dev-v2-hold-r46795777125'
+READBACK_STEP = 'Read the DEV registry gate under OIDC'
 TOKEN = 'aaa.bbb.ccc'
 
 READS = {'plan': 'Read 1 of 3 - plan (the CLI in-process, under the guard)',
@@ -51,7 +53,7 @@ STEP_NAMES = (
     'Install the pinned CLI (shared with promote-dev)', 'Read back the CLI identity (shared with promote-dev)',
     'Install the pinned AWS SDK (shared with promote-dev)',
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
-    *READS.values(), 'Verdict', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
+    READBACK_STEP, *READS.values(), 'Verdict', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 INPUTS = ('sha', 'window', 'config_sha256')
 TRIGGERS = ('schedule', 'push', 'pull_request', 'workflow_run')
 
@@ -121,10 +123,19 @@ class StructureTests(unittest.TestCase):
 
     def test_every_input_is_required_with_an_empty_default_that_fails(self):
         inputs = DOC['on']['workflow_dispatch']['inputs']
-        self.assertEqual(tuple(inputs), INPUTS)
-        for name, spec in inputs.items():
+        self.assertEqual(tuple(inputs), INPUTS + ('mode',))
+        for name in INPUTS:
+            spec = inputs[name]
             with self.subTest(input=name):
                 self.assertEqual((spec['required'], spec['type'], spec['default']), (True, 'string', ''))
+        mode = inputs['mode']
+        self.assertEqual((mode['required'], mode['type'], mode['default']), (False, 'string', 'health'))
+
+    def test_the_readback_and_normal_collection_are_separate(self):
+        self.assertEqual(_step(READBACK_STEP)['if'], "inputs.mode == 'registry-readback'")
+        for name in (*READS.values(), 'Verdict'):
+            self.assertEqual(_step(name)['if'], "inputs.mode != 'registry-readback'")
+        self.assertIn("format('DEV registry readback {0}', inputs.window)", DOC['run-name'])
 
     def test_the_group_of_the_writers_never_cancelled_and_no_actions_permission(self):
         self.assertEqual(group_problems(TEXT), [])
@@ -151,7 +162,10 @@ class StructureTests(unittest.TestCase):
                     self.assertEqual(ref.split()[0], PINS[action])
 
     def test_the_step_limits_fit_the_job_limit(self):
-        self.assertGreaterEqual(JOB['timeout-minutes'], sum(step['timeout-minutes'] for step in STEPS))
+        groups = ((READBACK_STEP,), (*READS.values(), 'Verdict'))
+        for excluded in groups:
+            self.assertGreaterEqual(JOB['timeout-minutes'],
+                                    sum(step['timeout-minutes'] for step in STEPS if step['name'] not in excluded))
         for step in STEPS:
             with self.subTest(step=step['name']):
                 self.assertLessEqual(step['timeout-minutes'], 50)
@@ -188,7 +202,7 @@ class StructureTests(unittest.TestCase):
         self.assertNotIn('environment:', TEXT)
 
     def test_only_the_sanitize_and_the_upload_run_always_and_nothing_fails_quietly(self):
-        self.assertEqual([(step['name'], step['if']) for step in STEPS if 'if' in step],
+        self.assertEqual([(step['name'], step['if']) for step in STEPS if 'always()' in step.get('if', '')],
                          [('Sanitize the reports', 'always()'),
                           ('Upload the sanitized reports (retention RD-09)', 'always()')])
         self.assertNotRegex(TEXT, r'continue-on-error|\|\|\s*true\b|set \+e')
@@ -219,8 +233,8 @@ SUBCOMMANDS = re.compile(r'health_collect_sources\.py" ([a-z-]+)\b')
 
 def write_violations(text):
     found = [pattern for pattern in FORBIDDEN if re.search(pattern, text)]
-    return found + [f'step {name}' for name in SUBCOMMANDS.findall(text) if name not in ('plan', 'inspect', 'catalog',
-                                                                                          'verdict')]
+    return found + [f'step {name}' for name in SUBCOMMANDS.findall(text)
+                    if name not in ('plan', 'inspect', 'catalog', 'verdict', 'registry-readback')]
 
 
 class NoWriteTests(unittest.TestCase):
@@ -228,7 +242,8 @@ class NoWriteTests(unittest.TestCase):
         self.assertEqual(write_violations(_all_run_text()), [])
 
     def test_the_steps_run_the_three_readings_and_the_verdict_in_order(self):
-        self.assertEqual(SUBCOMMANDS.findall(_all_run_text()), ['plan', 'inspect', 'catalog', 'verdict'])
+        self.assertEqual(SUBCOMMANDS.findall(_all_run_text()), ['registry-readback', 'plan', 'inspect', 'catalog', 'verdict'])
+        self.assertEqual(SUBCOMMANDS.findall(_step(READBACK_STEP)['run']), ['registry-readback'])
         for reading, name in READS.items():
             with self.subTest(reading=reading):
                 self.assertEqual(SUBCOMMANDS.findall(_step(name)['run']), [reading])
@@ -282,7 +297,8 @@ class SharedStepsTests(unittest.TestCase):
 
     def test_the_reading_profiles_change_only_the_token_file_and_the_session(self):
         prepare = _step('Prepare the configuration, the profiles and the helpers (shared with promote-dev)')['run']
-        self.assertIn('for label in h1-plan h2-inspect h3-catalog; do', prepare)
+        self.assertIn('labels=(h1-plan h2-inspect h3-catalog)', prepare)
+        self.assertIn('labels=(h0-registry)', prepare)
         code = inspect_dev._heredoc(prepare, '"$base/identity/$label/aws-config" "$label" <<\'PY\'\n')
         source = ('[profile factory-v2-dev-operator]\nrole_arn = ROLE\n'
                   'web_identity_token_file = /tmp/base/identity/1-inspect/oidc-token\n'
@@ -290,7 +306,7 @@ class SharedStepsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             src, dst = Path(scratch) / 'src', Path(scratch) / 'dst'
             src.write_text(source, encoding='utf-8')
-            for label in LABELS.values():
+            for label in (*LABELS.values(), 'h0-registry'):
                 with self.subTest(label=label):
                     done = subprocess.run([sys.executable, '-I', '-c', code, str(src), str(dst), label],
                                           capture_output=True, text=True)
@@ -348,7 +364,7 @@ class StepsRunTests(unittest.TestCase):
             (self.base / path).mkdir(parents=True, exist_ok=True)
         for path in ('stubs', 'answers'):
             (root / path).mkdir()
-        for label in LABELS.values():
+        for label in (*LABELS.values(), 'h0-registry'):
             (self.base / 'identity' / label).mkdir(parents=True)
             (self.base / 'identity' / label / 'aws-config').write_text(
                 '[profile factory-v2-dev-operator]\nrole_arn = ROLE\n'
@@ -421,6 +437,19 @@ class StepsRunTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertIn('the OIDC token request failed', done.stdout + done.stderr)
 
+    def test_the_registry_step_uses_a_fresh_guarded_profile_and_only_the_admitted_read(self):
+        done = self.run_step(READBACK_STEP, DISPATCH_WINDOW=READBACK_WINDOW)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        call = self.calls()[0]
+        self.assertEqual(call['argv'], ['registry-readback', '--config', f'{self.base}/config/dev.toml',
+                                        '--sha', SHA, '--op-id', OP_ID, '--window', READBACK_WINDOW,
+                                        '--out', f'{self.base}/reports'])
+        self.assertEqual(call['env']['AWS_CONFIG_FILE'], f'{self.base}/identity/h0-registry/aws-config')
+        self.assertEqual(call['token'], TOKEN)
+        self.assertEqual(_TokenHandler.requests, 1)
+        self.assertEqual(list(self.base.glob('identity/*/oidc-token')), [])
+
     def test_the_verdict_has_no_token_and_no_profile_and_fails_with_the_collection(self):
         done = self.run_step('Verdict')
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
@@ -452,6 +481,13 @@ class InputsStepTests(unittest.TestCase):
         done = self.run_inputs()
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn('inputs accepted', done.stdout)
+
+    def test_registry_readback_requires_the_exact_window_and_first_attempt(self):
+        inputs = {'DISPATCH_MODE': 'registry-readback', 'DISPATCH_WINDOW': READBACK_WINDOW}
+        self.assertEqual(self.run_inputs(**inputs).returncode, 0)
+        self.assertNotEqual(self.run_inputs(**dict(inputs, DISPATCH_WINDOW=WINDOW)).returncode, 0)
+        self.assertNotEqual(self.run_inputs(**dict(inputs, GITHUB_RUN_ATTEMPT='2')).returncode, 0)
+        self.assertNotEqual(self.run_inputs(DISPATCH_MODE='unknown').returncode, 0)
 
     def test_every_other_emitter_or_input_is_refused_without_repeating_it(self):
         cases = {**{f'event {name}': dict(GITHUB_EVENT_NAME=name) for name in TRIGGERS},
