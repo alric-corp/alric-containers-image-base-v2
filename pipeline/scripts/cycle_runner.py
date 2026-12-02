@@ -1983,8 +1983,8 @@ def _outputs(environ, **values):
 
 # ---- closing the D17 incident, with immutable read-only evidence -------------------------------
 
-def _hold_attempt(reader, run, workflow, sha, title, conclusion):
-    path = f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/1'
+def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
+    path = f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}'
     state, body = adapter._get(reader, path)
     facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
     repository_id = adapter._object(body.get('repository')).get('id') if facts else None
@@ -1992,7 +1992,7 @@ def _hold_attempt(reader, run, workflow, sha, title, conclusion):
     if (not facts or not _whole(repository_id) or adapter._object(body.get('head_repository')).get('id') != repository_id
             or (facts['id'], facts['run_attempt'], facts['path'], facts['head_sha'], facts['head_branch'],
                 facts['event'], facts['display_title'], facts['status'], facts['conclusion']) != (
-                run, 1, f'.github/workflows/{workflow}', sha, 'develop', 'workflow_dispatch', title, 'completed', conclusion)
+                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', 'workflow_dispatch', title, 'completed', conclusion)
             or None in times or times != sorted(times)):
         raise Hold('HOLD_PROOF_RUN', 'the workflow attempt does not have the required identity or completion')
     return dict(facts, repository_id=repository_id, started=times[1], ended=times[2])
@@ -2012,7 +2012,7 @@ def _hold_artifact(reader, run, name, member, pin=None):
             or any(origin.get(key) != value for key, value in expected.items())
             or (pin is not None and (artifact['id'], artifact['digest']) != pin)):
         raise Hold('HOLD_PROOF_ARTIFACT', f'{name} does not bind to the required attempt or immutable digest')
-    return {'run': run['id'], 'attempt': 1, 'workflow': run['path'], 'sha': run['head_sha'], 'id': artifact['id'],
+    return {'run': run['id'], 'attempt': run['run_attempt'], 'workflow': run['path'], 'sha': run['head_sha'], 'id': artifact['id'],
             'name': name, 'digest': artifact['digest'], 'member': member}
 
 
@@ -2072,12 +2072,12 @@ def _d17_ancestor(reader, base, head):
 
 
 def _hold_job(reader, run, name, conclusion):
-    path = f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/1/jobs'
+    path = f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs'
     state, jobs = adapter._listing(reader, path, {}, 'jobs')
     job = jobs[0] if state == 'OK' and len(jobs) == 1 else {}
     steps = job.get('steps')
     return steps if ((job.get('run_id'), job.get('run_attempt'), job.get('head_sha'), job.get('name'), job.get('conclusion'))
-                     == (run['id'], 1, run['head_sha'], name, conclusion) and isinstance(steps, list)) else []
+                     == (run['id'], run['run_attempt'], run['head_sha'], name, conclusion) and isinstance(steps, list)) else []
 
 
 def _step_conclusions(steps, name):
@@ -2185,14 +2185,49 @@ def _d17_readback_attempt(reader, fetcher, row, ended, head, now, names):
                 finished_at=report['finished_at'])
 
 
+def _d17_later_refusals(reader, fetcher, original, latest, cycle, decision, now):
+    """The pinned incident is a1. Any later attempt needs its own authenticated pre-effect refusal."""
+    proofs, ended = [], original['ended']
+    run_id, title = original['id'], original['display_title']
+    for attempt in range(2, latest + 1):
+        try:
+            run = _hold_attempt(reader, run_id, WORKFLOW_FILE, D17_HOLD_SHA, title, 'failure', attempt=attempt)
+            artifact = _hold_artifact(reader, run, RECORD_ARTIFACT.format(run=run_id, attempt=attempt), RECORD_FILE)
+            document, evidence = _hold_member(reader, fetcher, artifact)
+            read = check_record(document)
+            hold, finops = adapter._object(read['hold']), adapter._object(document.get('finops'))
+            steps = _hold_job(reader, run, 'Run the DEV cycle', 'failure')
+            expected = dict(cycle, attempt=str(attempt), op_id=cycle_op_id(str(run_id), str(attempt)))
+            if (not ended <= run['started'] <= run['ended'] <= now or read['cycle'] != expected
+                    or read['outcome'] != 'HOLD' or read['entries'] or read['links'] or read['build_sha'] is not None
+                    or read['advances'] or document.get('decisions') != [] or document.get('destination_waits', []) != []
+                    or any(field in document for field in ('schedule_decision', 'resumed_from', 'governed_origin', 'dev_result'))
+                    or finops.get('preflights') != [] or any(field not in finops or finops[field] is not None
+                                                            for field in ('measurement', 'alert'))
+                    or (hold.get('stage'), hold.get('code'), hold.get('decision'), hold.get('detail')) != (
+                        'schedule', 'GOVERNED_ADMISSION_REFUSED', decision, 'governed admission refused before the first effect')
+                    or not _full(r'[A-Z][A-Z0-9_]*', hold.get('cause')) or type(hold.get('dispatches')) is not int or hold['dispatches'] != 0
+                    or _step_conclusions(steps, 'Run the cycle') != ['failure']
+                    or _step_conclusions(steps, 'Upload the cycle record') != ['success']):
+                raise Hold('LATER_ATTEMPT_EFFECT_NOT_PROVEN', 'the record and job do not prove an admission refusal before effect')
+        except Hold as error:
+            raise Hold('HOLD_PROOF_LATER_ATTEMPT', f'a{attempt}: {error.code}: {error.detail}') from error
+        proofs.append(dict(evidence, cause=hold['cause'], dispatches=0))
+        ended = run['ended']
+    return proofs
+
+
 def d17_hold_status(reader, fetcher, row, catalog, head, now):
     """Reconstruct the terminal fact from the original refusal and the admitted OIDC read, without a write."""
     result = {'state': 'OPEN_HOLD', 'cycle_run': D17_HOLD_RUN, 'unit': D17_HOLD_UNIT, 'release': D17_HOLD_RELEASE}
     names = sorted(REGISTRY_PREFIX + member for _, members in catalog for member in members)
     try:
-        if (len(names) != 24 or len(set(names)) != len(names) or
-                (row['id'], row['run_attempt'], row['head_sha']) != (D17_HOLD_RUN, 1, D17_HOLD_SHA)):
+        latest = row['run_attempt']
+        if (len(names) != 24 or len(set(names)) != len(names) or not _whole(latest)
+                or (row['id'], row['head_sha']) != (D17_HOLD_RUN, D17_HOLD_SHA)):
             raise Hold('HOLD_PROOF_SCOPE', 'the admitted D17 attempt and its 24-repository catalog are required')
+        if latest > 1 and (row['status'], row['conclusion']) != ('completed', 'failure'):
+            raise Hold('HOLD_PROOF_LATER_ATTEMPT', 'the latest listed attempt did not conclude with a refusal')
         run = _hold_attempt(reader, D17_HOLD_RUN, WORKFLOW_FILE, D17_HOLD_SHA, row['display_title'], 'failure')
         artifact = _hold_artifact(reader, run, RECORD_ARTIFACT.format(run=run['id'], attempt=1), RECORD_FILE, D17_HOLD_RECORD)
         document, evidence = _hold_member(reader, fetcher, artifact)
@@ -2217,6 +2252,9 @@ def d17_hold_status(reader, fetcher, row, catalog, head, now):
         result.update(cycle=dict(evidence, operation=cycle['op_id']), window=intent['window'], key=intent['key'],
                       attempts_used=len(read['links']) + 1, max_attempts=retry.DEFAULT_LIMITS.max_attempts)
         result['refusal'] = _d17_approval(reader, fetcher, cycle, entries[0], run['started'], run['ended'], names)
+        later = _d17_later_refusals(reader, fetcher, run, latest, cycle, title[4], now)
+        if later:
+            result['later_refusals'] = later
         result['readback'] = _d17_readback(reader, fetcher, run['ended'], head, now, names)
     except Hold as error:
         return dict(result, code=error.code, detail=error.detail)

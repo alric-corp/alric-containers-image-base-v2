@@ -1429,6 +1429,10 @@ class Evaluation:
 
     def record_of(self, row):
         """The cycle record of a concluded run, classified: ('REFUSAL'|'COMPLETE'|'HOLD', facts); Stop when unread."""
+        # The D17 incident and its consumed key come from a1. The separate closure proof
+        # gets the unmodified listing and authenticates the intervening attempts.
+        if row['id'] == runner.D17_HOLD_RUN and row['run_attempt'] != 1:
+            row = dict(row, run_attempt=1, conclusion='failure')
         if row['id'] in self._records:
             outcome = self._records[row['id']]
         else:
@@ -1543,14 +1547,16 @@ class Evaluation:
                 raise Stop('CYCLE_HISTORY_AMBIGUOUS', run=row['id'], reason='a status that is neither active nor completed')
             try:
                 kind, read = self.record_of(row)
+                if d17_incident and kind != 'HOLD':
+                    raise Stop('HOLD_PROOF_CYCLE', run=row['id'], reason='the pinned D17 record did not describe the original HOLD')
             except Stop as stop:
-                if stop.code != 'RECORD_EXPIRED':
-                    raise
                 if d17_incident:
                     self.hold_closures[unit] = {'state': 'OPEN_HOLD', 'cycle_run': row['id'],
                                                 'release': runner.D17_HOLD_RELEASE, 'code': stop.code}
                     raise Stop('UNIT_OPEN_HOLD', **dict(stop.data, window=runner.cycle_window(str(row['id'])),
                                                        stage='approve', hold_code=stop.code, outcome='HOLD')) from stop
+                if stop.code != 'RECORD_EXPIRED':
+                    raise
                 raise self._expired_baseline(unit, row, stop) from stop
             if kind == 'REFUSAL':
                 continue

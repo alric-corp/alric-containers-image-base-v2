@@ -57,6 +57,7 @@ class Evidence:
         self.artifacts = {}
         self.bytes = {}
         self.latest_attempt = {}
+        self.later_cycles, self.later_artifacts, self.later_jobs = {}, {}, {}
         self.add_zip(HELD, runner.D17_HOLD_RECORD[0], f'cycle-dev-record-r{HELD}-a1', cycle)
         self.add_zip(APPROVE, runner.D17_APPROVAL_REPORT[0], f'factory-v2-dev-approve-policy-reports-r{APPROVE}-a1', approval)
         self.jobs = [dict(id=14315000000, run_id=APPROVE, run_attempt=1, head_sha=runner.D17_HOLD_SHA,
@@ -98,6 +99,35 @@ class Evidence:
         self.add_zip(READBACK, 15808700613, f'factory-v2-dev-health-collect-reports-r{READBACK}-a1', zip_report(member, report))
         return report
 
+    def rerun(self, attempt):
+        started, ended = f'16:0{attempt * 2 - 1}:00', f'16:0{attempt * 2}:00'
+        first = self.runs[HELD]
+        self.later_cycles[attempt] = {**self.run(HELD, runner.WORKFLOW_FILE, first['display_title'], runner.D17_HOLD_SHA,
+                                               'failure', started, ended), 'run_attempt': attempt, 'created_at': first['created_at']}
+        self.later_jobs[attempt] = {'id': HELD + attempt, 'run_id': HELD, 'run_attempt': attempt, 'head_sha': runner.D17_HOLD_SHA,
+                                    'name': 'Run the DEV cycle', 'conclusion': 'failure', 'steps': [
+                                        {'name': 'Run the cycle', 'conclusion': 'failure'},
+                                        {'name': 'Upload the cycle record', 'conclusion': 'success'},
+                                    ]}
+        document = deepcopy(self.document)
+        natural = document.pop('schedule_decision')
+        document['cycle'].update(attempt=str(attempt), op_id=runner.cycle_op_id(str(HELD), str(attempt)))
+        document['continuity'].update(build_sha=None, advances=[])
+        document['finops'].update(preflights=[], alert=None, measurement=None)
+        document.update(stages=[], decisions=[], hold={
+            'stage': 'schedule', 'code': 'GOVERNED_ADMISSION_REFUSED', 'cause': 'SCHEDULE_CHILD_IDENTITY',
+            'decision': natural['decision'], 'dispatches': 0, 'detail': 'governed admission refused before the first effect',
+        })
+        self.seal_rerun(attempt, document)
+        return document
+
+    def seal_rerun(self, attempt, document):
+        data = zip_report('cycle-record.json', document)
+        identifier = 15564970600 + attempt
+        self.bytes[identifier] = data
+        self.later_artifacts[attempt] = dict(self.artifacts[HELD], id=identifier, name=f'cycle-dev-record-r{HELD}-a{attempt}',
+                                             digest='sha256:' + sha256(data).hexdigest())
+
     def get(self, path, query):
         self.reads.append((path, query))
         if path.startswith(f'{PREFIX}/runs/'):
@@ -105,9 +135,17 @@ class Evidence:
             run = int(run)
             if op == 'artifacts' and run in self.runs:
                 artifacts = [deepcopy(self.artifacts[run])] if run in self.artifacts else []
+                if run == HELD:
+                    artifacts += deepcopy(list(self.later_artifacts.values()))
                 return 200, {'total_count': len(artifacts), 'artifacts': artifacts}
             if op == 'attempts' and rest == ['1'] and run in self.runs:
                 return 200, deepcopy(self.runs[run])
+            if op == 'attempts' and run == HELD and rest[0] != '1':
+                attempt = int(rest[0])
+                if rest[1:] == ['jobs'] and attempt in self.later_jobs:
+                    return 200, {'total_count': 1, 'jobs': [deepcopy(self.later_jobs[attempt])]}
+                if len(rest) == 1 and attempt in self.later_cycles:
+                    return 200, deepcopy(self.later_cycles[attempt])
             if op == 'attempts' and rest == ['1', 'jobs'] and run == APPROVE:
                 return 200, {'total_count': len(self.jobs), 'jobs': deepcopy(self.jobs)}
             if op == 'attempts' and rest == ['1', 'jobs'] and run == READBACK:
@@ -241,6 +279,58 @@ class D17EvidenceTests(unittest.TestCase):
         self.assertEqual(history.hold_closures['nodejs24']['state'], runner.D17_CLOSED)
         self.assertEqual(history.record_of(row)[0], 'HOLD')
         self.assertEqual(history.cycle_rows(), [row])
+
+    def d17_history(self, run):
+        row = dict(run, units=['nodejs24'], created=adapter._epoch(run['created_at']))
+        history = schedule.Evaluation(sha=HEAD, context={}, params={'window_seconds': 86400, 'max_baseline_age_days': 90},
+                                      units=['nodejs24'], reader=self.fixture, fetcher=self.fixture, ask=None,
+                                      workflows=ROOT / '.github/workflows', root=ROOT, now=NOW)
+        history.catalog, history._rows = CATALOG, [row]
+        return history, row
+
+    def test_the_original_incident_closes_with_a_proven_later_pre_effect_refusal(self):
+        self.fixture.rerun(2)
+        history, row = self.d17_history(self.fixture.later_cycles[2])
+        self.assertEqual(history.cycle_state('nodejs24')[0], 'OPEN_HOLD')
+        self.assertEqual(history.hold_closures['nodejs24']['code'], 'HOLD_PROOF_READBACK_MISSING')
+        self.fixture.readback()
+        history, row = self.d17_history(self.fixture.later_cycles[2])
+        baseline = history.baseline_state('nodejs24')
+        self.assertEqual(baseline[0], 'EVIDENCE')
+        self.assertNotEqual(baseline[1]['release'], runner.D17_HOLD_RELEASE)
+        closure = history.hold_closures['nodejs24']
+        self.assertEqual((closure['state'], closure['cycle']['attempt'], closure['attempts_used'], closure['key']),
+                         (runner.D17_CLOSED, 1, 1, self.fixture.document['schedule_decision']['key']))
+        later, = closure['later_refusals']
+        self.assertEqual((later['attempt'], later['cause'], later['dispatches']), (2, 'SCHEDULE_CHILD_IDENTITY', 0))
+        self.assertEqual(history.record_of(row)[1]['cycle']['attempt'], '1')
+        with patch.object(history, 'basis', return_value={'same': 'basis'}):
+            self.assertEqual(history.started_in_window('nodejs24', {'same': 'basis'}), [HELD])
+        self.assertEqual(history.cycle_rows()[0]['run_attempt'], 2)
+
+    def test_an_unproven_earlier_rerun_keeps_the_hold_even_with_a_clean_latest_and_readback(self):
+        self.fixture.readback()
+        clean = self.fixture.rerun(2)
+        self.fixture.rerun(3)
+        for change in ('dispatch', 'decision', 'record', 'jobs'):
+            with self.subTest(change=change):
+                document = deepcopy(clean)
+                if change == 'dispatch':
+                    document['hold']['dispatches'] = 1
+                elif change == 'decision':
+                    document['hold']['decision'] += 'a'
+                if change == 'record':
+                    self.fixture.later_artifacts.pop(2)
+                else:
+                    self.fixture.seal_rerun(2, document)
+                if change == 'jobs':
+                    self.fixture.later_jobs.pop(2)
+                history, _ = self.d17_history(self.fixture.later_cycles[3])
+                self.assertEqual(history.cycle_state('nodejs24')[0], 'OPEN_HOLD')
+                closure = history.hold_closures['nodejs24']
+                self.assertEqual((closure['state'], closure['code']), ('OPEN_HOLD', 'HOLD_PROOF_LATER_ATTEMPT'))
+                self.assertIn('a2:', closure['detail'])
+                self.assertNotIn('readback', closure)
 
     def test_the_expired_or_missing_d17_record_does_not_fall_back_to_a_baseline(self):
         row = dict(self.fixture.runs[HELD], units=['nodejs24'], created=adapter._epoch('2026-12-02T02:32:06Z'))
