@@ -26,13 +26,36 @@ class VocabularyTests(unittest.TestCase):
     def test_every_key_is_always_present(self):
         doc = rc.receipt(IDS, 'HOLD', [])
         self.assertEqual(set(doc), {'receipt', 'schema_version', 'result', 'reasons', 'pr', 'unit', 'version', 'head_sha', 'base_sha', 'merge_commit_sha',
-                                    'decision_sha256', 'exit', 'run_id', 'run_attempt', 'trusted_sha'})
-        self.assertEqual((doc['receipt'], doc['schema_version'], doc['pr'], doc['merge_commit_sha']), ('mechanical-update-merge', 1, '301', None))
+                                    'decision_sha256', 'exit', 'run_id', 'run_attempt', 'trusted_sha', 'expected_head_sha', 'observed_head_sha'})
+        self.assertEqual((doc['receipt'], doc['schema_version'], doc['pr'], doc['merge_commit_sha']), ('mechanical-update-merge', 2, '301', None))
 
 
 class RefusalTests(unittest.TestCase):
-    def refusal(self, dec, enabled='true', ref='refs/heads/develop', sha=''):
-        return rc.refusal(IDS, decision=dec, decision_sha256=sha, enabled=enabled, ref=ref)
+    def refusal(self, dec, enabled='true', ref='refs/heads/develop', sha='', expected=HEAD, observed=HEAD):
+        return rc.refusal(IDS, decision=dec, decision_sha256=sha, enabled=enabled, ref=ref, expected=expected, observed=observed)
+
+    def test_a_dispatch_without_a_full_expected_head_is_refused_before_anything_is_read(self):
+        for bad in ('', 'abc', HEAD.upper(), HEAD[:-1], HEAD + '0', 'g' * 40, None):
+            with self.subTest(expected=bad):
+                doc = self.refusal(decision(), expected=bad)
+                self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code'], doc['expected_head_sha'], doc['head_sha']), ('HOLD', '2', 'EXPECTED_HEAD_INVALID', None, None))
+
+    def test_a_head_that_moved_before_the_first_read_is_refused_with_both_heads_and_no_decision(self):
+        other = 'c' * 40
+        doc = self.refusal(None, observed=other)
+        self.assertEqual((doc['result'], doc['reasons'][0]['code'], doc['expected_head_sha'], doc['observed_head_sha'], doc['head_sha']),
+                         ('HOLD', 'EXPECTED_HEAD_DIVERGED', HEAD, other, None))
+
+    def test_an_eligible_decision_whose_observed_head_is_not_the_expected_is_never_let_through(self):
+        dec = {**decision(), 'observed_head_sha': 'c' * 40}
+        doc = self.refusal(dec)
+        self.assertEqual((doc['result'], doc['reasons'][0]['code']), ('HOLD', 'EXPECTED_HEAD_DIVERGED'))
+
+    def test_the_hold_of_the_verifier_keeps_its_reason_and_names_both_heads(self):
+        dec = {'decision': 'HOLD', 'reasons': [{'code': 'EXPECTED_HEAD_DIVERGED', 'detail': 'x'}], 'policy_sha256': 'a' * 64,
+               'expected_head_sha': HEAD, 'observed_head_sha': 'c' * 40}
+        doc = self.refusal(dec, observed='')
+        self.assertEqual((doc['reasons'][0]['code'], doc['expected_head_sha'], doc['observed_head_sha'], doc['head_sha']), ('EXPECTED_HEAD_DIVERGED', HEAD, 'c' * 40, None))
 
     def test_a_hold_of_verify_is_a_hold_with_its_reasons_and_no_commit(self):
         dec = {'decision': 'HOLD', 'reasons': [{'code': 'CHECKS_INCOMPLETE', 'detail': '3 de 5 check runs lidos'}], 'policy_sha256': 'a' * 64}
@@ -123,6 +146,23 @@ class ExecutorAnswerTests(unittest.TestCase):
                 doc = rc.of_the_merger(IDS, {**good, key: None, 'decision_sha256': 'a' * 64}, '0', dec, 'a' * 64)
                 self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
 
+    def test_a_merged_answer_whose_decision_expected_head_is_not_the_head_is_never_green(self):
+        good = self.answer()
+        for key in ('expected_head_sha', 'observed_head_sha'):
+            with self.subTest(key=key):
+                dec = {**self.dec, key: 'c' * 40}
+                doc = rc.of_the_merger(IDS, good, '0', dec, self.sha)
+                self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
+
+    def test_the_pr_of_a_merged_answer_must_be_a_whole_number_not_its_text(self):
+        """P3-1 of the review of #336: '301' says the same as 301 in text, and is still not what the executor answers."""
+        good = self.answer()
+        for label, pr in (('text', '301'), ('float', 301.0), ('text with space', ' 301'), ('missing', None)):
+            with self.subTest(pr=label):
+                doc = rc.of_the_merger(IDS, {**good, 'pr': pr}, '0', self.dec, self.sha)
+                self.assertEqual((doc['result'], doc['exit']), ('MERGE_OUTCOME_UNKNOWN', '4'), doc)
+        self.assertEqual(rc.of_the_merger(IDS, good, '0', self.dec, self.sha)['result'], 'MERGED')
+
     def test_an_executor_that_never_ran_is_a_hold_because_nothing_could_have_been_written(self):
         doc = self.of(None, '')
         self.assertEqual((doc['result'], doc['exit'], doc['reasons'][0]['code']), ('HOLD', '2', 'MERGER_NOT_RUN'))
@@ -157,12 +197,14 @@ class CliTests(unittest.TestCase):
             root = Path(name)
             dec = decision()
             (root / 'decision.json').write_text(json.dumps(dec, indent=2, sort_keys=True) + '\n')  # a decision is a whole document, not a line
-            extra = ['--enabled', 'true', '--ref', 'refs/heads/develop']
+            extra = ['--enabled', 'true', '--ref', 'refs/heads/develop', '--expected-head-sha', HEAD, '--observed-head-sha', HEAD]
             code, out = self.call(self.args(root, 'refusal', *extra))
             self.assertEqual((code, json.loads(out)), (0, {'refused': False}))
             self.assertFalse((root / 'merge-receipt.json').exists())
-            code, _ = self.call(self.args(root, 'refusal', '--enabled', '', '--ref', 'refs/heads/develop'))
+            code, _ = self.call(self.args(root, 'refusal', '--enabled', '', '--ref', 'refs/heads/develop', '--expected-head-sha', HEAD))
             self.assertEqual((code, json.loads((root / 'merge-receipt.json').read_text())['result']), (1, 'HOLD'))
+            code, _ = self.call(self.args(root, 'refusal', *extra[:4]))  # no expected head at all: refused, even with an eligible decision
+            self.assertEqual((code, json.loads((root / 'merge-receipt.json').read_text())['reasons'][0]['code']), (1, 'EXPECTED_HEAD_INVALID'))
             sha = merge.decision_sha256(dec)
             (root / 'result.json').write_text(json.dumps(run(FakeApi(), dec)) + '\n')
             argv = self.args(root, 'merge', '--result', str(root / 'result.json'), '--exit-code', '0')

@@ -87,7 +87,7 @@ FAILURE_TYPES = ('GATE_REPROVADO', 'CADEIA_PARADA')
 ORIGINS = ('WOLFI', 'ROTA_ALTERNATIVA')
 COUNT_CONFIRMED, COUNT_HELD = 'CONFIRMADA', 'INDETERMINADA'
 HOLD_REASONS = ('ACHADO_INDETERMINADO', 'UNIDADE_INCONCLUSIVA', 'UNIDADE_AUSENTE', 'DETECCAO_INDISPONIVEL')
-READ_SOURCES = ('DETECCAO', 'CADEIA', 'ESTADO', 'ORIGEM')
+READ_SOURCES = ('DETECCAO', 'CADEIA', 'ESTADO', 'ORIGEM', 'AGENDAMENTO')
 CONSUMPTION_STATES = ('LIDO', 'SEM_DADO')
 CONSUMPTION_BASES = ('COBRANCA_REAL', 'ESTIMADO')       # what the level was read from (the report module of #244)
 CONSUMPTION_LIMIT = 200
@@ -589,10 +589,37 @@ def _consumption_text(rows):
     return lines + ['']
 
 
+def _input_sources_text(detection, cadence):
+    lines = []
+    if detection:
+        identity = f" · `r{detection['run']}-a{detection['tentativa']}`" if 'run' in detection else ''
+        archive = (f" · ZIP `artifact#{detection['artifact_id']}` · {_code(detection['zip_digest'])}"
+                   if 'artifact_id' in detection else '')
+        reason = f" · {_code(detection['codigo'])}" if detection.get('codigo') else ''
+        lines += [f"Detecção **{detection['estado']}**{identity}{archive}{reason}."]
+        if detection.get('monitor') == 'INDISPONIVEL':
+            lines.append('Monitor de receitas Wolfi indisponível.')
+        if detection.get('unidades'):
+            reasons = ', '.join(f"{name} ({_code(code)})" for name, code in sorted(detection['unidades'].items()))
+            lines.append(f'Unidades sem captura. {reasons}.')
+        lines.append('')
+    if cadence:
+        lines += [f"Cadência da avaliação DEV **{cadence['estado']}** · slot `{cadence['slot_devido']}`.", '']
+        if cadence.get('avaliacoes'):
+            lines += ['| Avaliação do cron | Slot UTC | Resultado | Atraso | ZIP |',
+                      '| --- | --- | --- | ---: | --- |']
+            for row in cadence['avaliacoes']:
+                lines.append(f"| `r{row['run']}-a{row['tentativa']}` | {row['slot']} | {row['resultado']} | "
+                             f"{row['atraso_segundos']} s | `artifact#{row['artifact_id']}` |")
+            lines.append('')
+    return lines
+
+
 def text(summary):
     """The summary as Markdown, for a comment: one row per unit, the counts, then the notices."""
     lines = [f"## Resumo diário do self-healing (DEV) — {summary['dia']}", '',
              f"Detecção de {summary['deteccao_agora'] or 'nenhuma lida'}; resumo de {summary['agora']}.", '']
+    lines += _input_sources_text(summary.get('deteccao'), summary.get('agendamento'))
     if summary['unidades']:
         lines += ['| Unidade | Origem | Ação | Estado | Prazo |', '| --- | --- | --- | --- | --- |']
         lines += [f"| {row['unidade']} | {row['origem']} | {row['acao']} | {row['estado']} | {_deadline_cell(row)} |"

@@ -119,6 +119,10 @@ def d46():
     return _trusted("d41_closure_d46", "pipeline/scripts/d46_non_regression.py")
 
 
+def source_proof():
+    return _trusted("d41_closure_source_proof", "pipeline/scripts/d41_source_proof.py")
+
+
 def unit_inventory(unit: str) -> tuple[str, dict]:
     """(Node version, inventory) of the approved assessment of ``unit`` in this checkout, bound to its PINS."""
     tool = d46()
@@ -804,6 +808,91 @@ def decide_component(src: Sources, index: dict, name: str, version: str, node_ve
     return {**row, "state": state, "basis": basis}
 
 
+SOURCE_PROOF_DECISION = {"AFFECTED": "AFFECTED", "NOT_AFFECTED": "UNAFFECTED"}  # anything else decides nothing
+ZLIB_DECISION = {**SOURCE_PROOF_DECISION, "EXCLUDED": "EXCLUDED"}  # a record the CNA rejected, as in the closure itself
+
+
+def _component_state(advisories: list[dict]) -> str:
+    decisions = {a["decision"] for a in advisories}
+    return "AFFECTED" if "AFFECTED" in decisions else "INCONCLUSIVE" if "UNDECIDED" in decisions else "COMPLETE"
+
+
+def _copies(entry: dict) -> str:
+    return ", ".join(f"{c.get('copy')} {c.get('state')}" for c in entry.get("copies") or [] if isinstance(c, dict))
+
+
+def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> dict:
+    """The closure composed with the source proof of the slice c3 (d41_source_proof.py decidir).
+
+    ``approved`` maps each unit to (Node version, SHA-256 of node-v<version>.tar.xz in the approved SHASUMS256.txt) of
+    the checkout this runs from. The proof is refused (ClosureError), never half applied, unless it is a c3 proposal
+    of the very cvelistV5 package of the closure (tag, SHA-256 and commit, usable on both sides) and, for every unit
+    of the closure, of the approved release: the same Node version on the three sides and the approved Node source.
+    Then: zlib (class C) takes the per-copy decisions of the proof; an advisory of the closure the proof decides
+    takes its decision (NOT_AFFECTED: UNAFFECTED; AFFECTED stays AFFECTED); anything else the proof says decides
+    nothing; and the state of a component whose state comes from its advisories is recomputed by the closure's own
+    rule, so an absence proved for one advisory never approves the rest of its component. A component the closure
+    did not read (INCONCLUSIVE with no list) is never touched by a finding: no state better than the closure's or
+    the proof's ever comes out."""
+    if not (isinstance(proof, dict) and proof.get("schema") == source_proof().PROPOSAL_SCHEMA and proof.get("approval") == "none"
+            and isinstance(proof.get("units"), dict)):
+        raise ClosureError("the source proof is not a proposal of d41_source_proof")
+    mine, theirs = proposal.get("cvelist") or {}, proof.get("cvelist") or {}
+    if not (mine.get("usable") is True and theirs.get("usable") is True
+            and (mine.get("tag"), mine.get("sha256"), mine.get("ref_object")) == (theirs.get("tag"), theirs.get("sha256"), theirs.get("commit"))):
+        raise ClosureError("the source proof cites another cvelistV5 package than the closure, or an unusable one")
+    composed = json.loads(dump(proposal))
+    record = {"sha256": proof_sha256, "sources_manifest_sha256": proof.get("sources_manifest_sha256"),
+              "cvelist": {k: theirs.get(k) for k in ("tag", "sha256", "commit")}, "units": {}}
+    for unit, row in composed["units"].items():
+        theirs_unit = proof["units"].get(unit)
+        version, source = approved.get(unit) or (None, None)
+        if not isinstance(theirs_unit, dict):
+            raise ClosureError(f"the source proof has no {unit}")
+        if not (version is not None and row.get("node_version") == version and theirs_unit.get("node_version") == version):
+            raise ClosureError(f"{unit}: the closure ({row.get('node_version')}) and the source proof ({theirs_unit.get('node_version')}) "
+                               f"are not both of the approved release ({version})")
+        if theirs_unit.get("node_source_sha256") != source:
+            raise ClosureError(f"{unit}: the source proof read another Node source than the approved SHASUMS256.txt lists")
+        record["units"][unit] = {"node_version": version, "node_source_sha256": source}
+        by_name = {c["name"]: c for c in row["components"]}
+        zlib = theirs_unit.get("zlib") or {}
+        if "zlib" in by_name and isinstance(zlib.get("advisories"), list):
+            advisories = [{"id": a["cve"], "decision": ZLIB_DECISION.get(a.get("decision"), "UNDECIDED"),
+                           "basis": f"source proof per compiled copy: {_copies(a)}"}
+                          for a in zlib["advisories"] if isinstance(a, dict) and isinstance(a.get("cve"), str)]
+            # Never a state better than the proof's own. Its list must give its state, save one case: INCONCLUSIVE over
+            # a list that would read COMPLETE, a proof that did not read the unit (empty list): the closure's
+            # INCONCLUSIVE stays, with the proof's reason. Any other disagreement is a proof that contradicts itself.
+            proof_state, derived = zlib.get("state"), _component_state(advisories)
+            if derived != proof_state and (proof_state, derived) != ("INCONCLUSIVE", "COMPLETE"):  # an unknown state too
+                raise ClosureError(f"{unit}: the source proof of zlib contradicts itself (state {proof_state!r}, its advisories give {derived})")
+            if derived == proof_state:
+                by_name["zlib"].update(advisories=advisories, state=proof_state,
+                                       basis=f"{len(advisories)} advisories of zlib by the rule of the source proof (c3), per compiled copy")
+            else:
+                reason = str(zlib.get("basis") or "")[:300]
+                by_name["zlib"]["basis"] = f"{by_name['zlib'].get('basis')}; the source proof gives zlib INCONCLUSIVE" + (f": {reason}" if reason else "")
+        for finding in theirs_unit.get("findings") or []:
+            component = by_name.get(finding.get("component")) if isinstance(finding, dict) else None
+            decision = SOURCE_PROOF_DECISION.get(finding.get("decision")) if component else None
+            if decision is None:
+                continue  # the proof decides nothing: the closure's decision stays
+            if _component_state(component["advisories"]) != component["state"]:
+                # a state that does not come from the component's advisories (a source not captured, no rule, class C:
+                # INCONCLUSIVE with no list): the closure did not read it, and no finding touches it
+                continue
+            for advisory in component["advisories"]:  # a finding that matches no advisory changes nothing
+                if advisory["id"] == finding.get("cve"):
+                    advisory.update(decision=decision, basis=f"source proof per compiled copy: {_copies(finding)}")
+            component["state"] = _component_state(component["advisories"])
+        states = {c["state"] for c in row["components"]}
+        row["result"] = "REJECT" if "AFFECTED" in states else "PASS" if states == {"COMPLETE"} else "INDETERMINATE"
+        row["counts"] = {st: sum(1 for c in row["components"] if c["state"] == st) for st in sorted(states)}
+    composed["source_proof"] = record
+    return composed
+
+
 def decidir(src: Sources) -> dict:
     index = src.json("INDEX.json")
     node = _node_entries(src)
@@ -834,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("capture", type=Path)
     p = sub.add_parser("decidir")
     p.add_argument("sources", type=Path)
+    p.add_argument("--prova-fonte", type=Path, help="the sources of the source proof (c3), checked by its own Sources")
     p.add_argument("--json", action="store_true", help="the whole proposal as one JSON document")
     args = parser.parse_args(argv)
     try:
@@ -854,6 +944,11 @@ def main(argv: list[str] | None = None) -> int:
             print("RESULT FAIL differs: " + "; ".join(diffs) if diffs else "RESULT PASS reproduced")
             return 1 if diffs else 0
         proposal = decidir(Sources(args.sources))
+        if args.prova_fonte is not None:
+            tool = source_proof()
+            proof = tool.decidir(tool.Sources(args.prova_fonte))
+            approved = {unit: tool.unit_release(unit)[:2] for unit in proposal["units"]}
+            proposal = compose(proposal, proof, sha256(tool.dump(proof)), approved)
         if args.json:
             sys.stdout.write(dump(proposal).decode())
             return 0
