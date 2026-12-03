@@ -25,6 +25,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -141,7 +142,8 @@ class MeasureRealCycleTests(unittest.TestCase):
         self.assertEqual((report['complete'], list(report['jobs_not_counted'])), (False, ['invalid']))
 
     def test_the_report_has_no_amount_of_money_and_no_rate(self):
-        text = json.dumps(finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS)))
+        report = finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS))
+        text = json.dumps(report)
         for word in ('usd', 'cost', 'rate_', 'budget'):
             self.assertNotIn(word, text.lower().replace('not_covered', ''))
 
@@ -439,6 +441,163 @@ class AlertTests(unittest.TestCase):
         for amount in ('480', '500', '"usd"', 'budget_usd'):
             self.assertNotIn(amount, text)
         self.assertEqual(alerts.level()['basis_origin'], 'COBRANCA_REAL')
+
+
+FIXTURE = json.loads((ROOT / 'build_tests/fixtures/finops_measurement_d54_46795777125_a1.json').read_text(encoding='utf-8'))
+D54_RUNS = {46795880386: ('build-scan-publish-dev.yml', [(100, 'ubuntu-24.04'), (31, 'ubuntu-24.04-arm')]),
+            46796256575: ('sign-dev.yml', [(80, 'ubuntu-24.04')]),
+            46796486177: ('release-register-dev.yml', [(25, 'ubuntu-24.04')]),
+            46796586960: ('consumer-smoke-dev.yml', [(28, 'ubuntu-24.04')] * 3),
+            46796748410: ('approve-policy-dev.yml', [(98, 'ubuntu-24.04')])}
+
+
+def d54_jobs(label_of=None):
+    """Eight jobs rebuilt so that their per-run seconds and per-job minutes equal the real measurement of the D54 cycle.
+
+    The real timestamps are not in the fixture (the record keeps only the sums), so the split inside a run is chosen;
+    what the test fixes is every sum the record carries."""
+    jobs, serial = {}, 0
+    for run_id, (_, items) in D54_RUNS.items():
+        rows = []
+        for seconds, label in items:
+            serial += 1
+            # every job runs alone, except the two jobs of the first run (amd64 and arm64), which overlap: the peak is 2
+            hour = serial if run_id != 46795880386 else 1
+            rows.append({'id': serial, 'status': 'completed', 'conclusion': 'success', 'name': 'job', 'run_attempt': 1,
+                         'labels': [label_of or label],
+                         'started_at': f'2026-11-23T{hour:02d}:00:00Z',
+                         'completed_at': f'2026-11-23T{hour:02d}:{seconds // 60:02d}:{seconds % 60:02d}Z'})
+        jobs[run_id] = rows
+    return jobs
+
+
+def d54_measure(**kwargs):
+    runs = [{'run_id': run_id, 'workflow': name, 'cycle': 'c', 'unit': 'nodejs24'} for run_id, (name, _) in D54_RUNS.items()]
+    return finops.measure(listing_of(d54_jobs(kwargs.pop('label_of', None))), R, runs, in_progress=[46795777125], **kwargs)
+
+
+class D54FixtureTests(unittest.TestCase):
+    """The 418 s of the D54 cycle are a partial measurement of eight jobs, not a proven invoice."""
+
+    def test_the_fixture_is_the_partial_measurement_and_has_no_money_nor_identifiers(self):
+        measurement = FIXTURE['finops']['measurement']
+        self.assertEqual((measurement['complete'], measurement['problems']), (False, ['RUN_IN_PROGRESS_NOT_COUNTED run=46795777125']))
+        total = measurement['total']
+        self.assertEqual((total['measured_seconds']['value'], total['jobs']['value'], total['runs']['value'],
+                          total['billable_minutes']['value']), (418, 8, 5, 11))
+        self.assertEqual((FIXTURE['finops']['alert'], FIXTURE['finops']['financial'], FIXTURE['finops']['configured']),
+                         (None, False, False))
+        text = json.dumps(FIXTURE).lower()
+        for word in ('usd', 'arn:', 'bucket', 'role', 'budget'):
+            self.assertNotIn(word, text)
+        self.assertIsNone(re.search(r'\d{12}', text))
+
+    def test_the_module_rebuilds_the_fixture_numbers_and_the_old_keys_are_unchanged(self):
+        report = d54_measure()
+        expected = FIXTURE['finops']['measurement']
+        self.assertEqual({key: value for key, value in report.items() if key != 'billing_concepts'}, expected)
+        self.assertEqual(report['by_arch']['x64']['measured_seconds']['value'], 387)
+        self.assertEqual(report['by_arch']['arm64']['measured_seconds']['value'], 31)
+
+    def test_without_the_visibility_the_billable_minutes_are_unavailable_and_the_418_seconds_stay_partial(self):
+        view = d54_measure()['billing_concepts']
+        self.assertEqual(view['technical_seconds'], {'value': 418, 'origin': 'MEDIDO_API_RUNS', 'partial': True})
+        self.assertEqual(view['rounded_minutes'], {'value': 11, 'origin': 'ESTIMADO'})
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value']), ('INDISPONIVEL', None))
+        self.assertEqual(view['billable_minutes']['codes'], ['VISIBILIDADE_DESCONHECIDA'])
+        self.assertEqual(view['observed_charge'], {'status': 'INDISPONIVEL', 'value': None, 'code': 'CUSTO_OBSERVADO_AUSENTE'})
+
+
+class ThreeConceptsTests(unittest.TestCase):
+    def test_a_standard_runner_in_a_public_repository_is_free_by_the_policy_and_the_cost_is_still_not_observed(self):
+        view = d54_measure(visibility='public')['billing_concepts']
+        self.assertEqual(view['billable_minutes']['status'], 'PARCIAL')   # the cycle run in progress is not counted
+        self.assertEqual((view['billable_minutes']['value'], view['billable_minutes']['origin']), (0, 'POLITICA_DOCUMENTADA'))
+        self.assertEqual(view['billable_minutes']['codes'], ['MEDICAO_INCOMPLETA'])
+        self.assertEqual(view['rounded_minutes']['value'], 11)           # the rounding is not the policy
+        self.assertEqual(view['technical_seconds']['value'], 418)        # the technical time is not the policy
+        self.assertEqual(view['observed_charge']['status'], 'INDISPONIVEL')  # free by policy is not an observed zero
+        self.assertEqual(view['repository_visibility'], {'value': 'public', 'origin': 'DECLARADO_PELO_CHAMADOR'})
+        self.assertEqual(view['by_runner_kind']['standard_hosted']['jobs'], 8)
+        self.assertIn('docs.github.com', view['policy']['source'])
+
+    def test_the_same_jobs_in_a_private_or_internal_repository_are_billable_by_the_rounded_minutes(self):
+        for visibility in ('private', 'internal'):
+            with self.subTest(visibility=visibility):
+                view = d54_measure(visibility=visibility)['billing_concepts']
+                self.assertEqual((view['billable_minutes']['value'], view['billable_minutes']['status']), (11, 'PARCIAL'))
+                self.assertEqual(view['by_runner_kind']['standard_hosted']['billable_minutes'], 11)
+
+    def test_a_complete_measurement_of_a_public_repository_is_determined_as_zero_billable_minutes(self):
+        report = finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS), visibility='public')
+        view = report['billing_concepts']
+        self.assertTrue(report['complete'])
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value']), ('DETERMINADO', 0))
+        self.assertEqual(view['rounded_minutes']['value'], TOTAL_MINUTES)
+        private = finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS), visibility='private')['billing_concepts']
+        self.assertEqual((private['billable_minutes']['status'], private['billable_minutes']['value']),
+                         ('DETERMINADO', TOTAL_MINUTES))
+
+    def test_a_larger_or_self_hosted_runner_is_never_taken_as_free_in_a_public_repository(self):
+        for label in ('ubuntu-latest-4-cores', 'self-hosted', 'some-custom-runner'):
+            with self.subTest(label=label):
+                jobs = copy.deepcopy(REAL_JOBS)
+                for rows in jobs.values():
+                    for item in rows:
+                        item['labels'] = [label] if label != 'self-hosted' else ['self-hosted', 'linux']
+                report = finops.measure(listing_of(jobs), R, runs_of(ALL_RUNS), visibility='public')
+                view = report['billing_concepts']
+                self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value']), ('INDISPONIVEL', None))
+                self.assertEqual(view['billable_minutes']['codes'], ['RUNNER_NAO_CLASSIFICADO'])
+                self.assertEqual(view['billable_minutes']['unavailable_rounded_minutes'], TOTAL_MINUTES)
+
+    def test_a_mix_of_standard_and_larger_runners_is_partial_with_the_unknown_part_named(self):
+        jobs = copy.deepcopy(REAL_JOBS)
+        jobs[CYCLE_RUN][0]['labels'] = ['ubuntu-latest-8-cores']   # the 13 minutes of the cycle job
+        view = finops.measure(listing_of(jobs), R, runs_of(ALL_RUNS), visibility='private')['billing_concepts']
+        self.assertEqual((view['billable_minutes']['status'], view['billable_minutes']['value']),
+                         ('PARCIAL', TOTAL_MINUTES - CYCLE_MINUTES))
+        self.assertEqual(view['billable_minutes']['unavailable_rounded_minutes'], CYCLE_MINUTES)
+
+    def test_an_invalid_visibility_is_refused_and_a_billing_read_is_the_only_observed_charge(self):
+        with self.assertRaises(usage.FinopsError):
+            finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS), visibility='open')
+        with self.assertRaises(usage.FinopsError):
+            finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS), billing={'gross_usd': '1'})   # no scope
+        view = finops.measure(listing_of(REAL_JOBS), R, runs_of(ALL_RUNS), visibility='public',
+                              billing={'scope': 'organisation, month', 'gross_usd': '0'})['billing_concepts']
+        self.assertEqual(view['observed_charge'], {'status': 'OBSERVADO', 'value': '0', 'origin': 'COBRANCA_REAL',
+                                                 'scope': 'organisation, month'})
+
+    def test_no_job_read_is_unavailable_and_not_zero_unless_the_read_was_complete(self):
+        none = finops.measure(listing_of({}), R, runs_of({CYCLE_RUN: 'cycle-dev.yml'}), visibility='private')['billing_concepts']
+        self.assertEqual((none['billable_minutes']['status'], none['billable_minutes']['value']), ('INDISPONIVEL', None))
+        self.assertEqual(none['billable_minutes']['codes'], ['SEM_JOB_LIDO'])
+        empty = finops.measure(listing_of({}), R, [], visibility='private')['billing_concepts']
+        self.assertEqual((empty['billable_minutes']['status'], empty['billable_minutes']['value']), ('DETERMINADO', 0))
+
+
+class AlertAvailabilityTests(unittest.TestCase):
+    def test_a_missing_financial_input_is_unavailable_with_a_code_and_never_no_alert(self):
+        self.assertEqual(finops.alert_status(None), {'state': 'INDISPONIVEL', 'code': 'PARAMETROS_AUSENTES'})
+        self.assertEqual(finops.alert_status(technical_only()), {'state': 'INDISPONIVEL', 'code': 'BLOCO_FINANCEIRO_AUSENTE'})
+        bare = document()
+        del bare['consumed'], bare['observed_at']
+        self.assertEqual(finops.alert_status(finops.load_params(json.dumps(bare))),
+                         {'state': 'INDISPONIVEL', 'code': 'LEITURA_DE_CONSUMO_AUSENTE'})
+        self.assertEqual(finops.alert_status(params()), {'state': 'DISPONIVEL', 'code': None})
+
+    def test_the_alert_levels_and_the_idempotence_are_the_current_ones_over_repeated_reads(self):
+        said = []
+        alerts = finops.Alerts(params(consumed={'usd': '460', 'origin': 'COBRANCA_REAL'}, alert_destination='log'), said.append)
+        first = alerts.consider()
+        for _ in range(3):
+            self.assertIsNone(alerts.consider())
+        self.assertEqual((first['level'], first['emitted_levels'], len(said)), (90, [90], 1))
+        resumed = finops.Alerts(params(consumed={'usd': '460', 'origin': 'COBRANCA_REAL'}, alert_destination='log'),
+                                said.append, emitted=first['emitted_levels'])
+        self.assertIsNone(resumed.consider())
+        self.assertEqual(len(said), 1)
 
 
 if __name__ == '__main__':
