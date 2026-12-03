@@ -435,6 +435,8 @@ class DecisionTests(Base):
                 cf['chain'] = {**cf['chain'], step: None}
                 self.refused('CHAIN_NOT_PASSED', cf)
         self.refused('CHAIN_NOT_PASSED', {**self.facts(), 'chain': {}})
+        cf = self.facts()
+        self.refused('CHAIN_NOT_PASSED', {**cf, 'chain': {**cf['chain'], 'd46': 'not-run'}})  # only 'reproduced' passes
 
     def test_the_assessment_must_be_among_the_recomputed_files_and_the_closure_digest_must_match(self):
         assessment = RELEASE + 'coverage/assessment.json'

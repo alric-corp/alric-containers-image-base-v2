@@ -315,6 +315,8 @@ def check(unit, cf):
     for step in STEPS_FACTS:
         if not cf['chain'] or cf['chain'].get(step) in (None, '', False):
             raise Hold('CHAIN_NOT_PASSED', step)
+    if cf['chain'].get('d46') != 'reproduced':  # only a reproduced D46 evidence is a pass
+        raise Hold('CHAIN_NOT_PASSED', 'd46')
     closure_prefix = prefix + 'coverage/d41-closure/'
     for path, digest in rec.items():
         if not allowed_path(unit, path):
