@@ -45,7 +45,9 @@ jobs:
   verify:
     name: Verify
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 90, not 30: a pull request of the class coverage_evidence is judged by a recalculation (acquisition of the signed release, measurement,
+    # D46 and D41 captures); the other class ends in minutes
+    timeout-minutes: 90
     permissions:
       contents: read
       pull-requests: read
@@ -126,6 +128,7 @@ jobs:
           python3 -B trusted/pipeline/scripts/mechanical_update_verify.py --expected-head-sha "$EXPECTED" --repository "$REPO" --pr "$PR" \
             --trusted-dir trusted --candidate-dir candidate \
             --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" \
+            --work-dir "$RUNNER_TEMP/coverage" \
             --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || true
           [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
