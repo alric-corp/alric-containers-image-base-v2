@@ -1,0 +1,99 @@
+name: Factory - promoção HOM controlada
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        required: true
+        type: string
+      dev_operations:
+        description: Operação DEV que promoveu todas as unidades
+        required: true
+        type: string
+      dev_approval_run:
+        required: true
+        type: string
+      hom_approval_run:
+        required: true
+        type: string
+      window:
+        required: true
+        type: string
+
+permissions:
+  contents: none
+concurrency:
+  group: factory-v2-destination-HOM
+  cancel-in-progress: false
+
+env:
+  RELEASE: ${{ inputs.release }}
+  DEV_OPERATIONS: ${{ inputs.dev_operations }}
+  DEV_APPROVAL_RUN: ${{ inputs.dev_approval_run }}
+  HOM_APPROVAL_RUN: ${{ inputs.hom_approval_run }}
+  DISPATCH_WINDOW: ${{ inputs.window }}
+  DISPATCH_SHA: ${{ github.sha }}
+  FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+  FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+  FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+  FACTORY_V2_HOM_ACCOUNT: ${{ vars.FACTORY_V2_HOM_ACCOUNT }}
+  FACTORY_V2_HOM_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}
+  FACTORY_V2_HOM_RECORDS_BUCKET: ${{ vars.FACTORY_V2_HOM_RECORDS_BUCKET }}
+  FACTORY_V2_HOM_FOUNDATION: ${{ vars.FACTORY_V2_HOM_FOUNDATION }}
+  FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+  TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
+  TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db:1
+
+jobs:
+  copy:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    outputs:
+      plan: ${{ steps.copy.outputs.plan }}
+      operation: ${{ steps.copy.outputs.operation }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - id: copy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I pipeline/hom/hosted.py copy
+
+  read-back:
+    needs: copy
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - env:
+          PLAN_SHA256: ${{ needs.copy.outputs.plan }}
+          OPERATION: ${{ needs.copy.outputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I pipeline/hom/hosted.py verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: factory-v2-hom-promotion-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/hom-reports/promotion.json
+          if-no-files-found: error
+          retention-days: 90

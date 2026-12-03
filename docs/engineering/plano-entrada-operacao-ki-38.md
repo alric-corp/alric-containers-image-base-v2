@@ -114,7 +114,7 @@ Fora deste documento, pelo pedido e pelo §5 do #53:
 | `main`, tags e PRs | nenhum | L-08, L-09 |
 | Kill switch de promoção | `enabled` verdadeiro em DEV e falso em HOM, com HOM sem unidades | {PDEV:5} {PHOM:5-6} |
 | Recovery | `PlanRecovery` é capacidade adiada [A], e a CLI recusa a ação `recover` | {CL05:66} {CL09:555} |
-| Consumidores | **[ND]** quais existem, de qual registry consomem hoje e por qual referência. O ECR da V1 não existe mais {CL10:24} | owner (D-KI38-2) |
+| Consumidores | **[ND]** quais existem, de qual registry consomem hoje e por qual referência. O ECR da V1 não existe mais {CL10:24}. Da validação de consumo, a identidade está decidida: a role operacional da pipeline, sem identidade IAM adicional (D-KI38-2) | owner (D-KI38-2) |
 
 ## 3. Gates R1 a R7
 
@@ -361,7 +361,7 @@ Os efeitos abaixo são os que a KI-41 aceita descreve para cada opção; nenhuma
 ### 6.6 Prova exigida de R4 antes do GO
 
 - **[REQ]** Um recovery em execução controlada, com motivo, re-scan, trust e hold pós-recovery {RM:21}.
-- **[PROP]** Em cada ambiente em que haverá consumidores: DEV, e HOM se o owner incluí-lo (D-KI38-2).
+- **[PROP]** Em cada ambiente em que haverá consumidores: DEV, e HOM se o owner incluí-lo (D-KI38-2). A validação usa a role operacional da pipeline, sem identidade IAM adicional e sem ampliar a trust OIDC: a identidade da D-KI38-2 está decidida ([OWNER_DECISION no #55](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7369767325)).
 - **[PROP]** Lido por outro agente pelo protocolo da M3-12.
 - **[PROP]** Inclui um caso de recusa: alvo ausente ou trust inválido, conforme LC-38 {CAT:77}.
 
@@ -371,11 +371,11 @@ São passos planejados. **Nada é habilitado por este documento.** Cada passo di
 
 | # | Passo | Exige | Pressupõe |
 | --- | --- | --- | --- |
-| A-1 | Inventário dos consumidores: quem, de qual registry e por qual referência hoje | owner e donos dos consumidores | **[ND]** sem tarefa (D-KI38-2) |
+| A-1 | Inventário dos consumidores: quem, de qual registry e por qual referência hoje | owner e donos dos consumidores | **[ND]** sem tarefa (D-KI38-2; só a identidade está decidida) |
 | A-2 | Jornada do consumidor publicada e contrato de verificação republicado. O texto verificável é [jornada-consumidor-v2.md](jornada-consumidor-v2.md); o destino da republicação é do Owner | KI-40 aceita; DEC-35 | PC-01 |
-| A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 e janela de adoção (D-KI38-1) | GR-1 a GR-5 e GR-7 cumpridos e os componentes de GR-6 anteriores à adoção (§5.2) |
+| A-3 | Primeiro consumidor, num ambiente, por digest ou por `stable` | GO (F8), D-KI38-2 (escolha e referência; a identidade está decidida) e janela de adoção (D-KI38-1) | GR-1 a GR-5 e GR-7 cumpridos e os componentes de GR-6 anteriores à adoção (§5.2) |
 | A-4 | Verificação pelo consumidor: digest, assinatura, SPDX e provenance pelo contrato aceito, pelos passos de [jornada-consumidor-v2.md](jornada-consumidor-v2.md) §2 a §4 | KI-40, critério 1 | PC-01 |
-| A-5 | Demais consumidores, na ordem decidida | D-KI38-2 | A-3 sem gatilho do §5.1 |
+| A-5 | Demais consumidores, na ordem decidida | D-KI38-2 (ordem; a identidade está decidida) | A-3 sem gatilho do §5.1 |
 
 **Dispatch.** **[REQ]** Os workflows rodam por dispatch no SHA autorizado, e o cron só vem depois dos runs manuais {RM:115}. Cada sessão AWS precisa da janela registrada pelo owner que a autoriza {CL09:834}. **[PROP]** A ordem abaixo segue a cadeia AWS-2 {RM:141-152} e a M4-01 {RM:115}:
 
@@ -452,7 +452,7 @@ Nenhuma DEC do levantamento nem decisão de entrega aceita cobre os temas abaixo
 | ID | Pergunta | Opções | Recomendação do autor |
 | --- | --- | --- | --- |
 | D-KI38-1 | Janela e forma do GO da entrada em operação | (a) um GO único para todos os ambientes, sobre o checklist do §8.5, válido para o SHA, a configuração e as evidências citadas; (b) um GO por ambiente, DEV antes de HOM, o que exige emenda do §1 do roadmap {RM:14} | (a): é o que o §1 do roadmap pede |
-| D-KI38-2 | Consumidores: quais, em que ordem, de qual ambiente e por qual referência | referência: (a) digest pinado; (b) tag `stable`; (c) por consumidor. Ambiente: DEV, HOM ou ambos | (a): o verificador da V2 trabalha por digest exato, nunca por tag {C14:14}, e uma promoção legítima durante a adoção não move um consumidor pinado. Com (b), a adoção exige congelar as promoções (§5) |
+| D-KI38-2 | Consumidores: quais, em que ordem, de qual ambiente e por qual referência | referência: (a) digest pinado; (b) tag `stable`; (c) por consumidor. Ambiente: DEV, HOM ou ambos | (a): o verificador da V2 trabalha por digest exato, nunca por tag {C14:14}, e uma promoção legítima durante a adoção não move um consumidor pinado. Com (b), a adoção exige congelar as promoções (§5). **Identidade decidida** pelo owner ([OWNER_DECISION no #55](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7369767325), registrada em 2026-12-03): a validação de consumo usa a role operacional da pipeline, sem identidade IAM adicional e sem ampliar a trust OIDC. Continuam em aberto quais consumidores, a ordem, o ambiente e a referência |
 | D-KI38-3 | Critérios de ativação do cron | (a) nenhum cron por ora: só dispatch em janela. Como adiamento, o componente cron de GR-6 continua em LACUNA; excluir o cron da definição de pronto exige emenda explícita do R6 {RM:23}; (b) cron só de leitura, como a saúde, depois dos runs manuais; (c) cron de escrita, com emenda da CL-09 §10 | **decidida** pelo owner: (a) ([OWNER_DECISION no #53](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6725476071), registrada em 2026-11-08). Adiamento: só dispatch em janela; o cron continua no R6 {RM:23}, o componente cron de GR-6 continua em LACUNA (§5.2) e a decisão não habilita agendamento |
 | D-KI38-4 | Confirmar as exclusões do §1 do roadmap que não têm DEC: paralelismo físico e site | (a) confirmar fora do pronto; (b) exigir antes do GO | (a), registrada pelo owner, como pede a IN-18 para a D12 |
 | D-KI38-5 | Gatilho e autoridade do rollback depois do GO | (a) o owner decide cada rollback e abre a janela; (b) uma autorização prévia do owner para um alvo nomeado e um prazo, com emenda da CL-09 §10 | (a), até a KI-29 aceita |
@@ -460,7 +460,7 @@ Nenhuma DEC do levantamento nem decisão de entrega aceita cobre os temas abaixo
 Como cada regra funciona em cada alternativa (lição 1):
 
 - **D-KI38-1 (a)** cabe no plano como está. **D-KI38-1 (b)** exige a emenda antes do GO de DEV.
-- **D-KI38-2 (a)** cabe no plano como está. **D-KI38-2 (b)** exige o congelamento do §5 durante a adoção, e **D-KI38-2 (c)** o exige para os consumidores por tag.
+- **D-KI38-2 (a)** cabe no plano como está. **D-KI38-2 (b)** exige o congelamento do §5 durante a adoção, e **D-KI38-2 (c)** o exige para os consumidores por tag. Em qualquer delas, a identidade é a decidida: a role operacional da pipeline, sem identidade IAM adicional.
 - **D-KI38-3 (a)** é adiamento. O componente cron de GR-6 continua em LACUNA, e R6 não se cumpre enquanto ele estiver aberto (§5.2). Tirar o cron da definição de pronto exige emenda explícita do R6 {RM:23}, pelo integrador, com decisão do owner. Este plano não a propõe nem a escolhe.
 - **D-KI38-3 (b)** produz um cron só de leitura. O R6 não diz quais workflows têm cron {RM:23}, então o owner registra, na própria D-KI38-3, se esse cron basta para o componente.
 - **D-KI38-3 (c)** e **D-KI38-5 (b)** exigem emenda da CL-09 antes de valer. **D-KI38-5 (a)** cabe no plano como está.
