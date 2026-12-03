@@ -1,1 +1,16 @@
-{"authorization": null}
+{
+  "authorization": {
+    "applied_at": "2026-12-03T05:07:50Z",
+    "applied_plan_sha256": "bff007f65c16d579003e36a3838b2c0867dd2535023f80acf5868d9fe9122a65",
+    "apply_session_sha256": "086fff4fdec3dd6f4088400ae6ebb7ff1499116346b4258308b699b2fee75466",
+    "author_id": 82914085,
+    "body_sha256": "8e34b533b708f0fb57a9069d7ae65fe412e1e5373258e16576f0e76e9c9d1835",
+    "hash_representation": "cl10-4.10-v2",
+    "issue_comment": 7368726999,
+    "policy_sha256": "e5733156de9ca80a4be0042aba0d3fedf9fd5d8b2425ca271b3cd003d22c9493",
+    "read_session_sha256": "3e3b679a6638ee42ed59310c9691539e1b5cf5d0122e7a62294540bf76d7d3ca",
+    "role_sha256": "5a3266fc045641f34527527bcaeee79be791f5bf834ce17743f5b00c461e24e0",
+    "trust_sha256": "2167e150f98dc0ffee9d7ed1b59dc13b6a11ff9791a6a6b6176c813953bd5fef",
+    "window_end": "2026-12-03T05:52:50Z"
+  }
+}
