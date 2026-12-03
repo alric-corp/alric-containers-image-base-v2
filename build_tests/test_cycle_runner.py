@@ -5041,7 +5041,10 @@ class PinDeliveryTests(unittest.TestCase):
         if observe_merge:
             self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
         decision = {'record': self.schedule.RECORD, 'schema_version': self.schedule.SCHEMA, 'trigger': {'event': 'schedule'},
-                    'repository': R, 'gates': {'active_runs': {'state': 'OK'}}, 'verdict': {'decision': 'ELIGIBLE', 'eligible': []},
+                    'repository': R, 'gates': {'active_runs': {'state': 'OK'}},
+                    'verdict': {'decision': 'ELIGIBLE', 'eligible': [], 'pin_updates': [
+                        {'unit': pin['unit'], 'action': 'PIN_UPDATE_REQUEST', 'dedup_key': pin['key'], 'packages': pin['pins']}
+                        for pin in self.pins]},
                     'units': [{'unit': pin['unit'], 'decision': 'ELIGIBLE', 'action': 'PIN_UPDATE_REQUEST', 'dedup_key': pin['key'],
                                'pin_update': {'dedup_key': pin['key'], 'packages': pin['pins']}} for pin in self.pins],
                     'evaluation': {'sha': SHA, 'attempt': '1', 'run_id': str(run), 'evaluated_at': self.created,
@@ -5789,6 +5792,36 @@ class PinDeliveryTests(unittest.TestCase):
         self.assertIn('PIN_ARTIFACT_IDENTITY', summary)
         self.assertNotIn('"result":"MERGED"', summary)
         self.assertEqual(len(self.posts), 3)
+
+    def test_mechanical_merge_binds_the_order_and_priority_of_the_former_selection(self):
+        self.opened_merge()
+        intent, _ = self.prepare_merge_attempt()
+        reader = runner.ScheduledPinMerge(SHA, self.parent + 1, 1, self.did, self.digest(self.did),
+                                          self.github, self.github, lambda: self.now)
+        reader.authorize_cron(self.env)
+        artifacts = [item for item in self.github.artifacts.values() if item['workflow_run']['id'] == self.parent + 1]
+        reader.observed_merge_inputs(intent, artifacts)
+        with zipfile.ZipFile(io.BytesIO(self.github.zips[self.did])) as archive:
+            decision = json.loads(archive.read('cycle-schedule-decision.json'))
+
+        reversed_decision = dict(decision, units=list(reversed(decision['units'])),
+                                 verdict=dict(decision['verdict'], pin_updates=list(reversed(decision['verdict']['pin_updates']))))
+        with_cycle = dict(decision, units=[decision['units'][0], dict(decision['units'][1], action='CYCLE')])
+        for changed in (reversed_decision, with_cycle):
+            with self.subTest(units=changed['units']):
+                decision_zip = record_zip(changed, 'cycle-schedule-decision.json')
+                decision_hash = hashlib.sha256(decision_zip).hexdigest()
+                request_zip = record_zip(dict(self.envelope, artifact_sha256=decision_hash), 'pin-update-request.json')
+                request_hash = hashlib.sha256(request_zip).hexdigest()
+                for artifact, raw, digest in ((self.did, decision_zip, decision_hash), (self.rid, request_zip, request_hash)):
+                    self.github.zips[artifact] = raw
+                    self.github.artifacts[artifact]['digest'] = 'sha256:' + digest
+                altered = dict(intent, decision={'artifact_id': self.did, 'sha256': decision_hash},
+                               request={'artifact_id': self.rid, 'sha256': request_hash})
+                with self.assertRaises(runner.Hold) as refused:
+                    reader.observed_merge_inputs(altered, artifacts)
+                self.assertEqual(refused.exception.code, 'PIN_MERGE_PRIOR_INTENT_UNKNOWN')
+        self.assertEqual(len(self.posts), 2)
 
     def test_unrelated_malformed_title_cannot_block_a_different_authenticated_unit_and_key(self):
         add_run(self.github, 9999, runner.PIN_WORKFLOW, 'mechanical update open bad-unit malformed-key', SHA, self.created)

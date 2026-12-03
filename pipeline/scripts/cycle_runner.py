@@ -3407,27 +3407,39 @@ class ScheduledPinMerge(ScheduledPins):
                                    request['artifact_id'], request['sha256'], artifacts=artifacts)
         at = adapter._object(decision.get('evaluation'))
         verdict = adapter._object(decision.get('verdict'))
-        pins, rows = stored.get('requests'), decision.get('units')
+        rows = decision.get('units')
         if (decision.get('record'), decision.get('schema_version'), decision.get('repository'),
                 adapter._object(decision.get('trigger')).get('event'), at.get('sha'), at.get('run_id'), at.get('attempt'),
                 verdict.get('decision'), verdict.get('eligible')) != (
                 self.schedule.RECORD, self.schedule.SCHEMA, REPOSITORY, 'schedule', sha, str(run), '1', 'ELIGIBLE', []) \
-                or type(decision.get('schema_version')) is not int or not isinstance(rows, list) or not isinstance(pins, list) or not pins:
+                or type(decision.get('schema_version')) is not int or not isinstance(rows, list) \
+                or not all(isinstance(row, dict) and _full(r'[a-z0-9][a-z0-9-]*', row.get('unit')) for row in rows) \
+                or len({row['unit'] for row in rows}) != len(rows):
             raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former evaluation did not prove a pin-only selection')
+        pins, updates = [], []
+        for row in rows:
+            if row.get('decision') != 'ELIGIBLE':
+                continue
+            unit, key = row['unit'], row.get('dedup_key')
+            update = adapter._object(row.get('pin_update'))
+            packages = update.get('packages')
+            if row.get('action') != 'PIN_UPDATE_REQUEST' or row.get('window') is not None or not _full(adapter.SHA256, key) \
+                    or set(update) != {'dedup_key', 'packages'} or update['dedup_key'] != key \
+                    or not isinstance(packages, list) or not packages \
+                    or not all(isinstance(package, dict) and set(package) == {'package', 'pinned', 'available'}
+                               and all(isinstance(value, str) for value in package.values()) for package in packages) \
+                    or self.schedule.pin_update_key(unit, packages) != key:
+                raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'an eligible row in the former decision is not a bound PIN')
+            pins.append({'unit': unit, 'key': key, 'pins': packages})
+            updates.append({'unit': unit, 'action': 'PIN_UPDATE_REQUEST', **update})
         expected = dict(self.pin_envelope(pins), sha=sha, decision_run=run, decision_attempt=1,
                         artifact_id=origin['artifact_id'], artifact_sha256=origin['sha256'])
-        pin = adapter._object(pins[0])
-        candidates = [row for row in rows if adapter._object(row).get('unit') == subject['unit']]
-        if adapter.canonical(stored) != adapter.canonical(expected) or len(candidates) != 1 \
-                or (pin.get('unit'), pin.get('key')) != (subject['unit'], subject['key']) \
-                or (candidates[0].get('decision'), candidates[0].get('action'), candidates[0].get('dedup_key'),
-                    candidates[0].get('pin_update')) != (
-                    'ELIGIBLE', 'PIN_UPDATE_REQUEST', subject['key'], {'dedup_key': subject['key'], 'packages': pin.get('pins')}):
+        if not pins or adapter.canonical(stored) != adapter.canonical(expected) \
+                or adapter.canonical(verdict.get('pin_updates')) != adapter.canonical(updates) \
+                or (pins[0]['unit'], pins[0]['key']) != (subject['unit'], subject['key']):
             raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former decision and PIN request do not bind the intent')
-        packages = pin.get('pins')
-        package = adapter._object(packages[0]) if isinstance(packages, list) and len(packages) == 1 else {}
-        if set(package) != {'package', 'pinned', 'available'} or not all(isinstance(value, str) for value in package.values()) \
-                or package['available'] != subject['version'] or self.schedule.pin_update_key(subject['unit'], packages) != subject['key']:
+        packages = pins[0]['pins']
+        if len(packages) != 1 or packages[0]['available'] != subject['version']:
             raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former request does not identify the opened version')
 
     def observed_merge_open(self, subject):
