@@ -28,15 +28,15 @@ Valem aqui os critérios 1, 2 e 5 do #36, conferidos estaticamente, e, do crité
 
 ### 2.2 Objetos Git citados
 
-Lidos por `git show`, sem merge nem cópia para a branch. O SHA-256 é o dos bytes do blob.
+Lidos por `git show`, sem merge nem cópia para a branch. O SHA-256 é o dos bytes do blob histórico citado na coluna Objeto. Os blobs da KI-30 e da KI-31 foram depois sanitizados nesta árvore: as cópias sanitizadas de `docs/engineering/protocolo-g1-operacional-ki-30.md` e de `docs/engineering/matriz-identidades-janelas-ki-31.md` têm outros bytes, com SHA-256 `fa45b8edd50678c8c730f460f5df5e1b5b92953daf8d520761537bc40a521d57` e `564033a874209a3db3ad75841c0ee5dff41b1a08198b726e21d8ad17834a28e0`. Esses dois não identificam o blob da tabela.
 
 | Alias | Objeto | Blob | SHA-256 |
 | --- | --- | --- | --- |
 | CL-09 | `34e8d58:docs/engineering/contrato-composicao-cli-cl-09.md` | `a750436581cc7948ca373907761487f0911d0037` | `ccbdf9fe30cdd757d2dd17a4cd64b5d6346be36d427fba571dc7db83e7d6c763` |
 | CL-10 | `34e8d58:docs/engineering/contrato-ambiente-aws-cl-10.md` | `ddc8d29fed106ff88ea087f345524a406017c943` | `03e1fa2df21161de431fe6b4b09038e7f5fdc9ecfb7363ad32e12c015ae58a25` |
 | CL-17 | `df2096b:docs/engineering/contrato-empacotamento-cli-cl-17.md` | `7d5f54d86e972a2b3baa32256ec00d13d3c57f8c` | `acc08d5f931fdc5e9a6d838c5c8a3f0e0360fa01fc8b66fc45f42dbb87f40a0a` |
-| KI-30 | `49fe727:docs/engineering/protocolo-g1-operacional-ki-30.md` | `da872f5f0dab4c96ef84fc9ea678a68941b7b290` | `fa45b8edd50678c8c730f460f5df5e1b5b92953daf8d520761537bc40a521d57` |
-| KI-31 | `94578a4:docs/engineering/matriz-identidades-janelas-ki-31.md` | `65b92886f310fafce50b241db42568a28cdd94a0` | `564033a874209a3db3ad75841c0ee5dff41b1a08198b726e21d8ad17834a28e0` |
+| KI-30 | `49fe727:docs/engineering/protocolo-g1-operacional-ki-30.md` | `da872f5f0dab4c96ef84fc9ea678a68941b7b290` | `443f927b685edf93ecb33d48e7712f19ffd9cc879dfa46930a4d320c51f495c6` |
+| KI-31 | `94578a4:docs/engineering/matriz-identidades-janelas-ki-31.md` | `65b92886f310fafce50b241db42568a28cdd94a0` | `586ba6c7fd967d9be71facc68bde34c7bca981ebc7cd069d51d0aa41de56cded` |
 | KI-32 | `60499b1:docs/engineering/protocolo-evidencia-independente-ki-32.md` | `5176791dfba5cb87d0668082bb4a56d350fd0760` | `c183ee08748f5ca19d6f85454eb6ccf4231d3b19beb51e8a5017a58f8fbafa97` |
 | KI-41 | `95de1fb:docs/engineering/proposta-retencao-custo-ki-41.md` | `e44a5b0901227d98e6c388a073719dfe7cd0da85` | — (só a RD-09 e o RT-11) |
 

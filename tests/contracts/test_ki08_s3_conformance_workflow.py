@@ -7,6 +7,7 @@ steps that only check and write files with synthetic values in bash, run the emb
 synthetic inputs, and check the command line of the runner against its own parser. No network, no AWS.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,6 +23,23 @@ WORKFLOW = ROOT / '.github' / 'workflows' / 'ki08-s3-conformance.yml'
 CI = ROOT / '.github' / 'workflows' / 'ci.yml'
 
 GROUP = 'factory-v2-ki08-s3-conformance'
+
+# The legacy corporate role name may not be written in the public tree, so the guard compares
+# SHA-256 digests of the folded token with every window of the folded text.
+# shortcut: exact-length windows over lowercase text, enough for names; use a token index if the list grows.
+LEGACY_NAME_DIGESTS = (
+    (5, 'bf5a35ba6c611a151e1fb85ed3e71908d9ce303d83848b662228dcad8e4c46f6'),
+)
+
+
+def legacy_name_in(text, digests=LEGACY_NAME_DIGESTS):
+    folded = text.lower()
+    return any(
+        hashlib.sha256(folded[start:start + length].encode('utf-8')).hexdigest() == digest
+        for length, digest in digests
+        for start in range(len(folded) - length + 1)
+    )
+
 # The pins of ci.yml and of the KI-21 workflow (f99ffde), each a full commit.
 PINS = {
     'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
@@ -246,8 +264,14 @@ class PermissionTests(unittest.TestCase):
     def test_no_identifier_of_an_account_a_role_or_a_bucket(self):
         self.assertNotRegex(TEXT, r'(?<![0-9])[0-9]{12}(?![0-9])')
         self.assertNotRegex(TEXT, r'arn:aws:(?!iam::\(\[0-9\]\{12\}\))')
-        for value in ('factory-distroless-pipeline-role', 'alric-github', 'conformance-dev', 'records-dev', 'tfstate'):
+        for value in ('alric-github', 'conformance-dev', 'records-dev', 'tfstate'):
             self.assertNotIn(value, TEXT)
+        self.assertFalse(legacy_name_in(TEXT))
+
+    def test_the_legacy_name_guard_detects_a_token_by_digest(self):
+        digests = ((18, hashlib.sha256(b'sample-legacy-role').hexdigest()),)
+        self.assertTrue(legacy_name_in('x: Sample-Legacy-Role-1', digests))
+        self.assertFalse(legacy_name_in('x: sample-legacy-rol', digests))
 
     def test_the_variables_come_only_into_the_step_that_checks_them(self):
         for step in STEPS:
