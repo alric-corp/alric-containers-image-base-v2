@@ -388,6 +388,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('--policy trusted/pipeline/mechanical-update/D19.json', '--policy candidate/pipeline/mechanical-update/D19.json'), 'candidate folder')
         self.refused(self.mutated('          path: trusted\n          persist-credentials: false', '          path: trusted'), 'persist-credentials')
 
+    def test_the_recalculation_of_the_class_has_its_own_empty_folder_outside_the_decision_and_enough_time(self):
+        doc = load(TEXT)
+        self.assertEqual(doc['jobs']['verify']['timeout-minutes'], 90)
+        self.assertIn('--work-dir "$RUNNER_TEMP/coverage"', TEXT)  # not the decision folder: the artifact of the run must not carry tarballs
+        self.assertNotIn('--work-dir "$RUNNER_TEMP/decision"', TEXT)
+        self.assertNotIn('--work-dir candidate', TEXT)
+        self.assertNotIn('--work-dir trusted', TEXT)
+
     def test_no_aws_no_id_token_no_local_action_no_install(self):
         for needle in ('id-token', 'role-to-assume', 'uses: ./', 'pip install', 'secrets: inherit', 'setup-python'):
             with self.subTest(needle=needle):
