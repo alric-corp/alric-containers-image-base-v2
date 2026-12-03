@@ -26,6 +26,7 @@ from distroless_factory.adapters.hom_records import OriginalRecord
 from distroless_factory.adapters.release_codec import encode_approval
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.model import Environment
+from tests.unit.adapters.policy_sources import INITIAL_DOCUMENTS
 from tests.unit.adapters.test_s3_releases import APPROVED_AT, REF, approval
 
 MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
@@ -339,12 +340,20 @@ class ApprovalTests(unittest.TestCase):
 
     def test_cli_holds_before_opening_any_session_while_policy_disabled(self):
         output = io.StringIO()
-        with redirect_stdout(output), patch.object(promote_hom, 'Endpoint') as session:
-            self.assertEqual(promote_hom.main(['plan', '--release', 'r1-a1', '--operation', 'op-promote-r2-a1',
-                 '--dev-operation', 'op-promote-r3-a1', '--config', 'missing', '--foundation', 'missing',
-                 '--dev-approval-run', 'r4-a1', '--hom-approval-run', 'r5-a1', '--window', 'test-window']), 2)
-        self.assertIn('disabled', output.getvalue())
-        session.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, document in INITIAL_DOCUMENTS.items():
+                policy_file = root / 'policies' / name
+                policy_file.parent.mkdir(parents=True, exist_ok=True)
+                policy_file.write_bytes(document)
+            with (redirect_stdout(output), patch.object(promote_hom, 'ROOT', root),
+                  patch.object(promote_hom, 'Endpoint') as session):
+                code = promote_hom.main(['plan', '--release', 'r1-a1', '--operation', 'op-promote-r2-a1',
+                    '--dev-operation', 'op-promote-r3-a1', '--config', 'missing', '--foundation', 'missing',
+                    '--dev-approval-run', 'r4-a1', '--hom-approval-run', 'r5-a1', '--window', 'test-window'])
+                session.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output.getvalue()), {'result': 'HOLD', 'reason': 'HOM promotion policy is disabled'})
 
 def dev_section(release, operation):
     return {'environment': 'DEV', 'release': str(release.ref.release_id), 'source_sha': release.source_sha,
