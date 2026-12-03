@@ -154,7 +154,7 @@ schema_version = 1
 account = "712107929769"
 region = "us-east-1"
 profile = "factory-distroless-pipeline-role"
-role_arn = "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"
+role_arn = "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
 policies_dir = "../alric-containers-image-base-v2/policies"
 clock = "system"
 authorized_window = "dev-2026102401"
@@ -180,7 +180,7 @@ Exemplo da seção de perfil que o futuro runner prepara, fora do arquivo TOML d
 
 ```ini
 [profile factory-distroless-pipeline-role]
-role_arn = arn:aws:iam::123456789012:role/factory-distroless-pipeline-role
+role_arn = arn:aws:iam::712107929769:role/factory-distroless-pipeline-role
 web_identity_token_file = /caminho-efemero-do-runner/oidc-token
 role_session_name = github-r200-a1
 region = us-east-1
@@ -816,7 +816,7 @@ O estado do recibo e a classe são independentes: a classe é a de sempre, e o e
                     "environment": "DEV", "fixed_now": null, "policies_dir": "…", "profile": "factory-distroless-pipeline-role",
                     "records": {"base_prefix": "", "bucket": "712107929769-distroless-v2-records-dev", "policy_deny_sids": […]},
                     "region": "us-east-1", "registry": {"repository_prefix": "image-base-"},
-                    "role_arn": "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"},
+                    "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"},
   "environment": "DEV",
   "error": null,
   "execution": {
@@ -851,12 +851,12 @@ O estado do recibo e a classe são independentes: a classe é a de sempre, e o e
                          "units": ["go1-26", "python3-13", "python3-14"]},
            "release": {…}, "requested": null, "resume": false, "status": "EXECUTABLE", "units": […]},
   "preflight": {"detail": "", "expected": {"account": "712107929769",
-                                           "role_arn": "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"},
+                                           "role_arn": "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"},
                 "observed": {"account": "712107929769",
-                             "arn": "arn:aws:sts::123456789012:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
+                             "arn": "arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
                              "user_id": "AROAEXAMPLE:github-r200-a1"},
                 "result": "MATCH"},
-  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::123456789012:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
+  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
                  "config_sha256": "…", "executor": {"package": "distroless-factory", "revision": null,
                                                     "version": "0.1.0.dev0"},
                  "finished_at": "…", "operator": "github-r200-a1", "policies": […], "started_at": "…"},
@@ -969,7 +969,7 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 | identificador | igual a `authorized_window` |
 | ambiente, conta e região | DEV, 712107929769, us-east-1 |
 | operador e sessão | quem conduz a janela, o workflow/ref/run/attempt que executa e o nome de sessão do perfil, que aparece no ARN; esses identificadores são procedência, não condições novas da trust |
-| perfil e role | o nome do perfil web identity configurado no runner e `arn:aws:iam::123456789012:role/factory-distroless-pipeline-role`; o token vem do próprio job, nunca de uma identidade IAM local |
+| perfil e role | o nome do perfil web identity configurado no runner e `arn:aws:iam::712107929769:role/factory-distroless-pipeline-role`; o token vem do próprio job, nunca de uma identidade IAM local |
 | executor | o SHA do checkout instalado e a versão da CLI (`revision` só depois da M4-11) |
 | configuração e políticas | `config_sha256` e o SHA-256 de cada arquivo de política (ou o SHA do checkout de `policies/`) |
 | sequência autorizada | os comandos em ordem, o `op_id` de cada um e as escritas permitidas: `promote` grava estados, recibos e eventos em `v2/DEV/*` e o `stable` dos `image-base-*` das unidades da release; `repair` grava só holds, eventos e estados |
