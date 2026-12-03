@@ -190,6 +190,105 @@ def billable_minutes(seconds):
     return math.ceil(seconds / 60)
 
 
+# Standard GitHub-hosted runner labels (exact names only). A larger runner has a custom label and a
+# self-hosted one says so: neither is "standard", and neither is guessed from a partial match.
+STANDARD_RUNNER = re.compile(r'^(ubuntu-(latest|\d{2}\.\d{2})(-arm)?|windows-(latest|\d{4})|macos-(latest|\d{2}))$')
+VISIBILITIES = ('public', 'private', 'internal')
+POLICY_SOURCE = 'https://docs.github.com/en/billing/concepts/product-billing/github-actions'
+POLICY_NOTE = ('standard GitHub-hosted runners are free in public repositories; larger runners are billed; '
+               'a private or internal repository draws from the included compute usage')
+UNAVAILABLE = 'INDISPONIVEL'
+FREE_BY_POLICY = 'GRATUITO_POLITICA'
+BILLABLE_ROUNDED = 'COBRAVEL_ARREDONDADO'
+ORIGIN_POLICY = 'POLITICA_DOCUMENTADA'
+ORIGIN_DECLARED = 'DECLARADO_PELO_CHAMADOR'
+
+
+def classify_runner(labels):
+    """standard_hosted, self_hosted or unclassified (a larger runner, a custom label, no label)."""
+    low = [str(item).lower() for item in labels or ()]
+    if not low:
+        return 'unclassified'
+    if 'self-hosted' in low:
+        return 'self_hosted'
+    if len(low) == 1 and STANDARD_RUNNER.match(low[0]):
+        return 'standard_hosted'
+    return 'unclassified'
+
+
+def _charge_class(rec, visibility):
+    """(class, code): what the minutes of one job are. Never a zero that was not established."""
+    if visibility is None:
+        return UNAVAILABLE, 'VISIBILIDADE_DESCONHECIDA'
+    if rec['runner_kind'] != 'standard_hosted':
+        return UNAVAILABLE, 'RUNNER_NAO_CLASSIFICADO'
+    if visibility == 'public':
+        return FREE_BY_POLICY, None
+    return BILLABLE_ROUNDED, None
+
+
+def billing_view(records, *, visibility=None, billing=None, complete=True):
+    """Three separate concepts, each with its origin; an unknown is ``INDISPONIVEL`` with a code, never zero.
+
+    * ``technical_seconds``: measured job time (``MEDIDO_API_RUNS``); a lower bound when ``complete`` is false.
+    * ``rounded_minutes``: the per-job round-up (``ESTIMADO``), whatever the runner or the repository.
+    * ``billable_minutes``: minutes that the policy of ``POLICY_SOURCE`` makes billable, by runner kind and
+      repository visibility (``visibility`` is declared by the caller, never inferred). ``DETERMINADO`` only when
+      every job was classified and the read is complete; ``PARCIAL`` is a lower bound; ``INDISPONIVEL`` has no value.
+    * ``observed_charge``: only from an injected billing read (``COBRANCA_REAL``, with its scope). Without it the value
+      is absent and the code says so: a free policy is not an observed cost of zero.
+    """
+    if visibility is not None and visibility not in VISIBILITIES:
+        raise FinopsError(f'visibility: one of {VISIBILITIES} or absent')
+    by_kind, codes = defaultdict(lambda: {'jobs': 0, 'seconds': 0, 'rounded_minutes': 0, 'billable_minutes': 0,
+                                           'unavailable_jobs': 0}), set()
+    determined = unavailable_minutes = unavailable_jobs = 0
+    for rec in records:
+        cls, code = _charge_class(rec, visibility)
+        row = by_kind[rec['runner_kind']]
+        row['jobs'] += 1
+        row['seconds'] += rec['seconds']
+        row['rounded_minutes'] += rec['minutes']
+        if cls == UNAVAILABLE:
+            row['unavailable_jobs'] += 1
+            unavailable_jobs += 1
+            unavailable_minutes += rec['minutes']
+            codes.add(code)
+        elif cls == BILLABLE_ROUNDED:
+            row['billable_minutes'] += rec['minutes']
+            determined += rec['minutes']
+    if not records and not complete:
+        status, value, codes = UNAVAILABLE, None, {'SEM_JOB_LIDO'}
+    elif records and unavailable_jobs == len(records):
+        status, value = UNAVAILABLE, None
+    elif unavailable_jobs or not complete:
+        status, value = 'PARCIAL', determined
+        if not complete:
+            codes.add('MEDICAO_INCOMPLETA')
+    else:
+        status, value = 'DETERMINADO', determined
+    if billing is not None:
+        if not isinstance(billing, dict) or not billing.get('scope'):
+            raise FinopsError('billing: scope is required')
+        observed = {'status': 'OBSERVADO', 'value': str(dec(billing.get('gross_usd'), 'billing.gross_usd')),
+                    'origin': ORIGIN_BILLING, 'scope': billing['scope']}
+    else:
+        observed = {'status': UNAVAILABLE, 'value': None, 'code': 'CUSTO_OBSERVADO_AUSENTE'}
+    return {
+        'schema': 1,
+        'repository_visibility': ({'value': visibility, 'origin': ORIGIN_DECLARED} if visibility
+                                  else {'status': UNAVAILABLE, 'value': None, 'code': 'VISIBILIDADE_DESCONHECIDA'}),
+        'technical_seconds': {'value': sum(r['seconds'] for r in records), 'origin': ORIGIN_MEASURED,
+                              'partial': not complete},
+        'rounded_minutes': num(sum(r['minutes'] for r in records), ORIGIN_ESTIMATED),
+        'billable_minutes': {'status': status, 'value': value,
+                             'origin': ORIGIN_POLICY if visibility else None, 'codes': sorted(codes),
+                             'unavailable_rounded_minutes': unavailable_minutes},
+        'observed_charge': observed,
+        'by_runner_kind': {kind: dict(row) for kind, row in sorted(by_kind.items())},
+        'policy': {'source': POLICY_SOURCE, 'note': POLICY_NOTE}}
+
+
 def _attribution(run, job, attribution, unit_pattern):
     explicit = (attribution or {}).get(run['id']) or {}
     cycle = explicit.get('cycle')
@@ -216,6 +315,7 @@ def job_records(runs, jobs_by_run, *, attribution=None, unit_pattern=None):
                 'cycle': cycle, 'unit': unit, 'seconds': seconds,
                 'minutes': billable_minutes(seconds),
                 'arch': classify_arch(job.get('labels')),
+                'runner_kind': classify_runner(job.get('labels')),
                 'run_attempt': job.get('run_attempt', run.get('run_attempt', 1)),
                 'start': parse_ts(job.get('started_at')),
                 'end': parse_ts(job.get('completed_at')),
@@ -362,10 +462,11 @@ def redundancy_candidates(runs, records):
 
 def build_report(runs, jobs_by_run, *, rates, budget_usd, alert_percents=DEFAULT_ALERT_PERCENTS,
                  attribution=None, unit_pattern=None, billing=None, limits=None,
-                 anomaly_factor, min_baseline_runs, complete=True, problems=()):
+                 anomaly_factor, min_baseline_runs, complete=True, problems=(), visibility=None):
     """One report from data already read. ``billing`` is optional and, when given, is the
     basis of the alerts (COBRANCA_REAL) with its own scope; otherwise the basis is the
-    estimate for this repository alone."""
+    estimate for this repository alone. ``visibility`` (public, private or internal) is declared by the caller and
+    drives only ``billing_concepts``; the other numbers do not change with it."""
     rates = validate_rates(rates)
     records, skipped = job_records(runs, jobs_by_run, attribution=attribution,
                                    unit_pattern=unit_pattern)
@@ -387,9 +488,11 @@ def build_report(runs, jobs_by_run, *, rates, budget_usd, alert_percents=DEFAULT
              for a in ARCHS}
     archs = {a: v for a, v in archs.items() if v is not None}
     not_measured = [a for a in ARCHS if a not in archs]
+    is_complete = bool(complete) and not skipped.get('incomplete') and not skipped.get('invalid')
     return {
         'schema_version': 1,
-        'complete': bool(complete) and not skipped.get('incomplete') and not skipped.get('invalid'),
+        'complete': is_complete,
+        'billing_concepts': billing_view(records, visibility=visibility, billing=billing, complete=is_complete),
         'problems': list(problems),
         'jobs_not_counted': skipped,
         'total': total,

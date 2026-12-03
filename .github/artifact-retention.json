@@ -13,8 +13,15 @@
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "publish-evidence-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-dev.yml", "name_prefix": "cycle-dev-record-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "mechanical-update.yml", "name_prefix": "factory-v2-mechanical-update-decision-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "mechanical-update.yml", "name_prefix": "factory-v2-mechanical-update-merge-receipt-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "mechanical-update-open.yml", "name_prefix": "factory-v2-mechanical-update-open-package-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "mechanical-update-open.yml", "name_prefix": "factory-v2-mechanical-update-open-receipt-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-facts.yml", "name_prefix": "cycle-facts-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-decision-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-dispatch-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-intent-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-pin-history-v1", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "cycle-schedule.yml", "name_prefix": "cycle-schedule-pin-requests-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-platform-", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "consumer-smoke-dev.yml", "name_prefix": "factory-v2-dev-consumer-smoke-summary-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-observe-dev.yml", "name_prefix": "factory-v2-dev-cycle-observe-reports-r", "retention_days": 90, "basis": "RD-09"},
@@ -27,6 +34,7 @@
     {"workflow": "promote-dev.yml", "name_prefix": "factory-v2-dev-promote-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "release-register-dev.yml", "name_prefix": "factory-v2-dev-register-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "resumo-diario.yml", "name_prefix": "resumo-diario-record-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "self-healing-detection-dev.yml", "name_prefix": "self-healing-detection-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "sign-dev.yml", "name_prefix": "signing-evidence-", "retention_days": 90, "basis": "RD-09"}
   ]
 }

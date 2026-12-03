@@ -3,7 +3,10 @@
 Usage:
     python3 -I -B infra/tools/verify_plan.py --root {bootstrap,bootstrap-hom,dev,hom} --plan-json <file>
 
-The file is the output of ``terraform show -json <plan>``. The expected addresses,
+    python3 -I -B infra/tools/verify_plan.py --root {bootstrap-hom,hom} --saved-plan <file> --expected-sha256 <digest>
+
+The optional binary interface runs from the selected initialized HOM root and verifies the
+initial plan against its embedded previous state. The JSON file is the output of ``terraform show -json <plan>``. The expected addresses,
 bucket policy fixtures and ECR lifecycle policies are read relative to this file; the
 root outputs of the contract are listed below (CL-10 section 3.4). Standard
 library only: no network, no AWS and no credential is ever touched. One JSON document
@@ -11,6 +14,7 @@ is printed; the exit status is 0 only when every check passes, and 1 otherwise,
 including an unreadable plan, a duplicated JSON key or an invalid command line.
 """
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -137,7 +141,8 @@ def canonical_policy(document):
 
 
 def expected_addresses(root):
-    lines = (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
+    filename = 'foundation-plan-addresses.txt' if root == 'hom' else 'plan-addresses.txt'
+    lines = (INFRA / root / 'tests' / 'expected' / filename).read_text(encoding='ascii').splitlines()
     if not lines or any(not line for line in lines):
         raise VerificationError(f'malformed expected address list of {root}')
     return lines
@@ -151,7 +156,7 @@ def expected_policies(root, addresses):
                 ('bucket_policy', INFRA / expected / 'tests' / 'expected' / 'state-bucket-policy.json')}
     if root == 'hom':
         fixtures = INFRA / 'hom' / 'tests' / 'expected'
-        policies = {
+        return {
             'module.records_bucket.aws_s3_bucket_policy.this': ('bucket_policy', fixtures / 'records-bucket-policy.json'),
             'module.conformance_bucket.aws_s3_bucket_policy.this':
                 ('bucket_policy', fixtures / 'conformance-bucket-policy.json'),
@@ -160,10 +165,6 @@ def expected_policies(root, addresses):
             'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
                 ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-conformance.json'),
         }
-        for address in addresses:
-            if IMAGE_BASE_LIFECYCLE.fullmatch(address):
-                policies[address] = ('json', INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
-        return policies
     fixtures = INFRA / 'dev' / 'tests' / 'expected'
     lifecycles = INFRA / 'dev' / 'policies'
     policies = {
@@ -339,7 +340,7 @@ def _json_equal(left, right):
     return type(left) is type(right) and left == right
 
 
-def _ecr_repository_check(changes, address):
+def _ecr_repository_check(changes, address, *, hom=False, initial_hom=False):
     """Require the ECR security settings approved for the foundation."""
     matches = [change for change in changes if change.get('address') == address]
     if len(matches) != 1:
@@ -356,13 +357,31 @@ def _ecr_repository_check(changes, address):
         'image_scanning_configuration': [{'scan_on_push': True}],
         'force_delete': False,
     }
+    # The AWS provider reads an absent KMS key on an existing AES256 repository as an empty string.
+    read_back = [{'encryption_type': 'AES256', 'kms_key': ''}]
+    before = change.get('before')
+    if (hom and change.get('actions') == ['no-op'] and isinstance(before, dict)
+            and (unknown is None or isinstance(unknown, dict))
+            and _json_equal(before.get('encryption_configuration'), read_back)
+            and _json_equal(after.get('encryption_configuration'), read_back)):
+        expected['encryption_configuration'] = read_back
     problems = []
     for attribute, value in expected.items():
+        # In an authenticated first HOM plan the pinned AWS provider computes this
+        # one optional field even with AES256 and a null KMS input in the reviewed HCL.
+        if (initial_hom and attribute == 'encryption_configuration'
+                and _json_equal(after.get(attribute), [{'encryption_type': 'AES256'}])
+                and isinstance(unknown, dict) and _json_equal(unknown.get(attribute), [{'kms_key': True}])
+                and not _marked(change.get('after_sensitive', {}).get(attribute))):
+            continue
         if _marked(unknown.get(attribute) if isinstance(unknown, dict) else None):
             problems.append(f'{attribute} is unknown')
         elif not _json_equal(after.get(attribute), value):
             problems.append(f'{attribute} is {after.get(attribute)!r}, expected {value!r}')
-    return not problems, '; '.join(problems) or 'AES256 without KMS, immutable stable tag, scan on push, no force delete'
+    detail = 'AES256, stable tag exception, scan on push, no force delete'
+    if initial_hom:
+        detail += '; read back AES256 and absence of a KMS key after creation'
+    return not problems, '; '.join(problems) or detail
 
 
 def _policy_check(changes, address, kind, path):
@@ -478,8 +497,35 @@ def _no_kms_check(changes):
     return not problems, '; '.join(problems) or 'no KMS resources, grants, or permissions'
 
 
+def _hom_lifecycle_targets(changes):
+    """The three disposable lifecycles must actually target the conformance resources."""
+    permitted = {
+        'module.conformance_bucket.aws_s3_bucket_lifecycle_configuration.this[0]':
+            ('bucket', '248908662184-distroless-v2-conformance-hom'),
+        'module.conformance_unversioned_bucket.aws_s3_bucket_lifecycle_configuration.this[0]':
+            ('bucket', '248908662184-distroless-v2-conformance-unversioned-hom'),
+        'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
+            ('repository', 'distroless-v2-conformance'),
+    }
+    observed = {}
+    for change in changes:
+        address = change['address']
+        after = change['change'].get('after') or {}
+        if address in permitted:
+            field, _ = permitted[address]
+            observed[address] = after.get(field)
+        if address == 'module.records_bucket.aws_s3_bucket.this' and after.get('lifecycle_rule'):
+            return False, 'inline lifecycle rules on the HOM records bucket'
+    expected = {address: target for address, (_, target) in permitted.items()}
+    return observed == expected, 'expected both conformance buckets and the conformance repository'
+
+
 def verify(root, plan, plan_json='<memory>'):
     """Return the CL-10 section 6.9 report of one parsed plan."""
+    return _verify(root, plan, plan_json)
+
+
+def _verify(root, plan, plan_json, previous_outputs=None):
     report = Report(root, plan_json)
     if root not in ROOTS:
         report.add('root', False, f'unknown root {root!r}; expected one of {list(ROOTS)}')
@@ -502,8 +548,9 @@ def verify(root, plan, plan_json='<memory>'):
         prior = prior_managed(plan)
         changes = _changes(plan)
         outputs = _output_changes(plan)
-        held_outputs = prior_outputs(plan)
         held_values = prior_output_values(plan)
+        held_outputs = (list(previous_outputs) if previous_outputs is not None
+                        else prior_outputs(plan))
         created = _created_image_base(changes)
     except (VerificationError, KeyError, TypeError, AttributeError) as error:
         report.add('plan_structure', False, f'{type(error).__name__}: {error}')
@@ -545,12 +592,35 @@ def verify(root, plan, plan_json='<memory>'):
     for address in addresses:
         if ECR_REPOSITORY.fullmatch(address):
             report.run(f'ecr_repository {address}', lambda address=address:
-                       _ecr_repository_check(changes, address))
+                       _ecr_repository_check(changes, address, hom=root == 'hom',
+                                             initial_hom=root == 'hom' and previous_outputs is not None))
     if root in ('bootstrap', 'bootstrap-hom', 'dev', 'hom'):
         report.run('no_iam_resources', lambda: _no_iam_check(changes))
     if root == 'hom':
         report.run('no_kms_resources_or_permissions', lambda: _no_kms_check(changes))
+        report.run('conformance_lifecycle_targets', lambda: _hom_lifecycle_targets(changes))
     return report.document()
+
+
+def _saved_helper(name):
+    # -I deliberately omits this directory from sys.path. Load the sibling from the reviewed export.
+    try:
+        spec = importlib.util.spec_from_file_location(name, INFRA / 'tools' / f'{name}.py')
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        return helper
+    except (OSError, ImportError, SyntaxError) as error:
+        raise VerificationError('saved-plan helper missing or unreadable in reviewed export') from error
+
+def _saved_plan(root, path, digest):
+    shared = _saved_helper('verify_saved_bootstrap')
+    try:
+        if root == 'hom':
+            hom = _saved_helper('verify_saved_hom_foundation')
+            return hom.verify(path, digest, INFRA, loads, _json_equal, _verify, shared)
+        return shared.verify(path, digest, INFRA, loads, _json_equal, _verify)
+    except shared.SavedPlanError as error:
+        raise VerificationError(str(error)) from None
 
 
 def main(argv=None):
@@ -558,10 +628,20 @@ def main(argv=None):
     try:
         parser = _Parser(description='Check a saved Terraform plan against CL-10 section 6.9.')
         parser.add_argument('--root', required=True, choices=ROOTS)
-        parser.add_argument('--plan-json', required=True)
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument('--plan-json')
+        source.add_argument('--saved-plan')
+        parser.add_argument('--expected-sha256')
         arguments = parser.parse_args(argv)
         root, plan_json = arguments.root, arguments.plan_json
-        document = verify(root, load(plan_json), plan_json)
+        if arguments.saved_plan is not None:
+            if root not in ('bootstrap-hom', 'hom'):
+                raise VerificationError('saved-plan evidence is limited to the first HOM bootstrap or data foundation')
+            document = _saved_plan(root, arguments.saved_plan, arguments.expected_sha256)
+        else:
+            if arguments.expected_sha256 is not None:
+                raise VerificationError('--expected-sha256 requires --saved-plan')
+            document = verify(root, load(plan_json), plan_json)
     except (VerificationError, OSError, UnicodeDecodeError) as error:
         document = {'root': root, 'plan_json': plan_json, 'result': 'FAIL',
                     'checks': [{'check': 'read_input', 'result': 'FAIL',

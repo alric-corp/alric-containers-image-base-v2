@@ -210,6 +210,18 @@ def check(params, *, attempts, now):
             'projected_percent_of_budget': percent}
 
 
+def alert_status(params):
+    """Why ``finops.alert`` can be ``None``, with a code. A missing financial input is "no data", never "no alert":
+    ``DISPONIVEL`` means the level can be computed (``None`` level is then a real "below the first threshold")."""
+    if params is None:
+        return {'state': 'INDISPONIVEL', 'code': 'PARAMETROS_AUSENTES'}
+    if not params.financial:
+        return {'state': 'INDISPONIVEL', 'code': 'BLOCO_FINANCEIRO_AUSENTE'}
+    if params.consumed is None:
+        return {'state': 'INDISPONIVEL', 'code': 'LEITURA_DE_CONSUMO_AUSENTE'}
+    return {'state': 'DISPONIVEL', 'code': None}
+
+
 class Alerts:
     """The consumption alert: the level reached, emitted once per level for the whole cycle to the declared destination.
 
@@ -254,7 +266,7 @@ class Alerts:
         return found
 
 
-def measure(listing, repository, runs, in_progress=()):
+def measure(listing, repository, runs, in_progress=(), visibility=None, billing=None):
     """The consumption of the runs of one cycle: {'complete', 'problems', 'total', 'by_workflow', 'by_unit', 'by_arch', ...}.
 
     ``listing(path, query, key)`` is a whole listing read to its end (``('OK', rows)`` or ``(state, reason)``); ``runs`` is a
@@ -262,6 +274,10 @@ def measure(listing, repository, runs, in_progress=()):
     incomplete: its numbers are lower bounds. ``in_progress`` are the runs that are running now and that this measurement
     leaves out (the run of the runner itself: its job has not ended); each one is named in ``problems`` and the report
     cannot say ``complete``.
+
+    ``billing_concepts`` (added, the other keys are unchanged) keeps three concepts apart: the measured technical time, the
+    billable minutes by the documented policy (needs ``visibility``, declared by the caller) and the observed cost (needs an
+    injected ``billing`` read). A missing input is ``INDISPONIVEL`` with a code, never zero. No rate is applied.
     """
     problems, listed, jobs_by_run, attribution = [f'RUN_IN_PROGRESS_NOT_COUNTED run={run_id}' for run_id in in_progress], [], {}, {}
     seen = set()
@@ -298,6 +314,7 @@ def measure(listing, repository, runs, in_progress=()):
     archs = {record['arch'] for record in records}
     return {
         'schema': SCHEMA, 'complete': complete, 'problems': problems,
+        'billing_concepts': usage.billing_view(records, visibility=visibility, billing=billing, complete=complete),
         'jobs_not_counted': skipped,
         'runs_read': len(listed),
         'total': rollup(lambda record: 'total').get('total'),

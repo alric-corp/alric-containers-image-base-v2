@@ -53,14 +53,17 @@ def problems(text):
     on = doc.get('on')
     if not isinstance(on, dict) or list(on) != ['workflow_dispatch']:
         out.append('the only trigger must be workflow_dispatch')
-    if set((on or {}).get('workflow_dispatch', {}).get('inputs', {})) != {'pr'}:
-        out.append('the only input must be pr')
+    inputs = (on or {}).get('workflow_dispatch', {}).get('inputs', {})
+    if set(inputs) != {'pr', 'expected_head_sha'}:
+        out.append('the only inputs must be pr and expected_head_sha')
+    elif not all(isinstance(inputs[k], dict) and inputs[k].get('required') is True and inputs[k].get('type') == 'string' for k in inputs):
+        out.append('pr and expected_head_sha must both be required strings')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('the top-level permissions must be contents: read')
-    if list(doc.get('jobs', {})) != ['verify', 'merge']:
-        out.append('the jobs must be verify and merge')
+    if list(doc.get('jobs', {})) != ['verify', 'merge', 'record']:
+        out.append('the jobs must be verify, merge and record')
         return out
-    verify, merge = doc['jobs']['verify'], doc['jobs']['merge']
+    verify, merge, record = doc['jobs']['verify'], doc['jobs']['merge'], doc['jobs']['record']
     if verify.get('permissions') != {'contents': 'read', 'pull-requests': 'read', 'checks': 'read'}:
         out.append('verify must have contents, pull-requests and checks in read, and nothing else')
     if merge.get('permissions') != {'contents': 'read'}:
@@ -74,7 +77,8 @@ def problems(text):
     if 'if' in verify:
         out.append('verify must not be conditional on a repository variable')
     verify_text = _job_text(text, 'verify', 'merge')
-    merge_text = _job_text(text, 'merge', None)
+    merge_text = _job_text(text, 'merge', 'record')
+    record_text = _job_text(text, 'record', None)
     if 'secrets.' in verify_text or 'secrets:' in verify_text or PAT in verify_text:
         out.append('verify must not see any secret')
     if any('uses' in step for step in steps(merge)):
@@ -88,7 +92,7 @@ def problems(text):
         out.append('the PAT must be in the environment of the one step that runs the executor')
     if any(PAT in str(s) for s in steps(merge) if s not in pat_steps):
         out.append('the PAT must be in no other step')
-    for job_name, job in (('verify', verify), ('merge', merge)):
+    for job_name, job in (('verify', verify), ('merge', merge), ('record', record)):
         for step in steps(job):
             uses = step.get('uses')
             if uses:
@@ -139,10 +143,43 @@ def problems(text):
         out.append('the first step of merge must be the unconditional activation guard')
     else:
         for st in steps(merge)[1:]:
-            if st.get('if') != "${{ steps.guard.outputs.enabled == 'true' }}":
+            if st.get('if') not in ("${{ steps.guard.outputs.enabled == 'true' }}", "${{ always() && steps.guard.outputs.enabled == 'true' }}"):
                 out.append(f'merge: {st.get("name")!r} must run only when the guard output says so')
         if '"$ENABLED" = "true"' not in guard['run'] or '"$REF" = "refs/heads/develop"' not in guard['run']:
             out.append('the guard must compare the activation and the ref byte by byte')
+    # a refusal before the executor ends in a HOLD receipt and a failed run, and the receipt is uploaded once, by record
+    decide = next((st for st in steps(verify) if st.get('id') == 'outcome'), None)
+    if decide is None or decide.get('if') != '${{ always() }}' or 'mechanical_update_merge_receipt.py refusal' not in decide.get('run', '') \
+            or '--enabled "$ENABLED"' not in decide['run'] or 'ENABLED' not in str(decide.get('env', '')) or '--out "$RUNNER_TEMP/decision/receipt/merge-receipt.json"' not in decide['run']:
+        out.append('verify must decide the refusal with the trusted receipt writer, always, from the variable of this run')
+    names = [st.get('name', '') for st in steps(verify)]
+    ending = next((st for st in steps(verify) if st.get('name', '').startswith('End the run in failure')), None)
+    if ending is None or ending.get('if') != "${{ always() && steps.outcome.outputs.refused != 'false' }}" or 'exit 1' not in ending.get('run', '') \
+            or names.index(ending['name']) < next((i for i, n in enumerate(names) if n == 'Upload the decision'), 99):
+        out.append('a refusal must fail verify, after the decision (with the sealed receipt) is uploaded; default closed')
+    sealed = next((st for st in steps(verify) if st.get('name') == 'Upload the decision'), None)
+    if sealed is None or sealed.get('with', {}).get('path') != '${{ runner.temp }}/decision' or '--out "$RUNNER_TEMP/decision/receipt/merge-receipt.json"' not in decide.get('run', ''):
+        out.append('the sealed receipt must travel inside the decision artifact')
+    receipt_step = next((st for st in steps(merge) if st.get('id') == 'receipt'), None)
+    if receipt_step is None or 'mechanical_update_merge_receipt.py" merge' not in receipt_step.get('run', '') or '--exit-code "$EXIT_CODE"' not in receipt_step['run'] \
+            or 'OUTCOME_MISSING' in receipt_step['run'] or '[ "$rc" -eq 0 ] || ' not in receipt_step['run'] or re.search(r'(?m)^\s*exit 0\s*$', receipt_step['run']):
+        out.append('the receipt of merge comes from the fetched writer and fails the run unless it is a success')
+    if 'mechanical_update_merge_receipt.py' not in str(fetch.get('run', '')) if fetch else True:
+        out.append('merge must fetch the receipt writer from the protected SHA too')
+    fetching = (fetch or {}).get('run', '')
+    compare, promote = fetching.find('[ "$got" = "$want" ]'), fetching.find('mv "$RUNNER_TEMP/fetched/${name}" "$RUNNER_TEMP/exec/${name}"')
+    if '> "$RUNNER_TEMP/fetched/${name}"' not in fetching or '> "$RUNNER_TEMP/exec/' in fetching or not 0 <= compare < promote or 'rm -f "$RUNNER_TEMP/fetched/${name}"' not in fetching:
+        out.append('merge must write a fetched file to a temporary path and promote it to the executed path only after the git object id agrees (git object id)')
+    if record.get('needs') != 'merge' or 'always()' not in record.get('if', '') or '!cancelled()' not in record.get('if', '') \
+            or record.get('permissions') != {'contents': 'read', 'actions': 'read'}:
+        out.append('record must run after merge whatever it did (not cancelled), with contents and actions in read')
+    if 'secrets.' in record_text or 'environment:' in record_text or 'checkout' in record_text:
+        out.append('record must see no secret, environment or checkout')
+    if record_text.count('actions/upload-artifact@') != 1 or text.count('name: factory-v2-mechanical-update-merge-receipt-r') != 1:
+        out.append('record uploads the receipt once (the one step of the prefix)')
+    if 'MERGE_RECEIPT: ${{ needs.merge.outputs.receipt }}' not in record_text or 'factory-v2-mechanical-update-decision-r${RUN_ID}-a${RUN_ATTEMPT}' not in record_text \
+            or "sys.exit(0 if d['exit'] == '0' else 1)" not in record_text:
+        out.append('record must take the receipt of merge or the sealed refusal and fail the run unless it is a success')
     group = doc.get('concurrency', {})
     if group.get('group') != 'factory-v2-mechanical-update' or str(group.get('cancel-in-progress')).lower() != 'false':
         out.append('the concurrency group must be its own and never cancel in progress')
@@ -214,14 +251,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('"$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision', 'trusted/pipeline/scripts/mechanical_update_merge.py --decision'), 'fetched from the protected SHA')
         self.refused(self.mutated('[ "$got" = "$want" ]', '[ "$got" = "$got" ]'), 'git object id')
         self.refused(self.mutated('contents/${f}?ref=${TRUSTED_SHA}', 'contents/${f}?ref=develop'), 'git object id')
-        self.refused(self.mutated('TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}', 'TRUSTED_SHA: develop', 2), 'git object id')
+        self.refused(self.mutated('TRUSTED_SHA: ${{ needs.verify.outputs.trusted_sha }}', 'TRUSTED_SHA: develop', 3), 'git object id')
         self.refused(self.mutated('git hash-object', 'git cat-file'), 'git object id')
 
     def test_the_decision_is_an_output_of_the_same_run_and_names_the_run(self):
         self.refused(self.mutated('DECISION: ${{ needs.verify.outputs.decision }}', 'DECISION: ${{ inputs.pr }}'), 'output of the verify job')
         self.refused(self.mutated(' --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"', '', 2), 'verify must write the run')
-        self.refused(self.mutated(' \\\n            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"\n', '\n'), 'pass the run')
-        self.refused(self.mutated(' --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA"\n', ' --workflow-ref "$WORKFLOW_REF"\n'), 'pass the run')
+        self.refused(self.mutated(' --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" > "$RUNNER_TEMP/exec/merge-result.json"', ' --workflow-ref "$WORKFLOW_REF" > "$RUNNER_TEMP/exec/merge-result.json"'), 'pass the run')
+        self.refused(self.mutated(' --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" > "$RUNNER_TEMP/exec/merge-result.json"', ' > "$RUNNER_TEMP/exec/merge-result.json"'), 'pass the run')
         self.refused(self.mutated("      trusted_sha: ${{ steps.base.outputs.sha }}\n", ''), 'verify must publish exactly')
         self.refused(self.mutated("      decision: ${{ steps.decide.outputs.decision }}\n", ''), 'verify must publish exactly')
 
@@ -263,8 +300,11 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_the_dispatch_guard_of_verify_accepts_only_the_exact_develop_ref_and_a_number(self):
         """W12: the ref guard of verify was pinned by its text only; here the step runs."""
-        ok = {'REF': 'refs/heads/develop', 'PR': '301'}
+        ok = {'REF': 'refs/heads/develop', 'PR': '301', 'EXPECTED': 'a' * 40}
         self.assertEqual(self.verify_step('dispatch origin', ok, '')[0], 0)
+        for expected in ('', 'a' * 39, 'a' * 41, 'A' * 40, 'g' * 40, ' ' + 'a' * 39, 'a' * 40 + '\n' + 'b' * 40, 'main', 'a' * 39 + '-'):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.verify_step('dispatch origin', {**ok, 'EXPECTED': expected}, '')[0], 2)
         for ref in ('refs/heads/Develop', 'refs/heads/DEVELOP', 'refs/heads/develop2', 'refs/heads/feature', 'refs/tags/develop', 'develop', '',
                     'refs/heads/develop/x', ' refs/heads/develop', 'refs/heads/develop '):
             with self.subTest(ref=ref):
@@ -278,7 +318,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_the_shas_observed_on_the_api_must_be_forty_lowercase_hex(self):
         """W10: the format of the observed base and head is checked by running the steps."""
         sha = 'a' * 40
-        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1'}
+        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1', 'EXPECTED': sha}
         for name, key in (('protected base', 'sha'), ('head of the pull request', 'sha')):
             code, out = self.verify_step(name, env, sha)
             self.assertEqual((code, out), (0, f'sha={sha}'), name)
@@ -289,13 +329,21 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(code, 2, (bad, out))
                     self.assertEqual(out, '')
 
+    def test_a_head_that_is_not_the_expected_one_ends_the_run_at_the_first_read(self):
+        """The head step is the first read of the run: another head than the one the caller decided on exits 2 before checkout or decision."""
+        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1', 'EXPECTED': 'a' * 40}
+        code, out = self.verify_step('head of the pull request', env, 'b' * 40)
+        self.assertEqual((code, out), (2, 'sha=' + 'b' * 40))  # the observed head is still named for the receipt
+        self.assertEqual(self.verify_step('head of the pull request', env, 'a' * 40), (0, 'sha=' + 'a' * 40))
+
     def test_no_sha_is_checked_with_a_line_based_grep(self):
         """grep matches a line, so a value of two lines with one good SHA passed: the three checks use case and a length."""
         self.assertNotIn("grep -Eq '^[0-9a-f]{40}$'", TEXT)
         self.assertEqual(TEXT.count('[ "${#sha}" -eq 40 ]'), 2)
         self.assertNotIn('0-9a-f', TEXT.replace('[!0123456789abcdef]', ''))  # the digits written out: no locale-dependent range
-        self.assertEqual(TEXT.count('*[!0123456789abcdef]*'), 3)
+        self.assertEqual(TEXT.count('*[!0123456789abcdef]*'), 4)
         self.assertEqual(TEXT.count('[ "${#TRUSTED_SHA}" -eq 40 ]'), 1)
+        self.assertEqual(TEXT.count('[ "${#EXPECTED}" -eq 40 ]'), 1)
 
     def test_the_merge_step_that_fetches_the_code_refuses_a_trusted_sha_that_is_not_hex(self):
         """The check of the SHA of the fetch step, run: uppercase, short, long, two lines, a range character, empty."""
@@ -323,7 +371,8 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_every_merge_step_after_the_guard_waits_for_it(self):
         self.refused(self.mutated("        if: ${{ steps.guard.outputs.enabled == 'true' }}\n        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA", "        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA"), 'guard output')
-        self.refused(self.mutated("      - name: Merge the decided pull request\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Merge the decided pull request\n"), 'guard output')
+        self.refused(self.mutated("      - name: Merge the decided pull request\n        id: merge\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Merge the decided pull request\n        id: merge\n"), 'guard output')
+        self.refused(self.mutated("        id: receipt\n        if: ${{ always() && steps.guard.outputs.enabled == 'true' }}\n", "        id: receipt\n        if: ${{ always() }}\n"), 'guard output')
         self.refused(self.mutated('[ "$ENABLED" = "true" ]', '[ "$ENABLED" == "true" ]'), 'byte by byte')
         self.refused(self.mutated('&& [ "$REF" = "refs/heads/develop" ]', '&& [ "$REF" != "" ]'), 'byte by byte')
 
@@ -347,13 +396,13 @@ class WorkflowContractTests(unittest.TestCase):
     def test_permissions_are_the_minimum(self):
         self.refused(self.mutated('      checks: read\n', '      checks: read\n      issues: write\n'), 'verify must have')
         self.refused(self.mutated('      checks: read\n', '      checks: write\n'), 'verify must have')
-        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Confirm', '    permissions:\n      contents: read\n      packages: write\n    steps:\n      - name: Confirm'), 'merge must have')
-        self.refused(self.mutated('    permissions:\n      contents: read\n    steps:\n      - name: Confirm', '    permissions:\n      contents: read\n      actions: read\n    steps:\n      - name: Confirm'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    outputs:\n', '    permissions:\n      contents: read\n      packages: write\n    outputs:\n'), 'merge must have')
+        self.refused(self.mutated('    permissions:\n      contents: read\n    outputs:\n', '    permissions:\n      contents: read\n      actions: read\n    outputs:\n'), 'merge must have')
         for duplicated in ('      contents: write\n',):
             self.refused(self.mutated('      checks: read\n', '      checks: read\n' + duplicated), 'unreadable')
 
     def test_actions_are_pinned_by_sha_and_from_the_known_three(self):
-        self.refused(self.mutated('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2', 'actions/upload-artifact@v7'), 'pinned by SHA')
+        self.refused(self.mutated('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2', 'actions/upload-artifact@v7', 2), 'pinned by SHA')
         self.refused(self.mutated('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1', 'someone/action@3d3c42e5aac5ba805825da76410c181273ba90b1', 2), 'one of the')
 
     def test_the_dispatch_is_checked_to_come_from_the_develop(self):

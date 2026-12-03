@@ -16,7 +16,7 @@ Esta entrega prepara a fundação HOM da V2 sem aplicar recursos AWS e sem criar
 - Bucket de registros: `248908662184-distroless-v2-records-hom`
 - Buckets de conformidade: `248908662184-distroless-v2-conformance-hom` e `248908662184-distroless-v2-conformance-unversioned-hom`
 - Repositórios: `image-base-<artefato>` para os 24 artefatos do catálogo e `distroless-v2-conformance`
-- Políticas de lifecycle ECR existentes no catálogo da V2
+- Lifecycle descartável do ECR e dos dois buckets de conformidade
 - Prefixos de registros: `v2/HOM/receipts/*`, `v2/HOM/evidence/*`, `v2/HOM/releases/*`, `v2/HOM/approvals/*` e `v2/HOM/evidence/copy-plans/*`
 
 Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`, bloqueios de acesso público, BucketOwnerEnforced e políticas TLS/create-once sem exclusão de registros.
@@ -32,7 +32,9 @@ Os recursos usam `prevent_destroy`, `force_destroy=false`, `force_delete=false`,
 - **RD-07(a):** Object Lock definitivamente desabilitado. O root HOM não oferece variável ou gate para habilitá-lo e passa `object_lock_enabled = false` ao módulo compartilhado.
 - **RD-08(a):** SSE-S3/AES256, sem KMS, conforme acima.
 
-O root HOM mantém gates para retenção S3 e lifecycle ECR fixos em `false`. Os testes com provider mock verificam o inventário. O plan operacional continua bloqueado. O deny de `s3:PutLifecycleConfiguration` também exige reconciliação contratual da autoridade de lifecycle, sem criar IAM nesta entrega. Não executar `terraform apply`, criar IAM ou ativar workflows HOM.
+A etapa inicial de fundação mantém RD-02 e RD-06 em `false`. O plano cria os repositórios de imagem com lifecycle ausente e o bucket de registros com perfil `NONE`. Assim as releases e os históricos podem alimentar a posterior prova de retenção. As regras descartáveis operam exclusivamente nos recursos de conformidade. Os testes com provider mock verificam o plano inicial e recusam a ativação dos gates e dos seletores.
+
+O arquivo `infra/hom/tests/expected/foundation-plan-addresses.txt` fixa os 45 endereços desta etapa. O catálogo completo de 69 em `plan-addresses.txt` inclui também as 24 policies `aws_ecr_lifecycle_policy`, uma por artefato. Uma futura etapa de ativação exige as provas de RD-06 e de CL-13 §15.5, nova revisão do verificador e um plano próprio. Para introduzir lifecycle no bucket de registros também se aplicam RD-02 e a decisão da autoridade de CL-10 §14.6.
 
 O módulo ECR compartilhado mantém as policies DEV existentes; a mudança de endereço do recurso de lifecycle para instância `[0]` é coberta por um bloco `moved` para preservar o estado DEV.
 
@@ -65,6 +67,8 @@ terraform -chdir=infra/hom test
 ### Plano restrito e leitura após aplicação
 
 A coordenação registra o inventário para a revisão integrada do catálogo. Em cada root, o Owner salva o plano binário com a sessão temporária da conta HOM, exporta o JSON com `terraform show -json` e executa `python3 infra/tools/verify_plan.py --root hom --plan-json <json>` (ou `--root bootstrap-hom` para o backend). Conferir STS, região, backend, endereços e ações do plano antes de calcular o SHA-256 do binário. O hash do arquivo de endereços serve apenas à comparação de inventário. A aplicação usa o binário revisado mediante nova conferência do seu SHA-256. Guardar documentos administrativos e o binário em área privada.
+
+Para a primeira criação dos 45 recursos, o ensaio com Terraform 1.15.8 mostrou que o JSON comum recusa as dez saídas projetadas no refresh e a folha de chave computada nos 25 ECR. A proposta de CL-10 §6.9 confere o SHA-256 do binário, o estado anterior vazio e a configuração do provider. Depois de ratificada especificamente para este root, a rotina administrativa usa `--root hom --saved-plan <binário> --expected-sha256 <digest registrado>` na exportação revisada. O recibo de read-back dos 25 ECR deve confirmar individualmente AES256 e ausência de chave KMS. Os documentos de simulação permanecem identificados pelo ambiente de geração.
 
 O perfil fechado exige ausência de lifecycle no bucket de registros. Para introduzir expiração após autorização, a proposta para o Owner é manter o Deny a todos salvo **um** principal administrativo nomeado, com condição `ArnNotEquals` sobre `aws:PrincipalArn` no Deny de `s3:PutLifecycleConfiguration` do bucket HOM. A role operacional segue fora da exceção. Antes de qualquer apply desse delta, verificar a autoridade efetiva sobre a política do bucket e a lifecycle. Após o apply, outra sessão relê a política, o versionamento, a criptografia, a ausência de Object Lock e as regras S3 e ECR por repositório. Incorporar os hashes lidos ao pin da fundação por revisão independente.
 

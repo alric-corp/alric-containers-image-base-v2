@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import unittest
 
-from tests.contracts.test_workflow_inventory import CONTRACT, contract_inventory, workflow_writers
+from tests.contracts.test_workflow_inventory import CONTRACT, contract_inventory, hom_inventory, workflow_writers
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / '.github' / 'workflows'
@@ -62,7 +62,9 @@ def binding_problems(matrix, directory, contract_text, root=ROOT):
     problems += [f'{name}: the matrix says it obtains the token, the YAML reader finds none'
                  for name in sorted(declared_token - minted)]
     _, inside, outside, readers, outside_readers = contract_inventory(contract_text)
-    listed = {f'{name}.yml' for name in inside + outside + readers + outside_readers}
+    status, _, hom_names = hom_inventory(contract_text)
+    installed_hom = hom_names if status == 'instalado' else []
+    listed = {f'{name}.yml' for name in inside + outside + readers + outside_readers + installed_hom}
     problems += [f'{name}: declared with the token in the matrix, not in CL-09 §10.6' for name in sorted(declared_token - listed)]
     problems += [f'{name}: in CL-09 §10.6, not declared with the token in the matrix' for name in sorted(listed - declared_token)]
     for function in matrix['functions']:
@@ -92,10 +94,12 @@ class RealTree(unittest.TestCase):
 
     def test_the_real_tree_is_not_vacuous(self):
         self.assertGreaterEqual(len(MATRIX['workflows']), 17)
-        # 13 until the read-only proof of #207 (aws-readonly-proof.yml), which also takes the token and assumes the role.
-        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 14)
+        status, _, hom_names = hom_inventory(CONTRACT_TEXT)
+        installed_hom = len(hom_names) if status == 'instalado' else 0
+        self.assertEqual(len(workflow_writers(WORKFLOWS)[0]), 14 + installed_hom)
         planned = [entry['file'] for item in MATRIX['functions'] for entry in item.get('planned_workflows', [])]
-        self.assertEqual(sorted(planned), ['approve-policy-hom.yml', 'promote-hom.yml'])
+        expected = [] if status == 'instalado' else [name + '.yml' for name in hom_names]
+        self.assertEqual(sorted(planned), sorted(expected))
 
 
 class Mutants(unittest.TestCase):

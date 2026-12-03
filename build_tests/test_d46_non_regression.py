@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -551,6 +552,99 @@ class ExceptionTests(unittest.TestCase):
                 d46.Sources(root)
 
 
+class TrustedCheckoutTests(unittest.TestCase):
+    """The REPO_ROOT argument may be a candidate tree read as data (the coverage_evidence class of #218): the code
+    of tools/wolfi_monitor and the pinned Wolfi key always come from the checkout this tool runs from."""
+
+    def test_the_trusted_root_is_the_checkout_of_the_tool(self) -> None:
+        self.assertEqual(d46.TRUST_ROOT, ROOT)
+        module = d46._trusted_module("tools.wolfi_monitor.apkindex")
+        self.assertTrue(Path(module.__file__).resolve().is_relative_to(ROOT))
+
+    def test_a_module_loaded_from_elsewhere_is_refused(self) -> None:
+        import types
+        fake = types.ModuleType("tools.wolfi_monitor.apkindex")
+        fake.__file__ = "/candidate/tools/wolfi_monitor/apkindex.py"
+        with mock.patch.dict(sys.modules, {"tools.wolfi_monitor.apkindex": fake}):
+            with self.assertRaisesRegex(d46.EvidenceError, "not from the trusted checkout"):
+                d46._trusted_module("tools.wolfi_monitor.apkindex")
+
+    def test_the_wolfi_key_and_code_never_come_from_the_data_root(self) -> None:
+        apkindex = d46._trusted_module("tools.wolfi_monitor.apkindex")
+        trusted_key = (ROOT / d46.WOLFI_KEY).read_bytes()
+        seen = []
+
+        def verify(raw, parsed, key):
+            seen.append(key)
+            return {"verified": False, "reason": "stop here"}
+
+        with tempfile.TemporaryDirectory() as name:
+            data = Path(name)
+            (data / "tools/wolfi_monitor").mkdir(parents=True)
+            (data / "tools/wolfi_monitor/__init__.py").write_text("raise SystemExit('candidate code ran')\n")
+            (data / "tools/wolfi_monitor/apkindex.py").write_text("raise SystemExit('candidate code ran')\n")
+            (data / d46.WOLFI_KEY).parent.mkdir(parents=True)
+            (data / d46.WOLFI_KEY).write_text("-----BEGIN PUBLIC KEY-----\nnot the pinned key\n-----END PUBLIC KEY-----\n")
+            with mock.patch.object(apkindex, "read", return_value={}), mock.patch.object(apkindex, "verify", verify):
+                with self.assertRaisesRegex(d46.EvidenceError, "stop here"):
+                    d46._wolfi_selection({"x86_64": b"", "aarch64": b""}, d46.UNITS[UNIT]["closure"])
+        self.assertEqual(seen, [trusted_key.decode()])
+        # A data root with its own tools/ and key changes nothing in a verification of the real evidence.
+        with tempfile.TemporaryDirectory() as name:
+            data = Path(name)
+            shutil.copytree(ROOT / "pipeline/release/nodejs24", data / "pipeline/release/nodejs24")
+            (data / "tools/wolfi_monitor").mkdir(parents=True)
+            (data / "tools/wolfi_monitor/apkindex.py").write_text("raise SystemExit('candidate code ran')\n")
+            code, out = run("verificar", str(SOURCES), str(data), str(EVIDENCE), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+
+class VerificarJsonTests(unittest.TestCase):
+    """verificar --json for the #218 verifier: one closed line; exit 0 only when the evidence is reproduced."""
+
+    KEYS = ["algorithm", "code", "differences", "evidence_sha256", "regressions", "result", "sources_manifest_sha256",
+            "unfixed_known_cves", "unit", "version"]
+
+    def doc(self, *args):
+        code, out = run("verificar", *map(str, args), "--json")
+        self.assertEqual(out.count("\n"), 1, out)
+        doc = json.loads(out)
+        self.assertEqual(sorted(doc), self.KEYS)
+        self.assertEqual(out, json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n")
+        return code, doc
+
+    def test_both_evidences_are_reproduced_and_list_their_regressions(self) -> None:
+        code, doc = self.doc(SOURCES, ROOT, EVIDENCE)
+        self.assertEqual((code, doc["result"], doc["code"]), (0, "PASS", "reproduced"))
+        self.assertEqual(doc["evidence_sha256"], hashlib.sha256(EVIDENCE.read_bytes()).hexdigest())
+        self.assertEqual((doc["unit"], doc["version"], doc["algorithm"]), (UNIT, "24.22.3", d46.ALGORITHM))
+        self.assertEqual(doc["regressions"], REGRESSIONS)
+        self.assertEqual(doc["unfixed_known_cves"], json.loads(EVIDENCE.read_text())["unfixed_known_cves"])
+        code, doc = self.doc(SOURCES_22, ROOT, EVIDENCE_22, "--unit", UNIT_22)
+        self.assertEqual((code, doc["code"], doc["regressions"]), (0, "reproduced", REGRESSIONS_22))
+
+    def test_a_reproduction_is_the_only_success(self) -> None:
+        data = bytearray(EVIDENCE.read_bytes())
+        at = data.index(b'"sources_manifest_sha256": "') + len(b'"sources_manifest_sha256": "')
+        data[at:at + 1] = b"0" if data[at:at + 1] != b"0" else b"1"
+        with tempfile.TemporaryDirectory() as name:
+            forged = Path(name) / "non-regression.json"
+            forged.write_bytes(bytes(data))  # same size, one byte changed
+            code, doc = self.doc(SOURCES, ROOT, forged)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "differs"))
+            self.assertEqual(doc["evidence_sha256"], hashlib.sha256(EVIDENCE.read_bytes()).hexdigest())
+            code, doc = self.doc(SOURCES, ROOT, Path(name) / "absent.json")
+            self.assertEqual((code, doc["code"]), (1, "evidence-missing"))
+            code, doc = self.doc(Path(name) / "no-sources", ROOT, EVIDENCE)
+            self.assertEqual((code, doc["code"]), (1, "sources-missing"))
+        tmp, root = copy_sources()
+        with tmp:
+            (root / "cna/CVE-2026-27171.json").write_text("{}")
+            code, doc = self.doc(root, ROOT, EVIDENCE)
+        self.assertEqual((code, doc["code"]), (1, "sources"))
+        self.assertIn("differs from MANIFEST", doc["differences"][0])
+
+
 class SourcesIntegrityTests(unittest.TestCase):
     def refused(self, change, pattern: str, sealed: bool = False) -> None:
         tmp, root = copy_sources()
@@ -943,6 +1037,113 @@ class DecisionMechanismTests(unittest.TestCase):
         self.assertEqual(states(rows["CVE-2026-27171"])["deps/v8/third_party/zlib"], "UNDETERMINED")
         self.assertEqual(rows["CVE-2026-27171"]["decision"], "UNDETERMINED")
 
+    def test_every_unexpanded_gyp_form_leaves_absence_unproven(self) -> None:
+        # deps/zlib without gzwrite.c in the GN list is NOT_COMPILED; an entry of zlib.gyp that this tool does not
+        # expand (the command forms <!@( and >!@( included) may name it: absence is then not proven. The expansion
+        # may come after the prefix of the copy, or anywhere in the entry.
+        anchor = r'''"\\"zlib\\".*?sources = ")'''
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        for entry in ("<!@(ls extra)", ">!@(ls extra)", "<!(ls extra)", "<@(extra_sources)",
+                      "<(ZLIB_ROOT)/<!@(ls)", "./>!@(ls)", "<(ZLIB_ROOT)/<(x).c",
+                      "foo<!@(ls)", "x.c <!@(ls)", "<!@(ls <!@(echo a))", "<!@(ls"):
+            with self.subTest(entry=entry):
+                extra = replace_in(f"{V}/deps/zlib/zlib.gyp", anchor, anchor + "',\n            '" + entry)
+
+                def change(root: Path) -> None:
+                    drop(root)
+                    extra(root)
+                rows = rows_after(change)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(zlib["state"], "UNDETERMINED")
+                self.assertIn("does not expand", zlib["basis"])
+
+    def test_an_expansion_after_the_prefix_of_the_v8_copy_leaves_its_list_unresolved(self) -> None:
+        gyp = f"{V}/tools/v8_gypfiles/v8.gyp"
+        line = "'<(V8_ROOT)/third_party/zlib/crc32.c',"
+        for entry in (None, "<(V8_ROOT)/third_party/zlib/<!@(ls)", "<(V8_ROOT)/third_party/zlib/>!@(ls)",
+                      "<(V8_ROOT)/third_party/zlib/<(x).c"):
+            with self.subTest(entry=entry):
+                tmp, root = copy_sources()
+                with tmp:
+                    if entry:
+                        replace_in(gyp, line, line + "\n        '" + entry + "',")(root)
+                    seal(root)
+                    names, unresolved = d46.compiled_sources(d46.Sources(root), V.removeprefix("node-v"),
+                                                             "deps/v8/third_party/zlib")
+                self.assertIn("crc32.c", names)
+                self.assertEqual(unresolved, entry is not None)
+
+    def test_a_source_list_that_is_not_a_list_of_names_cannot_be_read(self) -> None:
+        # gyp keeps names only: an element of another type (in any target), or a 'sources' that is not a list,
+        # would be dropped without a word and the list read as whole.
+        gyp = f"{V}/deps/zlib/zlib.gyp"
+        anchor = r'''"\\"zlib\\".*?sources = ")'''
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        cases = {
+            "a number in the copy's target": replace_in(gyp, anchor, anchor + "', 42, 'crc32.c"),
+            "a nested list in the copy's target": replace_in(gyp, anchor, anchor + "', ['gzwrite.c'], 'crc32.c"),
+            "a 'sources' that is a string": replace_in(gyp, "'sources': [ '<(ZLIB_ROOT)/inflate.c' ],",
+                                                       "'sources': '<(ZLIB_ROOT)/inflate.c',"),
+            "a number in another target": replace_in(gyp, "'sources': [ '<(ZLIB_ROOT)/slide_hash_simd.h' ]",
+                                                     "'sources': [ 7 ]"),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                def both(root: Path) -> None:
+                    drop(root)
+                    change(root)
+                rows = rows_after(both)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual((zlib["state"], zlib["basis"]), ("UNDETERMINED", "the build list of the copy cannot be read"))
+
+    def test_what_target_defaults_or_an_include_may_add_to_a_list_is_read(self) -> None:
+        # gyp merges the file's target_defaults into every target, and an included file into the file: a source
+        # there is compiled even if no target names it, so neither may leave it NOT_COMPILED.
+        gyp = f"{V}/deps/zlib/zlib.gyp"
+        top = "{\n  'variables': {\n    'ZLIB_ROOT': '.',"
+        drop = replace_in(f"{V}/deps/zlib/BUILD.gn", '    "gzwrite.c",\n', '    # "gzwrite.c",\n')
+        cases = {
+            "target_defaults names it": ("{\n  'target_defaults': {'sources': ['gzwrite.c']},\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                         "UNFIXED", None),
+            "a branch of target_defaults names it": (
+                "{\n  'target_defaults': {'conditions': [['OS==\"linux\"', {'sources': ['<(ZLIB_ROOT)/gzwrite.c']}]]},"
+                "\n  'variables': {\n    'ZLIB_ROOT': '.',", "UNFIXED", None),
+            "target_defaults names another file": ("{\n  'target_defaults': {'sources': ['crc32.c']},\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                                   "NOT_COMPILED", None),
+            "the file includes another": ("{\n  'includes': ['extra.gypi'],\n  'variables': {\n    'ZLIB_ROOT': '.',",
+                                          "UNDETERMINED", "includes files this tool does not read"),
+            "target_defaults in the true branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\".\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in the else branch of a project condition": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {}, {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "UNFIXED", None),
+            "target_defaults in a branch no build takes": (
+                ("  'conditions': [\n    ['use_system_zlib==0', {",
+                 "  'conditions': [\n    ['ZLIB_ROOT==\"x\"', {'target_defaults': {'sources': ['gzwrite.c']}}],\n    ['use_system_zlib==0', {"),
+                "NOT_COMPILED", None),
+            "a target includes another": (None, "UNDETERMINED", "includes files this tool does not read"),
+        }
+        for case, (head, state, why) in cases.items():
+            with self.subTest(case=case):
+                if head is None:
+                    change = replace_in(gyp, "'target_name': 'zlib',", "'target_name': 'zlib',\n          'includes': ['extra.gypi'],")
+                elif isinstance(head, tuple):
+                    change = replace_in(gyp, *head)
+                else:
+                    change = replace_in(gyp, top, head)
+
+                def both(root: Path) -> None:
+                    drop(root)
+                    change(root)
+                rows = rows_after(both)
+                zlib = next(c for c in rows["CVE-2026-85091"]["copies"] if c["copy"] == "deps/zlib")
+                self.assertEqual(zlib["state"], state)
+                if why:
+                    self.assertIn(why, zlib["basis"])
+
     def test_build_entries_are_normalized_inside_the_copy(self) -> None:
         gn = f"{V}/deps/zlib/BUILD.gn"
         rows = rows_after(replace_in(gn, '    "gzwrite.c",\n', '    "sub/../gzwrite.c",\n'))
@@ -1076,6 +1277,377 @@ class CaptureTests(unittest.TestCase):
             (capture / "coleta.json").write_text(json.dumps(doc))
             with self.assertRaisesRegex(d46.EvidenceError, "is in the future"):
                 d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+
+
+class OriginalsDerivationTests(unittest.TestCase):
+    """verificar --originais (#320 review, P2 of 7293940980 and 7293942714): the sources must be the cut of the
+    preserved capture, derived again whole by recortar's own derivation, not only the two APKINDEX. A benign change
+    to any derived cut, resealed in MANIFEST, is refused; only the declared EXCECOES.json stays outside."""
+
+    capture = CaptureTests.capture
+    selection = CaptureTests.selection
+
+    def cut(self, name: str) -> tuple[Path, Path]:
+        capture = self.capture(Path(name) / "capture")
+        out = Path(name) / "sources"
+        d46.recortar(capture, ROOT, out, UNIT)
+        return capture, out
+
+    def refused(self, change, pattern: str) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)  # the intact cut passes
+            change(out)
+            d46.write_manifest(out)
+            with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)
+
+    def test_the_closure_secfixes_are_the_cut_of_the_captured_secdb(self) -> None:
+        def drop_a_fix(doc):
+            del doc["zlib"][next(iter(doc["zlib"]))]
+        self.refused(edit_json("wolfi/secdb-closure.json", drop_a_fix),
+                     r"^wolfi/secdb-closure\.json: not the cut of the preserved original$")
+
+    def test_the_node_advisories_are_the_cut_of_the_captured_index(self) -> None:
+        def drop_an_entry(doc):
+            del doc[next(iter(doc))]
+        self.refused(edit_json("nodejs/security-wg-core.json", drop_an_entry),
+                     r"^nodejs/security-wg-core\.json: not the cut of the preserved original$")
+
+    def test_the_inventory_is_the_derived_one(self) -> None:
+        def extra(root: Path) -> None:
+            body = b"{}"
+            (root / "cna/CVE-2026-00001.json").write_bytes(body)
+            doc = json.loads((root / "ORIGENS.json").read_text())  # with an origin of its own, as a forger would
+            doc["files"]["cna/CVE-2026-00001.json"] = {**doc["files"]["cna/CVE-2026-27171.json"],
+                                                      "original_sha256": hashlib.sha256(body).hexdigest()}
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(extra, r"not the cut of the preserved capture: missing \[\], extra \['cna/CVE-2026-00001\.json'\]")
+
+        def missing(root: Path) -> None:
+            (root / "zlib").rename(root.parent / "zlib-moved")
+            doc = json.loads((root / "ORIGENS.json").read_text())  # and from ORIGENS.json, as a forger would
+            doc["files"] = {rel: o for rel, o in doc["files"].items() if not rel.startswith("zlib/")}
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(missing, r"missing \['zlib/[^']+\.patch'\], extra \[\]")
+
+    def test_origens_is_derived_too(self) -> None:
+        def later(root: Path) -> None:
+            doc = json.loads((root / "ORIGENS.json").read_text())
+            doc["files"]["wolfi/secdb-closure.json"]["captured_at"] = "2026-11-25T03:15:01.000000Z"
+            (root / "ORIGENS.json").write_bytes(d46.dump(doc))
+        self.refused(later, r"^ORIGENS\.json: not the cut of the preserved original$")
+
+    def test_declared_exceptions_keep_their_own_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            (out / d46.EXCEPTIONS).write_text("[]\n")
+            d46.write_manifest(out)
+            d46.check_originals(d46.Sources(out), capture, ROOT, UNIT)
+
+    def test_the_machine_receipt_refuses_a_cut_that_is_not_derived(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = self.cut(name)
+            evidence = Path(name) / "non-regression.json"
+            evidence.write_bytes(d46.recalcular(d46.Sources(out), ROOT, UNIT))
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--originais", str(capture), "--json")
+            self.assertEqual((code, json.loads(line)["code"]), (0, "reproduced"))
+            edit_json("wolfi/secdb-closure.json", lambda d: d["zlib"].clear())(out)
+            d46.write_manifest(out)
+            evidence.write_bytes(d46.recalcular(d46.Sources(out), ROOT, UNIT))  # a coherent forged pair
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--json")
+            self.assertEqual((code, json.loads(line)["code"]), (0, "reproduced"))  # without originals: no proof
+            code, line = run("verificar", str(out), str(ROOT), str(evidence), "--originais", str(capture), "--json")
+            doc = json.loads(line)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"))
+            self.assertEqual(doc["differences"], ["wolfi/secdb-closure.json: not the cut of the preserved original"])
+
+
+class ReleaseDataConfinementTests(unittest.TestCase):
+    """REPO_ROOT is a candidate tree read as data (#320 review, P2 of 7293942714): its PINS and assessment.json are
+    read confined to it by the trusted resolver, never through a symbolic link at any component, and the release
+    is one of its real canonical v<x.y.z> directories of the unit's line, never a path built from another version."""
+
+    RELEASE = "pipeline/release/nodejs24"
+
+    def candidate(self, name: str) -> Path:
+        root = Path(name) / "candidate"
+        (root / self.RELEASE / "coverage").mkdir(parents=True)
+        shutil.copytree(ROOT / self.RELEASE / "v24.22.3", root / self.RELEASE / "v24.22.3")
+        shutil.copy(ROOT / self.RELEASE / "coverage/assessment.json", root / self.RELEASE / "coverage/assessment.json")
+        return root
+
+    def outside(self, name: str) -> Path:
+        """A copy of the same data outside the candidate: anything read from it is a read the root does not own."""
+        out = Path(name) / "outside"
+        shutil.copytree(ROOT / self.RELEASE / "v24.22.3", out / "v24.22.3")
+        (out / "coverage").mkdir()
+        shutil.copy(ROOT / self.RELEASE / "coverage/assessment.json", out / "coverage/assessment.json")
+        return out
+
+    def test_the_intact_candidate_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            self.assertEqual(d46.release_version(root, UNIT, None), "24.22.3")
+            self.assertEqual(d46.release_inputs(root, UNIT, "24.22.3"), d46.release_inputs(ROOT, UNIT, "24.22.3"))
+            code, out = run("verificar", str(SOURCES), str(root), str(EVIDENCE), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+    def refused(self, change, pattern: str) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            change(root, self.outside(name))
+            with self.assertRaisesRegex(d46.EvidenceError, pattern):
+                d46.release_inputs(root, UNIT, d46.release_version(root, UNIT, "24.22.3"))
+            code, out = run("verificar", str(SOURCES), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"), doc)
+            self.assertRegex(doc["differences"][0], pattern)
+
+    def test_no_link_at_the_assessment(self) -> None:
+        def link(root: Path, outside: Path) -> None:
+            (root / self.RELEASE / "coverage/assessment.json").unlink()
+            (root / self.RELEASE / "coverage/assessment.json").symlink_to(outside / "coverage/assessment.json")
+        self.refused(link, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/coverage/assessment\.json'")
+
+    def test_no_link_at_an_intermediate_component(self) -> None:
+        def link(root: Path, outside: Path) -> None:
+            shutil.rmtree(root / self.RELEASE / "coverage")
+            (root / self.RELEASE / "coverage").symlink_to(outside / "coverage", target_is_directory=True)
+        self.refused(link, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/coverage'")
+
+    def test_no_link_at_the_pins_nor_at_the_release_directory(self) -> None:
+        def link_pins(root: Path, outside: Path) -> None:
+            (root / self.RELEASE / "v24.22.3/PINS").unlink()
+            (root / self.RELEASE / "v24.22.3/PINS").symlink_to(outside / "v24.22.3/PINS")
+        self.refused(link_pins, r"^release data: .*crosses a symbolic link at 'pipeline/release/nodejs24/v24\.22\.3/PINS'")
+
+        def link_release(root: Path, outside: Path) -> None:
+            shutil.copytree(root / "pipeline/release", outside.parent / "outside-release")
+            shutil.rmtree(root / "pipeline/release")
+            (root / "pipeline/release").symlink_to(outside.parent / "outside-release", target_is_directory=True)
+        self.refused(link_release, r"^release data: .*crosses a symbolic link at 'pipeline/release'")
+
+    def test_the_version_is_one_of_the_release_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, outside = self.candidate(name), self.outside(name)
+            (outside / "v24.22.9").mkdir()
+            (outside / "v24.22.9/PINS").write_text("version 24.22.9\n")
+            (root / self.RELEASE / "v24.22.9").symlink_to(outside / "v24.22.9", target_is_directory=True)
+            for odd in ("v24.22.03", "v22.23.5", "v24.22"):  # not canonical, another line, not x.y.z
+                shutil.copytree(ROOT / self.RELEASE / "v24.22.3", root / self.RELEASE / odd)
+            self.assertEqual(d46.release_versions(root, UNIT), ["24.22.3"])
+            self.assertEqual(d46.release_version(root, UNIT, None), "24.22.3")
+            for version in ("24.22.9", "24.22.03", "22.23.5", "24.22", "../../outside/v24.22.9"):
+                with self.subTest(version=version):
+                    with self.assertRaisesRegex(d46.EvidenceError, "is not a release directory of nodejs24"):
+                        d46.release_version(root, UNIT, version)
+                    with self.assertRaisesRegex(d46.EvidenceError, "is not a release directory of nodejs24"):
+                        d46.release_inputs(root, UNIT, version)
+
+    def test_sources_and_evidence_inside_the_candidate_are_confined_too(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, outside = self.candidate(name), self.outside(name)
+            inside = root / self.RELEASE / "coverage"
+            for base in (inside, outside / "coverage"):
+                shutil.copytree(SOURCES, base / "d46-sources")
+                shutil.copy(EVIDENCE, base / "non-regression.json")
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(inside / "non-regression.json"), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+            # A final link to the evidence inside the candidate.
+            (inside / "non-regression.json").unlink()
+            (inside / "non-regression.json").symlink_to(outside / "coverage/non-regression.json")
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(inside / "non-regression.json"))
+            self.assertEqual(code, 1)
+            self.assertRegex(out, r"^RESULT FAIL sources: release data: .*non-regression\.json")
+            # An evidence outside REPO_ROOT is the caller's own choice.
+            code, out = run("verificar", str(inside / "d46-sources"), str(root), str(outside / "coverage/non-regression.json"))
+            self.assertEqual((code, out.startswith("RESULT PASS")), (0, True), out)
+            # Sources reached through a link inside the candidate.
+            (inside / "linked").symlink_to(outside / "coverage", target_is_directory=True)
+            code, out = run("verificar", str(inside / "linked/d46-sources"), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+            self.assertRegex(doc["differences"][0], r"^release data: .*crosses a symbolic link at '[^']*/linked'")
+
+    def escape(self, name: str) -> tuple[Path, Path, Path]:
+        """A candidate whose coverage/ holds only a link to outside/deep, and, next to the link's target, a complete
+        and reproducible pair (sources and evidence) OUTSIDE the root: what coverage/link/../<x> really reaches."""
+        root, outside = self.candidate(name), self.outside(name)
+        (outside / "deep").mkdir()
+        shutil.copytree(SOURCES, outside / "d46-sources")
+        shutil.copy(EVIDENCE, outside / "non-regression.json")
+        inside = root / self.RELEASE / "coverage"
+        (inside / "link").symlink_to(outside / "deep", target_is_directory=True)
+        return root, inside, outside
+
+    def test_a_parent_component_never_takes_the_read_out_of_the_root(self) -> None:
+        """#320 review 7294509367: the attack link/../ on both inputs. The operating system reaches the outside
+        pair through the spelling; the check refuses the '..' before any read, in both output modes."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            sources, evidence = inside / "link/../d46-sources", inside / "link/../non-regression.json"
+            self.assertTrue(sources.is_dir() and evidence.is_file())  # the spelling does reach outside
+            self.assertEqual(os.path.realpath(sources), os.path.realpath(outside / "d46-sources"))
+            for given in ((sources, EVIDENCE), (SOURCES, evidence), (sources, evidence)):
+                with self.subTest(given=[str(g).removeprefix(str(root)) for g in given]):
+                    code, out = run("verificar", str(given[0]), str(root), str(given[1]), "--json")
+                    doc = json.loads(out)
+                    self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"), doc)
+                    self.assertRegex(doc["differences"][0], r"^release data: .* has a parent component \('\.\.'\) inside REPO_ROOT$")
+                    code, out = run("verificar", str(given[0]), str(root), str(given[1]))
+                    self.assertEqual(code, 1)
+                    self.assertRegex(out, r"^RESULT FAIL sources: release data: .* has a parent component")
+
+    def test_a_parent_component_is_refused_even_through_an_ordinary_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            inside = root / self.RELEASE / "coverage"
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            (inside / "plain").mkdir()
+            code, out = run("verificar", str(inside / "plain/../d46-sources"), str(root), str(EVIDENCE), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (1, "sources"))
+            self.assertIn("has a parent component", json.loads(out)["differences"][0])
+
+    def test_the_reader_opens_the_path_the_resolver_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = self.candidate(name)
+            inside = root / self.RELEASE / "coverage"
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            resolver = d46._candidate_reader()
+            checked = [("dir", resolver.candidate_directory(root, f"{self.RELEASE}/coverage/d46-sources")),
+                       ("file", resolver.candidate_path(root, f"{self.RELEASE}/coverage/non-regression.json"))]
+            alias = Path(name) / "alias"  # a second spelling of the root: what is read is never the spelling
+            alias.symlink_to(root, target_is_directory=True)
+            opened, real_sources, real_bytes = [], d46.Sources, d46.evidence_bytes
+            for repo, base in ((root, inside), (alias, alias / self.RELEASE / "coverage")):
+                for mode in ((), ("--json",)):
+                    opened.clear()
+                    with mock.patch.object(d46, "Sources", side_effect=lambda p: opened.append(("dir", p)) or real_sources(p)), \
+                            mock.patch.object(d46, "evidence_bytes", side_effect=lambda p: opened.append(("file", p)) or real_bytes(p)):
+                        code, out = run("verificar", str(base / "d46-sources"), str(repo), str(base / "non-regression.json"), *mode)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(opened, checked)
+
+    def test_a_root_reached_through_an_alias_is_checked_all_the_same(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            alias = Path(name) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            # REPO_ROOT and the input spelled through different names of the same root: the inner link is still seen.
+            for repo, base in ((alias, inside), (root, alias / self.RELEASE / "coverage")):
+                code, out = run("verificar", str(base / "linked/d46-sources"), str(repo), str(EVIDENCE), "--json")
+                doc = json.loads(out)
+                self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+                self.assertRegex(doc["differences"][0], r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+                code, out = run("verificar", str(base / "link/../d46-sources"), str(repo), str(EVIDENCE), "--json")
+                self.assertIn("has a parent component", json.loads(out)["differences"][0])
+
+    def test_the_root_is_recognised_by_identity_not_by_name(self) -> None:
+        """#320 review 7294543979: one root under two names that realpath does not unify (a bind mount, a spelling of
+        another case on a case-insensitive volume), simulated with a link and a realpath that unifies nothing. The root
+        is recognised by device and inode: the inner link is seen whichever name each argument uses."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            alias = Path(name) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            abspath = os.path.abspath
+            with mock.patch("os.path.realpath", lambda path, *_, **__: abspath(path)):
+                for repo, base in ((alias, inside), (root, alias / self.RELEASE / "coverage")):
+                    with self.subTest(repo=repo.name, inputs=base.parts[-5]):
+                        code, out = run("verificar", str(base / "linked/d46-sources"), str(repo), str(EVIDENCE), "--json")
+                        doc = json.loads(out)
+                        self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+                        self.assertRegex(doc["differences"][0],
+                                         r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+                        code, out = run("verificar", str(base / "d46-sources"), str(repo), str(base / "non-regression.json"), "--json")
+                        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))  # the control, same names
+
+    def test_special_files_as_evidence_end_in_a_receipt_without_blocking(self) -> None:
+        """#320 review 7294543979, P3: a FIFO with no writer, a socket and a device given as EVIDENCE end in one
+        receipt with the sources code, in both output modes, never in a blocked open."""
+        import socket
+        import threading
+        with tempfile.TemporaryDirectory() as name:
+            fifo, sock = Path(name) / "fifo.json", Path(name) / "sock.json"
+            os.mkfifo(fifo)
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(sock))
+            try:
+                for special in (fifo, sock, Path(os.devnull)):
+                    for mode in (("--json",), ()):
+                        with self.subTest(special=special.name, mode=mode):
+                            result = []
+                            worker = threading.Thread(target=lambda: result.append(
+                                run("verificar", str(SOURCES), str(ROOT), str(special), *mode)), daemon=True)
+                            worker.start()
+                            worker.join(30)
+                            if worker.is_alive():  # blocked in the open: release it with a writer, then fail
+                                threading.Thread(target=lambda: os.close(os.open(fifo, os.O_WRONLY)), daemon=True).start()
+                                worker.join(10)
+                                self.fail(f"the open of {special.name} blocked the receipt")
+                            code, out = result[0]
+                            self.assertEqual(code, 1, out)
+                            if mode:
+                                doc = json.loads(out)
+                                self.assertEqual((doc["result"], doc["code"]), ("FAIL", "sources"), doc)
+                                self.assertEqual(doc["differences"], [f"{special} is not a regular file (a symbolic link is never followed)"])
+                            else:
+                                self.assertEqual(out, f"RESULT FAIL sources: {special} is not a regular file (a symbolic link is never followed)\n")
+            finally:
+                server.close()
+
+    def test_a_name_that_enters_the_root_below_it_is_checked_from_there(self) -> None:
+        """A name outside REPO_ROOT that leads into a directory of it (not the root itself): the root is found among
+        the real ancestors of that directory, and the components after it are checked like any inside spelling."""
+        with tempfile.TemporaryDirectory() as name:
+            root, inside, outside = self.escape(name)
+            shutil.copytree(SOURCES, inside / "d46-sources")
+            shutil.copy(EVIDENCE, inside / "non-regression.json")
+            (inside / "linked").symlink_to(outside, target_is_directory=True)
+            entry = Path(name) / "entry"
+            entry.symlink_to(inside, target_is_directory=True)
+            code, out = run("verificar", str(entry / "linked/d46-sources"), str(root), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["code"]), (1, "sources"), doc)
+            self.assertRegex(doc["differences"][0], r"crosses a symbolic link at 'pipeline/release/nodejs24/coverage/linked'")
+            code, out = run("verificar", str(entry / "d46-sources"), str(root), str(entry / "non-regression.json"), "--json")
+            self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+    def test_outside_paths_stay_the_callers_even_with_a_parent_component(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root, _, outside = self.escape(name)
+            code, out = run("verificar", str(outside / "deep/../d46-sources"), str(root),
+                            str(outside / "deep/../non-regression.json"), "--json")
+        self.assertEqual((code, json.loads(out)["code"]), (0, "reproduced"))
+
+    def test_a_final_link_to_the_evidence_is_never_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            link = Path(name) / "non-regression.json"
+            link.symlink_to(EVIDENCE)
+            code, out = run("verificar", str(SOURCES), str(ROOT), str(link))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, f"RESULT FAIL sources: {link} is not a regular file (a symbolic link is never followed)\n")
+
+
+class MissingManifestTests(unittest.TestCase):
+    """A sources directory without MANIFEST is an input failure of the sources (#320 review, P3 of 7293942714)."""
+
+    def test_a_missing_manifest_is_a_sources_failure(self) -> None:
+        tmp, root = copy_sources()
+        with tmp:
+            (root / "MANIFEST").unlink()
+            code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE), "--json")
+            doc = json.loads(out)
+            self.assertEqual((code, doc["result"], doc["code"]), (1, "FAIL", "sources"))
+            self.assertEqual(doc["differences"], ["no MANIFEST at the root of the sources"])
+            code, out = run("verificar", str(root), str(ROOT), str(EVIDENCE))
+        self.assertEqual((code, out), (1, "RESULT FAIL sources: no MANIFEST at the root of the sources\n"))
 
 
 if __name__ == "__main__":

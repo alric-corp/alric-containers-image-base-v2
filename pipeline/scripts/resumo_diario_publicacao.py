@@ -13,11 +13,11 @@ repository of ``GITHUB_REPOSITORY`` over HTTPS with the standard library.
   carries a marker and does not verify (edited, cut, forged digest) is skipped and reported as a failed
   reading of the state. No valid state is refused, unless ``--first-run`` says this is the first one and no
   marker exists at all: a lost state is never read as "no counts";
-- the detection of #215: the newest successful run on ``develop`` (event ``workflow_dispatch`` or
-  ``schedule``) of the producer workflow ``DETECTION_WORKFLOW``, its artifact ``deteccao.json``. The
-  producer is not in this repository yet (the detection needs the captures of SBOM and scan reports, which
-  are an AWS read); until it exists the reading fails and the day is published as ``DETECCAO_INDISPONIVEL``
-  with every count held. ``--detection-run`` names one run of the producer instead of the newest;
+- the detection of #215: the newest concluded producer run on ``develop``, or the run named by
+  ``--detection-run``. Its exact attempt, ZIP and ``deteccao.json.disponibilidade`` are bound before use.
+  An unavailable report holds all counts. A newer failed attempt is never replaced by an older success;
+- the last due slot and the observed decisions of the DEV evaluator. The scheduler's recorded slot
+  and delay identify a late or held evaluation. An inconclusive listing cannot prove that a cron was absent;
 - the failures of the chain: the runs of ``cycle-dev.yml`` that ended ``failure`` or ``timed_out`` in the last
   24 hours, one failure per unit of the run title. A listing that may not reach the start of the window is
   a failed reading, not an empty one. Not covered: a gate run by hand outside a cycle, and the stage inside
@@ -63,15 +63,24 @@ def _sibling(name):
 
 rd = _sibling('resumo_diario')
 route = _sibling('route_select')
+schedule = _sibling('cycle_schedule')
 
 ISSUE = 214                                   # the parent item (D49): where the summary is published
 DETECTION_WORKFLOW = 'self-healing-detection-dev.yml'
 DETECTION_ARTIFACT = 'self-healing-detection-r'
 DETECTION_MEMBER = 'deteccao.json'
 DETECTION_LIMIT = 4 * 1024 * 1024
+DETECTION_STATES = ('DISPONIVEL', 'PARCIAL', 'INDISPONIVEL')
+SCHEDULE_WORKFLOW = schedule.WORKFLOW_FILE
+SCHEDULE_ARTIFACT = 'cycle-schedule-decision-r'
+SCHEDULE_MEMBER = 'cycle-schedule-decision.json'
+SCHEDULE_VERDICTS = ('ELIGIBLE', 'DEFERRED', 'STRUCTURAL_ONLY', 'NO_CHANGE', 'HOLD')
 CHAIN_WORKFLOW = 'cycle-dev.yml'
 CHAIN_FAILURES = ('failure', 'timed_out')
-CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}(?: resume [A-Za-z0-9-]{1,40})?')
+DECISION_ID = r'[1-9][0-9]{0,18}'
+DECISION_REF = rf'r{DECISION_ID}-a{DECISION_ID}\.{DECISION_ID}\.[0-9a-f]{{64}}\.[0-9a-f]{{64}}'
+CHAIN_TITLE = re.compile(r'cycle DEV ([a-z0-9][a-z0-9 -]{0,200}) at [0-9a-f]{40}'
+                         rf'(?: resume [A-Za-z0-9-]{{1,40}}| decision {DECISION_REF})?')
 CHAIN_RECORD = re.compile(r'cycle-dev-record-r([1-9][0-9]*)-a([1-9][0-9]{0,2})')
 CHAIN_RECORD_MEMBER = 'cycle-record.json'
 CONSUMPTION_RUNS = 10            # the newest cycle runs of the window whose record is read: a bound on the requests
@@ -89,6 +98,8 @@ REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9.
 ACCEPTED_EVENTS = ('workflow_dispatch', 'schedule')
 API = 'https://api.github.com'
 DOWNLOAD_HOSTS = ('.blob.core.windows.net', '.githubusercontent.com')
+COMMIT = re.compile(r'[0-9a-f]{40}')
+ZIP_DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 TIMEOUT = 30
 EXIT_REFUSED, EXIT_READ, EXIT_NO_STATE, EXIT_NEWER, EXIT_READBACK = 2, 3, 4, 5, 6
 
@@ -107,6 +118,7 @@ class ReadFailed(Exception):
     def __init__(self, source, code, detail=''):
         super().__init__(f'{source} {code} {detail}'.strip())
         self.source, self.code, self.detail = source, code, detail
+        self.reference = None
 
 
 # --- transport ---------------------------------------------------------------------------------------
@@ -180,7 +192,8 @@ class GitHub:
         if status in (301, 302, 303, 307):
             location = {key.lower(): value for key, value in headers.items()}.get('location', '')
             parsed = urllib.parse.urlparse(location)
-            if parsed.scheme != 'https' or not (parsed.hostname or '').endswith(DOWNLOAD_HOSTS):
+            if (parsed.scheme != 'https' or not (parsed.hostname or '').endswith(DOWNLOAD_HOSTS)
+                    or parsed.netloc != parsed.hostname or parsed.fragment):
                 raise ReadFailed('DETECCAO', 'DESTINO_DO_ARTIFACT')
             status, _, data = self.transport.request('GET', location, authorized=False)
         if status != 200 or len(data) > DETECTION_LIMIT * 2:
@@ -230,9 +243,9 @@ def _strict_json(data):
 
 
 def pick_detection_run(runs, override=None):
-    """The producer run to read: the one named, or the newest successful run on develop of an accepted event."""
-    usable = [item for item in runs if isinstance(item, dict) and isinstance(item.get('id'), int)
-              and item.get('conclusion') == 'success' and item.get('head_branch') == 'develop'
+    """Select the latest concluded attempt, including failures that may carry an unavailability receipt."""
+    usable = [item for item in runs if isinstance(item, dict) and type(item.get('id')) is int and item['id'] > 0
+              and item.get('status') == 'completed' and item.get('head_branch') == 'develop'
               and item.get('event') in ACCEPTED_EVENTS and isinstance(item.get('created_at'), str)]
     if override is not None:
         named = [item for item in usable if item['id'] == override]
@@ -241,20 +254,19 @@ def pick_detection_run(runs, override=None):
         return named[0]
     if not usable:
         raise ReadFailed('DETECCAO', 'SEM_EXECUCAO_DO_PRODUTOR')
-    return max(usable, key=lambda item: item['created_at'])
+    return max(usable, key=lambda item: (item['created_at'], item['id']))
 
 
-def pick_artifact(artifacts, run_id):
-    """The one unexpired artifact of the run named ``self-healing-detection-r<run>-a<attempt>``."""
-    prefix = f'{DETECTION_ARTIFACT}{run_id}-a'
-    found = [item for item in artifacts if isinstance(item, dict) and isinstance(item.get('id'), int)
-             and isinstance(item.get('name'), str) and re.fullmatch(re.escape(prefix) + r'[1-9][0-9]{0,2}', item['name'])
-             and item.get('expired') is False]
+def pick_artifact(artifacts, name, source):
+    found = [item for item in artifacts if isinstance(item, dict) and item.get('name') == name]
     if not found:
-        raise ReadFailed('DETECCAO', 'SEM_ARTIFACT')
+        raise ReadFailed(source, 'SEM_ARTIFACT')
     if len(found) > 1:
-        raise ReadFailed('DETECCAO', 'ARTIFACT_AMBIGUO')
-    return found[0]
+        raise ReadFailed(source, 'ARTIFACT_AMBIGUO')
+    artifact = found[0]
+    if artifact.get('expired') is not False:
+        raise ReadFailed(source, 'ARTIFACT_EXPIRADO')
+    return artifact
 
 
 def read_member(data, member, source):
@@ -262,12 +274,14 @@ def read_member(data, member, source):
     hold exactly the members it is expected to (the one asked for; the detection also carries its Markdown)."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            info = {item.filename: item for item in archive.infolist()}
-            if member not in info:      # the size in the header is not trusted: the read below is bounded
+            entries = [item for item in archive.infolist() if item.filename == member]
+            if not entries:             # the size in the header is not trusted: the read below is bounded
                 raise ReadFailed(source, 'MEMBRO_AUSENTE')
-            with archive.open(member) as handle:
+            if len(entries) != 1:
+                raise ReadFailed(source, 'MEMBRO_AMBIGUO')
+            with archive.open(entries[0]) as handle:
                 raw = handle.read(DETECTION_LIMIT + 1)
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
         raise ReadFailed(source, 'ZIP_ILEGIVEL') from None
     if len(raw) > DETECTION_LIMIT:
         raise ReadFailed(source, 'MEMBRO_GRANDE')
@@ -277,24 +291,232 @@ def read_member(data, member, source):
         raise ReadFailed(source, 'JSON_ILEGIVEL') from None
 
 
-def read_zip(data):
-    """``deteccao.json`` of the detection artifact zip."""
-    return read_member(data, DETECTION_MEMBER, 'DETECCAO')
+def factory_run(item, workflow, events, source):
+    """Check the repository linkage and workflow path returned by Actions."""
+    repo = item.get('repository') if isinstance(item, dict) else None
+    head = item.get('head_repository') if isinstance(item, dict) else None
+    if (not isinstance(repo, dict) or not isinstance(head, dict)
+            or repo.get('full_name') != schedule.REPOSITORY or head.get('full_name') != schedule.REPOSITORY
+            or type(repo.get('id')) is not int or repo['id'] <= 0 or head.get('id') != repo['id']
+            or item.get('path') != f'.github/workflows/{workflow}' or item.get('head_branch') != 'develop'
+            or item.get('event') not in events or type(item.get('id')) is not int or item['id'] <= 0
+            or type(item.get('run_attempt')) is not int or item['run_attempt'] <= 0
+            or not isinstance(item.get('head_sha'), str) or not COMMIT.fullmatch(item['head_sha'])):
+        raise ReadFailed(source, 'EXECUCAO_NAO_AUTENTICADA')
+    return item
 
 
-def read_detection(github, override=None):
-    """``(detection document, run id)`` or ReadFailed (DETECCAO)."""
-    listed = github.json('GET', f'/actions/workflows/{DETECTION_WORKFLOW}/runs',
-                         {'branch': 'develop', 'status': 'completed', 'per_page': PAGE}, absent={'workflow_runs': None})
-    runs = listed.get('workflow_runs') if isinstance(listed, dict) else None
-    if runs is None:
-        raise ReadFailed('DETECCAO', 'PRODUTOR_AUSENTE')
-    if not isinstance(runs, list):
-        raise ReadFailed('DETECCAO', 'LISTA_ILEGIVEL')
-    run = pick_detection_run(runs, override)
-    artifacts = github.json('GET', f'/actions/runs/{run["id"]}/artifacts', {'per_page': PAGE})
-    artifact = pick_artifact(artifacts.get('artifacts') if isinstance(artifacts, dict) else [], run['id'])
-    return read_zip(github.download(f'/actions/artifacts/{artifact["id"]}/zip')), run['id']
+def run_instant(value, source):
+    try:
+        return rd._instant(value, 'workflow instant')
+    except rd.InvalidInput:
+        raise ReadFailed(source, 'EXECUCAO_SEM_INSTANTE') from None
+
+
+def read_attempt(github, row, workflow, events, source, number):
+    run = factory_run(github.json('GET', f'/actions/runs/{row["id"]}/attempts/{number}'), workflow, events, source)
+    if (run['id'], run['run_attempt'], run['head_sha'], run['event'], run['repository']['id']) != (
+            row['id'], number, row['head_sha'], row['event'], row['repository']['id']):
+        raise ReadFailed(source, 'TENTATIVA_DIVERGENTE')
+    return run
+
+
+def reference(run):
+    return {'run': run['id'], 'tentativa': run['run_attempt'], 'source_sha': run['head_sha']}
+
+
+def attempt_document(github, run, prefix, member, source):
+    """Authenticate one named artifact, its exact ZIP bytes and its named member."""
+    listing = github.json('GET', f'/actions/runs/{run["id"]}/artifacts', {'per_page': PAGE})
+    artifacts = listing.get('artifacts') if isinstance(listing, dict) else None
+    if (not isinstance(artifacts, list) or type(listing.get('total_count')) is not int
+            or listing['total_count'] != len(artifacts) or len(artifacts) > PAGE):
+        raise ReadFailed(source, 'LISTAGEM_INCOMPLETA')
+    artifact = pick_artifact(artifacts, f'{prefix}{run["id"]}-a{run["run_attempt"]}', source)
+    origin = artifact.get('workflow_run')
+    repo_id = run['repository']['id']
+    digest = artifact.get('digest')
+    size = artifact.get('size_in_bytes')
+    identifier = artifact.get('id')
+    if (not isinstance(origin, dict)
+            or (origin.get('id'), origin.get('head_sha'), origin.get('head_branch')) != (
+                run['id'], run['head_sha'], 'develop')
+            or origin.get('repository_id') != repo_id or origin.get('head_repository_id') != repo_id
+            or type(identifier) is not int or identifier <= 0 or not isinstance(digest, str)
+            or not ZIP_DIGEST.fullmatch(digest) or type(size) is not int or not 0 < size <= 2 * DETECTION_LIMIT):
+        raise ReadFailed(source, 'ARTIFACT_NAO_AUTENTICADO')
+    started, ended = (run_instant(run.get(key), source) for key in ('run_started_at', 'updated_at'))
+    if not started <= run_instant(artifact.get('created_at'), source) <= ended:
+        raise ReadFailed(source, 'ARTIFACT_FORA_DA_TENTATIVA')
+    content = github.download(f'/actions/artifacts/{identifier}/zip')
+    if len(content) != size or 'sha256:' + hashlib.sha256(content).hexdigest() != digest:
+        raise ReadFailed(source, 'ZIP_DIVERGENTE')
+    return read_member(content, member, source), {**reference(run), 'artifact_id': identifier, 'zip_digest': digest}
+
+
+def detection_availability(document, run, now):
+    source = 'DETECCAO'
+    if (not isinstance(document, dict) or type(document.get('esquema')) is not int
+            or document['esquema'] != rd.DETECTION_SCHEMA or document.get('ferramenta') != rd.DETECTION_TOOL):
+        raise ReadFailed(source, 'DETECCAO_RECUSADA')
+    avail = document.get('disponibilidade')
+    if (not isinstance(avail, dict) or avail.get('estado') not in DETECTION_STATES
+            or (avail.get('run'), avail.get('tentativa'), avail.get('source_sha')) != (
+                str(run['id']), str(run['run_attempt']), run['head_sha'])):
+        raise ReadFailed(source, 'DISPONIBILIDADE_DIVERGENTE')
+    seen = run_instant(document.get('agora'), source)
+    started, ended = (run_instant(run.get(key), source) for key in ('run_started_at', 'updated_at'))
+    if not (started <= seen <= ended and timedelta(0) <= now - seen <= rd.DETECTION_MAX_AGE):
+        raise ReadFailed(source, 'DETECCAO_FORA_DA_JANELA')
+    missing = avail.get('unidades')
+    if not isinstance(missing, dict) or any(not rd.UNIT.fullmatch(unit) or not isinstance(code, str)
+                                            or not rd.CODE.fullmatch(code) for unit, code in missing.items()):
+        raise ReadFailed(source, 'DISPONIBILIDADE_DIVERGENTE')
+    state = avail['estado']
+    code = avail.get('codigo')
+    if state == 'INDISPONIVEL':
+        if not isinstance(code, str) or not rd.CODE.fullmatch(code) or 'unidades' in document:
+            raise ReadFailed(source, 'DISPONIBILIDADE_DIVERGENTE')
+    else:
+        if run.get('conclusion') != 'success' or (state == 'DISPONIVEL' and missing):
+            raise ReadFailed(source, 'DISPONIBILIDADE_DIVERGENTE')
+        try:
+            _, units = rd._units(document, now)
+        except rd.InvalidInput:
+            raise ReadFailed(source, 'DETECCAO_RECUSADA') from None
+        unknown = {row['unidade'] for row in units if row.get('acao') == 'INDETERMINADO'
+                   and not row.get('achados') and not row.get('gatilhos_seletor')}
+        if missing.keys() - unknown:
+            raise ReadFailed(source, 'UNIDADE_SEM_EVIDENCIA')
+    monitor = avail.get('monitor')
+    if (monitor is not None and monitor not in ('DISPONIVEL', 'INDISPONIVEL')
+            or state == 'DISPONIVEL' and monitor == 'INDISPONIVEL'):
+        raise ReadFailed(source, 'DISPONIBILIDADE_DIVERGENTE')
+    return {'estado': state, 'codigo': code if state == 'INDISPONIVEL' else None, 'unidades': missing,
+            'monitor': monitor}
+
+
+def read_detection(github, now, override=None):
+    source = 'DETECCAO'
+    if override is None:
+        listed = github.json('GET', f'/actions/workflows/{DETECTION_WORKFLOW}/runs',
+                             {'branch': 'develop', 'status': 'completed', 'per_page': PAGE},
+                             absent={'workflow_runs': None})
+        runs = listed.get('workflow_runs') if isinstance(listed, dict) else None
+        if runs is None:
+            raise ReadFailed(source, 'PRODUTOR_AUSENTE')
+        if not isinstance(runs, list):
+            raise ReadFailed(source, 'LISTA_ILEGIVEL')
+        row = pick_detection_run(runs)
+    else:
+        row = pick_detection_run([github.json('GET', f'/actions/runs/{override}')], override)
+    proof = reference(factory_run(row, DETECTION_WORKFLOW, ACCEPTED_EVENTS, source))
+    try:
+        run = read_attempt(github, row, DETECTION_WORKFLOW, ACCEPTED_EVENTS, source, row['run_attempt'])
+        if run.get('status') != 'completed':
+            raise ReadFailed(source, 'TENTATIVA_NAO_CONCLUIDA')
+        document, proof = attempt_document(github, run, DETECTION_ARTIFACT, DETECTION_MEMBER, source)
+        return document, {**proof, **detection_availability(document, run, now)}
+    except ReadFailed as error:
+        error.reference = proof
+        raise
+
+
+# --- the scheduler's read-only evaluation ------------------------------------------------------------
+def schedule_decision(github, run, now):
+    source = 'AGENDAMENTO'
+    document, proof = attempt_document(github, run, SCHEDULE_ARTIFACT, SCHEDULE_MEMBER, source)
+    if (not isinstance(document, dict) or document.get('record') != schedule.RECORD
+            or type(document.get('schema_version')) is not int or document['schema_version'] != schedule.SCHEMA
+            or document.get('mode') != schedule.MODE or document.get('repository') != schedule.REPOSITORY):
+        raise ReadFailed(source, 'DECISAO_RECUSADA')
+    evaluation, trigger, verdict = (document.get(key) for key in ('evaluation', 'trigger', 'verdict'))
+    if not all(isinstance(part, dict) for part in (evaluation, trigger, verdict)):
+        raise ReadFailed(source, 'DECISAO_RECUSADA')
+    if (evaluation.get('run_id'), evaluation.get('attempt'), evaluation.get('sha')) != (
+            str(run['id']), '1', run['head_sha']) or trigger.get('cron') not in schedule.SCHEDULE_CRONS:
+        raise ReadFailed(source, 'DECISAO_DIVERGENTE')
+    seen = run_instant(evaluation.get('evaluated_at'), source)
+    started, ended = (run_instant(run.get(key), source) for key in ('run_started_at', 'updated_at'))
+    recorded = schedule.trigger_of({'event': run['event'], 'cron': trigger['cron']}, seen.timestamp())
+    if not started <= seen <= min(ended, now) or any(trigger.get(key) != value for key, value in recorded.items()):
+        raise ReadFailed(source, 'SLOT_DIVERGENTE')
+    decision, holds = verdict.get('decision'), verdict.get('indeterminate')
+    if (decision not in SCHEDULE_VERDICTS or not isinstance(holds, list) or (decision == 'HOLD') != bool(holds)
+            or any(not isinstance(row, dict) or 'unit' not in row or (
+                row['unit'] is not None and (not isinstance(row['unit'], str) or not rd.UNIT.fullmatch(row['unit'])))
+                or not isinstance(row.get('code'), str) or not rd.CODE.fullmatch(row['code']) for row in holds)):
+        raise ReadFailed(source, 'DECISAO_RECUSADA')
+    return {**proof, 'resultado': decision, 'conclusao': run['conclusion'], 'slot': recorded['scheduled_slot'],
+            'avaliado_em': rd._text(seen), 'atraso_segundos': recorded['start_delay_seconds'],
+            'atrasado': recorded['late_start'], 'holds': [{'unidade': row['unit'], 'codigo': row['code']} for row in holds]}
+
+
+def latest_slot(now):
+    # The evaluator declares the daily crons and how much lateness is admissible.
+    cutoff = now.timestamp() - schedule.LATE_START_SECONDS
+    return rd._text(datetime.fromtimestamp(max(schedule.previous_slot(cron, cutoff) for cron in schedule.SCHEDULE_CRONS),
+                                           tz=timezone.utc))
+
+
+def read_schedule(github, now):
+    """Keep the due slot separate from decisions actually executed, including delayed and held ones."""
+    source = 'AGENDAMENTO'
+    since, slot = now - WINDOW, latest_slot(now)
+    events = (schedule.SCHEDULE_EVENT,)
+    listing = github.json('GET', f'/actions/workflows/{SCHEDULE_WORKFLOW}/runs',
+                          {'branch': 'develop', 'event': events[0], 'created': '>=' + rd._text(since), 'per_page': PAGE})
+    rows = listing.get('workflow_runs') if isinstance(listing, dict) else None
+    if (not isinstance(rows, list) or type(listing.get('total_count')) is not int
+            or listing['total_count'] != len(rows) or len(rows) > PAGE):
+        raise ReadFailed(source, 'LISTAGEM_INCOMPLETA')
+    observations, readings, failures, pending = [], [], [], []
+    ids = set()
+    incomplete = False
+    for row in rows:
+        row = factory_run(row, SCHEDULE_WORKFLOW, events, source)
+        created = run_instant(row.get('created_at'), source)
+        if row['id'] in ids or not since <= created <= now:
+            raise ReadFailed(source, 'LISTAGEM_DIVERGENTE')
+        ids.add(row['id'])
+        try:
+            # Only a1 is the arrival of a cron. A human rerun does not fill a later slot.
+            run = read_attempt(github, row, SCHEDULE_WORKFLOW, events, source, 1)
+            if run.get('status') != 'completed':
+                pending.append(reference(run))
+                continue
+            if not isinstance(run.get('conclusion'), str) or not run['conclusion']:
+                raise ReadFailed(source, 'EXECUCAO_SEM_CONCLUSAO')
+            decision = schedule_decision(github, run, now)
+        except ReadFailed as error:
+            incomplete = True
+            readings.append(_notice(error, source))
+            if error.code in LIMIT_CODES:
+                break
+            continue
+        observations.append(decision)
+        if decision['resultado'] == 'HOLD':
+            for hold in decision['holds']:
+                if hold['unidade'] is None:
+                    readings.append({'fonte': source, 'codigo': hold['codigo']})
+                else:
+                    failures.append({'unidade': hold['unidade'], 'tipo': 'GATE_REPROVADO',
+                                     'etapa': 'avaliação do cron DEV',
+                                     'detalhe': f'r{run["id"]}-a1 HOLD {hold["codigo"]}'})
+        elif decision['conclusao'] in CHAIN_FAILURES:
+            readings.append({'fonte': source, 'codigo': 'EXECUCAO_AGENDADA_FALHOU'})
+    observations.sort(key=lambda item: (item['avaliado_em'], item['run']))
+    matching = [item for item in observations if item['slot'] == slot]
+    if matching:
+        status = 'ATRASADO' if matching[-1]['atrasado'] else 'OBSERVADO'
+    elif pending:
+        status = 'AGUARDANDO_DECISAO'
+    elif incomplete:
+        status = 'INDISPONIVEL'
+    else:
+        status = 'CRON_AUSENTE'
+        readings.append({'fonte': source, 'codigo': status})
+    return {'estado': status, 'slot_devido': slot, 'avaliacoes': observations, 'pendentes': pending}, readings, failures
 
 
 # --- the chain failures -------------------------------------------------------------------------------
@@ -456,12 +678,16 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
     if first_run and newest is not None:
         raise Refused('the first run is only for a thread with no marker at all', EXIT_REFUSED)
     reads = [{'fonte': 'ESTADO', 'codigo': 'MARCADOR_INVALIDO'}] if invalid else []
-    detection, detection_id, record = None, None, {'estado_invalido': invalid}
-    read = False                                   # a document that reads as JSON null is still a document
+    detection, record = None, {'estado_invalido': invalid}
     try:
-        detection, detection_id = read_detection(github, detection_run)
-        read = True
+        detection, capture = read_detection(github, now, detection_run)
+        if capture['estado'] == 'INDISPONIVEL':
+            detection = None
+            reads.append({'fonte': 'DETECCAO', 'codigo': capture['codigo']})
+        elif capture['estado'] == 'PARCIAL':
+            reads.append({'fonte': 'DETECCAO', 'codigo': 'DETECCAO_PARCIAL'})
     except ReadFailed as error:
+        capture = {**(error.reference or {}), 'estado': 'INDISPONIVEL', 'codigo': error.code}
         reads.append(_notice(error, 'DETECCAO'))
     failures, chain_reads, use = [], [], []
     try:
@@ -475,17 +701,21 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
     except ReadFailed as error:
         chain_reads = [_notice(error, 'CADEIA')]
     reads += chain_reads
+    try:
+        cadence, schedule_reads, schedule_failures = read_schedule(github, now)
+        reads += schedule_reads
+        failures += schedule_failures
+    except ReadFailed as error:
+        cadence = {'estado': 'INDISPONIVEL', 'slot_devido': latest_slot(now), 'codigo': error.code}
+        reads.append(_notice(error, 'AGENDAMENTO'))
     now_text = now.strftime('%Y-%m-%dT%H:%M:%SZ')
     plan = {'publicar': True, 'comentario_anterior': newest, 'primeira_execucao': previous is None}
     summary = None
-    if read:
-        listed = detection.get('unidades') if isinstance(detection, dict) else None
-        names = sorted({unit['unidade'] for unit in listed if isinstance(unit, dict)
-                        and isinstance(unit.get('unidade'), str) and rd.UNIT.fullmatch(unit['unidade'])}
-                       if isinstance(listed, list) else ())
+    if detection is not None:
+        names = sorted(unit['unidade'] for unit in detection['unidades'])
         origins, refused = origins_of(names, declaration or {})
         record['origens_recusadas'] = refused
-        if previous is not None and isinstance(detection, dict) and detection.get('agora') == previous.get('deteccao_agora'):
+        if previous is not None and detection['agora'] == previous.get('deteccao_agora'):
             plan.update(publicar=False, motivo='DETECCAO_JA_PUBLICADA')
         else:
             try:
@@ -493,6 +723,7 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
                                        origins=origins, read_failures=reads, consumption=use)
             except rd.InvalidInput as error:
                 record['deteccao_recusada'] = str(error)[:200]
+                capture.update(estado='INDISPONIVEL', codigo='DETECCAO_RECUSADA')
                 reads.append({'fonte': 'DETECCAO', 'codigo': 'DETECCAO_RECUSADA'})
     if plan['publicar'] and summary is None:
         try:
@@ -500,10 +731,11 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
                                      consumption=use)
         except rd.InvalidInput as error:
             raise Refused(f'the state cannot be carried: {error}') from None
-    record.update(detection_run=detection_id)
+    record.update(detection_run=capture.get('run'), deteccao=capture, agendamento=cadence)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     if plan['publicar']:
+        summary.update(deteccao=capture, agendamento=cadence)
         try:
             body = rd.compose(summary)
         except rd.InvalidInput as error:

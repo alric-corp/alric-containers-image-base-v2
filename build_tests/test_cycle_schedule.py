@@ -86,7 +86,7 @@ def real_reader():
         document['pairs'] = [pair for pair in document['pairs'] if not (pair['unit'] in EVIDENCE_UNITS and pair['code'] == 'BASELINE_EXPIRED')]
         known = {(pair['unit'], pair['code']) for pair in document['pairs']}
         for unit in EVIDENCE_UNITS:
-            if (unit, 'NO_BASELINE') not in known:
+            if unit != 'python3-13' and (unit, 'NO_BASELINE') not in known:
                 document['pairs'].append({'unit': unit, 'code': 'NO_BASELINE', 'reason': 'a unit whose baseline evidence this reader hides'})
         document['pairs'].sort(key=lambda pair: (pair['unit'], pair['code']))
         return json.dumps(document, indent=2).encode('utf-8')
@@ -128,7 +128,7 @@ NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if un
 # The units the repository baselines by evidence (pipeline/cycle-baselines.json): their NO_BASELINE pair left the table in the same change. The tests
 # above (REAL_STATE, REAL_PAIRS) are the evaluator with the evidence file empty (``real_reader``), the table as it was before: what the repository
 # carries now is told by RepositoryBaselineTests.
-EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-14')
+EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-13', 'python3-14')
 # The table of the repository: the NO_BASELINE pairs of the units with no evidence, and for each unit with evidence the standing pair of the day its
 # entry expires (BASELINE_EXPIRED), so that the expiry is a green structural block and never the red STRUCTURAL_PAIR_UNKNOWN.
 REPOSITORY_PAIRS = tuple(sorted([pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS] +
@@ -260,7 +260,7 @@ class Source:
 
     @staticmethod
     def verify(manifest, signature, release_root):
-        return 'C' * 40
+        return '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356'
 
 
 class Sim:
@@ -522,6 +522,85 @@ class RealRunsTests(unittest.TestCase):
             'eligible': [], 'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [], 'structural_codes': ['NO_BASELINE', 'BASELINE_EXPIRED', 'ROUTE_GATE_REFUSED'],
             'structural_cleared': [], 'structural_not_evaluated': [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS],
             'baselines_aging': [], 'does_not_prove': list(schedule.VERDICT_DOES_NOT_PROVE)})
+
+    def test_governed_preflight_refusal_is_skipped_only_with_its_own_token_and_zero_effects(self):
+        unit, run = 'python3-13', 49000000005
+        token = 'r49000000001-a1.49000000002.' + 'a' * 64 + '.' + 'b' * 64
+        record = derived(REAL['records']['45295882505'], run, unit, source_sha=HEAD, window=schedule.runner.cycle_window(str(run)), outcome='HOLD')
+        record.pop('resumed_from', None)
+        record['continuity'].update(build_sha=None, advances=[])
+        record.update(stages=[], decisions=[], finops={'preflights': [], 'measurement': None},
+                      hold={'code': 'GOVERNED_ADMISSION_REFUSED', 'stage': 'schedule', 'cause': 'GOVERNED_PREFLIGHT_FOUNDATION',
+                            'detail': 'governed admission refused before the first effect', 'decision': token, 'dispatches': 0})
+        def result(data, current, attempt=1):
+            sim = Sim()
+            row = sim.add_run(run, unit, HEAD, data, conclusion='failure', created=NOW - 30)
+            row['display_title'] += ' decision ' + token
+            if attempt != 1:
+                row['run_attempt'] = attempt
+                sim.artifacts[run] = sim.artifact_rows(run)
+                sim.artifacts[run][0]['name'] = schedule.runner.RECORD_ARTIFACT.format(run=run, attempt=attempt)
+            ev = evaluation(sim, (unit,), now=current)
+            ev.catalog = list(CATALOG)
+            observed = ev.cycle_rows()[0]
+            return ev.record_of(observed)[0], ev.baseline_state(unit)[0], ev.started_in_window(unit, ev.basis(HEAD, unit))
+        for current in (NOW, NOW + 86400):
+            with self.subTest(current=current):
+                kind, state, starts = result(record, current)
+                self.assertEqual((kind, state), ('REFUSAL', 'COMPLETE'))
+                self.assertNotIn(run, starts)
+        waiting = copy.deepcopy(record)
+        waiting['hold']['cause'] = 'SCHEDULE_DISPATCH_RECEIPT_PENDING'
+        for acknowledged in (False, True):
+            with unittest.mock.patch.object(schedule.runner, 'confirm_late_schedule_receipt', return_value=acknowledged, create=True) as confirm:
+                expected = ('REFUSAL', 'COMPLETE') if acknowledged else ('HOLD', 'OPEN_HOLD')
+                self.assertEqual(result(waiting, NOW)[:2], expected)
+                self.assertEqual(confirm.call_args.kwargs, {'token': token, 'sha': HEAD, 'unit': unit, 'child': run, 'attempt': 1})
+        # The failed child of 46541783924/a1 recorded no destination telemetry. Its
+        # immutable parent evidence may authenticate a pre-effect refusal after the fact.
+        destination = copy.deepcopy(record)
+        destination['cycle'].pop('runner_sha', None)
+        destination['finops']['alert'] = None
+        destination['hold']['cause'] = 'SCHEDULE_DESTINATION_NOT_FREE'
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent') as proof:
+            self.assertEqual(result(destination, NOW)[:2], ('REFUSAL', 'COMPLETE'))
+            self.assertEqual(proof.call_args.args[2:], (token, HEAD, [unit], run, 1))
+            self.assertEqual(proof.call_args.kwargs, {'conclusion': 'failure'})
+            same_runner = copy.deepcopy(destination)
+            same_runner['cycle']['runner_sha'] = HEAD
+            same_runner['destination_waits'] = []
+            self.assertEqual(result(same_runner, NOW)[:2], ('REFUSAL', 'COMPLETE'))
+            proof.side_effect = runner.Hold('SCHEDULE_ARTIFACT_ABSENT', 'no parent receipt')
+            self.assertEqual(result(destination, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
+
+            proof.reset_mock(side_effect=True)
+            for name, change in (
+                    ('admitted', lambda r: r.update(schedule_decision={'key': token.split('.')[-1]})),
+                    ('different runner', lambda r: r['cycle'].update(runner_sha=NEW)),
+                    ('governed resume', lambda r: r.update(governed_origin={'decision': token, 'child': run, 'attempt': 1})),
+                    ('DEV result', lambda r: r.update(dev_result={'units': [unit]})),
+                    ('destination wait', lambda r: r.update(destination_waits=[{'stage': 'build', 'units': [unit]}])),
+                    ('dispatch', lambda r: r['hold'].update(dispatches=1)),
+                    ('stage', lambda r: r['stages'].append(REAL['records']['45295882505']['stages'][0])),
+                    ('alert', lambda r: r['finops'].update(alert={'emitted_levels': [50]})),
+                    ('unknown measurement', lambda r: r['finops'].pop('measurement')),
+                    ('unknown build', lambda r: r['continuity'].pop('build_sha'))):
+                with self.subTest(destination=name):
+                    changed = copy.deepcopy(destination)
+                    change(changed)
+                    self.assertEqual(result(changed, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
+            rerun = copy.deepcopy(destination)
+            rerun['cycle'].update(attempt='2', op_id=runner.cycle_op_id(str(run), '2'))
+            self.assertEqual(result(rerun, NOW, attempt=2)[:2], ('HOLD', 'OPEN_HOLD'))
+            proof.assert_not_called()
+        for change in (lambda r: r['hold'].update(decision=token[:-1] + 'c'), lambda r: r['hold'].update(dispatches=1),
+                       lambda r: r['hold'].update(cause='SCHEDULE_PRIOR_INTENT_UNKNOWN'),
+                       lambda r: r['hold'].update(cause='SCHEDULE_ARTIFACT_ABSENT'), lambda r: r.update(schedule_decision={}),
+                       lambda r: r.update(stages=[REAL['records']['45295882505']['stages'][0]]),
+                       lambda r: r['cycle'].update(window='another-window'), lambda r: r['finops'].update(preflights=[{}])):
+            changed = copy.deepcopy(record)
+            change(changed)
+            self.assertEqual(result(changed, NOW)[:2], ('HOLD', 'OPEN_HOLD'))
 
     def test_the_two_refused_resumes_are_skipped_the_complete_resume_is_the_baseline(self):
         sim = Sim().only(45296244455, 45296153695, 45295882505)
@@ -1356,6 +1435,43 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(record['gates']['active_runs']['code'], 'ACTIVE_RUNS_NOT_READ')
                 self.assertEqual(unit_of(record)['code'], 'ACTIVE_RUNS_NOT_READ')
 
+    def test_the_decision_records_an_incomplete_page_and_the_result_of_the_full_reread(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                sim = self.eligible()
+                sim.ci = [run_row(sim.ci[0], head_sha=NEW)]
+                original = sim.get
+                pages = []
+
+                def get(path, query):
+                    if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                        pages.append(query['page'])
+                        if len(pages) == 1 or not recover:
+                            return 200, {'total_count': 1, 'workflow_runs': []}
+                    return original(path, query)
+
+                sim.get = get
+                record = evaluate(sim, sha=NEW)
+                gate = record['gates']['active_runs']
+                self.assertEqual(pages, [1, 1])
+                self.assertEqual([r['state'] for r in gate['readings']], ['UNKNOWN', 'FREE' if recover else 'UNKNOWN'])
+                first = gate['readings'][0]['listings'][0]
+                self.assertEqual((first['status'], first['page'], first['http'], first['total_count'], first['rows']),
+                                 ('in_progress', 1, 200, 1, 0))
+                self.assertEqual(gate['code'], None if recover else 'ACTIVE_RUNS_NOT_READ')
+                self.assertEqual(unit_of(record)['decision'], 'ELIGIBLE' if recover else 'HOLD')
+                self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+
+    def test_the_full_reread_shares_the_evaluators_remaining_request_budget(self):
+        sim = self.eligible()
+        ev = evaluation(sim, params={'max_requests': 1})
+        partial = {'total_count': 1, 'workflow_runs': []}
+        with unittest.mock.patch.object(sim, 'get', return_value=(200, partial)) as get:
+            gate = ev.active_runs()
+        self.assertEqual(get.call_count, 1)
+        self.assertTrue(ev.reader.exceeded)
+        self.assertEqual((gate['code'], gate['reason']), ('ACTIVE_RUNS_NOT_READ', 'BudgetExceeded'))
+
     def test_workflows_that_cannot_be_read_hold_the_eligible_unit(self):
         with tempfile.TemporaryDirectory() as folder:
             for name in os.listdir(WORKFLOWS):
@@ -2030,6 +2146,29 @@ class NoWriteTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_the_default_reader_preserves_an_exhausted_rate_limit_at_an_incomplete_page(self):
+        sim = Sim()
+        original = sim.get
+        active_queries = []
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and 'status' in query:
+                active_queries.append(query['status'])
+                sim.last_rate = {'remaining': 0, 'reset': NOW + 60}
+                return 200, {'total_count': 1, 'workflow_runs': []}
+            return original(path, query)
+
+        sim.get = get
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(schedule.runner, 'RateReader', return_value=sim) as reader:
+            code = main_with_source(self.arguments(folder), environ=ENVIRON, fetcher=sim, ask=ask, clock=lambda: NOW)
+            record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_bytes())
+        reader.assert_called_once_with()
+        self.assertEqual(code, 3)
+        self.assertEqual(active_queries, ['in_progress'])
+        gate = record['gates']['active_runs']
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertEqual(gate['readings'][0]['listings'][0]['rate'], {'remaining': 0, 'reset': NOW + 60})
+
     def run_main(self, arguments, environ=ENVIRON, sim=None, now=NOW):
         sim = sim or Sim()
         out, err = io.StringIO(), io.StringIO()
@@ -2808,7 +2947,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = '696b61720f26f9939ecf3c444b8f16e232c4e3d099027f8a6406b0f932fe8b45'
+    HASH = '9e8bfe1ce660475c416da1f728f0c33dc9674fc6b67b7ed87c69da737f43fc44'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -2824,7 +2963,7 @@ class StructuralTableTests(unittest.TestCase):
         self.assertFalse(schedule.STRUCTURAL_PATH.startswith('policies/'))        # policies/ is a closed snapshot
         real = {(unit, code) for unit, state, code in REAL_DECISION['units'] if state == 'HOLD'}
         self.assertEqual(real | {(unit, 'NO_BASELINE') for unit in FUTURE_UNITS}, set(REAL_PAIRS))   # these HOLDs and the units of the future, no others
-        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS})    # the units baselined by evidence are not NO_BASELINE
+        self.assertEqual(set(REAL_PAIRS) - pairs, {(unit, 'NO_BASELINE') for unit in EVIDENCE_UNITS if unit != 'python3-13'})    # the units baselined by evidence are not NO_BASELINE
         self.assertEqual(pairs - set(REAL_PAIRS), {(unit, 'BASELINE_EXPIRED') for unit in EVIDENCE_UNITS})  # they carry the standing pair of their expiry
         self.assertTrue(set(pair[1] for pair in pairs) <= set(schedule.STRUCTURAL_CODES))
 
@@ -4234,7 +4373,7 @@ class SecondSourceTests(unittest.TestCase):
     def test_a_node_route_reads_the_signed_manifest_and_is_a_hold_when_it_is_not_verified(self):
         ev, unit = self.unit(self.route_sim('nodejs22'), 'nodejs22')
         self.assertEqual((unit['decision'], [(i['pinned'], i['available'], i['newer'], i['verified_signer']) for i in unit['necessity']['upstream']]),
-                         ('NO_CHANGE', [('22.23.5', '22.23.5', False, 'C' * 40)]))
+                         ('NO_CHANGE', [('22.23.5', '22.23.5', False, '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356')]))
         newer = self.unit(self.route_sim('nodejs22'), 'nodejs22', source=Source(node='22.24.0'))[1]
         self.assertEqual((newer['decision'], newer['reasons']), ('ELIGIBLE', ['UPSTREAM_CHANGED']))
         ev = evaluation(self.route_sim('nodejs22'), ('nodejs22',))
@@ -4501,17 +4640,17 @@ REAL_DIR = Path(__file__).resolve().parent / 'baseline_real'
 
 
 class RepositoryBaselineTests(unittest.TestCase):
-    """What the repository carries in pipeline/cycle-baselines.json: six real entries (the three promoted by the proofs and the three of the chain of
-    11/11), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
+    """What the repository carries in pipeline/cycle-baselines.json: seven real entries (including the COMPLETE Python 3.13 release), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
     table (the other tests read the file empty, ``real_reader``)."""
 
     RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456),
-                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-14': ('r43079769916-a1', 43079769916)}
+                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-13': ('r45294038230-a1', 45294038230), 'python3-14': ('r43079769916-a1', 43079769916)}
     SBOMS = {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
              'go1-25': '41878c2442574d9bdadbe8884a0be4ed3211d44f27461d9048b61d7547bc19bd',
              'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
              'java21': 'f1d4e65a311a4e91fbc5f8f5af09859ba2cef1a5e9094003bff3d8cef92256a8',
              'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58',
+             'python3-13': '8bfa42c8307d892d4dd7a693e80e86cdb86709ffd28eb4c405b2a7324e5e75b7',
              'python3-14': '33bc33ba9f1c6304242e793d137350e3b8419565d9c635e693a2e70648e2496b'}          # the digests the listings gave
 
     def entries(self):
@@ -4531,7 +4670,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
         return Index(built=None if now is None else now - 3600)
 
-    def test_the_file_has_exactly_the_six_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
+    def test_the_file_has_exactly_the_seven_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
         loaded = self.entries()
         self.assertEqual((list(loaded['entries']), loaded['max_age_days']), (list(EVIDENCE_UNITS), 80))
         self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()}, self.RELEASES)
@@ -4588,7 +4727,7 @@ class RepositoryBaselineTests(unittest.TestCase):
             entry = loaded['entries'][unit]
             with self.subTest(unit):
                 now = entry['completed'] + 3600
-                ev = evaluation(Sim(), (unit,), local=local, source=self.index_source(entry, now), now=now)
+                ev = evaluation(Sim().only(), (unit,), local=local, source=self.index_source(entry, now), now=now)
                 ev.catalog = list(CATALOG)
                 ev._origins({}, [])
                 row = ev.decide(unit)
@@ -4633,6 +4772,66 @@ class RepositoryBaselineTests(unittest.TestCase):
                 self.assertEqual((row['decision'], row['code']), ('NO_CHANGE', 'NO_CHANGE'), row)
                 self.assertEqual(row['baseline']['source'], 'EVIDENCE')
 
+    def test_real_python_complete_accepts_only_its_own_preserved_release_and_an_expired_entry_is_held(self):
+        unit = 'python3-13'
+        entry = self.entries()['entries'][unit]
+        now = entry['completed'] + 3600
+        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        for attempt, expected in ((1, 'NO_CHANGE'), (2, 'NECESSITY_BASELINE_NOT_READ')):
+            sim = Sim()
+            build = sim.records[45295882505]['stages'][0]
+            build['attempt'] = attempt
+            sim.artifacts[entry['build_run']] = [{'id': 14874888842, 'name': f'sbom-and-build-inputs-{attempt}',
+                                                  'expired': True, 'digest': 'sha256:' + entry['sbom']['sha256']}]
+            row = evaluate(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)['units'][0]
+            self.assertEqual(row['code'], expected, row)
+            if attempt == 1:
+                self.assertEqual((row['baseline']['run_id'], row['necessity']['baseline_sbom']['release']),
+                                 (45295882505, 'r45294038230-a1'))
+        expired = self.run_at(unit, 81)['units']
+        self.assertEqual(next(row for row in expired if row['unit'] == unit)['code'], 'BASELINE_EXPIRED')
+
+    def retained_build(self, unit, *, missing=False, digest=None, created='2026-11-11T12:00:00Z', change=None, now=None):
+        entry = self.entries()['entries'][unit]
+        now = now or schedule.baseline_evidence.epoch_of('2027-02-10T12:00:00Z')
+        sim, run = Sim(), 49000000000
+        record = derived(REAL['records']['45295882505'], run, unit=unit, source_sha=entry['build_sha'], build_sha=entry['build_sha'])
+        build = record['stages'][0]
+        build.update(run_id=entry['build_run'], url=schedule.runner.run_url(R, entry['build_run']), sha=entry['build_sha'])
+        build['proof']['created_at'] = created
+        if change:
+            change(build)
+        sim.add_run(run, unit, entry['build_sha'], record, conclusion='success', created=now - 2 * 86400)
+        sim.artifacts[build['run_id']] = [] if missing else [{'name': f"sbom-and-build-inputs-{build['attempt']}", 'id': 123,
+                                                            'expired': True, 'digest': digest or 'sha256:' + entry['sbom']['sha256']}]
+        local = ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)
+        ev = evaluation(sim, (unit,), local=local, source=self.index_source(entry, now), now=now)
+        ev.catalog = list(CATALOG)
+        ev._origins({}, [])
+        return ev.decide(unit), sim
+
+    def test_the_real_package_inventories_survive_their_build_archives_with_a_readable_COMPLETE(self):
+        for unit in ('go1-25', 'java21', 'python3-14'):
+            entry = self.entries()['entries'][unit]
+            for missing in (False, True):
+                with self.subTest(unit=unit, missing=missing):
+                    row, sim = self.retained_build(unit, missing=missing)
+                    self.assertEqual(row['decision'], 'NO_CHANGE', row)
+                    self.assertEqual(row['baseline']['run_id'], 49000000000)
+                    evidence = row['necessity']['baseline_sbom']
+                    self.assertEqual((evidence['source'], evidence['release'], evidence['sha256'], evidence['packages']),
+                                     ('EVIDENCE', entry['release'], entry['sbom']['sha256'], len(entry['packages'])))
+                    self.assertNotIn('/artifacts/123/zip', [call[1] for call in sim.calls])
+
+    def test_missing_proofs_do_not_substitute_a_different_build_or_revive_an_expired_entry(self):
+        cases = [dict(digest='sha256:' + '9' * 64), dict(change=lambda b: b.update(attempt=2)),
+                 dict(change=lambda b: b.update(sha='a' * 40)), dict(missing=True, created='2027-02-09T10:00:00Z')]
+        for case in cases:
+            row, _ = self.retained_build('java21', **case)
+            self.assertEqual((row['decision'], row['code']), ('HOLD', 'NECESSITY_BASELINE_NOT_READ'), row)
+        row, _ = self.retained_build('java21', now=schedule.baseline_evidence.epoch_of('2027-02-16T12:00:00Z'))
+        self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'), row)
+
     def run_at(self, unit, days, table_pairs=None, others=('go1-27',)):
         """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""
         loaded = self.entries()
@@ -4647,7 +4846,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return json.dumps(document, indent=2).encode()
             return data
         now = entry['completed'] + days * 86400 + 3600
-        return evaluation(Sim(), (unit,) + tuple(others), local=(read, schedule.facts._lister(ROOT)), source=self.index_source(entry, now), now=now).run()
+        return evaluation(Sim().only(), (unit,) + tuple(others), local=(read, schedule.facts._lister(ROOT)), source=self.index_source(entry, now), now=now).run()
 
     def test_the_day_81_the_entry_is_a_green_structural_block_and_the_other_units_are_not_touched(self):
         """The review of #299 (P3-2): on the day 81 the BASELINE_EXPIRED of an entry was the red STRUCTURAL_PAIR_UNKNOWN (no pair in the table) and the
@@ -4701,7 +4900,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         now = entry['completed'] + days * 86400 + 3600
         out, err = io.StringIO(), io.StringIO()
         local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
-        sim = Sim()
+        sim = Sim().only()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
             arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=unit)
@@ -4740,8 +4939,10 @@ class RepositoryBaselineTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         local = (ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT))
         sim = Sim()
+        previous = {row['id'] for row in sim.cycle}
         if prepare is not None:
             prepare(sim, now)
+        sim.cycle = [row for row in sim.cycle if row['id'] not in previous]
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 unittest.mock.patch.object(schedule.facts, '_reader', lambda root: local[0]):
             arguments = NoWriteTests.arguments(self, folder, mode='evaluate', sha=HEAD, units=units)
@@ -4873,6 +5074,126 @@ def grown_catalog(count, table=True, policy=True):
             return data
         with unittest.mock.patch.object(schedule.route, 'PIPELINE', pipeline):
             yield units, make_ask(tuple((unit, (unit, unit + '-dev')) for unit in units)), (read, schedule.facts._lister(ROOT))
+
+
+class ScheduledSelectionTests(unittest.TestCase):
+    expected = {'sha': HEAD, 'run_id': int(RUN), 'attempt': 1, 'now': NOW + 10}
+    limits = {'max_active_units': 1, 'max_requests': 400}
+
+    def route_record(self, *, wolfi=False):
+        sim = SecondSourceTests().route_sim('dotnet10')
+        source = Source(newer={'xz': '5.8.5-r0'} if wolfi else {}, dotnet='10.0.16')
+        return evaluate(sim, ('dotnet10',), params=self.limits, source=source)
+
+    def test_cycle_and_pin_use_separate_reconstructed_keys(self):
+        for wolfi in (False, True):
+            with self.subTest(wolfi=wolfi):
+                record = self.route_record(wolfi=wolfi)
+                row = record['units'][0]
+                pin = {'unit': row['unit'], 'key': row['pin_update']['dedup_key'], 'pins': row['pin_update']['packages']}
+                selected = schedule.scheduled_selection(record, **self.expected)
+                self.assertEqual(schedule.scheduled_pin_requests(record, **self.expected), [pin])
+                if wolfi:
+                    self.assertEqual(selected, {'action': 'CYCLE', 'unit': row['unit'], 'key': row['dedup_key'], 'window': row['window']})
+                    self.assertNotEqual(selected['key'], pin['key'])
+                else:
+                    self.assertEqual(selected, {'action': 'PIN_UPDATE_REQUEST', 'window': None, **pin})
+
+    def test_expiry_of_a_protected_sbom_is_checked_again_before_effects(self):
+        entry = RepositoryBaselineTests().entries()['entries']['java21']
+        edge = entry['completed'] + 81 * 86400
+        row, _ = RepositoryBaselineTests().retained_build('java21', now=edge - 30)
+        detail = {'state': 'OK', 'effective_max_age_days': 80, 'units': {'java21': {'state': 'USED', 'release': entry['release']}}}
+        protected = {'entries': {'java21': entry}, 'max_age_days': 80}
+        schedule._bound_inventory(row, detail, protected, edge - 1)
+        with self.assertRaisesRegex(ValueError, 'retained build SBOM'):
+            schedule._bound_inventory(row, detail, protected, edge)
+
+    def test_official_reads_signer_and_declared_route_must_agree_for_pin_requests(self):
+        microsoft = self.route_record()
+        node = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
+                        source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        cases = ((microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads'], []),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'verification'], 'UNVERIFIED'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 1, 'reads', 0, 'source'], 'https://example.org/releases'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads', 1, 'sha256'], 'bad digest'),
+                 (microsoft, ['units', 0, 'necessity', 'upstream', 0, 'reads', 0, 'read_at'], stamp(NOW - 1)),
+                 (microsoft, ['origins', 'evidence', 'units', 'dotnet10', 'versions', 'factory-aspnet-10'], '10.0.1'),
+                 (node, ['units', 0, 'necessity', 'upstream', 0, 'verified_signer'], 'C' * 40),
+                 (node, ['units', 0, 'necessity', 'upstream', 0, 'reads', 1, 'bytes'], 0),
+                 (node, ['units', 0, 'route', 'origin'], 'wolfi'),
+                 (node, ['origins', 'declaration', 'units', 'nodejs22', 'packages'], []))
+        for original, path, value in cases:
+            record = copy.deepcopy(original)
+            item = record
+            for part in path[:-1]:
+                item = item[part]
+            item[path[-1]] = value
+            for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
+                with self.subTest(path=path, consumer=consumer.__name__), self.assertRaises(ValueError):
+                    consumer(record, **self.expected)
+
+    def test_evidence_sbom_cannot_be_swapped_between_two_catalog_releases(self):
+        case = RepositoryBaselineTests()
+        protected = case.entries()
+        entry = protected['entries']['nodejs24']
+        now = entry['completed'] + 3600
+        record = evaluate(Sim().only(), ('nodejs24',), local=(ORIGINAL_READER(ROOT), schedule.facts._lister(ROOT)),
+                          source=case.index_source(entry, now), now=now)
+        row = record['units'][0]
+        schedule._bound_inventory(row, record['baselines'], protected, now)
+        _, row['necessity']['baseline_sbom'] = schedule.Evaluation.evidence_packages(protected['entries']['go1-26'])
+        with self.assertRaisesRegex(ValueError, 'SBOM or independent read'):
+            schedule._bound_inventory(row, record['baselines'], protected, now)
+
+    def test_out_of_support_action_yields_the_only_slot_to_a_healthy_unit(self):
+        sim = GateTests().eligible()
+        run = 45299999998
+        record = derived(REAL['records']['45295882505'], run, unit='go1-25', build_sha=OLD)
+        sim.add_run(run, 'go1-25', OLD, record, conclusion='success', created=NOW - 10 * 86400)
+        framework = 'pipeline/frameworks/go1-25.yaml'
+        sim.contents[OLD, framework] = (ROOT / framework).read_bytes() + b'# older'
+        record = evaluate(sim, ('go1-25', 'python3-13'), sha=NEW, params=self.limits)
+        self.assertEqual(unit_of(record, 'go1-25')['code'], 'SUPPORT_DECISION_PENDING')
+        self.assertEqual(record['verdict']['eligible'], ['python3-13'])
+        self.assertEqual(record['budget']['active_units']['selected'], 1)
+
+    def test_a_pin_for_another_unit_is_kept_and_a_quiet_verdict_has_no_action(self):
+        record = evaluate(SecondSourceTests().pin_and_cycle_sim(), ('nodejs22', 'python3-13'), params=self.limits,
+                          source=Source(newer={'xz': '5.8.5-r0'}, node='22.24.0'))
+        self.assertEqual(schedule.scheduled_selection(record, **self.expected)['unit'], 'python3-13')
+        self.assertEqual([p['unit'] for p in schedule.scheduled_pin_requests(record, **self.expected)], ['nodejs22'])
+        record = evaluate(Sim(), ('python3-13',), params=self.limits)
+        self.assertIsNone(schedule.scheduled_selection(record, **self.expected))
+        self.assertEqual(schedule.scheduled_pin_requests(record, **self.expected), [])
+
+    def test_both_consumers_refuse_another_attempt_stale_identity_or_inconsistent_evidence(self):
+        original = self.route_record(wolfi=True)
+        changes = [
+            (('evaluation', 'sha'), OLD), (('evaluation', 'run_id'), str(int(RUN) + 1)), (('evaluation', 'attempt'), '2'),
+            (('evaluation', 'window', 'id'), stamp(NOW)), (('trigger', 'cron'), schedule.SCHEDULE_CRONS[0]),
+            (('repository',), 'elsewhere'), (('verdict', 'decision'), 'HOLD'), (('verdict', 'eligible'), []),
+            (('verdict', 'pin_updates'), []), (('gates', 'ci', 'state'), 'HOLD'), (('gates', 'develop', 'head'), NEW),
+            (('budget', 'requests', 'made'), 401), (('budget', 'active_units', 'selected'), 2), (('writes', 'performed'), True),
+            (('units', 0, 'unit'), 'uncatalogued'), (('units', 0, 'code'), 'NO_CHANGE'),
+            (('units', 0, 'basis', 'components'), 'x'), (('units', 0, 'dedup_key'), 'a' * 64),
+            (('units', 0, 'version'), 'b' * 64), (('units', 0, 'window'), stamp(NOW)),
+            (('units', 0, 'pin_update', 'packages', 0, 'available'), '10.0.999'),
+            (('units', 0, 'necessity', 'upstream', 0, 'newer'), False),
+            (('units', 0, 'necessity', 'wolfi', 'reads', 0, 'signature'), 'UNVERIFIED'),
+            (('units', 0, 'necessity', 'wolfi', 'reads', 1, 'newest_package_built_at'), stamp(NOW - 8 * 86400)),
+        ]
+        for consumer in (schedule.scheduled_selection, schedule.scheduled_pin_requests):
+            for path, value in changes:
+                with self.subTest(consumer=consumer.__name__, path=path), self.assertRaises(ValueError):
+                    item = record = copy.deepcopy(original)
+                    for part in path[:-1]:
+                        item = item[part]
+                    item[path[-1]] = value
+                    consumer(record, **self.expected)
+            for now in (NOW - 1, NOW + schedule.SCHEDULE_INTERVAL_MINUTES * 60, NOW + 86400):
+                with self.subTest(now=now), self.assertRaises(ValueError):
+                    consumer(original, **dict(self.expected, now=now))
 
 
 class CatalogGrowthTests(unittest.TestCase):

@@ -71,7 +71,7 @@ class FakeRepo:
         self.head_sha, self.base_sha = HEAD, BASE
         self.develop = BASE
         self.pr = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop', 'head_repo_id': 7,
-                   'base_repo_id': 7, 'author_id': AUTHOR, 'commits': 1}
+                   'base_repo_id': 7, 'author_id': AUTHOR, 'commits': 1, 'head_ref': f'mechanical/{unit}-{NEW}'}
         self.checks = [{'name': CHECK, 'head_sha': HEAD, 'status': 'completed', 'conclusion': 'success', 'app_slug': APP}]
         self.pull_reads, self.moves = 0, {}
         self.calls = []
@@ -142,9 +142,9 @@ def readers(repo):
     return (lambda candidate_dir: repo.candidate_head, lambda candidate_dir, path: files.get(path))
 
 
-def verify_it(repo, generator=None):
+def verify_it(repo, generator=None, expected=None):
     head_reader, file_reader = readers(repo)
-    return verify.verify(FakeReadApi(repo), 301, POLICY, '/trusted', '/candidate', generator or stub_generator(repo), head_reader, file_reader)
+    return verify.verify(FakeReadApi(repo), 301, POLICY, '/trusted', '/candidate', expected or HEAD, generator or stub_generator(repo), head_reader, file_reader)
 
 
 class VerifyTests(unittest.TestCase):
@@ -255,6 +255,11 @@ class VerifyTests(unittest.TestCase):
                 repo = FakeRepo()
                 repo.commit_details = [{**good, **change}]
                 self.hold(repo, code)
+
+    def test_a_pr_from_another_branch_than_the_openers_is_a_hold(self):
+        repo = FakeRepo()
+        repo.pr['head_ref'] = 'feature/hand-made'
+        self.hold(repo, 'HEAD_REF_NOT_THE_OPENER')
 
     def test_the_commits_are_read_before_the_closing_reread_of_the_pr(self):
         """P3: details read after the last re-read were not tied to the head the verification started from."""
@@ -429,11 +434,36 @@ class VerifyTests(unittest.TestCase):
                 del repo.head[k]
         self.hold(repo, 'UNIT_NOT_ONE', lambda *a: b'')
 
+    def test_a_head_that_moved_before_the_first_read_is_a_hold_that_names_both_heads_and_never_writes(self):
+        moved = 'c' * 40
+        repo = FakeRepo()
+        api = FakeReadApi(repo)
+        writes = []
+        api.merge = lambda number, sha: writes.append((number, sha))
+        out = verify.verify(api, 301, POLICY, '/trusted', '/candidate', moved, stub_generator(repo), *readers(repo))
+        self.assertEqual((out['decision'], out['reasons'][0]['code'], out['expected_head_sha'], out['observed_head_sha']),
+                         ('HOLD', 'EXPECTED_HEAD_DIVERGED', moved, HEAD))
+        self.assertEqual(writes, [])
+        self.assertNotIn('head_sha', out)  # no head is decided
+
+    def test_the_same_head_goes_on_and_the_decision_names_both(self):
+        out = verify_it(FakeRepo())
+        self.assertEqual((out['decision'], out['head_sha'], out['expected_head_sha'], out['observed_head_sha']), ('ELIGIBLE', HEAD, HEAD, HEAD))
+
+    def test_an_expected_head_that_is_not_a_full_sha_is_refused_before_any_read(self):
+        for bad in (None, '', 'abc', HEAD.upper(), HEAD[:-1], HEAD + '0', 'g' * 40):
+            with self.subTest(expected=bad):
+                repo = FakeRepo()
+                api = FakeReadApi(repo)
+                api.pull_details = lambda number: self.fail('a read happened')
+                out = verify.verify(api, 301, POLICY, '/t', '/c', bad, stub_generator(repo), *readers(repo))
+                self.assertEqual((out['decision'], out['reasons'][0]['code'], out['expected_head_sha']), ('HOLD', 'EXPECTED_HEAD_INVALID', None))
+
     def test_an_unexpected_error_is_a_hold(self):
         repo = FakeRepo()
         api = FakeReadApi(repo)
         api.pr_files = lambda number: (_ for _ in ()).throw(RuntimeError())
-        out = verify.verify(api, 301, POLICY, '/t', '/c', stub_generator(repo), *readers(repo))
+        out = verify.verify(api, 301, POLICY, '/t', '/c', HEAD, stub_generator(repo), *readers(repo))
         self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'UNEXPECTED_STATE'))
 
 
@@ -553,13 +583,13 @@ class ReadApiTests(unittest.TestCase):
 
     def test_the_pull_request_is_mapped_from_the_api_fields_that_decide(self):
         data = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base': {'ref': 'develop', 'sha': BASE, 'repo': {'id': 7}},
-                'head': {'sha': HEAD, 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
+                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
         api, runner = self.api(data)
         self.assertEqual(api.pull_details(301), {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
-                                                 'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7,
+                                                 'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7, 'head_ref': 'mechanical/u-1.0.0',
                                                  'author_id': 4242, 'changed_files': 7, 'commits': 2})
         self.assertEqual(runner.calls[0][0][5:7], ['GET', 'repos/owner/repo/pulls/301'])
-        data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'repo': None}, None
+        data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'ref': 'x', 'repo': None}, None
         api, _ = self.api(data)
         got = api.pull_details(301)
         self.assertEqual((got['draft'], got['head_repo_id'], got['author_id']), (True, None, None))
@@ -644,7 +674,7 @@ class MainTests(unittest.TestCase):
         with redirect_stdout(buffer):
             code = verify.main(['--repository', 'owner/repo', '--pr', '301', '--trusted-dir', '/t', '--candidate-dir', '/c',
                                 '--policy', str(root / 'policy.json'), '--out-dir', str(root / 'out'), '--run-id', '4242',
-                                '--run-attempt', '1', '--workflow-ref', WORKFLOW_REF, '--trusted-sha', trusted],
+                                '--run-attempt', '1', '--workflow-ref', WORKFLOW_REF, '--trusted-sha', trusted, '--expected-head-sha', HEAD],
                                environ=environ or {'GH_TOKEN': 'read-token'}, api_factory=factory, generator=generator or stub_generator(repo),
                                head_reader=readers(repo)[0], file_reader=readers(repo)[1])
         return code, root, seen, json.loads(buffer.getvalue())
