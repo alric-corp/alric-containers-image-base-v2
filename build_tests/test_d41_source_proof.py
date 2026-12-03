@@ -758,6 +758,100 @@ class CandidateTests(unittest.TestCase):
             proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22", "nodejs24"])
         self.assertEqual(proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22"])["unit"], "nodejs22")
 
+    def test_each_architecture_is_bound_to_the_official_tarball_of_its_version_in_the_pins(self):
+        # Codex A, P2 (#217/7366255535): the name that looked the tarball up in the PINS came from the subject itself, so a
+        # subject with no tarball, or with the name and digest of the other architecture, passed. The name is now the official
+        # one of the version and the architecture, the PINS must list it, and both digests must be the PINS's.
+        gate = proof.node_gate()
+        names = {arch: f"node-v22.99.1-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+
+        def arm64(m):
+            return next(s for s in m["subjects"] if s["architecture"] == "arm64")
+
+        def amd64(m):
+            return next(s for s in m["subjects"] if s["architecture"] == "amd64")
+
+        cases = {
+            "no tarball in one architecture": lambda m: [arm64(m).pop(k) for k in ("tarball", "tarball_sha256")],
+            "the tarball of the other architecture": lambda m: arm64(m).update(tarball=amd64(m)["tarball"], tarball_sha256=amd64(m)["tarball_sha256"]),
+            "the right name with the other digest": lambda m: arm64(m).update(tarball_sha256=amd64(m)["tarball_sha256"]),
+            "the tarball of another version": lambda m: arm64(m).update(tarball="node-v22.99.0-linux-arm64.tar.xz"),
+            "no executable digest": lambda m: amd64(m).pop("node_sha256"),
+            "the executable of the other architecture": lambda m: amd64(m).update(node_sha256=arm64(m)["node_sha256"]),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                candidate, _ = self.tree()
+                measured = json.loads(candidate["medicao"].read_text())
+                change(measured)
+                candidate["medicao"].write_text(json.dumps(measured))
+                with self.assertRaisesRegex(proof.ProofError, r"not of the executables of the PINS of the candidate \(node-v22\.99\.1-linux-"):
+                    proof.candidate_inventory("nodejs22", candidate)
+        # a PINS that does not list the official tarball of one architecture (only another name with its digest), with a
+        # measurement bound to that very PINS, is refused too: the subject's name is never the key
+        candidate, made = self.tree()
+        pins = made["pins"].replace(names["arm64"].encode(), b"node-v22.99.1-headers.tar.xz")
+        pins_file = candidate["repo"] / "pipeline/release/nodejs22/v22.99.1/PINS"
+        pins_file.write_bytes(pins)
+        measured = json.loads(candidate["medicao"].read_text())
+        measured["pins_sha256"] = sha(pins)
+        arm64(measured).update(tarball="node-v22.99.1-headers.tar.xz")
+        candidate["medicao"].write_text(json.dumps(measured))
+        with self.assertRaisesRegex(proof.ProofError, r"arm64: the measurement is not of the executables .*linux-arm64"):
+            proof.candidate_inventory("nodejs22", candidate)
+        # the same PINS, the subject with the official name and no digest at all: the PINS must list the name
+        arm64(measured).update(tarball=names["arm64"])
+        arm64(measured).pop("tarball_sha256")
+        candidate["medicao"].write_text(json.dumps(measured))
+        with self.assertRaisesRegex(proof.ProofError, r"arm64: the measurement is not of the executables .*linux-arm64"):
+            proof.candidate_inventory("nodejs22", candidate)
+        whole, _ = self.tree()  # the control: the whole measurement passes
+        self.assertEqual(proof.candidate_inventory("nodejs22", whole)[0], "22.99.1")
+
+    def test_the_binding_names_the_bytes_that_were_read_and_a_measurement_that_changes_meanwhile_is_refused(self):
+        candidate, _ = self.tree()
+        gate = proof.node_gate()
+        real = gate.measurement_of
+
+        def changing(unit, path):
+            result = real(unit, path)
+            path.write_bytes(path.read_bytes() + b" ")
+            return result
+
+        with patch.object(gate, "measurement_of", side_effect=changing), \
+                self.assertRaisesRegex(proof.ProofError, "changed while it was read"):
+            proof.candidate_inventory("nodejs22", candidate)
+        link = self.base / "medicao-link.json"
+        link.symlink_to(candidate["medicao"])
+        with self.assertRaisesRegex(proof.ProofError, "cannot be read"):  # never through a link, for the digest too
+            proof.candidate_inventory("nodejs22", {**candidate, "medicao": link})
+
+
+class CandidateProofTests(SourceProofCase):
+    """(c4, Codex A P2 #217/7366255535): the proof of a candidate names the PINS and the measurement its cut is bound to,
+    so the composition can refuse a proof cut on another measurement; the proof of the approved release names none."""
+
+    def cut(self, fixture, name, candidate=None, binding=None):
+        proof.CVELIST = fixture.pinned
+        proof.unit_release = fixture.release
+        cap = fixture.write_capture()
+        out = self.tmp / name
+        with patch.object(proof, "candidate_inventory", side_effect=lambda unit, given: ("22.1.0", {}, binding)):
+            proof.recortar(cap, out, candidate)
+        return proof.decidir(proof.Sources(out))
+
+    def test_the_proof_of_a_candidate_names_the_pins_and_measurement_of_its_cut(self):
+        a = {"pins_sha256": "1" * 64, "medicao_sha256": "2" * 64}
+        b = {"pins_sha256": "1" * 64, "medicao_sha256": "3" * 64}  # the same PINS, another measurement
+        candidate = {"unit": "nodejs22", "repo": self.tmp, "version": "22.1.0", "medicao": self.tmp / "m"}
+        one = self.cut(Fixture(self.tmp / "a", units=("nodejs22",)), "a-out", candidate, a)
+        other = self.cut(Fixture(self.tmp / "b", units=("nodejs22",)), "b-out", candidate, b)
+        self.assertEqual((one["units"]["nodejs22"]["candidate"], other["units"]["nodejs22"]["candidate"]), (a, b))
+        drop = lambda doc: {**doc, "units": {u: {k: v for k, v in e.items() if k != "candidate"} for u, e in doc["units"].items()}}
+        self.assertEqual(drop(one)["units"], drop(other)["units"])  # all else equal: only the binding tells them apart
+        approved = self.cut(Fixture(self.tmp / "approved"), "approved-out")
+        self.assertTrue(all("candidate" not in entry for entry in approved["units"].values()))
+
 
 GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
 requires_gnupg = unittest.skipUnless(

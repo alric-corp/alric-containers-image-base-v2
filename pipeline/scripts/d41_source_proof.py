@@ -191,19 +191,26 @@ def candidate_inventory(unit: str, candidate: dict) -> tuple[str, dict, dict]:
     except tool.EvidenceError as exc:
         raise ProofError(f"candidate: {exc}") from None
     try:
+        raw = gate.plain_file(Path(medicao))  # the bytes the binding names: read before and after, never through a link
         measured, measured_version, by_arch, inventory, _ = gate.measurement_of(unit, Path(medicao))
         pinned_version, pinned_tarballs, pinned_binaries = gate.release_pins(pins.decode())
+        if gate.plain_file(Path(medicao)) != raw:
+            raise ValueError("it changed while it was read")
     except (ValueError, KeyError, TypeError, OSError) as exc:
         raise ProofError(f"the measurement of the candidate cannot be read: {exc}") from None
     if measured_version != version or pinned_version != version:
         raise ProofError(f"the measurement ({measured_version}) is not of the candidate v{version}")
     if measured.get("pins_sha256") != sha256(pins):
         raise ProofError("the measurement is not of the PINS of the candidate")
-    for arch, subject in sorted(by_arch.items()):
-        if (subject.get("node_sha256") != pinned_binaries.get(gate.ARCHES[arch])
-                or subject.get("tarball_sha256") != pinned_tarballs.get(subject.get("tarball"))):
-            raise ProofError(f"{arch}: the measurement is not of the executables of the PINS of the candidate")
-    return version, dict(inventory), {"pins_sha256": sha256(pins), "medicao_sha256": sha256(Path(medicao).read_bytes())}
+    for arch in sorted(gate.ARCHES):  # measurement_of gives exactly one subject per architecture
+        subject = by_arch[arch]
+        # the official tarball of this version and architecture: its name never comes from the subject, and the PINS lists it
+        name = f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz"
+        if (name not in pinned_tarballs or subject.get("tarball") != name
+                or subject.get("tarball_sha256") != pinned_tarballs[name]
+                or subject.get("node_sha256") != pinned_binaries[gate.ARCHES[arch]]):
+            raise ProofError(f"{arch}: the measurement is not of the executables of the PINS of the candidate ({name})")
+    return version, dict(inventory), {"pins_sha256": sha256(pins), "medicao_sha256": sha256(raw)}
 
 
 def _trust_commit() -> str:
@@ -1203,6 +1210,8 @@ def decidir(src: Sources) -> dict:
     for unit, data in sorted(index["units"].items()):
         entry = {"node_version": data["version"], "node_source_sha256": data["node_source_sha256"],
                  "v8": {"state": "INCONCLUSIVE", "basis": "class C without a catalogue of fixes per Chromium version"}}
+        if "candidate" in data:  # the PINS and the measurement the cut of a candidate is bound to: the composition compares them
+            entry["candidate"] = data["candidate"]
         if not data["usable"] or not cvelist["usable"]:
             reason = data.get("reason") or cvelist.get("reason")
             entry["zlib"] = {"state": "INCONCLUSIVE", "basis": reason, "advisories": []}

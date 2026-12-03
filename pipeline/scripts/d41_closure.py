@@ -848,7 +848,8 @@ def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> d
     ``approved`` maps each unit to (Node version, SHA-256 of node-v<version>.tar.xz in the approved SHASUMS256.txt) of
     the checkout this runs from. The proof is refused (ClosureError), never half applied, unless it is a c3 proposal
     of the very cvelistV5 package of the closure (tag, SHA-256 and commit, usable on both sides) and, for every unit
-    of the closure, of the approved release: the same Node version on the three sides and the approved Node source.
+    of the closure, of the approved release: the same Node version on the three sides and the approved Node source;
+    for the cut of a candidate, also the same PINS and measurement on both sides (the unit's ``candidate``).
     Then: zlib (class C) takes the per-copy decisions of the proof; an advisory of the closure the proof decides
     takes its decision (NOT_AFFECTED: UNAFFECTED; AFFECTED stays AFFECTED); anything else the proof says decides
     nothing; and the state of a component whose state comes from its advisories is recomputed by the closure's own
@@ -875,6 +876,10 @@ def compose(proposal: dict, proof: dict, proof_sha256: str, approved: dict) -> d
                                f"are not both of the approved release ({version})")
         if theirs_unit.get("node_source_sha256") != source:
             raise ClosureError(f"{unit}: the source proof read another Node source than the approved SHASUMS256.txt lists")
+        # the cut of a candidate names the PINS and the measurement it is bound to: the proof must be of the very same ones
+        # (the same version and source with another measurement is another candidate); an approved release names none
+        if theirs_unit.get("candidate") != row.get("candidate"):
+            raise ClosureError(f"{unit}: the source proof was cut for another PINS or measurement than the closure")
         record["units"][unit] = {"node_version": version, "node_source_sha256": source}
         by_name = {c["name"]: c for c in row["components"]}
         zlib = theirs_unit.get("zlib") or {}
@@ -994,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
             bound = source_proof().candidate_inventory(candidate["unit"], candidate)[2]
             if proposal["units"][candidate["unit"]].get("candidate") != bound:
                 raise ClosureError("the closure is not the cut of this candidate (another PINS or measurement, or the approved release)")
+        elif any("candidate" in row for row in proposal["units"].values()):
+            raise ClosureError("the closure is the cut of a candidate: name it (--repo, --version and --medicao)")
         if args.prova_fonte is not None:
             tool = source_proof()
             proof = tool.decidir(tool.Sources(args.prova_fonte))

@@ -430,12 +430,12 @@ def closure_component(name, advisories, klass="A"):
     return {"name": name, "version": "1.0.0", "class": klass, "state": state, "basis": "fixture", "advisories": rows}
 
 
-def closure_of(components, version="22.99.1"):
+def closure_of(components, version="22.99.1", candidate=None):
     states = {c["state"] for c in components}
     return {"schema": closure.PROPOSAL_SCHEMA, "algorithm": closure.ALGORITHM, "approval": "none",
             "policy": "NODE_BUILD_ANY_VULNERABILITY", "sources_manifest_sha256": "a" * 64, "cvelist": dict(PACKAGE),
             "units": {"nodejs22": {"node_version": version, "result": "REJECT" if "AFFECTED" in states else "INDETERMINATE",
-                                   "components": components, "counts": {}}}}
+                                   "components": components, "counts": {}, **({"candidate": candidate} if candidate else {})}}}
 
 
 def c3_state(zlib):
@@ -444,11 +444,11 @@ def c3_state(zlib):
     return "AFFECTED" if "AFFECTED" in decisions else "COMPLETE" if decisions <= {"NOT_AFFECTED"} else "INCONCLUSIVE"
 
 
-def proof_of(findings=(), zlib=(), version="22.99.1", package=None, source=SOURCE, zlib_doc=None):
+def proof_of(findings=(), zlib=(), version="22.99.1", package=None, source=SOURCE, zlib_doc=None, candidate=None):
     package = package or {"tag": PACKAGE["tag"], "sha256": PACKAGE["sha256"], "commit": PACKAGE["ref_object"], "usable": True}
     return {"schema": closure.source_proof().PROPOSAL_SCHEMA, "approval": "none", "sources_manifest_sha256": "b" * 64,
             "cvelist": package, "units": {"nodejs22": {
-                "node_version": version, "node_source_sha256": source,
+                "node_version": version, "node_source_sha256": source, **({"candidate": candidate} if candidate else {}),
                 "zlib": zlib_doc if zlib_doc is not None else {"set": "fixture", "state": c3_state(zlib), "advisories": [
                     {"cve": c, "decision": d, "copies": [{"copy": "deps/zlib", "state": s}]} for c, d, s in zlib]},
                 "v8": {"state": "INCONCLUSIVE", "basis": "fixture"},
@@ -606,6 +606,26 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual((composed["source_proof"]["sha256"], composed["source_proof"]["sources_manifest_sha256"]), ("d" * 64, "b" * 64))
         self.assertEqual(self.states(composed["units"]["nodejs22"]), {"nghttp2": "COMPLETE", "zlib": "COMPLETE"})
 
+    def test_a_proof_cut_for_another_pins_or_measurement_than_the_closure_is_refused(self):
+        # Codex A, P2 (#217/7366255535): with the same unit, version, source, PINS and package, a proof cut on another
+        # measurement raised zlib to COMPLETE. The proof names the PINS and measurement of its cut, and they must be the closure's.
+        components = [closure_component("zlib", [], klass="C")]
+        zlib = [("CVE-2026-90001", "NOT_AFFECTED", "FIXED")]
+        a = {"pins_sha256": "1" * 64, "medicao_sha256": "2" * 64}
+        b = {"pins_sha256": "1" * 64, "medicao_sha256": "3" * 64}
+        pins = {"pins_sha256": "4" * 64, "medicao_sha256": "2" * 64}
+        cases = {
+            "another measurement": (a, b),
+            "another PINS": (a, pins),
+            "a proof of the approved release for a candidate": (a, None),
+            "a proof of a candidate for the approved release": (None, a),
+        }
+        for case, (mine, theirs) in cases.items():
+            with self.subTest(case=case), self.assertRaisesRegex(closure.ClosureError, "cut for another PINS or measurement"):
+                closure.compose(closure_of(components, candidate=mine), proof_of(zlib=zlib, candidate=theirs), "d" * 64, APPROVED)
+        composed = closure.compose(closure_of(components, candidate=a), proof_of(zlib=zlib, candidate=a), "d" * 64, APPROVED)
+        self.assertEqual((composed["units"]["nodejs22"]["candidate"], self.states(composed["units"]["nodejs22"])), (a, {"zlib": "COMPLETE"}))
+
     def test_the_composition_never_touches_the_closure_it_was_given_and_is_deterministic(self):
         given = closure_of([closure_component("nghttp2", [("CVE-2026-58055", "AFFECTED")])])
         before = closure.dump(given)
@@ -733,6 +753,40 @@ class CandidateClosureTests(unittest.TestCase):
         with redirect_stdout(buffer):  # the closure of the approved releases (two units) is not a candidate's
             self.assertEqual(closure.main(["decidir", str(approved), *flags]), 1)
         self.assertIn("alone", buffer.getvalue())
+
+    def test_decidir_composes_only_a_source_proof_cut_on_the_same_pins_and_measurement_as_the_closure(self):
+        # Codex A, P2 (#217/7366255535), end to end through decidir --prova-fonte with the real binding of the candidate: the
+        # same unit, version, source and PINS, only the measurement differs. The proof of the other measurement would raise
+        # zlib to COMPLETE; it is refused, and the proof of this very measurement composes.
+        from unittest.mock import patch
+        _, out = self.cut(self.candidate)
+        flags = ["--repo", str(self.candidate["repo"]), "--version", self.VERSION, "--medicao", str(self.candidate["medicao"])]
+        other, _ = self.make(self.base / "other", "nodejs22", self.VERSION, {**self.inventory, "zlib": "1.3.2"})
+        tool = closure.source_proof()
+        a, b = (tool.candidate_inventory("nodejs22", given)[2] for given in (self.candidate, other))
+        self.assertEqual(a["pins_sha256"], b["pins_sha256"])
+        self.assertNotEqual(a["medicao_sha256"], b["medicao_sha256"])
+        package = closure.decidir(closure.Sources(out))["cvelist"]
+        package = {"tag": package["tag"], "sha256": package["sha256"], "commit": package["ref_object"], "usable": True}
+        zlib = [("CVE-2026-90001", "NOT_AFFECTED", "FIXED")]
+        for case, binding, code, line in (("the proof of another measurement", b, 1, r"\ARESULT FAIL sources: nodejs22: the source proof was cut for another PINS or measurement"),
+                                          ("the proof of the approved release", None, 1, r"\ARESULT FAIL sources: nodejs22: the source proof was cut for another"),
+                                          ("the proof of this measurement", a, 0, r'"source_proof":')):
+            with self.subTest(case=case):
+                given = proof_of(zlib=zlib, version=self.VERSION, source=self.made["source"], package=package, candidate=binding)
+                buffer = io.StringIO()
+                with patch.object(closure, "source_proof", lambda: tool), patch.object(tool, "Sources", lambda root: root), \
+                        patch.object(tool, "decidir", lambda src, given=given: given), \
+                        patch.object(tool, "unit_release", lambda unit, candidate=None: (self.VERSION, self.made["source"], {})), \
+                        redirect_stdout(buffer):
+                    rc = closure.main(["decidir", str(out), "--prova-fonte", str(self.base / "c3"), "--json", *flags])
+                self.assertEqual(rc, code, buffer.getvalue())
+                self.assertRegex(buffer.getvalue(), line)
+        # the cut of a candidate never decides without the candidate named
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(closure.main(["decidir", str(out)]), 1)
+        self.assertIn("the closure is the cut of a candidate: name it", buffer.getvalue())
 
 
 if __name__ == "__main__":

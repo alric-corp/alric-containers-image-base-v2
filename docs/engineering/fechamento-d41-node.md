@@ -234,14 +234,18 @@ Para uma candidata, `capturar`, `recortar`, `verificar` e `decidir` recebem os t
 | `--medicao M` | a medição do `node_gate.py medir` |
 
 **O inventário é o medido.**
-- A medição precisa ser da unidade e da versão, com `pins_sha256` igual ao do `PINS` de `REPO/v<V>` e com os `node_sha256` e `tarball_sha256` de cada arquitetura iguais aos desse `PINS`.
+- A medição precisa ser da unidade e da versão, com `pins_sha256` igual ao do `PINS` de `REPO/v<V>`.
+- Cada arquitetura é ligada ao tarball oficial da versão, `node-v<V>-linux-<x64|arm64>.tar.xz`. O nome nunca vem da medição. O `PINS` precisa listá-lo, e o sujeito tem de trazer esse nome, o `tarball_sha256` desse `PINS` e o `node_sha256` do executável da arquitetura. Faltar um campo, ou trazer o par da outra arquitetura, é recusa (Codex A, #217/7366255535).
+- O `medicao_sha256` é dos bytes lidos. A medição é lida de novo depois de interpretada e, se mudou, é recusada. Nunca é lida por link.
 - O assessment da candidata nunca é lido.
 - O código e as chaves vêm do checkout (`TRUST_ROOT`).
 
 **Uma candidata se avalia sozinha.** A captura tem só a unidade dela.
 - O `INDEX.json` do recorte e a proposta trazem `candidate`, com o `pins_sha256` e o `medicao_sha256`. No modo padrão, nenhum dos dois ganha chave.
 - O `decidir` com os parâmetros recusa um recorte que não seja o dessa candidata: da release aprovada, de outra medição ou de outro `PINS`.
+- Um recorte de candidata não decide sem a candidata nomeada.
 - A composição (`--prova-fonte`) liga a prova à release e à fonte da candidata: o `SHASUMS256.txt` de `REPO/v<V>`, com a assinatura verificada pelas chaves do checkout. Ver `prova-fonte-d41-node.md` §6.
+- A proposta da (c3) também traz o `candidate` do seu recorte, e a composição exige que ele seja igual ao da (c1). Com a mesma unidade, versão, fonte, `PINS` e pacote, uma prova cortada sobre outra medição é recusada. Uma prova da release aprovada também é recusada para uma candidata, e vice-versa (Codex A, #217/7366255535).
 
 ```sh
 python3 -I -B pipeline/scripts/d41_closure.py capturar /caminho/captura --units U --repo REPO --version V --medicao M
