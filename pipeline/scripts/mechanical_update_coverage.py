@@ -123,7 +123,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
     ``trusted_dir`` holds the code and the keys (protected checkout at ``base_sha``); ``repo_dir`` is the candidate tree pinned to the PR head, which
     is DATA: nothing in it runs. The release of the signed upstream is acquired by this very job (``adquirir``) and assembled (``montar``); the PR's
     ``v<version>`` must be reproduced from it (``verificar``) and the tarballs the measurement reads are the ones of that capture, never the PR's.
-    ``ready`` names the tools that can evaluate a candidate (default: only D46). Every step runs in ``trusted_dir`` with the given clean environment."""
+    ``ready`` names the tools that can evaluate a candidate (default: D46, the closure c1 and the source proof c3; all three are required). Every step runs in ``trusted_dir`` with the given clean environment."""
     if not isinstance(version, str) or not VERSION.fullmatch(version) or not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
         raise Hold('RECALC_INPUT_INVALID', 'versão ou commit de confiança fora do contrato')
     missing = [tool for tool in NEEDS_CANDIDATE if tool not in ready]
