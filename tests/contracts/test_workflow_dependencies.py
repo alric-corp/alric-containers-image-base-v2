@@ -492,7 +492,7 @@ class PythonVersionTests(unittest.TestCase):
     VERSION = '3.15'
     OPERATIONAL = ('approve-policy-dev.yml', 'approve-policy-hom.yml', 'aws-readonly-proof.yml',
                    'build-scan-publish-dev.yml', 'health-collect-dev.yml',
-                   'consumer-smoke-dev.yml', 'cycle-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml', 'cycle-schedule.yml',
+                   'consumer-smoke-dev.yml', 'coverage-capture.yml', 'cycle-dev.yml', 'cycle-facts.yml', 'cycle-observe-dev.yml', 'cycle-schedule.yml',
                    'hom-d57-readback.yml', 'independent-read-dev.yml', 'inspect-dev.yml',
                    'ki08-s3-conformance.yml',
                    'ki10-ecr-conformance.yml', 'ki11-ecr-model-conformance.yml', 'promote-dev.yml',
