@@ -243,7 +243,7 @@ class PermissionTests(unittest.TestCase):
         for text in (TEXT, DOCUMENT.read_text(encoding='utf-8')):
             self.assertNotRegex(text, r'\b[0-9]{12}\b')
             self.assertNotRegex(text, r'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:[0-9]')
-            self.assertNotRegex(text, r'(?i)itau-|records-dev|distroless-v2-records')
+            self.assertNotRegex(text, r'(?i)factory-distroless-pipeline-role|records-dev|distroless-v2-records')
 
     def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
         # The three config variables enter only the configuration step. The option-B pre-fetch step

@@ -46,7 +46,7 @@ V1_PROMOTE_DEV = (
 V1_SIGNING_IDENTITIES = (
     b'{\n  "alric-corp/alric-containers-image-base": {\n    "repository_id": "1360616627",\n'
     b'    "owner_id": "178685987",\n'
-    b'    "previous_names": ["alric-corp/itau-xj7-containers-image-base"]\n  }\n}\n'
+    b'    "previous_names": ["alric-corp/legacy-containers-image-base"]\n  }\n}\n'
 )
 V1_PROMOTION_QUARANTINE = (
     b'{\n  "_comment": "M15: digests retirados de \'stable\' por recover-stable.yml. Sem uma entrada '
@@ -64,7 +64,7 @@ V1_SHA256 = {
     'policies/pipeline/promote-dev.json':
         (V1_PROMOTE_DEV, '116901c35757805312839215d474a9c78d424d03b4fb15aa803d41fb7f1238a7'),
     'policies/release/signing-identities.json':
-        (V1_SIGNING_IDENTITIES, '5508743312b4eab994edf595bde3481d7596ccf5109cd73795874d5a28fe2f91'),
+        (V1_SIGNING_IDENTITIES, 'b3557706dd19cbb11f262fe2fd05b0cb821bcbe98d287ea6831e5bb5c9ab3c7c'),
     'policies/release/promotion-quarantine.json':
         (V1_PROMOTION_QUARANTINE, 'a9f6c2579b6d1e4e9b5e2bf2e9d4f1c9bee186f36c459b7262b4493b99c63a1e'),
 }

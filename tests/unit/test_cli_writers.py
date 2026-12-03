@@ -30,7 +30,7 @@ REF = ReleaseRef(PRODUCER, RID)
 GO_DIGEST = 'sha256:' + 'f' * 64
 DEV_DIGEST = 'sha256:' + 'b' * 64
 STAMP = '071126-0300'
-CALLER = 'arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r1-a1'
+CALLER = 'arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/github-r1-a1'
 STARTED = datetime(2026, 11, 7, 7, 0, 0, tzinfo=timezone.utc)
 FINISHED = datetime(2026, 11, 7, 7, 0, 1, tzinfo=timezone.utc)
 
