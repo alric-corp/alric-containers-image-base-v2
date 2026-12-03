@@ -2036,7 +2036,8 @@ def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1, e
                 run, attempt, f'.github/workflows/{workflow}', sha, 'develop', event, title, 'completed', conclusion)
             or None in times or times != sorted(times)):
         raise Hold('HOLD_PROOF_RUN', 'the workflow attempt does not have the required identity or completion')
-    return dict(facts, repository_id=repository_id, started=times[1], ended=times[2])
+    owner_id = adapter._object(adapter._object(body['repository']).get('owner')).get('id')
+    return dict(facts, repository_id=repository_id, owner_id=owner_id, started=times[1], ended=times[2])
 
 
 def _hold_artifact(reader, run, name, member, pin=None):
@@ -2067,13 +2068,13 @@ def _hold_zip(reader, fetcher, artifact):
     return data
 
 
-def _hold_member(reader, fetcher, artifact, *, approval=False, collection=False):
+def _hold_members(reader, fetcher, artifact, members, *, approval=False, collection=False):
     data = _hold_zip(reader, fetcher, artifact)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
             names = [entry.filename for entry in entries]
-            if (len(set(names)) != len(names) or artifact['member'] not in names or
+            if (len(set(names)) != len(names) or not set(members) <= set(names) or
                     any('/' in entry.filename or entry.is_dir() or entry.external_attr >> 28 not in (0, 8)
                         or entry.file_size > MAX_EVIDENCE_BYTES for entry in entries)):
                 raise ValueError('unexpected members')
@@ -2081,15 +2082,21 @@ def _hold_member(reader, fetcher, artifact, *, approval=False, collection=False)
                 if 'p1-ready.exit' not in names or archive.read('p1-ready.exit') != b'1\n' \
                         or any(name.startswith('p2-approve.') for name in names):
                     raise ValueError('the archive does not prove a first-invocation refusal only')
-            elif not collection and names != [artifact['member']]:
+            elif not collection and names != list(members):
                 raise ValueError('unexpected members')
-            content = archive.read(artifact['member'])
-        document = _sibling('route_select').strict_json(content)
-        if not isinstance(document, dict):
-            raise ValueError('the member is not an object')
+            content = {member: archive.read(member) for member in members}
+        documents = {member: _sibling('route_select').strict_json(raw) for member, raw in content.items()}
+        if not all(isinstance(document, dict) for document in documents.values()):
+            raise ValueError('a member is not an object')
     except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        raise Hold('HOLD_PROOF_MEMBER', f'the ZIP lacks a readable {artifact["member"]}') from error
-    return document, dict(artifact, member_sha256=hashlib.sha256(content).hexdigest())
+        raise Hold('HOLD_PROOF_MEMBER', f'the ZIP lacks readable evidence: {", ".join(members)}') from error
+    return documents, {member: hashlib.sha256(raw).hexdigest() for member, raw in content.items()}
+
+
+def _hold_member(reader, fetcher, artifact, *, approval=False):
+    member = artifact['member']
+    documents, hashes = _hold_members(reader, fetcher, artifact, (member,), approval=approval)
+    return documents[member], dict(artifact, member_sha256=hashes[member])
 
 
 def _registry_check(gates, names, result):
@@ -2474,8 +2481,56 @@ def _moved_effects(reader, fetcher, child):
     return {'publish': publish, 'sign': signing, 'unregistered_digests': digests}
 
 
+def _guarded_health_read(report, required):
+    guard = adapter._object(report.get('guard'))
+    allowed = _sibling('health_collect_guard').READ_OPERATIONS
+    seen = guard.get('seen')
+    return (guard.get('refused') == [] and guard.get('allowed') == {service: sorted(ops) for service, ops in allowed.items()}
+            and isinstance(seen, list) and all(isinstance(operation, str) for operation in seen)
+            and required <= set(seen) <= {f'{service} {op}' for service, operations in allowed.items() for op in operations})
+
+
+def _moved_release_inventory(plan, receipt, catalog, run, operation):
+    """The read-only plan lists every release of every accepted producer, even a refused one."""
+    read = adapter._object(receipt.get('plan'))
+    preflight = adapter._object(plan.get('preflight'))
+    provenance = adapter._object(plan.get('provenance'))
+    result = adapter._object(plan.get('plan'))
+    if (read.get('read') != 'CONCLUDED' or not _full(adapter.SHA256, read.get('report_sha256'))
+            or read['report_sha256'] != catalog.get('plan_report_sha256')
+            or not _guarded_health_read(receipt, {'sts AssumeRoleWithWebIdentity', 's3 ListObjectVersions', 's3 GetObject'})
+            or (plan.get('record'), plan.get('schema_version'), plan.get('command'), plan.get('environment'),
+                plan.get('op_id'), plan.get('window'), preflight.get('result'), plan.get('error')) != (
+                'operation-report', 2, 'plan', 'DEV', operation, MOVED_HOLD_READBACK_WINDOW, 'MATCH', None)
+            or not _full(adapter.SHA256, provenance.get('config_sha256'))
+            or adapter._object(provenance.get('executor')).get('revision') != run['head_sha']
+            or result.get('status') not in ('NOTHING_TO_DO', 'BLOCKED', 'EXECUTABLE', 'AMBIGUOUS')
+            or (result.get('environment'), result.get('op_id')) != ('DEV', operation) or result.get('resume') is not False
+            or 'requested' not in result or result['requested'] is not None or not isinstance(result.get('decisions'), list)):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded plan did not complete the protected release inventory')
+    identities = set()
+    for decision in result['decisions']:
+        ref = adapter._object(adapter._object(decision).get('release'))
+        producer = adapter._object(ref.get('producer'))
+        name, repo, owner, release = producer.get('repository'), producer.get('repository_id'), producer.get('owner_id'), ref.get('release_id')
+        identity = (name, repo, owner, release)
+        if (not isinstance(name, str) or not _whole(repo) or not _whole(owner)
+                or not _full(r'r[1-9][0-9]*-a[1-9][0-9]*', release) or identity in identities):
+            raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded plan has an ambiguous release identity')
+        identities.add(identity)
+    producer = (REPOSITORY, run['repository_id'], run['owner_id'])
+    releases = {release for name, repo, owner, release in identities if (name, repo, owner) == producer}
+    approval = catalog.get('approval')
+    if MOVED_HOLD_RELEASE in releases or adapter._object(approval).get('release') == MOVED_HOLD_RELEASE:
+        raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'the destination already references the held release')
+    if (MOVED_HOLD_STABLE_RELEASE not in releases or 'approval' not in catalog or
+            (approval is not None and adapter._object(approval).get('read') != 'CONCLUDED')):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the plan omits the expected producer and previous registered release')
+    return {'producer_releases_read': len(releases), 'held_release_registered': False}
+
+
 def _moved_stable(reader, fetcher, child, head, now):
-    """Read the admitted health catalog observation made after the incident."""
+    """Read the admitted health plan and catalog observation made after the incident."""
     workflow = 'health-collect-dev.yml'
     title = f'health collection DEV window {MOVED_HOLD_READBACK_WINDOW}'
     path = f'/repos/{REPOSITORY}/actions/workflows/{workflow}/runs'
@@ -2491,26 +2546,31 @@ def _moved_stable(reader, fetcher, child, head, now):
     if not child['ended'] < run['started'] <= run['ended'] <= now:
         raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health read is outside the required time range')
     steps = _hold_job(reader, run, 'Health collection DEV', 'success')
-    if _step_conclusions(steps, 'Read 3 of 3 - the catalog through the ports (under the guard)') != ['success']:
-        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health job did not complete the guarded catalog read')
+    if any(_step_conclusions(steps, name) != ['success'] for name in (
+            'Read 1 of 3 - plan (the CLI in-process, under the guard)',
+            'Read 3 of 3 - the catalog through the ports (under the guard)')):
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health job did not complete its guarded plan and catalog reads')
     artifact = _hold_artifact(reader, run, f'factory-v2-dev-health-collect-reports-r{run["id"]}-a1', 'catalog.record.json')
-    report, evidence = _hold_member(reader, fetcher, artifact, collection=True)
-    expected = {'record': 'health-collection-reading', 'schema_version': 1, 'reading': 'catalog', 'environment': 'DEV',
-                'op_id': f'op-promote-r{run["id"]}-a1', 'window': MOVED_HOLD_READBACK_WINDOW, 'failure': None, 'complete': True}
-    if any(key not in report or type(report[key]) is not type(value) or report[key] != value for key, value in expected.items()):
-        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the catalog report does not bind to the completed health attempt')
+    members = ('catalog.record.json', 'plan.record.json', 'plan.json')
+    reports, hashes = _hold_members(reader, fetcher, artifact, members, collection=True)
+    operation = f'op-promote-r{run["id"]}-a1'
+    expected = {'record': 'health-collection-reading', 'schema_version': 1, 'environment': 'DEV',
+                'op_id': operation, 'window': MOVED_HOLD_READBACK_WINDOW, 'failure': None, 'complete': True}
+    for name in ('catalog', 'plan'):
+        report = reports[f'{name}.record.json']
+        if (report.get('reading') != name or
+                any(key not in report or type(report[key]) is not type(value) or report[key] != value
+                    for key, value in expected.items())):
+            raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'a reading does not bind to the completed health attempt')
+    report = reports['catalog.record.json']
     catalog = adapter._object(report.get('catalog'))
-    stable, guard = adapter._object(catalog.get('stable')), adapter._object(report.get('guard'))
-    allowed = _sibling('health_collect_guard').READ_OPERATIONS
-    seen = guard.get('seen')
-    if (catalog.get('writes') != {} or guard.get('refused') != [] or
-            guard.get('allowed') != {service: sorted(operations) for service, operations in allowed.items()} or
-            not isinstance(seen, list) or not all(isinstance(operation, str) for operation in seen) or
-            not {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages'} <= set(seen) or
-            not set(seen) <= {f'{service} {op}' for service, operations in allowed.items() for op in operations} or
+    inventory = _moved_release_inventory(reports['plan.json'], reports['plan.record.json'], catalog, run, operation)
+    stable = adapter._object(catalog.get('stable'))
+    if (catalog.get('writes') != {} or not _guarded_health_read(report, {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages'}) or
             any(stable.get(member) != {'read': 'CONCLUDED', 'digest': digest} for member, digest in MOVED_HOLD_STABLE.items())):
         raise Hold('HOLD_PROOF_STABLE_DIVERGENT', 'the guarded stable reading does not prove the prior digests')
-    return dict(evidence, check='stable', result='PASSED', release=MOVED_HOLD_STABLE_RELEASE, digests=MOVED_HOLD_STABLE)
+    return dict(artifact, member_sha256=hashes[artifact['member']], members=hashes, release_inventory=inventory,
+                check='stable', result='PASSED', release=MOVED_HOLD_STABLE_RELEASE, digests=MOVED_HOLD_STABLE)
 
 
 def _moved_no_other_cycle(service, child):

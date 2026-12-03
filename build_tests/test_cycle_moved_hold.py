@@ -114,13 +114,27 @@ class Evidence:
             'guard': {'allowed': {service: sorted(operations) for service, operations in
                                   runner._sibling('health_collect_guard').READ_OPERATIONS.items()},
                       'seen': ['ecr DescribeImages', 'sts AssumeRoleWithWebIdentity'], 'refused': []},
-            'catalog': {'writes': {}, 'stable': {member: {'read': 'CONCLUDED', 'digest': digest}
-                                                 for member, digest in runner.MOVED_HOLD_STABLE.items()}},
+            'catalog': {'writes': {}, 'plan_report_sha256': 'a' * 64, 'approval': None,
+                        'stable': {member: {'read': 'CONCLUDED', 'digest': digest}
+                                   for member, digest in runner.MOVED_HOLD_STABLE.items()}},
         }
+        self.plan_record = {key: deepcopy(value) for key, value in self.stable.items() if key != 'catalog'}
+        self.plan_record['reading'] = 'plan'
+        self.plan_record['guard']['seen'] += ['s3 GetObject', 's3 ListObjectVersions']
+        self.plan_record['plan'] = {'read': 'CONCLUDED', 'report_sha256': 'a' * 64}
+        self.plan = {'record': 'operation-report', 'schema_version': 2, 'command': 'plan', 'environment': 'DEV',
+                     'op_id': self.stable['op_id'], 'window': self.stable['window'], 'error': None,
+                     'preflight': {'result': 'MATCH'}, 'provenance': {'executor': {'revision': HEAD}, 'config_sha256': 'b' * 64},
+                     'plan': {'status': 'BLOCKED', 'environment': 'DEV', 'op_id': self.stable['op_id'],
+                              'resume': False, 'requested': None, 'decisions': [
+                                  {'release': {'release_id': runner.MOVED_HOLD_STABLE_RELEASE, 'producer': {
+                                      'repository': runner.REPOSITORY, 'repository_id': 1234, 'owner_id': 3456}}},
+                              ]}}
         self.runs[READBACK] = self.run(READBACK, 'health-collect-dev.yml',
                                       f'health collection DEV window {runner.MOVED_HOLD_READBACK_WINDOW}',
                                       '16:00:00', '16:06:00', sha=HEAD)
         self.jobs[READBACK] = [job(self.runs[READBACK], 'Health collection DEV', [
+            {'name': 'Read 1 of 3 - plan (the CLI in-process, under the guard)', 'conclusion': 'success'},
             {'name': 'Read 3 of 3 - the catalog through the ports (under the guard)', 'conclusion': 'success'},
         ])]
         self.seal_stable()
@@ -129,7 +143,8 @@ class Evidence:
     def run(run_id, workflow, title, began, ended, *, sha=SOURCE, conclusion='success', event='workflow_dispatch'):
         return {'id': run_id, 'run_attempt': 1, 'path': f'.github/workflows/{workflow}', 'event': event, 'head_sha': sha,
                 'display_title': title, 'head_branch': 'develop', 'status': 'completed', 'conclusion': conclusion,
-                'repository': {'full_name': runner.REPOSITORY, 'id': 1234}, 'head_repository': {'id': 1234},
+                'repository': {'full_name': runner.REPOSITORY, 'id': 1234, 'owner': {'id': 3456}},
+                'head_repository': {'id': 1234},
                 'created_at': stamp(began), 'run_started_at': stamp(began), 'updated_at': stamp(ended),
                 'triggering_actor': {'login': 'github-actions[bot]'}}
 
@@ -164,7 +179,8 @@ class Evidence:
 
     def seal_stable(self):
         self.seal('readback', READBACK, f'factory-v2-dev-health-collect-reports-r{READBACK}-a1',
-                  {'catalog.record.json': self.stable, 'collection.json': {'complete': True}})
+                  {'catalog.record.json': self.stable, 'collection.json': {'complete': True},
+                   'plan.record.json': self.plan_record, 'plan.json': self.plan})
 
     def get(self, path, query):
         self.reads.append((path, query))
@@ -222,6 +238,8 @@ class MovedHoldTests(unittest.TestCase):
                          (runner.MOVED_HOLD_KEY, WINDOW, 1, 3))
         self.assertEqual(closed['effects']['unregistered_digests'], runner.MOVED_HOLD_DIGESTS)
         self.assertEqual(closed['readback']['digests'], runner.MOVED_HOLD_STABLE)
+        self.assertEqual(closed['readback']['release_inventory'], {
+            'producer_releases_read': 1, 'held_release_registered': False})
         self.assertTrue(all(item['matching_dispatches'] == 0 for item in closed['downstream']['workflows'].values()))
         self.assertEqual(counted.made, len(self.evidence.reads) + 2 * len(self.evidence.downloads))
         self.assertEqual((records, zips), (self.evidence.runs, self.evidence.zips))
@@ -305,6 +323,29 @@ class MovedHoldTests(unittest.TestCase):
         self.evidence.stable['catalog']['stable'].pop(UNIT + '-dev')
         self.evidence.seal_stable()
         self.assert_open('HOLD_PROOF_STABLE_DIVERGENT')
+
+    def test_readback_never_closes_a_release_the_plan_or_catalog_references(self):
+        decisions = self.evidence.plan['plan']['decisions']
+        entry = deepcopy(decisions[0])
+        entry['release']['release_id'] = runner.MOVED_HOLD_RELEASE
+        decisions.append(entry)
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_PRESENT')
+        decisions.pop()
+        self.evidence.stable['catalog']['approval'] = {'read': 'CONCLUDED', 'release': runner.MOVED_HOLD_RELEASE}
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_PRESENT')
+
+    def test_unlinked_plan_or_wrong_producer_keeps_the_hold(self):
+        read = self.evidence.plan_record['plan']
+        read['report_sha256'] = 'b' * 64
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+        read['report_sha256'] = 'a' * 64
+        release = self.evidence.plan['plan']['decisions'][0]['release']
+        release['producer']['repository_id'] += 1
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
 
     def test_wrong_dispatch_receipt_origin_and_zip_hash(self):
         identifier = self.evidence.pins['receipt'][0]
