@@ -1574,6 +1574,26 @@ class PlanVerifierTests(unittest.TestCase):
                 failed = failed_checks(VERIFIER.verify('hom', plan))
                 self.assertIn(f'ecr_repository {address}', failed)
 
+    def test_hom_ecr_accepts_empty_kms_key_only_on_unchanged_aes256_readback(self):
+        address = 'module.image_base_repository["go1-25"].aws_ecr_repository.this'
+        check = f'ecr_repository {address}'
+        observed = [{'encryption_type': 'AES256', 'kms_key': ''}]
+
+        plan = synthetic_plan('hom', tuple(contract_addresses('hom')))
+        change = change_of(plan, address)['change']
+        change['before'] = {**change['after'], 'encryption_configuration': observed}
+        change['after']['encryption_configuration'] = observed
+        self.assertPasses('hom', plan)
+
+        for unexpected in (None, 'arn:aws:kms:sa-east-1:248908662184:key/example'):
+            with self.subTest(before_key=unexpected):
+                change['before']['encryption_configuration'] = [{'encryption_type': 'AES256', 'kms_key': unexpected}]
+                self.assertIn(check, failed_checks(VERIFIER.verify('hom', plan)))
+
+        creation = synthetic_plan('hom')
+        change_of(creation, address)['change']['after']['encryption_configuration'] = observed
+        self.assertIn(check, failed_checks(VERIFIER.verify('hom', creation)))
+
     def test_ecr_lifecycle_policy_state_move_is_the_only_admitted_address_move(self):
         address = 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'
         old_address = address.removesuffix('[0]')

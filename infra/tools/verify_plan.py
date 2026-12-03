@@ -340,7 +340,7 @@ def _json_equal(left, right):
     return type(left) is type(right) and left == right
 
 
-def _ecr_repository_check(changes, address, *, initial_hom=False):
+def _ecr_repository_check(changes, address, *, hom=False, initial_hom=False):
     """Require the ECR security settings approved for the foundation."""
     matches = [change for change in changes if change.get('address') == address]
     if len(matches) != 1:
@@ -357,6 +357,13 @@ def _ecr_repository_check(changes, address, *, initial_hom=False):
         'image_scanning_configuration': [{'scan_on_push': True}],
         'force_delete': False,
     }
+    # The AWS provider reads an absent KMS key on an existing AES256 repository as an empty string.
+    read_back = [{'encryption_type': 'AES256', 'kms_key': ''}]
+    before = change.get('before')
+    if (hom and change.get('actions') == ['no-op'] and isinstance(before, dict)
+            and _json_equal(before.get('encryption_configuration'), read_back)
+            and _json_equal(after.get('encryption_configuration'), read_back)):
+        expected['encryption_configuration'] = read_back
     problems = []
     for attribute, value in expected.items():
         # In an authenticated first HOM plan the pinned AWS provider computes this
@@ -584,7 +591,7 @@ def _verify(root, plan, plan_json, previous_outputs=None):
     for address in addresses:
         if ECR_REPOSITORY.fullmatch(address):
             report.run(f'ecr_repository {address}', lambda address=address:
-                       _ecr_repository_check(changes, address,
+                       _ecr_repository_check(changes, address, hom=root == 'hom',
                                              initial_hom=root == 'hom' and previous_outputs is not None))
     if root in ('bootstrap', 'bootstrap-hom', 'dev', 'hom'):
         report.run('no_iam_resources', lambda: _no_iam_check(changes))
