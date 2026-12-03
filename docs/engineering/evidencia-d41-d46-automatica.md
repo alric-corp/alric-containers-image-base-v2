@@ -148,6 +148,18 @@ A regra é a da #219, "aprovação por política":
 
 O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
+  - **Sem a API REST do GitHub e sem token** (#217/7371342752). Um identificador sem CVE (um GHSA) é procurado primeiro no OSV. Quando o OSV não o tem, o que acontece com os avisos *unreviewed* (espelhos de uma CVE), ele é lido do `github/advisory-database` como arquivo, em `raw.githubusercontent.com`.
+    - Todos os arquivos vêm do mesmo commit: o que o feed Atom público do repositório (`github.com/github/advisory-database/commits/main.atom`) dá como cabeça.
+    - As CVEs da mesma entrada de `secfixes` só localizam o arquivo: o mês de publicação de cada uma (e o seguinte), em `unreviewed` e em `github-reviewed`.
+    - Quem decide a CVE é o `aliases` do próprio registro, cujo `id` tem de ser o do identificador.
+    - Nenhum GET vai a `api.github.com`, e o `gh api` autenticado saiu.
+    - No ensaio de controle da 22.23.5, a captura antiga fazia 135 GETs REST anônimos, contra o limite de 60 por hora.
+  - **Captura incompleta é explícita.** O `coleta.json` registra:
+    - o estado de cada identificador sem CVE (`resolved`, `not_found`, `not_located`, `transport_failure` ou `ambiguous`), com os resultados de cada leitura;
+    - o commit do `advisory-database`;
+    - `complete`.
+  - Se uma correção fica sem CVE, a captura é salva assim mesmo e termina em `RESULT FAIL incomplete`, com saída 1. Uma recusa 403 ou 429 nunca dá `RESULT PASS`.
+  - O `recortar`, e o `verificar --originais`, recusam uma captura que se declara incompleta. Uma captura anterior a esta regra, sem o campo, continua valendo.
 - **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
 - **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
 - **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte.

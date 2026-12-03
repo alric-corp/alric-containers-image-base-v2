@@ -1363,6 +1363,202 @@ class OriginalsDerivationTests(unittest.TestCase):
             self.assertEqual(doc["differences"], ["wolfi/secdb-closure.json: not the cut of the preserved original"])
 
 
+class FakeNetwork:
+    """The public sources of a capture, served from the evidence's own sources (SOURCES), with no host reached. A
+    GitHub advisory is served only as a file of the advisory-database, in OSV form, at the commit of the Atom feed and
+    under the month of its CVE's publication: the REST API of GitHub answers nothing here."""
+
+    COMMIT = "5" * 40
+    INSTANT = "2026-11-30T00:00:00.000000Z"
+
+    def __init__(self, refuse=(), omit=(), month_after=(), aliases=None, reviewed=(), wrong_id=()):
+        src = d46.Sources(SOURCES)
+        self.calls: list[str] = []
+        self.refuse = set(refuse)
+        self.bodies: dict[str, bytes] = {d46.ADVISORY_DATABASE_HEAD: (
+            f"<feed><entry><id>tag:github.com,2008:Grit::Commit/{self.COMMIT}</id></entry></feed>").encode()}
+        secdb = src.json("wolfi/secdb-closure.json")
+        self.bodies["https://packages.wolfi.dev/os/security.json"] = json.dumps(
+            {"packages": [{"pkg": {"name": k, "secfixes": v}} for k, v in secdb.items()]}).encode()
+        for arch in ("x86_64", "aarch64"):
+            self.bodies[f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz"] = b"mocked"
+        self.ghsa: dict[str, str] = {}
+        for rel, origin in src.origins["files"].items():
+            if rel.startswith(("cna/", "osv/", f"{V}/", "zlib/")) or rel == "nodejs/security-wg-core.json":
+                self.bodies[origin["url"]] = src.bytes(rel)
+            elif rel.startswith("ghsa/"):
+                doc = src.json(rel)
+                (cve,) = d46.alias_cves(doc)
+                ghsa = doc["ghsa_id"]
+                self.ghsa[ghsa] = cve
+                if ghsa in omit:
+                    continue
+                months = d46._publication_months(src.json(f"cna/{cve}.json"))
+                month = months[1] if ghsa in month_after else months[0]
+                url = d46.ADVISORY_DATABASE_FILE.format(commit=self.COMMIT, folder="github-reviewed" if ghsa in reviewed else "unreviewed",
+                                                        year=month[:4], month=month[5:], ident=ghsa)
+                named = (aliases or {}).get(ghsa, [cve])
+                own = "GHSA-zzzz-zzzz-zzzz" if ghsa in wrong_id else ghsa  # a file at the path that is another advisory
+                self.bodies[url] = json.dumps({"schema_version": "1.4.0", "id": own, "aliases": named}).encode()
+
+    def fetch(self):
+        network = self
+
+        class Collector:
+            def __init__(self, out):
+                self.out, self.records = Path(out), []
+                (self.out / "files").mkdir(parents=True, exist_ok=True)
+
+            def get(self, label, kind, url):
+                network.calls.append(url)
+                record = {"label": label, "kind": kind, "url": url, "final_url": url, "redirects": [],
+                          "started_at": network.INSTANT, "finished_at": network.INSTANT}
+                body = None if url in network.refuse else network.bodies.get(url)
+                if body is None and url.startswith("https://cveawg.mitre.org/api/cve/") and url not in network.refuse:
+                    # a CVE that is only an alias inside another record: the capture reads it, the cut keeps no copy
+                    body = json.dumps({"cveMetadata": {"cveId": url.rsplit("/", 1)[1], "datePublished": "2020-01-01T00:00:00Z"}}).encode()
+                if url in network.refuse:
+                    record.update(outcome="http_403", status=403, error="HTTP Error 403: rate limit exceeded")
+                elif body is None:
+                    record.update(outcome="http_404", status=404, error="HTTP Error 404: Not Found")
+                else:
+                    (self.out / "files" / label).write_bytes(body)
+                    record.update(outcome="ok", status=200, sha256=hashlib.sha256(body).hexdigest(), file=f"files/{label}")
+                self.records.append(record)
+                return record, body
+
+            def save(self, extra=None):
+                doc = {"schema": 1, "records": self.records, **(extra or {})}
+                (self.out / "coleta.json").write_text(json.dumps(doc))
+                return doc
+
+        import types
+        return types.SimpleNamespace(ALLOWED_HOSTS=frozenset(), Collector=Collector)
+
+
+class CaptureWithoutTheRestApiTests(unittest.TestCase):
+    """#217/7371342752: the capture resolves GHSA -> CVE without the REST API of GitHub (anonymous: 60 calls an hour)
+    and without a token, from the advisory-database at one pinned commit; an incomplete capture is saved with the state
+    of each identifier and ends in RESULT FAIL incomplete, never in RESULT PASS with refusals."""
+
+    selection = CaptureTests.selection
+
+    @staticmethod
+    def network_only(network: FakeNetwork):
+        """Only the collector is the fake one: every other module of the checkout stays the real one."""
+        real, fake = d46._trusted_module, network.fetch()
+        return mock.patch.object(d46, "_trusted_module", side_effect=lambda name: fake if name == "tools.wolfi_monitor.fetch" else real(name))
+
+    def capture(self, network: FakeNetwork, into: Path) -> None:
+        with self.network_only(network):
+            d46.capturar(ROOT, into, UNIT, "24.22.3")
+
+    def test_the_advisories_come_from_the_advisory_database_at_one_commit_and_the_decisions_stay(self) -> None:
+        network = FakeNetwork()
+        self.assertGreater(len(network.ghsa), 10)
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = Path(name) / "capture", Path(name) / "sources"
+            self.capture(network, capture)
+            hosts = {re.match(r"https://([^/]+)/", url).group(1) for url in network.calls}
+            self.assertNotIn("api.github.com", hosts)  # never the REST API, never a token
+            self.assertEqual(network.calls.count(d46.ADVISORY_DATABASE_HEAD), 1)
+            adb = [url for url in network.calls if url.startswith("https://raw.githubusercontent.com/github/advisory-database/")]
+            self.assertTrue(adb and all(f"/{FakeNetwork.COMMIT}/advisories/" in url for url in adb))
+            doc = json.loads((capture / "coleta.json").read_text())
+            self.assertEqual((doc["complete"], doc["advisory_database_commit"]), (True, FakeNetwork.COMMIT))
+            for ghsa, cve in network.ghsa.items():
+                self.assertEqual((doc["identifiers"][ghsa]["state"], doc["identifiers"][ghsa]["cve"]), ("resolved", cve), ghsa)
+            d46.recortar(capture, ROOT, out, UNIT)
+            cut = d46.Sources(out)
+            self.assertFalse([r for r in cut.origins["files"] if r.startswith("ghsa/")])
+            self.assertEqual(len([r for r in cut.origins["files"] if r.startswith("advisory-database/")]), len(network.ghsa))
+            d46.check_originals(cut, capture, ROOT, UNIT)
+            decided = lambda src: sorted((r["id"], r["decision"]) for r in d46.decide(src, ROOT, UNIT)["rows"])
+            self.assertEqual(decided(cut), decided(d46.Sources(SOURCES)))  # the same CVEs, the same decisions
+
+    def test_a_refused_request_makes_an_incomplete_capture_that_fails_closed(self) -> None:
+        plain = FakeNetwork()
+        ghsa = sorted(plain.ghsa)[0]
+        month = d46._publication_months(d46.Sources(SOURCES).json(f"cna/{plain.ghsa[ghsa]}.json"))[0]
+        refused = d46.ADVISORY_DATABASE_FILE.format(commit=FakeNetwork.COMMIT, folder="unreviewed", year=month[:4],
+                                                    month=month[5:], ident=ghsa)
+        for case, network, state in (("the file refused", FakeNetwork(refuse=[refused]), "transport_failure"),
+                                     ("the head of the Atom feed refused", FakeNetwork(refuse=[d46.ADVISORY_DATABASE_HEAD]), "transport_failure"),
+                                     ("absent at every path", FakeNetwork(omit=[ghsa]), "not_found")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as name, self.selection():
+                capture = Path(name) / "capture"
+                with self.assertRaisesRegex(d46.CaptureIncomplete, "fix identifiers without a CVE record"):
+                    self.capture(network, capture)
+                doc = json.loads((capture / "coleta.json").read_text())  # saved, with its state
+                self.assertIs(doc["complete"], False)
+                self.assertEqual(doc["identifiers"][ghsa]["state"], state)
+                with self.assertRaisesRegex(d46.EvidenceError, "the capture declares itself incomplete"):
+                    d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+                buffer = io.StringIO()
+                with self.network_only(network), redirect_stdout(buffer):
+                    code = d46.main(["capturar", str(ROOT), str(Path(name) / "again"), "--unit", UNIT, "--version", "24.22.3"])
+                self.assertEqual(code, 1)
+                self.assertTrue(buffer.getvalue().startswith("RESULT FAIL incomplete: "), buffer.getvalue())
+                self.assertNotIn("RESULT PASS", buffer.getvalue())
+
+    def test_an_advisory_published_the_month_after_its_cve_is_found(self) -> None:
+        ghsa = sorted(FakeNetwork().ghsa)[0]
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(month_after=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "resolved")
+        self.assertEqual(d46._publication_months({"cveMetadata": {"datePublished": "2025-12-31T23:59:00Z"}}), ["2025-12", "2026-01"])
+        self.assertEqual(d46._publication_months({"cveMetadata": {"datePublished": "2025-13-01T00:00:00Z"}}), [])
+        self.assertEqual(d46._publication_months(None), [])
+
+    def test_the_record_decides_the_cve_the_secfix_entry_only_locates_it(self) -> None:
+        plain = FakeNetwork()
+        ghsa = sorted(plain.ghsa)[0]
+        recorded = sorted(r[len("cna/"):-len(".json")] for r in d46.Sources(SOURCES).origins["files"] if r.startswith("cna/"))
+        other = next(cve for cve in recorded if cve != plain.ghsa[ghsa])  # a CVE with its own record, not the co-listed one
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(aliases={ghsa: [other]}), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["cve"], other)
+        with tempfile.TemporaryDirectory() as name, self.selection():  # a record that names two CVEs decides nothing
+            with self.assertRaises(d46.CaptureIncomplete):
+                self.capture(FakeNetwork(aliases={ghsa: [plain.ghsa[ghsa], other]}), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "ambiguous")
+
+    def test_a_reviewed_advisory_is_found_and_a_file_of_another_advisory_never_resolves(self) -> None:
+        ghsa = sorted(FakeNetwork().ghsa)[0]
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(reviewed=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "resolved")
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            with self.assertRaises(d46.CaptureIncomplete):
+                self.capture(FakeNetwork(wrong_id=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "not_found")
+
+    def test_the_cut_takes_an_advisory_database_record_only_for_its_own_identifier(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = Path(name) / "capture"
+            self.capture(FakeNetwork(), capture)
+            doc = json.loads((capture / "coleta.json").read_text())
+            record = next(r for r in doc["records"] if r["label"].startswith("adb-") and r["outcome"] == "ok")
+            body = json.dumps({"id": "GHSA-zzzz-zzzz-zzzz", "aliases": ["CVE-2026-27171"]}).encode()
+            (capture / record["file"]).write_bytes(body)  # resealed in coleta.json, as a forger would
+            record["sha256"] = hashlib.sha256(body).hexdigest()
+            (capture / "coleta.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(d46.EvidenceError, "is not the advisory"):
+                d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+
+    def test_no_authenticated_reader_is_left(self) -> None:
+        self.assertFalse(hasattr(d46, "_gh_reader"))
+        self.assertEqual(list(__import__("inspect").signature(d46.capturar).parameters), ["repo", "out", "unit", "version"])
+        source = (ROOT / "pipeline/scripts/d46_non_regression.py").read_text()
+        self.assertNotIn('"gh", "api"', source)
+        self.assertNotIn("https://api.github.com/advisories/", source)
+
+
 class ReleaseDataConfinementTests(unittest.TestCase):
     """REPO_ROOT is a candidate tree read as data (#320 review, P2 of 7293942714): its PINS and assessment.json are
     read confined to it by the trusted resolver, never through a symbolic link at any component, and the release

@@ -167,6 +167,16 @@ CAPTURE_HOSTS = frozenset({"cveawg.mitre.org", "api.osv.dev", "raw.githubusercon
 # Where every source of the evidence comes from (the requested URL; redirects are recorded in ORIGENS.json).
 SOURCE_HOSTS = frozenset({"packages.wolfi.dev", "cveawg.mitre.org", "api.osv.dev", "api.github.com",
                           "raw.githubusercontent.com", "github.com"})
+# GHSA -> CVE without the REST API of GitHub (anonymous: 60 calls an hour, a token never; #217/7371342752). An advisory
+# the OSV does not publish (the unreviewed ones, mirrors of one CVE each) is read from the advisory-database repository
+# as a plain file, all of them at the one commit the public Atom feed of the repository names as its head. The CVEs of
+# the same secfix entry only LOCATE the file (its year and month of publication); the CVE is the record's own alias.
+ADVISORY_DATABASE_HEAD = "https://github.com/github/advisory-database/commits/main.atom"
+ADVISORY_DATABASE_FILE = ("https://raw.githubusercontent.com/github/advisory-database/{commit}/advisories/{folder}/"
+                          "{year}/{month}/{ident}/{ident}.json")
+ADVISORY_DATABASE_FOLDERS = ("unreviewed", "github-reviewed")
+_GHSA_RE = re.compile(r"\AGHSA(-[0-9a-z]{4}){3}\Z")
+_ATOM_COMMIT_RE = re.compile(rb"Grit::Commit/([0-9a-f]{40})<")
 
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _NUM_RE = re.compile(r"\A[0-9]+(\.[0-9]+)*\Z")
@@ -406,16 +416,26 @@ def apk_key(version: str):
     return (tuple(int(n) for n in match.group(1).split(".")), match.group(2), suffixes + ((0, 0),), int(match.group(4)))
 
 
-def _gh_reader(ident: str) -> bytes | None:
-    import shutil
-    import subprocess
-    if shutil.which("gh") is None:
-        return None
-    proc = subprocess.run(["gh", "api", f"/advisories/{ident}"], capture_output=True, timeout=60, check=False)
-    return proc.stdout if proc.returncode == 0 and proc.stdout else None
+class CaptureIncomplete(EvidenceError):
+    """A capture that could not read every record a fix identifier needs: saved with its state, never a PASS."""
 
 
-def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_gh_reader) -> None:
+def _publication_months(record) -> list[str]:
+    """'YYYY-MM' of a CVE 5 record's datePublished and of the month after (an advisory published a day later)."""
+    published = str(((record or {}).get("cveMetadata") or {}).get("datePublished") or "")
+    match = re.match(r"\A([0-9]{4})-(0[1-9]|1[0-2])", published)
+    if not match:
+        return []
+    year, month = int(match.group(1)), int(match.group(2))
+    following = (year + 1, 1) if month == 12 else (year, month + 1)
+    return [f"{year:04d}-{month:02d}", f"{following[0]:04d}-{following[1]:02d}"]
+
+
+def capturar(repo: Path, out: Path, unit: str, version: str | None) -> None:
+    """Capture every source of the evidence with the GET-only collector of #215, without a token and without the REST
+    API of GitHub. The capture is saved in every case, with the state of each non-CVE identifier (``resolved``,
+    ``not_found``, ``not_located``, ``transport_failure``, ``ambiguous``) and ``complete``. When a fix identifier has no
+    CVE, the capture is incomplete: ``CaptureIncomplete``, which the CLI ends in ``RESULT FAIL incomplete``."""
     fetch = _trusted_module("tools.wolfi_monitor.fetch")  # #215: the GET-only collector
 
     policy = unit_policy(unit)
@@ -431,33 +451,83 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_g
                 raise EvidenceError(f"{url}: {record.get('outcome')} {record.get('error', '')}")
             return body
 
+        def read(label: str, kind: str, url: str, outcomes: list[str]) -> dict | None:
+            """One record that may be absent: its outcome is kept, and an unreadable body is no record."""
+            record, body = collector.get(label, kind, url)
+            if body is None:
+                outcomes.append(str(record.get("outcome")))
+                return None
+            try:
+                doc = json.loads(body)
+            except ValueError:
+                outcomes.append("unreadable")
+                return None
+            outcomes.append("ok")
+            return doc if isinstance(doc, dict) else None
+
         raw = {arch: get(f"apkindex-{arch}", "apkindex", f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz")
                for arch in WOLFI_ARCHES}
         _, selected = _wolfi_selection(raw, policy["closure"])
         origins = {re.search(r"^o:(.*)$", b, re.M).group(1) for blocks in selected.values() for b in blocks}
         secdb = json.loads(get("secdb", "secdb", "https://packages.wolfi.dev/os/security.json"))
-        identifiers = {i for p in secdb["packages"] if p["pkg"]["name"] in origins
-                       for ids in (p["pkg"].get("secfixes") or {}).values() for i in ids}
+        entries = [ids for p in secdb["packages"] if p["pkg"]["name"] in origins
+                   for ids in (p["pkg"].get("secfixes") or {}).values()]
+        fixes = {i for p in secdb["packages"] if p["pkg"]["name"] in origins
+                 for v, ids in (p["pkg"].get("secfixes") or {}).items() if v != "0" for i in ids}
+        identifiers = {i for ids in entries for i in ids}
         cves = {i for i in identifiers if _CVE_RE.fullmatch(i)}
+        listed: dict[str, set[str]] = {}  # a non-CVE identifier -> the CVEs of its secfix entries (they only locate)
+        for ids in entries:
+            for ident in ids:
+                if not _CVE_RE.fullmatch(ident):
+                    listed.setdefault(ident, set()).update(i for i in ids if _CVE_RE.fullmatch(i))
+        cna = {cve: json.loads(get(f"cve-{cve.lower()}", "cna", f"https://cveawg.mitre.org/api/cve/{cve}"))
+               for cve in sorted(cves)}
+        head: str | None = None
+        head_outcome = None
+        found: dict[str, list[dict]] = {}
+        attempts: dict[str, dict] = {}
         for ident in sorted(identifiers - cves):
-            # A missing record is kept in coleta.json; the cut resolves it through another record's aliases or fails.
-            _, body = collector.get(f"osv-{ident.lower()}", "osv", f"https://api.osv.dev/v1/vulns/{ident}")
-            if body is None and ident.startswith("GHSA-"):
-                _, body = collector.get(f"ghsa-{ident.lower()}", "ghsa", f"https://api.github.com/advisories/{ident}")
-            if body is None and ident.startswith("GHSA-") and gh_reader is not None:
-                # Unauthenticated reads of api.github.com are rate-limited: an authenticated, read-only copy
-                # (gh api) is registered as a declared copy, never as observed by the collector.
-                body = gh_reader(ident)
-                if body is not None:
-                    copy = Path(out) / f".gh-{ident}.json"
-                    copy.write_bytes(body)
-                    collector.add_declared(f"ghsa-gh-{ident.lower()}", "ghsa", str(copy),
-                                           f"https://api.github.com/advisories/{ident}", fetch.iso(fetch.utc_now()),
-                                           sha256(body), {"reader": "gh api (authenticated, read-only)"})
-                    copy.unlink()
-            if body is not None:
-                cves |= alias_cves(json.loads(body))
-        for cve in sorted(cves):
+            outcomes: list[str] = []
+            records = [doc for doc in [read(f"osv-{ident.lower()}", "osv", f"https://api.osv.dev/v1/vulns/{ident}", outcomes)]
+                       if doc is not None]
+            months: list[str] = []
+            if not any(alias_cves(doc) for doc in records) and _GHSA_RE.fullmatch(ident):
+                if head is None:
+                    head_record, head_body = collector.get("advisory-database-head", "advisory-database-head",
+                                                           ADVISORY_DATABASE_HEAD)
+                    match = _ATOM_COMMIT_RE.search(head_body or b"")
+                    head = match.group(1).decode() if match else ""
+                    head_outcome = "ok" if match else str(head_record.get("outcome")) if head_body is None else "unreadable"
+                months = sorted({m for cve in listed.get(ident, ()) for m in _publication_months(cna.get(cve))})
+                if not head:
+                    outcomes.append(f"advisory-database-head: {head_outcome}")
+                for month in months if head else []:
+                    for folder in ADVISORY_DATABASE_FOLDERS:
+                        url = ADVISORY_DATABASE_FILE.format(commit=head, folder=folder, year=month[:4], month=month[5:],
+                                                            ident=ident)
+                        doc = read(f"adb-{ident.lower()}-{folder}-{month.replace('-', '')}", "advisory-database", url,
+                                   outcomes)
+                        if doc is not None and doc.get("id") == ident and alias_cves(doc):
+                            records.append(doc)
+                            break
+                    if any(doc.get("id") == ident for doc in records if alias_cves(doc)):
+                        break
+            found[ident] = records
+            attempts[ident] = {"outcomes": outcomes, "months": months}
+            for doc in records:
+                cves |= alias_cves(doc)
+        resolved = alias_map(doc for docs in found.values() for doc in docs)
+        states = {}
+        for ident in sorted(found):
+            outcomes = attempts[ident]["outcomes"]
+            named = sorted({cve for doc in found.get(ident, []) for cve in alias_cves(doc)})
+            state = ("resolved" if ident in resolved else "ambiguous" if len(named) > 1
+                     else "transport_failure" if any(o not in ("ok", "http_404") for o in outcomes)
+                     else "not_located" if _GHSA_RE.fullmatch(ident) and not attempts[ident]["months"]
+                     else "not_found")
+            states[ident] = {"state": state, "fix": ident in fixes, "cve": resolved.get(ident), "outcomes": outcomes}
+        for cve in sorted(cves - set(cna)):
             get(f"cve-{cve.lower()}", "cna", f"https://cveawg.mitre.org/api/cve/{cve}")
         get("node-security-wg-core", "node-advisories",
             "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json")
@@ -468,9 +538,18 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None, gh_reader=_g
             if how[0] == "patch":
                 commit = how[1].rsplit("/", 1)[1].removesuffix(".patch")
                 get(f"zlib-{commit}", "fix-commit", f"https://github.com/madler/zlib/commit/{commit}.patch")
-        collector.save({"unit": unit, "release": version, "algorithm": ALGORITHM})
+        # Only fixes need a CVE (identifiers under version "0" may stay unresolved), as in the cut.
+        missing = sorted(i for i, s in states.items() if s["fix"] and s["state"] != "resolved")
+        collector.save({"unit": unit, "release": version, "algorithm": ALGORITHM, "complete": not missing,
+                        "advisory_database_commit": head or None, "identifiers": states})
     finally:
         fetch.ALLOWED_HOSTS = previous
+    if missing:
+        counts = {}
+        for ident in missing:
+            counts[states[ident]["state"]] = counts.get(states[ident]["state"], 0) + 1
+        raise CaptureIncomplete(f"{len(missing)} fix identifiers without a CVE record "
+                                f"({', '.join(f'{k} {v}' for k, v in sorted(counts.items()))}): {missing[:10]}")
 
 
 class Capture:
@@ -532,6 +611,10 @@ def derive_cut(capture: "Capture", repo: Path, unit: str) -> dict[str, bytes]:
     version = capture.doc.get("unit") == unit and capture.doc.get("release") or None
     if not version or release_version(repo, unit, version) != version:
         raise EvidenceError("the capture does not name this unit and a release of its PINS")
+    if capture.doc.get("complete", True) is not True:  # its own state, never cut around (a capture before it has none)
+        missing = sorted(i for i, s in (capture.doc.get("identifiers") or {}).items()
+                         if isinstance(s, dict) and s.get("fix") and s.get("state") != "resolved")
+        raise EvidenceError(f"the capture declares itself incomplete: {missing[:10]}")
     files: dict[str, bytes] = {}
     origins: dict[str, dict] = {}
 
@@ -553,13 +636,20 @@ def derive_cut(capture: "Capture", repo: Path, unit: str) -> dict[str, bytes]:
     cves = {i for i in identifiers if _CVE_RE.fullmatch(i)}
     records: dict[str, dict] = {}
     for ident in sorted(identifiers - cves):
-        for folder, label in (("osv", f"osv-{ident.lower()}"), ("ghsa", f"ghsa-{ident.lower()}"),
-                              ("ghsa", f"ghsa-gh-{ident.lower()}")):
-            if label in capture.by_label:
-                body = capture.body(label)
-                put(f"{folder}/{ident}.json", body, label, "full record")
-                records[f"{folder}/{ident}.json"] = json.loads(body)
-                break
+        # Every record the capture holds for the identifier, one per folder: the OSV, a GitHub advisory of an earlier
+        # capture (REST, or a declared copy), and the advisory-database file at the pinned commit (the first found).
+        located = sorted(label for label in capture.by_label if label.startswith(f"adb-{ident.lower()}-"))
+        for folder, labels in (("osv", [f"osv-{ident.lower()}"]), ("ghsa", [f"ghsa-{ident.lower()}", f"ghsa-gh-{ident.lower()}"]),
+                               ("advisory-database", located)):
+            label = next((label for label in labels if label in capture.by_label), None)
+            if label is None:
+                continue
+            body = capture.body(label)
+            record = json.loads(body)
+            if folder == "advisory-database" and (not isinstance(record, dict) or record.get("id") != ident):
+                raise EvidenceError(f"{label} is not the advisory {ident}")
+            put(f"{folder}/{ident}.json", body, label, "full record")
+            records[f"{folder}/{ident}.json"] = record
     resolved = alias_map(records.values())
     # Only fixes need a CVE: identifiers under version "0" (declared not affected) may stay unresolved.
     fix_identifiers = {i for fixes in closure_secdb.values() for v, ids in fixes.items() if v != "0" for i in ids}
@@ -1270,7 +1360,7 @@ def decide(src: Sources, repo: Path, unit: str) -> dict:
     subjects, inventory = release_inputs(repo, unit, version)
     packages = _apkindex_entries(src, policy["closure"])
     secdb = src.json("wolfi/secdb-closure.json")
-    aliases = alias_map(src.json(r) for r in src.origins["files"] if r.startswith(("osv/", "ghsa/")))
+    aliases = alias_map(src.json(r) for r in src.origins["files"] if r.startswith(("osv/", "ghsa/", "advisory-database/")))
     core: dict[str, dict] = {}
     for key, entry in src.json("nodejs/security-wg-core.json").items():
         for cve in entry.get("cve", []):
@@ -1623,7 +1713,11 @@ def main(argv: list[str] | None = None) -> int:
         return _verificar_json(args)
     try:
         if args.mode == "capturar":
-            capturar(args.repo, args.out, args.unit, args.version)
+            try:
+                capturar(args.repo, args.out, args.unit, args.version)
+            except CaptureIncomplete as exc:  # saved with the state of each identifier (coleta.json), never a PASS
+                print(f"RESULT FAIL incomplete: {exc}")
+                return 1
             print(f"RESULT PASS captured into {args.out}")
             return 0
         if args.mode == "recortar":
