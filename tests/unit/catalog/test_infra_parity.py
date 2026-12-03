@@ -1142,6 +1142,8 @@ class EcrLifecycleTests(unittest.TestCase):
 
     def test_hom_historical_lifecycle_has_no_delete_marker_or_unfiltered_rule(self):
         main = hcl_code((INFRA / 'hom' / 'main.tf').read_text(encoding='ascii'))
+        records_bucket = main.split('module "records_bucket" {', 1)[1].split('\n}', 1)[0]
+        self.assertRegex(records_bucket, r'(?m)^\s*lifecycle_profile\s*=\s*"NONE"\s*$')
         declaration = 'resource "aws_s3_bucket_lifecycle_configuration" "mature_historical_records" {'
         self.assertEqual(main.count(declaration), 1)
         block = main.split(declaration, 1)[1].split('\n}', 1)[0]

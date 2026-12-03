@@ -24,14 +24,12 @@ run "initial_foundation_preserves_originals_and_images" {
 
 run "refuse_r3_activation_in_the_foundation" {
   command = plan
-  module {
-    source = "../modules/hom-retention-readiness"
+  override_module {
+    target = module.retention_readiness
+    outputs = {
+      records_lifecycle_profile   = "D59-R3-v1"
+      image_base_lifecycle_policy = null
+    }
   }
-  variables {
-    records_retention_ready     = true
-    image_base_lifecycle_ready  = false
-    records_lifecycle_profile   = "D59-R3-v1"
-    image_base_lifecycle_policy = null
-  }
-  expect_failures = [output.records_lifecycle_profile]
+  expect_failures = [data.aws_caller_identity.current]
 }
