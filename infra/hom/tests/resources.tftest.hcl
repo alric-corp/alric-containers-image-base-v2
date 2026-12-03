@@ -6,14 +6,6 @@ mock_provider "aws" {
   }
 }
 
-override_module {
-  target = module.retention_readiness
-  outputs = {
-    records_retention_ready    = true
-    image_base_lifecycle_ready = true
-  }
-}
-
 run "hom_resources_match_the_catalog" {
   command = plan
 
@@ -50,13 +42,12 @@ run "hom_resources_match_the_catalog" {
   assert {
     condition = (
       alltrue([for repository in values(module.image_base_repository) :
-        repository.settings.lifecycle_policy ==
-        file("${path.module}/policies/ecr-lifecycle-image-base.json")
+        repository.settings.lifecycle_policy == null && repository.settings.lifecycle_repository == null
       ]) &&
       module.conformance_repository.settings.lifecycle_policy ==
       file("${path.module}/policies/ecr-lifecycle-conformance.json")
     )
-    error_message = "Image-base expiry selects only promotion-ledger-retired manifests; conformance stays disposable."
+    error_message = "Every image-base repository must have no lifecycle policy; conformance stays disposable."
   }
 
   assert {
@@ -174,17 +165,4 @@ run "hom_resources_match_the_catalog" {
     )
     error_message = "The HOM outputs expose the complete deterministic #42 foundation interface."
   }
-}
-
-run "hom_refuses_the_dev_account" {
-  command = plan
-
-  override_data {
-    target = data.aws_caller_identity.current
-    values = {
-      account_id = "712107929769"
-    }
-  }
-
-  expect_failures = [data.aws_caller_identity.current]
 }

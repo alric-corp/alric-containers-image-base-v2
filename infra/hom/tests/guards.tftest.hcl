@@ -1,64 +1,70 @@
 mock_provider "aws" {
   mock_data "aws_caller_identity" {
     defaults = {
-      account_id = "248908662184"
-    }
-  }
-}
-
-run "targeted_bucket_plan_cannot_bypass_pending_rd02" {
-  command = plan
-
-  override_module {
-    target = module.retention_readiness
-    outputs = {
-      records_retention_ready    = false
-      image_base_lifecycle_ready = true
-    }
-  }
-
-  plan_options {
-    target = [module.records_bucket.aws_s3_bucket.this]
-  }
-
-  expect_failures = [data.aws_caller_identity.current]
-}
-
-run "targeted_repository_plan_cannot_bypass_pending_rd06" {
-  command = plan
-
-  override_module {
-    target = module.retention_readiness
-    outputs = {
-      records_retention_ready    = true
-      image_base_lifecycle_ready = false
-    }
-  }
-
-  plan_options {
-    target = [module.conformance_repository.aws_ecr_repository.this]
-  }
-
-  expect_failures = [data.aws_caller_identity.current]
-}
-
-run "retention_ready_does_not_allow_the_dev_account" {
-  command = plan
-
-  override_module {
-    target = module.retention_readiness
-    outputs = {
-      records_retention_ready    = true
-      image_base_lifecycle_ready = true
-    }
-  }
-
-  override_data {
-    target = data.aws_caller_identity.current
-    values = {
       account_id = "712107929769"
     }
   }
+}
 
+run "initial_foundation_refuses_the_dev_account" {
+  command         = plan
   expect_failures = [data.aws_caller_identity.current]
+}
+
+# Pass deliberately invalid choices to the same module that supplies the root's
+# resource arguments. The production root has no variables to open either gate.
+run "refuse_open_rd02" {
+  command = plan
+  module {
+    source = "../modules/hom-retention-readiness"
+  }
+  variables {
+    records_retention_ready     = true
+    image_base_lifecycle_ready  = false
+    records_lifecycle_profile   = "NONE"
+    image_base_lifecycle_policy = null
+  }
+  expect_failures = [output.records_lifecycle_profile]
+}
+
+run "refuse_open_rd06" {
+  command = plan
+  module {
+    source = "../modules/hom-retention-readiness"
+  }
+  variables {
+    records_retention_ready     = false
+    image_base_lifecycle_ready  = true
+    records_lifecycle_profile   = "NONE"
+    image_base_lifecycle_policy = null
+  }
+  expect_failures = [output.image_base_lifecycle_policy]
+}
+
+run "refuse_record_expiry_with_closed_gates" {
+  command = plan
+  module {
+    source = "../modules/hom-retention-readiness"
+  }
+  variables {
+    records_retention_ready     = false
+    image_base_lifecycle_ready  = false
+    records_lifecycle_profile   = "DISPOSABLE_1_DAY"
+    image_base_lifecycle_policy = null
+  }
+  expect_failures = [output.records_lifecycle_profile]
+}
+
+run "refuse_image_retirement_with_closed_gates" {
+  command = plan
+  module {
+    source = "../modules/hom-retention-readiness"
+  }
+  variables {
+    records_retention_ready     = false
+    image_base_lifecycle_ready  = false
+    records_lifecycle_profile   = "NONE"
+    image_base_lifecycle_policy = file("policies/ecr-lifecycle-image-base.json")
+  }
+  expect_failures = [output.image_base_lifecycle_policy]
 }
