@@ -1148,6 +1148,15 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertNotIn('expired_object_delete_marker', block)
         self.assertNotRegex(block, r'filter\s*\{\s*\}')
         self.assertIn('module.retention_readiness.records_lifecycle_profile == "D59-R3-v1" ? 1 : 0', block)
+        self.assertRegex(block, r'bucket\s*=\s*module\.records_bucket\.name')
+        self.assertIn('toset(["approvals", "evidence", "receipts"])', block)
+        self.assertIn('"hom-r3-mature-${rule.value}"', block)
+        self.assertRegex(block, r'status\s*=\s*"Enabled"')
+        self.assertRegex(block, r'filter\s*\{\s*and\s*\{\s*prefix\s*=\s*"v2/HOM/\$\{rule\.value\}/"'
+                                r'\s*tags\s*=\s*\{\s*factory-hom-retire\s*=\s*"r3-mature-v1"\s*\}\s*\}\s*\}')
+        self.assertRegex(block, r'\bexpiration\s*\{\s*days\s*=\s*1\s*\}')
+        self.assertRegex(block, r'\bnoncurrent_version_expiration\s*\{\s*noncurrent_days\s*=\s*1\s*\}')
+        self.assertNotRegex(block, r'(?m)^\s*(transition|noncurrent_version_transition|abort_incomplete_multipart_upload)\s*\{')
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))

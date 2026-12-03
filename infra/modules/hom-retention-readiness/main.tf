@@ -36,9 +36,3 @@ output "image_base_lifecycle_policy" {
     error_message = "RD-06 must be closed and no image-base lifecycle may be installed in the initial foundation."
   }
 }
-
-# The deployed profile is part of the reviewed foundation. A change also needs
-# the bucket-policy decision and a ratified inventory for the lifecycle resource.
-output "records_lifecycle_profile" {
-  value = "NONE"
-}
