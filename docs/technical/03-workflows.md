@@ -1,8 +1,8 @@
 # 3. Catálogo dos workflows
 
-Onze dos doze workflows de `.github/workflows/` foram lidos arquivo por arquivo no commit de base
-deste guia. O décimo segundo, `independent-read-dev.yml` (F-4, #125), entrou depois no `develop`:
-esta versão o lista na tabela 3.1, sem seção própria. Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+Todos os 24 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
+`47d1eb63`. Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.22). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
 
@@ -31,14 +31,19 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
 | `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
+| `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke`) | não pelo código (leituras sob guarda; ver 3.17) |
+| `cycle-observe-dev.yml` | `Observe DEV cycle (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
+| `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
+| `self-healing-detection-dev.yml` | `Factory - Detecção diária DEV (manual)` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `actions: read`; ver 3.20) |
+| `hom-d57-readback.yml` | `Factory - Read-back D57 da HOM` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `issues: read`; ver 3.21) |
+| `identity-gate.yml` | `Factory - gate de identidade (base protegida)` | `pull_request_target` em `develop` | nenhum | não | não (`checks: write` só para registrar o check; ver 3.22) |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
-workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
-e para o CI (`Factory - CI (automático)`), sem renomear arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
-contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
-um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e
-`independent-read-dev.yml`. Ao renomear, atualize
-esta tabela e o mapa do README.
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **18 dos 24** workflows (o sufixo
+varia: `(manual)`, `(automático)`, `(avaliacao)` ou nenhum, conforme o gatilho). Os nomes da tabela vêm dos YAMLs da
+`develop` `47d1eb63`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
+inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`,
+`cycle-observe-dev.yml`, `independent-read-dev.yml`, `promote-dev.yml` e `sign-dev.yml`. O renome é mudança de
+workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
 duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz `schedule` (o teste
@@ -76,7 +81,9 @@ duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz 
 de cada um são testados offline em `tests/contracts/`. A execução real no DEV está
 demonstrada para a cadeia de build, assinatura, registro, aprovação e promoção (3.2 a 3.6;
 ver capítulo 8). Para os demais a execução hospedada não é citada aqui por falta de
-evidência no repositório.
+evidência no repositório, com uma exceção: o `hom-d57-readback.yml` tem um run hospedado com PASS (seção 3.21).
+A primeira execução completa do ciclo DEV (`cycle-dev.yml`, seção 3.12) e a prova D54 **ainda não estão
+comprovadas** neste guia.
 
 **Como diagnosticar qualquer falha** (comandos de `gh`; troque `<id>` pelo número do run):
 
@@ -1007,9 +1014,9 @@ matriz de identidades não precisa de classe alguma da role. Grupo de concorrên
 O estado da contagem **não** está no artifact: está no marcador do comentário publicado.
 
 **Saídas do script e diagnóstico.** 0 feito (inclui "nada novo"), 2 entrada ou guarda recusados, 3 leitura dos comentários
-falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. Hoje o produtor
-da detecção não existe no repositório: o resumo do dia sai como `DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de
-leitura.
+falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. O produtor da
+detecção é o `self-healing-detection-dev.yml` (seção 3.20), manual: sem um run dele, o resumo do dia sai como
+`DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de leitura.
 
 ## 3.15 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
 
@@ -1056,8 +1063,7 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O chamador saudável é o `cycle-schedule.yml` (o avaliador que publicou o
-artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflow); a recuperação é o mesmo despacho por uma pessoa. Não usa
+Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; **o avaliador só lê e não despacha** (seção 3.13), então hoje o despacho deste workflow é feito por uma pessoa, e o chamador automático continua planejado (#179). Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
@@ -1086,3 +1092,131 @@ artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflo
 `factory-v2-mechanical-update-open-receipt-r<run>-a<tentativa>` (`open-receipt.json`: resultado, `unit`, `key`, `version`, `pr`, `branch`, `head_sha`,
 `base_sha`, `package_sha256`, run, tentativa e as identidades dos dois ZIPs). A ligação chave → PR é `key` + `pr` + `branch`; o PR é julgado depois por
 `mechanical-update.yml` com o número do recibo.
+
+## 3.17 `consumer-smoke-dev.yml`: consumer smoke por digest (DEV; #210)
+
+**Propósito.** Para **uma** unidade de uma Release já registrada, cada runner nativo (`linux/amd64` em
+`ubuntu-24.04` e `linux/arm64` em `ubuntu-24.04-arm`) lê os digests dos membros no registro de criação única da
+Release, baixa as duas bases pelo digest do índice, constrói o smoke que a unidade declara em `tools/smoke` e o
+executa sem rede, com sistema de arquivos raiz somente leitura, usuário `10000:10000` e sem capabilities. É o
+passo 6 da [cadeia DEV](08-cadeia-dev.md), e o resumo que ele produz é lido pela aprovação por política (3.5).
+
+**Gatilho e inputs.** Só `workflow_dispatch`. Cinco inputs de texto, todos obrigatórios: `sha` (cabeça de `develop`
+despachada), `window`, `config_sha256`, `release` (`r<run>-a<tentativa>`; os digests vêm do registro da Release,
+nunca de um input) e `unit` (uma unidade do catálogo da CLI instalada). O título do run é
+`consumer smoke DEV <unidade> <release>`.
+
+**Permissões e identidade.** `contents: read` no topo. O job `smoke` (matriz de duas plataformas, 160 min) pede
+`id-token: write` para a identidade OIDC; o job `summary` (50 min) roda sem OIDC e só junta os relatórios. A role da
+pipeline **pode escrever**: o workflow não é somente leitura por IAM. O cabeçalho do YAML descreve um guard de
+operações AWS (`health_collect_guard`), instalado antes dos clientes AWS, que nega por padrão e só admite a
+identidade (STS), a leitura de objeto no S3 e as chamadas de leitura de imagem e de token do ECR. O guard **não**
+cobre processos filhos, outros SDKs, HTTP direto à AWS nem a remoção deliberada dos hooks. O daemon do Docker baixa
+as imagens com a senha do registro, fora do guard. Nenhum passo faz push, tag ou remoção de imagem; o teste de
+contrato lê todos os comandos.
+
+**Concorrência.** Grupo próprio `factory-v2-consumer-smoke-DEV`, com `cancel-in-progress: false` e `queue: max`,
+fora do grupo do destino: ele só lê o registro de criação única e digests imutáveis.
+
+**Artifacts** (90 dias, RD-09): `factory-v2-dev-consumer-smoke-platform-<arq>-r<run>-a<tentativa>` (relatório
+sanitizado de cada plataforma) e `factory-v2-dev-consumer-smoke-summary-r<run>-a<tentativa>`.
+
+**Limite conhecido.** As variáveis de configuração do ambiente não são mascaradas pelo GitHub nos dois passos que as
+usam; o cabeçalho do YAML registra essa exposição.
+
+**Como verificar.** O resumo termina com `consumer smoke: PASSED`. Resumo diferente de `PASSED`, ou relatório de uma
+plataforma ausente, impede a aprovação (gate `CONSUMER_SMOKE`, capítulo 8).
+
+## 3.18 `cycle-observe-dev.yml`: observação de um ciclo DEV (#186)
+
+**Propósito.** Observar um ciclo DEV já autorizado **sem escrever registros operacionais**. Uma coleta completa e
+coerente **não** significa que o ciclo nem uma promoção terminaram.
+
+**Gatilho e inputs.** Só `workflow_dispatch`. Seis inputs de texto, todos obrigatórios: `sha` (o SHA do observador,
+cabeça de `develop` despachada), `window`, `config_sha256`, `release` (identidade do build de origem,
+`r<run>-a<tentativa>`), `source_sha` (SHA do build de origem, **distinto** do SHA do observador) e `units` (nomes de
+unidades separados por espaço: a seleção exata e completa do ciclo).
+
+**Permissões e identidade.** `contents: read`, `actions: read` (metadados de runs, tentativas, jobs e artifacts) e
+`id-token: write`. Como em 3.17, a role pode escrever: o workflow **não é somente leitura por IAM**; um guard de
+operações AWS é instalado antes dos clientes e a fachada expõe só leituras, com os mesmos limites do guard. O grupo de
+concorrência é `factory-v2-destination-DEV`, que serializa jobs gerenciados (CL-09) e **não** é lock da AWS nem
+snapshot atômico. Limite do job: 110 minutos.
+
+**Artifact** (90 dias, RD-09): `factory-v2-dev-cycle-observe-reports-r<run>-a<tentativa>`, com lista fechada
+(`cycle-observation.json`, saída e código de saída do observador, `observer.check` e `manifest.json`); nunca
+identidade, configuração nem relatórios brutos.
+
+**Quando usar.** Depois de um ciclo DEV (seção 3.12), para registrar o que o ciclo deixou observável.
+**Estado:** workflow integrado com contrato testado; este guia não leu run hospedado dele.
+
+## 3.19 `cycle-facts.yml`: fatos de checkout de um ciclo
+
+**Propósito.** Coletar **fatos do checkout** de um commit de `develop` para um ciclo. O produtor versionado define o
+esquema e o significado dos fatos. Uma coleta bem-sucedida **não** é elegibilidade, aprovação, build nem release.
+
+**Gatilho e inputs.** Só `workflow_dispatch`, em `develop`: `sha` (SHA completo do commit realmente despachado) e
+`unit` (padrão `python3-13`, a unidade piloto adotada). O passo de guarda recusa repositório inesperado, ref diferente
+de `develop`, referência de workflow inesperada, SHA diferente do executado e **qualquer unidade que não seja
+`python3-13`**.
+
+**Permissões.** `contents: read`; sem OIDC, sem AWS, sem concorrência declarada. Limite: 10 minutos. Saídas do job:
+`commit_sha`, `unit` e `facts_sha256`; o último passo relê as saídas e recusa se divergirem dos fatos validados.
+
+**Artifact** (90 dias): `cycle-facts-r<run>-a<tentativa>` com `cycle-facts.json`, `cycle-facts-origin.json` e
+`SHA256SUMS`.
+
+**Limite.** A restrição a `python3-13` é do piloto; ampliar a outras unidades exige alterar o guarda e o contrato.
+
+## 3.20 `self-healing-detection-dev.yml`: detecção diária DEV (#215)
+
+**Propósito.** Ler a evidência `stable` admitida de unidades em DEV e emitir a detecção do self-healing. O resumo
+diário (seção 3.14) lê o artifact deste workflow (`self-healing-detection-r`); sem ele, o resumo sai como
+`DETECCAO_INDISPONIVEL`.
+
+**Gatilho e inputs.** Só `workflow_dispatch`, na `develop` protegida: `sha` (obrigatório, igual ao SHA executado) e
+`stable_reads` (opcional; leituras DEV admitidas no formato `unidade=r<run>-a<tentativa>`, separadas por espaço). O
+nome diz "diária", mas **nenhum agendamento o dispara**: o gatilho é manual.
+
+**Permissões.** `contents: read` e `actions: read`. Sem OIDC nem escrita em AWS. Limite: 45 minutos. O primeiro passo
+recusa repositório, ref, ref protegida ou referência de workflow inesperados. Um passo autentica os relatórios `stable`
+e o SPDX com `pipeline/scripts/self_healing_detection_inputs.py collect` antes de gerar a detecção com Trivy; se a
+detecção falha, outro passo grava o recibo de evidência indisponível (`unavailable`).
+
+**Artifact** (90 dias): `self-healing-detection-r<run>-a<tentativa>` com `deteccao.json`.
+
+## 3.21 `hom-d57-readback.yml`: read-back do recibo D57 da HOM
+
+**Propósito.** Reler e vincular o recibo D57 depois que o recibo da leitura independente de IAM e a sua autorização
+estão na base protegida. Roda `pipeline/scripts/identity_d57_receipt.py` com o SHA da base e imprime o resultado no
+resumo do job.
+
+**Gatilho e condição.** `workflow_dispatch` sem inputs. O job só roda no repositório esperado e em
+`refs/heads/develop` protegida. O resultado é `HOLD` com motivo quando o SHA executado não é a cabeça viva de
+`develop` (`DISPATCH_BASE_MISMATCH`), quando `develop` muda durante a leitura (`DEVELOP_CHANGED_DURING_READBACK`) ou
+quando o leitor não devolve resultado (`READER_NO_RESULT`).
+
+**Permissões.** `contents: read` e `issues: read`. Sem OIDC, sem AWS. Limite: 10 minutos. Sem artifact: o resultado
+fica no resumo do job.
+
+**Estado.** Houve execução hospedada com PASS: run 47057470873, tentativa 1, sobre a `develop` `47d1eb63`, registrada
+no #41 (comentário 7370954461). O PASS é a releitura do recibo de identidade da HOM contra o pin integrado. Ele **não**
+é uma promoção HOM nem prova a operação de HOM; a política de promoção HOM segue desabilitada (`policies/promotion/HOM.json`).
+
+## 3.22 `identity-gate.yml`: gate de identidade com base protegida
+
+**Propósito.** Julgar um PR para `develop` sem executar nada que venha dele. O contrato é
+[`gate-protegido-identidade-d60.md`](../engineering/gate-protegido-identidade-d60.md).
+
+**Gatilho.** `pull_request_target` em `develop`, tipos `opened`, `reopened`, `synchronize` e `ready_for_review`. A
+definição do workflow vem do branch padrão, então o PR não pode editá-la nem removê-la. O código executado é o
+checkout da **base**; o PR nunca sofre checkout. `pipeline/scripts/identity_gate.py` lê a árvore do PR como dado
+(`git fetch` da referência do PR para um repositório bare vazio, `git ls-tree`, `git cat-file`) e roda só o
+verificador da base.
+
+**Permissões.** `contents: read`, `pull-requests: read` e `checks: write`. O `checks: write` existe apenas para gravar
+o resultado como check `identity-gate` no SHA da cabeça do PR. Sem segredo, cache nem token de nuvem. O veredito é o
+check, não o código de saída do job. Limite: 10 minutos.
+
+**Diferença para os demais.** É o único workflow de entrada automática por evento de PR além do `ci.yml`. Isso o
+coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem de não executar código do PR.

@@ -5,8 +5,8 @@ Este capítulo é o procedimento operacional da cadeia completa de uma unidade, 
 falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e não os copia:
 
 - [`docs/engineering/build-scan-publish-dev-roteiro.md`](../engineering/build-scan-publish-dev-roteiro.md):
-  o build, o scan e a publicação (seções 1 a 6; a seção 7 descreve o lote com várias unidades,
-  ainda **planejado**);
+  o build, o scan e a publicação (seções 1 a 6; a seção 7 descreve o lote com várias unidades:
+  o build do lote está integrado, e a cadeia de várias unidades num só run segue **planejada**);
 - [`docs/engineering/consumo-python-dev-roteiro.md`](../engineering/consumo-python-dev-roteiro.md):
   a cadeia de uma unidade com os runs reais e o consumo da imagem promovida;
 - [`docs/engineering/workflow-promocao-dev-ki-21.md`](../engineering/workflow-promocao-dev-ki-21.md):
@@ -29,8 +29,12 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Consumo da imagem promovida | Demonstrado no DEV, **só `linux/arm64`** | roteiro de consumo, seção 4; amd64 não foi executada |
 | Build, scan e publicação de várias unidades num só run (lote, input `units`) | Implementado e integrado no workflow de build (#177); este guia não leu run hospedado | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
 | Cadeia de várias unidades num só run (sign, register, approve, promote em lote) | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
-| Operação agendada | Planejado | nenhum workflow tem `schedule` |
-| HOM | Planejado | `policies/promotion/HOM.json` desabilitada |
+| Avaliador agendado do ciclo (`cycle-schedule.yml`) | Implementado e integrado; só avalia e registra, não dispara | capítulo 3.13; é o único workflow com `schedule` |
+| Disparo automático de ciclos | Planejado | nenhum workflow dispara ciclo sozinho (capítulo 9.5) |
+| Ciclo DEV em um run (`cycle-dev.yml`) | Implementado e integrado, manual; **primeira execução completa ainda não comprovada** neste guia | capítulo 3.12; seção 8.6 |
+| D54 (`nodejs24`) | **Ainda não comprovada** como ciclo completo: a release publicada e assinada parou na aprovação DEV (seção 8.5) | #36, comentário 7333152043 |
+| Fundação HOM e read-back D57 hospedado | Provisionada (lida) e PASS no run 47057470873; não é promoção | capítulo 3.21; `pipeline/hom/foundation.sha256` |
+| Promoção HOM | Planejado: política desabilitada; os três workflows de HOM estão em PR aberto (#357) | `policies/promotion/HOM.json`; `pipeline/hom/` |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
 
 As unidades **demonstradas por roteiro** neste capítulo são a `go1-26` (build e gates; e a cadeia
@@ -425,3 +429,36 @@ mantê-la com o motivo é decisão do Owner e da OP 1.
 - **Critérios de aceite.** A #52 (KI-37) tem como critério a prova real de todo cenário
   hospedado ou exclusão aceita pelo Owner, com revisão independente; a #54 (KI-39) depende da
   #52 e do GO ou NO_GO do Owner. Esta seção é insumo de leitura e não cumpre nenhum deles.
+
+## 8.6 Em volta da cadeia: ciclo, observação, detecção e HOM
+
+Além dos workflows de cada passo, o repositório tem os que automatizam ou observam a cadeia. Todos são
+manuais, exceto o avaliador agendado, que só avalia. A tabela diz o que cada um faz e **qual é o limite do que se
+sabe dele**.
+
+| Workflow | O que faz | Escreve? | Estado |
+| --- | --- | --- | --- |
+| `cycle-schedule.yml` (3.13) | Duas vezes por dia, decide por unidade se um ciclo seria necessário e grava o registro da decisão | Só o registro de decisão; não despacha | Implementado e integrado; sem run agendado lido aqui |
+| `cycle-dev.yml` (3.12) | Despacha em ordem build, assinatura, registro, consumer smoke, aprovação por política, promoção e leitura independente; para na primeira falha | Nada diretamente; os workflows despachados escrevem com os próprios gates | Implementado e integrado; **primeira execução completa ainda não comprovada** |
+| `cycle-observe-dev.yml` (3.18) | Observa um ciclo autorizado, sem gravar registro operacional | Só artifact de evidência | Implementado e integrado; sem run lido aqui |
+| `cycle-facts.yml` (3.19) | Coleta fatos do checkout para a unidade piloto `python3-13` | Só artifact | Implementado e integrado |
+| `self-healing-detection-dev.yml` (3.20) | Lê a evidência `stable` admitida e emite a detecção | Só artifact | Implementado e integrado; manual |
+| `resumo-diario.yml` (3.14) | Publica o resumo diário na #214 | Comentário na #214 | Implementado e integrado; manual |
+| `consumer-smoke-dev.yml` (3.17) | Passo 6 desta cadeia | Só artifact | Demonstrado no DEV (`go1-26`, prova da #219) |
+
+**Detecção e decisão.** A decisão de iniciar um ciclo vem do avaliador, que lê baselines por evidência
+(`pipeline/cycle-baselines.json`, seção 8.5) e fatos do GitHub. Unidades sem baseline (`NO_BASELINE`) não são decididas
+por ele: o primeiro ciclo é manual. **Atualização.** Uma atualização de versão vira uma nova release, construída por
+esta cadeia; o caminho mecânico para pinos da rota A está no [capítulo 6](06-atualizar-componentes.md).
+
+**Promoção HOM (estado lido).** A fundação HOM está provisionada, o inventário observado está fixado em
+`pipeline/hom/foundation.sha256` e o read-back D57 hospedado terminou em PASS (run 47057470873, tentativa 1). Os três
+moldes de workflow de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`, em `pipeline/hom/`) ainda não
+estão em `.github/workflows/`: a instalação está no PR #357, aberto na data da leitura. A política
+`policies/promotion/HOM.json` segue desabilitada e a promoção HOM exige uma janela operacional com resultado DEV
+admissível. **Nenhuma promoção HOM foi demonstrada.**
+
+**Recusas e recuperação aplicáveis.** Cada workflow recusa antes de escrever quando a entrada, a ref ou o SHA não bate
+(seção 8.4). Ao parar, o ciclo registra `HOLD` e não repete nada; a retomada do ciclo parado é
+`cycle-dev.yml` com `resume_run` (3.12). O reparo de uma operação de promoção é `reconcile` e `promote --resume`,
+dentro do alcance dos runbooks; `recover` não existe.

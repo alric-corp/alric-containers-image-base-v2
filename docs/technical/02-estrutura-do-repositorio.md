@@ -15,7 +15,7 @@ runtime* (não entra na wheel).
 
 | Caminho | O que é | Natureza |
 | --- | --- | --- |
-| `README.md` | Descrição do repositório e ponto de entrada. Aponta para este guia | edita |
+| `README.md` | Descrição do repositório e ponto de entrada. Aponta para este guia e para o [guia de produto](../product/README.md) | edita |
 | `pyproject.toml`, `setup.py` | Metadados do pacote, extra opcional `aws` com pinos exatos, hook de build que grava a revisão (`+g<SHA>`) na wheel | edita |
 | `AGENTS.md`, `CONTRIBUTING.md`, `CONTRIBUTORS.md` | Regras permanentes de quem altera o repositório e convenção de commits | edita |
 | `src/distroless_factory/` | O pacote Python; ver capítulo 1 | edita, runtime |
@@ -24,11 +24,12 @@ runtime* (não entra na wheel).
 | `hosted/` | Runners da conformidade hospedada (S3, ECR, modelo ECR); só rodam pelos workflows `ki08`, `ki10` e `ki11` | edita, fora do runtime |
 | `pipeline/` | Definições de build das imagens e scripts do build, scan e publicação | edita, fora do runtime |
 | `policies/` | Políticas lidas pela CLI: produtores aceitos, promoção por ambiente e quarentena | edita |
-| `infra/` | Terraform da fundação DEV e o catálogo de artefatos que o alimenta | edita, fora do runtime |
+| `infra/` | Terraform da fundação DEV e da fundação HOM, e o catálogo de artefatos que os alimenta | edita, fora do runtime |
 | `tools/` | Ferramentas do mantenedor que não são o pacote (inventário AWS do owner, monitor Wolfi, suporte do catálogo, sincronização do Project) | edita, fora do runtime |
-| `docs/` | `technical/` (este guia), `engineering/` (contratos, roteiros, decisões), `adr/` | edita |
+| `docs/` | `product/` (guia de produto), `technical/` (este guia), `engineering/` (contratos, roteiros, decisões), `adr/` | edita |
 | `handoff/` | Evidências de entrega por tarefa, citadas por SHA completo. Não é fonte de status | evidência |
-| `.github/workflows/` | Os doze workflows; ver capítulo 3 | edita |
+| `.github/workflows/` | Todos os workflows do repositório (24 arquivos na leitura da `develop` `47d1eb63`); ver capítulo 3 | edita |
+| `.github/CODEOWNERS` | Responsáveis por caminho | edita |
 | `.github/artifact-retention.json` | Política declarada de retenção dos artifacts (90 dias, 1 dia para os layouts de passagem) | edita |
 
 Arquivos que **nunca** entram no Git (`.gitignore`): `__pycache__/`, `.venv/`, `build/`,
@@ -56,6 +57,12 @@ ficam fora estados, planos, `*.tfvars` e `*_override.tf` (`infra/.gitignore`).
 | `melange/` | Receita do pacote `image-base-ca-certificates` e as âncoras de CA revisadas (`certificates/`), a chave pública do Wolfi (`keys/`) | edita |
 | `requirements/` | `build-tooling.txt` e `aws-sdk.txt`, com versão exata e hash de cada wheel | edita |
 | `scripts/` | Scripts chamados pelos workflows; ver capítulo 4 | edita |
+| `hom/` | Moldes dos workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml`, `recover-hom.yml`), os módulos Python que eles chamam e `foundation.sha256`, o hash do inventário observado da fundação HOM. Os moldes **ainda não são workflows**: a instalação em `.github/workflows/` está em PR aberto (#357) | edita |
+| `cycle-baselines.json`, `cycle-schedule-structural.json` | Baseline por evidência de cada unidade e dados estruturais do avaliador do ciclo; ver capítulo 3.13 e a seção 8.5 | edita |
+| `mechanical-update/`, `recipe_generator/` | Política da atualização mecânica (`D19.json`) e o gerador de receitas da rota A; ver capítulos 3.15, 3.16 e 6 | edita |
+| `route-origins.json`, `route-origins-evidence.json`, `reevaluation.json` | Origem declarada de cada rota de build, a evidência das decisões e a lista de reavaliações | edita |
+| `release/<unidade>/` | Pinos (`PINS`), conferência dos pinos da receita (`check-recipe-pins.sh`) e dados de cobertura de cada unidade | edita |
+| `s3-records-foundation-dev.json` | Registro de quando o versionamento do bucket de registros de DEV foi habilitado | evidência |
 | `identity/` | Matriz de identidades da role única (`matriz-identidades-autonomia.json`), lida pelo `scripts/identity_policy_check.py`; fica fora de `policies/` de propósito (§2.4) | edita |
 | `PROCEDENCIA.md` | De onde cada insumo copiado da V1 veio, com SHA-256 | evidência |
 
@@ -84,6 +91,7 @@ promoção real; o teste `tests/contracts/test_policies_directory_closed.py` pre
 | --- | --- |
 | `bootstrap/` | Estado do Terraform e seus controles |
 | `dev/` | Buckets de registros e de conformidade, um repositório ECR por artefato e o repositório de conformidade, com a lifecycle policy de cada um (`policies/`) |
+| `bootstrap-hom/`, `hom/` | Estado e fundação da HOM, em roots próprios (com testes de Terraform). A fundação HOM está provisionada; o apply é do owner |
 | `modules/ecr-repository`, `modules/s3-bucket` | Módulos reutilizados |
 | `catalog/artifacts.json` | Lista dos 24 artefatos; `infra/dev` a lê com `jsondecode` e o teste de paridade a compara com o catálogo do pacote |
 | `tools/verify_plan.py` | Confere o JSON de um plano salvo contra o contrato |

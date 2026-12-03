@@ -12,7 +12,11 @@ corrigido no mesmo PR que mudou o comportamento.
 
 Este guia **não** substitui os contratos (`docs/engineering/contrato-*.md`), os ADRs
 (`docs/adr/`) nem os roteiros já revisados. Ele os referencia. A documentação de produto
-(o que a Factory entrega a quem consome as imagens) é outra entrega e não está aqui.
+(o que a Factory entrega a quem consome as imagens e o que já foi provado) está no
+[guia de produto](../product/README.md), e o [README do repositório](../../README.md) aponta para os dois guias.
+
+**Leitura em 2026-12-03.** Os capítulos 2, 3, 6, 8 e 9 e este README foram reconferidos contra a `develop`
+no commit `47d1eb63`. Os capítulos 1, 4, 5 e 7 não foram reabertos nessa revisão.
 
 ## Capítulos
 
@@ -20,10 +24,10 @@ Este guia **não** substitui os contratos (`docs/engineering/contrato-*.md`), os
 | --- | --- | --- |
 | 1 | [Arquitetura](01-arquitetura.md) | Camadas do pacote, sentido das dependências, testes de fronteira, comandos e códigos de saída da CLI |
 | 2 | [Estrutura do repositório](02-estrutura-do-repositorio.md) | Cada diretório relevante: o que é, se se edita, se entra no runtime |
-| 3 | [Workflows](03-workflows.md) | Os workflows (onze detalhados, mais `independent-read-dev.yml` só listado): propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
+| 3 | [Workflows](03-workflows.md) | Os 24 arquivos de `.github/workflows/`, todos com linha na tabela 3.1 (`independent-read-dev.yml` e `aws-readonly-proof.yml` só têm a linha): propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
 | 4 | [Pipeline e scripts](04-pipeline-e-scripts.md) | Definições de imagem (apko e melange), scripts de `pipeline/scripts/` e o papel de cada um |
 | 5 | [Adicionar e atualizar uma unidade](05-adicionar-e-atualizar-unidade.md) | Passos, arquivos, testes e resultado esperado, com um experimento que mede o alcance |
-| 6 | [Atualizar os componentes da Factory](06-atualizar-componentes.md) | Onde cada ferramenta e dependência está fixada e como provar uma troca |
+| 6 | [Atualizar os componentes da Factory](06-atualizar-componentes.md) | Onde cada ferramenta e dependência está fixada, como provar uma troca e onde entra a atualização mecânica |
 | 7 | [CVEs e segredos](07-cves-e-seguranca.md) | Os gates reais de scan e de confiança, o que bloqueia e o caso `nodejs22` |
 | 8 | [Cadeia DEV](08-cadeia-dev.md) | Procedimento numerado do build ao `stable`, com `gh`, resultado esperado e falhas comuns |
 | 9 | [Testes, CI e ambiente](09-testes-e-ci.md) | `ci.yml`, as suítes, como ler um CI vermelho e como o trabalho em paralelo se organiza |
@@ -62,16 +66,27 @@ alto** que a evidência alcança.
 | Fundação AWS de DEV em Terraform | Validado offline (gate do CL-10 §7.1); aplicação é do owner | `infra/`; `tests/unit/catalog/test_infra_parity.py` |
 | Monitor de retirada de pacotes do Wolfi | Implementado e integrado como ferramenta manual | `tools/wolfi_monitor/RUNBOOK.md` |
 | Build de várias unidades num só run (`units`) | Implementado e integrado (#177); sem run hospedado lido neste guia | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
-| Operação agendada (`schedule`) | Planejado | nenhum workflow tem `schedule` |
-| HOM | Planejado | `policies/promotion/HOM.json`: `enabled: false`, sem unidades |
+| Avaliador agendado do ciclo (`cycle-schedule.yml`, `schedule` duas vezes por dia) | Implementado e integrado; só avalia e registra a decisão, não dispara nada. Sem run agendado lido neste guia | `cycle-schedule.yml` é o único workflow com `schedule`; `tests/contracts/test_cycle_schedule_workflow.py`; capítulo 3.13 |
+| Disparo automático de ciclos e rebuild periódico | Planejado | nenhum workflow dispara ciclo por conta própria; capítulo 9.5 |
+| Primeira execução completa do ciclo DEV (`cycle-dev.yml`) e prova D54 | **Ainda não comprovado** | o workflow existe e tem contrato testado (capítulo 3.12); este guia não leu run hospedado que o prove |
+| Fundação HOM | Provisionada (lida): o inventário observado está fixado em `pipeline/hom/foundation.sha256` (PR #353, integrado) | `infra/hom/`; `pipeline/hom/foundation.sha256`; o apply é do owner |
+| Read-back D57 da HOM (`hom-d57-readback.yml`) | Demonstrado hospedado: PASS no run 47057470873, tentativa 1, sobre a `develop` `47d1eb63` (registro no #41, comentário 7370954461) | capítulo 3.21; o resultado cobre a leitura do recibo de identidade da HOM, não uma promoção |
+| Instalação dos três workflows de HOM | Em PR aberto (#357), fora da `develop` | PR #357; não descrever como integrado |
+| Promoção HOM | Planejado | `policies/promotion/HOM.json`: `enabled: false`, sem unidades; a política só liga depois da janela operacional |
 | `recover` | Planejado | `cli.py`; CL-05A §8 |
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
-| Atualização automática de dependências | Planejado | não há `dependabot.yml`, Renovate nem `schedule`; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 9 dos 15 workflows (contagem de 2026-11-23, depois da retirada do `approve-dev.yml`); planejado para `build-scan-publish-dev`, `promote-dev`, `sign-dev` e `independent-read-dev`; `consumer-smoke-dev` e `cycle-observe-dev` também têm o nome antigo | `name:` dos YAMLs no `develop`; capítulo 3.1 |
+| Atualização mecânica de uma receita da rota A (`mechanical-update.yml` e `mechanical-update-open.yml`) | Implementado e integrado; manual, com merge e abertura de PR desligados por padrão. Sem run hospedado lido neste guia | capítulos 3.15 e 3.16; capítulo 6 |
+| Atualização automática geral de dependências | Planejado | não há `dependabot.yml` nem Renovate; capítulo 6 |
+| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 18 dos 24 workflows; os seis que ainda têm o nome antigo em inglês são `build-scan-publish-dev`, `consumer-smoke-dev`, `cycle-observe-dev`, `independent-read-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs na `develop` `47d1eb63`; capítulo 3.1. O renome é frente de workflow, não destes textos |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;
 este guia não cita uma execução hospedada deles porque este repositório não a registra.
+
+**Fora do escopo deste guia.** O custo financeiro das execuções (FinOps) não é requisito da Factory
+por decisão do Owner de 2026-12-03; os limites técnicos de tentativas, duração e concorrência dos workflows
+continuam descritos no capítulo 3. A validação de consumo por quem usa a imagem está na
+[jornada do consumidor](../engineering/jornada-consumidor-v2.md).
 
 ## Começar a trabalhar
 

@@ -1,61 +1,67 @@
 # alric-containers-image-base-v2
 
-Factory Distroless V2: pacote Python `distroless_factory`, organizado por
-capacidades, com domínio puro e a linha de comando `distroless-factory`.
+A Factory Distroless V2 constrói, verifica, assina, registra, aprova e promove imagens de
+contêiner mínimas (*distroless*), com cada etapa registrada e verificável pelo digest. Este
+repositório reúne o pacote Python `distroless_factory` (domínio puro, casos de uso, adapters e a
+linha de comando `distroless-factory`), as definições de build das imagens, os workflows do
+GitHub Actions, a infraestrutura como código dos ambientes e a documentação.
 
-> **Estado:** V2-00 concluída tecnicamente no escopo local (sem publicação remota,
-> aprovação corporativa ou cutover). Esta branch tem o empacotamento, o contrato
-> compartilhado do catálogo, a CLI, o domínio das doze unidades (CO-01; nove até a D11, #211), as fixtures
-> e os testes de contrato da V1 (KI-01), o catálogo de cenários de falha (KI-02 e o
-> suplemento N1–N4), a revisão do modelo S3 (KI-03), o modelo de referência S3
-> offline e só de testes, com enumeração pública de versões (KI-04), os contratos do lifecycle
-> (CL-04), as regras puras (CO-02) e o primeiro incremento dos casos de uso (CL-05B
-> I1). O I1 foi aprovado tecnicamente no escopo local simulado (`aba2095`), sobre
-> portas em memória e sem adaptador real. O G2.1 foi aceito tecnicamente no mesmo
-> escopo (`97dacdb`): a reconciliação DEV lê evidências derivadas pela porta
-> `TerminalReceipts.evidence` e só classifica `COMPLETE` quando os fatos contratados
-> concordam, sem nenhuma escrita nova. O G2.2A foi aceito tecnicamente no mesmo
-> escopo (`099a858`): no `repair` DEV, a reconciliação reconstrói o evento terminal
-> determinístico ausente de um recibo `PROMOTED` existente, numa chamada create-once
-> seguida de releitura completa, sem liberar holds. O G2.2B foi aceito tecnicamente
-> no mesmo escopo (`1a78298`), só em DEV: no `repair`, a reconciliação finaliza os
-> estados pendentes de uma promoção comprovada, remove só holds próprios elegíveis e
-> confirma cada membro por leitura. A CL-06 foi integrada (`720374e`, merge
-> `bd3c260`): o primeiro adapter S3, `S3TerminalReceipts`, implementa os cinco
-> métodos de `TerminalReceipts` sobre um transporte injetado, com JSON canônico,
-> enumeração completa de versões, create-once verificado e a matriz de erros da porta,
-> testado sobre o modelo S3 de referência e um dublê roteirizado, sem SDK, rede ou AWS.
-> A CO-03 foi integrada (`45f6dd3`, merge `c69d75f`): `S3UnitStates` grava os estados
-> mutáveis por artefato com uma escrita sem condição e uma releitura exata. O aceite
-> escrito da demonstração DEV (KI-06, merge `f4cb616`) roda os casos de uso reais sobre
-> os dois adapters S3, offline, e o reforço de testes do backlog entrou em `bd0a24d`
-> (632 testes). Em 2026-10-23 o owner aposentou a V1 na AWS: a próxima fase constrói o
-> ambiente AWS da V2 do zero e começa os testes reais. Isso não comprova conformidade com a AWS nem autoriza operação. Ver
-> [`docs/engineering/tarefas-v2-00.md`](docs/engineering/tarefas-v2-00.md) e o
-> [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md), com os marcos
-> até a entrada em operação da V2 e a definição objetiva de pronto.
+## Comece por aqui
 
-A fase AWS tem os contratos CL-08 (políticas/relógio), CL-09 (composição/CLI),
-CL-10 (fundação DEV), CL-11 (transporte S3) e CL-13 (ECR) consolidados nesta
-entrega offline. A coordenação da CO-06 pelo Codex é registro histórico de rodadas anteriores; pela §13 do acordo, a coordenação vigente é do Conductor e a integração local do Kiro Crew. Kiro implementa
-o Terraform (48 caminhos) e o driver S3 (seis), com revisão independente do Codex nas duas partes e um gate.
-As confirmações pendentes do owner estão no roadmap; a fundação não foi aplicada.
-A role externa `itau-github-repo-factory-distroless-v2` já foi criada por CLI, com
-autorização do owner: uma única policy inline, ECR limitado ao prefixo `image-base-*`
-na conta/região DEV e trust GitHub OIDC com IDs fixos e
-qualquer branch (`refs/heads/*`). A demonstração real exige um workflow autorizado
-e código publicado; a criação da role não demonstra autenticação ou promoção.
-A role de conformidade continua separada e gerenciada pela IaC. A correção da
-revisão de `885841d` está na base desta rodada; as entregas CO-06 serão integradas
-localmente pelo Codex após as revisões, preservando a worktree e a branch do Claude.
+| Se você quer... | Leia |
+| --- | --- |
+| Entender o que a Factory entrega, consumir uma imagem pelo digest e saber o que já foi provado | [Guia de produto](docs/product/README.md) |
+| Operar, manter e evoluir a Factory: arquitetura, workflows, cadeia DEV, atualização, CVEs, testes | [Guia técnico](docs/technical/README.md) |
+| Consultar contratos, decisões e roteiros | [`docs/engineering/`](docs/engineering/) e [`docs/adr/`](docs/adr/) |
+| Rodar os testes e a CLI neste repositório | seções "Requisitos", "Instalar", "Testar" e "Executar" abaixo |
+
+## O que o repositório tem
+
+| Capacidade | Onde ler o detalhe |
+| --- | --- |
+| Catálogo de doze unidades (runtime e `-dev`, 24 artefatos) e seleção atômica | [Guia técnico, capítulo 1](docs/technical/01-arquitetura.md) |
+| Cadeia DEV: build, scan, publicação por digest, assinatura, registro, consumer smoke, aprovação por política e promoção | [Guia técnico, capítulo 8](docs/technical/08-cadeia-dev.md) |
+| Catálogo dos 24 workflows de `.github/workflows/` | [Guia técnico, capítulo 3](docs/technical/03-workflows.md) |
+| Detecção, decisão de ciclo e atualização mecânica | [capítulo 3](docs/technical/03-workflows.md), seções do ciclo (`cycle-*`), do avaliador agendado e da atualização mecânica; [capítulo 6](docs/technical/06-atualizar-componentes.md) |
+| Consumo seguro de uma imagem pelo digest | [Guia de produto](docs/product/README.md) e [`docs/engineering/jornada-consumidor-v2.md`](docs/engineering/jornada-consumidor-v2.md) |
+| Adicionar ou atualizar uma unidade e os componentes da Factory | capítulos [5](docs/technical/05-adicionar-e-atualizar-unidade.md) e [6](docs/technical/06-atualizar-componentes.md) |
+| CVEs e segredos | [capítulo 7](docs/technical/07-cves-e-seguranca.md) |
+| Testes, CI e regras de trabalho em paralelo | [capítulo 9](docs/technical/09-testes-e-ci.md) |
+| Plano e marcos | [`docs/engineering/roadmap-v2.md`](docs/engineering/roadmap-v2.md) |
+
+## Estado, em quatro classes
+
+Cada afirmação sobre o que existe tem uma classe: **implementado e integrado**, **validado
+offline**, **demonstrado no DEV** ou **planejado**. Uma classe não implica a seguinte. O mapa
+completo, com a evidência de cada capacidade, está no
+[Guia técnico](docs/technical/README.md#mapa-de-capacidades), e a visão para quem consome está na
+seção 7 do [Guia de produto](docs/product/README.md).
+
+Em resumo, na `develop` lida para esta revisão:
+
+- **Implementado e integrado:** o pacote, o catálogo, a CLI e os workflows manuais da cadeia DEV
+  (qualquer unidade do catálogo, uma por release). Há também um avaliador agendado do ciclo, que
+  só decide e registra, e uma atualização mecânica de receitas, manual e desligada por padrão.
+- **Demonstrado no DEV:** a cadeia de unidades individuais (por exemplo `python3-13` e `go1-26`),
+  com as ressalvas dos guias.
+- **HOM:** a fundação está provisionada e o read-back D57 hospedado terminou em PASS. A política de
+  promoção HOM segue desabilitada na `develop` e a instalação dos workflows de HOM está em um PR
+  aberto. Não há promoção HOM.
+- **Ainda não comprovado:** a primeira execução completa do ciclo DEV nos moldes da fase de
+  autonomia e a prova D54. Nenhum guia as descreve como operacionais.
+
+> A identidade usada pela pipeline fica descrita nos contratos de engenharia
+> ([CL-10](docs/engineering/contrato-ambiente-aws-cl-10.md)). Este README não repete nomes de
+> contas, roles ou buckets. Criar a role não demonstra autenticação nem promoção: isso só vale com
+> um workflow hospedado autorizado, com run citado.
 
 ## Requisitos
 
 - Python 3.12 ou mais novo.
 - Núcleo sem dependência de runtime. A instalação baixa `setuptools` para o build.
 - Extra opcional `aws` com `boto3`, `botocore` e `urllib3` pinados para os drivers
-  futuros. A adoção continua pendente da confirmação D8j; a declaração do extra
-  não constitui validação hospedada.
+  de S3, ECR e STS. O CI instala `'.[aws]'`; a declaração do extra não constitui
+  validação hospedada contra a AWS.
 
 ## Instalar
 
@@ -63,7 +69,7 @@ localmente pelo Codex após as revisões, preservando a worktree e a branch do C
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -e .   # desenvolvimento
 .venv/bin/python -m pip install .      # instalação normal
-# Após D8j, para desenvolver os drivers/rodar sua suíte (CO-06 em diante):
+# Para desenvolver os drivers e rodar a suíte completa:
 .venv/bin/python -m pip install -e '.[aws]'
 ```
 
@@ -76,8 +82,8 @@ Da raiz do repositório, com o pacote instalado no venv:
 ```
 
 Os testes não acessam rede nem AWS. `tests/architecture` lê o código-fonte e
-recusa dependências fora das fronteiras declaradas por módulo. Os testes futuros
-do driver S3 exigem o extra `aws`, usam credenciais de exemplo em ambiente isolado
+recusa dependências fora das fronteiras declaradas por módulo. Os testes dos
+drivers exigem o extra `aws`, usam credenciais de exemplo em ambiente isolado
 e substituem o envio. Runners hospedados ficam em `hosted/`, fora da descoberta,
 e só rodam em janelas autorizadas.
 
@@ -89,6 +95,10 @@ distroless-factory units list [--format text|json]
 distroless-factory units validate ARTIFACT... [--format text|json]
 python -m distroless_factory units list
 ```
+
+Os demais subcomandos (`plan`, `promote`, `reconcile`, `register-release` e `approve-by-policy`)
+são chamados pelos workflows da cadeia DEV e descritos no
+[Guia técnico](docs/technical/01-arquitetura.md).
 
 `units validate` aceita nomes de artifacts do catálogo (por exemplo
 `go1-26 go1-26-dev`) e recusa seleção vazia, nomes repetidos ou desconhecidos

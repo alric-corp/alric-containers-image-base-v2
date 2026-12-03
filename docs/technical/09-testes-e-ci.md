@@ -20,7 +20,7 @@ branch não mudou) e só confere os outros:
 
 | Item | Valor |
 | --- | --- |
-| Gatilhos | `push` e `pull_request` em `develop`. Nenhum `workflow_dispatch`, `schedule`, `pull_request_target` ou `workflow_run` |
+| Gatilhos | `push` e `pull_request` em `develop`. O `ci.yml` não tem `workflow_dispatch`, `schedule`, `pull_request_target` nem `workflow_run` (o `pull_request_target` do `identity-gate.yml` é outro workflow; seção 3.22) |
 | Permissões | `contents: read`. Sem OIDC, sem AWS, sem segredo |
 | Ambiente | `ubuntu-24.04`, Python `3.15`; limites por job (a faixa de 20 a 30 minutos dos jobs de teste e o nome do check são contrato de `tests/contracts/test_ci_timeout.py`; o resto, de `tests/contracts/test_ci_shards.py`) |
 | Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável); o `build` usa o venv de pacote fixado |
@@ -117,22 +117,28 @@ pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
 
 ## 9.5 Operação agendada
 
-Nenhum workflow tem `schedule`. Uma execução automática periódica (por exemplo, do monitor
-de pacotes do Wolfi, da coleta de saúde ou da cadeia) é **planejada**: não está implementada,
-e nenhum trecho deste guia pode afirmar que roda sozinha. Quando for entregue, este capítulo
-e a seção 3.1 passam a documentar o gatilho real, os inputs, o responsável por acompanhar
-e como pará-lo.
+**Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (capítulo 3, seção 3.13), que roda
+duas vezes por dia (11:17 e 23:17 UTC). Ele **só avalia**: lê o GitHub, decide por unidade se um ciclo seria necessário e
+grava o registro da decisão. Não dispara build, ciclo nem promoção, e não tem OIDC nem AWS. O teste
+`tests/contracts/test_cycle_schedule_workflow.py` confere os `on:` de todos os workflows.
+
+O que continua **planejado**: o disparo automático de ciclos a partir dessa decisão (#179, corte 3c-3), o rebuild
+periódico e a execução automática do monitor de pacotes do Wolfi, da coleta de saúde e da detecção. Nenhum trecho deste
+guia pode afirmar que isso roda sozinho. Também **não está comprovada** neste guia uma execução agendada real do
+avaliador nem a primeira execução completa do ciclo DEV. Quando forem entregues e provadas, este capítulo e a seção 3.1
+passam a documentar o gatilho real, os inputs, o responsável por acompanhar e como pará-lo.
 
 ```mermaid
 flowchart LR
-    M["workflow_dispatch<br/>(hoje)"] --> W["workflow DEV"]
-    S["schedule<br/>(planejado)"] -.-> W
+    M["workflow_dispatch<br/>(manual)"] --> W["workflows da cadeia DEV"]
+    S["schedule<br/>cycle-schedule.yml"] --> E["avalia e registra a decisão"]
+    E -.->|planejado: disparo| W
     W --> R["relatórios e artifacts<br/>(90 dias)"]
     R --> H["leitura humana ou coleta de saúde manual"]
 ```
 
-*Legenda.* Linha cheia existe hoje; linha pontilhada é planejada. Nada dispara um workflow de
-DEV por conta própria.
+*Legenda.* Linha cheia existe hoje; linha pontilhada é planejada. O `schedule` existe só no avaliador, e a
+seta dele para a cadeia não existe: nada dispara um workflow de DEV por conta própria.
 
 ## 9.6 Ambiente de desenvolvimento e manutenção por vários autores
 
@@ -214,3 +220,31 @@ de 45686710273, 45688356065, 45689144977 e 45718055233), oito passaram e o prime
 argumento `--receipt` em qualquer workflow, o shard `unit` 2 falhou e o agregador ficou vermelho com `unit:
 failure`, a prova real do fail-closed. A duração de um mesmo módulo varia até 40% de um run para outro
 (`test_build_identity` de 86 a 123 s), por isso o tempo de cada shard varia de 95 a 190 s.
+
+## 9.8 Testes, recusas e recuperação dos workflows de ciclo, detecção e identidade
+
+Cada workflow das seções 3.12 a 3.22 tem teste de contrato offline em `tests/contracts/`, que lê o YAML. As regras de
+cada recusa estão nos scripts de `pipeline/scripts/`, testados em `build_tests/` (que o CI roda no job `build`, no pacote
+fixado).
+
+| Workflow | Teste de contrato | Testes do script |
+| --- | --- | --- |
+| `consumer-smoke-dev.yml` | `test_consumer_smoke_dev_workflow.py` | `build_tests/test_consumer_smoke_dev.py` |
+| `cycle-dev.yml` | `test_cycle_dev_workflow.py` | `build_tests/test_cycle_orchestrator.py`, `test_cycle_actions_adapter.py` e `test_cycle_retry_policy.py` |
+| `cycle-schedule.yml` | `test_cycle_schedule_workflow.py` | `build_tests/test_cycle_schedule.py`, `test_cycle_necessity.py` e `test_cycle_baseline.py` |
+| `cycle-observe-dev.yml` | `test_cycle_observe_dev_workflow.py` | `build_tests/test_cycle_observer.py` |
+| `cycle-facts.yml` | `test_cycle_facts_workflow.py` | `build_tests/test_cycle_facts.py` |
+| `self-healing-detection-dev.yml` | `test_self_healing_detection_workflow.py` | `build_tests/test_self_healing_detection_inputs.py` |
+| `hom-d57-readback.yml` | `test_identity_d57_workflow.py` | `build_tests/test_identity_d57_receipt.py` |
+| `identity-gate.yml` | `test_identity_gate_workflow.py` | `build_tests/test_identity_gate.py` |
+| `mechanical-update*.yml` | `test_mechanical_update_*_workflow.py` | `build_tests/test_mechanical_update_*.py` |
+
+**Recusas.** A regra comum é falhar fechado: entrada fora do formato, ref ou SHA diferentes do despachado, ou evidência
+ausente terminam o run antes de qualquer escrita. O ciclo registra `HOLD` e não repete nem pula passos; a retomada é
+explícita (`resume_run`, seção 3.12). O avaliador não tem caminho mutável.
+
+**Recuperação.** O reparo de uma operação de promoção é `reconcile --mode repair` e `promote --resume`, no alcance dos
+runbooks; nenhum workflow roda `reconcile --mode repair`. `recover` não existe (capítulo 8).
+
+**O que o CI não prova.** Estes testes provam o contrato e a lógica offline. Eles não provam uma execução hospedada nem a
+primeira execução completa do ciclo DEV.
