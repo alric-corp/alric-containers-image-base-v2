@@ -1585,6 +1585,12 @@ class PlanVerifierTests(unittest.TestCase):
         change['after']['encryption_configuration'] = observed
         self.assertPasses('hom', plan)
 
+        for unknown in (True, {'encryption_configuration': [{'kms_key': True}]}):
+            with self.subTest(unknown=unknown):
+                change['after_unknown'] = unknown
+                self.assertIn(check, failed_checks(VERIFIER.verify('hom', plan)))
+        del change['after_unknown']
+
         for unexpected in (None, 'arn:aws:kms:sa-east-1:248908662184:key/example'):
             with self.subTest(before_key=unexpected):
                 change['before']['encryption_configuration'] = [{'encryption_type': 'AES256', 'kms_key': unexpected}]

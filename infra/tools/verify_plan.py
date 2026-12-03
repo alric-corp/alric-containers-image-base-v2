@@ -361,6 +361,7 @@ def _ecr_repository_check(changes, address, *, hom=False, initial_hom=False):
     read_back = [{'encryption_type': 'AES256', 'kms_key': ''}]
     before = change.get('before')
     if (hom and change.get('actions') == ['no-op'] and isinstance(before, dict)
+            and (unknown is None or isinstance(unknown, dict))
             and _json_equal(before.get('encryption_configuration'), read_back)
             and _json_equal(after.get('encryption_configuration'), read_back)):
         expected['encryption_configuration'] = read_back
