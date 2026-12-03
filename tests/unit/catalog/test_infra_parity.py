@@ -577,7 +577,8 @@ class CatalogParityTests(unittest.TestCase):
         bootstrap_hom = (INFRA / 'bootstrap-hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(
             encoding='ascii')
         hom = (INFRA / 'hom' / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii')
-        for text, count in ((dev, 69), (bootstrap, 6), (bootstrap_hom, 6), (hom, 69)):
+        initial = (INFRA / 'hom' / 'tests' / 'expected' / 'foundation-plan-addresses.txt').read_text(encoding='ascii')
+        for text, count in ((dev, 69), (bootstrap, 6), (bootstrap_hom, 6), (hom, 69), (initial, 45)):
             lines = text.splitlines()
             self.assertTrue(text.endswith('\n'))
             self.assertEqual(len(lines), count)
@@ -594,6 +595,9 @@ class CatalogParityTests(unittest.TestCase):
             for artifact in catalog_artifacts()
             for resource in ('aws_ecr_lifecycle_policy.this[0]', 'aws_ecr_repository.this')
         ))
+        deferred = {f'module.image_base_repository["{artifact}"].aws_ecr_lifecycle_policy.this[0]'
+                    for artifact in catalog_artifacts()}
+        self.assertEqual(initial.splitlines(), [line for line in hom.splitlines() if line not in deferred])
 
 
 class OfflineTestHygieneTests(unittest.TestCase):
@@ -648,10 +652,10 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertNotIn('NO_EXPIRATION', root_code)
         self.assertNotIn('image_base_lifecycle_decision', root_code)
         self.assertIn('self.account_id == local.account_id', root_code)
-        self.assertIn('condition     = module.retention_readiness.records_retention_ready', root_code)
-        self.assertIn('condition     = module.retention_readiness.image_base_lifecycle_ready', root_code)
-        self.assertIn('records_retention_ready    = false', root_code)
-        self.assertIn('image_base_lifecycle_ready = false', root_code)
+        self.assertIn('module.retention_readiness.records_lifecycle_profile == "NONE"', root_code)
+        self.assertIn('module.retention_readiness.image_base_lifecycle_policy == null', root_code)
+        self.assertRegex(root_code, r'records_retention_ready\s*= false')
+        self.assertRegex(root_code, r'image_base_lifecycle_ready\s*= false')
         self.assertFalse((INFRA / 'hom' / 'variables.tf').exists())
         self.assertEqual(root_code.count('object_lock_enabled = false'), 3)
         self.assertNotIn('object_lock_enabled = true', root_code)
@@ -659,12 +663,12 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertIn('kms_key_id       = null', root_code)
         self.assertEqual(load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json'),
                          HOM_IMAGE_BASE_LIFECYCLE)
-        self.assertIn('lifecycle_profile   = "NONE"', root_code)
+        self.assertRegex(root_code, r'records_lifecycle_profile\s*= "NONE"')
         readiness_module = hcl_code(
             (INFRA / 'modules' / 'hom-retention-readiness' / 'main.tf').read_text(encoding='ascii')
         )
-        self.assertIn('output "records_retention_ready"', readiness_module)
-        self.assertIn('output "image_base_lifecycle_ready"', readiness_module)
+        self.assertIn('!var.records_retention_ready && var.records_lifecycle_profile == "NONE"', readiness_module)
+        self.assertIn('!var.image_base_lifecycle_ready && var.image_base_lifecycle_policy == null', readiness_module)
         bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
         self.assertIn('sse_algorithm = "AES256"', bucket_module)
         self.assertIn('blocked_encryption_types = ["SSE-C"]', bucket_module)
@@ -678,7 +682,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         verifier = (INFRA / 'tools' / 'verify_plan.py').read_text(encoding='ascii')
         self.assertIn("ROOTS = ('bootstrap', 'bootstrap-hom', 'dev', 'hom')", verifier)
         self.assertIn("'no_kms_resources_or_permissions'", verifier)
-        self.assertEqual(len(contract_addresses('hom')), 69)
+        self.assertEqual(len(contract_addresses('hom')), 45)
         self.assertEqual(len(contract_addresses('bootstrap-hom')), 6)
 
     def test_providers_backends_and_module_versions_are_the_contract_text(self):
@@ -1118,13 +1122,13 @@ class EcrLifecycleTests(unittest.TestCase):
     def test_hom_image_base_lifecycle_expires_only_explicitly_retired_manifests(self):
         addresses = contract_addresses('hom')
         self.assertEqual(len([item for item in addresses if item.startswith('module.image_base_repository[')]),
-                         2 * len(catalog_artifacts()))
+                         len(catalog_artifacts()))
         self.assertIn('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', addresses)
         self.assertNotIn('module.records_bucket.aws_s3_bucket_lifecycle_configuration.this[0]', addresses)
         main = (INFRA / 'hom' / 'main.tf').read_text(encoding='ascii')
-        self.assertIn('lifecycle_profile   = "NONE"', main)
-        self.assertIn('lifecycle_policy = file("${path.module}/policies/ecr-lifecycle-image-base.json")', main)
-        self.assertIn('image_base_lifecycle_ready = false', main)
+        self.assertRegex(main, r'records_lifecycle_profile\s*= "NONE"')
+        self.assertRegex(main, r'image_base_lifecycle_policy\s*= null')
+        self.assertRegex(main, r'image_base_lifecycle_ready\s*= false')
         document = load_json(INFRA / 'hom' / 'policies' / 'ecr-lifecycle-image-base.json')
         self.assertEqual(document, HOM_IMAGE_BASE_LIFECYCLE)
         selection = document['rules'][0]['selection']
@@ -1185,10 +1189,19 @@ for artifact in catalog_artifacts():
 
 
 def contract_addresses(root):
-    return (INFRA / root / 'tests' / 'expected' / 'plan-addresses.txt').read_text(encoding='ascii').splitlines()
+    name = 'foundation-plan-addresses.txt' if root == 'hom' else 'plan-addresses.txt'
+    return (INFRA / root / 'tests' / 'expected' / name).read_text(encoding='ascii').splitlines()
 
 
 def planned_after(root, address):
+    if root == 'hom':
+        if address == 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]':
+            return {'policy': POLICY_FILES[(root, address)].read_text(encoding='ascii'),
+                    'repository': 'distroless-v2-conformance'}
+        for module, arn in (('conformance_bucket', HOM_CONFORMANCE_ARN),
+                            ('conformance_unversioned_bucket', HOM_UNVERSIONED_ARN)):
+            if address == f'module.{module}.aws_s3_bucket_lifecycle_configuration.this[0]':
+                return {'bucket': arn.removeprefix('arn:aws:s3:::')}
     if (root, address) in POLICY_FILES:
         return {'policy': POLICY_FILES[(root, address)].read_text(encoding='ascii')}
     if address.endswith('.aws_ecr_lifecycle_policy.this[0]'):
@@ -1279,13 +1292,35 @@ class PlanVerifierTests(unittest.TestCase):
         self.assertIn('address_set', failed_checks(report))
         self.assertEqual(report['result'], 'FAIL')
 
+    def test_initial_hom_refuses_an_image_base_lifecycle(self):
+        plan = synthetic_plan('hom')
+        policy = copy.deepcopy(change_of(plan, 'module.conformance_repository.aws_ecr_lifecycle_policy.this[0]'))
+        policy['module_address'] = 'module.image_base_repository["go1-25"]'
+        policy['address'] = policy['module_address'] + '.aws_ecr_lifecycle_policy.this[0]'
+        policy['change']['after']['repository'] = 'image-base-go1-25'
+        plan['resource_changes'].append(policy)
+        self.assertIn('address_set', failed_checks(VERIFIER.verify('hom', plan)))
+
+    def test_initial_hom_confines_disposable_lifecycles_to_conformance(self):
+        suffix = 'aws_s3_bucket_lifecycle_configuration.this[0]'
+        for address, field, wrong in (
+            (f'module.conformance_bucket.{suffix}', 'bucket', HOM_RECORDS_ARN.removeprefix('arn:aws:s3:::')),
+            (f'module.conformance_unversioned_bucket.{suffix}', 'bucket', None),
+            ('module.conformance_repository.aws_ecr_lifecycle_policy.this[0]', 'repository', 'image-base-go1-25'),
+            ('module.records_bucket.aws_s3_bucket.this', 'lifecycle_rule', [{'enabled': True}]),
+        ):
+            with self.subTest(address=address):
+                plan = synthetic_plan('hom')
+                change_of(plan, address)['change']['after'][field] = wrong
+                self.assertIn('conformance_lifecycle_targets', failed_checks(VERIFIER.verify('hom', plan)))
+
     def test_py23_contract_plans_pass_new_resumed_and_stable(self):
         # After amendment 632c82b the DEV root has 53 managed addresses (the four
         # module.conformance_role.* were removed) and 20 policy checks (the conformance
         # role inline policy was removed). The dev-only trust check became no_iam_resources.
         # The two Python -dev repositories (#122) add 4 addresses and 2 lifecycle policies: 57 and 22.
         # D11 adds six repositories and their lifecycle policies to each data root.
-        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 69), ('hom', 69)):
+        for root, count in (('bootstrap', 6), ('bootstrap-hom', 6), ('dev', 69), ('hom', 45)):
             addresses = contract_addresses(root)
             for form, existing in (('new', ()), ('resumed', addresses[: count // 2]), ('stable', addresses)):
                 with self.subTest(root=root, form=form):
@@ -1303,7 +1338,7 @@ class PlanVerifierTests(unittest.TestCase):
                         'bootstrap': 1,
                         'bootstrap-hom': 1,
                         'dev': 28,
-                        'hom': 28,
+                        'hom': 4,
                     }[root]
                     self.assertEqual(sum(check.startswith('policy ') for check in checks), expected_policies)
                     self.assertEqual(sum(check == 'no_iam_resources' for check in checks), 1)

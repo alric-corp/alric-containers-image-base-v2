@@ -176,7 +176,7 @@ class SavedBootstrapTests(unittest.TestCase):
                 S.verify(path, digest, INFRA, V.loads, V._json_equal, V._verify)
 
     def test_mode_rejects_other_roots_mixed_inputs_and_incomplete_export_as_json(self):
-        for root in ('dev', 'hom', 'bootstrap'):
+        for root in ('dev', 'bootstrap'):
             with redirect_stdout(io.StringIO()) as buf:
                 self.assertEqual(V.main(['--root', root, '--saved-plan', 'secret', '--expected-sha256', '0' * 64]), 1)
             self.assertNotIn('secret', buf.getvalue())
