@@ -22,7 +22,7 @@ PROOF = 'f' * 64
 BASE = 'b' * 40
 RELEASE = f'pipeline/release/{UNIT}/'
 FRAMEWORKS = ROOT / 'pipeline' / 'frameworks'
-READY = frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'})  # a future state of the tools; today only D46 is ready
+READY = cov.CANDIDATE_READY
 
 
 def sha(data):
@@ -335,19 +335,39 @@ class RouteInTheChainTests(Base):
 
 
 class CandidateToolsTests(Base):
-    def test_today_the_closure_and_the_proof_tools_cannot_evaluate_a_candidate_so_the_chain_refuses_before_any_step(self):
+    def test_a_tool_that_cannot_evaluate_a_candidate_makes_the_chain_refuse_before_any_step(self):
+        # after #348 the three tools are ready; the refusal stays for any state in which one of them is not (fail closed, nothing fetched)
+        self.assertEqual(cov.CANDIDATE_READY, frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'}))
         fake = Fake(self.root)
-        with self.assertRaises(Hold) as caught:
-            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
-                            work_dir=self.root / 'w', runner=fake, env={}, frameworks_dir=FRAMEWORKS)
-        self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
+        for ready in (frozenset(), frozenset({'d46_non_regression.py'}), frozenset({'d41_closure.py', 'd41_source_proof.py'}),
+                      frozenset({'d46_non_regression.py', 'd41_closure.py'}), frozenset({'d46_non_regression.py', 'd41_source_proof.py'})):
+            with self.subTest(ready=sorted(ready)):
+                with self.assertRaises(Hold) as caught:
+                    cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
+                                    work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
+                self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
         self.assertEqual(fake.calls, [])  # nothing ran, nothing was fetched
-        self.assertEqual(cov.CANDIDATE_READY, frozenset({'d46_non_regression.py'}))
-        for ready in (frozenset(), frozenset({'d41_closure.py'}), frozenset({'d41_source_proof.py'})):
-            with self.assertRaises(Hold) as caught:
-                cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
-                                work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
-            self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
+
+    def test_the_closure_and_the_source_proof_name_the_candidate_with_the_same_three_arguments(self):
+        # contract of #348 (IR 7369676393 §4): capturar, recortar and verificar of c1 and c3, and decidir of c1, get --repo, --version, --medicao of step 2
+        fake, lines = Fake(self.root), []
+
+        def recording(argv, cwd, capture_output, timeout, check, env):
+            lines.append([str(part) for part in argv])
+            return fake(argv, cwd, capture_output, timeout, check, env)
+        cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE, work_dir=self.root / 'w2', runner=recording,
+                        env={}, frameworks_dir=FRAMEWORKS)
+        measurement = self.root / 'w2' / 'measure' / 'medicao.json'
+        want = ['--repo', str(self.repo), '--version', VERSION, '--medicao', str(measurement)]
+        seen = set()
+        for argv in lines:
+            tool, mode = Path(argv[2]).name, argv[3]
+            if tool in ('d41_closure.py', 'd41_source_proof.py'):
+                self.assertEqual([a for a in argv if a in ('--repo', '--version', '--medicao')], ['--repo', '--version', '--medicao'], (tool, mode))
+                at = argv.index('--repo')
+                self.assertEqual(argv[at:at + 6], want, (tool, mode))
+                seen.add((tool, mode))
+        self.assertEqual(seen, {(t, m) for t in ('d41_closure.py', 'd41_source_proof.py') for m in ('capturar', 'recortar', 'verificar')} | {('d41_closure.py', 'decidir')})
 
 
 class CompareTests(Base):
@@ -735,8 +755,8 @@ class VerifyCollectorTests(Base):
             {'result': 'PASS', 'code': 'reproduced', 'differences': [], 'regressions': [{'cve': 'x'}]}).encode(), b'')}))
         self.assertEqual(out['reasons'][0]['code'], 'D46_NOT_PASSED')
 
-        def today(**kwargs):  # the tools of today: c1 and c3 are not ready for a candidate
-            return cov.recalculate(runner=Fake(self.root), env={}, ready=cov.CANDIDATE_READY, frameworks_dir=FRAMEWORKS, **kwargs)
+        def today(**kwargs):  # a state in which c1 and c3 cannot judge a candidate
+            return cov.recalculate(runner=Fake(self.root), env={}, ready=frozenset({'d46_non_regression.py'}), frameworks_dir=FRAMEWORKS, **kwargs)
         out, _ = self.verify(today)
         self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'TOOL_NOT_FOR_CANDIDATE'))
 
@@ -834,13 +854,25 @@ class ToolArgumentsTests(unittest.TestCase):
             checked = 0
             for argv in lines:
                 tool, mode = Path(argv[2]).name, argv[3]
-                if mode in ('capturar', 'adquirir'):  # the two that use the network are never run
+                if mode == 'capturar' and tool == 'd46_non_regression.py':  # uses the network
+                    continue
+                if mode == 'adquirir':  # K16: the real parser; the trust commit of this test is no commit, so the tool refuses BEFORE any network use
+                    done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
+                    self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
+                    self.assertTrue(done.stdout.startswith('RESULT FAIL') and 'trust' in done.stdout, (tool, mode, done.stdout[-200:]))
+                    checked += 1
+                    continue
+                if mode == 'capturar':  # K16: c1 and c3 capturar refuse a candidate tree that is not a directory BEFORE any network use (repo_dir here does not exist)
+                    done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
+                    self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
+                    self.assertTrue(done.stdout.startswith('RESULT FAIL') and 'candidate tree' in done.stdout, (tool, mode, done.stdout[-200:]))
+                    checked += 1
                     continue
                 done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
                 self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
                 self.assertNotEqual(done.returncode, 2 if not done.stdout.startswith('RESULT') else -1, (tool, mode, done.stdout[-200:]))
                 checked += 1
-            self.assertGreaterEqual(checked, 7)
+            self.assertGreaterEqual(checked, 10)
 
 
 if __name__ == '__main__':

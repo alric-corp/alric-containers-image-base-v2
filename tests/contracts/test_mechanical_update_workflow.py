@@ -439,6 +439,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("if COVERAGE_CLASS_ENABLED is not True:", first)
         self.assertIn("raise Hold('CLASS_NOT_ENABLED'", first)
 
+    def test_verify_checks_gpg_and_gpgv_before_the_recalculation_and_with_no_secret(self):
+        steps = load(TEXT)['jobs']['verify']['steps']
+        names = [step.get('name') for step in steps]
+        tools = names.index('Check the tools of the coverage recalculation')
+        self.assertLess(tools, names.index('Verify the pull request'))
+        step = steps[tools]
+        self.assertTrue(set(step) <= {'name', 'run'})  # no env, no secret, no action
+        self.assertIn('for tool in gpg gpgv', step['run'])
+        self.assertIn('exit 2', step['run'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -112,6 +112,15 @@ jobs:
           path: candidate
           persist-credentials: false
 
+      - name: Check the tools of the coverage recalculation
+        # the signature of the release (adquirir, montar) and of the C source proofs are checked with gpg and gpgv; the runner image has them, and a
+        # run that does not must stop here, by name, not as a signature failure in the middle of a 90 minute chain
+        run: |
+          set -eu
+          for tool in gpg gpgv; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is not available on the runner"; exit 2; }
+          done
+
       - name: Verify the pull request
         id: decide
         env:

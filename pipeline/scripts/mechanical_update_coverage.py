@@ -40,11 +40,12 @@ HEX64 = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 ARCHES = ('amd64', 'arm64')
 STEPS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
-# The tools that can evaluate a CANDIDATE release (code from the protected checkout, the candidate as data plus --version, the inventory from
-# the authenticated measurement). D46 already can; the closure (c1) and the source proof (c3) today evaluate only the release of the tree they
-# run from (OP 3, 02/12): until a D41 slice changes them, the chain refuses (TOOL_NOT_FOR_CANDIDATE) instead of building on a circular reading.
-CANDIDATE_READY = frozenset({'d46_non_regression.py'})
-NEEDS_CANDIDATE = ('d41_closure.py', 'd41_source_proof.py')
+# The tools that can evaluate a CANDIDATE release (code and keys from the protected checkout, the candidate as data through --repo, --version and --medicao,
+# the inventory from the authenticated measurement of step 2). D46 and, since #348 (c4: each architecture bound to its official tarball in the PINS,
+# the c3 cut bound to the same PINS and measurement as the c1), the closure (c1) and the source proof (c3). A tool missing here makes the chain refuse
+# (TOOL_NOT_FOR_CANDIDATE) before any step, instead of building on a circular reading.
+CANDIDATE_READY = frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'})
+NEEDS_CANDIDATE = ('d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py')  # all three: a tool that cannot judge a candidate is a HOLD
 
 
 def official_route(unit, frameworks_dir):
@@ -190,11 +191,13 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
 
     # 5. the closure (c1) and 6. the source proof (c3): each captured by this job, cut offline and verified
     outputs = {}
+    # both name the candidate with the same three arguments (contract of #348): the tree of the PR as data, its version, the measurement of step 2
+    candidate = ['--repo', repo_dir, '--version', version, '--medicao', measurement / 'medicao.json']
     for step, tool, folder in (('fechamento_c1', 'd41_closure.py', 'closure'), ('prova_c3', 'd41_source_proof.py', 'proof')):
         taken, sources = work / folder / 'capture', work / folder / 'sources'
         (work / folder).mkdir()
-        for mode, args, want in (('capturar', [taken, '--units', unit], 'RESULT PASS'), ('recortar', [taken, sources], 'RESULT PASS'),
-                                 ('verificar', [sources, taken], 'RESULT PASS reproduced')):
+        for mode, args, want in (('capturar', [taken, '--units', unit, *candidate], 'RESULT PASS'), ('recortar', [taken, sources, *candidate], 'RESULT PASS'),
+                                 ('verificar', [sources, taken, *candidate], 'RESULT PASS reproduced')):
             proc = run(step, py + [scripts / tool, mode] + args, cwd=trusted, env=env, runner=runner)
             result_line(step, proc, want=want)
         outputs[step] = sources
@@ -203,7 +206,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
     # 7. the closure composed with the source proof, twice: the same bytes
     decided = []
     for _ in range(2):
-        proc = run('decidir', py + [scripts / 'd41_closure.py', 'decidir', outputs['fechamento_c1'], '--prova-fonte', outputs['prova_c3'], '--json'],
+        proc = run('decidir', py + [scripts / 'd41_closure.py', 'decidir', outputs['fechamento_c1'], '--prova-fonte', outputs['prova_c3'], '--json', *candidate],
                    cwd=trusted, env=env, runner=runner)
         if proc.returncode != 0 or (proc.stdout or b'').startswith(b'RESULT FAIL') or not proc.stdout:
             raise Hold('DECIDIR_NOT_PASSED', (whole_line(proc.stdout)[:200] if proc.stdout else f'saída {proc.returncode}'))
