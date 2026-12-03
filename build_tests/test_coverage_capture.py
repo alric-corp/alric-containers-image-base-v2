@@ -77,6 +77,8 @@ class Tools:
         return 0, b'RESULT PASS measured amd64=aa arm64=bb inventory=21 empty=-\n'
 
     def d46_non_regression_capturar(self, args):
+        if '--cvelist-bulk' in args:  # the D46 keeps its copy of the c1's package, as the real one does
+            self.write(Path(args[1]) / 'files' / 'cvelist-bulk', Path(self.value(args, '--cvelist-bulk')).read_bytes())
         self.write(Path(args[1]) / 'coleta.json', json.dumps({'complete': True, 'records': []}).encode())
         return 0, b'RESULT PASS captured\n'
 
@@ -198,7 +200,14 @@ class OneRunTests(CaptureCase):
             self.assertEqual((repo / f'pipeline/release/{UNIT}/v{VERSION}' / name).read_bytes(), f'{name} of {VERSION}'.encode())
         # the manifest: every file of the artifact by its SHA-256, the trust commit and the package of both
         manifest = json.loads((self.out / 'MANIFEST.json').read_text())
-        self.assertEqual(set(manifest), {'schema', 'unit', 'version', 'trusted_sha', 'cvelist', 'files'})
+        self.assertEqual(set(manifest), {'schema', 'unit', 'version', 'trusted_sha', 'cvelist', 'files', 'shared'})
+        # the package once: under bulk/, and named where each capture held it
+        self.assertEqual(manifest['shared'], {f'{name}/files/cvelist-bulk': 'bulk/cvelist-bulk' for name in ('c1', 'c3', 'd46')})
+        self.assertEqual(manifest['files']['bulk/cvelist-bulk'], sha(BULK))
+        self.assertEqual((self.out / 'bulk' / 'cvelist-bulk').read_bytes(), BULK)
+        for rel in manifest['shared']:
+            self.assertFalse((self.out / rel).exists(), rel)
+            self.assertNotIn(rel, manifest['files'])
         self.assertEqual((manifest['schema'], manifest['unit'], manifest['version'], manifest['trusted_sha']),
                          (cc.SCHEMA, UNIT, VERSION, self.head))
         self.assertEqual(manifest['cvelist'], {'tag': TAG, 'sha256': sha(BULK), 'commit': COMMIT})
@@ -206,7 +215,7 @@ class OneRunTests(CaptureCase):
         self.assertEqual(sorted(manifest['files']), on_disk)
         for rel, digest in manifest['files'].items():
             self.assertEqual(sha((self.out / rel).read_bytes()), digest, rel)
-        self.assertEqual({rel.split('/')[0] for rel in manifest['files']}, {'release', 'd46', 'c1', 'c3', 'proposta'})
+        self.assertEqual({rel.split('/')[0] for rel in manifest['files']}, {'release', 'd46', 'c1', 'c3', 'proposta', 'bulk'})
         self.assertEqual(document['files'], manifest['files'])
 
     def test_the_proposal_is_the_closed_set_of_the_class(self):
@@ -278,6 +287,12 @@ class NothingPartialTests(CaptureCase):
             with self.subTest(case=case):
                 self.setUp()
                 self.refused(step, {key: change})
+
+    def test_a_capture_that_holds_other_bytes_than_the_package_is_never_published(self):
+        def other_copy(args, out):
+            Tools.write(Path(args[1]) / 'files' / 'cvelist-bulk', b'another package')
+            return out
+        self.refused('manifest', {('d46_non_regression.py', 'capturar'): other_copy})
 
     def test_a_closure_not_named_by_its_digest_is_refused(self):
         def misnamed(args, out):

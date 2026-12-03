@@ -17,9 +17,11 @@ One run, with the code and the keys of the checkout it runs from (the trust comm
 5. with no network, the files of the pull request of the class derived from those captures by the same code
    (``proposta/``): the D46 cut and its evidence, verified again against the capture; the c1 and c3 cuts verified,
    the closure composed twice to the same bytes; the assessment proposed by ``node_gate.py avaliar``;
-6. ``MANIFEST.json``: the SHA-256 of every file, the unit, the version, the trust commit and the cvelistV5 package.
+6. the cvelistV5 package once: the c1, the c3 and the D46 hold the same bytes, published once under ``bulk/``;
+7. ``MANIFEST.json``: the SHA-256 of every file, the unit, the version, the trust commit, the cvelistV5 package and
+   ``shared`` (where each capture holds the package: the consumer puts ``bulk/cvelist-bulk`` back at those paths).
 
-The output folder is the artifact: ``release/``, ``d46/``, ``c1/``, ``c3/``, ``proposta/`` and ``MANIFEST.json``.
+The output folder is the artifact: ``release/``, ``d46/``, ``c1/``, ``c3/``, ``proposta/``, ``bulk/`` and ``MANIFEST.json``.
 Any step that does not pass ends the run with ``RESULT FAIL <step>: ...`` (exit 1) and no MANIFEST: a partial capture
 is never published. Nothing here decides: the consumer does, on its own derivation.
 """
@@ -281,9 +283,27 @@ def capture(unit: str, version: str, out: Path, work: Path, trusted: Path = TRUS
     for name in RELEASE_FILES:
         shutil.copyfile(produced / f"v{version}" / name, versioned / name)
 
-    # 6. the manifest, last: every file, by its SHA-256
+    # 6. the package once: the c1, the c3 and the D46 hold the same bytes (the c1's); they are published once, under
+    # bulk/, and the MANIFEST names where each capture holds them (``shared``), so a run uploads them once
+    (out / "bulk").mkdir()
+    shared_bulk = out / "bulk" / "cvelist-bulk"
+    os.replace(c1 / "files" / "cvelist-bulk", shared_bulk)
+    if file_sha256(shared_bulk) != package["sha256"]:
+        raise CaptureFailed("manifest", "the package of the closure changed during the run")
+    shared = {}
+    for captured in (c1, c3, d46):
+        rel = f"{captured.name}/files/cvelist-bulk"
+        copy = out / rel
+        if captured is not c1:
+            if copy.is_symlink() or not copy.is_file() or file_sha256(copy) != package["sha256"]:
+                raise CaptureFailed("manifest", f"{rel} is not the package of the closure")
+            copy.unlink()
+        shared[rel] = "bulk/cvelist-bulk"
+
+    # 7. the manifest, last: every file, by its SHA-256
     files = {rel: file_sha256(out / rel) for rel in walk_files(out)}
-    document = {"schema": SCHEMA, "unit": unit, "version": version, "trusted_sha": trusted_sha, "cvelist": package, "files": files}
+    document = {"schema": SCHEMA, "unit": unit, "version": version, "trusted_sha": trusted_sha, "cvelist": package, "files": files,
+                "shared": shared}
     (out / "MANIFEST.json").write_text(json.dumps(document, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return {**document, "gate_preview": last_line(preview.stdout)[:300]}
 

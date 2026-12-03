@@ -79,7 +79,7 @@ class CoverageCaptureWorkflowTests(unittest.TestCase):
         self.assertNotIn('if', publish)  # the default: only after every step before it passed
         self.assertEqual(publish['with'], {'name': 'coverage-capture-r${{ github.run_id }}-a${{ github.run_attempt }}',
                                            'path': '${{ runner.temp }}/coverage-capture/artifact',
-                                           'if-no-files-found': 'error', 'retention-days': 7, 'compression-level': 0})
+                                           'if-no-files-found': 'error', 'retention-days': 90, 'compression-level': 0})
         self.assertEqual(NAMES[-1], 'Publish the capture')
         self.assertEqual(len(re.findall(r'upload-artifact@', TEXT)), 1)
 

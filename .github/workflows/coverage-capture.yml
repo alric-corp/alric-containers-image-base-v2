@@ -80,5 +80,5 @@ jobs:
           name: coverage-capture-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/coverage-capture/artifact
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
           compression-level: 0

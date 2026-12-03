@@ -1103,7 +1103,10 @@ artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflo
    - a árvore candidata como dado;
    - a c1 primeiro; depois a D46 e a c3, ambas no pacote do cvelistV5 da c1 (os registros CVE 5 da D46 saem desse pacote, não do `cveawg`), uma vez cada;
    - e, sem rede, a `proposta/`: o conjunto fechado da classe `coverage_evidence`.
-5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>` (7 dias), com `release/`, `d46/`, `c1/`, `c3/`, `proposta/` e `MANIFEST.json`. A publicação só acontece se a captura passou.
+5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>`, só se a captura passou.
+   - A retenção é de 90 dias, como evidência (RD-09, em `.github/artifact-retention.json`).
+   - O conteúdo: `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` e `MANIFEST.json`.
+   - O pacote do cvelistV5 vai uma vez só, em `bulk/cvelist-bulk`. O `MANIFEST.json` (`shared`) diz onde cada captura o tinha, e o consumidor o põe de volta nesses caminhos.
 
 **Falha fechada.** Uma captura incompleta da D46, um registro faltando na c1 ou na c3, a c3 noutro pacote, um recorte que não se reproduz, uma composição que muda entre duas execuções, ou um `avaliar` sem proposta: qualquer um termina em `RESULT FAIL <passo>`, sem `MANIFEST.json` e sem artifact.
 
