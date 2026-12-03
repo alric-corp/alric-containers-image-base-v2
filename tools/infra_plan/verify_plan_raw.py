@@ -17,6 +17,9 @@ raw plan needs and phase 1 could not see:
 * an address listed twice in ``resource_changes`` (any mode) is a HOLD, and a repeated address cannot hide an action;
 * ``importing`` anywhere in a change, and any ``aws_iam_*`` or ``aws_ecr_registry``/``aws_ecr_repository_policy``
   style resource by address or by ``type`` field, are a HOLD (explicit IAM, not only by address pattern);
+* type, name, mode and provider of every change must agree with its address (a creation at an ECR address with
+  another ``type`` or provider, or a read of the identity address with another ``type``, is a HOLD);
+* ``previous_address`` in any change, data reads included, is a HOLD (a move is not an increment in either mode);
 * the managed changes go through ``check_plan_changes`` (update, delete, replace, move, forget, create outside the
   increment, any resource outside the two admitted types);
 * a data source read follows the rule of ``infra/tools/verify_plan.py`` (``_data_check``, CL-10 section 6.9): only the
@@ -53,7 +56,15 @@ d17 = _load('infra_plan_verify_plan_increment', 'verify_plan_increment.py')
 inc = _load('infra_plan_ecr_catalog_increment', 'ecr_catalog_increment.py')
 vp = d17.vp
 VerificationError = vp.VerificationError
+ADDRESS = re.compile(r'(?:^|\.)(data\.)?(aws_[a-z0-9_]+)\.([A-Za-z0-9_-]+)(?:\[[^\]]*\])?$')
 IAM_TYPE = re.compile(r'^aws_iam_|^aws_ecr_(registry|repository_policy|replication|pull_through)')
+
+
+def _identity_agrees(change):
+    found = ADDRESS.search(change['address'])
+    return bool(found and change.get('type') == found.group(2) and change.get('name') == found.group(3)
+                and change.get('mode') == ('data' if found.group(1) else 'managed')
+                and change.get('provider_name') == vp.PROVIDER)
 
 
 def _plan_checks(plan, observed, increment, report):
@@ -68,6 +79,10 @@ def _plan_checks(plan, observed, increment, report):
                  if isinstance(change.get('type'), str) and IAM_TYPE.search(change['type'])
                  or vp.IAM_RESOURCE.search(change['address']))
     report.add('no_explicit_iam_or_registry_resource', not iam, f'present {iam}' if iam else 'none')
+    misfit = sorted(change['address'] for change in changes if not _identity_agrees(change))
+    report.add('type_and_provider_match_the_address', not misfit, f'mismatch {misfit}' if misfit else 'every change agrees')
+    moved = sorted(change['address'] for change in changes if change.get('previous_address') is not None)
+    report.add('no_moved_address', not moved, f'moved {moved}' if moved else 'no move')
     managed = [{'address': change['address'], 'actions': change['change'].get('actions'),
                 'previous_address': change.get('previous_address')}
                for change in changes if change.get('mode') != 'data']

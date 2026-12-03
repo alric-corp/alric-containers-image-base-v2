@@ -146,6 +146,37 @@ class Refuses(unittest.TestCase):
         change(p, EXISTING)['previous_address'] = 'module.old.aws_ecr_repository.this'
         self.hold(run(V, p), 'managed_changes_are_the_increment')
 
+    def test_a_creation_whose_type_or_provider_disagrees_with_its_address_is_a_hold(self):
+        for field, value in (('type', 'aws_s3_bucket'), ('type', 'aws_ecr_lifecycle_policy'), ('type', None),
+                             ('provider_name', 'registry.terraform.io/other/aws'), ('provider_name', None),
+                             ('name', 'other'), ('mode', 'data')):
+            with self.subTest(field=field, value=value):
+                p = plan()
+                change(p, CREATED)[field] = value
+                self.hold(run(V, p), 'type_and_provider_match_the_address')
+
+    def test_the_identity_read_with_another_type_provider_or_mode_is_a_hold(self):
+        for field, value in (('type', 'aws_s3_bucket'), ('provider_name', 'registry.terraform.io/other/aws'),
+                             ('mode', 'managed')):
+            with self.subTest(field=field):
+                p = plan()
+                read = data_read(IDENTITY)
+                read[field] = value
+                p['resource_changes'].append(read)
+                self.hold(run(V, p), 'type_and_provider_match_the_address')
+
+    def test_a_read_of_the_identity_with_previous_address_is_a_hold(self):
+        p = plan()
+        read = data_read(IDENTITY)
+        read['previous_address'] = 'data.aws_caller_identity.old'
+        p['resource_changes'].append(read)
+        self.hold(run(V, p), 'no_moved_address')
+
+    def test_previous_address_on_a_creation_is_a_hold_with_the_move_check(self):
+        p = plan()
+        change(p, CREATED)['previous_address'] = 'module.old.aws_ecr_repository.this'
+        self.hold(run(V, p), 'no_moved_address', 'managed_changes_are_the_increment')
+
     def test_prior_state_that_does_not_match_the_observation(self):
         p = plan()
         for module in p['prior_state']['values']['root_module']['child_modules']:
@@ -264,6 +295,26 @@ def probe(m):
                 return m.main(['--plan-json', str(Path(directory, 'p.json')), '--observed', str(Path(directory, 's.json')),
                                '--layout', 'singleton'])
 
+    def mismatched_type():
+        return with_change(CREATED, lambda c: c.__setitem__('type', 'aws_s3_bucket'))
+
+    def mismatched_provider():
+        return with_change(CREATED, lambda c: c.__setitem__('provider_name', 'registry.terraform.io/other/aws'))
+
+    def read_with_type():
+        p = plan()
+        read = data_read(IDENTITY)
+        read['type'] = 'aws_s3_bucket'
+        p['resource_changes'].append(read)
+        return p
+
+    def read_with_move():
+        p = plan()
+        read = data_read(IDENTITY)
+        read['previous_address'] = 'data.aws_caller_identity.old'
+        p['resource_changes'].append(read)
+        return p
+
     def detail(document):
         return document['checks'][0].get('detail', '')
 
@@ -275,6 +326,10 @@ def probe(m):
         'repeated_named': lambda: 'no_repeated_address' in failed(decision(duplicate())),
         'importing_named': lambda: 'no_importing' in failed(decision(importing())),
         'iam_type_named': lambda: 'no_explicit_iam_or_registry_resource' in failed(decision(iam())),
+        'type_named': lambda: 'type_and_provider_match_the_address' in failed(decision(mismatched_type())),
+        'provider_named': lambda: 'type_and_provider_match_the_address' in failed(decision(mismatched_provider())),
+        'read_type_hold': lambda: decision(read_with_type())['decision'] == 'HOLD',
+        'read_move_hold': lambda: decision(read_with_move())['decision'] == 'HOLD',
         'other_read_named': lambda: 'data_source_reads_are_the_identity_only' in failed(decision(other_read())),
         'prior_name_named': lambda: 'prior_state_is_the_observation' in failed(decision(wrong_name())),
         'policy_only_named': lambda: 'policy-only' in detail(decision(observed=observe(BEFORE + NEW, policies=BEFORE + NEW[1:]))),
@@ -312,6 +367,10 @@ MUTANTS = (
     ('R10 type error not caught', 'except (TypeError, ValueError) as error:', 'except ValueError as error:', 'bad_observation_type'),
     ('R11 raw checks skipped', 'if isinstance(plan, dict):', 'if False:', 'repeated_named'),
     ('R12 exit code always zero', "return 0 if document['decision'] == 'GO' else 1", 'return 0', 'cli_exit_one_on_hold'),
+    ('R14 type not compared', "change.get('type') == found.group(2) and", 'True and', 'type_named'),
+    ('R15 provider not compared', "and change.get('provider_name') == vp.PROVIDER)", ')', 'provider_named'),
+    ('R16 move not looked for in data reads', "if change.get('previous_address') is not None)", 'if False)', 'read_move_hold'),
+    ('R17 identity check dropped', 'for change in changes if not _identity_agrees(change))', 'for change in changes if False)', 'read_type_hold'),
     ('R13 bad observation accepted', "except inc.IncrementRefused as error:\n        document['checks']",
      "except ZeroDivisionError as error:\n        document['checks']", 'bad_observation_content'),
 )
