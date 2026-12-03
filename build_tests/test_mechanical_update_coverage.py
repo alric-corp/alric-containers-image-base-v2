@@ -531,6 +531,166 @@ class EligibilityClassTests(DecisionTests):
         self.assertEqual(self.base.decide(update)['decision'], 'ELIGIBLE')  # the recipe update is unchanged
 
 
+class VerifyCollectorTests(Base):
+    """The collector of the verify job for the class: the PR's files from the git objects of the head, the recomputed ones from the real chain (with the
+    doubles of the tools), to the real decision. The path of the recipe update is untouched (its own suite)."""
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(ROOT / 'build_tests'))
+        import test_mechanical_update_verify as tv
+        self.tv = tv
+        (self.trusted / 'pipeline' / 'release' / UNIT / 'v22.23.5').mkdir(parents=True)
+        approved = self.trusted / 'pipeline' / 'release' / UNIT / 'coverage' / 'd41-closure'
+        approved.mkdir(parents=True)
+        (approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
+        self.n = 0
+        (files, _), _ = self.recalc()
+        self.recomputed = files
+        self.extra = {RELEASE + f'v{VERSION}/PINS': b'pins\n', RELEASE + 'coverage/non-regression.json': b'{}\n'}
+        self.repo = tv.FakeRepo(UNIT)
+        self.repo.base = {'README.md': b'readme\n'}
+        self.repo.head = {**self.repo.base, **self.recomputed, **self.extra}
+        self.repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+
+    def chain(self, **override):
+        calls = []
+
+        def recalculation(**kwargs):
+            calls.append(kwargs)
+            return cov.recalculate(runner=Fake(self.root, override=override), env={}, ready=READY, frameworks_dir=FRAMEWORKS, **kwargs)
+        recalculation.calls = calls
+        return recalculation
+
+    def verify(self, recalculation=None, repo=None, expected=None, **over):
+        tv = self.tv
+        repo = repo or self.repo
+        head_reader, file_reader = tv.readers(repo)
+        self.n += 1
+        recalculation = recalculation or self.chain()
+        return tv.verify.verify(tv.FakeReadApi(repo), 301, tv.POLICY, self.trusted, self.repo_dir(), expected or tv.HEAD, tv.stub_generator(repo),
+                                head_reader, file_reader, recalculation, self.root / f'w{self.n}'), recalculation
+
+    def repo_dir(self):
+        return '/candidate'
+
+    def test_the_pr_that_holds_exactly_the_recomputed_bytes_is_eligible_and_nothing_ran_from_the_candidate(self):
+        out, recalculation = self.verify()
+        self.assertEqual((out['decision'], out['reasons'] if out['decision'] != 'ELIGIBLE' else []), ('ELIGIBLE', []), out)
+        self.assertEqual((out['unit'], out['old_version'], out['new_version']), (UNIT, '22.23.5', VERSION))
+        self.assertEqual(out['files'], sorted(self.repo.head.keys() - {'README.md'}))
+        kwargs = recalculation.calls[0]
+        self.assertEqual((kwargs['unit'], kwargs['version'], kwargs['base_sha'], str(kwargs['repo_dir'])), (UNIT, VERSION, self.tv.BASE, '/candidate'))
+        self.assertEqual(str(kwargs['trusted_dir']), str(self.trusted))  # code and keys: the protected checkout
+
+    def test_every_difference_between_the_pr_and_the_recomputed_is_a_hold(self):
+        tv = self.tv
+        assessment = RELEASE + 'coverage/assessment.json'
+
+        def with_head(**changes):
+            repo = tv.FakeRepo(UNIT)
+            repo.base = {'README.md': b'readme\n'}
+            repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+            repo.head = {**self.repo.head}
+            for path, data in changes.items():
+                key = {'assessment': assessment}.get(path, path)
+                if data is None:
+                    repo.head.pop(key)
+                else:
+                    repo.head[key] = data
+            return repo
+        cases = (('BYTES_NOT_THE_RECOMPUTED', with_head(assessment=b'{"subjects": [1]}\n')),
+                 ('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', with_head(assessment=None)),
+                 ('PATH_NOT_OF_THE_CLASS', with_head(**{RELEASE + 'verify-release.sh': b'#!/bin/sh\n'})),
+                 ('PATH_NOT_OF_THE_CLASS', with_head(**{'.github/workflows/x.yml': b'x\n'})))
+        for code, repo in cases:
+            with self.subTest(code=code):
+                out, _ = self.verify(repo=repo)
+                self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', code), out)
+
+    def test_a_candidate_tree_that_is_not_the_head_or_not_the_objects_is_a_hold_before_any_step(self):
+        tv = self.tv
+        recalculation = self.chain()
+        self.repo.candidate_head = 'c' * 40
+        out, _ = self.verify(recalculation)
+        self.assertEqual(out['reasons'][0]['code'], 'CANDIDATE_NOT_THE_HEAD')
+        self.repo.candidate_head = tv.HEAD
+        self.repo.candidate_files = {**self.repo.head, RELEASE + 'coverage/assessment.json': b'other\n'}
+        out, _ = self.verify(recalculation)
+        self.assertEqual(out['reasons'][0]['code'], 'CANDIDATE_TREE_DIFFERS')
+        self.assertEqual(recalculation.calls, [])
+
+    def test_a_chain_that_does_not_pass_or_a_tool_that_cannot_judge_the_candidate_is_a_hold_with_its_code(self):
+        out, _ = self.verify(self.chain(**{'d46_non_regression.py:verificar': lambda argv: subprocess.CompletedProcess(argv, 0, json.dumps(
+            {'result': 'PASS', 'code': 'reproduced', 'differences': [], 'regressions': [{'cve': 'x'}]}).encode(), b'')}))
+        self.assertEqual(out['reasons'][0]['code'], 'D46_NOT_PASSED')
+
+        def today(**kwargs):  # the tools of today: c1 and c3 are not ready for a candidate
+            return cov.recalculate(runner=Fake(self.root), env={}, ready=cov.CANDIDATE_READY, frameworks_dir=FRAMEWORKS, **kwargs)
+        out, _ = self.verify(today)
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'TOOL_NOT_FOR_CANDIDATE'))
+
+    def test_a_unit_of_the_wolfi_route_and_a_unit_without_an_approved_release_never_reach_the_chain(self):
+        tv = self.tv
+        repo = tv.FakeRepo('nodejs24')
+        repo.base, repo.head = {'README.md': b'r\n'}, {'README.md': b'r\n', 'pipeline/release/nodejs24/coverage/assessment.json': b'{}\n'}
+        repo.pr['head_ref'] = cov.head_ref('nodejs24', VERSION)
+        recalculation = self.chain()
+        (self.trusted / 'pipeline' / 'release' / 'nodejs24' / 'v24.1.0').mkdir(parents=True)
+        out, _ = self.verify(recalculation, repo)
+        self.assertEqual(out['reasons'][0]['code'], 'ROUTE_NOT_OFFICIAL')
+        repo = tv.FakeRepo('nodejs22')
+        repo.base, repo.head = {'README.md': b'r\n'}, {'README.md': b'r\n', RELEASE + 'coverage/assessment.json': b'{}\n'}
+        repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        for path in (self.trusted / 'pipeline' / 'release' / UNIT / 'v22.23.5',):
+            path.rmdir()
+        out, _ = self.verify(recalculation, repo)
+        self.assertEqual(out['reasons'][0]['code'], 'NO_APPROVED_RELEASE')
+
+    def test_a_file_outside_the_closed_set_is_never_read_and_a_head_that_moves_during_the_verification_is_a_hold(self):
+        tv = self.tv
+        read = []
+
+        class Counting(tv.FakeReadApi):
+            def blob(inner, sha):
+                read.append(sha)
+                return super().blob(sha)
+        repo = tv.FakeRepo(UNIT)
+        repo.base, repo.pr['head_ref'] = {'README.md': b'r\n'}, cov.head_ref(UNIT, VERSION)
+        repo.head = {**repo.base, '.github/workflows/x.yml': b'x\n', RELEASE + 'verify-release.sh': b'y\n'}
+        head_reader, file_reader = tv.readers(repo)
+        out = tv.verify.verify(Counting(repo), 301, tv.POLICY, self.trusted, '/candidate', tv.HEAD, tv.stub_generator(repo), head_reader, file_reader,
+                               self.chain(), self.root / 'wx')
+        self.assertEqual(out['reasons'][0]['code'], 'PATH_NOT_OF_THE_CLASS')
+        self.assertEqual(read, [])
+        self.repo.moves['head'] = 'd' * 40
+        out, _ = self.verify()
+        self.assertEqual(out['reasons'][0]['code'], 'MOVED_DURING_VERIFICATION')
+
+    def test_the_branch_of_the_recipe_update_never_takes_the_path_of_the_class(self):
+        verify = self.tv.verify
+        self.assertEqual(verify.coverage_target(cov.head_ref(UNIT, VERSION)), (UNIT, VERSION))
+        for ref in (f'mechanical/{UNIT}-{VERSION}', 'feature/x', None, f'mechanical/nodejs2-coverage-{VERSION}', f'mechanical/{UNIT}-coverage-22.1',
+                    f'mechanical/{UNIT}-coverage-{VERSION}/x', f'x/mechanical/{UNIT}-coverage-{VERSION}'):
+            self.assertIsNone(verify.coverage_target(ref), ref)
+
+    def test_a_pr_with_too_many_files_or_too_large_is_refused_before_the_chain_and_a_symlink_or_mode_is_not_a_file(self):
+        recalculation = self.chain()
+        repo = self.tv.FakeRepo(UNIT)
+        repo.base, repo.pr['head_ref'] = {'README.md': b'r\n'}, cov.head_ref(UNIT, VERSION)
+        repo.head = {**repo.base, **{RELEASE + f'coverage/d46-sources/f{i}': b'x\n' for i in range(cov.MAX_FILES + 1)}}
+        out, _ = self.verify(recalculation, repo)
+        self.assertEqual(out['reasons'][0]['code'], 'FILES_INVALID')
+        repo.head = {**repo.base, RELEASE + 'coverage/assessment.json': b'x' * (cov.MAX_FILE_BYTES + 1)}
+        out, _ = self.verify(recalculation, repo)
+        self.assertEqual(out['reasons'][0]['code'], 'FILES_TOO_LARGE')
+        repo.head = {**repo.base, RELEASE + 'coverage/assessment.json': b'x\n'}
+        repo.modes[(self.tv.HEAD, RELEASE + 'coverage/assessment.json')] = '120000'
+        out, _ = self.verify(recalculation, repo)
+        self.assertEqual(out['reasons'][0]['code'], 'FILE_NOT_PLAIN')
+        self.assertEqual(recalculation.calls, [])
+
+
 class ToolArgumentsTests(unittest.TestCase):
     """The real parsers accept the command lines the module builds. A usage error is exit 2 with ``usage:``; the tools answer a missing input
     with their own RESULT line. The modes that use the network (``capturar``) are never run here."""
