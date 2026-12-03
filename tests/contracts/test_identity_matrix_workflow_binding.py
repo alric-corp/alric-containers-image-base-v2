@@ -148,13 +148,24 @@ class Mutants(unittest.TestCase):
         self.assertNotEqual(text, CONTRACT_TEXT)
         self.assertIn('sign-dev.yml: declared with the token in the matrix, not in CL-09 §10.6', self.problems(contract=text))
 
+    def pending_promote(self):
+        matrix = json.loads(json.dumps(MATRIX))
+        name = 'promote-hom.yml'
+        item = next(f for f in matrix['functions'] if f['id'] == 'promote_hom')
+        entry = {'file': name, 'template': 'pipeline/hom/' + name, 'installed': False,
+                 'triggers': ['workflow_dispatch'], 'id_token': True, 'assumes_role': True}
+        item.update(workflows=[], planned_workflows=[entry])
+        matrix['workflows'] = [row for row in matrix['workflows'] if row['file'] != name]
+        (self.directory / name).unlink(missing_ok=True)
+        return matrix, entry
+
     def test_planned_workflow_installed(self):
+        matrix, _ = self.pending_promote()
         shutil.copy(ROOT / 'pipeline' / 'hom' / 'promote-hom.yml', self.directory / 'promote-hom.yml')
-        self.assertIn('promote-hom.yml: planned for HOM but installed', self.problems())
+        self.assertIn('promote-hom.yml: planned for HOM but installed', self.problems(matrix))
 
     def test_planned_template_changed_shape(self):
-        matrix = json.loads(json.dumps(MATRIX))
-        entry = next(function for function in matrix['functions'] if function['id'] == 'promote_hom')['planned_workflows'][0]
+        matrix, entry = self.pending_promote()
         entry['template'] = 'pipeline/hom/approve-policy-hom.yml'
         self.assertTrue(any('not named like its template' in item for item in self.problems(matrix)))
         entry['template'] = 'pipeline/hom/missing.yml'
