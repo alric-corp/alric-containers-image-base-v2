@@ -187,6 +187,38 @@ class ChainTests(Base):
         self.assertEqual(seen['node_gate.py:avaliar'][seen['node_gate.py:avaliar'].index('--produzido') + 1], str(work / 'produced'))
         self.assertNotIn(str(self.repo), seen['node_gate.py:medir'] + seen['node_gate.py:avaliar'])  # the PR's own files feed neither
 
+    def test_the_measurement_and_the_gate_read_the_assembly_of_this_job_never_a_path_of_the_pr_tree(self):
+        seen = {}
+
+        class Recording(Fake):
+            def __call__(inner, argv, cwd, capture_output, timeout, check, env):
+                seen.setdefault(f'{Path(argv[2]).name}:{argv[3]}', [str(a) for a in argv])
+                return super().__call__(argv, cwd, capture_output, timeout, check, env)
+        self.recalc(Recording(self.root))
+        work = self.root / 'work1'
+        self.assertEqual(seen['node_gate.py:medir'][seen['node_gate.py:medir'].index('--pins') + 1], str(work / 'produced' / f'v{VERSION}' / 'PINS'))
+        for key in ('node_gate.py:medir', 'node_gate.py:avaliar'):
+            self.assertFalse([a for a in seen[key] if a.startswith(str(self.repo))], key)  # no argument is a path inside the PR tree
+
+    def test_a_tarball_of_the_capture_that_is_a_link_or_missing_and_a_dirty_capture_folder_are_refused(self):
+        def link(argv):
+            capture = Path(argv[4])
+            (capture / 'files').mkdir(parents=True)
+            (capture / 'files' / 'tarball-amd64').symlink_to(self.root)
+            (capture / 'files' / 'tarball-arm64').write_bytes(b'x')
+            return subprocess.CompletedProcess(argv, 0, b'RESULT PASS captured', b'')
+        fake = Fake(self.root, override={'release_evidence.py:adquirir': link})
+        with self.assertRaises(Hold) as caught:
+            self.recalc(fake)
+        self.assertEqual(caught.exception.code, 'FILE_NOT_PLAIN')
+        self.assertNotIn('release_evidence.py:verificar', fake.calls)  # the chain ends before it measures anything
+        for name in ('capture', 'produced'):
+            work = self.root / f'dirty-{name}'
+            (work / name).mkdir(parents=True)
+            with self.assertRaises(Hold) as caught:
+                self.recalc(work_dir=work)
+            self.assertEqual(caught.exception.code, 'WORKDIR_NOT_EMPTY', name)
+
     def refused(self, override, code, **over):
         with self.assertRaises(Hold) as caught:
             self.recalc(Fake(self.root, override=override), **over)
@@ -542,7 +574,8 @@ class VerifyCollectorTests(Base):
         sys.path.insert(0, str(ROOT / 'build_tests'))
         import test_mechanical_update_verify as tv
         self.tv = tv
-        (self.trusted / 'pipeline' / 'release' / UNIT / 'v22.23.5').mkdir(parents=True)
+        for old in ('v22.23.2', 'v22.23.5', 'v22.9.9'):  # the highest by number (not by text, not the first): the old version of the class
+            (self.trusted / 'pipeline' / 'release' / UNIT / old).mkdir(parents=True)
         approved = self.trusted / 'pipeline' / 'release' / UNIT / 'coverage' / 'd41-closure'
         approved.mkdir(parents=True)
         (approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
@@ -644,8 +677,8 @@ class VerifyCollectorTests(Base):
         repo = tv.FakeRepo('nodejs22')
         repo.base, repo.head = {'README.md': b'r\n'}, {'README.md': b'r\n', RELEASE + 'coverage/assessment.json': b'{}\n'}
         repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
-        for path in (self.trusted / 'pipeline' / 'release' / UNIT / 'v22.23.5',):
-            path.rmdir()
+        for old in ('v22.23.2', 'v22.23.5', 'v22.9.9'):
+            (self.trusted / 'pipeline' / 'release' / UNIT / old).rmdir()
         out, _ = self.verify(recalculation, repo)
         self.assertEqual(out['reasons'][0]['code'], 'NO_APPROVED_RELEASE')
 
@@ -668,6 +701,21 @@ class VerifyCollectorTests(Base):
         self.repo.moves['head'] = 'd' * 40
         out, _ = self.verify()
         self.assertEqual(out['reasons'][0]['code'], 'MOVED_DURING_VERIFICATION')
+
+    def test_the_recalculation_runs_with_a_clean_environment_that_holds_no_token(self):
+        import os
+        seen = {}
+        original = cov.recalculate
+        cov.recalculate = lambda **kwargs: seen.update(kwargs) or ({}, {})
+        saved = {k: os.environ.get(k) for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'FACTORY_MECHANICAL_UPDATE_PAT')}
+        os.environ.update({'GH_TOKEN': 't1', 'GITHUB_TOKEN': 't2', 'FACTORY_MECHANICAL_UPDATE_PAT': 't3'})
+        try:
+            self.tv.verify.run_recalculation(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, work_dir=self.root / 'w', base_sha=BASE)
+        finally:
+            cov.recalculate = original
+            for key, value in saved.items():
+                os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
+        self.assertEqual(set(seen['env']), {'PATH', 'HOME', 'LC_ALL', 'PYTHONDONTWRITEBYTECODE'})
 
     def test_the_branch_of_the_recipe_update_never_takes_the_path_of_the_class(self):
         verify = self.tv.verify
