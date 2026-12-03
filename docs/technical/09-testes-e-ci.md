@@ -118,27 +118,31 @@ pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
 ## 9.5 Operação agendada
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (capítulo 3, seção 3.13), que roda
-duas vezes por dia (11:17 e 23:17 UTC). Ele **só avalia**: lê o GitHub, decide por unidade se um ciclo seria necessário e
-grava o registro da decisão. Não dispara build, ciclo nem promoção, e não tem OIDC nem AWS. O teste
+duas vezes por dia (11:17 e 23:17 UTC). O job `evaluate` lê o GitHub, decide por unidade se um ciclo é necessário e
+grava o registro da decisão. O job `dispatch` despacha o ciclo DEV elegível quando a variável `CYCLE_DEV_SCHEDULE_ENABLED`
+é `true` (ligada em 2026-12-03T08:29:20Z, #179, comentário 7372355683). O avaliador não tem OIDC nem AWS; o ciclo
+despachado usa os gates dos próprios workflows. O teste
 `tests/contracts/test_cycle_schedule_workflow.py` confere os `on:` de todos os workflows.
 
-O que continua **planejado**: o disparo automático de ciclos a partir dessa decisão (#179, corte 3c-3), o rebuild
-periódico e a execução automática do monitor de pacotes do Wolfi, da coleta de saúde e da detecção. Nenhum trecho deste
-guia pode afirmar que isso roda sozinho. Também **não está comprovada** neste guia uma execução agendada real do
-avaliador nem a primeira execução completa do ciclo DEV. Quando forem entregues e provadas, este capítulo e a seção 3.1
-passam a documentar o gatilho real, os inputs, o responsável por acompanhar e como pará-lo.
+Prova real lida: o primeiro evento agendado depois da ativação, run `47116615496`, despachou um único ciclo
+(`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
+durante o ciclo (#179, comentário 7380229789). A primeira execução completa do ciclo DEV foi um despacho manual, run
+`47062837709` (#179, comentário 7372105461). **Ainda não está comprovado** um ciclo agendado que chegue à promoção e à
+leitura independente. Continuam **planejados** o rebuild periódico e a execução automática do monitor de pacotes do
+Wolfi, da coleta de saúde e da detecção; nenhum trecho deste guia pode afirmar que isso roda sozinho.
 
 ```mermaid
 flowchart LR
     M["workflow_dispatch<br/>(manual)"] --> W["workflows da cadeia DEV"]
     S["schedule<br/>cycle-schedule.yml"] --> E["avalia e registra a decisão"]
-    E -.->|planejado: disparo| W
+    E -->|"dispatch, com CYCLE_DEV_SCHEDULE_ENABLED=true"| C["cycle-dev.yml"]
+    C --> W
     W --> R["relatórios e artifacts<br/>(90 dias)"]
     R --> H["leitura humana ou coleta de saúde manual"]
 ```
 
-*Legenda.* Linha cheia existe hoje; linha pontilhada é planejada. O `schedule` existe só no avaliador, e a
-seta dele para a cadeia não existe: nada dispara um workflow de DEV por conta própria.
+*Legenda.* Linha cheia existe hoje. O `schedule` existe só no avaliador; a seta dele para a cadeia passa pelo job
+`dispatch` e pelo `cycle-dev.yml`, e só existe com a variável ligada.
 
 ## 9.6 Ambiente de desenvolvimento e manutenção por vários autores
 

@@ -27,7 +27,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
-| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não (só lê o GitHub e grava o registro de decisão; não dispara nada) |
+| `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não na AWS (job `evaluate` só lê o GitHub e grava o registro de decisão; job `dispatch`, com `CYCLE_DEV_SCHEDULE_ENABLED=true`, despacha o ciclo DEV elegível; ver 3.13) |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
 | `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
@@ -49,9 +49,13 @@ inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publ
 workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
-duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz `schedule` (o teste
-`tests/contracts/test_cycle_schedule_workflow.py` confere todos). A operação automática que **dispara** ciclos continua
-**planejada** e não autorizada (ver capítulo 9, seção 9.5): é o corte 3c-3.
+duas vezes por dia; nenhum outro `on:` traz `schedule` (o teste `tests/contracts/test_cycle_schedule_workflow.py`
+confere todos). O job `evaluate` só lê e registra; o job `dispatch` despacha o ciclo DEV elegível quando o evento é
+`schedule` e a variável `CYCLE_DEV_SCHEDULE_ENABLED` é `true`. A variável foi ligada em 2026-12-03T08:29:20Z (#179,
+comentário 7372355683). O primeiro evento agendado depois disso, run `47116615496`, despachou um único ciclo
+(`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
+durante o ciclo (#179, comentário 7380229789). Um ciclo agendado que chegue à promoção ainda não está comprovado (capítulo
+9, seção 9.5).
 
 **Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
 `tests/contracts/test_*_workflow.py`):
@@ -85,8 +89,8 @@ de cada um são testados offline em `tests/contracts/`. A execução real no DEV
 demonstrada para a cadeia de build, assinatura, registro, aprovação e promoção (3.2 a 3.6;
 ver capítulo 8). Para os demais a execução hospedada não é citada aqui por falta de
 evidência no repositório, com uma exceção: o `hom-d57-readback.yml` tem um run hospedado com PASS (seção 3.21).
-A primeira execução completa do ciclo DEV (`cycle-dev.yml`, seção 3.12) e a prova D54 **ainda não estão
-comprovadas** neste guia.
+A primeira execução completa do ciclo DEV (`cycle-dev.yml`, seção 3.12) e a prova D54 estão demonstradas pelo run
+`47062837709` (`nodejs24`, D54 de 03/12, todos os estágios em success; #179, comentários 7372105461 e 7372109268).
 
 **Como diagnosticar qualquer falha** (comandos de `gh`; troque `<id>` pelo número do run):
 
@@ -622,12 +626,14 @@ de identidade; é item próprio (o repositório é privado e nada disso vai ao r
 
 **Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.
 
-## 3.13 `cycle-schedule.yml`: o avaliador de agendamento do ciclo, só avaliação (#179, corte 3c-1; #239)
+## 3.13 `cycle-schedule.yml`: o avaliador de agendamento do ciclo e o despacho do ciclo elegível (#179, corte 3c-1; #239)
 
 **Propósito.** Decide, para cada unidade do catálogo (ou a lista pedida), se um ciclo é necessário, **antes** de qualquer
 coisa o iniciar. É a autoridade de disparo, não uma segunda implementação do ciclo: `cycle-dev.yml` continua dono dos sete
-estágios. Neste corte ele **só avalia**: lê (GET) e grava um registro de decisão; o que ele iniciaria (`ELIGIBLE`) fica
-apenas registrado. Não existe caminho mutável. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
+estágios. O job `evaluate` **só avalia**: lê (GET) e grava um registro de decisão. O job `dispatch` (`cycle_runner.py
+dispatch-scheduled`) despacha o ciclo `ELIGIBLE` quando o evento é `schedule` e `CYCLE_DEV_SCHEDULE_ENABLED` é `true`,
+ou no despacho manual com `execute_selected`; o primeiro despacho agendado real está descrito na seção 3.1. Esta seção
+descreve em detalhe o job `evaluate`; os passos do job `dispatch` não foram relidos linha a linha neste guia. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
 dia, seção "O gatilho agendado" abaixo), sempre só em `evaluate`. O cron não substitui a detecção de mudança: o cron só chama
 esta avaliação.
 
@@ -1066,7 +1072,7 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; **o avaliador só lê e não despacha** (seção 3.13), então hoje o despacho deste workflow é feito por uma pessoa, e o chamador automático continua planejado (#179). Não usa
+Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o job `evaluate` do avaliador só lê; o despacho deste workflow pelo job `dispatch` do avaliador não foi lido em run hospedado neste guia (seção 3.13). Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
@@ -1244,4 +1250,5 @@ repositório, nunca do texto do repositório.
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
-exige; ela **ainda não está comprovada**. Enquanto isso, estes workflows existem e recusam, mas não promovem.
+exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). Nesta árvore a política HOM está
+desabilitada, e estes workflows recusam sem promover.

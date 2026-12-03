@@ -29,10 +29,10 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Consumo da imagem promovida | Demonstrado no DEV, **só `linux/arm64`** | roteiro de consumo, seção 4; amd64 não foi executada |
 | Build, scan e publicação de várias unidades num só run (lote, input `units`) | Implementado e integrado no workflow de build (#177); este guia não leu run hospedado | `build-scan-publish-dev-roteiro.md`, seção 7; `build-scan-publish-dev.yml` |
 | Cadeia de várias unidades num só run (sign, register, approve, promote em lote) | Planejado | `build-scan-publish-dev-roteiro.md`, seção 7 |
-| Avaliador agendado do ciclo (`cycle-schedule.yml`) | Implementado e integrado; só avalia e registra, não dispara | capítulo 3.13; é o único workflow com `schedule` |
-| Disparo automático de ciclos | Planejado | nenhum workflow dispara ciclo sozinho (capítulo 9.5) |
-| Ciclo DEV em um run (`cycle-dev.yml`) | Implementado e integrado, manual; **primeira execução completa ainda não comprovada** neste guia | capítulo 3.12; seção 8.6 |
-| D54 (`nodejs24`) | **Ainda não comprovada** como ciclo completo: a release publicada e assinada parou na aprovação DEV (seção 8.5) | #36, comentário 7333152043 |
+| Avaliador agendado do ciclo (`cycle-schedule.yml`) | Implementado e integrado; avalia, registra e, com `CYCLE_DEV_SCHEDULE_ENABLED=true` (ligada em 2026-12-03T08:29:20Z), despacha o ciclo elegível | capítulo 3.13; é o único workflow com `schedule`; #179, comentário 7372355683 |
+| Disparo automático de ciclos | Demonstrado só até o `HOLD`: o evento `schedule` `47116615496` despachou um ciclo (`47116874152`, `go1-26`) que parou antes do registro (`DEVELOP_MOVED_CONSUMED`); nenhum ciclo agendado chegou à promoção | #179, comentário 7380229789; capítulo 9.5 |
+| Ciclo DEV em um run (`cycle-dev.yml`) | Implementado e integrado; **primeira execução completa demonstrada** pelo run `47062837709` (`nodejs24`, despacho manual) | capítulo 3.12; seção 8.6; #179, comentários 7372105461 e 7372109268 |
+| D54 (`nodejs24`) | **Demonstrada** na D54 de 03/12: release `r47062944127-a1` aprovada, promovida para `stable` e relida por leitura independente (run `47064897770`). A D54 de 02/12 parou na aprovação DEV (seção 8.5) | #179, comentário 7372105461; #36, comentário 7333152043 |
 | Fundação HOM e read-back D57 hospedado | Provisionada (lida) e PASS no run 47057470873; não é promoção | capítulo 3.21; `pipeline/hom/foundation.sha256` |
 | Promoção HOM | Planejado: política desabilitada; os três workflows de HOM estão instalados (PR #357), sem run hospedado lido | `policies/promotion/HOM.json`; `pipeline/hom/` |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
@@ -433,13 +433,13 @@ mantê-la com o motivo é decisão do Owner e da OP 1.
 ## 8.6 Em volta da cadeia: ciclo, observação, detecção e HOM
 
 Além dos workflows de cada passo, o repositório tem os que automatizam ou observam a cadeia. Todos são
-manuais, exceto o avaliador agendado, que só avalia. A tabela diz o que cada um faz e **qual é o limite do que se
+manuais, exceto o avaliador agendado, que avalia e, com a variável ligada, despacha o ciclo elegível. A tabela diz o que cada um faz e **qual é o limite do que se
 sabe dele**.
 
 | Workflow | O que faz | Escreve? | Estado |
 | --- | --- | --- | --- |
-| `cycle-schedule.yml` (3.13) | Duas vezes por dia, decide por unidade se um ciclo seria necessário e grava o registro da decisão | Só o registro de decisão; não despacha | Implementado e integrado; sem run agendado lido aqui |
-| `cycle-dev.yml` (3.12) | Despacha em ordem build, assinatura, registro, consumer smoke, aprovação por política, promoção e leitura independente; para na primeira falha | Nada diretamente; os workflows despachados escrevem com os próprios gates | Implementado e integrado; **primeira execução completa ainda não comprovada** |
+| `cycle-schedule.yml` (3.13) | Duas vezes por dia, decide por unidade se um ciclo é necessário, grava o registro da decisão e, com `CYCLE_DEV_SCHEDULE_ENABLED=true`, despacha o ciclo elegível | O registro de decisão e o despacho do ciclo | Implementado e integrado; primeiro despacho agendado `47116615496` → `47116874152`, `HOLD` antes do registro (#179, comentário 7380229789) |
+| `cycle-dev.yml` (3.12) | Despacha em ordem build, assinatura, registro, consumer smoke, aprovação por política, promoção e leitura independente; para na primeira falha | Nada diretamente; os workflows despachados escrevem com os próprios gates | Implementado e integrado; **primeira execução completa demonstrada** pelo run `47062837709` (#179, comentário 7372105461) |
 | `cycle-observe-dev.yml` (3.18) | Observa um ciclo autorizado, sem gravar registro operacional | Só artifact de evidência | Implementado e integrado; sem run lido aqui |
 | `cycle-facts.yml` (3.19) | Coleta fatos do checkout para a unidade piloto `python3-13` | Só artifact | Implementado e integrado |
 | `self-healing-detection-dev.yml` (3.20) | Lê a evidência `stable` admitida e emite a detecção | Só artifact | Implementado e integrado; manual |

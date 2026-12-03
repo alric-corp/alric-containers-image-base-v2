@@ -230,10 +230,12 @@ Os arquivos dos workflows ficam em `.github/workflows/`: `build-scan-publish-dev
 S3 e ECR) validam a plataforma.
 
 **Detecção e decisão de ciclo.** Em volta da cadeia há workflows de apoio. `cycle-dev.yml` despacha as etapas em
-ordem e para na primeira falha; `cycle-schedule.yml` decide, duas vezes por dia, se um ciclo seria necessário e só
-registra a decisão; `cycle-observe-dev.yml`, `cycle-facts.yml` e `self-healing-detection-dev.yml` observam e coletam
-evidência sem promover nada. Todos são manuais, exceto o avaliador agendado. A primeira execução completa de um
-ciclo DEV por esse caminho **ainda não está comprovada** (seção 7.4). O catálogo de todos os workflows, com gatilho e
+ordem e para na primeira falha; `cycle-schedule.yml` decide, duas vezes por dia, se um ciclo é necessário, registra a
+decisão e, com a variável `CYCLE_DEV_SCHEDULE_ENABLED` ligada, despacha o ciclo elegível; `cycle-observe-dev.yml`,
+`cycle-facts.yml` e `self-healing-detection-dev.yml` observam e coletam evidência sem promover nada. Todos são manuais,
+exceto o avaliador agendado. A primeira execução completa de um ciclo DEV está comprovada pelo run `47062837709`
+(`nodejs24`, despacho manual); um ciclo agendado que chegue à promoção **ainda não está comprovado** (seção 7.4). O
+catálogo de todos os workflows, com gatilho e
 permissões, está no [capítulo 3 do guia técnico](../technical/03-workflows.md).
 
 ## 6. Quando algo falha
@@ -333,6 +335,12 @@ Executado de verdade no ambiente DEV, com evidência publicada:
   imagem `python3-14` em `linux/arm64` nativo ([#177, comentário 6898105363](https://github.com/alric-corp/alric-containers-image-base-v2/issues/177#issuecomment-6898105363)).
   Limites: o run usou um ramo candidato que **não está integrado** em `develop`; esse lote não foi
   assinado, registrado, aprovado nem promovido.
+- **Primeira execução completa do ciclo DEV e prova D54** (`nodejs24`, D54 de 03/12): o run
+  [47062837709](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47062837709), por despacho
+  manual autenticado, rodou build, assinatura, registro, smoke, aprovação, promoção para `stable` e leitura
+  independente, todos em success, com a release `r47062944127-a1`
+  ([#179, comentário 7372105461](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372105461);
+  conferência da OP 1 no [comentário 7372109268](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372109268)).
 
 ### 7.4 Planejado ou pendente
 
@@ -349,11 +357,12 @@ Não use como pronto:
   47057470873). Os três workflows de HOM estão instalados (PR #357), mas a política de promoção HOM segue
   desabilitada e nenhuma execução hospedada deles foi lida. **Não há promoção HOM**; não use HOM como ambiente de
   consumo.
-- **Primeira execução completa do ciclo DEV e prova D54:** **ainda não comprovadas**. O workflow do ciclo existe
-  (`cycle-dev.yml`), mas este guia não cita run hospedado que o prove ponta a ponta.
-- **Automação programada:** os workflows da cadeia continuam disparados manualmente. Existe um avaliador agendado
-  (`cycle-schedule.yml`) que só decide e registra se um ciclo deveria rodar, sem disparar build nem promoção.
-  Rebuild periódico e detecção automática de versões novas não estão em operação.
+- **Automação programada:** o avaliador agendado (`cycle-schedule.yml`) decide, registra e, com a variável
+  `CYCLE_DEV_SCHEDULE_ENABLED` ligada (desde 2026-12-03T08:29:20Z, #179, comentário 7372355683), despacha o ciclo
+  elegível. O primeiro evento agendado, run `47116615496`, despachou um ciclo de `go1-26` que parou em `HOLD` antes do
+  registro porque a `develop` avançou durante o ciclo (#179, comentário 7380229789). Um ciclo agendado que chegue à
+  promoção **ainda não está comprovado**. Rebuild periódico e detecção automática de versões novas não estão em
+  operação.
 
 ## 8. Limites e riscos conhecidos
 

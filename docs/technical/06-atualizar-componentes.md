@@ -134,7 +134,8 @@ procedimento manual da seção 6.2.
 **Como funciona.**
 
 1. O avaliador `cycle-schedule.yml` pode publicar um pedido de pino (`PIN_UPDATE_REQUEST`) como artifact.
-   Ele só avalia: não despacha nada (seção 3.13).
+   O job `evaluate` só avalia; o despacho fica com o job `dispatch`, ligado pela variável
+   `CYCLE_DEV_SCHEDULE_ENABLED` (seção 3.13).
 2. `mechanical-update-open.yml` (manual, só `workflow_dispatch`) lê o pedido como dado, reproduz a evidência
    da release e, se tudo bate, abre o PR. Sem a variável de habilitação, ele termina em `HOLD` e grava o recibo.
 3. `mechanical-update.yml` (manual) julga o PR com o código da base protegida, sem executar nada que venha do

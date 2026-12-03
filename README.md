@@ -41,14 +41,20 @@ Em resumo, na `develop` lida para esta revisão:
 
 - **Implementado e integrado:** o pacote, o catálogo, a CLI e os workflows manuais da cadeia DEV
   (qualquer unidade do catálogo, uma por release). Há também um avaliador agendado do ciclo, que
-  só decide e registra, e uma atualização mecânica de receitas, manual e desligada por padrão.
+  decide, registra e, com a variável `CYCLE_DEV_SCHEDULE_ENABLED` ligada, despacha o ciclo DEV
+  elegível, e uma atualização mecânica de receitas, manual e desligada por padrão.
 - **Demonstrado no DEV:** a cadeia de unidades individuais (por exemplo `python3-13` e `go1-26`),
-  com as ressalvas dos guias.
+  com as ressalvas dos guias, e a primeira execução completa do ciclo DEV: o run `47062837709`
+  (`nodejs24`, D54 de 03/12) despachou build, assinatura, registro, smoke, aprovação, promoção e
+  leitura independente, todos em success (#179, comentários 7372105461 e 7372109268).
+- **Primeiro ciclo agendado:** o evento `schedule` `47116615496` despachou um único ciclo
+  (`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`)
+  porque a `develop` avançou durante o ciclo (#179, comentário 7380229789).
 - **HOM:** a fundação está provisionada, o read-back D57 hospedado terminou em PASS e os três workflows de
   HOM estão instalados em `.github/workflows/` (PR #357). A política de promoção HOM segue desabilitada na
   `develop`: não há promoção HOM nem execução hospedada desses três workflows.
-- **Ainda não comprovado:** a primeira execução completa do ciclo DEV nos moldes da fase de
-  autonomia e a prova D54. Nenhum guia as descreve como operacionais.
+- **Ainda não comprovado:** um ciclo agendado que chegue à promoção e à leitura independente.
+  Nenhum guia descreve a recorrência ponta a ponta como operacional.
 
 > A identidade usada pela pipeline fica descrita nos contratos de engenharia
 > ([CL-10](docs/engineering/contrato-ambiente-aws-cl-10.md)). Este README não repete nomes de
