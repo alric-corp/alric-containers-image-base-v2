@@ -1545,6 +1545,16 @@ class Evaluation:
                 return ('IN_FLIGHT', row)
             if row['status'] != 'completed':
                 raise Stop('CYCLE_HISTORY_AMBIGUOUS', run=row['id'], reason='a status that is neither active nor completed')
+            if (unit, row['id']) == (runner.MOVED_HOLD_UNIT, runner.MOVED_HOLD_RUN):
+                if unit not in self.hold_closures:
+                    self.hold_closures[unit] = runner.moved_hold_status(
+                        self.reader, self.fetcher, row, self.sha, self.now)
+                closure = self.hold_closures[unit]
+                if closure['state'] == runner.MOVED_CLOSED:
+                    continue
+                raise Stop('UNIT_OPEN_HOLD', run=row['id'], window=closure['window'], stage=closure['stage'],
+                           hold_code='DEVELOP_MOVED_CONSUMED', outcome='HOLD', closure_code=closure['code'],
+                           attempts_used=closure['attempts_used'], max_attempts=closure['max_attempts'])
             try:
                 kind, read = self.record_of(row)
                 if d17_incident and kind != 'HOLD':
@@ -1977,7 +1987,7 @@ class Evaluation:
         duplicates = self.started_in_window(unit, current) if second is None else []
         key = dedup_key(unit, key_basis, self.window)
         closed = self.hold_closures.get(unit, {})
-        if closed.get('state') == runner.D17_CLOSED and (closed['window'], closed['key']) == (self.window, key):
+        if closed.get('state') in (runner.D17_CLOSED, runner.MOVED_CLOSED) and (closed['window'], closed['key']) == (self.window, key):
             # An abandoned release creates no baseline. Its natural key remains consumed,
             # including when that key came from the second source.
             duplicates = sorted(set(duplicates) | {closed['cycle_run']})

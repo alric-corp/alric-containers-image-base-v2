@@ -286,6 +286,37 @@ D17_READBACK_WORKFLOW = 'health-collect-dev.yml'
 D17_READBACK_WINDOW = f'dev-v2-hold-r{D17_HOLD_RUN}'
 D17_READBACK_TITLE = f'DEV registry readback {D17_READBACK_WINDOW}'
 D17_CLOSED = 'CLOSED_AFTER_REMEDIATION'
+# The single continuity incident admitted by #235/7384752018.
+MOVED_HOLD_RUN = 47116874152
+MOVED_HOLD_PARENT = 47116615496
+MOVED_HOLD_BUILD = 47117016491
+MOVED_HOLD_SIGN = 47117433675
+MOVED_HOLD_UNIT = 'go1-26'
+MOVED_HOLD_RELEASE = f'r{MOVED_HOLD_BUILD}-a1'
+MOVED_HOLD_SHA = '673454ba4fe176a55463cf74410092a44bb0592b'
+MOVED_HOLD_HEAD = '91d9661b39d1dcac9136053d30956a731e83f639'
+MOVED_HOLD_WINDOW = '2026-12-03T00:00:00Z'
+MOVED_HOLD_KEY = 'cb006e13d541b7848961e28a36b4afcd430172714144ff8280726e0e8e0ce89d'
+MOVED_HOLD_ARTIFACTS = {
+    'cycle': (15724483484, 'sha256:3a3f0280744263e3577fe3ee04a3af44ed0321c37b022dfb5dbccb7ec1bbce7b'),
+    'decision': (15726851563, 'sha256:0ea7af4e17d4ea1f1d3bf60e2001b435b1e973b5d2c0a25590d780bb7d5aec87'),
+    'intent': (15725992699, 'sha256:9627ac8e64de4bc95adfe2703a6374dee9be326754a069f2cb8263ffee6b6085'),
+    'receipt': (15725797856, 'sha256:d7bb0a22aceddcb4e937f0eb8fffec140b5ad2f9b1c74ec57ae9e7d6140ebf28'),
+    'publish': (15726783154, 'sha256:f1138d63ca6923a1e5b786031c4665b1e6a193eb4ab0d53940acb88bd4d081a0'),
+    'sign': (15724987879, 'sha256:f48df9587a1b856d68e2243bd1faf14bd6671d335bf451ecd40527ee83e47cc9'),
+}
+MOVED_HOLD_DIGESTS = {
+    'go1-26': 'sha256:b8be3ff861e14fe4de186b2391bdbf264ebf079a35adb7ea128352cd0d36daea',
+    'go1-26-dev': 'sha256:20bdd1350b48bae87a8ffeba4f280d0ad668516274eb893891919dc5f44162a9',
+}
+# The prior promoted release and independently read digests in the Go baseline.
+MOVED_HOLD_STABLE_RELEASE = 'r44981190456-a1'
+MOVED_HOLD_STABLE = {
+    'go1-26': 'sha256:47903382fce8f760b0639f974427a8003c489d6aa39309f49ee19143c37b34c9',
+    'go1-26-dev': 'sha256:946a3830aa8d3ed6d0cb0d9065d9255bdc9bacc87ada80d7c846d38e398e56e6',
+}
+MOVED_HOLD_READBACK_WINDOW = f'dev-v2-hold-r{MOVED_HOLD_RUN}'
+MOVED_CLOSED = 'CLOSED_AFTER_DEVELOP_MOVED'
 RESUME_INPUT = re.compile(r'([1-9][0-9]{0,18})(?:-a([1-9][0-9]{0,18}))?')
 SCHEDULE_ID = r'[1-9][0-9]{0,18}'
 DECISION_TOKEN = rf'r{SCHEDULE_ID}-a{SCHEDULE_ID}\.{SCHEDULE_ID}\.{adapter.SHA256}\.{adapter.SHA256}'
@@ -1991,9 +2022,9 @@ def _outputs(environ, **values):
                 output.write(f'{name}={value}\n')
 
 
-# ---- closing the D17 incident, with immutable read-only evidence -------------------------------
+# ---- closing admitted incidents with immutable read-only evidence -----------------------------
 
-def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
+def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1, event='workflow_dispatch'):
     path = f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}'
     state, body = adapter._get(reader, path)
     facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
@@ -2002,7 +2033,7 @@ def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
     if (not facts or not _whole(repository_id) or adapter._object(body.get('head_repository')).get('id') != repository_id
             or (facts['id'], facts['run_attempt'], facts['path'], facts['head_sha'], facts['head_branch'],
                 facts['event'], facts['display_title'], facts['status'], facts['conclusion']) != (
-                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', 'workflow_dispatch', title, 'completed', conclusion)
+                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', event, title, 'completed', conclusion)
             or None in times or times != sorted(times)):
         raise Hold('HOLD_PROOF_RUN', 'the workflow attempt does not have the required identity or completion')
     return dict(facts, repository_id=repository_id, started=times[1], ended=times[2])
@@ -2026,13 +2057,18 @@ def _hold_artifact(reader, run, name, member, pin=None):
             'name': name, 'digest': artifact['digest'], 'member': member}
 
 
-def _hold_member(reader, fetcher, artifact, *, approval=False):
+def _hold_zip(reader, fetcher, artifact):
     charge = getattr(reader, 'charge', None)
     if charge is not None:
         charge(2)  # one GET for the redirect and one for the authenticated ZIP
     data = fetcher.artifact_zip(REPOSITORY, artifact['id'])
     if len(data) > MAX_EVIDENCE_BYTES or 'sha256:' + hashlib.sha256(data).hexdigest() != artifact['digest']:
         raise Hold('HOLD_PROOF_DIGEST', 'the downloaded ZIP does not match its authenticated digest')
+    return data
+
+
+def _hold_member(reader, fetcher, artifact, *, approval=False, collection=False):
+    data = _hold_zip(reader, fetcher, artifact)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
@@ -2045,7 +2081,7 @@ def _hold_member(reader, fetcher, artifact, *, approval=False):
                 if 'p1-ready.exit' not in names or archive.read('p1-ready.exit') != b'1\n' \
                         or any(name.startswith('p2-approve.') for name in names):
                     raise ValueError('the archive does not prove a first-invocation refusal only')
-            elif names != [artifact['member']]:
+            elif not collection and names != [artifact['member']]:
                 raise ValueError('unexpected members')
             content = archive.read(artifact['member'])
         document = _sibling('route_select').strict_json(content)
@@ -2070,7 +2106,7 @@ def _registry_check(gates, names, result):
     return registry[0]
 
 
-def _d17_ancestor(reader, base, head):
+def _hold_ancestor(reader, base, head):
     if base == head:
         return True
     target = f'/compare/{base}...{head}'
@@ -2081,10 +2117,11 @@ def _d17_ancestor(reader, base, head):
             and all(isinstance(body.get(key), str) and body[key].endswith(target) for key in ('url', 'html_url')))
 
 
-def _hold_job(reader, run, name, conclusion):
+def _hold_job(reader, run, name, conclusion, *, single=True):
     path = f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs'
     state, jobs = adapter._listing(reader, path, {}, 'jobs')
-    job = jobs[0] if state == 'OK' and len(jobs) == 1 else {}
+    matches = [job for job in jobs if job.get('name') == name] if state == 'OK' else []
+    job = matches[0] if len(matches) == 1 and (not single or len(jobs) == 1) else {}
     steps = job.get('steps')
     return steps if ((job.get('run_id'), job.get('run_attempt'), job.get('head_sha'), job.get('name'), job.get('conclusion'))
                      == (run['id'], run['run_attempt'], run['head_sha'], name, conclusion) and isinstance(steps, list)) else []
@@ -2158,7 +2195,7 @@ def _d17_readback(reader, fetcher, ended, head, now, names):
 
 def _d17_readback_attempt(reader, fetcher, row, ended, head, now, names):
     sha = row.get('head_sha')
-    if not _full(adapter.SHA, sha) or not _d17_ancestor(reader, sha, head):
+    if not _full(adapter.SHA, sha) or not _hold_ancestor(reader, sha, head):
         raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the readback is not a first attempt at a protected ancestor')
     run = _hold_attempt(reader, row['id'], D17_READBACK_WORKFLOW, sha, D17_READBACK_TITLE, 'success')
     if not ended < run['started'] <= run['ended'] <= now:
@@ -2271,6 +2308,254 @@ def d17_hold_status(reader, fetcher, row, catalog, head, now):
     except (OSError, ValueError, HTTPException) as error:
         return dict(result, code='HOLD_PROOF_NOT_READ', detail=type(error).__name__)
     return dict(result, state=D17_CLOSED)
+
+
+def _moved_source(reader, fetcher, child, service, selected, now):
+    """Bind the terminal child to the one successful sender of the historical schedule."""
+    parent = _hold_attempt(reader, MOVED_HOLD_PARENT, 'cycle-schedule.yml', MOVED_HOLD_SHA,
+                           f'cycle schedule schedule evaluate at {MOVED_HOLD_SHA}', 'success', event='schedule')
+    state, latest = adapter._get(reader, f'/repos/{REPOSITORY}/actions/runs/{MOVED_HOLD_PARENT}')
+    if state != 'OK' or (latest.get('id'), latest.get('run_attempt')) != (MOVED_HOLD_PARENT, 1):
+        raise Hold('HOLD_PROOF_PARENT', 'the schedule producer has another or unreadable attempt')
+    steps = _hold_job(reader, parent, 'Dispatch the eligible DEV cycle', 'success', single=False)
+    submitted = [step for step in steps if adapter._object(step).get('name') == SCHEDULE_POST_STEP]
+    started, ended = (adapter._epoch(submitted[0].get(field)) if len(submitted) == 1 else None
+                      for field in ('started_at', 'completed_at'))
+    created = adapter._epoch(child['created_at'])
+    if (None in (started, ended, created) or not parent['started'] <= started <= created <= ended <= parent['ended'] <= now
+            or _step_conclusions(steps, SCHEDULE_POST_STEP) != ['success']
+            or _step_conclusions(steps, 'Record the dispatch intent') != ['success']
+            or _step_conclusions(steps, 'Record the dispatched cycle') != ['success']
+            or child['triggering_actor'] != 'github-actions[bot]'):
+        raise Hold('HOLD_PROOF_PARENT', 'the schedule sender and its child cannot be correlated')
+    input_files = {
+        'decision': (f'cycle-schedule-decision-{service.prefix}', 'cycle-schedule-decision.json'),
+        'intent': (service.intent_name(MOVED_HOLD_KEY), 'intent.json'),
+        'receipt': (service.receipt_name(MOVED_HOLD_KEY), 'dispatch-receipt.json'),
+    }
+    evidence, documents = {}, {}
+    for kind, (name, member) in input_files.items():
+        artifact = _hold_artifact(reader, parent, name, member, MOVED_HOLD_ARTIFACTS[kind])
+        documents[kind], evidence[kind] = _hold_member(reader, fetcher, artifact)
+    record = documents['decision']
+    context = adapter._object(record.get('evaluation'))
+    evaluated = adapter._epoch(context.get('evaluated_at'))
+    verdict = adapter._object(record.get('verdict'))
+    units = record.get('units')
+    eligible = [unit for unit in units if adapter._object(unit).get('decision') == 'ELIGIBLE'] if isinstance(units, list) else []
+    row = eligible[0] if len(eligible) == 1 else {}
+    # The pinned decision was accepted at the incident SHA. Bind its historical selection without
+    # reclassifying it against the catalog and policies installed by a later develop.
+    if ((record.get('record'), record.get('schema_version'), record.get('repository')) != ('cycle-schedule-decision', 1, REPOSITORY)
+            or adapter._object(record.get('trigger')).get('event') != 'schedule'
+            or (context.get('sha'), context.get('run_id'), context.get('attempt'),
+                adapter._object(context.get('window')).get('id')) != (MOVED_HOLD_SHA, str(MOVED_HOLD_PARENT), '1', MOVED_HOLD_WINDOW)
+            or evaluated is None or not parent['started'] <= evaluated <= started
+            or (verdict.get('decision'), verdict.get('eligible')) != ('ELIGIBLE', [MOVED_HOLD_UNIT])
+            or (row.get('unit'), row.get('action'), row.get('dedup_key'), row.get('window')) != (
+                MOVED_HOLD_UNIT, 'CYCLE', MOVED_HOLD_KEY, MOVED_HOLD_WINDOW)
+            or 'pin_update' not in row or row['pin_update'] is not None
+            or adapter.canonical(documents['intent']) != adapter.canonical(service.intent(selected))
+            or adapter.canonical(documents['receipt']) != adapter.canonical(service.receipt(selected, child['id']))):
+        raise Hold('HOLD_PROOF_PARENT', 'the decision, intent or receipt does not bind the admitted child and key')
+    return evidence
+
+
+def _moved_terminal(reader, fetcher, child, intent):
+    artifact = _hold_artifact(reader, child, RECORD_ARTIFACT.format(run=child['id'], attempt=1), RECORD_FILE,
+                              MOVED_HOLD_ARTIFACTS['cycle'])
+    document, evidence = _hold_member(reader, fetcher, artifact)
+    read = check_record(document)
+    cycle, hold, entries = read['cycle'], adapter._object(read['hold']), read['entries']
+    units, cycle_run = [MOVED_HOLD_UNIT], str(child['id'])
+    expected_prefix = [(stage, [MOVED_HOLD_UNIT], run, 1, MOVED_HOLD_SHA, 'success', 'DISPATCHED')
+                       for stage, run in (('build', MOVED_HOLD_BUILD), ('sign', MOVED_HOLD_SIGN))]
+    prefix = [tuple(entry[key] for key in ('stage', 'units', 'run_id', 'attempt', 'sha', 'conclusion', 'dispatch_outcome'))
+              for entry in entries]
+    steps = _hold_job(reader, child, 'Run the DEV cycle', 'failure')
+    if (read['outcome'] != 'HOLD' or read['links'] or read['advances'] or read['build_sha'] != MOVED_HOLD_SHA
+            or (cycle['units'], cycle['source_sha'], cycle.get('runner_sha', MOVED_HOLD_SHA), cycle['run_id'],
+                cycle['attempt'], cycle['op_id'], cycle['window']) != (
+                units, MOVED_HOLD_SHA, MOVED_HOLD_SHA, cycle_run, '1', cycle_op_id(cycle_run, '1'), cycle_window(cycle_run))
+            or adapter.canonical(read['schedule_decision']) != adapter.canonical(intent)
+            or document.get('decisions') != [] or document.get('destination_waits', []) != []
+            or any(field in document for field in ('resumed_from', 'governed_origin', 'dev_result'))
+            or (hold.get('stage'), hold.get('code'), hold.get('units'), hold.get('expected_title'),
+                hold.get('observed_title')) != ('register', 'DEVELOP_MOVED_CONSUMED', units, None, None)
+            or prefix != expected_prefix or any(entry.get('origin') not in (None, 'DISPATCHED') or entry.get('retried_runs')
+                                                for entry in entries)
+            or _step_conclusions(steps, 'Run the cycle') != ['failure']
+            or _step_conclusions(steps, 'Upload the cycle record') != ['success']):
+        raise Hold('HOLD_PROOF_CYCLE', 'the terminal does not prove a stop before registration after the two admitted stages')
+    return dict(evidence, operation=cycle['op_id']), hold
+
+
+def _moved_compare(reader, head, hold):
+    target = f'/compare/{MOVED_HOLD_SHA}...{MOVED_HOLD_HEAD}'
+    state, body = adapter._get(reader, f'/repos/{REPOSITORY}{target}', {'per_page': COMPARE_PAGE})
+    if (state != 'OK' or not all(isinstance(body.get(key), str) and body[key].endswith(target) for key in ('url', 'html_url'))
+            or not _hold_ancestor(reader, MOVED_HOLD_HEAD, head)):
+        raise Hold('HOLD_PROOF_CONTINUITY', 'the consumed change is not proven on the evaluated develop history')
+    try:
+        judge_compare(body, MOVED_HOLD_SHA, MOVED_HOLD_HEAD)
+    except Hold as error:
+        if (error.code, error.detail, error.evidence) == (hold['code'], hold.get('detail'), hold.get('evidence')):
+            return error.evidence
+    raise Hold('HOLD_PROOF_CONTINUITY', 'the comparison does not reproduce the original stop')
+
+
+def _moved_downstream(reader, child, now):
+    """Confirm the terminal prefix against the whole protected workflow history for this release."""
+    release = r'(r[1-9][0-9]*-a[1-9][0-9]*)'
+    titles = {
+        'register': f'register DEV Release {release}',
+        'consumer_smoke': f'consumer smoke DEV {adapter.NAME} {release}',
+        'approve': f'approve DEV Release {release} by policy',
+        'promote': f'promote DEV {release} window {WINDOW}',
+        'independent_read': f'independent DEV release {release}',
+    }
+    since = child['created_at']
+    observed = {}
+    for stage, pattern in titles.items():
+        workflow = STAGE_WORKFLOW[stage]
+        path = f'/repos/{REPOSITORY}/actions/workflows/{workflow}/runs'
+        state, rows = adapter._listing(reader, path, {'branch': 'develop', 'created': '>=' + since}, 'workflow_runs')
+        if state != 'OK':
+            raise Hold('HOLD_PROOF_DESTINATION_UNKNOWN', f'the {stage} history is incomplete')
+        for row in rows:
+            run, _ = adapter._run_facts(row, REPOSITORY)
+            title = re.fullmatch(pattern, run['display_title']) if run else None
+            created = adapter._epoch(run['created_at']) if run else None
+            if (not title or not _whole(run['id']) or not _whole(run['run_attempt']) or created is None
+                    or not adapter._epoch(since) <= created <= now or
+                    (run['path'].split('@', 1)[0], run['head_branch'], run['event']) != (
+                        f'.github/workflows/{workflow}', 'develop', 'workflow_dispatch')):
+                raise Hold('HOLD_PROOF_DESTINATION_UNKNOWN', f'the {stage} history contains an unrecognized run')
+            if title[1] == MOVED_HOLD_RELEASE:
+                raise Hold('HOLD_PROOF_DOWNSTREAM_DISPATCH', f'{stage} has run {run["id"]} for the held release')
+        observed[workflow] = {'complete': True, 'runs_read': len(rows), 'matching_dispatches': 0}
+    return {'since': since, 'workflows': observed}
+
+
+def _moved_effects(reader, fetcher, child):
+    build = _hold_attempt(reader, MOVED_HOLD_BUILD, STAGE_WORKFLOW['build'], MOVED_HOLD_SHA,
+                          f'build-scan-publish DEV {MOVED_HOLD_UNIT} window {cycle_window(str(child["id"]))}', 'success')
+    sign = _hold_attempt(reader, MOVED_HOLD_SIGN, STAGE_WORKFLOW['sign'], MOVED_HOLD_SHA,
+                         f'sign DEV {MOVED_HOLD_UNIT} build {MOVED_HOLD_BUILD}', 'success')
+    if not child['started'] <= build['started'] <= build['ended'] <= sign['started'] <= sign['ended'] <= child['ended']:
+        raise Hold('HOLD_PROOF_EFFECT_TIME', 'build and signature do not form the original cycle prefix')
+    steps = _hold_job(reader, sign, 'Sign and attest the unit by digest', 'success')
+    if _step_conclusions(steps, 'Read back the signature and attestations by digest') != ['success']:
+        raise Hold('HOLD_PROOF_EFFECT', 'the signer did not read back its output')
+    publish = _hold_artifact(reader, build, 'publish-evidence-1', None, MOVED_HOLD_ARTIFACTS['publish'])
+    signing = _hold_artifact(reader, sign, 'signing-evidence-1', None, MOVED_HOLD_ARTIFACTS['sign'])
+    published = _hold_zip(reader, fetcher, publish)
+    digests = read_evidence(published, publish['digest'], sorted(MOVED_HOLD_DIGESTS))
+    if digests != MOVED_HOLD_DIGESTS:
+        raise Hold('HOLD_PROOF_EFFECT', 'the published digests differ from the admitted indexes')
+    try:
+        with zipfile.ZipFile(io.BytesIO(published)) as archive:
+            publish['members'] = {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()}
+        with zipfile.ZipFile(io.BytesIO(_hold_zip(reader, fetcher, signing))) as archive:
+            names = archive.namelist()
+            signing['members'] = {}
+            for member, digest in digests.items():
+                name = f'{member}/read-back-signature.json'
+                if names.count(name) != 1 or archive.getinfo(name).file_size > MAX_EVIDENCE_BYTES:
+                    raise ValueError('missing or ambiguous signature')
+                raw = archive.read(name)
+                values = _sibling('route_select').strict_json(raw)
+                if (not isinstance(values, list) or not values or
+                        any(value['critical']['image']['docker-manifest-digest'] != digest for value in values)):
+                    raise ValueError('signature subject')
+                signing['members'][name] = hashlib.sha256(raw).hexdigest()
+    except (ValueError, TypeError, OSError, KeyError, RuntimeError, zipfile.BadZipFile) as error:
+        raise Hold('HOLD_PROOF_EFFECT', 'the signature evidence does not bind the admitted indexes') from error
+    return {'publish': publish, 'sign': signing, 'unregistered_digests': digests}
+
+
+def _moved_stable(reader, fetcher, child, head, now):
+    """Read the admitted health catalog observation made after the incident."""
+    workflow = 'health-collect-dev.yml'
+    title = f'health collection DEV window {MOVED_HOLD_READBACK_WINDOW}'
+    path = f'/repos/{REPOSITORY}/actions/workflows/{workflow}/runs'
+    state, rows = adapter._listing(reader, path, {'branch': 'develop', 'event': 'workflow_dispatch',
+                                                 'created': '>=' + child['created_at']}, 'workflow_runs')
+    matches = [row for row in rows if row.get('display_title') == title] if state == 'OK' else []
+    if len(matches) != 1 or matches[0].get('run_attempt') != 1:
+        raise Hold('HOLD_PROOF_STABLE_NOT_READ', 'the unique post-incident catalog read is absent or ambiguous')
+    sha = matches[0].get('head_sha')
+    if not _full(adapter.SHA, sha) or not _hold_ancestor(reader, MOVED_HOLD_HEAD, sha) or not _hold_ancestor(reader, sha, head):
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health read is outside the protected evaluated history')
+    run = _hold_attempt(reader, matches[0]['id'], workflow, sha, title, 'success')
+    if not child['ended'] < run['started'] <= run['ended'] <= now:
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health read is outside the required time range')
+    steps = _hold_job(reader, run, 'Health collection DEV', 'success')
+    if _step_conclusions(steps, 'Read 3 of 3 - the catalog through the ports (under the guard)') != ['success']:
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health job did not complete the guarded catalog read')
+    artifact = _hold_artifact(reader, run, f'factory-v2-dev-health-collect-reports-r{run["id"]}-a1', 'catalog.record.json')
+    report, evidence = _hold_member(reader, fetcher, artifact, collection=True)
+    expected = {'record': 'health-collection-reading', 'schema_version': 1, 'reading': 'catalog', 'environment': 'DEV',
+                'op_id': f'op-promote-r{run["id"]}-a1', 'window': MOVED_HOLD_READBACK_WINDOW, 'failure': None, 'complete': True}
+    if any(key not in report or type(report[key]) is not type(value) or report[key] != value for key, value in expected.items()):
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the catalog report does not bind to the completed health attempt')
+    catalog = adapter._object(report.get('catalog'))
+    stable, guard = adapter._object(catalog.get('stable')), adapter._object(report.get('guard'))
+    allowed = _sibling('health_collect_guard').READ_OPERATIONS
+    seen = guard.get('seen')
+    if (catalog.get('writes') != {} or guard.get('refused') != [] or
+            guard.get('allowed') != {service: sorted(operations) for service, operations in allowed.items()} or
+            not isinstance(seen, list) or not all(isinstance(operation, str) for operation in seen) or
+            not {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages'} <= set(seen) or
+            not set(seen) <= {f'{service} {op}' for service, operations in allowed.items() for op in operations} or
+            any(stable.get(member) != {'read': 'CONCLUDED', 'digest': digest} for member, digest in MOVED_HOLD_STABLE.items())):
+        raise Hold('HOLD_PROOF_STABLE_DIVERGENT', 'the guarded stable reading does not prove the prior digests')
+    return dict(evidence, check='stable', result='PASSED', release=MOVED_HOLD_STABLE_RELEASE, digests=MOVED_HOLD_STABLE)
+
+
+def _moved_no_other_cycle(service, child):
+    history = service.cycles_since(MOVED_HOLD_WINDOW)
+    original = [run for run, _, _ in history if run['id'] == child['id']]
+    if len(original) != 1 or any(original[0][key] != child[key] for key in (
+            'run_attempt', 'head_sha', 'status', 'conclusion', 'display_title', 'created_at')):
+        raise Hold('HOLD_PROOF_OTHER_CYCLE', 'the original attempt has changed or the listing no longer proves it')
+    for run, title, created in history:
+        if run['id'] != child['id'] and (
+                (title[3] or '').split('-a', 1)[0] == str(child['id']) or
+                (title[4] or '').endswith('.' + MOVED_HOLD_KEY) or
+                (adapter._epoch(child['created_at']) <= created and MOVED_HOLD_UNIT in title[1].split())):
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle may affect the held attempt or unit')
+    return {'checked_since': MOVED_HOLD_WINDOW, 'original_attempt': 1, 'other_attempts': 0}
+
+
+def moved_hold_status(reader, fetcher, row, head, now):
+    """Dispose only the authenticated pre-register stop, with no dispatch or destination write."""
+    result = {'state': 'OPEN_HOLD', 'cycle_run': MOVED_HOLD_RUN, 'unit': MOVED_HOLD_UNIT, 'release': MOVED_HOLD_RELEASE,
+              'window': MOVED_HOLD_WINDOW, 'key': MOVED_HOLD_KEY, 'stage': 'register',
+              'attempts_used': 1, 'max_attempts': retry.DEFAULT_LIMITS.max_attempts}
+    try:
+        if (row['id'], row['run_attempt'], row['head_sha'], row['units']) != (MOVED_HOLD_RUN, 1, MOVED_HOLD_SHA, [MOVED_HOLD_UNIT]):
+            raise Hold('HOLD_PROOF_SCOPE', 'the listed cycle has another unit, commit or attempt')
+        selection = {'action': 'CYCLE', 'unit': MOVED_HOLD_UNIT, 'key': MOVED_HOLD_KEY, 'window': MOVED_HOLD_WINDOW}
+        artifact, digest = MOVED_HOLD_ARTIFACTS['decision']
+        service = ScheduledDispatch(MOVED_HOLD_SHA, MOVED_HOLD_PARENT, 1, artifact, digest.removeprefix('sha256:'),
+                                    reader, fetcher, lambda: now)
+        title = service.request(selection)['correlation']['expected_display_title']
+        child = _hold_attempt(reader, MOVED_HOLD_RUN, WORKFLOW_FILE, MOVED_HOLD_SHA, title, 'failure')
+        if row['display_title'] != title or row['created_at'] != child['created_at'] or child['ended'] > now:
+            raise Hold('HOLD_PROOF_SCOPE', 'the listed cycle does not match its terminal attempt')
+        result['cycle'], terminal = _moved_terminal(reader, fetcher, child, service.intent(selection))
+        result['continuity'] = _moved_compare(reader, head, terminal)
+        result['schedule'] = _moved_source(reader, fetcher, child, service, selection, now)
+        result['effects'] = _moved_effects(reader, fetcher, child)
+        result['downstream'] = _moved_downstream(reader, child, now)
+        result['readback'] = _moved_stable(reader, fetcher, child, head, now)
+        result['cycle_history'] = _moved_no_other_cycle(service, child)
+    except Hold as error:
+        return dict(result, code=error.code, detail=error.detail)
+    except (OSError, ValueError, HTTPException) as error:
+        return dict(result, code='HOLD_PROOF_NOT_READ', detail=type(error).__name__)
+    return dict(result, state=MOVED_CLOSED)
 
 
 class ScheduledDispatch:
