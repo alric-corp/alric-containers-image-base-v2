@@ -821,7 +821,7 @@ class HomApprovedTests(HomCase):
 
 
 class HomPromotionPolicyTests(HomCase):
-    """The promotion policy of HOM decides before the destination is composed."""
+    """The promotion policy of HOM decides first: disabled, as it is today, nothing of HOM is even composed."""
 
     def test_a_disabled_promotion_policy_of_hom_refuses_before_the_destination_is_composed(self):
         self.dev.policy[HOM] = PromotionPolicy(HOM, False, (GO, PY), HOM.minimum_soak)
@@ -833,12 +833,13 @@ class HomPromotionPolicyTests(HomCase):
                 self.assertEqual(report['plan'], {'status': None, 'release_status': None,
                                                   'reasons': ['POLICY_DISABLED', 'APPROVAL_MISSING']})
 
-    def test_a_release_outside_the_published_hom_scope_refuses_and_writes_nothing(self):
-        # Read the policy of the first HOM window (#42) from the checkout through the real provider.
+    def test_the_promotion_policy_of_hom_as_it_is_published_today_refuses_and_writes_nothing(self):
+        # The files of policies/ of this checkout, read by the real provider: HOM.json is disabled and has
+        # no unit. If this test fails because HOM was enabled, the approval of HOM became reachable.
         from distroless_factory.adapters.file_policies import FilePolicies
         from distroless_factory.drivers.policy_files import PolicyDirectory
         published = FilePolicies(PolicyDirectory(str(ROOT / 'policies')))
-        self.assertNotIn(GO, published.promotion(HOM).units)
+        self.assertEqual((published.promotion(HOM).enabled, published.promotion(HOM).units), (False, ()))
         producers = published.accepted_producers()
         self.assertEqual(len(producers), 1)
         self.candidate = release(units=(GO,), producer=producers[0])
@@ -846,10 +847,10 @@ class HomPromotionPolicyTests(HomCase):
         self.dev.ports = replace(self.dev.ports, policies=published)
         code, report, _ = self.run_hom()
         self.assert_refused_in_the_origin(
-            code, report, 'PLAN', 'the plan blocks the release for OUTSIDE_POLICY_SCOPE')
-        self.assertEqual(report['plan']['reasons'], ['OUTSIDE_POLICY_SCOPE', 'APPROVAL_MISSING'])
+            code, report, 'PLAN', 'the plan blocks the release for POLICY_DISABLED, OUTSIDE_POLICY_SCOPE')
+        self.assertEqual(report['plan']['reasons'], ['POLICY_DISABLED', 'OUTSIDE_POLICY_SCOPE', 'APPROVAL_MISSING'])
         self.assertEqual(self.refusals(report), [
-            ('PLAN', 'the plan blocks the release for OUTSIDE_POLICY_SCOPE'),
+            ('PLAN', 'the plan blocks the release for POLICY_DISABLED, OUTSIDE_POLICY_SCOPE'),
             ('TRUST', 'not evaluated'), ('SCAN', 'not evaluated')])
 
     def test_a_unit_outside_the_scope_or_a_quarantined_digest_refuses_before_the_destination(self):

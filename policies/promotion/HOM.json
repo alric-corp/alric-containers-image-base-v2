@@ -2,15 +2,7 @@
   "policy": "promotion",
   "schema_version": 1,
   "environment": "HOM",
-  "enabled": true,
-  "units": [
-    {
-      "unit": "nodejs24",
-      "members": [
-        "nodejs24",
-        "nodejs24-dev"
-      ]
-    }
-  ],
+  "enabled": false,
+  "units": [],
   "soak_hours": 0
 }
