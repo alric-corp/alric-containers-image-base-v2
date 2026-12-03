@@ -1,0 +1,110 @@
+{
+  "seen_at": "2026-12-02T18:00:00Z",
+  "schedule": {
+    "run": {
+      "id": 46847404589,
+      "run_attempt": 1,
+      "event": "schedule",
+      "path": ".github/workflows/cycle-schedule.yml",
+      "head_branch": "develop",
+      "head_sha": "7e10129ad5f112ce31d97c70f50bf23f8a943d78",
+      "created_at": "2026-12-02T09:04:53Z",
+      "run_started_at": "2026-12-02T09:04:53Z",
+      "updated_at": "2026-12-02T09:05:52Z",
+      "status": "completed",
+      "conclusion": "failure",
+      "display_title": "cycle schedule schedule evaluate at 7e10129ad5f112ce31d97c70f50bf23f8a943d78",
+      "repository": {
+        "id": 1424800881,
+        "full_name": "alric-corp/alric-containers-image-base-v2"
+      },
+      "head_repository": {
+        "id": 1424800881,
+        "full_name": "alric-corp/alric-containers-image-base-v2"
+      }
+    },
+    "source_artifact": {
+      "id": 15586088853,
+      "zip_digest": "sha256:2b51ecfd21e203586b1a91928a6f3f45ace357bb6387cbe900bce67bfe2fc3f4",
+      "member": "cycle-schedule-decision.json"
+    },
+    "payload": {
+      "record": "cycle-schedule-decision",
+      "schema_version": 1,
+      "mode": "evaluate",
+      "repository": "alric-corp/alric-containers-image-base-v2",
+      "evaluation": {
+        "attempt": "1",
+        "evaluated_at": "2026-12-02T09:05:19Z",
+        "run_id": "46847404589",
+        "sha": "7e10129ad5f112ce31d97c70f50bf23f8a943d78",
+        "window": {
+          "id": "2026-12-02T00:00:00Z",
+          "seconds": 86400
+        }
+      },
+      "trigger": {
+        "cron": "17 11 * * *",
+        "declared_crons": [
+          "17 11 * * *",
+          "17 23 * * *"
+        ],
+        "event": "schedule",
+        "late_start": true,
+        "late_start_limit_seconds": 1800,
+        "scheduled_slot": "2026-12-01T11:17:00Z",
+        "start_delay_seconds": 78499,
+        "started_at": "2026-12-02T09:05:19Z",
+        "started_at_source": "evaluator clock"
+      },
+      "verdict": {
+        "decision": "HOLD",
+        "indeterminate": [
+          {
+            "code": "UNIT_OPEN_HOLD",
+            "unit": "nodejs24"
+          }
+        ]
+      }
+    }
+  },
+  "cycle": {
+    "run": {
+      "id": 46795777125,
+      "run_attempt": 1,
+      "event": "workflow_dispatch",
+      "path": ".github/workflows/cycle-dev.yml",
+      "head_branch": "develop",
+      "head_sha": "1f1f72e5ca5c82b4909bc34bb59353e3a2999e44",
+      "created_at": "2026-12-02T02:32:06Z",
+      "run_started_at": "2026-12-02T02:32:06Z",
+      "updated_at": "2026-12-02T02:41:45Z",
+      "status": "completed",
+      "conclusion": "failure",
+      "display_title": "cycle DEV nodejs24 at 1f1f72e5ca5c82b4909bc34bb59353e3a2999e44 decision r46795639847-a1.15563507153.faf5a6dd22fc6efa080f902f1c0f0a2c8379b4ef16f12c018f8285afbf9ca94a.32edffa7989f47bb3504bb2f063e05f330ee93afd2295f8f5f4e8750acc4dfa4",
+      "repository": {
+        "id": 1424800881,
+        "full_name": "alric-corp/alric-containers-image-base-v2"
+      },
+      "head_repository": {
+        "id": 1424800881,
+        "full_name": "alric-corp/alric-containers-image-base-v2"
+      }
+    },
+    "source_artifact": {
+      "id": 15564970515,
+      "zip_digest": "sha256:20b5e9a55fccd3a1a12cc3fddbd92031ecc8c5817be08f96e2bccdf25d92ebfe",
+      "member": "cycle-record.json"
+    },
+    "payload": {
+      "cycle": {
+        "units": [
+          "nodejs24"
+        ]
+      },
+      "finops": {
+        "alert": null
+      }
+    }
+  }
+}

@@ -234,17 +234,36 @@ def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_gener
             'contract_optional': sorted(optional)}
 
 
-def verify(api, number, policy_raw, trusted_dir, candidate_dir, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file):
-    """The decision for one PR; never raises. A failure while collecting facts is a HOLD with its code."""
+EXPECTED = re.compile(r'[0-9a-f]{40}')
+
+
+def with_expected(decision, expected):
+    """The decision with the head the caller expected and the head observed, and a HOLD when they differ (never an ELIGIBLE one that differs)."""
+    observed = decision.get('head_sha') if isinstance(decision.get('head_sha'), str) and EXPECTED.fullmatch(decision['head_sha']) else None
+    decision = {**decision, 'expected_head_sha': expected, 'observed_head_sha': observed}
+    if decision['decision'] == 'ELIGIBLE' and observed != expected:
+        return {'decision': 'HOLD', 'policy_sha256': decision['policy_sha256'], 'expected_head_sha': expected, 'observed_head_sha': observed,
+                'reasons': [{'code': 'EXPECTED_HEAD_DIVERGED', 'detail': f'expected {expected[:12]}, observed {str(observed)[:12]}'}]}
+    return decision
+
+
+def verify(api, number, policy_raw, trusted_dir, candidate_dir, expected_head_sha, generator=run_generator, head_reader=candidate_head,
+           file_reader=candidate_file):
+    """The decision for one PR; never raises. A failure while collecting facts is a HOLD with its code.
+
+    ``expected_head_sha`` is the head the caller decided on (40 hex, required): a PR whose head is another is never ELIGIBLE."""
+    if not isinstance(expected_head_sha, str) or not EXPECTED.fullmatch(expected_head_sha):
+        return {'decision': 'HOLD', 'policy_sha256': sha256(policy_raw), 'expected_head_sha': None, 'observed_head_sha': None,
+                'reasons': [{'code': 'EXPECTED_HEAD_INVALID', 'detail': 'the expected head is not a full commit sha'}]}
     try:
         policy = load_policy(policy_raw)
         facts = collect(api, number, policy, trusted_dir, candidate_dir, generator, head_reader, file_reader)
-        return decide(policy_raw, json.dumps(facts, sort_keys=True).encode('utf-8'))
+        return with_expected(decide(policy_raw, json.dumps(facts, sort_keys=True).encode('utf-8')), expected_head_sha)
     except Hold as hold:
-        return {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
+        return with_expected({'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}, expected_head_sha)
     except Exception as exc:  # fail closed
-        return {'decision': 'HOLD', 'reasons': [{'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__}],
-                'policy_sha256': sha256(policy_raw)}
+        return with_expected({'decision': 'HOLD', 'reasons': [{'code': 'UNEXPECTED_STATE', 'detail': type(exc).__name__}],
+                              'policy_sha256': sha256(policy_raw)}, expected_head_sha)
 
 
 def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file):
@@ -260,17 +279,19 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
     parser.add_argument('--run-attempt', required=True)
     parser.add_argument('--workflow-ref', required=True)
     parser.add_argument('--trusted-sha', required=True)
+    parser.add_argument('--expected-head-sha', default='')
     args = parser.parse_args(argv)
     policy_raw = args.policy.read_bytes()
     try:
         api = api_factory(args.repository, environ.get('GH_TOKEN'))
-        decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, generator, head_reader, file_reader)
+        decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, args.expected_head_sha, generator, head_reader, file_reader)
     except Hold as hold:
-        decision = {'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}
+        decision = with_expected({'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)},
+                                 args.expected_head_sha if EXPECTED.fullmatch(args.expected_head_sha) else None)
     if decision['decision'] == 'ELIGIBLE':
         if decision.get('base_sha') != args.trusted_sha:
             decision = {'decision': 'HOLD', 'reasons': [{'code': 'TRUSTED_CODE_IS_NOT_THE_BASE', 'detail': 'o código que rodou não é o commit base'}],
-                        'policy_sha256': sha256(policy_raw)}
+                        'policy_sha256': sha256(policy_raw), 'expected_head_sha': decision.get('expected_head_sha'), 'observed_head_sha': decision.get('observed_head_sha')}
         else:
             # the decision names the run, the attempt and the workflow that wrote it: the merge job refuses any other
             decision['run'] = {'repository': args.repository, 'run_id': args.run_id, 'run_attempt': args.run_attempt,

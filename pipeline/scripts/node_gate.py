@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import struct
 import sys
@@ -30,8 +32,11 @@ ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
 ELF_MACHINES = {'amd64': 62, 'arm64': 183}
 COVERAGE_LIMIT = 2 * 1024 * 1024
 MAX_SUBJECTS = 8  # the current version and a few candidates, per both architectures
+MAX_CLOSURES = MAX_SUBJECTS  # at most one closure per subject an assessment may keep
 SOURCE_LIMIT = 512 * 1024
 INVENTORY_METADATA = {'node', 'modules', 'napi', 'cldr', 'unicode', 'tz'}
+# What a Node process says of itself, the same for the built image (load_process) and the raw binary (medir).
+PROCESS_PROBE = "const f=require('fs'),c=require('crypto'); console.log(JSON.stringify({version:process.versions.node,arch:process.arch,path:process.execPath,sha256:c.createHash('sha256').update(f.readFileSync('/proc/self/exe')).digest('hex'),versions:process.versions}))"
 PRIMARY_REPOS = {'nodejs/node', 'madler/zlib', 'openssl/openssl', 'CVEProject/cvelistV5'}
 # Fingerprints of complete functions whose control flow was established in the
 # sealed residual proof. These detect an uncorrected operation; they NEVER grant
@@ -50,6 +55,16 @@ ZLIB_UNCORRECTED = {
         'Cr_z_crc32_combine_gen64': 'e85887a25769e0fefb1b92de843479b0877e17e6f77ca80839e4c0f780e35c76',
     },
 }
+
+
+# D41 (c2): a component proved by the D41 closure proposal (d41_closure.py decidir --json; after the link, composed with
+# the source proof of the slice c3), kept next to the assessment and read from the same authorized revision.
+CLOSURE_DIR = 'd41-closure'  # next to the assessment: one <sha256>.json per closure a d41_closure_v1 proof names
+CLOSURE_DECISIONS = {'AFFECTED', 'UNAFFECTED', 'UNDECIDED', 'EXCLUDED'}
+CLOSURE_ADVISORY = re.compile(r'(CVE-[0-9]{4}-[0-9]{4,}|GHSA(-[23456789cfghjmpqrvwx]{4}){3})')
+CLOSURE_LIMIT = 8 * 1024 * 1024
+CLOSURE_SCHEMA = 'node-d41-closure-proposal-v1'
+ASSESSMENT_PROPOSAL_SCHEMA = 'node-d41-assessment-proposal-v1'
 
 
 def closed(value, required, optional=()):
@@ -110,7 +125,39 @@ def verify_coverage_revision(path, revision, content=None):
         raise ValueError('assessment difere do blob da revisão autorizada')
 
 
-def load_coverage(path, source_revision=None):
+def closure_document(raw):
+    """The D41 closure proposal, by its schema: a proposal (approval none) of d41_closure, with one row per unit."""
+    doc = coverage_json(raw)
+    if (not isinstance(doc, dict) or doc.get('schema') != CLOSURE_SCHEMA or doc.get('approval') != 'none'
+            or not isinstance(doc.get('algorithm'), dict) or doc['algorithm'].get('name') != 'd41_closure'
+            or not isinstance(doc.get('units'), dict)):
+        raise ValueError('evidência D41 que não é uma proposta do fechamento (esquema, algoritmo ou aprovação)')
+    return doc
+
+
+def load_closure(folder, digest, source_revision=None):
+    """The D41 closure evidence a d41_closure_v1 proof names by its SHA-256: <folder>/<digest>.json, folder being the
+    d41-closure directory next to the assessment, read from the same authorized revision, and whose bytes have that
+    digest. One file per closure, so the subjects an assessment keeps of an older release keep their own evidence. The
+    gate does not recompute the closure (its sources are not in the checkout): the coverage_evidence job does; the gate
+    binds the evidence and maps its states, never the assessment's copy of them."""
+    path = folder / f'{digest}.json'
+    if folder.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size > CLOSURE_LIMIT:
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json ausente, não regular ou excessivo, e o assessment o usa como prova')
+    with path.open('rb') as stream:
+        raw = stream.read(CLOSURE_LIMIT + 1)
+    if len(raw) > CLOSURE_LIMIT:
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json excede o limite durante a leitura')
+    if sha(raw) != digest:
+        raise ValueError(f'{CLOSURE_DIR}/{digest}.json não tem os bytes do SHA-256 que o nomeia')
+    if source_revision is not None:
+        verify_coverage_revision(path, source_revision, raw)
+    return {'sha256': digest, 'document': closure_document(raw)}
+
+
+def load_coverage(path, source_revision=None, unit=None):
+    if unit is not None and unit not in UNIT_LINES:
+        raise ValueError(f'unidade do gate desconhecida: {unit}')
     if path.is_symlink() or not path.is_file() or path.stat().st_size > COVERAGE_LIMIT:
         raise ValueError('assessment ausente, não regular ou excessivo')
     with path.open('rb') as stream:
@@ -206,8 +253,13 @@ def load_coverage(path, source_revision=None):
         subjects[(arch, subject['node_sha256'])] = subject
     if {arch for arch, _ in subjects} != set(ARCHES):
         raise ValueError('assessment sem sujeito para alguma arquitetura')
+    named = {c['proof'].get('evidence_sha256') for subject in subjects.values() for c in subject['components']
+             if isinstance(c['proof'], dict) and c['proof'].get('kind') == 'd41_closure_v1'}
+    if any(not isinstance(d, str) or not re.fullmatch('[0-9a-f]{64}', d) for d in named) or len(named) > MAX_CLOSURES:
+        raise ValueError('prova D41 sem o SHA-256 do fechamento, ou fechamentos demais para os sujeitos')
+    closures = {digest: load_closure(path.parent / CLOSURE_DIR, digest, source_revision) for digest in sorted(named)}
     return {'document': document, 'sources': sources, 'subjects': subjects, 'raw': raw,
-            'sha256': sha(raw), 'source_revision': source_revision}
+            'sha256': sha(raw), 'source_revision': source_revision, 'closures': closures, 'unit': unit}
 
 
 def elf_functions(binary, machine, names):
@@ -312,6 +364,44 @@ def primary_version_proof(proof, component, sources):
                         'severity': 'UNKNOWN', 'source_ids': [proof['source_id']]}
 
 
+def closure_component(closure, unit, label, name, version):
+    """(state, findings) of one component by the D41 closure evidence: COMPLETE, AFFECTED_COMPONENT with one finding per
+    affected advisory, or INCONCLUSIVE. The evidence must be of this unit, of the release the subject is labelled with,
+    and of this component at this version: otherwise it is another release's, refused. Before any state is mapped,
+    the entry must be coherent: every advisory well formed and once, and the state the one the closure's own rule gives
+    its advisories (AFFECTED with any affected; else INCONCLUSIVE with any undecided; else COMPLETE, or INCONCLUSIVE when
+    a source was missing). A contradictory or malformed entry is refused, never read in part."""
+    row = closure['document']['units'].get(unit) if unit in UNIT_LINES else None
+    if not isinstance(row, dict):
+        raise ValueError(f'a evidência D41 não tem a unidade {unit}')
+    if (not isinstance(label, str) or row.get('node_version') != label
+            or label.split('.')[0] != UNIT_LINES[unit]):
+        raise ValueError(f'a evidência D41 ({row.get("node_version")}) não é da release do sujeito ({label})')
+    rows = [c for c in row.get('components') or [] if isinstance(c, dict) and c.get('name') == name]
+    if len(rows) != 1 or rows[0].get('version') != version:
+        raise ValueError(f'a evidência D41 não avalia {name} {version}')
+    entry = rows[0]
+    advisories = entry.get('advisories')
+    if (not isinstance(advisories, list)
+            or any(not isinstance(a, dict) or not isinstance(a.get('id'), str) or not CLOSURE_ADVISORY.fullmatch(a['id'])
+                   or a.get('decision') not in CLOSURE_DECISIONS for a in advisories)
+            or len({a['id'] for a in advisories}) != len(advisories)):
+        raise ValueError(f'{name}: advisory malformado ou repetido na evidência D41')
+    decisions = {a['decision'] for a in advisories}
+    derived = 'AFFECTED' if 'AFFECTED' in decisions else 'INCONCLUSIVE' if 'UNDECIDED' in decisions else 'COMPLETE'
+    state = entry.get('state')
+    if state != derived and (state, derived) != ('INCONCLUSIVE', 'COMPLETE'):
+        raise ValueError(f'{name}: o estado {state!r} da evidência D41 contradiz os advisories dela ({derived})')
+    if state == 'COMPLETE':
+        return 'COMPLETE', []
+    if state == 'AFFECTED':
+        affected = [a for a in advisories if a['decision'] == 'AFFECTED']
+        return 'AFFECTED_COMPONENT', [
+            {'id': a['id'], 'component': name, 'version': version, 'scope': 'D41 closure, ' + str(a.get('basis') or '')[:200],
+             'severity': 'UNKNOWN', 'source_ids': [], 'closure_sha256': closure['sha256']} for a in affected]
+    return 'INCONCLUSIVE', []
+
+
 def coverage_subject(context, binary, arch, inventory, binding, version=None):
     subject = context['subjects'].get((arch, sha(binary)))
     if subject is None:
@@ -329,6 +419,7 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
     functions = elf_functions(binary, ELF_MACHINES[arch], set(ZLIB_UNCORRECTED[arch]))
     sources = context['sources']
     results, findings = [], []
+    by_function = []  # the findings of the zlib function proof itself: no other finding stands for it
     def evaluate(proof, component):
         if not isinstance(proof, dict) or not isinstance(proof.get('kind'), str):
             raise ValueError('prova de cobertura malformada')
@@ -371,17 +462,31 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
                 at = loop['offset']
                 if type(at) is not int or at < 0 or not expected or body[at:at + len(expected)] != expected:
                     raise ValueError('span de fluxo zlib não corresponde aos bytes da função')
-        return 'AFFECTED_COMPONENT', {
+        finding = {
             'id': 'CVE-2026-27171', 'component': 'zlib', 'version': component['version'],
             'scope': 'both embedded copies, native len2<0 operation', 'severity': 'LOW',
             'node_api_exposure': 'NOT_DEMONSTRATED', 'fixed_component_version': '1.3.2',
             'fixed_node_release': None, 'source_ids': proof['source_ids'],
         }
+        by_function.append(finding)
+        return 'AFFECTED_COMPONENT', finding
     for component in subject['components']:
-        state, finding = evaluate(component['proof'], component)
+        proof = component['proof']
+        if isinstance(proof, dict) and proof.get('kind') == 'd41_closure_v1':
+            closed(proof, {'kind', 'evidence_sha256', 'unit'})
+            if context.get('unit') is not None and proof['unit'] != context['unit']:
+                raise ValueError(f"a prova D41 é da unidade {proof['unit']}, e o gate avalia {context['unit']}")
+            closure = (context.get('closures') or {}).get(proof['evidence_sha256'])
+            if closure is None:
+                raise ValueError('prova D41 sem a evidência do fechamento que ela nomeia')
+            state, found = closure_component(closure, proof['unit'], subject.get('version'), component['name'],
+                                             component['version'])
+            findings.extend(found)
+        else:
+            state, finding = evaluate(proof, component)
+            if finding:
+                findings.append(finding)
         states = [state]
-        if finding:
-            findings.append(finding)
         for advisory in component['advisories']:
             state, finding = evaluate(advisory['proof'], component)
             states.append(state)
@@ -396,8 +501,8 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
     # A changed JSON cannot erase the mechanically recognized uncorrected functions.
     if 'zlib' in inventory and functions and all(
             functions.get(name, {}).get('sha256') == h for name, h in ZLIB_UNCORRECTED[arch].items()):
-        if not any(f['id'] == 'CVE-2026-27171' for f in findings):
-            raise ValueError('assessment omitiu a operação zlib afetada reconhecida no executável')
+        if not by_function:
+            raise ValueError('assessment omitiu a prova por função da operação zlib afetada reconhecida no executável')
     findings = list({(f['id'], f['component']): f for f in findings}.values())
     incomplete = any('INCONCLUSIVE' in r['states'] for r in results)
     return {'result': 'INCONCLUSIVE' if incomplete else 'COMPLETE', 'components': results,
@@ -708,10 +813,10 @@ def load_process(layout, entry, manifest, config, out, arch):
                    if k in ('Env', 'User', 'WorkingDir', 'Entrypoint', 'Cmd'))
             or (inspected.get('Descriptor') and inspected['Descriptor']['digest'] != entry['digest'])):
         raise ValueError('imagem importada diverge do config/camadas verificados')
-    probe = "const f=require('fs'),c=require('crypto'); console.log(JSON.stringify({version:process.versions.node,arch:process.arch,path:process.execPath,sha256:c.createHash('sha256').update(f.readFileSync('/proc/self/exe')).digest('hex'),versions:process.versions}))"
     return json.loads(run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch,
                           '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt',
-                          'no-new-privileges', '--entrypoint', '/usr/bin/node', image_id, '-e', probe], out, 'process'))
+                          'no-new-privileges', '--entrypoint', '/usr/bin/node', image_id, '-e', PROCESS_PROBE],
+                         out, 'process'))
 
 
 def scan_image(layout, member, release_root, out, database=None, require_ca=True, coverage=None):
@@ -797,8 +902,499 @@ def verdict(images, freshness, coverage=None):
         return 'INDETERMINATE'
     return 'PASS'
 
+# ------------------------------------------------------------- D41 inventory of a new candidate (#217, slice (b))
+#
+# medir: the official bin/node, raw, measured as the image gate measures it (PROCESS_PROBE), in a container without
+# network, read-only, without capabilities. inventario: the measurement compared, component by component, with the
+# APPROVED assessment of the checkout this script runs from (never with the candidate's), and the digest of each
+# deps/<component> of the two signed source tarballs. The output is a proposal of evidence for review, never an
+# approval: the D41 gate of the generator keeps requiring the approved assessment of the trust commit, byte for byte
+# (D41_ASSESSMENT_NOT_APPROVED until a reviewed PR brings the proposed subjects into it).
+
+# The glibc host of the raw binary (python:3.15-trixie, the image of the offline test cell), by index digest. The
+# process measured is the official bin/node mounted read-only, proven by the SHA-256 of /proc/self/exe.
+RAW_RUNTIME = 'docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09'
+RAW_MOUNT = '/opt/node'
+PLATFORMS = {'amd64': 'x64', 'arm64': 'arm64'}
+PROCESS_ARCH = {'amd64': 'x64', 'arm64': 'arm64'}
+UNIT_LINES = {'nodejs22': '22', 'nodejs24': '24'}
+CANONICAL = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+MEASUREMENT_SCHEMA = 'node-raw-measurement-v1'
+INVENTORY_NAME = '[a-z][a-z0-9_]{0,63}'  # the inventory keys load_coverage admits
+INVENTORY_VALUE = '[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}'  # a version label: no space, no slash, no free text
+PROPOSAL_SCHEMA = 'node-d41-inventory-proposal-v1'
+# process.versions key -> the deps/<directory> trees that hold it, first present wins; the same choice on both sides,
+# else the tree changed. simdutf lives in deps/v8/third_party/simdutf on the 24 line; nghttp3 in deps/ngtcp2.
+COMPONENT_DIRS = {
+    'acorn': ('acorn',), 'ada': ('ada',), 'amaro': ('amaro',), 'ares': ('cares',), 'brotli': ('brotli',),
+    'cjs_module_lexer': ('cjs-module-lexer',), 'icu': ('icu-small',), 'lief': ('LIEF',), 'llhttp': ('llhttp',),
+    'merve': ('merve',), 'nbytes': ('nbytes',), 'ncrypto': ('ncrypto',), 'nghttp2': ('nghttp2',),
+    'nghttp3': ('ngtcp2',), 'ngtcp2': ('ngtcp2',), 'openssl': ('openssl',), 'simdjson': ('simdjson',),
+    'simdutf': ('simdutf', 'v8'), 'sqlite': ('sqlite',), 'undici': ('undici',), 'uv': ('uv',),
+    'uvwasi': ('uvwasi',), 'v8': ('v8',), 'zlib': ('zlib',), 'zstd': ('zstd',),
+}
+# Proofs bound to one executable: inherited only as a claim the gate must prove again on the new bin/node.
+BINARY_BOUND_PROOFS = {'zlib_negative_length_signed_shift_v1'}
+
+
+def release_pins(text):
+    """version, tarball name -> SHA-256 and binary (x86_64/aarch64) -> SHA-256 of a PINS of any Node line."""
+    rows = [line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+    versions = [r[1] for r in rows if len(r) == 2 and r[0] == 'version']
+    if len(versions) != 1 or not re.fullmatch(CANONICAL, versions[0]):
+        raise ValueError('PINS sem exatamente uma versão canônica')
+    tarballs = [r for r in rows if r[0] == 'tarball']  # the two Linux ones, and others (headers) in some PINS
+    binaries = [r for r in rows if r[0] == 'binary']
+    if (len(binaries) != 2 or {r[1] for r in binaries} != set(ARCHES.values())
+            or len({r[1] for r in tarballs if len(r) == 3}) != len(tarballs)
+            or any(len(r) != 3 or not re.fullmatch('[0-9a-f]{64}', r[2]) for r in tarballs + binaries)):
+        raise ValueError('PINS sem os dois executáveis ou com tarball malformado/repetido')
+    return versions[0], {r[1]: r[2] for r in tarballs}, {r[1]: r[2] for r in binaries}
+
+
+def plain_file(path):
+    """Bytes of a regular file, never through a final symbolic link."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f'{path} não é um arquivo regular')
+        with os.fdopen(os.dup(fd), 'rb') as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
+
+def raw_binary(tarball, member):
+    """bin/node of an official tarball: exactly one regular member at that path, never a link."""
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode='r:xz') as archive:
+        found = [m for m in archive.getmembers() if m.name == member]
+        if len(found) != 1 or not found[0].isreg():
+            raise ValueError(f'{member}: não é exatamente um arquivo regular no tarball')
+        return archive.extractfile(found[0]).read()
+
+
+def elf_of(binary):
+    if len(binary) < 64 or binary[:4] != b'\x7fELF' or binary[4] != 2 or binary[5] != 1:
+        raise ValueError('bin/node não é ELF 64-bit little-endian')
+    return struct.unpack_from('<H', binary, 18)[0]
+
+
+def medir(unit, pins_path, tarballs, out):
+    """process.versions of the official bin/node of each architecture, raw. Every tarball and every binary is checked
+    against the PINS before any container runs; one container at a time, without network, read-only, without
+    capabilities, the binary mounted read-only. Empty values of process.versions are kept as empty_keys, never
+    dropped in silence; the inventory is what the image gate measures (metadata out), minus the empty keys."""
+    line = UNIT_LINES.get(unit)
+    if line is None:
+        raise ValueError(f'unidade sem linha Node conhecida: {unit}')
+    pins_bytes = plain_file(pins_path)
+    version, pinned_tarballs, pinned_binaries = release_pins(pins_bytes.decode())
+    if version.split('.')[0] != line:
+        raise ValueError(f'a versão {version} não é da linha {line} da unidade {unit}')
+    plan = []
+    for arch in sorted(ARCHES):
+        name = f'node-v{version}-linux-{PLATFORMS[arch]}.tar.xz'
+        data = plain_file(tarballs[arch])
+        if pinned_tarballs.get(name) != sha(data):
+            raise ValueError(f'{name}: o tarball não é o do PINS')
+        binary = raw_binary(data, f'node-v{version}-linux-{PLATFORMS[arch]}/bin/node')
+        if sha(binary) != pinned_binaries[ARCHES[arch]]:
+            raise ValueError(f'{arch}: bin/node não é o do PINS')
+        if elf_of(binary) != ELF_MACHINES[arch]:
+            raise ValueError(f'{arch}: máquina ELF divergente')
+        plan.append((arch, name, sha(data), binary))
+    subjects = []
+    for arch, name, tarball_sha, binary in plan:
+        dest = (out / arch).resolve()
+        dest.mkdir(parents=True)
+        (dest / 'bin').mkdir()
+        (dest / 'bin' / 'node').write_bytes(binary)
+        (dest / 'bin' / 'node').chmod(0o555)
+        process = json.loads(run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch,
+                                  '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt',
+                                  'no-new-privileges', '-v', f'{dest / "bin"}:{RAW_MOUNT}:ro',
+                                  '--entrypoint', RAW_MOUNT + '/node', RAW_RUNTIME, '-e', PROCESS_PROBE],
+                                 dest, 'process'))
+        (dest / 'bin' / 'node').unlink()  # the bytes stay in the official tarball, by its SHA-256
+        expected = {'version': version, 'arch': PROCESS_ARCH[arch], 'path': RAW_MOUNT + '/node', 'sha256': sha(binary)}
+        if set(process) - set(expected) - {'versions'} or any(process.get(k) != v for k, v in expected.items()):
+            raise ValueError(f'{arch}: o processo diverge do executável fixado')
+        versions = process.get('versions')
+        if (not isinstance(versions, dict) or versions.get('node') != version
+                or any(not isinstance(k, str) or not isinstance(v, str) for k, v in versions.items())):
+            raise ValueError(f'{arch}: process.versions ausente/inválido')
+        empty = sorted(k for k, v in versions.items() if not v and k not in INVENTORY_METADATA)
+        subjects.append({'architecture': arch, 'elf_machine': ELF_MACHINES[arch], 'node_sha256': sha(binary),
+                         'tarball': name, 'tarball_sha256': tarball_sha, 'versions': versions,
+                         'inventory': {k: v for k, v in sorted(versions.items()) if k not in INVENTORY_METADATA and v},
+                         'empty_keys': empty})
+    doc = {'schema': MEASUREMENT_SCHEMA, 'unit': unit, 'version': version, 'pins_sha256': sha(pins_bytes),
+           'runtime_image': RAW_RUNTIME, 'subjects': subjects}
+    write(out / 'medicao.json', doc)
+    return doc
+
+
+def producer():
+    """release_evidence.py of the checkout this script runs from: the same deps/<component> digest as the producer."""
+    spec = importlib.util.spec_from_file_location('node_gate_release_evidence',
+                                                  HERE.parent / 'recipe_generator' / 'release_evidence.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def manifest_sha(manifest, name):
+    found = [l.split()[0] for l in manifest.decode('ascii').splitlines() if l.split()[1:] == [name]]
+    if len(found) != 1 or not re.fullmatch('[0-9a-f]{64}', found[0]):
+        raise ValueError(f'{name}: não está exatamente uma vez no manifesto assinado')
+    return found[0]
+
+
+def approved_releases(unit):
+    """The approved assessment of this checkout and the releases of its PINS whose two bin/node are subjects of it:
+    version -> {architecture: subject}. Read here, never from the candidate."""
+    release = HERE.parent / 'release' / unit
+    raw = plain_file(release / 'coverage' / 'assessment.json')
+    doc = coverage_json(raw)
+    subjects = doc.get('subjects') if isinstance(doc, dict) else None
+    if not isinstance(subjects, list):
+        raise ValueError('assessment aprovado sem sujeitos')
+    found = {}
+    for entry in sorted(release.iterdir()):
+        if entry.is_symlink() or not entry.is_dir() or not re.fullmatch('v' + CANONICAL, entry.name):
+            continue
+        version, _, binaries = release_pins(plain_file(entry / 'PINS').decode())
+        match = {arch: [s for s in subjects if s.get('architecture') == arch and s.get('node_sha256') == binaries[ARCHES[arch]]]
+                 for arch in ARCHES}
+        if version == entry.name[1:] and all(len(m) == 1 for m in match.values()):
+            found[version] = {arch: m[0] for arch, m in match.items()}
+    return raw, doc, found
+
+
+def component_tree(name, deps):
+    for directory in COMPONENT_DIRS.get(name, ()):
+        if directory in deps:
+            return directory, deps[directory]
+    return None, None
+
+
+def measurement_of(unit, medicao_path):
+    """(measured, version, by_arch, inventory, empty_keys): one subject per architecture, one inventory for both, with
+    only the names and values the assessment schema admits (load_coverage): nothing a consumer could turn into a path."""
+    measured = coverage_json(plain_file(medicao_path))
+    if measured.get('schema') != MEASUREMENT_SCHEMA or measured.get('unit') != unit:
+        raise ValueError('medição de outro esquema ou de outra unidade')
+    version = measured['version']
+    by_arch = {s['architecture']: s for s in measured['subjects']}
+    if set(by_arch) != set(ARCHES) or len(measured['subjects']) != len(ARCHES):
+        raise ValueError('medição sem exatamente um sujeito por arquitetura')
+    if by_arch['amd64']['inventory'] != by_arch['arm64']['inventory'] or by_arch['amd64']['empty_keys'] != by_arch['arm64']['empty_keys']:
+        raise ValueError('o inventário medido difere entre as arquiteturas: não há uma proposta única')
+    inventory, empty_keys = by_arch['amd64']['inventory'], by_arch['amd64']['empty_keys']
+    if (not isinstance(inventory, dict) or not 1 <= len(inventory) <= 64
+            or any(not isinstance(k, str) or not re.fullmatch(INVENTORY_NAME, k) or k in INVENTORY_METADATA
+                   or not isinstance(v, str) or not re.fullmatch(INVENTORY_VALUE, v) for k, v in inventory.items())
+            or not isinstance(empty_keys, list)
+            or any(not isinstance(k, str) or not re.fullmatch(INVENTORY_NAME, k) for k in empty_keys)):
+        raise ValueError('inventário medido fora do esquema do assessment')
+    return measured, version, by_arch, inventory, empty_keys
+
+
+def measurement_pins(measured, version, by_arch, produced):
+    """The candidate bound to the producer's output: the PINS it verified names this version and these executables."""
+    pins_bytes = plain_file(produced / f'v{version}' / 'PINS')
+    pinned_version, pinned_tarballs, pinned_binaries = release_pins(pins_bytes.decode())
+    if pinned_version != version or measured.get('pins_sha256') != sha(pins_bytes):
+        raise ValueError('a medição não é a do PINS produzido')
+    for arch, subject in by_arch.items():
+        if (subject['node_sha256'] != pinned_binaries[ARCHES[arch]]
+                or subject['tarball_sha256'] != pinned_tarballs.get(subject['tarball'])):
+            raise ValueError(f'{arch}: a medição não é a dos executáveis do PINS produzido')
+    return pins_bytes, pinned_tarballs, pinned_binaries
+
+
+def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
+    """The proposal: the candidate (measurement, producer output, signed source tarball) against the approved
+    assessment and the approved release of this checkout, component by component. Never written to the repository."""
+    checkout = HERE.parent.parent.resolve()
+    if out.resolve().is_relative_to(checkout):
+        raise ValueError('a proposta nunca é escrita no checkout: escolha um diretório fora dele')
+    if out.exists() or out.is_symlink():
+        raise ValueError(f'{out} já existe: a proposta sai inteira num diretório novo, nunca sobre outra')
+    measured, version, by_arch, inventory, empty_keys = measurement_of(unit, medicao_path)
+    pins_bytes, _, _ = measurement_pins(measured, version, by_arch, produced)
+    source_name = f'node-v{version}.tar.xz'
+    source_bytes = plain_file(fonte)
+    if sha(source_bytes) != manifest_sha(plain_file(produced / f'v{version}' / 'SHASUMS256.txt'), source_name):
+        raise ValueError(f'{source_name}: não é o do manifesto assinado produzido')
+    rel = producer()
+    deps, _ = rel.deps_digests(source_bytes, f'node-v{version}')
+
+    # The approved side: this checkout only.
+    assessment_raw, assessment, approved = approved_releases(unit)
+    if not approved:
+        raise ValueError('nenhuma release do checkout tem os dois bin/node no assessment aprovado')
+    if version in approved:
+        approved_version = version
+    elif len(approved) == 1:
+        approved_version = next(iter(approved))
+    else:
+        raise ValueError(f'mais de uma release aprovada ({sorted(approved)}) e a candidata não é nenhuma delas')
+    approved_subjects = approved[approved_version]
+    if approved_subjects['amd64']['inventory'] != approved_subjects['arm64']['inventory']:
+        raise ValueError('o inventário aprovado difere entre as arquiteturas')
+    approved_inventory = approved_subjects['amd64']['inventory']
+    approved_name = f'node-v{approved_version}.tar.xz'
+    approved_bytes = plain_file(fonte_aprovada)
+    trusted_manifest = plain_file(HERE.parent / 'release' / unit / f'v{approved_version}' / 'SHASUMS256.txt')
+    if sha(approved_bytes) != manifest_sha(trusted_manifest, approved_name):
+        raise ValueError(f'{approved_name}: não é o do manifesto assinado do checkout')
+    approved_deps, _ = rel.deps_digests(approved_bytes, f'node-v{approved_version}')
+
+    components = []
+    for name in sorted(set(approved_inventory) | set(inventory)):
+        row = {'name': name, 'approved_version': approved_inventory.get(name), 'candidate_version': inventory.get(name)}
+        approved_dir, approved_tree = component_tree(name, approved_deps)
+        candidate_dir, candidate_tree = component_tree(name, deps)
+        row.update(approved_tree={'dir': approved_dir, 'sha256': approved_tree},
+                   candidate_tree={'dir': candidate_dir, 'sha256': candidate_tree})
+        if name not in approved_inventory:
+            row['state'] = 'NEW'
+        elif name not in inventory:
+            row['state'] = 'REMOVED'
+        elif row['approved_version'] != row['candidate_version']:
+            row['state'] = 'VERSION_CHANGED'
+        elif approved_tree is None or candidate_tree is None:
+            row['state'] = 'NO_TREE'
+        elif (approved_dir, approved_tree) != (candidate_dir, candidate_tree):
+            row['state'] = 'TREE_CHANGED'
+        else:
+            row['state'] = 'INHERITED'
+        components.append(row)
+    same = all(by_arch[a]['node_sha256'] == approved_subjects[a]['node_sha256'] for a in ARCHES)
+    inheritable = all(r['state'] == 'INHERITED' for r in components)
+    if same and not inheritable:
+        raise ValueError('mesmos executáveis aprovados, mas componentes diferentes: medição inconsistente')
+    result = 'SAME_RELEASE' if same else 'INHERITABLE' if inheritable else 'DIFFERS'
+
+    proposal = {'schema': PROPOSAL_SCHEMA, 'unit': unit, 'result': result,
+                'approval': 'none',  # a constant: a proposal for review; the D41 gate keeps requiring the trust commit's
+                'candidate': {'version': version, 'pins_sha256': sha(pins_bytes), 'inventory': inventory,
+                              'empty_keys': empty_keys,
+                              'subjects': [{k: by_arch[a][k] for k in ('architecture', 'node_sha256', 'tarball_sha256')}
+                                           for a in sorted(ARCHES)],
+                              'source': {'name': source_name, 'sha256': sha(source_bytes), 'deps': deps}},
+                'approved': {'version': approved_version, 'assessment_sha256': sha(assessment_raw),
+                             'subjects': [{'architecture': a, 'node_sha256': approved_subjects[a]['node_sha256']}
+                                          for a in sorted(ARCHES)],
+                             'source': {'name': approved_name, 'sha256': sha(approved_bytes), 'deps': approved_deps}},
+                'components': components, 'proposed_assessment_sha256': None, 'reproven_by_the_gate': []}
+    proposed_bytes = None
+    if result == 'INHERITABLE':
+        # The approved subjects rebound to the new bin/node: same inventory, same components and proofs (the state is
+        # kept: unresolved stays INCONCLUSIVE). A proof bound to one executable is listed for the gate to prove again.
+        rebound = []
+        for arch in sorted(ARCHES):
+            subject = copy_json(approved_subjects[arch])
+            subject.update(node_sha256=by_arch[arch]['node_sha256'], version=version)
+            rebound.append(subject)
+        proposed = copy_json(assessment)
+        proposed['subjects'] = list(proposed['subjects']) + rebound
+        if len(proposed['subjects']) > MAX_SUBJECTS:
+            raise ValueError(f'o assessment proposto passaria de {MAX_SUBJECTS} sujeitos: retire um sujeito antigo por revisão')
+        proposed_bytes = (json.dumps(proposed, indent=2, sort_keys=True, ensure_ascii=False) + '\n').encode()
+        proposal['proposed_assessment_sha256'] = sha(proposed_bytes)
+        proposal['reproven_by_the_gate'] = sorted(
+            {c['name'] for s in rebound for c in s['components']
+             for proof in [c['proof']] + [a['proof'] for a in c['advisories']]
+             if isinstance(proof, dict) and proof.get('kind') in BINARY_BOUND_PROOFS})
+    # The whole set, in a destination that did not exist: a proposal never shares a directory with an earlier one.
+    out.mkdir(parents=True, exist_ok=False)
+    if proposed_bytes is not None:
+        (out / 'assessment.proposto.json').write_bytes(proposed_bytes)
+    write(out / 'proposta.json', proposal)
+    return proposal
+
+
+def copy_json(value):
+    return json.loads(json.dumps(value))
+
+
+def zlib_function_advisories(assessment, arch, binary):
+    """The zlib advisory the gate requires of a binary whose functions are the known uncorrected ones (CVE-2026-27171,
+    binary-bound), with the facts of the approved assessment for those very bodies; [] when the binary does not have
+    them. The gate checks every byte of these facts against the binary again."""
+    known = ZLIB_UNCORRECTED.get(arch, {})
+    functions = elf_functions(binary, ELF_MACHINES[arch], set(known))
+    if not functions or any(functions.get(name, {}).get('sha256') != digest for name, digest in known.items()):
+        return []
+    for subject in assessment.get('subjects') or []:
+        if subject.get('architecture') != arch:
+            continue
+        for component in subject.get('components') or []:
+            for advisory in component.get('advisories') or [] if component.get('name') == 'zlib' else []:
+                proof = advisory.get('proof') or {}
+                if (advisory.get('id') == 'CVE-2026-27171' and proof.get('kind') == 'zlib_negative_length_signed_shift_v1'
+                        and {f.get('symbol'): f.get('body_sha256') for f in proof.get('functions') or []} == known):
+                    return [copy_json(advisory)]
+    raise ValueError(f'{arch}: o executável tem as funções zlib não corrigidas, e o assessment aprovado não tem os fatos delas')
+
+
+def avaliar(unit, medicao_path, fechamento_path, produced, tarballs, out):
+    """The assessment the producer proposes for a measured release: one subject per architecture, bound to the unit, the
+    version, the bin/node and the inventory measured; each component proved by the D41 closure (d41_closure_v1), plus the
+    zlib functions of the binary where the gate knows them. A proposal for review (approval none), never written to the
+    checkout: it enters, with the closure evidence next to it, only through the class coverage_evidence (act 8)."""
+    checkout = HERE.parent.parent.resolve()
+    if out.resolve().is_relative_to(checkout):
+        raise ValueError('a avaliação proposta nunca é escrita no checkout: escolha um diretório fora dele')
+    if out.exists() or out.is_symlink():
+        raise ValueError(f'{out} já existe: a avaliação sai inteira num diretório novo, nunca sobre outra')
+    measured, version, by_arch, inventory, empty_keys = measurement_of(unit, medicao_path)
+    if version.split('.')[0] != UNIT_LINES.get(unit):
+        raise ValueError(f'a versão {version} não é da linha da unidade {unit}')
+    pins_bytes, pinned_tarballs, pinned_binaries = measurement_pins(measured, version, by_arch, produced)
+    binaries = {}
+    for arch in sorted(ARCHES):
+        name = f'node-v{version}-linux-{PLATFORMS[arch]}.tar.xz'
+        data = plain_file(tarballs[arch])
+        if pinned_tarballs.get(name) != sha(data):
+            raise ValueError(f'{name}: o tarball não é o do PINS')
+        binaries[arch] = raw_binary(data, f'node-v{version}-linux-{PLATFORMS[arch]}/bin/node')
+        if sha(binaries[arch]) != pinned_binaries[ARCHES[arch]] or elf_of(binaries[arch]) != ELF_MACHINES[arch]:
+            raise ValueError(f'{arch}: bin/node não é o do PINS')
+
+    closure_raw = plain_file(fechamento_path)
+    if len(closure_raw) > CLOSURE_LIMIT:
+        raise ValueError('a proposta do fechamento excede o limite')
+    closure = {'sha256': sha(closure_raw), 'document': closure_document(closure_raw)}
+    row = closure['document']['units'].get(unit)
+    if not isinstance(row, dict) or row.get('node_version') != version:
+        raise ValueError(f'a evidência D41 não é da release medida ({version})')
+    evaluated = {c.get('name'): c.get('version') for c in row.get('components') or [] if isinstance(c, dict)}
+    if evaluated != inventory:
+        raise ValueError('a evidência D41 não avalia exatamente o inventário medido')
+
+    assessment_raw, assessment, _ = approved_releases(unit)
+    subjects, preview = [], {}
+    for arch in sorted(ARCHES):
+        components, findings, states = [], [], {}
+        for name, component_version in sorted(inventory.items()):
+            advisories = zlib_function_advisories(assessment, arch, binaries[arch]) if name == 'zlib' else []
+            components.append({'name': name, 'version': component_version,
+                               'proof': {'kind': 'd41_closure_v1', 'evidence_sha256': closure['sha256'], 'unit': unit},
+                               'advisories': advisories, 'unresolved_source_ids': []})
+            state, found = closure_component(closure, unit, version, name, component_version)
+            states[name] = state
+            findings += [f['id'] for f in found] + [a['id'] for a in advisories]
+        subjects.append({'architecture': arch, 'elf_machine': ELF_MACHINES[arch], 'node_sha256': sha(binaries[arch]),
+                         'version': version, 'inventory': dict(inventory), 'components': components})
+        preview[arch] = {'policy': 'REJECT' if findings else 'INDETERMINATE' if 'INCONCLUSIVE' in states.values() else 'PASS',
+                         'findings': sorted(set(findings)), 'components': states}
+    new = {(s['architecture'], s['node_sha256']) for s in subjects}
+    kept = [s for s in assessment.get('subjects') or [] if (s.get('architecture'), s.get('node_sha256')) not in new]
+    # the subjects kept keep their own evidence: each closure they name, read from the checkout by its digest
+    carried_names = sorted({c['proof'].get('evidence_sha256') for s in kept for c in s.get('components') or []
+                            if isinstance(c, dict) and isinstance(c.get('proof'), dict) and c['proof'].get('kind') == 'd41_closure_v1'}
+                           - {closure['sha256']})
+    if any(not isinstance(d, str) or not re.fullmatch('[0-9a-f]{64}', d) for d in carried_names):
+        raise ValueError('um sujeito aprovado tem prova D41 sem o SHA-256 do fechamento')
+    approved_closures = HERE.parent / 'release' / unit / 'coverage' / CLOSURE_DIR
+    for digest in carried_names:  # present, regular, bounded, of its digest and a closure proposal: else refused
+        load_closure(approved_closures, digest)
+    carried = {d: plain_file(approved_closures / f'{d}.json') for d in carried_names}
+    if any(sha(raw) != d for d, raw in carried.items()):
+        raise ValueError('um fechamento aprovado mudou durante a leitura')
+    proposed = copy_json(assessment)
+    proposed['subjects'] = kept + subjects
+    if len(proposed['subjects']) > MAX_SUBJECTS:
+        raise ValueError(f'a avaliação proposta passaria de {MAX_SUBJECTS} sujeitos: retire um sujeito antigo por revisão')
+    proposed_bytes = (json.dumps(proposed, indent=2, sort_keys=True, ensure_ascii=False) + '\n').encode()
+    cvelist = closure['document'].get('cvelist') if isinstance(closure['document'].get('cvelist'), dict) else {}
+    proposal = {'schema': ASSESSMENT_PROPOSAL_SCHEMA, 'unit': unit, 'version': version,
+                'approval': 'none',  # a constant: the D41 gate keeps requiring the assessment of the trust commit
+                'pins_sha256': sha(pins_bytes),
+                'subjects': [{'architecture': a, 'node_sha256': by_arch[a]['node_sha256'],
+                              'tarball_sha256': by_arch[a]['tarball_sha256']} for a in sorted(ARCHES)],
+                'closure': {'sha256': closure['sha256'], 'sources_manifest_sha256': closure['document'].get('sources_manifest_sha256'),
+                            'cvelist': {k: cvelist.get(k) for k in ('tag', 'ref_object', 'sha256', 'usable')}},
+                'carried_closures': carried_names,
+                'approved_assessment_sha256': sha(assessment_raw),
+                'replaced_subjects': sorted(f'{a}:{h}' for a, h in new
+                                            if any((s.get('architecture'), s.get('node_sha256')) == (a, h)
+                                                   for s in assessment.get('subjects') or [])),
+                'proposed_assessment_sha256': sha(proposed_bytes), 'gate_preview': preview,
+                'adoption': 'assessment.proposto.json and the d41-closure directory enter together through coverage_evidence (act 8); never by hand'}
+    out.mkdir(parents=True, exist_ok=False)
+    (out / 'assessment.proposto.json').write_bytes(proposed_bytes)
+    (out / CLOSURE_DIR).mkdir()
+    for digest, raw in {**carried, closure['sha256']: closure_raw}.items():
+        (out / CLOSURE_DIR / f'{digest}.json').write_bytes(raw)
+    write(out / 'proposta-avaliacao.json', proposal)
+    return proposal
+
+
+def raw_main(argv):
+    p = argparse.ArgumentParser(prog='node_gate.py', description='D41: medição do bin/node oficial cru e proposta de herança')
+    sub = p.add_subparsers(dest='operation', required=True)
+    m = sub.add_parser('medir')
+    m.add_argument('--unit', required=True, choices=sorted(UNIT_LINES))
+    m.add_argument('--pins', type=Path, required=True)
+    m.add_argument('--tarball', action='append', required=True, help='ARCH=PATH, uma por arquitetura')
+    m.add_argument('--out', type=Path, required=True)
+    i = sub.add_parser('inventario')
+    i.add_argument('--unit', required=True, choices=sorted(UNIT_LINES))
+    i.add_argument('--medicao', type=Path, required=True)
+    i.add_argument('--produzido', type=Path, required=True)
+    i.add_argument('--fonte', type=Path, required=True)
+    i.add_argument('--fonte-aprovada', type=Path, required=True)
+    i.add_argument('--out', type=Path, required=True)
+    a = sub.add_parser('avaliar')
+    a.add_argument('--unit', required=True, choices=sorted(UNIT_LINES))
+    a.add_argument('--medicao', type=Path, required=True)
+    a.add_argument('--fechamento', type=Path, required=True, help='a proposta do d41_closure.py decidir --json')
+    a.add_argument('--produzido', type=Path, required=True)
+    a.add_argument('--tarball', action='append', required=True, help='ARCH=PATH, uma por arquitetura')
+    a.add_argument('--out', type=Path, required=True)
+    args = p.parse_args(argv)
+    try:
+        if args.operation == 'medir':
+            tarballs = dict(item.split('=', 1) for item in args.tarball)
+            if set(tarballs) != set(ARCHES):
+                raise ValueError('--tarball exige exatamente amd64=... e arm64=...')
+            if args.out.exists():
+                raise ValueError(f'{args.out} já existe')
+            doc = medir(args.unit, args.pins, {a: Path(v) for a, v in tarballs.items()}, args.out)
+            print('RESULT PASS measured ' + ' '.join(f"{s['architecture']}={s['node_sha256'][:12]}" for s in doc['subjects'])
+                  + f" inventory={len(doc['subjects'][0]['inventory'])} empty={','.join(doc['subjects'][0]['empty_keys']) or '-'}")
+            return 0
+        if args.operation == 'avaliar':
+            tarballs = dict(item.split('=', 1) for item in args.tarball)
+            if set(tarballs) != set(ARCHES):
+                raise ValueError('--tarball exige exatamente amd64=... e arm64=...')
+            proposal = avaliar(args.unit, args.medicao, args.fechamento, args.produzido,
+                               {a: Path(v) for a, v in tarballs.items()}, args.out)
+            print(f"RESULT PROPOSED {proposal['unit']}={proposal['version']} "
+                  + ' '.join(f"{a}={v['policy']}" for a, v in sorted(proposal['gate_preview'].items()))
+                  + f" assessment={proposal['proposed_assessment_sha256'][:12]} approval=none")
+            return 0
+        proposal = inventario(args.unit, args.medicao, args.produzido, args.fonte, args.fonte_aprovada, args.out)
+        counts = {}
+        for row in proposal['components']:
+            counts[row['state']] = counts.get(row['state'], 0) + 1
+        print(f"RESULT {proposal['result']} candidate={proposal['candidate']['version']} "
+              f"approved={proposal['approved']['version']} "
+              + ' '.join(f'{k}={v}' for k, v in sorted(counts.items())) + ' approval=none')
+        return 0 if proposal['result'] in ('SAME_RELEASE', 'INHERITABLE') else 2
+    except Exception as exc:  # noqa: BLE001 - one RESULT line, whatever happens
+        print(f'RESULT FAIL {type(exc).__name__}: {exc}')
+        return 1
+
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('medir', 'inventario', 'avaliar'):
+        return raw_main(sys.argv[1:])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('operation', choices=['build', 'scan'])
     p.add_argument('--members', type=Path, required=True)
@@ -826,7 +1422,7 @@ def main():
         else:
             if args.source_revision is None:
                 raise ValueError('scan Node exige a revisão autorizada do assessment')
-            coverage = load_coverage(args.coverage_assessment, args.source_revision)
+            coverage = load_coverage(args.coverage_assessment, args.source_revision, unit='nodejs22')
             (out / 'coverage-assessment.json').write_bytes(coverage['raw'])
             decision['coverage_input'] = {
                 'sha256': coverage['sha256'], 'source_revision': coverage['source_revision'],
