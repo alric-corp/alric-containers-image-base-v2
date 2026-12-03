@@ -55,7 +55,8 @@ def plan_of(increment, extra=()):
     changes = [{'address': a, 'actions': ['create']} for a in increment.addresses]
     changes += [{'address': repo_addr('go1-26'), 'actions': ['no-op']},
                 {'address': 'module.records_bucket.aws_s3_bucket.this', 'actions': ['no-op']}]
-    return changes + list(extra)
+    replaced = {c.get('address') for c in extra if isinstance(c, dict)}
+    return [c for c in changes if c['address'] not in replaced] + list(extra)
 
 
 M = load()
@@ -262,6 +263,22 @@ class PlanChanges(unittest.TestCase):
     def test_unknown_action_is_refused(self):
         self.refused(plan_of(self.increment, [{'address': repo_addr('go1-26'), 'actions': ['other']}]), 'UNKNOWN_ACTION')
 
+    def test_a_repeated_address_is_refused_even_when_both_are_create(self):
+        self.refused(plan_of(self.increment) + [{'address': repo_addr('go1-27'), 'actions': ['create']}], 'DUPLICATE_CHANGE')
+
+    def test_a_received_increment_is_not_trusted(self):
+        good = self.increment.creations[0]
+        for creation in (M.Creation('go1-24', REPO, repo_addr('go1-24')), M.Creation('go1-27', LIFE, repo_addr('go1-27')),
+                         M.Creation('go1-27', 'aws_iam_role', 'aws_iam_role.x'), good, 'x'):
+            with self.subTest(creation=creation):
+                with self.assertRaises(M.IncrementRefused) as error:
+                    M.check_plan_changes(M.Increment('indexed', self.increment.creations + (creation,)), plan_of(self.increment))
+                self.assertEqual(codes(error), ['INVALID_INCREMENT'])
+        for bad in ('x', M.Increment('other', ()), M.Increment('indexed', [])):
+            with self.subTest(bad=bad):
+                with self.assertRaises(M.IncrementRefused):
+                    M.check_plan_changes(bad, plan_of(self.increment))
+
     def test_all_issues_are_reported(self):
         self.refused(plan_of(self.increment, [{'address': repo_addr('go1-26'), 'actions': ['delete']},
                                               {'address': 'aws_iam_role.x', 'actions': ['create']}]),
@@ -292,6 +309,17 @@ def probe(m):
         m.d17 = Narrow
         try:
             return refuses(lambda: m.compute_increment(observe(BEFORE)), 'OUTSIDE_INFRA_CONTRACT', 'OUTSIDE_INFRA_CONTRACT')
+        finally:
+            m.d17 = original
+
+    def received(creations):
+        return lambda: m.check_plan_changes(m.Increment('indexed', creations), plan_of(inc))
+
+    def received_contract_guard():
+        original = m.d17
+        m.d17 = Narrow
+        try:
+            return refuses(received(inc.creations), 'INVALID_INCREMENT', 'INVALID_INCREMENT')
         finally:
             m.d17 = original
 
@@ -340,6 +368,13 @@ def probe(m):
             lambda: m.check_plan_changes(inc, [c for c in plan_of(inc) if c['address'] != life_addr('go1-27')]
                                          + [{'address': life_addr('go1-27', ''), 'actions': ['create']}]),
             'LAYOUT', 'MISSING_CREATE'),
+        'duplicate_change_refused': lambda: refuses(
+            lambda: m.check_plan_changes(inc, plan_of(inc) + [{'address': repo_addr('go1-27'), 'actions': ['create']}]),
+            'DUPLICATE_CHANGE'),
+        'foreign_creation_refused': lambda: refuses(received(inc.creations + (m.Creation('go1-27', LIFE, repo_addr('go1-27')),)),
+                                                    'INVALID_INCREMENT'),
+        'received_contract_guard': received_contract_guard,
+        'repeated_creation_refused': lambda: refuses(received(inc.creations + inc.creations[:1]), 'INVALID_INCREMENT'),
         'invalid_change_refused': lambda: refuses(plan({'address': 'a'}), 'INVALID_CHANGE'),
     }.items()}
 
@@ -396,6 +431,11 @@ MUTANTS = (
     ('M21 layout mismatch ignored', "if address == exact else ('LAYOUT', match[1])", 'if True else (None, None)',
      'layout_mismatch_refused'),
     ('M22 invalid change ignored', 'if not (isinstance(address, str)', 'if False and (isinstance(address, str)', 'invalid_change_refused'),
+    ('M24 repeated address accepted', 'if address in listed:', 'if False:', 'duplicate_change_refused'),
+    ('M25 received creation not validated', 'if not valid or creation.address in seen:', 'if False:', 'foreign_creation_refused'),
+    ('M26 repeated creation accepted', 'if not valid or creation.address in seen:', 'if not valid:', 'repeated_creation_refused'),
+    ('M27 received contract guard removed', 'sorted(seen - set(d17.increment_contract(sorted(seen)))) if seen else []', '[]',
+     'received_contract_guard'),
     ('M23 delete code lost', "issues.append(Issue(actions[0].upper(), address,", "issues.append(Issue('X', address,", 'delete_refused'),
 )
 
