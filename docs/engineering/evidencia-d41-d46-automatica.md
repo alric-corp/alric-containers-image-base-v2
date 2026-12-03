@@ -219,8 +219,7 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
    - **Como.** A captura é feita uma única vez, num job protegido na `develop`, só com `contents: read` e sem token para as ferramentas:
      - a release assinada (`adquirir` e `montar`);
      - a medição (`medir`, sem rede);
-     - a D46 (completa ou recusada);
-     - a c1 e a c3 da candidata, com a c3 no pacote exato do cvelistV5 da c1 (`--cvelist-tag` e `--local cvelist-bulk`, aceito pelo digest publicado na release).
+     - a c1 da candidata primeiro; depois a D46 e a c3, ambas no pacote exato do cvelistV5 da c1 (`--cvelist-tag` com `--cvelist-bulk` ou `--local cvelist-bulk`, a cópia aceita pelo digest publicado na release). Os registros CVE 5 da D46 saem desse pacote, não do `cveawg`.
    - **A `proposta/`.** Sem rede, depois das capturas, o mesmo código deriva os arquivos do PR da classe: o recorte e a evidência D46, verificados de novo contra a captura; o fechamento composto duas vezes com os mesmos bytes; e o assessment do `avaliar`.
    - **O artifact** `coverage-capture-r<run>-a<tentativa>` traz `release/`, `d46/`, `c1/`, `c3/`, `proposta/` e o `MANIFEST.json`, com o SHA-256 de cada arquivo, o commit de confiança e o pacote.
    - **Falha.** Qualquer passo que não passe derruba o job sem artifact.

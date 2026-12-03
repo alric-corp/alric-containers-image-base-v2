@@ -1101,7 +1101,7 @@ artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflo
    - `adquirir` e `montar` da release assinada;
    - `medir`;
    - a árvore candidata como dado;
-   - D46, c1 e c3, uma vez cada; a c3 no pacote do cvelistV5 da c1;
+   - a c1 primeiro; depois a D46 e a c3, ambas no pacote do cvelistV5 da c1 (os registros CVE 5 da D46 saem desse pacote, não do `cveawg`), uma vez cada;
    - e, sem rede, a `proposta/`: o conjunto fechado da classe `coverage_evidence`.
 5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>` (7 dias), com `release/`, `d46/`, `c1/`, `c3/`, `proposta/` e `MANIFEST.json`. A publicação só acontece se a captura passou.
 

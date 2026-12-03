@@ -166,7 +166,7 @@ class OneRunTests(CaptureCase):
         steps = [(c['tool'], c['mode']) for c in tools.calls]
         self.assertEqual(steps, [
             ('release_evidence.py', 'adquirir'), ('release_evidence.py', 'montar'), ('node_gate.py', 'medir'),
-            ('d46_non_regression.py', 'capturar'), ('d41_closure.py', 'capturar'), ('d41_source_proof.py', 'capturar'),
+            ('d41_closure.py', 'capturar'), ('d46_non_regression.py', 'capturar'), ('d41_source_proof.py', 'capturar'),
             ('d46_non_regression.py', 'recortar'), ('d46_non_regression.py', 'recalcular'), ('d46_non_regression.py', 'verificar'),
             ('d41_closure.py', 'recortar'), ('d41_closure.py', 'verificar'),
             ('d41_source_proof.py', 'recortar'), ('d41_source_proof.py', 'verificar'),
@@ -188,6 +188,10 @@ class OneRunTests(CaptureCase):
         c3 = next(c for c in tools.calls if (c['tool'], c['mode']) == ('d41_source_proof.py', 'capturar'))
         self.assertEqual(Tools.value(c3['args'], '--cvelist-tag'), TAG)
         self.assertEqual(Tools.value(c3['args'], '--local'), f"cvelist-bulk={self.out / 'c1' / 'files' / 'cvelist-bulk'}")
+        # the D46 takes its CVE 5 records from the same package of the closure (option b of the OP 1), never cveawg
+        d46 = next(c for c in tools.calls if (c['tool'], c['mode']) == ('d46_non_regression.py', 'capturar'))
+        self.assertEqual((Tools.value(d46['args'], '--cvelist-tag'), Tools.value(d46['args'], '--cvelist-bulk')),
+                         (TAG, str(self.out / 'c1' / 'files' / 'cvelist-bulk')))
         # the candidate tree is this commit, as data, with the assembled release of the unit
         self.assertEqual((repo / 'pipeline/release' / UNIT / 'README.md').read_text(), 'approved\n')
         for name in cc.RELEASE_FILES:

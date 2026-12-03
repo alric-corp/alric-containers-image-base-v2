@@ -10,10 +10,10 @@ One run, with the code and the keys of the checkout it runs from (the trust comm
 1. the signed release of the candidate acquired and assembled (``release_evidence.py adquirir`` and ``montar``);
 2. the official bin/node of each architecture measured, offline (``node_gate.py medir``);
 3. the candidate tree, as DATA: this checkout with the assembled ``v<version>/`` of the unit;
-4. the sources captured once each, with the network: D46 (``d46_non_regression.py capturar``, complete or refused),
-   the closure (c1) and the source proof (c3) of that candidate (``--repo``, ``--version``, ``--medicao``), the c3 on
-   the very cvelistV5 package the c1 read (``--cvelist-tag`` and ``--local cvelist-bulk``, accepted by its published
-   digest);
+4. the sources captured once each, with the network: the closure (c1) of that candidate (``--repo``, ``--version``,
+   ``--medicao``) first; then D46 (``d46_non_regression.py capturar``, complete or refused) and the source proof (c3),
+   both on the very cvelistV5 package the c1 read (``--cvelist-tag`` with ``--cvelist-bulk`` or ``--local cvelist-bulk``,
+   the copy accepted by its published digest): the CVE 5 records of the D46 come from that package, not from cveawg;
 5. with no network, the files of the pull request of the class derived from those captures by the same code
    (``proposta/``): the D46 cut and its evidence, verified again against the capture; the c1 and c3 cuts verified,
    the closure composed twice to the same bytes; the assessment proposed by ``node_gate.py avaliar``;
@@ -204,12 +204,8 @@ def capture(unit: str, version: str, out: Path, work: Path, trusted: Path = TRUS
     repo = candidate_tree(trusted, produced, unit, version, work / "candidate", runner)
     candidate = ["--repo", repo, "--version", version, "--medicao", medicao]
 
-    # 4. the sources, captured once each
-    d46 = out / "d46"
-    run.tool("d46", "d46_non_regression.py", "capturar", [repo, d46, "--unit", unit, "--version", version])
-    if plain_json(d46 / "coleta.json", "d46").get("complete") is not True:  # the D46 states its completeness (#359)
-        raise CaptureFailed("d46", "the capture does not declare itself complete")
-    c1, c3 = out / "c1", out / "c3"
+    # 4. the sources, captured once each: the closure first, whose cvelistV5 package the D46 and the c3 then take
+    d46, c1, c3 = out / "d46", out / "c1", out / "c3"
     run.tool("c1", "d41_closure.py", "capturar", [c1, "--units", unit, *candidate])
     c1_doc = capture_complete(c1, "c1")
     labels = {r.get("label"): r for r in c1_doc.get("records", [])}
@@ -220,6 +216,10 @@ def capture(unit: str, version: str, out: Path, work: Path, trusted: Path = TRUS
         bulk = c1 / labels["cvelist-bulk"]["file"]
     except (KeyError, TypeError, ValueError, OSError):
         raise CaptureFailed("c1", "the cvelistV5 package of the closure cannot be read") from None
+    run.tool("d46", "d46_non_regression.py", "capturar", [repo, d46, "--unit", unit, "--version", version,
+                                                         "--cvelist-tag", package["tag"], "--cvelist-bulk", bulk])
+    if plain_json(d46 / "coleta.json", "d46").get("complete") is not True:  # the D46 states its completeness (#359)
+        raise CaptureFailed("d46", "the capture does not declare itself complete")
     run.tool("c3", "d41_source_proof.py", "capturar", [c3, "--units", unit, "--cvelist-tag", package["tag"],
                                                          "--local", f"cvelist-bulk={bulk}", *candidate])
     c3_doc = capture_complete(c3, "c3")
