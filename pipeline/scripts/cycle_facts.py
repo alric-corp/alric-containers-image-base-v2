@@ -79,6 +79,9 @@ NOT_READ = ('POLICY_ABSENT', 'POLICY_NOT_VALID')
 DECLARED = ('repositories', 'keyring', 'packages')
 MAX_INCLUDES = 8
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+# mmap takes `trackfd` from Python 3.13 on. On 3.12 a mapping always keeps a duplicate of its descriptor,
+# read-only like it, and only closing the mapping closes that duplicate.
+UNTRACKED = {'trackfd': False} if sys.version_info >= (3, 13) else {}
 NOT_COVERED = (
     'the versions of the packages the source serves: they are resolved at build time and pinned by no file, '
     'so the hash of source does not change when an external package changes',
@@ -722,7 +725,7 @@ def _run_produce(args, ask, stdout, stderr):
         if not os.path.samestat(readable, identity) or not readable.st_size:
             raise OSError('cannot map the nonempty output created by this call')
         try:
-            guard = mmap.mmap(reader, 1, access=mmap.ACCESS_READ, trackfd=False)
+            guard = mmap.mmap(reader, 1, access=mmap.ACCESS_READ, **UNTRACKED)
         except ValueError as error:    # the file can become empty between fstat and mmap
             raise OSError('output cannot be mapped') from error
         guards.append(guard)
@@ -749,6 +752,7 @@ def _run_produce(args, ask, stdout, stderr):
 
     # All FD outcomes and rollback are settled. Private read-only maps export no buffers; CPython
     # does not report munmap's return value. A final guard error cannot authorize another unlink.
+    # On 3.12 each close also closes the read-only duplicate its guard keeps, and does not report that close.
     guard_error = release(guards, lambda guard: guard.close())
     if guard_error is not None:
         stderr.write(f'cycle_facts: final mapping release: {type(guard_error).__name__}\n')
