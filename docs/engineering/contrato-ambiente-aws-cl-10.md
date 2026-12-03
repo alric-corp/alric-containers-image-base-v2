@@ -59,7 +59,7 @@ Cada root lê também `data.aws_caller_identity.current`, que só serve de guard
 | E-6 | trails e event data stores do CloudTrail | owner (P-6) | Kiro, leitura (§9.2, I-09) |
 | E-7 | provedor preexistente `arn:aws:iam::712107929769:oidc-provider/token.actions.githubusercontent.com`, com `sts.amazonaws.com` em `ClientIDList`; dependência obrigatória da operator, não gerido nem modificado pela IaC | owner (P-10) | Kiro, leitura e comparação (§9.2, I-06) |
 | E-8 | qualquer recurso remanescente da V1 | owner (P-10) | Kiro, leitura (§9.2) |
-| E-9 | **a role única de pipeline** (decisão do owner de 2026-11-04): a role externa `arn:aws:iam::712107929769:role/factory-distroless-pipeline-role`, recriada na execução B1 em 2026-11-04 e destinada aos workflows da V2 em DEV (promoção, conformidades hospedadas e os posteriores), com os requisitos dos §4.6 a §4.9: trust por GitHub OIDC, path `/`, duração 3600, sem permissions boundary, uma única inline e nenhuma managed policy. Criada e mantida pelo owner, fora do Terraform e do repositório; nenhum JSON de trust ou de permissões é versionado. A cronologia e os limites da evidência de configuração estão em §5.2.1; não constituem prova de assunção OIDC real |
+| E-9 | **a role única de pipeline** (decisão do owner de 2026-11-04): a role externa `arn:aws:iam::123456789012:role/factory-distroless-pipeline-role`, recriada na execução B1 em 2026-11-04 e destinada aos workflows da V2 em DEV (promoção, conformidades hospedadas e os posteriores), com os requisitos dos §4.6 a §4.9: trust por GitHub OIDC, path `/`, duração 3600, sem permissions boundary, uma única inline e nenhuma managed policy. Criada e mantida pelo owner, fora do Terraform e do repositório; nenhum JSON de trust ou de permissões é versionado. A cronologia e os limites da evidência de configuração estão em §5.2.1; não constituem prova de assunção OIDC real |
 
 ## 2. Lições da V1 aplicadas
 
@@ -151,7 +151,7 @@ Configuração de todo repositório, fixa no módulo: `image_tag_mutability = "I
 
 Role IAM: **nenhuma**. Desde a emenda de 2026-11-04 o Terraform deixa de criar roles IAM: não há `modules/iam-role`, `module.conformance_role`, `aws_iam_role*` nem `aws_iam_role_policies_exclusive` neste root. Registro histórico: a versão anterior criava a role `distroless-v2-dev-conformance` (4 recursos, trust e inline do antigo §4.6 e §4.8); essa premissa foi retirada.
 
-**Role única de pipeline (externa):** `arn:aws:iam::712107929769:role/factory-distroless-pipeline-role` é um ARN nominal literal, a operator da E-9. Não há `module.operator_role`, recurso IAM, import ou data source IAM para ela. O owner a cria e mantém fora da IaC e do repositório: path `/`, duração máxima 3600, sem boundary neste lote, exatamente uma inline com o nome da role, zero políticas gerenciadas. O conteúdo dessa inline e da trust é definido **por requisitos** (§4.6 a §4.9), não por documento: nenhum JSON de trust ou de permissões é versionado, nem como fixture. O Terraform não promete detectar ou corrigir seu drift; a conferência é o read-back do owner (§9.3). Tags externas: `Repository = "alric-corp/alric-containers-image-base-v2"`, `Environment = "DEV"`, `Purpose = "operator"`, `ManagedBy = "Manual"`; sem `Root` Terraform. As tags não são requisito da trust nem das permissões.
+**Role única de pipeline (externa):** `arn:aws:iam::123456789012:role/factory-distroless-pipeline-role` é um ARN nominal literal, a operator da E-9. Não há `module.operator_role`, recurso IAM, import ou data source IAM para ela. O owner a cria e mantém fora da IaC e do repositório: path `/`, duração máxima 3600, sem boundary neste lote, exatamente uma inline com o nome da role, zero políticas gerenciadas. O conteúdo dessa inline e da trust é definido **por requisitos** (§4.6 a §4.9), não por documento: nenhum JSON de trust ou de permissões é versionado, nem como fixture. O Terraform não promete detectar ou corrigir seu drift; a conferência é o read-back do owner (§9.3). Tags externas: `Repository = "alric-corp/alric-containers-image-base-v2"`, `Environment = "DEV"`, `Purpose = "operator"`, `ManagedBy = "Manual"`; sem `Root` Terraform. As tags não são requisito da trust nem das permissões.
 
 O root também tem `data.aws_caller_identity.current`, com a mesma `postcondition` do §3.2.
 
@@ -699,7 +699,7 @@ aws sts get-caller-identity --profile "$PROFILE" --output json --no-cli-pager
 | --- | --- | --- |
 | owner | `712107929769` | o ARN declarado pelo owner, diferente da role única |
 | leitura do KI-09 | `712107929769` | o ARN de leitura declarado pelo owner na AUT-1 |
-| role única (job GitHub, workflow de promoção ou de conformidade) | `712107929769` | `arn:aws:sts::712107929769:assumed-role/factory-distroless-pipeline-role/<nome da sessão do workflow>`; nenhuma assunção IAM local |
+| role única (job GitHub, workflow de promoção ou de conformidade) | `123456789012` | `arn:aws:sts::123456789012:assumed-role/factory-distroless-pipeline-role/<nome da sessão do workflow>`; nenhuma assunção IAM local |
 
 `GetCallerIdentity` não precisa de permissão e funciona até sob Deny explícito ([F29], VERIFICADO). Qualquer divergência de conta ou ARN encerra a sessão sem outra chamada.
 
@@ -709,7 +709,7 @@ A prova T-1 a T-4 da primeira janela do KI-08 foi retirada em parte: T-1 (sessã
 
 | Caso | Comando | Esperado |
 | --- | --- | --- |
-| T-3 a role única não aceita IAM local | `aws sts assume-role --role-arn arn:aws:iam::712107929769:role/factory-distroless-pipeline-role --role-session-name <nome> --duration-seconds 900 --profile <perfil de um principal IAM local> --query AssumedRoleUser.Arn --output text --no-cli-pager` | saída 254, `AccessDenied`: a trust não admite `sts:AssumeRole`, independentemente do principal IAM ou nome de sessão |
+| T-3 a role única não aceita IAM local | `aws sts assume-role --role-arn arn:aws:iam::123456789012:role/factory-distroless-pipeline-role --role-session-name <nome> --duration-seconds 900 --profile <perfil de um principal IAM local> --query AssumedRoleUser.Arn --output text --no-cli-pager` | saída 254, `AccessDenied`: a trust não admite `sts:AssumeRole`, independentemente do principal IAM ou nome de sessão |
 
 O T-3 é uma prova negativa do **comportamento**; o texto da trust (T-R1) é conferido pelo read-back (§4.10). `--query AssumedRoleUser.Arn` garante que nenhuma credencial seja impressa, mesmo se o caso tiver sucesso inesperado. Códigos de saída da CLI: 254 é erro devolvido pelo serviço, 255 é falha geral ([F40], VERIFICADO). Repetir uma vez depois de alguns minutos antes de declarar defeito, com o IAM propagado ([F30], VERIFICADO).
 
