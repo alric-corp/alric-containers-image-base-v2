@@ -212,7 +212,7 @@ def capture_loader_for(api, repository, token, run_id, attempt, digest, runner=s
     """The loader of the single capture the dispatch named: authenticated against the run, the attempt, the protected commit and the digest, unpacked and
     linked (``mechanical_update_capture.load``). Any input that is absent or malformed is a Hold when it is called, never a guess."""
     def load(*, unit, version, trusted_sha, work_dir):
-        if not (isinstance(run_id, str) and run_id.isdigit() and isinstance(attempt, str) and attempt.isdigit() and isinstance(digest, str) and digest):
+        if not all(isinstance(v, str) and v.isascii() and v.isdigit() for v in (run_id, attempt)) or not isinstance(digest, str) or not digest:
             raise Hold('CAPTURE_INPUT_MISSING', 'a classe pede o run, a tentativa e o digest da captura única no despacho')
         root, _ = cap.load(api, repository=repository, token=token, run_id=int(run_id), attempt=int(attempt), digest=digest, unit=unit, version=version,
                            trusted_sha=trusted_sha, work_dir=work_dir, runner=runner)

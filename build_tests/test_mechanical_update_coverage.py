@@ -828,6 +828,51 @@ class VerifyCollectorTests(Base):
                     self.recalc(repo_dir=self.root / 'prtree', capture_dir=make_capture(self.root / f'damaged-{abs(hash(label))}', proposed=damaged))
                 self.assertEqual(caught.exception.code, 'PROPOSAL_NOT_THE_PRODUCERS')
 
+    def main_of_the_job(self, loader, *, expected=None):
+        """The command line of the verify job with the capture inputs of the dispatch: the decision files it leaves for the merge job."""
+        import io
+        from contextlib import redirect_stdout
+        tv = self.tv
+        head_reader, file_reader = tv.readers(self.repo)
+        seen = {}
+
+        def factory(api, repository, token, run_id, attempt, digest):
+            seen.update(run_id=run_id, attempt=attempt, digest=digest)
+            return loader
+        (self.root / 'policy.json').write_bytes(tv.POLICY)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = tv.verify.main(['--repository', 'owner/repo', '--pr', '301', '--trusted-dir', str(self.trusted), '--candidate-dir', '/candidate',
+                                   '--policy', str(self.root / 'policy.json'), '--out-dir', str(self.root / 'decision'), '--run-id', '4242', '--run-attempt', '1',
+                                   '--workflow-ref', tv.WORKFLOW_REF, '--trusted-sha', tv.BASE, '--expected-head-sha', expected or tv.HEAD,
+                                   '--capture-run', '777', '--capture-attempt', '2', '--capture-digest', 'sha256:' + 'a' * 64,
+                                   '--work-dir', str(self.root / 'mainwork')],
+                                  environ={'GH_TOKEN': 'read-token'}, api_factory=lambda repository, token: tv.FakeReadApi(self.repo), generator=tv.stub_generator(self.repo),
+                                  head_reader=head_reader, file_reader=file_reader, recalculation=self.chain(), loader_factory=factory)
+        return code, json.loads(buffer.getvalue()), seen
+
+    def test_the_job_passes_the_capture_the_dispatch_named_and_a_refusal_leaves_a_hold_the_merge_job_cannot_use(self):
+        code, printed, seen = self.main_of_the_job(self.loader)
+        self.assertEqual((code, printed['decision'], seen), (0, 'ELIGIBLE', {'run_id': '777', 'attempt': '2', 'digest': 'sha256:' + 'a' * 64}), printed)
+        for expected, label in (('d' * 40, 'a head that is not the expected one'),):
+            code, printed, _ = self.main_of_the_job(self.loader, expected=expected)
+            self.assertEqual((code, printed['decision']), (2, 'HOLD'), label)
+            self.assertNotIn('run', printed)  # a HOLD carries no run and no trust binding: the merge job refuses it
+        def refusing(**kwargs):
+            raise Hold('CAPTURE_DIGEST_MISMATCH', 'x')
+        code, printed, _ = self.main_of_the_job(refusing)
+        self.assertEqual((code, printed['decision'], printed['reasons'][0]['code']), (2, 'HOLD', 'CAPTURE_DIGEST_MISMATCH'))
+        self.assertNotIn('run', printed)
+
+    def test_the_capture_inputs_are_validated_before_anything_is_downloaded(self):
+        import mechanical_update_verify as v
+        for run_id, attempt, digest in (('', '1', 'sha256:x'), ('12', '', 'sha256:x'), ('12', '1', ''), ('1x', '1', 'sha256:x'), ('-1', '1', 'sha256:x'), ('\u00b2', '1', 'sha256:x')):
+            with self.subTest(inputs=(run_id, attempt, digest)):
+                load = v.capture_loader_for(None, 'owner/repo', 'T', run_id, attempt, digest)
+                with self.assertRaises(Hold) as caught:
+                    load(unit=UNIT, version=VERSION, trusted_sha=BASE, work_dir=self.root / 'x')
+                self.assertEqual(caught.exception.code, 'CAPTURE_INPUT_MISSING')
+
     def test_a_file_of_the_pr_the_chain_did_not_recompute_is_a_hold(self):
         extra = RELEASE + 'coverage/d46-sources/not-derived.json'
         self.repo.head = {**self.repo.head, extra: b'{}\n'}

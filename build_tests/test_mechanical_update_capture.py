@@ -235,5 +235,85 @@ class UnpackTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'CAPTURE_WORKDIR_NOT_EMPTY')
 
 
+def coleta(tag='cve_x', sha256=None, complete=True, bulk=True, meta_tag='cve_x', extra=()):
+    records = [{'label': 'cvelist-bulk', 'sha256': sha256 or sha(BULK), 'file': 'files/cvelist-bulk', 'meta': {'tag': meta_tag}}] if bulk else []
+    return json.dumps({'records': [*records, *extra], 'complete': complete, 'cvelist_tag': tag}).encode()
+
+
+def good_files(**colet):
+    files = dict(FILES)
+    for tool in ('c1', 'c3', 'd46'):
+        files[f'{tool}/coleta.json'] = colet.get(tool, coleta())
+    return files
+
+
+class LoadTests(unittest.TestCase):
+    """The whole path of the consumer: the run, the artifact, the digest, the unpacking, the manifest, the shared bulk and the records of the three captures."""
+
+    class Api:
+        def __init__(self, data, **over):
+            self.data, self.over = data, over
+
+        def workflow_run(self, run_id, attempt):
+            return run_facts(**self.over.get('run', {}))
+
+        def run_artifacts(self, run_id):
+            return [artifact('sha256:' + sha(self.data), **self.over.get('artifact', {}))]
+
+    def load(self, files=None, manifest=None, work=None, **over):
+        data = build_zip(good_files() if files is None else files, manifest=manifest)
+
+        def runner(argv, stdout, stderr, timeout, check, env):
+            stdout.write(over.get('served', data))
+            return subprocess.CompletedProcess(argv, 0, None, b'')
+        with tempfile.TemporaryDirectory() as name:
+            root, doc = cap.load(self.Api(data, **over), repository=REPO, token='T', run_id=RUN, attempt=ATTEMPT, digest=over.get('digest', 'sha256:' + sha(data)),
+                                 unit=UNIT, version=VERSION, trusted_sha=TRUSTED, work_dir=Path(name) / 'w', runner=runner)
+            return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}, doc, (Path(name) / 'w' / 'capture.zip').exists()
+
+    def refused(self, code, **kwargs):
+        with self.assertRaises(Hold) as caught:
+            self.load(**kwargs)
+        self.assertEqual(caught.exception.code, code, caught.exception.detail)
+
+    def test_the_authentic_capture_is_unpacked_with_the_bulk_at_the_three_places_and_the_zip_is_gone(self):
+        tree, doc, zip_left = self.load()
+        self.assertFalse(zip_left)
+        for tool in ('c1', 'c3', 'd46'):
+            self.assertEqual(tree[f'{tool}/files/cvelist-bulk'], BULK)
+        self.assertEqual(doc['cvelist']['sha256'], sha(BULK))
+
+    def test_every_deviation_of_the_run_the_artifact_or_the_bytes_is_refused_with_its_own_code(self):
+        self.refused('CAPTURE_RUN_NOT_THE_EXPECTED', run={'head_sha': 'b' * 40})
+        self.refused('CAPTURE_RUN_MIXED', run={'run_attempt': ATTEMPT + 1})
+        self.refused('CAPTURE_RUN_NOT_THE_EXPECTED', run={'conclusion': 'failure'})
+        self.refused('CAPTURE_DIGEST_MISMATCH', digest='sha256:' + '0' * 64)  # not the digest the API shows for the artifact
+        self.refused('CAPTURE_DIGEST_MISMATCH', served=b'other zip bytes')  # the bytes served are not the digest named
+        self.refused('CAPTURE_MANIFEST_NOT_THE_EXPECTED', manifest={'unit': 'nodejs24'})
+        self.refused('CAPTURE_MANIFEST_NOT_THE_EXPECTED', manifest={'version': '22.99.2'})
+        self.refused('CAPTURE_MANIFEST_NOT_THE_EXPECTED', manifest={'trusted_sha': 'b' * 40})
+
+    def test_a_member_altered_after_the_manifest_or_a_manifest_that_does_not_fit_is_refused(self):
+        files = good_files()
+        manifest_for = {path: sha(data) for path, data in files.items()}
+        self.refused('CAPTURE_FILE_DIGEST', files={**files, 'release/files/tarball-amd64': b'changed'}, manifest={'files': manifest_for})
+        self.refused('CAPTURE_MANIFEST_FILES', files={k: v for k, v in files.items() if k != 'c3/MANIFEST'}, manifest={'files': manifest_for})  # a listed member is gone
+        self.refused('CAPTURE_MANIFEST_FILES', files={**files, 'c3/extra': b'x'}, manifest={'files': manifest_for})  # a member the manifest does not list
+
+    def test_the_records_of_the_three_captures_must_name_the_package_of_the_manifest(self):
+        self.refused('CAPTURE_BULK_NOT_THE_MANIFESTS', files=good_files(c1=coleta(sha256='4' * 64)))  # the c1 read another package
+        self.refused('CAPTURE_BULK_NOT_THE_MANIFESTS', files=good_files(c3=coleta(bulk=False)))  # no record of the package
+        self.refused('CAPTURE_BULK_NOT_THE_MANIFESTS', files=good_files(d46=coleta(meta_tag='other')))  # the D46 on another tag of the package
+        dup = {'label': 'cvelist-bulk', 'sha256': sha(BULK), 'file': 'files/cvelist-bulk'}
+        self.refused('CAPTURE_BULK_NOT_THE_MANIFESTS', files=good_files(c3=coleta(extra=[dup])))  # two records of the package
+        self.refused('CAPTURE_D46_NOT_COMPLETE', files=good_files(d46=coleta(complete=False)))
+        self.refused('CAPTURE_D46_NOT_COMPLETE', files=good_files(d46=coleta(tag='other')))
+        self.refused('CAPTURE_RECORD_MISSING', files={k: v for k, v in good_files().items() if k != 'c1/coleta.json'})
+        broken = good_files()
+        broken['c3/coleta.json'] = b'{not json'
+        self.refused('CAPTURE_RECORD_INVALID', files=broken)
+        self.load(files=good_files(c1=coleta(meta_tag='anything')))  # the c1 states no tag on the record of the package: only its bytes are bound
+
+
 if __name__ == '__main__':
     unittest.main()
