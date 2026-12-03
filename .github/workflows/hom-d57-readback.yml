@@ -1,0 +1,69 @@
+# Run after the independent IAM receipt and its authorization are in the protected base.
+name: Factory - Read-back D57 da HOM
+
+on:
+  workflow_dispatch: null
+
+permissions:
+  contents: read
+
+jobs:
+  readback:
+    if: ${{ github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Check out the official develop
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/develop
+          persist-credentials: false
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Read and bind the D57 receipt
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          D57_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          matches_live_develop() {
+            local live_sha
+            live_sha="$(gh api --hostname github.com --method GET \
+              repos/alric-corp/alric-containers-image-base-v2/branches/develop \
+              --jq 'select(.name == "develop" and .protected == true) | .commit.sha')" || return 1
+            [[ "$live_sha" == "$GITHUB_SHA" ]]
+          }
+
+          status=0
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD)" != "$GITHUB_SHA" ]] ||
+             [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify refs/remotes/origin/develop)" != "$GITHUB_SHA" ]] ||
+             ! matches_live_develop; then
+            result='{"result":"HOLD","reason":"DISPATCH_BASE_MISMATCH"}'
+            status=1
+          else
+            result="$("$D57_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_d57_receipt.py" --base-sha "$GITHUB_SHA")" || status=$?
+            if ! matches_live_develop; then
+              result='{"result":"HOLD","reason":"DEVELOP_CHANGED_DURING_READBACK"}'
+              status=1
+            elif [[ -z "$result" ]]; then
+              result='{"result":"HOLD","reason":"READER_NO_RESULT"}'
+              status=1
+            fi
+          fi
+          {
+            printf '### Read-back D57 da HOM\n\n'
+            printf -- '- Run %s, tentativa %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf -- '- Base %s\n\n' "$GITHUB_SHA"
+            printf '~~~json\n%s\n~~~\n' "$result"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"

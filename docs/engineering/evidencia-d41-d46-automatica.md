@@ -34,6 +34,32 @@ Contagem das provas nas duas avaliações:
 | `unresolved_v1` | nada: `INCONCLUSIVE` | só registra a lacuna |
 | `primary_json_version_ranges_v1` | um advisory, pela faixa semver do registro CVE 5 autenticado em `CVEProject/cvelistV5` num commit fixo | não prova que não exista outro; recusado para o zlib |
 | `zlib_negative_length_signed_shift_v1` | a CVE-2026-27171, pelo corpo das 4 funções das duas cópias | digests por arquitetura só da nodejs22 (`ZLIB_UNCORRECTED`) |
+| `d41_closure_v1` (D41 c2) | o componente inteiro, pelo estado da proposta do fechamento D41 (`d41_closure.py decidir --json`; depois da ligação, composta com a prova de fonte da (c3)) | o gate liga a evidência e mapeia o estado; não refaz o fechamento (§1.4) |
+
+**`d41_closure_v1`.** A prova traz só `kind`, `evidence_sha256` e `unit`.
+
+**Onde fica a evidência:** em `d41-closure/<sha256>.json`, ao lado do `assessment.json`, um arquivo por fechamento, com o nome igual ao SHA-256 dos bytes.
+- Cada prova acha a evidência pelo digest que nomeia. Assim, os sujeitos que o assessment mantém de uma release anterior continuam com a própria evidência depois de uma avaliação nova.
+- Cada arquivo é lido da mesma revisão autorizada (`verify_coverage_revision`), com no máximo 8 fechamentos e sem link no diretório nem no arquivo.
+
+**O gate recusa uma evidência:**
+- ausente, ou cujos bytes não têm o SHA-256 do nome;
+- de outro esquema, de outro algoritmo ou com `approval` diferente de `none`;
+- sem a unidade da prova, ou de uma prova de outra unidade que a avaliada pelo gate;
+- de outra release que a do rótulo do sujeito, ou de outra linha que a da unidade. O sujeito sem rótulo também é recusado;
+- que não avalie o componente exatamente nessa versão;
+- **incoerente:**
+  - um advisory malformado, repetido ou com decisão fora de `AFFECTED`, `UNAFFECTED`, `UNDECIDED` e `EXCLUDED`;
+  - um estado que contradiz os advisories pela regra do próprio fechamento (`AFFECTED` com algum afetado; senão `INCONCLUSIVE` com algum sem decisão; senão `COMPLETE`, ou `INCONCLUSIVE` por fonte ausente).
+
+  A recusa vem antes de mapear o estado, e a evidência nunca é lida em parte.
+
+**O estado vem da evidência, nunca do assessment:**
+- `COMPLETE` não gera achado;
+- `AFFECTED` gera um achado por advisory afetado (CVE ou GHSA) e dá `REJECT`;
+- `INCONCLUSIVE` dá `INDETERMINATE`.
+
+**A prova zlib por função** continua exigida onde o binário tem as funções conhecidas. O achado do fechamento com o mesmo ID não a substitui: o gate exige o achado da própria prova por função.
 
 **Política** `NODE_BUILD_ANY_VULNERABILITY`: `PASS` só sem achado e sem `INCONCLUSIVE`; qualquer achado dá `REJECT`.
 
@@ -85,14 +111,24 @@ Colunas:
 
 **Resultado previsível:** com o fechamento implementado, as duas unidades saem de `INCONCLUSIVE` para **`REJECT`**, pelos 8 CVEs de OpenSSL da 3.5.9 e pela cópia do zlib do V8. Isso é avaliação conclusiva, não `PASS`. A política para advisory baixo sem correção em nenhum dos lados fica com o Owner.
 
-### 1.4 Implementação necessária (reserva própria; não faz parte desta entrega)
+**Resultado medido (D41 c2, 02/12).** Entradas: a avaliação gerada pelo `avaliar` com a proposta real da (c1), ainda sem a ligação da (c3), e os `bin/node` oficiais das releases aprovadas. O próprio `coverage_subject` dá `REJECT` nas duas arquiteturas:
+- **22.23.5:** 18 achados, os 17 do fechamento mais a CVE-2026-27171 pelas funções zlib;
+- **24.22.3:** 17 achados.
 
-1. **`finite_advisory_set_v1` no `node_gate.py`** (classes A e B): feed e página capturados com SHA-256, `cvelistV5` em commit fixo, a decisão por advisory reaproveitando o `primary_version_proof`, e o resultado `COMPLETE`, `AFFECTED` ou `INCONCLUSIVE`.
-2. **`source_fix_presence_v1` no `node_gate.py`** (classe C): generaliza o `d46_non_regression.py` (trecho anterior ou posterior à correção no arquivo compilado, com a lista de build por cópia e por arquitetura) e o `zlib_negative_length_signed_shift_v1`.
-3. **A nodejs24 no gate:** os digests de função por unidade e arquitetura, ou a troca pela prova de fonte.
-4. **Assessments novas** (`pipeline/release/nodejs2{2,4}/coverage/assessment.json`) com os tipos novos. Elas são geradas pelo produtor (§2), nunca escritas à mão.
+Nas duas: 5 componentes `AFFECTED` (`icu`, `nghttp2`, `openssl`, `simdutf` e `sqlite`), 9 `COMPLETE` e 7 `INCONCLUSIVE`. A 24 é avaliada sem digests de função.
 
-O `node_gate.py` e as avaliações são entregas integradas, e o gate único da D41 (3) é da Claude sessão 6. Por isso a implementação depende de reserva da coordenação.
+### 1.4 Implementação (fatias da D41)
+
+O plano original tinha dois tipos de prova no gate, um por classe. A implementação separou o fechamento, que precisa de fontes grandes e de rede, do gate, que roda sem rede sobre o checkout de confiança:
+
+1. **(c1) `pipeline/scripts/d41_closure.py`** (#331): o fechamento das classes A e B. Feed e página capturados com SHA-256, o pacote do `cvelistV5` autenticado pela release, a identidade do upstream e a decisão por advisory (`fechamento-d41-node.md`).
+2. **(c3) `pipeline/scripts/d41_source_proof.py`** (#333): a prova de fonte por cópia da classe C e dos achados que ela afasta (`prova-fonte-d41-node.md`). A **ligação** compõe os estados dela na proposta do fechamento: o `zlib` sai do `INCONCLUSIVE` constante, e os advisories afastados passam a `UNAFFECTED`.
+3. **(c2) `node_gate.py`:**
+   - o tipo `d41_closure_v1` (§1.1) liga cada componente à proposta do fechamento, já composta ou não;
+   - a nodejs24 é avaliada pelo mesmo tipo, sem os digests de função;
+   - o modo `avaliar` gera a avaliação (§2.5).
+4. **A recomputação do fechamento** não é do gate. É do job da classe `coverage_evidence`: `d41_closure.py verificar`, com o recorte contra a captura, e o `decidir`, com os mesmos bytes do `d41-closure/<sha256>.json` integrado.
+5. **Fora da (c2):** ligar o `scan` aos membros `nodejs24`. Para isso, o `node_freshness` precisa da linha 24, e a evidência de aprovação precisa exigir o `node_gate` da 24. Também pararia os builds DEV da 24 no gate, com `REJECT` até haver release limpa. A decisão é da coordenação.
 
 ## 2. Produção e verificação automáticas
 
@@ -114,9 +150,31 @@ O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
 - **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
 - **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
-- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte. Com `--originais`, também contra a captura preservada, verificando de novo a assinatura.
+- **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte.
+  - **Com `--originais`,** o recorte inteiro é derivado de novo da captura preservada, pela mesma derivação do `recortar`: a assinatura dos APKINDEX conferida de novo e cada seleção refeita (as correções da closure, os avisos do Node, os registros, as cópias e o `ORIGENS.json`). A comparação é arquivo a arquivo e também do inventário. Só o `EXCECOES.json` declarado fica fora, com a política própria. Sem `--originais`, a autenticidade das fontes não é provada: um par fontes e evidência forjado e coerente sai `reproduced`.
+  - **Com `--json`,** para o verificador da #218, sai uma única linha JSON de chaves ordenadas: `algorithm`, `code`, `differences`, `evidence_sha256`, `regressions`, `result`, `sources_manifest_sha256`, `unfixed_known_cves`, `unit` e `version`.
+  - O código de saída é 0 só com `result` `PASS` e `code` `reproduced`, isto é, quando a evidência é exatamente o recálculo das fontes.
+  - **`reproduced` não quer dizer "sem regressão".** As listas `regressions` (as decisões `REGRESSION`) e `unfixed_known_cves` vêm junto, e a regressão continua sendo HOLD pelo contrato D46 do gerador.
+  - Os outros códigos são `differs`, `evidence-missing`, `sources-missing`, `sources` e `internal`. O `sources` cobre a fonte adulterada, o `MANIFEST` ausente ou divergente, o `ORIGENS`, o recorte que não é o da captura e os dados de release recusados.
 - **`decisoes`:** a decisão de cada correção, com a base.
 - **`frescor`:** compara a evidência com uma captura mais nova (entradas assinadas do APKINDEX e correções do secdb). Qualquer diferença dá `RESULT STALE`.
+
+**Código e chave vêm do checkout da ferramenta (`TRUST_ROOT`), nunca do `REPO_ROOT`.**
+- O `REPO_ROOT` pode ser uma candidata lida como dado: o `PINS` e o `coverage/assessment.json` dela.
+- **A leitura da candidata é confinada à raiz** pelo `pipeline/recipe_generator/resolver` do checkout confiável (`candidate_directory` e `read_candidate`).
+  - Nenhum componente pode ser link simbólico, e o arquivo final é aberto sem seguir link.
+  - A release precisa ser um dos diretórios reais `v<x.y.z>` canônicos da linha da unidade. Uma versão vinda do `ORIGENS.json` que não esteja na enumeração é recusada antes de qualquer leitura.
+  - O mesmo vale para `SOURCES_DIR` e `EVIDENCE` dentro do `REPO_ROOT`. O caminho é percorrido componente a componente, como foi escrito, e o confinamento começa no primeiro diretório que é a raiz ou fica dentro dela. A raiz é reconhecida pela identidade (dispositivo e inode), não pelo nome: um link, um bind mount ou uma grafia de outra caixa são a mesma raiz.
+    - dali em diante, cada componente é conferido literalmente, antes de qualquer normalização;
+    - um `..` é recusado;
+    - o último componente nunca é resolvido;
+    - o leitor abre exatamente o caminho que o resolver conferiu, nunca a grafia recebida.
+  - Um caminho que não entra no `REPO_ROOT` é escolha do chamador.
+  - A evidência é aberta sem seguir link e sem bloquear. FIFO, socket ou dispositivo dão recusa com o código `sources` nos dois modos, sem travar o recibo.
+  - A evidência nunca é lida através de link.
+- O coletor e o leitor de APKINDEX (`tools/wolfi_monitor`) e a chave fixada do Wolfi (`pipeline/melange/keys/`) são sempre os do checkout protegido em que a ferramenta roda.
+- Um módulo carregado de fora desse checkout é recusado.
+- Uma candidata que traga o próprio `tools/wolfi_monitor` e a própria chave não muda nada: o código dela não roda, e a chave dela não é lida (teste `TrustedCheckoutTests`).
 
 As regras de decisão estão em `evidencia-d46-nodejs24.md`, §3. Desconhecido, ambíguo ou divergente nunca vale como corrigido: vai para `unfixed_known_cves` e vira HOLD. Para outra unidade da família, só muda a política (`UNITS`, regras de fonte), por PR revisado. A versão nunca muda no código.
 
@@ -128,6 +186,17 @@ Quando, para todo componente, a versão (`process.versions`) e o digest da árvo
 - componente com versão ou árvore diferente segue a política da D41 (prova automática onde existir, HOLD no resto).
 
 A herança preserva o estado: a nodejs24 continua INCONCLUSIVE até haver prova de fechamento e o gate único.
+
+**Implementado (#217, fatia (b)), como proposta para revisão:**
+- O `release_evidence.py adquirir --source` traz o tarball de fonte assinado, e o `montar` escreve o `source.json` com o digest de cada `deps/<componente>`.
+- O `node_gate.py medir` mede o `bin/node` oficial cru em contêiner `--network none --read-only --cap-drop ALL`, conferido contra o `PINS` antes de rodar.
+- O `node_gate.py inventario` compara componente a componente com o `assessment.json` aprovado do checkout em que roda, nunca com o da candidata. O resultado é `SAME_RELEASE`, `INHERITABLE` ou `DIFFERS`.
+- Com `INHERITABLE`, a saída traz os sujeitos aprovados revinculados aos `bin/node` novos, com `approval: none`.
+- O detalhe e os controles estão no `produtor-release-node.md`, §9:
+  - a 22.23.5 e a 24.22.3 herdam a própria avaliação;
+  - a 22.23.2, contra o aprovado da 22, dá `DIFFERS`, com 7 versões e 2 árvores diferentes. `brotli` e `ncrypto` mudaram a árvore com a mesma versão.
+
+**A proposta nunca é aprovação.** O gerador continua exigindo o `assessment.json` do commit de confiança byte a byte, e o arquivo nunca é editado à mão.
 
 ### 2.4 O que cada parte já existente reaproveita
 
@@ -146,6 +215,25 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
 ### 2.5 O que falta, cada parte com reserva própria
 
 1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
-2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2).
-3. **Prova de fechamento da D41 e gate da nodejs24** (sessão 6, D41 (3)).
+2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2). Do lado D46, o `verificar --json` e a separação entre código e chave confiáveis e dados da candidata (§2.2) são a interface que o verificador consome. O encadeamento proposto, todo a partir do checkout protegido e com a candidata como dado, é:
+   1. o produtor (`release_evidence.py verificar --escopo release --json`) exige `reproduced`;
+   2. a D46 (`d46_non_regression.py verificar --json`) exige `reproduced`;
+   3. o `evidence_sha256` precisa ser o `non_regression_sha256` que o gerador registra;
+   4. o gerador decide o HOLD D46 pelas `unfixed_known_cves`.
+3. **Prova de fechamento da D41 e a nodejs24 no gate:** implementadas nas fatias (c1), (c3) e (c2) (§1.4). As avaliações são geradas pelo produtor, nunca escritas à mão:
+   ```sh
+   node_gate.py avaliar --unit U --medicao medicao.json --fechamento proposta.json \
+     --produzido DIR --tarball amd64=... --tarball arm64=... --out NOVO
+   ```
+   - **Saída:** num diretório novo, fora do checkout, sai o seguinte:
+     - `assessment.proposto.json`: os sujeitos das duas arquiteturas, com rótulo da versão, `node_sha256` e inventário medidos, e cada componente com `d41_closure_v1`. Um sujeito do mesmo executável substitui o aprovado; os outros ficam;
+     - `d41-closure/`: um `<sha256>.json` com os bytes do fechamento novo. Junto vai a cópia de cada fechamento aprovado que os sujeitos mantidos nomeiam (`carried_closures`). Essa cópia é lida do checkout e conferida pelo digest. Se um deles falta ou difere, o `avaliar` recusa;
+     - `proposta-avaliacao.json`: `approval` `none`, as ligações e a prévia do gate.
+   - **Como entra:** o assessment proposto e o diretório `d41-closure/` entram juntos, só pela classe `coverage_evidence` (ato 8).
+   - **A prévia** é a do próprio `coverage_subject` (conferida nos testes e na avaliação real).
+   - **Herança:** a proposta de herança (`INHERITABLE`, §2.3) continua outra coisa, distinta do aceite pelo consumidor.
 4. **Esquema D46 por fechamento no gerador:** o #257 já foi integrado e o gerador lê o esquema 2. O consumo real depende da evidência integrada no commit de confiança.
+5. **Admissão automática da herança D41.** O inventário (§2.3) produz a proposta, mas uma versão nova só tem evidência D41 admissível sem revisão por versão quando valem as três condições abaixo. **Sem elas, a existência do inventário não torna a Factory autônoma.**
+   1. **Uma regra aprovada pelo Owner e codificada no consumidor (#218).** A regra diria que uma proposta `INHERITABLE`, recalculada no job protegido a partir dos artefatos assinados (medição, produtor e fontes), pode entrar como sujeito aprovado sem revisão humana por versão. Hoje, um sujeito novo só entra por PR revisado no `assessment.json`.
+   2. **A prova de fechamento da D41 (item 3), integrada.** A herança copia as provas aprovadas. Uma prova `d41_closure_v1` é do fechamento da release aprovada, e o gate a recusa no sujeito religado. Por isso, uma versão nova precisa do próprio fechamento, recalculado no job protegido e julgado pelo `avaliar` (o teste `test_an_inherited_closure_proof_is_not_the_candidates_and_the_gate_refuses_it` fixa isso). Até a evidência gerada entrar pelo ato 8, os 21 componentes das duas unidades seguem `unresolved_v1`. A herança preserva o INCONCLUSIVE, e o gate dá `INDETERMINATE`. Com a evidência atual, o gate dá `REJECT` (§1.3).
+   3. **A D46 da mesma versão,** capturada no job protegido com `--originais` e sem regressão. As duas versões de controle estão em HOLD D46 por regressões reais do zlib.

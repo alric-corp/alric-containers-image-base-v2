@@ -14,8 +14,8 @@ diz "Nenhum aviso":
 
 | Caso | Quando |
 | --- | --- |
-| `FALHA` | gate reprovado ou cadeia parada no dia (run de `cycle-dev.yml` que terminou em `failure` ou `timed_out` nas últimas 24 h) |
-| `LEITURA` | uma leitura de que o resumo precisa falhou (detecção, cadeia, estado): o resumo não finge que o dia foi limpo |
+| `FALHA` | HOLD da avaliação com motivo por unidade, gate reprovado ou cadeia parada no dia (run de `cycle-dev.yml` que terminou em `failure` ou `timed_out` nas últimas 24 h) |
+| `LEITURA` | leitura necessária indisponível ou parcial, HOLD global da avaliação ou ausência observada do slot devido |
 | `SEM_CORRECAO_ALEM_DE_30_DIAS` | um achado sem correção em lugar nenhum com **mais** de 30 dias contados (30 dias exatos não avisam; um segundo depois avisam) |
 
 O resumo também consolida, só como relato, o **consumo** dos ciclos do dia (D60 §8, #238): o alerta de FinOps que o ciclo grava no
@@ -73,12 +73,15 @@ a defesa é o campo de edição do comentário (rejeitado) e a leitura humana do
 
 ## 4. De onde o resumo lê
 
-- **Detecção da #215.** O artifact `self-healing-detection-r<run>-a<tentativa>` (membro `deteccao.json`) do run mais novo, com
-  sucesso, em `develop`, por `workflow_dispatch` ou `schedule`, do workflow produtor `self-healing-detection-dev.yml`
-  (constante `DETECTION_WORKFLOW`). **Esse produtor não existe no repositório hoje**: a detecção precisa das capturas de SBOM e
-  de relatórios de scan, que são leitura AWS, e este workflow não usa AWS. Enquanto ele não existir, cada run publica o dia
-  como `DETECCAO_INDISPONIVEL` com as contagens retidas. O despacho aceita `detection_run` para nomear um run do produtor.
-  O download do artifact segue o redirecionamento sem o token e só para um endereço HTTPS conhecido.
+- **Detecção da #215.** O workflow `self-healing-detection-dev.yml` publica `self-healing-detection-r<run>-a<tentativa>`
+  com o membro `deteccao.json`. O resumo toma a tentativa concluída mais recente em `develop` ou o run indicado em
+  `detection_run`. Confere o workflow, repositório de origem, SHA, intervalo da tentativa, nome, id, tamanho e digest ZIP
+  registrados no GitHub. O token fica na API e o download do ZIP usa seu endereço HTTPS sem token.
+- **Disponibilidade.** O corpo confere `run`, `tentativa` e `source_sha` de `disponibilidade` com o GitHub.
+  `DISPONIVEL` permite a contagem normal. `PARCIAL` identifica as unidades indeterminadas e retém as respectivas contagens,
+  com aviso da lacuna. `INDISPONIVEL` carrega a causa e retém toda a contagem. Idade superior a 24 h, falta de artifact ou
+  divergência de metadados são indisponibilidade. Uma falha do run mais recente prevalece sobre o resultado de um run anterior.
+  O comentário cita o run, a tentativa e o ZIP se autenticado.
 - **Formato da detecção.** Lido o integrado (esquema 1). Valores que a regra não conhece (ação, severidade
   `CRITICAL|HIGH|MEDIUM|LOW`, `regra` e `prazo_72h` do gatilho) viram `INDETERMINADO` e entram em `indeterminacoes` da linha da
   unidade; os campos novos da D21-R1 (fonte, instante verificável, estado da janela) são ignorados até existirem, e quando
@@ -96,6 +99,14 @@ a defesa é o campo de edição do comentário (rejeitado) e a leitura humana do
 - **Falhas da cadeia.** Os runs de `cycle-dev.yml` com `failure` ou `timed_out` nas últimas 24 h; uma falha por unidade do título
   do run. Listagem que pode não alcançar o início da janela (página cheia toda dentro dela) é `LISTAGEM_INCOMPLETA`, nunca "sem
   falha". Não cobre: gate rodado à mão fora de um ciclo; o estágio dentro do registro do ciclo (só "a cadeia parou" é lido).
+- **Avaliação do cron DEV.** O resumo confere o artifact `cycle-schedule-decision-r<run>-a1` e seu membro
+  `cycle-schedule-decision.json` de cada evento `schedule` de `cycle-schedule.yml` iniciado nas últimas 24 h. O recibo
+  do avaliador informa o slot nominal e o atraso de início. O último slot devido é calculado com os horários e o limite
+  de 1.800 s do avaliador. Com lista completa e sem avaliação desse slot, o resumo declara `CRON_AUSENTE`. Uma tentativa
+  em andamento fica `AGUARDANDO_DECISAO` e uma leitura incompleta fica `INDISPONIVEL`. A tabela conserva avaliações
+  confirmadas de outros slots, inclusive uma chegada atrasada com `HOLD`. `HOLD` indica falha anterior a qualquer
+  despacho. O atraso observado por si só fica informativo. A avaliação manual e a repetição humana de um run não
+  preenchem um slot de cron.
 - **Consumo dos ciclos (D60 §8, #238).** Para os runs de `cycle-dev.yml` concluídos nas últimas 24 h (os 10 mais novos), o resumo lê o
   artifact `cycle-dev-record-r<run>-a<tentativa>` (a tentativa mais recente; só o membro `cycle-record.json`) e, dele, só o campo
   `finops.alert`, na forma que o runner do ciclo grava (esquema 1: `level`, `observed_at`, `basis_origin`; o formato é do PR #282 e do
@@ -131,7 +142,7 @@ code span e trocado por um aviso fixo quando casa o padrão proibido, e o corpo 
 | 5 | existe estado mais novo que o lido pela montagem |
 | 6 | a leitura de volta difere do corpo postado |
 
-## 6. O cron, não ligado
+## 6. Cadência do resumo
 
 D49 definiu o dispatch e deixou o agendamento ao #179. Um segundo workflow com `schedule` também derruba
 `build_tests/test_cycle_actions_adapter.py` (`test_every_workflow_of_this_checkout_is_read` e
@@ -146,14 +157,14 @@ execução agendada não tem `first_run` (sempre falso) nem `detection_run`.
 
 ## 7. Primeira execução real (da coordenação)
 
-Pré-requisitos: este PR integrado na `develop`; o produtor da detecção existente, ou a expectativa de que o primeiro resumo
-publique `DETECCAO_INDISPONIVEL`. Um único despacho com `first_run=true` (nenhum marcador existe na #214), depois conferir o
-comentário publicado (o marcador na primeira linha, os avisos). Daí em diante todo despacho sem `first_run`.
+Após a integração, usar o SHA de `develop` e o run de detecção admitido. O estado `INDISPONIVEL` é publicável mesmo
+sem captura fresca. Usar `first_run=true` enquanto a #214 estiver sem marcador. Conferir o id e o SHA-256 do corpo
+relido, a identidade das capturas e da avaliação, e os avisos. Despachos seguintes seguem com `first_run=false`.
 
-## 8. O que não está coberto
+## 8. Limites da prova
 
-- A prova contra GitHub real: os testes usam um GitHub de mentira com as formas documentadas das respostas; nenhum despacho foi
-  feito por esta entrega.
+- A montagem por GET foi conferida com a API real. A fixture `resumo_diario_receipts_20261202.json` deriva somente os campos
+  usados dos ZIPs originais e conserva seus digests para conferência. A prova de publicação usa a releitura do comentário da #214.
 - A detecção em si (#215) e o seletor (#216): consumidos, não reimplementados.
 - Marcador reescrito por administrador com hash recalculado (seção 3).
-- O aviso por canal fora do GitHub: o aviso ao Owner é o comentário na #214 e a falha do run (notificação do GitHub).
+- O aviso ao Owner aparece na seção de avisos do comentário na #214. O resultado do workflow registra a montagem e a publicação.
