@@ -13,7 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 import mechanical_update_coverage as cov  # noqa: E402
+import mechanical_update_eligibility as elig  # noqa: E402
 from mechanical_update_eligibility import Hold  # noqa: E402
+from unittest import mock  # noqa: E402
 
 UNIT, VERSION = 'nodejs22', '22.99.1'
 PROOF = 'f' * 64
@@ -86,6 +88,12 @@ class Fake:
 
 
 class Base(unittest.TestCase):
+    def enabled(self):
+        """The class is OFF in the code (act 7 is the Owner's): the tests of the decision turn it on for themselves only."""
+        patcher = mock.patch.object(elig, 'COVERAGE_CLASS_ENABLED', True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -145,15 +153,23 @@ class RouteAndPathTests(unittest.TestCase):
                 RELEASE + 'coverage/d46-sources/MANIFEST', RELEASE + 'coverage/d46-sources/a/b.json', RELEASE + 'v22.99.1/PINS',
                 RELEASE + 'v22.99.1/SHASUMS256.txt', RELEASE + 'v22.99.1/SHASUMS256.txt.sig']
         for path in good:
-            self.assertTrue(cov.allowed_path(UNIT, path), path)
+            self.assertTrue(cov.allowed_path(UNIT, '22.99.1', path), path)
         bad = [RELEASE + 'coverage/bundled-components.tsv', RELEASE + 'verify-release.sh', RELEASE + 'coverage/d41-closure/short.json',
                RELEASE + 'coverage/d41-closure/' + 'F' * 64 + '.json', RELEASE + 'v22.99/PINS', RELEASE + 'v22.99.1/other', RELEASE + 'coverage/../keys/x',
                RELEASE + 'coverage/d46-sources/../x', RELEASE + 'coverage/d46-sources/ x', 'pipeline/release/nodejs24/coverage/assessment.json',
                'pipeline/melange/image-base-nodejs-22.yaml', '.github/workflows/x.yml', ' ' + RELEASE + 'coverage/assessment.json']
         for path in bad:
-            self.assertFalse(cov.allowed_path(UNIT, path), path)
-        self.assertFalse(cov.allowed_path(None, good[0]))
-        self.assertFalse(cov.allowed_path(UNIT, None))
+            self.assertFalse(cov.allowed_path(UNIT, '22.99.1', path), path)
+        self.assertFalse(cov.allowed_path(None, '22.99.1', good[0]))
+        self.assertFalse(cov.allowed_path(UNIT, '22.99.1', None))
+        self.assertFalse(cov.allowed_path(UNIT, None, good[0]))
+        self.assertFalse(cov.allowed_path(UNIT, '22.99.x', good[0]))
+        # P2-1 (Kiro): the files of ANOTHER version of the unit (even the approved one) are not of the class
+        for other in ('v22.23.5', 'v22.99.0', 'v22.99.10', 'v23.99.1'):
+            for name in ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'):
+                self.assertFalse(cov.allowed_path(UNIT, '22.99.1', RELEASE + f'{other}/{name}'), other)
+        self.assertTrue(cov.allowed_path(UNIT, '22.99.10', RELEASE + 'v22.99.10/PINS'))
+        self.assertFalse(cov.allowed_path(UNIT, '22.99.1', RELEASE + 'v22.99.10/PINS'))  # the dot is a dot, the version is not a prefix
 
 
 class ChainTests(Base):
@@ -367,9 +383,32 @@ class CompareTests(Base):
         self.refused('PATH_NOT_OF_THE_CLASS', pr=edited('.github/workflows/x.yml', b'x'))
         self.refused('BYTES_NOT_THE_RECOMPUTED', pr=edited(carried, CARRIED_RAW + b' '))  # the carried one is also recomputed, from the approved bytes
         self.refused('CLOSURES_NOT_THE_PROPOSAL', pr=edited(RELEASE + f'coverage/d41-closure/{"1" * 64}.json', b'{}'))
-        self.refused('CLOSURES_NOT_THE_PROPOSAL', pr={p: self.recomputed[p] for p in names if p != carried}, recomputed={p: self.recomputed[p] for p in names if p != carried})
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', pr={p: self.recomputed[p] for p in names if p != new_closure})  # the NEW closure must be in the PR
+        self.refused('CLOSURES_NOT_THE_PROPOSAL', pr={p: self.recomputed[p] for p in names if p != new_closure}, recomputed={p: self.recomputed[p] for p in names if p != new_closure})
         self.refused('CLOSURE_NAME_NOT_ITS_DIGEST', recomputed={**self.recomputed, RELEASE + f'coverage/d41-closure/{"2" * 64}.json': b'{}'},
                      pr={**self.recomputed, RELEASE + f'coverage/d41-closure/{"2" * 64}.json': b'{}'})
+
+    def test_a_carried_closure_the_pr_does_not_bring_passes_only_when_the_protected_checkout_has_the_same_bytes(self):
+        # P2-2 (Kiro): a carried closure is already approved in the base, so the PR does not touch it: it is recomputed but not in the PR
+        carried = RELEASE + f'coverage/d41-closure/{CARRIED}.json'
+        pr = {p: b for p, b in self.recomputed.items() if p != carried}
+        self.assertEqual(self.compare(pr=pr), sorted(pr))
+        empty = self.root / 'empty2'
+        empty.mkdir()
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', pr=pr, approved=empty)  # not in the protected checkout
+        (empty / f'{CARRIED}.json').write_bytes(b'tampered')
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', pr=pr, approved=empty)  # other bytes there
+        # a file that is not a closure never gets this exemption
+        assessment = RELEASE + 'coverage/assessment.json'
+        self.refused('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', pr={p: b for p, b in self.recomputed.items() if p != assessment})
+        # a closure of the PR that the proposal does not name is still refused
+        self.refused('CLOSURES_NOT_THE_PROPOSAL', pr={**pr, RELEASE + f'coverage/d41-closure/{"1" * 64}.json': b'{}'})
+
+    def test_a_step_passes_only_with_its_own_literal(self):
+        for step, literal in cov.STEP_PASS.items():
+            for bad in ('FAIL', 'x', True, 1, 'not-run', literal + ' '):
+                with self.subTest(step=step, bad=bad):
+                    self.refused('CHAIN_NOT_PASSED', facts={**self.facts, step: bad})
 
     def test_a_carried_closure_must_be_the_approved_one_of_the_protected_checkout(self):
         empty = self.root / 'empty'
@@ -483,6 +522,7 @@ class EligibilityClassTests(DecisionTests):
 
     def setUp(self):
         super().setUp()
+        self.enabled()
         sys.path.insert(0, str(ROOT / 'build_tests'))
         import test_mechanical_update_eligibility as base
         self.base = base
@@ -571,6 +611,7 @@ class VerifyCollectorTests(Base):
 
     def setUp(self):
         super().setUp()
+        self.enabled()
         sys.path.insert(0, str(ROOT / 'build_tests'))
         import test_mechanical_update_verify as tv
         self.tv = tv
@@ -642,6 +683,40 @@ class VerifyCollectorTests(Base):
             with self.subTest(code=code):
                 out, _ = self.verify(repo=repo)
                 self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', code), out)
+
+    def test_the_files_of_another_version_are_not_of_the_class_even_when_the_pr_only_edits_them(self):
+        # P2-1 (Kiro): v22.23.5 is the approved release; a PR that also changes its PINS must not pass on the recomputation of v22.99.1
+        tv = self.tv
+        approved_pins = RELEASE + 'v22.23.5/PINS'
+        repo = tv.FakeRepo(UNIT)
+        repo.base = {'README.md': b'readme\n', approved_pins: b'approved pins\n'}
+        repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        repo.head = {**self.repo.head, approved_pins: b'tampered pins\n'}
+        out, _ = self.verify(repo=repo)
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'PATH_NOT_OF_THE_CLASS'), out)
+
+    def test_a_carried_closure_already_in_the_base_does_not_make_the_class_hold_forever(self):
+        # P2-2 (Kiro): from the second release on, the inherited closure is in the base and in the head: the PR does not touch it
+        tv = self.tv
+        carried = RELEASE + f'coverage/d41-closure/{CARRIED}.json'
+        repo = tv.FakeRepo(UNIT)
+        repo.base = {'README.md': b'readme\n', carried: CARRIED_RAW}
+        repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        repo.head = {**self.repo.head}
+        out, _ = self.verify(repo=repo)
+        self.assertEqual((out['decision'], out['reasons'] if out['decision'] != 'ELIGIBLE' else []), ('ELIGIBLE', []), out)
+        self.assertNotIn(carried, out['files'])
+        # the protected checkout (not the PR's base list) is what approves it: other bytes there and the carried closure is no longer approved
+        (self.trusted / 'pipeline' / 'release' / UNIT / 'coverage' / 'd41-closure' / f'{CARRIED}.json').write_bytes(b'other')
+        out, _ = self.verify(repo=repo)
+        self.assertEqual(out['decision'], 'HOLD', out)
+
+    def test_the_class_is_off_in_the_code_until_the_act_7_of_the_owner(self):
+        # P2-3 (Kiro): without the patch of this suite the very same eligible PR ends in HOLD CLASS_NOT_ENABLED
+        with mock.patch.object(elig, 'COVERAGE_CLASS_ENABLED', False):
+            out, _ = self.verify()
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'CLASS_NOT_ENABLED'), out)
+        self.assertNotIn('files', out)
 
     def test_a_candidate_tree_that_is_not_the_head_or_not_the_objects_is_a_hold_before_any_step(self):
         tv = self.tv

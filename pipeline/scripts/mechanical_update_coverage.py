@@ -64,16 +64,17 @@ def official_route(unit, frameworks_dir):
             raise Hold('ROUTE_NOT_OFFICIAL', f'{name}.yaml instala {sorted(set(packages) & {official, wolfi}) or "outro pacote"}: a classe é só da rota do binário oficial')
 
 
-def allowed_path(unit, path):
-    """True for the closed set of paths a coverage_evidence PR may hold (nothing else enters)."""
-    if not isinstance(unit, str) or not UNIT.fullmatch(unit) or not isinstance(path, str):
+def allowed_path(unit, version, path):
+    """True for the closed set of paths a coverage_evidence PR may hold (nothing else enters): the release files only of ``v<version>``, the one the
+    chain reproduced; the files of any other version of the unit are not of the class."""
+    if not isinstance(unit, str) or not UNIT.fullmatch(unit) or not isinstance(version, str) or not VERSION.fullmatch(version) or not isinstance(path, str):
         return False
     base = f'pipeline/release/{unit}/'
     if not path.startswith(base) or '..' in path.split('/') or path != path.strip():
         return False
     rest = path[len(base):]
     patterns = (r'coverage/assessment\.json', r'coverage/non-regression\.json', r'coverage/d41-closure/[0-9a-f]{64}\.json',
-                r'coverage/d46-sources/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*', r'v[0-9]+\.[0-9]+\.[0-9]+/(PINS|SHASUMS256\.txt|SHASUMS256\.txt\.sig)')
+                r'coverage/d46-sources/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*', re.escape(f'v{version}') + r'/(PINS|SHASUMS256\.txt|SHASUMS256\.txt\.sig)')
     return any(re.fullmatch(pattern, rest) for pattern in patterns)
 
 
@@ -270,7 +271,10 @@ def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed,
             'chain': {key: facts.get(key) for key in STEPS_FACTS}}
 
 
-STEPS_FACTS = ('route', 'verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
+# the literal every step of the chain leaves in the facts when it passed (the collector writes nothing else): any other value is no pass
+STEP_PASS = {'route': 'official', 'verificar_release': 'reproduced', 'medir': 'measured', 'd46': 'reproduced', 'fechamento_c1': 'reproduced',
+             'prova_c3': 'reproduced', 'decidir': 'deterministic', 'avaliar': 'PASS'}
+STEPS_FACTS = tuple(STEP_PASS)
 REMOVABLE = 'coverage/d46-sources/'  # a new release replaces the cut of the D46 sources: the files of the old cut may go
 STATUSES = ('added', 'modified', 'removed')
 MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 400, 8 * 1024 * 1024, 32 * 1024 * 1024  # of the class; the D19 limits are of the recipe update
@@ -302,7 +306,7 @@ def check(unit, cf):
         raise Hold('FILES_INVALID', 'caminho repetido')
     prefix = f'pipeline/release/{unit}/'
     for row in changed:
-        if not allowed_path(unit, row['path']):
+        if not allowed_path(unit, cf['version'], row['path']):
             raise Hold('PATH_NOT_OF_THE_CLASS', row['path'])
         if row['status'] not in STATUSES or (row['status'] == 'removed' and not row['path'].startswith(prefix + REMOVABLE)):
             raise Hold('STATUS_NOT_ALLOWED', f"{row['path']}: {row['status']}")
@@ -312,33 +316,36 @@ def check(unit, cf):
         raise Hold('FACTS_INVALID', 'os bytes lidos não são os dos arquivos que o PR traz')
     if any(type(n) is not int or n < 0 or n > MAX_FILE_BYTES for n in sizes.values()) or sum(sizes.values()) > MAX_TOTAL_BYTES:
         raise Hold('FILES_TOO_LARGE', 'um arquivo ou o total passa do limite da classe')
-    for step in STEPS_FACTS:
-        if not cf['chain'] or cf['chain'].get(step) in (None, '', False):
+    for step, literal in STEP_PASS.items():
+        if not isinstance(cf['chain'], dict) or cf['chain'].get(step) != literal:
             raise Hold('CHAIN_NOT_PASSED', step)
-    if cf['chain'].get('d46') != 'reproduced':  # only a reproduced D46 evidence is a pass
-        raise Hold('CHAIN_NOT_PASSED', 'd46')
     closure_prefix = prefix + 'coverage/d41-closure/'
+    new, carried = cf['closure_sha256'], cf['carried_closures']
+    if not isinstance(new, str) or not HEX64.fullmatch(new) or not isinstance(carried, list) or any(not isinstance(d, str) or not HEX64.fullmatch(d) for d in carried):
+        raise Hold('FACTS_INVALID', 'a proposta não nomeia os fechamentos')
+    approved = cf['approved_closure_sha256']
     for path, digest in rec.items():
-        if not allowed_path(unit, path):
+        if not allowed_path(unit, cf['version'], path):
             raise Hold('PATH_NOT_OF_THE_CLASS', path)
+        if path.startswith(closure_prefix) and Path(path).stem != digest:
+            raise Hold('CLOSURE_NAME_NOT_ITS_DIGEST', path)
         if path not in pr:
+            # a carried closure is, by definition, already approved in the protected checkout (so in the base): the PR does not touch it
+            if path.startswith(closure_prefix) and digest in carried and isinstance(approved, dict) and approved.get(digest) == digest:
+                continue
             raise Hold('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', path)
         if pr[path] != digest:
             raise Hold('BYTES_NOT_THE_RECOMPUTED', path)
-        if path.startswith(closure_prefix) and Path(path).stem != digest:
-            raise Hold('CLOSURE_NAME_NOT_ITS_DIGEST', path)
     if prefix + 'coverage/assessment.json' not in rec:
         raise Hold('RECOMPUTED_FILE_ABSENT_FROM_THE_PR', prefix + 'coverage/assessment.json')
     closures = [p for p in held if p.startswith(closure_prefix)]
     if len(closures) > MAX_CLOSURES:
         raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos')
-    new, carried = cf['closure_sha256'], cf['carried_closures']
-    if not isinstance(new, str) or not HEX64.fullmatch(new) or not isinstance(carried, list) or any(not isinstance(d, str) or not HEX64.fullmatch(d) for d in carried):
-        raise Hold('FACTS_INVALID', 'a proposta não nomeia os fechamentos')
-    if {Path(p).stem for p in closures} != {new, *carried}:
+    stems = {Path(p).stem for p in closures}
+    if new not in stems or not stems <= {new, *carried}:  # the new closure and only the carried ones the PR really brings
         raise Hold('CLOSURES_NOT_THE_PROPOSAL', 'os fechamentos do PR não são o novo e os levados que a proposta nomeia')
     for digest in carried:  # a carried closure is the approved one of the protected checkout, byte for byte
-        if cf['approved_closure_sha256'].get(digest) != digest:
+        if approved.get(digest) != digest:
             raise Hold('CARRIED_CLOSURE_NOT_APPROVED', digest[:12])
     if cf['closure_source_proof_sha256'] is None or cf['closure_source_proof_sha256'] != cf['source_proof_sha256']:
         raise Hold('SOURCE_PROOF_NOT_THE_RECOMPUTED', 'o fechamento nomeia outra prova de fonte')

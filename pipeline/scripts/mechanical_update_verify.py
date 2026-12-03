@@ -208,7 +208,7 @@ def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, vers
     held, total = {}, 0
     for f in files:
         path, status = f['path'], f['status']
-        if status not in ('added', 'modified') or not cov.allowed_path(unit, path):
+        if status not in ('added', 'modified') or not cov.allowed_path(unit, version, path):
             continue  # the decision refuses it by name; nothing outside the closed set is read
         entry = api.entry(start['head_sha'], path)
         if entry is None or entry['type'] != 'blob' or entry['mode'] != '100644':

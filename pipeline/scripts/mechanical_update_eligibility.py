@@ -361,10 +361,17 @@ def check_pr(policy, pr):
         raise Hold('FACTS_INVALID', 'contagem de arquivos ou de commits fora do contrato')
 
 
+# The class coverage_evidence is OFF: only the Owner's registered act 7 turns it on (the merge switch MECHANICAL_UPDATE_ENABLED is the recipe update's
+# and must not carry the class with it). Until then the decision of the class ends in HOLD CLASS_NOT_ENABLED, whatever the facts.
+COVERAGE_CLASS_ENABLED = False
+
+
 def decide_coverage(policy, facts, pr):
     """The class coverage_evidence (#218, act 7/8): eligible only on the bytes the protected code recomputed (mechanical_update_coverage.check).
 
     The same controls of the recipe update stay (author, commits, checks, the branch of the opener); only the file rules are the class's own."""
+    if COVERAGE_CLASS_ENABLED is not True:
+        raise Hold('CLASS_NOT_ENABLED', 'a classe coverage_evidence só liga com o ato 7 do Owner registrado')
     import mechanical_update_coverage as cov  # a late import: the module of the class imports the Hold of this one
     proposal = facts['proposal']
     if not isinstance(proposal, dict) or set(proposal) != {'unit', 'old_version', 'new_version', 'change_class'}:
