@@ -15,7 +15,7 @@ O consumidor pega uma imagem da V2 pelo **digest do índice**. Antes de usá-la,
   - o cosign na versão que assina (`v3.1.3`), conferido pelo SHA-256 antes do uso;
   - um cliente OCI que leia o índice por digest (aqui, `docker buildx imagetools`);
   - `python3`, só para ler JSON.
-- **Leitura do registry DEV:** uma credencial temporária de leitura, fora do repositório, num `DOCKER_CONFIG` isolado e apagado no fim, como no [roteiro da python3-13](consumo-python-dev-roteiro.md) §3. O cosign lê a mesma configuração. **Quem recebe essa leitura, e como, está pendente** (D-KI38-2; §7).
+- **Leitura do registry DEV:** a própria role operacional da pipeline, a role única de pipeline do CL-10 (E-9), numa sessão temporária obtida por OIDC. **Não há identidade IAM adicional só para consumo ou validação, e a trust OIDC não se amplia** (D-KI38-2, identidade decidida pelo Owner em 03/12/2026, [OWNER_DECISION no #55](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7369767325)). A autenticação do registry fica fora do repositório, num `DOCKER_CONFIG` isolado e apagado no fim, como no [roteiro da python3-13](consumo-python-dev-roteiro.md) §3. O cosign lê a mesma configuração.
 - **O digest do índice** vem de um registro, nunca de uma tag:
   - do registro da release (`images[].digest`, [CL-12 recorte DEV](registros-release-cl-12-recorte-dev.md) §1);
   - ou da evidência de publicação (`expected_index_digest` = `published_digest` = `read_back_digest`).
@@ -174,7 +174,7 @@ A evidência de consumo daquele roteiro é só arm64. **A amd64 não foi executa
 | 3. Republicação no destino aprovado; o runbook de entrada aponta para a jornada | **O destino é decisão do Owner.** O plano de entrada ([KI-38](plano-entrada-operacao-ki-38.md) §7, A-2 e A-4) já aponta para este texto. |
 
 **Também pendentes:**
-- a leitura do registry pelo consumidor (D-KI38-2);
+- da D-KI38-2: quais consumidores, em que ordem e por qual referência (digest ou `stable`). A identidade da leitura já está decidida: a role operacional da pipeline (§1);
 - a DEC-08 (não conferida);
 - um esquema de tags e o layout contratual dos registros de release (a CL-12 não tem entrega de contrato);
 - o transplante seletivo da documentação da V1, que fica fora deste texto.
