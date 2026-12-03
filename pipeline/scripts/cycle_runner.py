@@ -2719,8 +2719,9 @@ class ScheduledPins(ScheduledDispatch):
     def document(self, name, member, artifact_id=None, digest=None):
         return self.pin_document(self.run, self.sha, name, member, artifact_id, digest)
 
-    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None, *, proof=None, one_line=False):
-        found = [row for row in self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if row.get('name') == name]
+    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None, *, proof=None, one_line=False, artifacts=None):
+        rows = self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if artifacts is None else artifacts
+        found = [row for row in rows if row.get('name') == name]
         if len(found) != 1:
             raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the named artifact of the attempt is absent or ambiguous')
         row = found[0]
@@ -3057,6 +3058,8 @@ class ScheduledPinMerge(ScheduledPins):
             if env.get('MECHANICAL_UPDATE_ENABLED') == 'true':
                 self.observe_recent_merges(env)
             view.document['reads'] = self.reader.made
+            if len(adapter.canonical(view.document).encode('ascii')) > _sibling('cycle_pin_history').MAX_DOCUMENT:
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the checkpoint exceeds its artifact limit')
             _handoff_file(args.out, view.document)
             written = True
             state = 'complete' if view.complete else 'partial'
@@ -3392,6 +3395,41 @@ class ScheduledPinMerge(ScheduledPins):
             previous = {'id': receipt['merge_artifact']['id'], 'digest': receipt['merge_artifact']['digest']}
         raise _schedule_hold('PIN_MERGE_ATTEMPT_LIMIT', 'the mechanical update reached the existing attempt limit')
 
+    def observed_merge_inputs(self, document, artifacts):
+        """Prove the two source ZIPs without applying today's catalog to the historical decision."""
+        subject, producer = document['subject'], document['producer']
+        run, sha = producer['run'], producer['sha']
+        prefix = f'r{run}-a1'
+        origin, request = document['decision'], document['request']
+        decision = self.pin_document(run, sha, 'cycle-schedule-decision-' + prefix, 'cycle-schedule-decision.json',
+                                     origin['artifact_id'], origin['sha256'], artifacts=artifacts)
+        stored = self.pin_document(run, sha, 'cycle-schedule-pin-requests-' + prefix, 'pin-update-request.json',
+                                   request['artifact_id'], request['sha256'], artifacts=artifacts)
+        at = adapter._object(decision.get('evaluation'))
+        verdict = adapter._object(decision.get('verdict'))
+        pins, rows = stored.get('requests'), decision.get('units')
+        if (decision.get('record'), decision.get('schema_version'), decision.get('repository'),
+                adapter._object(decision.get('trigger')).get('event'), at.get('sha'), at.get('run_id'), at.get('attempt'),
+                verdict.get('decision'), verdict.get('eligible')) != (
+                self.schedule.RECORD, self.schedule.SCHEMA, REPOSITORY, 'schedule', sha, str(run), '1', 'ELIGIBLE', []) \
+                or type(decision.get('schema_version')) is not int or not isinstance(rows, list) or not isinstance(pins, list) or not pins:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former evaluation did not prove a pin-only selection')
+        expected = dict(self.pin_envelope(pins), sha=sha, decision_run=run, decision_attempt=1,
+                        artifact_id=origin['artifact_id'], artifact_sha256=origin['sha256'])
+        pin = adapter._object(pins[0])
+        candidates = [row for row in rows if adapter._object(row).get('unit') == subject['unit']]
+        if adapter.canonical(stored) != adapter.canonical(expected) or len(candidates) != 1 \
+                or (pin.get('unit'), pin.get('key')) != (subject['unit'], subject['key']) \
+                or (candidates[0].get('decision'), candidates[0].get('action'), candidates[0].get('dedup_key'),
+                    candidates[0].get('pin_update')) != (
+                    'ELIGIBLE', 'PIN_UPDATE_REQUEST', subject['key'], {'dedup_key': subject['key'], 'packages': pin.get('pins')}):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former decision and PIN request do not bind the intent')
+        packages = pin.get('pins')
+        package = adapter._object(packages[0]) if isinstance(packages, list) and len(packages) == 1 else {}
+        if set(package) != {'package', 'pinned', 'available'} or not all(isinstance(value, str) for value in package.values()) \
+                or package['available'] != subject['version'] or self.schedule.pin_update_key(subject['unit'], packages) != subject['key']:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former request does not identify the opened version')
+
     def observed_merge_open(self, subject):
         """Reread the protected open receipt named by a prior intent. This does not select a PIN again."""
         identifier = subject.get('child_run')
@@ -3431,18 +3469,20 @@ class ScheduledPinMerge(ScheduledPins):
         limit = self.reader.limit
         spare = _sibling('cycle_pin_history').RESERVE
         self.reader.limit = max(self.reader.made, limit - spare)
-        page = retry.DEFAULT_LIMITS.max_attempts + 1
+        page = adapter.PAGE_SIZE
         try:
             state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/workflows/cycle-schedule.yml/runs',
                                        {'branch': 'develop', 'event': 'schedule', 'page': 1, 'per_page': page})
             rows = body.get('workflow_runs') if state == 'OK' else None
             if not isinstance(rows, list) or len(rows) > page:
                 raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the recent cron page could not be read')
-            for row in rows:
-                run, _ = adapter._run_facts(row, REPOSITORY)
-                if not run or (run['path'], run['event'], run['head_branch']) != (SCHEDULE_PATH, 'schedule', 'develop'):
-                    raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a recent cron differs from the protected origin')
+            runs = [adapter._run_facts(row, REPOSITORY)[0] for row in rows]
+            if any(not run or (run['path'], run['event'], run['head_branch']) != (SCHEDULE_PATH, 'schedule', 'develop') for run in runs):
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a recent cron differs from the protected origin')
+            for run in sorted(runs, key=lambda item: item['id'], reverse=True):
                 if run['id'] >= self.run:
+                    continue
+                if (run['run_attempt'], run['status'], run['conclusion']) == (1, 'completed', 'startup_failure'):
                     continue
                 steps = self.merge_steps(run['id'], run['head_sha'])
                 sent = [step['name'].removeprefix(PIN_MERGE_POST_STEP) for step in steps
@@ -3460,12 +3500,16 @@ class ScheduledPinMerge(ScheduledPins):
                 document, step = self.merge_archive(intents[0], operation, steps=steps)
                 subject = document['subject']
                 try:
+                    self.observed_merge_inputs(document, artifacts)
                     self.observed_merge_open(subject)
                     receipt = self.merge_child(subject, run['head_sha'], step, self.merge_candidates(subject), ())
                     result = self.merge_read_back(subject, receipt)
                 except Hold as error:
                     result = {'result': 'HOLD', 'code': error.code, **(error.evidence or {})}
                 self.merge_report(env, subject, dict(result, operation=operation))
+                # The destination guard permits only one in-flight merge. Inspect the newest
+                # sender even if several subsequent crons had no PIN.
+                break
         except (Hold, self.schedule.BudgetExceeded) as error:
             code = error.code if isinstance(error, Hold) else 'PIN_MERGE_HISTORY_UNKNOWN'
             line = f'Mechanical merge observation HOLD {code}'

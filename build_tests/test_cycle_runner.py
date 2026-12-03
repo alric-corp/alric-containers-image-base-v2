@@ -5040,7 +5040,10 @@ class PinDeliveryTests(unittest.TestCase):
                                GITHUB_REPOSITORY_ID='12345')
         if observe_merge:
             self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
-        decision = {'trigger': {'event': 'schedule'}, 'repository': R, 'gates': {'active_runs': {'state': 'OK'}},
+        decision = {'record': self.schedule.RECORD, 'schema_version': self.schedule.SCHEMA, 'trigger': {'event': 'schedule'},
+                    'repository': R, 'gates': {'active_runs': {'state': 'OK'}}, 'verdict': {'decision': 'ELIGIBLE', 'eligible': []},
+                    'units': [{'unit': pin['unit'], 'decision': 'ELIGIBLE', 'action': 'PIN_UPDATE_REQUEST', 'dedup_key': pin['key'],
+                               'pin_update': {'dedup_key': pin['key'], 'packages': pin['pins']}} for pin in self.pins],
                     'evaluation': {'sha': SHA, 'attempt': '1', 'run_id': str(run), 'evaluated_at': self.created,
                     'window': {'id': self.created[:10] + 'T00:00:00Z'}}, 'budget': {'cycle_runs_per_day': {'limit': 12}}}
         self.did = add_artifact(self.github, run, SHA, f'cycle-schedule-decision-r{run}-a1', record_zip(decision, 'cycle-schedule-decision.json'))
@@ -5749,9 +5752,15 @@ class PinDeliveryTests(unittest.TestCase):
         self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
         self.github.head = self.merge_commit
         self.pins = []
+        for offset in range(2, 6):
+            parent = self.parent + offset
+            self.admit(parent)
+            self.github.runs[parent].update(status='completed', conclusion='startup_failure' if offset == 4 else 'success')
+            self.steps[parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'number': 2, 'status': 'completed',
+                                   'conclusion': 'skipped'}]
         before = self.api_reads
         with unittest.mock.patch.object(self.schedule, 'scheduled_selection', side_effect=AssertionError('read-only recovery')):
-            self.admit(self.parent + 2, observe_merge=True)
+            self.admit(self.parent + 6, observe_merge=True)
         summary = (self.root / 'summary').read_text()
         self.assertIn(f'"operation":"{intent["operation"]}"', summary)
         self.assertIn(f'"merge_run":{child}', summary)
@@ -5759,6 +5768,26 @@ class PinDeliveryTests(unittest.TestCase):
         self.assertIn('"result":"MERGED"', summary)
         self.assertEqual(self.api_reads - before, int(self.env['PIN_HISTORY_READS']))
         self.assertLessEqual(int(self.env['PIN_HISTORY_READS']), self.schedule.SCHEDULE_AUTHORIZED['max_requests'])
+        self.assertEqual(len(self.posts), 3)
+
+        intent_id = fields['merge_intent_id']
+        original_zip = self.github.zips[intent_id]
+        swapped = dict(intent, decision=intent['request'], request=intent['decision'])
+        altered_zip = record_zip(swapped, 'merge-intent.json')
+        self.github.zips[intent_id] = altered_zip
+        self.github.artifacts[intent_id]['digest'] = 'sha256:' + hashlib.sha256(altered_zip).hexdigest()
+        self.admit(self.parent + 7, observe_merge=True)
+        summary = (self.root / 'summary').read_text()
+        self.assertIn('PIN_ARTIFACT_IDENTITY', summary)
+        self.assertNotIn('"result":"MERGED"', summary)
+
+        self.github.zips[intent_id] = original_zip
+        self.github.artifacts[intent_id]['digest'] = 'sha256:' + hashlib.sha256(original_zip).hexdigest()
+        del self.github.artifacts[intent['request']['artifact_id']]
+        self.admit(self.parent + 8, observe_merge=True)
+        summary = (self.root / 'summary').read_text()
+        self.assertIn('PIN_ARTIFACT_IDENTITY', summary)
+        self.assertNotIn('"result":"MERGED"', summary)
         self.assertEqual(len(self.posts), 3)
 
     def test_unrelated_malformed_title_cannot_block_a_different_authenticated_unit_and_key(self):
