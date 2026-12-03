@@ -157,7 +157,7 @@ def tree_files(root):
 
 
 def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, capture_dir, git_dir=None, runner=subprocess.run, env=None, ready=CANDIDATE_READY,
-                frameworks_dir=None, make_candidate=candidate_tree):
+                frameworks_dir=None, make_candidate=candidate_tree, require_gate_pass=True):
     """Run the chain OFFLINE on the authenticated capture; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
 
     ``trusted_dir`` holds the code and the keys (protected checkout at ``base_sha``); ``repo_dir`` is the pull request tree pinned to its head, which is DATA:
@@ -283,12 +283,12 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, cap
                                ] + [part for arch in ARCHES for part in ('--tarball', f'{arch}={tarballs[arch]}')] + ['--out', gate],
                cwd=trusted, env=env, runner=runner)
     line = result_line('avaliar', proc, want='RESULT PROPOSED')
-    if not all(f'{arch}=PASS' in line for arch in ARCHES):
-        raise Hold('GATE_PREVIEW_NOT_PASS', line[:200])
+    preview_passes = all(f'{arch}=PASS' in line for arch in ARCHES)
     proposal_doc = json.loads(read_plain(gate / 'proposta-avaliacao.json'))
     if proposal_doc.get('approval') != 'none':
         raise Hold('PROPOSAL_NOT_NONE_APPROVAL', 'a proposta não traz approval none')
-    facts['avaliar'] = 'PASS'
+    facts['avaliar'] = 'PASS' if preview_passes else line[:200]
+    facts['gate_preview'] = line[:300]
 
     files = {f'{coverage}assessment.json': read_plain(gate / 'assessment.proposto.json'), f'{coverage}non-regression.json': evidence.read_bytes()}
     cut_files = tree_files(cut_dir)
@@ -311,8 +311,38 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, cap
     for path in sorted(files):
         if published[path] != files[path]:
             raise Hold('PROPOSAL_NOT_THE_PRODUCERS', path)
+    if require_gate_pass and not preview_passes:  # read last: a REJECT preview still shows whether the capture reproduces the producer's bytes (a proof run, ``prove``)
+        raise Hold('GATE_PREVIEW_NOT_PASS', line[:200])
     return files, {**facts, 'composed_closure_sha256': sha256(composed), 'approved_assessment_sha256': proposal_doc.get('approved_assessment_sha256'),
                    'carried_closures': proposal_doc.get('carried_closures'), 'closure_sha256': (proposal_doc.get('closure') or {}).get('sha256')}
+
+
+def prove(*, unit, version, trusted_dir, capture_dir, work_dir, base_sha, git_dir=None, runner=subprocess.run, env=None, ready=CANDIDATE_READY,
+          frameworks_dir=None, make_candidate=candidate_tree):
+    """The functioning proof of the consumer, without a pull request and without a decision: the chain runs on an authenticated capture with the producer's own
+    ``proposta/`` laid over the protected tree as the PR tree. It answers whether the capture reproduces the producer's bytes (and, per step, what passed); a
+    preview that does not pass is reported, not hidden, and nothing here is ever an eligibility, an approval or a positive proof of an update."""
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    tree = work / 'prtree'
+    published = tree_files(Path(capture_dir) / 'proposta')
+    release = {name: published[f'pipeline/release/{unit}/v{version}/{name}'] for name in RELEASE_FILES if f'pipeline/release/{unit}/v{version}/{name}' in published}
+    if set(release) != set(RELEASE_FILES):
+        raise Hold('PROPOSAL_NOT_THE_PRODUCERS', 'a proposta não traz os arquivos da release')
+    produced = work / 'proposta-release'
+    (produced / f'v{version}').mkdir(parents=True)
+    for name, raw in release.items():
+        (produced / f'v{version}' / name).write_bytes(raw)
+    make_candidate(Path(trusted_dir), git_dir, base_sha, produced, unit, version, tree)
+    for path, raw in published.items():
+        (tree / path).parent.mkdir(parents=True, exist_ok=True)
+        (tree / path).write_bytes(raw)
+    files, facts = recalculate(unit=unit, version=version, trusted_dir=trusted_dir, repo_dir=tree, work_dir=work / 'chain', base_sha=base_sha, capture_dir=capture_dir,
+                               git_dir=git_dir, runner=runner, env=env, ready=ready, frameworks_dir=frameworks_dir, make_candidate=make_candidate, require_gate_pass=False)
+    return {'result': 'REPRODUCED', 'unit': unit, 'version': version, 'files': len(files),
+            'proposal_sha256': sha256(json.dumps({p: sha256(r) for p, r in sorted(files.items())}, sort_keys=True).encode()),
+            'chain': {key: facts.get(key) for key in STEPS_FACTS}, 'gate_preview': facts.get('gate_preview'),
+            'gate_preview_passes': facts.get('avaliar') == 'PASS', 'approval': 'none'}
 
 
 def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed, facts, approved_closures_dir):
