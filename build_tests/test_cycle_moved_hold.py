@@ -238,13 +238,13 @@ class MovedHoldTests(unittest.TestCase):
         self.assert_open('HOLD_PROOF_CONTINUITY')
 
     def test_wrong_release_or_attempt_in_submitted_evidence(self):
-        self.evidence.document['stages'][0]['attempt'] = 2
+        build = self.evidence.document['stages'][0]
+        build['attempt'] = 2
         self.evidence.seal_cycle()
         self.assert_open('HOLD_PROOF_CYCLE')
-        self.evidence.document['stages'][0]['attempt'] = 1
+        build.update(attempt=1, run_id=BUILD + 50, url=runner.run_url(runner.REPOSITORY, BUILD + 50))
         self.evidence.seal_cycle()
-        self.evidence.runs[BUILD]['display_title'] += ' release r1-a1'
-        self.assert_open('HOLD_PROOF_RUN')
+        self.assert_open('HOLD_PROOF_CYCLE')
 
     def test_unknown_effect_in_original_prefix_and_missing_terminal_proof(self):
         self.evidence.document['stages'][1]['dispatch_outcome'] = 'DISPATCHED_UNREAD'
@@ -263,6 +263,25 @@ class MovedHoldTests(unittest.TestCase):
         self.assert_open('HOLD_PROOF_DESTINATION_UNKNOWN')
         self.evidence.listings[workflow] = {'total_count': 1, 'workflow_runs': []}
         self.assert_open('HOLD_PROOF_DESTINATION_UNKNOWN')
+
+    def test_each_downstream_workflow_recognizes_the_release_in_its_protected_title(self):
+        templates = {
+            'register': 'register DEV Release {}',
+            'consumer_smoke': 'consumer smoke DEV go1-26 {}',
+            'approve': 'approve DEV Release {} by policy',
+            'promote': 'promote DEV {} window dev-v2-cycle-r123',
+            'independent_read': 'independent DEV release {}',
+        }
+        for stage, title in templates.items():
+            with self.subTest(stage=stage):
+                run_id = READBACK + 50
+                later = self.evidence.run(run_id, runner.STAGE_WORKFLOW[stage], title.format('r1-a1'),
+                                          '14:00:00', '14:01:00')
+                self.evidence.runs[run_id] = later
+                self.assertEqual(self.evidence.classify()['state'], runner.MOVED_CLOSED)
+                later['display_title'] = title.format(runner.MOVED_HOLD_RELEASE)
+                self.assert_open('HOLD_PROOF_DOWNSTREAM_DISPATCH')
+                del self.evidence.runs[run_id]
 
     def test_missing_and_wrong_signature_or_stable_evidence(self):
         first = self.evidence.signatures['go1-26/read-back-signature.json'][0]

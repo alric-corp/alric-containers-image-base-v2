@@ -2370,7 +2370,7 @@ def _moved_terminal(reader, fetcher, child, intent):
     units, cycle_run = [MOVED_HOLD_UNIT], str(child['id'])
     expected_prefix = [(stage, [MOVED_HOLD_UNIT], run, 1, MOVED_HOLD_SHA, 'success', 'DISPATCHED')
                        for stage, run in (('build', MOVED_HOLD_BUILD), ('sign', MOVED_HOLD_SIGN))]
-    prefix = [tuple(entry[key] for key in ('stage', 'units', 'run_id', 'attempt', 'sha', 'conclusion', 'dispatch_outcome'))
+    prefix = [tuple(entry.get(key) for key in ('stage', 'units', 'run_id', 'attempt', 'sha', 'conclusion', 'dispatch_outcome'))
               for entry in entries]
     steps = _hold_job(reader, child, 'Run the DEV cycle', 'failure')
     if (read['outcome'] != 'HOLD' or read['links'] or read['advances'] or read['build_sha'] != MOVED_HOLD_SHA
@@ -2411,7 +2411,7 @@ def _moved_downstream(reader, child, now):
         'register': f'register DEV Release {release}',
         'consumer_smoke': f'consumer smoke DEV {adapter.NAME} {release}',
         'approve': f'approve DEV Release {release} by policy',
-        'promote': f'promote DEV {release} window {WINDOW}',
+        'promote': f'promote DEV {release} window {WINDOW.pattern}',
         'independent_read': f'independent DEV release {release}',
     }
     since = child['created_at']
