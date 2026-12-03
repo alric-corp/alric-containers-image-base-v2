@@ -53,8 +53,11 @@ def problems(text):
     on = doc.get('on')
     if not isinstance(on, dict) or list(on) != ['workflow_dispatch']:
         out.append('the only trigger must be workflow_dispatch')
-    if set((on or {}).get('workflow_dispatch', {}).get('inputs', {})) != {'pr'}:
-        out.append('the only input must be pr')
+    inputs = (on or {}).get('workflow_dispatch', {}).get('inputs', {})
+    if set(inputs) != {'pr', 'expected_head_sha'}:
+        out.append('the only inputs must be pr and expected_head_sha')
+    elif not all(isinstance(inputs[k], dict) and inputs[k].get('required') is True and inputs[k].get('type') == 'string' for k in inputs):
+        out.append('pr and expected_head_sha must both be required strings')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('the top-level permissions must be contents: read')
     if list(doc.get('jobs', {})) != ['verify', 'merge', 'record']:
@@ -297,8 +300,11 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_the_dispatch_guard_of_verify_accepts_only_the_exact_develop_ref_and_a_number(self):
         """W12: the ref guard of verify was pinned by its text only; here the step runs."""
-        ok = {'REF': 'refs/heads/develop', 'PR': '301'}
+        ok = {'REF': 'refs/heads/develop', 'PR': '301', 'EXPECTED': 'a' * 40}
         self.assertEqual(self.verify_step('dispatch origin', ok, '')[0], 0)
+        for expected in ('', 'a' * 39, 'a' * 41, 'A' * 40, 'g' * 40, ' ' + 'a' * 39, 'a' * 40 + '\n' + 'b' * 40, 'main', 'a' * 39 + '-'):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.verify_step('dispatch origin', {**ok, 'EXPECTED': expected}, '')[0], 2)
         for ref in ('refs/heads/Develop', 'refs/heads/DEVELOP', 'refs/heads/develop2', 'refs/heads/feature', 'refs/tags/develop', 'develop', '',
                     'refs/heads/develop/x', ' refs/heads/develop', 'refs/heads/develop '):
             with self.subTest(ref=ref):
@@ -312,7 +318,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_the_shas_observed_on_the_api_must_be_forty_lowercase_hex(self):
         """W10: the format of the observed base and head is checked by running the steps."""
         sha = 'a' * 40
-        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1'}
+        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1', 'EXPECTED': sha}
         for name, key in (('protected base', 'sha'), ('head of the pull request', 'sha')):
             code, out = self.verify_step(name, env, sha)
             self.assertEqual((code, out), (0, f'sha={sha}'), name)
@@ -323,13 +329,21 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(code, 2, (bad, out))
                     self.assertEqual(out, '')
 
+    def test_a_head_that_is_not_the_expected_one_ends_the_run_at_the_first_read(self):
+        """The head step is the first read of the run: another head than the one the caller decided on exits 2 before checkout or decision."""
+        env = {'GH_TOKEN': 't', 'REPO': 'o/r', 'PR': '1', 'EXPECTED': 'a' * 40}
+        code, out = self.verify_step('head of the pull request', env, 'b' * 40)
+        self.assertEqual((code, out), (2, 'sha=' + 'b' * 40))  # the observed head is still named for the receipt
+        self.assertEqual(self.verify_step('head of the pull request', env, 'a' * 40), (0, 'sha=' + 'a' * 40))
+
     def test_no_sha_is_checked_with_a_line_based_grep(self):
         """grep matches a line, so a value of two lines with one good SHA passed: the three checks use case and a length."""
         self.assertNotIn("grep -Eq '^[0-9a-f]{40}$'", TEXT)
         self.assertEqual(TEXT.count('[ "${#sha}" -eq 40 ]'), 2)
         self.assertNotIn('0-9a-f', TEXT.replace('[!0123456789abcdef]', ''))  # the digits written out: no locale-dependent range
-        self.assertEqual(TEXT.count('*[!0123456789abcdef]*'), 3)
+        self.assertEqual(TEXT.count('*[!0123456789abcdef]*'), 4)
         self.assertEqual(TEXT.count('[ "${#TRUSTED_SHA}" -eq 40 ]'), 1)
+        self.assertEqual(TEXT.count('[ "${#EXPECTED}" -eq 40 ]'), 1)
 
     def test_the_merge_step_that_fetches_the_code_refuses_a_trusted_sha_that_is_not_hex(self):
         """The check of the SHA of the fetch step, run: uppercase, short, long, two lines, a range character, empty."""
