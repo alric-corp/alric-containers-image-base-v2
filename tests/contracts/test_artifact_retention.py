@@ -194,6 +194,13 @@ class PolicyTests(unittest.TestCase):
                        'cycle-schedule-intent-', 'cycle-schedule-pin-history-v1',
                        'cycle-schedule-pin-requests-r'):
             self.assertIn(('cycle-schedule.yml', prefix), declared)
+        hom_reports = {(entry['workflow'], entry['name_prefix']) for entry in decided
+                       if entry['workflow'].endswith('-hom.yml')}
+        self.assertEqual(hom_reports, {
+            ('approve-policy-hom.yml', 'factory-v2-hom-approve-policy-reports-r'),
+            ('promote-hom.yml', 'factory-v2-hom-promotion-reports-r'),
+            ('recover-hom.yml', 'factory-v2-hom-recovery-reports-r'),
+        })
 
     def test_dev_build_and_publish_keeps_its_evidence_and_oci_handoff(self):
         entries = {entry['name_prefix']: (entry['basis'], entry['retention_days'])

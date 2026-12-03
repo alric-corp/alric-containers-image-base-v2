@@ -45,6 +45,9 @@ def _load(path, name):
 
 
 cf = _load(SCRIPT, 'cycle_facts')
+# How a guard maps its output: as Python 3.12 always does, keeping a duplicate of the descriptor until the
+# guard is closed, which runs on every Python; and with no descriptor of its own, which needs 3.13.
+MAPPINGS = ({}, {'trackfd': False}) if sys.version_info >= (3, 13) else ({},)
 catalog_unit = _load(SCRIPT.with_name('catalog_unit.py'), 'catalog_unit')
 
 COMMIT = '1' * 40
@@ -1421,8 +1424,9 @@ class CommandLineTests(unittest.TestCase):
             pass
 
         for name in cf.OUTPUT:
-            for fault in ('open', 'map', 'close', 'empty', 'truncated'):
-                with self.subTest(name=name, fault=fault):
+            for fault, untracked in [(fault, untracked) for fault in ('open', 'map', 'close', 'empty', 'truncated')
+                                     for untracked in MAPPINGS]:
+                with self.subTest(name=name, fault=fault, untracked=untracked):
                     reader = None
                     maps = []
 
@@ -1438,13 +1442,13 @@ class CommandLineTests(unittest.TestCase):
                             reader = fd
                         return fd
 
-                    def mapping(fd, length, *, access, trackfd):
-                        self.assertEqual((length, access, trackfd), (1, mmap.ACCESS_READ, False))
+                    def mapping(fd, length, *, access, **named):
+                        self.assertEqual((length, access, named), (1, mmap.ACCESS_READ, cf.UNTRACKED))
                         if fd == reader and fault == 'map':
                             raise GuardFault(errno.ENOMEM, 'guard mapping')
                         if fd == reader and fault == 'truncated':
                             (self.out / name).write_bytes(b'')
-                        guard = real_map(fd, length, access=access, trackfd=trackfd)
+                        guard = real_map(fd, length, access=access, **named)
                         maps.append(guard)
                         return guard
 
@@ -1457,13 +1461,51 @@ class CommandLineTests(unittest.TestCase):
                                 raise GuardFault(errno.EIO, 'guard reader already closed')
 
                     before = len(os.listdir('/dev/fd'))
-                    with mock.patch('os.open', opening), mock.patch('mmap.mmap', mapping), mock.patch('os.close', closing):
+                    with mock.patch.object(cf, 'UNTRACKED', untracked), mock.patch('os.open', opening), \
+                            mock.patch('mmap.mmap', mapping), mock.patch('os.close', closing):
                         code, out, err = run(self.argv(), self.ask)
                     reason = 'OSError' if fault in ('empty', 'truncated') else 'GuardFault'
                     self.assertEqual((code, out, err), (1, '', f'cycle_facts: {reason}\n'))
                     self.assertEqual(self.folder(), {})
                     self.assertTrue(all(guard.closed for guard in maps))
                     self.assertEqual(len(os.listdir('/dev/fd')), before)
+
+    def test_mmap_is_asked_for_no_descriptor_of_its_own_exactly_where_it_takes_trackfd(self):
+        # Python 3.13 added trackfd; on 3.12 the keyword is a TypeError and every mapping keeps a duplicate.
+        self.assertEqual(cf.UNTRACKED, {'trackfd': False} if sys.version_info >= (3, 13) else {})
+        path = self.base / 'mapped'
+        path.write_bytes(b'x')
+        reader = os.open(path, os.O_RDONLY)
+        try:
+            before = len(os.listdir('/dev/fd'))
+            guard = mmap.mmap(reader, 1, access=mmap.ACCESS_READ, **cf.UNTRACKED)
+            held = len(os.listdir('/dev/fd')) - before
+            guard.close()
+            self.assertEqual(len(os.listdir('/dev/fd')), before)
+        finally:
+            os.close(reader)
+        self.assertEqual(held, 0 if sys.version_info >= (3, 13) else 1)
+
+    def test_a_guard_that_keeps_a_descriptor_has_it_closed_by_the_call_itself(self):
+        # The mapping of 3.12, on any Python. The guards stay referenced here, so no collector closes them:
+        # every descriptor they kept is gone when the call returns only because the call closed them.
+        self.checkout()
+        self.assertEqual(run(self.argv(), self.ask)[0], 0)
+        expected = self.folder()
+        for path in self.out.iterdir():
+            path.unlink()
+        real_map, maps = mmap.mmap, []
+
+        def mapping(fd, length, **named):
+            maps.append(real_map(fd, length, **named))
+            return maps[-1]
+        before = len(os.listdir('/dev/fd'))
+        with mock.patch.object(cf, 'UNTRACKED', {}), mock.patch('mmap.mmap', mapping):
+            code, out, err = run(self.argv(), self.ask)
+        self.assertEqual((code, err, self.folder()), (0, '', expected))
+        self.assertEqual(len(maps), len(cf.OUTPUT))
+        self.assertTrue(all(guard.closed for guard in maps))
+        self.assertEqual(len(os.listdir('/dev/fd')), before)
 
     def test_guard_reader_of_another_object_is_refused(self):
         self.checkout()
