@@ -1,8 +1,8 @@
 # 3. Catálogo dos workflows
 
-Todos os 24 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
-`47d1eb63`. Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
-`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.22). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+Todos os 27 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
+`322a6de9`. Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.23). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
 
@@ -36,11 +36,14 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
 | `self-healing-detection-dev.yml` | `Factory - Detecção diária DEV (manual)` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `actions: read`; ver 3.20) |
 | `hom-d57-readback.yml` | `Factory - Read-back D57 da HOM` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `issues: read`; ver 3.21) |
+| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | S3 de HOM (aprovação, pelo código de `hosted.py`); ver 3.23 |
+| `promote-hom.yml` | `Factory - promoção HOM controlada` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (cópia, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
+| `recover-hom.yml` | `Factory - recovery HOM controlado` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (recuperação, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
 | `identity-gate.yml` | `Factory - gate de identidade (base protegida)` | `pull_request_target` em `develop` | nenhum | não | não (`checks: write` só para registrar o check; ver 3.22) |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **18 dos 24** workflows (o sufixo
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **21 dos 27** workflows (o sufixo
 varia: `(manual)`, `(automático)`, `(avaliacao)` ou nenhum, conforme o gatilho). Os nomes da tabela vêm dos YAMLs da
-`develop` `47d1eb63`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
+`develop` `322a6de9`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
 inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`,
 `cycle-observe-dev.yml`, `independent-read-dev.yml`, `promote-dev.yml` e `sign-dev.yml`. O renome é mudança de
 workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
@@ -1220,3 +1223,25 @@ check, não o código de saída do job. Limite: 10 minutos.
 
 **Diferença para os demais.** É o único workflow de entrada automática por evento de PR além do `ci.yml`. Isso o
 coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem de não executar código do PR.
+
+## 3.23 `approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`: workflows de HOM (#357)
+
+**Estado.** Os três foram instalados em `.github/workflows/` pelo PR #357, a partir dos moldes de `pipeline/hom/`, e têm
+contrato testado offline (`tests/contracts/test_identity_matrix_workflow_binding.py`, `test_artifact_retention.py`
+e `test_workflow_dependencies.py`). **Este guia não leu nenhum run hospedado deles, e a política de promoção HOM segue
+desabilitada** (`policies/promotion/HOM.json`: `enabled: false`). Nada nesta seção descreve a HOM como operacional.
+
+**Propriedades comuns** (lidas nos YAMLs): só `workflow_dispatch`; `permissions: contents: none` no topo e, em cada job,
+`contents: read`, `actions: read` e `id-token: write`; os jobs só rodam no repositório esperado, em `refs/heads/develop`
+protegida; grupo de concorrência `factory-v2-destination-HOM`, sem cancelar em andamento; limite de 55 minutos por job;
+artifacts com retenção de 90 dias (RD-09). As contas, as roles e os buckets de DEV e de HOM vêm de variáveis do
+repositório, nunca do texto do repositório.
+
+| Workflow | Nome visível | Inputs | O que faz |
+| --- | --- | --- | --- |
+| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `release`, `dev_operations`, `dev_approval_run` e `dev_read_run` | Roda `pipeline/hom/hosted.py approve` para a Release, a partir da operação DEV que promoveu todas as unidades |
+| `promote-hom.yml` | `Factory - promoção HOM controlada` | `release`, `dev_operations`, `dev_approval_run`, `hom_approval_run` e `window` | Job `copy` (`pipeline/hom/hosted.py copy`) e job `read-back` (`hosted.py verify`) |
+| `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
+
+**O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
+exige; ela **ainda não está comprovada**. Enquanto isso, estes workflows existem e recusam, mas não promovem.

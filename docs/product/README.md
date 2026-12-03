@@ -346,8 +346,9 @@ Não use como pronto:
 - **12/12 unidades em `stable`**: depende da `nodejs22` e da primeira cadeia de `go1-27`, `nodejs26` e
   `python3-15`, depois do apply dos seis repositórios (D17).
 - **HOM** (ambiente de homologação): a fundação está provisionada e o read-back D57 hospedado terminou em PASS (run
-  47057470873). A política de promoção HOM segue desabilitada e a instalação dos workflows de HOM está em um PR aberto
-  (#357). **Não há promoção HOM**; não use HOM como ambiente de consumo.
+  47057470873). Os três workflows de HOM estão instalados (PR #357), mas a política de promoção HOM segue
+  desabilitada e nenhuma execução hospedada deles foi lida. **Não há promoção HOM**; não use HOM como ambiente de
+  consumo.
 - **Primeira execução completa do ciclo DEV e prova D54:** **ainda não comprovadas**. O workflow do ciclo existe
   (`cycle-dev.yml`), mas este guia não cita run hospedado que o prove ponta a ponta.
 - **Automação programada:** os workflows da cadeia continuam disparados manualmente. Existe um avaliador agendado

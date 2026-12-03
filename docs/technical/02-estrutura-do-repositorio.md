@@ -28,7 +28,7 @@ runtime* (não entra na wheel).
 | `tools/` | Ferramentas do mantenedor que não são o pacote (inventário AWS do owner, monitor Wolfi, suporte do catálogo, sincronização do Project) | edita, fora do runtime |
 | `docs/` | `product/` (guia de produto), `technical/` (este guia), `engineering/` (contratos, roteiros, decisões), `adr/` | edita |
 | `handoff/` | Evidências de entrega por tarefa, citadas por SHA completo. Não é fonte de status | evidência |
-| `.github/workflows/` | Todos os workflows do repositório (24 arquivos na leitura da `develop` `47d1eb63`); ver capítulo 3 | edita |
+| `.github/workflows/` | Todos os workflows do repositório (27 arquivos na leitura da `develop` `322a6de9`); ver capítulo 3 | edita |
 | `.github/CODEOWNERS` | Responsáveis por caminho | edita |
 | `.github/artifact-retention.json` | Política declarada de retenção dos artifacts (90 dias, 1 dia para os layouts de passagem) | edita |
 
@@ -57,7 +57,7 @@ ficam fora estados, planos, `*.tfvars` e `*_override.tf` (`infra/.gitignore`).
 | `melange/` | Receita do pacote `image-base-ca-certificates` e as âncoras de CA revisadas (`certificates/`), a chave pública do Wolfi (`keys/`) | edita |
 | `requirements/` | `build-tooling.txt` e `aws-sdk.txt`, com versão exata e hash de cada wheel | edita |
 | `scripts/` | Scripts chamados pelos workflows; ver capítulo 4 | edita |
-| `hom/` | Moldes dos workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml`, `recover-hom.yml`), os módulos Python que eles chamam e `foundation.sha256`, o hash do inventário observado da fundação HOM. Os moldes **ainda não são workflows**: a instalação em `.github/workflows/` está em PR aberto (#357) | edita |
+| `hom/` | Moldes dos três workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml`, `recover-hom.yml`), os módulos Python que eles chamam e `foundation.sha256`, o hash do inventário observado da fundação HOM. Os três moldes estão instalados como workflows em `.github/workflows/` (PR #357) | edita |
 | `cycle-baselines.json`, `cycle-schedule-structural.json` | Baseline por evidência de cada unidade e dados estruturais do avaliador do ciclo; ver capítulo 3.13 e a seção 8.5 | edita |
 | `mechanical-update/`, `recipe_generator/` | Política da atualização mecânica (`D19.json`) e o gerador de receitas da rota A; ver capítulos 3.15, 3.16 e 6 | edita |
 | `route-origins.json`, `route-origins-evidence.json`, `reevaluation.json` | Origem declarada de cada rota de build, a evidência das decisões e a lista de reavaliações | edita |

@@ -34,7 +34,7 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Ciclo DEV em um run (`cycle-dev.yml`) | Implementado e integrado, manual; **primeira execução completa ainda não comprovada** neste guia | capítulo 3.12; seção 8.6 |
 | D54 (`nodejs24`) | **Ainda não comprovada** como ciclo completo: a release publicada e assinada parou na aprovação DEV (seção 8.5) | #36, comentário 7333152043 |
 | Fundação HOM e read-back D57 hospedado | Provisionada (lida) e PASS no run 47057470873; não é promoção | capítulo 3.21; `pipeline/hom/foundation.sha256` |
-| Promoção HOM | Planejado: política desabilitada; os três workflows de HOM estão em PR aberto (#357) | `policies/promotion/HOM.json`; `pipeline/hom/` |
+| Promoção HOM | Planejado: política desabilitada; os três workflows de HOM estão instalados (PR #357), sem run hospedado lido | `policies/promotion/HOM.json`; `pipeline/hom/` |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
 
 As unidades **demonstradas por roteiro** neste capítulo são a `go1-26` (build e gates; e a cadeia
@@ -453,10 +453,10 @@ esta cadeia; o caminho mecânico para pinos da rota A está no [capítulo 6](06-
 
 **Promoção HOM (estado lido).** A fundação HOM está provisionada, o inventário observado está fixado em
 `pipeline/hom/foundation.sha256` e o read-back D57 hospedado terminou em PASS (run 47057470873, tentativa 1). Os três
-moldes de workflow de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`, em `pipeline/hom/`) ainda não
-estão em `.github/workflows/`: a instalação está no PR #357, aberto na data da leitura. A política
+workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`, seção 3.23) estão instalados em
+`.github/workflows/` desde o PR #357, com os moldes mantidos em `pipeline/hom/`. A política
 `policies/promotion/HOM.json` segue desabilitada e a promoção HOM exige uma janela operacional com resultado DEV
-admissível. **Nenhuma promoção HOM foi demonstrada.**
+admissível. **Nenhuma execução hospedada desses workflows foi lida e nenhuma promoção HOM foi demonstrada.**
 
 **Recusas e recuperação aplicáveis.** Cada workflow recusa antes de escrever quando a entrada, a ref ou o SHA não bate
 (seção 8.4). Ao parar, o ciclo registra `HOLD` e não repete nada; a retomada do ciclo parado é

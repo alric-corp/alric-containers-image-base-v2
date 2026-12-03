@@ -16,7 +16,7 @@ Este guia **não** substitui os contratos (`docs/engineering/contrato-*.md`), os
 [guia de produto](../product/README.md), e o [README do repositório](../../README.md) aponta para os dois guias.
 
 **Leitura em 2026-12-03.** Os capítulos 2, 3, 6, 8 e 9 e este README foram reconferidos contra a `develop`
-no commit `47d1eb63`. Os capítulos 1, 4, 5 e 7 não foram reabertos nessa revisão.
+no commit `322a6de9`. Os capítulos 1, 4, 5 e 7 não foram reabertos nessa revisão.
 
 ## Capítulos
 
@@ -24,7 +24,7 @@ no commit `47d1eb63`. Os capítulos 1, 4, 5 e 7 não foram reabertos nessa revis
 | --- | --- | --- |
 | 1 | [Arquitetura](01-arquitetura.md) | Camadas do pacote, sentido das dependências, testes de fronteira, comandos e códigos de saída da CLI |
 | 2 | [Estrutura do repositório](02-estrutura-do-repositorio.md) | Cada diretório relevante: o que é, se se edita, se entra no runtime |
-| 3 | [Workflows](03-workflows.md) | Os 24 arquivos de `.github/workflows/`, todos com linha na tabela 3.1 (`independent-read-dev.yml` e `aws-readonly-proof.yml` só têm a linha): propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
+| 3 | [Workflows](03-workflows.md) | Os 27 arquivos de `.github/workflows/`, todos com linha na tabela 3.1 (`independent-read-dev.yml` e `aws-readonly-proof.yml` só têm a linha): propósito, gatilho, inputs, permissões, OIDC, artifacts, leitura e escrita, diagnóstico |
 | 4 | [Pipeline e scripts](04-pipeline-e-scripts.md) | Definições de imagem (apko e melange), scripts de `pipeline/scripts/` e o papel de cada um |
 | 5 | [Adicionar e atualizar uma unidade](05-adicionar-e-atualizar-unidade.md) | Passos, arquivos, testes e resultado esperado, com um experimento que mede o alcance |
 | 6 | [Atualizar os componentes da Factory](06-atualizar-componentes.md) | Onde cada ferramenta e dependência está fixada, como provar uma troca e onde entra a atualização mecânica |
@@ -71,13 +71,13 @@ alto** que a evidência alcança.
 | Primeira execução completa do ciclo DEV (`cycle-dev.yml`) e prova D54 | **Ainda não comprovado** | o workflow existe e tem contrato testado (capítulo 3.12); este guia não leu run hospedado que o prove |
 | Fundação HOM | Provisionada (lida): o inventário observado está fixado em `pipeline/hom/foundation.sha256` (PR #353, integrado) | `infra/hom/`; `pipeline/hom/foundation.sha256`; o apply é do owner |
 | Read-back D57 da HOM (`hom-d57-readback.yml`) | Demonstrado hospedado: PASS no run 47057470873, tentativa 1, sobre a `develop` `47d1eb63` (registro no #41, comentário 7370954461) | capítulo 3.21; o resultado cobre a leitura do recibo de identidade da HOM, não uma promoção |
-| Instalação dos três workflows de HOM | Em PR aberto (#357), fora da `develop` | PR #357; não descrever como integrado |
+| Instalação dos três workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml`, `recover-hom.yml`) | Implementado e integrado (PR #357), com os moldes mantidos em `pipeline/hom/`. Nenhum run hospedado lido | capítulo 3.23; `tests/contracts/test_identity_matrix_workflow_binding.py` |
 | Promoção HOM | Planejado | `policies/promotion/HOM.json`: `enabled: false`, sem unidades; a política só liga depois da janela operacional |
 | `recover` | Planejado | `cli.py`; CL-05A §8 |
 | Exceção, allowlist e VEX de CVE | Planejado | não existe no código; capítulo 7 |
 | Atualização mecânica de uma receita da rota A (`mechanical-update.yml` e `mechanical-update-open.yml`) | Implementado e integrado; manual, com merge e abertura de PR desligados por padrão. Sem run hospedado lido neste guia | capítulos 3.15 e 3.16; capítulo 6 |
 | Atualização automática geral de dependências | Planejado | não há `dependabot.yml` nem Renovate; capítulo 6 |
-| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 18 dos 24 workflows; os seis que ainda têm o nome antigo em inglês são `build-scan-publish-dev`, `consumer-smoke-dev`, `cycle-observe-dev`, `independent-read-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs na `develop` `47d1eb63`; capítulo 3.1. O renome é frente de workflow, não destes textos |
+| Nome visível padronizado dos workflows (`Factory - ...`) | Implementado e integrado para 21 dos 27 workflows; os seis que ainda têm o nome antigo em inglês são `build-scan-publish-dev`, `consumer-smoke-dev`, `cycle-observe-dev`, `independent-read-dev`, `promote-dev` e `sign-dev` | `name:` dos YAMLs na `develop` `322a6de9`; capítulo 3.1. O renome é frente de workflow, não destes textos |
 | Lock de versões de pacote das imagens | Planejado | não há `apko.lock.json` em `pipeline/`; capítulo 4.1 |
 
 Os workflows de conformidade, de inspeção e de saúde têm contrato testado no repositório;
