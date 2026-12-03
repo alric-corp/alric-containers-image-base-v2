@@ -154,6 +154,13 @@ O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
     - Quem decide a CVE é o `aliases` do próprio registro, cujo `id` tem de ser o do identificador.
     - Nenhum GET vai a `api.github.com`, e o `gh api` autenticado saiu.
     - No ensaio de controle da 22.23.5, a captura antiga fazia 135 GETs REST anônimos, contra o limite de 60 por hora.
+  - **Os registros CVE 5 vêm do pacote do cvelistV5 da (c1), não do `cveawg.mitre.org`** (opção b) da OP 1, #217).
+    - Antes eram 162 GETs por rodada, e um único timeout derrubava a captura; duas rodadas seguidas caíram assim no ensaio de 03/12.
+    - O `capturar` recebe `--cvelist-tag` e `--cvelist-bulk`: a release que a (c1) capturou e a cópia dela do pacote.
+    - Captura a resposta da release e a referência da tag (2 GETs, os mesmos da (c1)) e aceita a cópia só com o tamanho e o SHA-256 publicados na release.
+    - O recorte autentica o pacote pela regra da própria (c1) (`package_problems`) e tira dele cada registro, com a origem `record of the cvelistV5 package (tag …)`.
+    - Um CVE que o recorte precisa e o pacote não tem deixa a captura incompleta (`cves_absent_from_the_package`).
+    - Uma captura anterior, com os registros do `cveawg`, deriva como antes.
   - **Captura incompleta é explícita.** O `coleta.json` registra:
     - o estado de cada identificador sem CVE (`resolved`, `not_found`, `not_located`, `transport_failure` ou `ambiguous`), com os resultados de cada leitura;
     - o commit do `advisory-database`;

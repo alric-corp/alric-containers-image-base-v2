@@ -177,6 +177,14 @@ ADVISORY_DATABASE_FILE = ("https://raw.githubusercontent.com/github/advisory-dat
 ADVISORY_DATABASE_FOLDERS = ("unreviewed", "github-reviewed")
 _GHSA_RE = re.compile(r"\AGHSA(-[0-9a-z]{4}){3}\Z")
 _ATOM_COMMIT_RE = re.compile(rb"Grit::Commit/([0-9a-f]{40})<")
+# The CVE 5 records come from the cvelistV5 release package the (c1) closure captured (#217, option b of the OP 1),
+# never from cveawg.mitre.org (162 GETs a run, and one timeout failed the whole capture): its release answer and the
+# reference of its tag are captured here, the package is the c1's copy, accepted only with the size and the SHA-256
+# the release publishes, and the cut authenticates it with the c1's own rule.
+CVELIST_REPO = "CVEProject/cvelistV5"
+CVELIST_RELEASE_URL = f"https://api.github.com/repos/{CVELIST_REPO}/releases/tags/{{tag}}"
+CVELIST_REF_URL = f"https://api.github.com/repos/{CVELIST_REPO}/git/ref/tags/{{tag}}"
+_CVELIST_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 _CVE_RE = re.compile(r"\ACVE-[0-9]{4}-[0-9]{4,}\Z")
 _NUM_RE = re.compile(r"\A[0-9]+(\.[0-9]+)*\Z")
@@ -420,6 +428,84 @@ class CaptureIncomplete(EvidenceError):
     """A capture that could not read every record a fix identifier needs: saved with its state, never a PASS."""
 
 
+_CLOSURE = None
+
+
+def _closure():
+    """d41_closure.py of this checkout (by its path): the package is authenticated by the c1's own rule."""
+    global _CLOSURE
+    if _CLOSURE is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("d46_closure", TRUST_ROOT / "pipeline" / "scripts" / "d41_closure.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CLOSURE = module
+    return _CLOSURE
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class Package:
+    """The CVE 5 records of a cvelistV5 release package (an archive holding the archive of every record), read by id:
+    the inner archive is spooled once, and a record that appears twice with different bytes is refused."""
+
+    def __init__(self, path: Path) -> None:
+        import shutil
+        import tempfile
+        import zipfile
+        self._spool = tempfile.TemporaryFile()
+        with zipfile.ZipFile(path) as outer:
+            inner = [n for n in outer.namelist() if n.endswith(".zip")]
+            if len(inner) != 1:
+                raise EvidenceError(f"the cvelistV5 package holds {len(inner)} archives, not one")
+            with outer.open(inner[0]) as stream:
+                shutil.copyfileobj(stream, self._spool, 1 << 20)
+        self._spool.seek(0)
+        self._zip = zipfile.ZipFile(self._spool)
+        self._names: dict[str, list[str]] = {}
+        for name in self._zip.namelist():
+            match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", name)
+            if match:
+                self._names.setdefault(match.group(1), []).append(name)
+
+    def record(self, cve: str) -> bytes | None:
+        bodies = {self._zip.read(name) for name in self._names.get(cve, [])}
+        if len(bodies) > 1:
+            raise EvidenceError(f"{cve} appears twice in the cvelistV5 package with different bytes")
+        return next(iter(bodies), None)
+
+    def close(self) -> None:
+        self._zip.close()
+        self._spool.close()
+
+
+def _declare_package(local: Path, target: Path, url: str, size, published, obtained_at: str) -> dict:
+    """The c1's copy of the package, accepted only with the size and the SHA-256 the release publishes for the asset
+    (checked before the copy); a record of the collector's own form, as a declared copy."""
+    import shutil
+    if local.is_symlink() or not local.is_file():
+        raise EvidenceError(f"{local} is not a regular file")
+    digest = _file_sha256(local)
+    if f"sha256:{digest}" != published or local.stat().st_size != size:
+        raise EvidenceError(f"the local package is not the one the release publishes ({digest})")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(local, target)
+    except OSError:
+        shutil.copyfile(local, target)
+    if _file_sha256(target) != digest:
+        raise EvidenceError("the copy of the package differs from its source")
+    return {"label": "cvelist-bulk", "kind": "cvelist-bulk", "method": "declared", "url": url, "meta": {},
+            "obtained_at_declared": obtained_at, "registered_at": obtained_at, "outcome": "declared", "bytes": size,
+            "sha256": digest, "file": "files/cvelist-bulk"}
+
+
 def _publication_months(record) -> list[str]:
     """'YYYY-MM' of a CVE 5 record's datePublished and of the month after (an advisory published a day later)."""
     published = str(((record or {}).get("cveMetadata") or {}).get("datePublished") or "")
@@ -431,17 +517,22 @@ def _publication_months(record) -> list[str]:
     return [f"{year:04d}-{month:02d}", f"{following[0]:04d}-{following[1]:02d}"]
 
 
-def capturar(repo: Path, out: Path, unit: str, version: str | None) -> None:
-    """Capture every source of the evidence with the GET-only collector of #215, without a token and without the REST
-    API of GitHub. The capture is saved in every case, with the state of each non-CVE identifier (``resolved``,
-    ``not_found``, ``not_located``, ``transport_failure``, ``ambiguous``) and ``complete``. When a fix identifier has no
-    CVE, the capture is incomplete: ``CaptureIncomplete``, which the CLI ends in ``RESULT FAIL incomplete``."""
+def capturar(repo: Path, out: Path, unit: str, version: str | None, cvelist_tag: str, cvelist_bulk: Path) -> None:
+    """Capture every source of the evidence with the GET-only collector of #215, without a token, without the REST
+    API of GitHub for the advisories and without cveawg: the CVE 5 records are read from the cvelistV5 package of the
+    (c1) closure (``cvelist_tag``, the c1's copy ``cvelist_bulk``). The capture is saved in every case, with the state
+    of each non-CVE identifier (``resolved``, ``not_found``, ``not_located``, ``transport_failure``, ``ambiguous``), the
+    CVEs the package does not hold and ``complete``. When a fix identifier has no CVE, or a CVE the cut needs is not in
+    the package, the capture is incomplete: ``CaptureIncomplete``, which the CLI ends in ``RESULT FAIL incomplete``."""
+    if not isinstance(cvelist_tag, str) or not _CVELIST_TAG_RE.fullmatch(cvelist_tag):
+        raise EvidenceError(f"--cvelist-tag {cvelist_tag!r} is not a tag name")
     fetch = _trusted_module("tools.wolfi_monitor.fetch")  # #215: the GET-only collector
 
     policy = unit_policy(unit)
     version = release_version(repo, unit, version)
     previous = fetch.ALLOWED_HOSTS
     fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS  # this process only; the collector checks every hop
+    package = None
     try:
         collector = fetch.Collector(str(out))
 
@@ -481,8 +572,29 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None) -> None:
             for ident in ids:
                 if not _CVE_RE.fullmatch(ident):
                     listed.setdefault(ident, set()).update(i for i in ids if _CVE_RE.fullmatch(i))
-        cna = {cve: json.loads(get(f"cve-{cve.lower()}", "cna", f"https://cveawg.mitre.org/api/cve/{cve}"))
-               for cve in sorted(cves)}
+        # The package of the (c1) closure: its release answer and tag reference, and the c1's copy by its published digest.
+        release = json.loads(get("cvelist-release", "cvelist-release", CVELIST_RELEASE_URL.format(tag=cvelist_tag)))
+        get("cvelist-tag", "cvelist-tag", CVELIST_REF_URL.format(tag=cvelist_tag))
+        assets = [a for a in (release.get("assets") or []) if isinstance(a, dict) and isinstance(a.get("name"), str)
+                  and a["name"].endswith(_closure().CVELIST_ASSET_SUFFIX)] if isinstance(release, dict) else []
+        if not isinstance(release, dict) or release.get("tag_name") != cvelist_tag or len(assets) != 1:
+            raise EvidenceError(f"the release {cvelist_tag} does not publish exactly one cvelistV5 package")
+        bulk = _declare_package(Path(cvelist_bulk), Path(out) / "files" / "cvelist-bulk", assets[0].get("browser_download_url"),
+                                assets[0].get("size"), assets[0].get("digest"), fetch.iso(fetch.utc_now()))
+        bulk["meta"] = {"tag": cvelist_tag, "asset": assets[0]["name"], "asset_size": assets[0].get("size"),
+                        "asset_digest": assets[0].get("digest")}
+        collector.records.append(bulk)
+        package = Package(Path(out) / "files" / "cvelist-bulk")
+        absent: list[str] = []
+
+        def record_of(cve: str) -> dict | None:
+            body = package.record(cve)
+            if body is None:
+                absent.append(cve)
+                return None
+            return json.loads(body)
+
+        cna = {cve: record_of(cve) for cve in sorted(cves)}
         head: str | None = None
         head_outcome = None
         found: dict[str, list[dict]] = {}
@@ -527,8 +639,8 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None) -> None:
                      else "not_located" if _GHSA_RE.fullmatch(ident) and not attempts[ident]["months"]
                      else "not_found")
             states[ident] = {"state": state, "fix": ident in fixes, "cve": resolved.get(ident), "outcomes": outcomes}
-        for cve in sorted(cves - set(cna)):
-            get(f"cve-{cve.lower()}", "cna", f"https://cveawg.mitre.org/api/cve/{cve}")
+        for cve in sorted({resolved[i] for i in found if i in resolved} - set(cna)):  # the ones the cut needs
+            cna[cve] = record_of(cve)
         get("node-security-wg-core", "node-advisories",
             "https://raw.githubusercontent.com/nodejs/security-wg/main/vuln/core/index.json")
         for rel in NODE_SOURCES:
@@ -538,17 +650,22 @@ def capturar(repo: Path, out: Path, unit: str, version: str | None) -> None:
             if how[0] == "patch":
                 commit = how[1].rsplit("/", 1)[1].removesuffix(".patch")
                 get(f"zlib-{commit}", "fix-commit", f"https://github.com/madler/zlib/commit/{commit}.patch")
-        # Only fixes need a CVE (identifiers under version "0" may stay unresolved), as in the cut.
-        missing = sorted(i for i, s in states.items() if s["fix"] and s["state"] != "resolved")
+        # Only fixes need a CVE (identifiers under version "0" may stay unresolved), as in the cut; every CVE the cut
+        # takes must be in the package.
+        missing = sorted(i for i, s in states.items() if s["fix"] and s["state"] != "resolved") + sorted(set(absent))
         collector.save({"unit": unit, "release": version, "algorithm": ALGORITHM, "complete": not missing,
-                        "advisory_database_commit": head or None, "identifiers": states})
+                        "advisory_database_commit": head or None, "cvelist_tag": cvelist_tag,
+                        "cves_absent_from_the_package": sorted(set(absent)), "identifiers": states})
     finally:
         fetch.ALLOWED_HOSTS = previous
+        if package is not None:
+            package.close()
     if missing:
         counts = {}
         for ident in missing:
-            counts[states[ident]["state"]] = counts.get(states[ident]["state"], 0) + 1
-        raise CaptureIncomplete(f"{len(missing)} fix identifiers without a CVE record "
+            state = states[ident]["state"] if ident in states else "not_in_the_package"
+            counts[state] = counts.get(state, 0) + 1
+        raise CaptureIncomplete(f"{len(missing)} fix identifiers or CVEs without a CVE record "
                                 f"({', '.join(f'{k} {v}' for k, v in sorted(counts.items()))}): {missing[:10]}")
 
 
@@ -657,16 +774,42 @@ def derive_cut(capture: "Capture", repo: Path, unit: str) -> dict[str, bytes]:
     if unresolved:
         raise EvidenceError(f"fix identifiers without a single CVE in any captured record: {unresolved}")
     cves |= {resolved[i] for i in identifiers - cves if i in resolved}
-    for cve in sorted(cves):
-        label = f"cve-{cve.lower()}"
-        body = capture.body(label)
-        record = json.loads(body)
-        if record.get("cveMetadata", {}).get("cveId") != cve:
-            raise EvidenceError(f"{label} is not the record of {cve}")
-        published = record["cveMetadata"].get("datePublished")
-        if published and published.replace("Z", "")[:19] > capture.by_label[label]["finished_at"][:19]:
-            raise EvidenceError(f"{cve} published after its capture")
-        put(f"cna/{cve}.json", body, label, "full CVE 5 record")
+    package = None
+    if "cvelist-bulk" in capture.by_label:
+        # The records of the cvelistV5 package of the (c1) closure, authenticated by the c1's own rule on the captured
+        # release answer, tag reference and the bytes of the package (a capture before #217 option b reads cveawg).
+        for label in ("cvelist-release", "cvelist-tag"):
+            if label not in capture.by_label:
+                raise EvidenceError(f"the capture has the package without its '{label}'")
+        problems, tag, _, _, _ = _closure().package_problems(capture.body("cvelist-release"), capture.body("cvelist-tag"),
+                                                             capture.by_label["cvelist-bulk"])
+        if problems:
+            raise EvidenceError("the cvelistV5 package is not the one its release publishes: " + "; ".join(problems))
+        for label in ("cvelist-release", "cvelist-tag"):
+            put(f"cvelist/{label}.json", capture.body(label), label, "full response")
+        package = Package(capture.root / capture.by_label["cvelist-bulk"]["file"])
+    try:
+        for cve in sorted(cves):
+            if package is not None:
+                label = "cvelist-bulk"
+                body = package.record(cve)
+                if body is None:
+                    raise EvidenceError(f"{cve} is not in the cvelistV5 package {tag}")
+                cut = f"record of the cvelistV5 package (tag {tag})"
+            else:
+                label = f"cve-{cve.lower()}"
+                body = capture.body(label)
+                cut = "full CVE 5 record"
+            record = json.loads(body)
+            if record.get("cveMetadata", {}).get("cveId") != cve:
+                raise EvidenceError(f"{label} is not the record of {cve}")
+            published = record["cveMetadata"].get("datePublished")
+            if published and published.replace("Z", "")[:19] > capture.by_label[label]["finished_at"][:19]:
+                raise EvidenceError(f"{cve} published after its capture")
+            put(f"cna/{cve}.json", body, label, cut)
+    finally:
+        if package is not None:
+            package.close()
     core = json.loads(capture.body("node-security-wg-core"))
     put("nodejs/security-wg-core.json", dump({k: v for k, v in core.items() if set(v.get("cve", [])) & cves}),
         "node-security-wg-core", "the entries that name a CVE of the closure")
@@ -1704,6 +1847,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--unit", default="nodejs24")
         if name == "capturar":
             p.add_argument("--version", default=None)
+            p.add_argument("--cvelist-tag", required=True, help="the cvelistV5 release the (c1) closure captured")
+            p.add_argument("--cvelist-bulk", type=Path, required=True,
+                           help="the c1's copy of its package, accepted only with the size and SHA-256 its release publishes")
         if name == "verificar":
             p.add_argument("--originais", type=Path, default=None)
             p.add_argument("--json", action="store_true",
@@ -1714,7 +1860,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "capturar":
             try:
-                capturar(args.repo, args.out, args.unit, args.version)
+                capturar(args.repo, args.out, args.unit, args.version, args.cvelist_tag, args.cvelist_bulk)
             except CaptureIncomplete as exc:  # saved with the state of each identifier (coleta.json), never a PASS
                 print(f"RESULT FAIL incomplete: {exc}")
                 return 1
