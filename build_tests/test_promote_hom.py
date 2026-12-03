@@ -22,11 +22,12 @@ from identity import IdentityHold, disposition, permission_pairs, required_condi
 from oci import ClosureReader, publish, sha
 from runtime import approved
 from storage import Journal, canonical
+from distroless_factory.adapters.file_policies import FilePolicies
 from distroless_factory.adapters.hom_records import OriginalRecord
 from distroless_factory.adapters.release_codec import encode_approval
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.model import Environment
-from tests.unit.adapters.policy_sources import INITIAL_DOCUMENTS
+from tests.unit.adapters.policy_sources import INITIAL_DOCUMENTS, MemoryPolicySource, documents_for
 from tests.unit.adapters.test_s3_releases import APPROVED_AT, REF, approval
 
 MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
@@ -456,10 +457,10 @@ class ComposedPromotionTests(unittest.TestCase):
             publish(client, account, client.repo, layout, graph)
         patched(patch.object(runtime, 'publish', side_effect=transfer))
         patched(patch.object(runtime, 'foundation_preflight'))
+        policies = FilePolicies(MemoryPolicySource(documents_for(self.world)))
         self.opts = dict(dev=self.endpoints[0], writer=self.endpoints[1], reader=self.endpoints[1], ref=r.ref, op=OP,
-                         dev_ops=(dev_op,), proofs=self.proofs, policies=Mock(wraps=ports.policies), clock=ports.clock,
+                         dev_ops=(dev_op,), proofs=self.proofs, policies=policies, clock=ports.clock,
                          foundation={'test':'ratified'})
-        self.opts['policies'].provenance = Mock(return_value=(('policy', 'f'*64),))
 
     def test_plan_execute_verify_and_replay(self):
         sha = self.runtime.run('plan', expected_sha=None, **self.opts)['plan_sha256']
@@ -468,6 +469,11 @@ class ComposedPromotionTests(unittest.TestCase):
         self.assertEqual(self.destination.manifests, {})
         first = self.runtime.run('execute', expected_sha=sha, **self.opts)
         self.assertEqual(first['result'], 'RECORDED')
+        reader = self.opts['reader']
+        journal = Journal(reader.s3, reader.transport, bucket=reader.config.records.bucket,
+                          account=reader.config.account)
+        stored_plan = json.loads(journal.plan(self.opts['op']))
+        self.assertEqual(stored_plan['policies'], [list(entry) for entry in self.opts['policies'].provenance])
         again = self.runtime.run('execute', expected_sha=sha, **self.opts)
         self.assertEqual(first, again)
         verified = self.runtime.run('verify', expected_sha=sha, **self.opts)
