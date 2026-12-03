@@ -109,31 +109,49 @@ def read_plain(path):
     return path.read_bytes()
 
 
-def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs, work_dir, runner=subprocess.run, env=None, ready=CANDIDATE_READY, frameworks_dir=None):
+def evidence_run(step, mode, args, *, trusted, work_env, runner, trust):
+    """One ``release_evidence.py`` mode with the trust arguments of the protected checkout."""
+    argv = [sys.executable, '-B', trusted / 'pipeline/recipe_generator/release_evidence.py', mode] + list(args) + trust
+    return run(step, argv, cwd=trusted, env=work_env, runner=runner)
+
+
+def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git_dir=None, runner=subprocess.run, env=None, ready=CANDIDATE_READY, frameworks_dir=None):
     """Run the chain; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
 
-    ``trusted_dir`` holds the code (protected checkout); ``repo_dir`` is the tree the closure tools read the release from; ``produced_dir``
-    is the output of the producer's ``montar`` (PINS, SHASUMS256.txt, .sig); ``ready`` names the tools that can evaluate a candidate (default: only D46); ``tarballs`` maps ``amd64``/``arm64`` to the files
-    ``adquirir`` downloaded. Every step runs in ``trusted_dir`` with the given clean environment."""
-    if not isinstance(version, str) or not VERSION.fullmatch(version) or set(tarballs) != set(ARCHES):
-        raise Hold('RECALC_INPUT_INVALID', 'versão ou tarballs fora do contrato')
+    ``trusted_dir`` holds the code and the keys (protected checkout at ``base_sha``); ``repo_dir`` is the candidate tree pinned to the PR head, which
+    is DATA: nothing in it runs. The release of the signed upstream is acquired by this very job (``adquirir``) and assembled (``montar``); the PR's
+    ``v<version>`` must be reproduced from it (``verificar``) and the tarballs the measurement reads are the ones of that capture, never the PR's.
+    ``ready`` names the tools that can evaluate a candidate (default: only D46). Every step runs in ``trusted_dir`` with the given clean environment."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version) or not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+        raise Hold('RECALC_INPUT_INVALID', 'versão ou commit de confiança fora do contrato')
     missing = [tool for tool in NEEDS_CANDIDATE if tool not in ready]
     if missing:  # before any step that uses the network: the chain cannot end in PASS
         raise Hold('TOOL_NOT_FOR_CANDIDATE', f"{', '.join(missing)} avalia só a release da árvore em que roda, não uma candidata")
-    trusted, work, produced = Path(trusted_dir), Path(work_dir), Path(produced_dir)
+    trusted, work = Path(trusted_dir), Path(work_dir)
+    repo_dir = Path(repo_dir)
     official_route(unit, frameworks_dir if frameworks_dir is not None else trusted / 'pipeline' / 'frameworks')  # the first check, before any step
     env = {} if env is None else env
     scripts = trusted / 'pipeline' / 'scripts'
     py = [sys.executable, '-B']
+    trust = ['--unit', unit, '--trust-commit', base_sha, '--trust-git-dir', str(git_dir or trusted / '.git')]
     facts = {'route': 'official'}
-    for name in ('measure', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
+    for name in ('capture', 'produced', 'measure', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
         if (work / name).exists():
             raise Hold('WORKDIR_NOT_EMPTY', name)
     work.mkdir(parents=True, exist_ok=True)
 
-    # 1. the producer's evidence of the release (PINS, manifest, signature): reproduced, never an approval
-    proc = run('verificar_release', py + [trusted / 'pipeline/recipe_generator/release_evidence.py', 'verificar', produced, repo_dir,
-                                         '--escopo', 'release', '--json', '--unit', unit], cwd=trusted, env=env, runner=runner)
+    # 0. the signed upstream, acquired and assembled by this job: the bytes below are recomputed from it, not read from the PR
+    capture, produced = work / 'capture', work / 'produced'
+    for step, mode, args in (('adquirir', 'adquirir', [capture, '--version', version]), ('montar', 'montar', [capture, produced])):
+        proc = evidence_run(step, mode, args, trusted=trusted, work_env=env, runner=runner, trust=trust)
+        result_line(step, proc, want='RESULT PASS')
+    tarballs = {arch: capture / 'files' / f'tarball-{arch}' for arch in ARCHES}
+    for path in tarballs.values():
+        read_plain(path)  # a regular file of the capture, or a Hold
+
+    # 1. the producer's evidence of the release (PINS, manifest, signature) in the PR tree, reproduced from the capture; never an approval
+    proc = evidence_run('verificar_release', 'verificar', [capture, repo_dir, '--escopo', 'release', '--json'], trusted=trusted, work_env=env,
+                        runner=runner, trust=trust)
     try:
         verdict = json.loads(whole_line(proc.stdout))
     except ValueError as exc:
@@ -172,10 +190,10 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, produced_dir, tarballs,
     # 5. the closure (c1) and 6. the source proof (c3): each captured by this job, cut offline and verified
     outputs = {}
     for step, tool, folder in (('fechamento_c1', 'd41_closure.py', 'closure'), ('prova_c3', 'd41_source_proof.py', 'proof')):
-        capture, sources = work / folder / 'capture', work / folder / 'sources'
+        taken, sources = work / folder / 'capture', work / folder / 'sources'
         (work / folder).mkdir()
-        for mode, args, want in (('capturar', [capture, '--units', unit], 'RESULT PASS'), ('recortar', [capture, sources], 'RESULT PASS'),
-                                 ('verificar', [sources, capture], 'RESULT PASS reproduced')):
+        for mode, args, want in (('capturar', [taken, '--units', unit], 'RESULT PASS'), ('recortar', [taken, sources], 'RESULT PASS'),
+                                 ('verificar', [sources, taken], 'RESULT PASS reproduced')):
             proc = run(step, py + [scripts / tool, mode] + args, cwd=trusted, env=env, runner=runner)
             result_line(step, proc, want=want)
         outputs[step] = sources

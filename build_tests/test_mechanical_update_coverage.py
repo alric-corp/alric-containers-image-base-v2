@@ -17,6 +17,7 @@ from mechanical_update_eligibility import Hold  # noqa: E402
 
 UNIT, VERSION = 'nodejs22', '22.99.1'
 PROOF = 'f' * 64
+BASE = 'b' * 40
 RELEASE = f'pipeline/release/{UNIT}/'
 FRAMEWORKS = ROOT / 'pipeline' / 'frameworks'
 READY = frozenset({'d46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py'})  # a future state of the tools; today only D46 is ready
@@ -47,6 +48,17 @@ class Fake:
         if key in self.override:
             return self.override[key](argv)
         out = lambda text, code=0: subprocess.CompletedProcess(argv, code, (text if isinstance(text, bytes) else text.encode()) + b'', b'')  # noqa: E731
+        if key == 'release_evidence.py:adquirir':
+            capture = Path(argv[4])
+            (capture / 'files').mkdir(parents=True)
+            for arch in cov.ARCHES:
+                (capture / 'files' / f'tarball-{arch}').write_bytes(b'tar-' + arch.encode())
+            return out('RESULT PASS captured into ' + str(capture))
+        if key == 'release_evidence.py:montar':
+            produced = Path(argv[5])
+            (produced / f'v{VERSION}').mkdir(parents=True)
+            (produced / f'v{VERSION}' / 'PINS').write_text('pins')
+            return out('RESULT PASS pins_sha256=x producao_sha256=y')
         if tool == 'release_evidence.py':
             return out(json.dumps({'result': 'PASS', 'code': 'reproduced'}))
         if key == 'node_gate.py:medir':
@@ -78,17 +90,15 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
-        self.trusted, self.repo, self.produced = self.root / 'trusted', self.root / 'repo', self.root / 'produced'
-        for folder in (self.trusted, self.repo, self.produced / f'v{VERSION}'):
+        self.trusted, self.repo = self.root / 'trusted', self.root / 'repo'
+        for folder in (self.trusted, self.repo):
             folder.mkdir(parents=True)
-        (self.produced / f'v{VERSION}' / 'PINS').write_text('pins')
-        self.tarballs = {arch: self.root / f'{arch}.tar.xz' for arch in cov.ARCHES}
         self.n = 0
 
     def recalc(self, runner=None, **over):
         self.n += 1
         runner = runner or Fake(self.root)
-        args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
+        args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
                     work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
         args.update(over)
         return cov.recalculate(**args), runner
@@ -149,13 +159,33 @@ class RouteAndPathTests(unittest.TestCase):
 class ChainTests(Base):
     def test_the_nine_steps_run_in_order_with_the_tools_of_the_protected_checkout(self):
         (files, facts), fake = self.recalc()
-        self.assertEqual(fake.calls, ['release_evidence.py:verificar', 'node_gate.py:medir', 'd46_non_regression.py:capturar',
+        self.assertEqual(fake.calls, ['release_evidence.py:adquirir', 'release_evidence.py:montar', 'release_evidence.py:verificar', 'node_gate.py:medir', 'd46_non_regression.py:capturar',
                                       'd46_non_regression.py:verificar', 'd41_closure.py:capturar', 'd41_closure.py:recortar', 'd41_closure.py:verificar',
                                       'd41_source_proof.py:capturar', 'd41_source_proof.py:recortar', 'd41_source_proof.py:verificar',
                                       'd41_closure.py:decidir', 'd41_closure.py:decidir', 'node_gate.py:avaliar'])
         self.assertEqual(sorted(files), sorted([RELEASE + 'coverage/assessment.json', RELEASE + f'coverage/d41-closure/{sha(COMPOSED)}.json',
                                                 RELEASE + f'coverage/d41-closure/{CARRIED}.json']))
         self.assertEqual((facts['source_proof_sha256'], facts['closure_sha256'], facts['carried_closures']), (PROOF, sha(COMPOSED), [CARRIED]))
+
+    def test_the_tarballs_and_the_assembled_release_are_the_ones_of_this_jobs_capture_and_the_trust_is_the_protected_commit(self):
+        seen = {}
+
+        class Recording(Fake):
+            def __call__(inner, argv, cwd, capture_output, timeout, check, env):
+                seen.setdefault(f'{Path(argv[2]).name}:{argv[3]}', [str(a) for a in argv])
+                return super().__call__(argv, cwd, capture_output, timeout, check, env)
+        self.recalc(Recording(self.root))
+        work = self.root / 'work1'
+        for mode in ('adquirir', 'montar', 'verificar'):
+            line = seen[f'release_evidence.py:{mode}']
+            for flag, value in (('--unit', UNIT), ('--trust-commit', BASE), ('--trust-git-dir', str(self.trusted / '.git'))):
+                self.assertEqual(line[line.index(flag) + 1], value, (mode, flag))
+        self.assertEqual(seen['release_evidence.py:verificar'][4:6], [str(work / 'capture'), str(self.repo)])  # the PR tree is the data compared
+        for key in ('node_gate.py:medir', 'node_gate.py:avaliar'):
+            for arch in cov.ARCHES:
+                self.assertIn(f'{arch}={work / "capture" / "files" / ("tarball-" + arch)}', seen[key], key)
+        self.assertEqual(seen['node_gate.py:avaliar'][seen['node_gate.py:avaliar'].index('--produzido') + 1], str(work / 'produced'))
+        self.assertNotIn(str(self.repo), seen['node_gate.py:medir'] + seen['node_gate.py:avaliar'])  # the PR's own files feed neither
 
     def refused(self, override, code, **over):
         with self.assertRaises(Hold) as caught:
@@ -215,7 +245,7 @@ class ChainTests(Base):
                 calls.append(1)
 
     def test_the_inputs_must_have_the_contract_shape_and_the_workdir_must_be_new(self):
-        for over in ({'version': '22.99'}, {'version': None}, {'tarballs': {'amd64': Path('a')}}, {'tarballs': {**self.tarballs, 'riscv': Path('r')}}):
+        for over in ({'version': '22.99'}, {'version': None}, {'base_sha': 'main'}, {'base_sha': 'B' * 40}):
             with self.subTest(over=list(over)):
                 with self.assertRaises(Hold) as caught:
                     self.recalc(**over)
@@ -260,15 +290,15 @@ class CandidateToolsTests(Base):
     def test_today_the_closure_and_the_proof_tools_cannot_evaluate_a_candidate_so_the_chain_refuses_before_any_step(self):
         fake = Fake(self.root)
         with self.assertRaises(Hold) as caught:
-            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced, tarballs=self.tarballs,
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
                             work_dir=self.root / 'w', runner=fake, env={}, frameworks_dir=FRAMEWORKS)
         self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
         self.assertEqual(fake.calls, [])  # nothing ran, nothing was fetched
         self.assertEqual(cov.CANDIDATE_READY, frozenset({'d46_non_regression.py'}))
         for ready in (frozenset(), frozenset({'d41_closure.py'}), frozenset({'d41_source_proof.py'})):
             with self.assertRaises(Hold) as caught:
-                cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, produced_dir=self.produced,
-                                tarballs=self.tarballs, work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
+                cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
+                                work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
             self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
 
 
@@ -513,13 +543,13 @@ class ToolArgumentsTests(unittest.TestCase):
             def recording(argv, cwd, capture_output, timeout, check, env):
                 lines.append(argv)
                 return Fake(root)(argv, cwd, capture_output, timeout, check, env)
-            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', produced_dir=root / 'produced',
-                            tarballs={'amd64': root / 'a', 'arm64': root / 'b'}, work_dir=root / 'work', runner=recording, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
-            self.assertEqual(len(lines), 13)
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', base_sha=BASE,
+                            work_dir=root / 'work', runner=recording, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
+            self.assertEqual(len(lines), 15)
             checked = 0
             for argv in lines:
                 tool, mode = Path(argv[2]).name, argv[3]
-                if tool == 'release_evidence.py' or mode == 'capturar':
+                if mode in ('capturar', 'adquirir'):  # the two that use the network are never run
                     continue
                 done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
                 self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
