@@ -26,8 +26,8 @@ def sha(data):
 
 def build_zip(files, *, manifest=None, extra=()):
     """A zip of the layout of the producer; ``files`` maps a relative path to bytes."""
-    document = {'schema': cap.SCHEMA, 'unit': UNIT, 'version': VERSION, 'trusted_sha': TRUSTED, 'cvelist': {'tag': 'cve_x', 'sha256': '1' * 64, 'commit': '2' * 40},
-                'files': {path: sha(data) for path, data in sorted(files.items())}}
+    document = {'schema': cap.SCHEMA, 'unit': UNIT, 'version': VERSION, 'trusted_sha': TRUSTED, 'cvelist': {'tag': 'cve_x', 'sha256': sha(BULK), 'commit': '2' * 40},
+                'files': {path: sha(data) for path, data in sorted(files.items())}, 'shared': dict(cap.SHARED)}
     document.update(manifest or {})
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w') as archive:
@@ -39,7 +39,8 @@ def build_zip(files, *, manifest=None, extra=()):
     return out.getvalue()
 
 
-FILES = {'release/files/tarball-amd64': b'a', 'release/files/tarball-arm64': b'b', 'd46/coleta.json': b'{}', 'c1/MANIFEST': b'm1', 'c3/MANIFEST': b'm3'}
+BULK = b'bulk-bytes'
+FILES = {'bulk/cvelist-bulk': BULK, 'release/files/tarball-amd64': b'a', 'release/files/tarball-arm64': b'b', 'd46/coleta.json': b'{}', 'c1/MANIFEST': b'm1', 'c3/MANIFEST': b'm3'}
 
 
 def run_facts(**over):
@@ -160,6 +161,27 @@ class UnpackTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in tree.items() if k != cap.MANIFEST}, FILES)
         self.assertEqual(manifest['files'], {p: sha(d) for p, d in FILES.items()})
         self.assertEqual(sizes['d46/coleta.json'], 2)
+
+    def test_the_single_bulk_is_bound_to_the_declared_digest_and_to_the_three_shared_places(self):
+        self.refused('CAPTURE_BULK_DIGEST', build_zip(FILES, manifest={'cvelist': {'tag': 'x', 'sha256': '3' * 64, 'commit': '2' * 40}}))
+        self.refused('CAPTURE_MANIFEST_SHARED', build_zip(FILES, manifest={'shared': {k: v for k, v in cap.SHARED.items() if k != 'c3/files/cvelist-bulk'}}))
+        self.refused('CAPTURE_MANIFEST_SHARED', build_zip(FILES, manifest={'shared': {**cap.SHARED, 'c3/files/cvelist-bulk': 'c1/x'}}))
+        self.refused('CAPTURE_MANIFEST_SHARED', build_zip(FILES, manifest={'shared': {**cap.SHARED, 'release/files/x': cap.BULK}}))
+        no_bulk = {k: v for k, v in FILES.items() if k != cap.BULK}
+        self.refused('CAPTURE_MANIFEST_FILES', build_zip(no_bulk))
+        listed = dict(FILES, **{'c1/files/cvelist-bulk': BULK})  # a shared path must NOT be in the artifact
+        self.refused('CAPTURE_MANIFEST_FILES', build_zip(listed, manifest={'files': {p: sha(d) for p, d in FILES.items()}}))
+        with tempfile.TemporaryDirectory() as name:
+            archive = Path(name) / 'c.zip'
+            archive.write_bytes(build_zip(FILES))
+            dest = Path(name) / 'out'
+            manifest = cap.check_manifest(dest, cap.unpack(archive, dest), unit=UNIT, version=VERSION, trusted_sha=TRUSTED)
+            cap.link_shared(dest, manifest)
+            for target in cap.SHARED:
+                self.assertEqual((dest / target).read_bytes(), BULK)
+            with self.assertRaises(Hold) as caught:
+                cap.link_shared(dest, manifest)
+            self.assertEqual(caught.exception.code, 'CAPTURE_SHARED_PRESENT')
 
     def test_unsafe_names_links_repeats_and_layout_are_refused(self):
         for name in ('/etc/x', '../x', 'release/../../x', 'release//x', 'release\\x', 'release/ x', 'release/.', ''):

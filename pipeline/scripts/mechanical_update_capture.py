@@ -8,9 +8,11 @@ from the dispatch, authenticates them and derives everything else offline from t
   the producer; the run has exactly one artifact with the name the run and the attempt give and the digest the caller named; it did not expire.
 - ``fetch``: the zip is streamed to a file under a size ceiling; its SHA-256 must be the digest the API gave and the caller named.
 - ``unpack``: a safe extraction (no link, no absolute or ``..`` name, no repeated name, only regular files, size ceilings) of exactly the layout
-  ``release/``, ``d46/``, ``c1/``, ``c3/`` and ``MANIFEST.json``.
+  ``release/``, ``d46/``, ``c1/``, ``c3/``, ``bulk/``, ``proposta/`` and ``MANIFEST.json``.
 - ``check_manifest``: the manifest is the closed ``coverage-capture-v1`` document, of this unit, version and trusted commit, and its ``files`` are
-  exactly the files extracted, each with its SHA-256.
+  exactly the files extracted, each with its SHA-256; the cvelistV5 bulk is ONE file (``bulk/cvelist-bulk``) whose SHA-256 is the ``cvelist`` one, and
+  ``shared`` names exactly the three places (c1, c3, d46) where the tools read it.
+- ``link_shared``: puts the bulk at those three places (hard link, else copy) before any tool runs.
 
 Every refusal is a ``Hold`` with a code. Nothing here selects an approval: an authentic capture is only the input the recomputation reads.
 """
@@ -18,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import zipfile
@@ -27,13 +30,15 @@ from mechanical_update_eligibility import Hold
 
 WORKFLOW_PATH = '.github/workflows/coverage-capture.yml'
 SCHEMA = 'coverage-capture-v1'
-TOP = ('release', 'd46', 'c1', 'c3')
+TOP = ('release', 'd46', 'c1', 'c3', 'bulk', 'proposta')
+BULK = 'bulk/cvelist-bulk'
+SHARED = {f'{tool}/files/cvelist-bulk': BULK for tool in ('c1', 'c3', 'd46')}
 MANIFEST = 'MANIFEST.json'
 ARTIFACT = re.compile(r'coverage-capture-r([1-9][0-9]*)-a([1-9][0-9]*)')
 DIGEST = re.compile(r'sha256:([0-9a-f]{64})')
 HEX64, HEX40 = re.compile('[0-9a-f]{64}'), re.compile('[0-9a-f]{40}')
 NAME = re.compile(r'[A-Za-z0-9._@+=-]+')
-MAX_ZIP_BYTES = 3 * 1024 ** 3  # the producer's artifact is about 1.4 GiB (two copies of the cvelistV5 bulk)
+MAX_ZIP_BYTES = 3 * 1024 ** 3  # the producer's artifact holds ONE copy of the cvelistV5 bulk (about 650 MiB)
 MAX_FILES = 200_000
 MAX_UNPACKED_BYTES = 6 * 1024 ** 3
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
@@ -192,7 +197,7 @@ def check_manifest(root, sizes, *, unit, version, trusted_sha):
         manifest = json.loads(path.read_bytes(), object_pairs_hook=_unique)
     except (ValueError, UnicodeDecodeError) as exc:
         raise Hold('CAPTURE_MANIFEST_INVALID', 'não é um JSON de chaves únicas') from exc
-    if not isinstance(manifest, dict) or set(manifest) != {'schema', 'unit', 'version', 'trusted_sha', 'cvelist', 'files'}:
+    if not isinstance(manifest, dict) or set(manifest) != {'schema', 'unit', 'version', 'trusted_sha', 'cvelist', 'files', 'shared'}:
         raise Hold('CAPTURE_MANIFEST_INVALID', 'chaves fora do contrato')
     if manifest['schema'] != SCHEMA:
         raise Hold('CAPTURE_MANIFEST_INVALID', 'esquema')
@@ -205,13 +210,34 @@ def check_manifest(root, sizes, *, unit, version, trusted_sha):
     files = manifest['files']
     if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) and HEX64.fullmatch(v) for k, v in files.items()):
         raise Hold('CAPTURE_MANIFEST_INVALID', 'files')
+    if manifest['shared'] != SHARED:
+        raise Hold('CAPTURE_MANIFEST_SHARED', 'shared não é exatamente c1, c3 e d46 apontando para o bulk')
     extracted = set(sizes) - {MANIFEST}
-    if set(files) != extracted:
+    if set(files) != extracted or BULK not in files:
         raise Hold('CAPTURE_MANIFEST_FILES', 'os arquivos do manifesto não são os extraídos')
+    if files[BULK] != cvelist['sha256']:
+        raise Hold('CAPTURE_BULK_DIGEST', 'o bulk não tem o SHA-256 declarado em cvelist')
     for rel in sorted(files):
         if _file_sha256(root / rel) != files[rel]:
             raise Hold('CAPTURE_FILE_DIGEST', rel)
     return manifest
+
+
+def link_shared(root, manifest):
+    """Place the single bulk at every path of ``shared`` (hard link, else copy); the tools then read it where they always did and check its bytes."""
+    root = Path(root)
+    source = root / BULK
+    for target in sorted(manifest['shared']):
+        path = root / target
+        if path.exists() or path.is_symlink():
+            raise Hold('CAPTURE_SHARED_PRESENT', target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source, path)
+        except OSError:
+            shutil.copyfile(source, path)
+        if _file_sha256(path) != manifest['cvelist']['sha256']:
+            raise Hold('CAPTURE_BULK_DIGEST', target)
 
 
 def _unique(pairs):
