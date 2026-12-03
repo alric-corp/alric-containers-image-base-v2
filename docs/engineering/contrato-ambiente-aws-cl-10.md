@@ -1255,7 +1255,7 @@ V2_REPOS=(image-base-dotnet10 image-base-dotnet10-dev image-base-go1-25 image-ba
           image-base-python3-15 image-base-python3-15-dev distroless-v2-conformance)
 ABSENT_REPO=distroless-v2-conformance-absent
 V2_ROLES=(factory-distroless-pipeline-role)
-V1_ROLES=(alric-image-base-factory-dev factory-distroless-pipeline-role-v1
+V1_ROLES=(ROLE-LEGADA-V1 factory-distroless-pipeline-role-v1
           alric-github-repo-1360616627-infra-plan alric-github-repo-1360616627-infra-apply
           alric-github-repo-1360616627 github-actions-pipeline)
 V1_BUCKETS_USE1=(712107929769-image-base-releases-dev distroless-sbom-analytics
