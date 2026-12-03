@@ -24,6 +24,7 @@ not acceptance, and the closure of a new version is its own.
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -39,6 +40,7 @@ UNIT = re.compile(r'nodejs[0-9]{2}')
 HEX64 = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 ARCHES = ('amd64', 'arm64')
+RELEASE_FILES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
 STEPS = ('verificar_release', 'medir', 'd46', 'fechamento_c1', 'prova_c3', 'decidir', 'avaliar')
 # The tools that can evaluate a CANDIDATE release (code and keys from the protected checkout, the candidate as data through --repo, --version and --medicao,
 # the inventory from the authenticated measurement of step 2). D46 and, since #348 (c4: each architecture bound to its official tarball in the PINS,
@@ -117,36 +119,80 @@ def evidence_run(step, mode, args, *, trusted, work_env, runner, trust):
     return run(step, argv, cwd=trusted, env=work_env, runner=runner)
 
 
-def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git_dir=None, runner=subprocess.run, env=None, ready=CANDIDATE_READY, frameworks_dir=None):
-    """Run the chain; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
+def candidate_tree(trusted, git_dir, base_sha, produced, unit, version, target):
+    """The tree the tools read as DATA: the protected checkout at ``base_sha`` (``git archive``: committed files only) with the assembled ``v<version>/`` of the
+    unit. It is the very tree the producer's job used (its own HEAD, the same commit), never the pull request's, so the derivation is the producer's byte for byte."""
+    import tarfile
+    import tempfile
+    target = Path(target)
+    target.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        archive = Path(scratch) / 'tree.tar'
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        try:
+            done = subprocess.run(['git', '--git-dir', str(git_dir or Path(trusted) / '.git'), 'archive', '--format=tar', '-o', str(archive), base_sha],
+                                  capture_output=True, timeout=600, check=False, env=env)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Hold('CANDIDATE_TREE_NOT_BUILT', type(exc).__name__) from exc
+        if done.returncode != 0:
+            raise Hold('CANDIDATE_TREE_NOT_BUILT', 'git archive do checkout protegido falhou')
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter='data')
+    release = target / 'pipeline' / 'release' / unit / f'v{version}'
+    release.mkdir(parents=True, exist_ok=True)
+    for name in RELEASE_FILES:
+        (release / name).write_bytes(read_plain(Path(produced) / f'v{version}' / name))
+    return target
 
-    ``trusted_dir`` holds the code and the keys (protected checkout at ``base_sha``); ``repo_dir`` is the candidate tree pinned to the PR head, which
-    is DATA: nothing in it runs. The release of the signed upstream is acquired by this very job (``adquirir``) and assembled (``montar``); the PR's
-    ``v<version>`` must be reproduced from it (``verificar``) and the tarballs the measurement reads are the ones of that capture, never the PR's.
-    ``ready`` names the tools that can evaluate a candidate (default: D46, the closure c1 and the source proof c3; all three are required). Every step runs in ``trusted_dir`` with the given clean environment."""
+
+def tree_files(root):
+    """Every regular file under ``root`` as ``{relative posix path: bytes}``; a link or anything else is a Hold."""
+    root, found = Path(root), {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or (not path.is_file() and not path.is_dir()):
+            raise Hold('FILE_NOT_PLAIN', path.relative_to(root).as_posix())
+        if path.is_file():
+            found[path.relative_to(root).as_posix()] = path.read_bytes()
+    return found
+
+
+def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, capture_dir, git_dir=None, runner=subprocess.run, env=None, ready=CANDIDATE_READY,
+                frameworks_dir=None, make_candidate=candidate_tree):
+    """Run the chain OFFLINE on the authenticated capture; return the recomputed files (``{path: bytes}``) and the facts of every step, or raise a ``Hold``.
+
+    ``trusted_dir`` holds the code and the keys (protected checkout at ``base_sha``); ``repo_dir`` is the pull request tree pinned to its head, which is DATA:
+    nothing in it runs. ``capture_dir`` is the single capture the protected producer published (``coverage_capture.py``), already authenticated, unpacked and
+    linked (``mechanical_update_capture.load``): the sources are NEVER captured again, so no step reads the network, and every cut is derived from the very bytes
+    the producer cut. The release of the signed upstream is assembled from ``release/`` (``montar``) and the PR's ``v<version>`` must be reproduced from it
+    (``verificar``); the tarballs the measurement reads are the ones of that capture. The candidate the tools read is the protected tree with the assembled
+    release (``make_candidate``), the producer's own. At the end the recomputed files must be, byte for byte, the producer's ``proposta/``.
+    ``ready`` names the tools that can evaluate a candidate (default: D46, the closure c1 and the source proof c3; all three are required). Every step runs in
+    ``trusted_dir`` with the given clean environment."""
     if not isinstance(version, str) or not VERSION.fullmatch(version) or not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
         raise Hold('RECALC_INPUT_INVALID', 'versão ou commit de confiança fora do contrato')
     missing = [tool for tool in NEEDS_CANDIDATE if tool not in ready]
-    if missing:  # before any step that uses the network: the chain cannot end in PASS
+    if missing:  # before any step: the chain cannot end in PASS
         raise Hold('TOOL_NOT_FOR_CANDIDATE', f"{', '.join(missing)} avalia só a release da árvore em que roda, não uma candidata")
-    trusted, work = Path(trusted_dir), Path(work_dir)
+    trusted, work, taken = Path(trusted_dir), Path(work_dir), Path(capture_dir)
     repo_dir = Path(repo_dir)
     official_route(unit, frameworks_dir if frameworks_dir is not None else trusted / 'pipeline' / 'frameworks')  # the first check, before any step
+    for part in ('release', 'd46', 'c1', 'c3', 'proposta'):
+        if taken.is_symlink() or (taken / part).is_symlink() or not (taken / part).is_dir():
+            raise Hold('CAPTURE_NOT_UNPACKED', part)
     env = {} if env is None else env
     scripts = trusted / 'pipeline' / 'scripts'
     py = [sys.executable, '-B']
     trust = ['--unit', unit, '--trust-commit', base_sha, '--trust-git-dir', str(git_dir or trusted / '.git')]
     facts = {'route': 'official'}
-    for name in ('capture', 'produced', 'measure', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
+    for name in ('produced', 'measure', 'candidate', 'closure', 'proof', 'sources_c1', 'sources_c3', 'gate', 'd46'):
         if (work / name).exists():
             raise Hold('WORKDIR_NOT_EMPTY', name)
     work.mkdir(parents=True, exist_ok=True)
 
-    # 0. the signed upstream, acquired and assembled by this job: the bytes below are recomputed from it, not read from the PR
-    capture, produced = work / 'capture', work / 'produced'
-    for step, mode, args in (('adquirir', 'adquirir', [capture, '--version', version]), ('montar', 'montar', [capture, produced])):
-        proc = evidence_run(step, mode, args, trusted=trusted, work_env=env, runner=runner, trust=trust)
-        result_line(step, proc, want='RESULT PASS')
+    # 0. the signed upstream of the capture, assembled offline by this job: the bytes below are recomputed from it, not read from the PR
+    capture, produced = taken / 'release', work / 'produced'
+    proc = evidence_run('montar', 'montar', [capture, produced], trusted=trusted, work_env=env, runner=runner, trust=trust)
+    result_line('montar', proc, want='RESULT PASS')
     tarballs = {arch: capture / 'files' / f'tarball-{arch}' for arch in ARCHES}
     for path in tarballs.values():
         read_plain(path)  # a regular file of the capture, or a Hold
@@ -170,15 +216,23 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
     result_line('medir', proc, want='RESULT PASS measured')
     facts['medir'] = 'measured'
 
-    # 3. (inventario is informational: INHERITABLE is never acceptance, so it is not a step that passes or refuses)
+    # 3. the candidate the tools read, as data (inventario is informational: INHERITABLE is never acceptance, so it is not a step)
+    candidate_dir = make_candidate(trusted, git_dir, base_sha, produced, unit, version, work / 'candidate')
+    candidate = ['--repo', candidate_dir, '--version', version, '--medicao', measurement / 'medicao.json']
 
-    # 4. D46 of the same version, with the originals captured by this very job; a regression is a HOLD
-    originals = work / 'd46'
-    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'capturar', repo_dir, originals, '--unit', unit, '--version', version],
-               cwd=trusted, env=env, runner=runner)
+    # 4. D46 of the same version, cut and verified from the originals of the capture; a regression is a HOLD
+    originals = taken / 'd46'
+    coverage = f'pipeline/release/{unit}/coverage/'
+    cut, evidence = work / 'd46', work / 'd46' / 'non-regression.json'
+    (work / 'd46').mkdir()
+    cut_dir = work / 'd46' / 'sources'
+    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'recortar', originals, candidate_dir, cut_dir, '--unit', unit], cwd=trusted, env=env, runner=runner)
     result_line('d46', proc, want='RESULT PASS')
-    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'verificar', repo_dir / f'pipeline/release/{unit}/coverage/d46-sources', repo_dir,
-                           repo_dir / f'pipeline/release/{unit}/coverage/non-regression.json', '--unit', unit, '--originais', originals, '--json'],
+    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'recalcular', cut_dir, candidate_dir, '--unit', unit], cwd=trusted, env=env, runner=runner)
+    if proc.returncode != 0 or not proc.stdout:
+        raise Hold('D46_NOT_PASSED', f'recalcular: saída {proc.returncode}')
+    evidence.write_bytes(proc.stdout)
+    proc = run('d46', py + [scripts / 'd46_non_regression.py', 'verificar', cut_dir, candidate_dir, evidence, '--unit', unit, '--originais', originals, '--json'],
                cwd=trusted, env=env, runner=runner)
     try:
         d46 = json.loads(whole_line(proc.stdout))
@@ -189,15 +243,13 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
         raise Hold('D46_NOT_PASSED', f"{d46.get('code') if isinstance(d46, dict) else 'unreadable'}, regressões e diferenças têm de ser vazias")
     facts['d46'] = 'reproduced'
 
-    # 5. the closure (c1) and 6. the source proof (c3): each captured by this job, cut offline and verified
+    # 5. the closure (c1) and 6. the source proof (c3): each cut offline from the capture and verified against it (never captured here)
     outputs = {}
-    # both name the candidate with the same three arguments (contract of #348): the tree of the PR as data, its version, the measurement of step 2
-    candidate = ['--repo', repo_dir, '--version', version, '--medicao', measurement / 'medicao.json']
     for step, tool, folder in (('fechamento_c1', 'd41_closure.py', 'closure'), ('prova_c3', 'd41_source_proof.py', 'proof')):
-        taken, sources = work / folder / 'capture', work / folder / 'sources'
+        source_capture, sources = taken / ('c1' if folder == 'closure' else 'c3'), work / folder / 'sources'
         (work / folder).mkdir()
-        for mode, args, want in (('capturar', [taken, '--units', unit, *candidate], 'RESULT PASS'), ('recortar', [taken, sources, *candidate], 'RESULT PASS'),
-                                 ('verificar', [sources, taken, *candidate], 'RESULT PASS reproduced')):
+        for mode, args, want in (('recortar', [source_capture, sources, *candidate], 'RESULT PASS'),
+                                 ('verificar', [sources, source_capture, *candidate], 'RESULT PASS reproduced')):
             proc = run(step, py + [scripts / tool, mode] + args, cwd=trusted, env=env, runner=runner)
             result_line(step, proc, want=want)
         outputs[step] = sources
@@ -238,12 +290,27 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, git
         raise Hold('PROPOSAL_NOT_NONE_APPROVAL', 'a proposta não traz approval none')
     facts['avaliar'] = 'PASS'
 
-    files = {f'pipeline/release/{unit}/coverage/assessment.json': read_plain(gate / 'assessment.proposto.json')}
+    files = {f'{coverage}assessment.json': read_plain(gate / 'assessment.proposto.json'), f'{coverage}non-regression.json': evidence.read_bytes()}
+    cut_files = tree_files(cut_dir)
+    if not cut_files:
+        raise Hold('D46_NOT_PASSED', 'o recorte da D46 está vazio')
+    files.update({f'{coverage}d46-sources/{rel}': raw for rel, raw in cut_files.items()})
+    files.update({f'pipeline/release/{unit}/v{version}/{name}': read_plain(produced / f'v{version}' / name) for name in RELEASE_FILES})
     closures = sorted((gate / 'd41-closure').glob('*.json'))
     if not closures or len(closures) > MAX_CLOSURES:
         raise Hold('CLOSURES_OUT_OF_BOUNDS', f'{len(closures)} fechamentos (1 a {MAX_CLOSURES})')
     for path in closures:
-        files[f'pipeline/release/{unit}/coverage/d41-closure/{path.name}'] = read_plain(path)
+        files[f'{coverage}d41-closure/{path.name}'] = read_plain(path)
+    if len(files) > MAX_FILES:
+        raise Hold('FILES_INVALID', f'{len(files)} arquivos recalculados (máximo {MAX_FILES})')
+    # the producer's own proposal, published with the capture, is the same bytes (the same code on the same bytes): anything else is a HOLD, never a
+    # "semantic equivalence"; a difference of one byte means the capture is not the one these files were derived from
+    published = tree_files(taken / 'proposta')
+    if set(published) != set(files):
+        raise Hold('PROPOSAL_NOT_THE_PRODUCERS', f'arquivos diferentes: {sorted(set(published) ^ set(files))[:3]}')
+    for path in sorted(files):
+        if published[path] != files[path]:
+            raise Hold('PROPOSAL_NOT_THE_PRODUCERS', path)
     return files, {**facts, 'composed_closure_sha256': sha256(composed), 'approved_assessment_sha256': proposal_doc.get('approved_assessment_sha256'),
                    'carried_closures': proposal_doc.get('carried_closures'), 'closure_sha256': (proposal_doc.get('closure') or {}).get('sha256')}
 
@@ -352,6 +419,9 @@ def check(unit, cf):
             raise Hold('CARRIED_CLOSURE_NOT_APPROVED', digest[:12])
     if cf['closure_source_proof_sha256'] is None or cf['closure_source_proof_sha256'] != cf['source_proof_sha256']:
         raise Hold('SOURCE_PROOF_NOT_THE_RECOMPUTED', 'o fechamento nomeia outra prova de fonte')
+    for path in sorted(held):  # the PR holds nothing the chain did not recompute: every one of its files is the producer's derivation
+        if path not in rec:
+            raise Hold('PR_FILE_NOT_RECOMPUTED', path)
     return sorted(paths)
 
 

@@ -35,7 +35,9 @@ import tempfile
 from pathlib import Path
 
 import mechanical_update_contract as contract_mod
+import mechanical_update_capture as cap
 import mechanical_update_coverage as cov
+import mechanical_update_eligibility as elig
 from mechanical_update_eligibility import Hold, apko_paths, decide, load_policy, pins, release_paths, route_active, sha256
 from mechanical_update_merge import GitHubApi, decision_sha256
 
@@ -59,6 +61,18 @@ class ReadApi(GitHubApi):
                 'head_ref': data['head']['ref'],
                 'author_id': (data.get('user') or {}).get('id'), 'changed_files': data['changed_files'],
                 'commits': data['commits']}
+
+    def workflow_run(self, run_id, attempt):
+        """The run of the producer of the capture, in the attempt the caller named (read only)."""
+        return self._call(f'actions/runs/{self._number(run_id)}/attempts/{self._number(attempt)}')
+
+    def run_artifacts(self, run_id):
+        """The artifacts of that run (one page: the producer publishes one, so more than a page is no capture)."""
+        data = self._call(f'actions/runs/{self._number(run_id)}/artifacts?per_page={PAGE}')
+        artifacts = data.get('artifacts') if isinstance(data, dict) else None
+        if not isinstance(artifacts, list) or data.get('total_count') != len(artifacts):
+            raise Hold('CAPTURE_ARTIFACT_NOT_FOUND', 'a lista de artifacts do run não cabe em uma página')
+        return artifacts
 
     def pr_files(self, number):
         files, expected = [], None
@@ -194,9 +208,28 @@ def run_recalculation(**kwargs):
     return cov.recalculate(env=env, **kwargs)
 
 
+def capture_loader_for(api, repository, token, run_id, attempt, digest, runner=subprocess.run):
+    """The loader of the single capture the dispatch named: authenticated against the run, the attempt, the protected commit and the digest, unpacked and
+    linked (``mechanical_update_capture.load``). Any input that is absent or malformed is a Hold when it is called, never a guess."""
+    def load(*, unit, version, trusted_sha, work_dir):
+        if not (isinstance(run_id, str) and run_id.isdigit() and isinstance(attempt, str) and attempt.isdigit() and isinstance(digest, str) and digest):
+            raise Hold('CAPTURE_INPUT_MISSING', 'a classe pede o run, a tentativa e o digest da captura única no despacho')
+        root, _ = cap.load(api, repository=repository, token=token, run_id=int(run_id), attempt=int(attempt), digest=digest, unit=unit, version=version,
+                           trusted_sha=trusted_sha, work_dir=work_dir, runner=runner)
+        return root
+    return load
+
+
 def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, version, start, work_dir, recalculation=run_recalculation,
-                     head_reader=candidate_head, file_reader=candidate_file):
-    """The ``facts`` of the class coverage_evidence: the PR's files from the git objects of the head, the recomputed ones from the chain."""
+                     head_reader=candidate_head, file_reader=candidate_file, capture_loader=None):
+    """The ``facts`` of the class coverage_evidence: the PR's files from the git objects of the head, the recomputed ones from the chain.
+
+    The chain runs OFFLINE on the single capture ``capture_loader`` authenticates (the run, the attempt, the protected base and the digest the dispatch named):
+    the class is checked first, so a class that is off never downloads a gigabyte."""
+    if not elig.COVERAGE_CLASS_ENABLED:
+        raise Hold('CLASS_NOT_ENABLED', 'a classe coverage_evidence está desligada no código: só o ato 7 registrado do Owner a liga')
+    if capture_loader is None:
+        raise Hold('CAPTURE_INPUT_MISSING', 'sem a captura única autenticada a classe não é recalculada')
     if head_reader(candidate_dir) != start['head_sha']:
         raise Hold('CANDIDATE_NOT_THE_HEAD', 'a árvore verificada não é o head lido pela API')
     if unit not in policy['contract']['units']:
@@ -221,8 +254,9 @@ def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, vers
             raise Hold('CANDIDATE_TREE_DIFFERS', f'{path}: o arquivo da pasta candidate não é o do head')
         held[path] = data
     old = approved_version(trusted_dir, unit)
+    capture_dir = capture_loader(unit=unit, version=version, trusted_sha=start['base_sha'], work_dir=Path(work_dir))
     recomputed, chain = recalculation(unit=unit, version=version, trusted_dir=Path(trusted_dir), repo_dir=Path(candidate_dir), work_dir=Path(work_dir),
-                                      base_sha=start['base_sha'])
+                                      base_sha=start['base_sha'], capture_dir=capture_dir)
     detail = cov.coverage_facts(unit=unit, version=version, old_version=old, changed=files, pr_files=held, recomputed=recomputed, facts=chain,
                                 approved_closures_dir=Path(trusted_dir) / 'pipeline' / 'release' / unit / 'coverage' / 'd41-closure')
     commit_details = api.pr_commits(number, start['commits'])
@@ -237,13 +271,14 @@ def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, vers
 
 
 def collect(api, number, policy, trusted_dir, candidate_dir, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file,
-            recalculation=run_recalculation, work_dir=None):
+            recalculation=run_recalculation, work_dir=None, capture_loader=None):
     """The ``facts`` for ``decide``: the PR as the API shows it, the files from git objects, the contract from the generator."""
     start = api.pull_details(number)
     target = coverage_target(start['head_ref'])
     if target:  # the branch of the coverage_evidence opener: its own facts (the recipe update below is untouched)
         return collect_coverage(api, number, policy, trusted_dir, candidate_dir, target[0], target[1], start,
-                                work_dir if work_dir is not None else tempfile.mkdtemp(prefix='coverage-'), recalculation, head_reader, file_reader)
+                                work_dir if work_dir is not None else tempfile.mkdtemp(prefix='coverage-'), recalculation, head_reader, file_reader,
+                                capture_loader)
     if head_reader(candidate_dir) != start['head_sha']:
         raise Hold('CANDIDATE_NOT_THE_HEAD', 'a árvore verificada pelo gerador não é o head lido pela API')
     develop = api.develop_sha()
@@ -327,7 +362,7 @@ def with_expected(decision, expected):
 
 
 def verify(api, number, policy_raw, trusted_dir, candidate_dir, expected_head_sha, generator=run_generator, head_reader=candidate_head,
-           file_reader=candidate_file, recalculation=run_recalculation, work_dir=None):
+           file_reader=candidate_file, recalculation=run_recalculation, work_dir=None, capture_loader=None):
     """The decision for one PR; never raises. A failure while collecting facts is a HOLD with its code.
 
     ``expected_head_sha`` is the head the caller decided on (40 hex, required): a PR whose head is another is never ELIGIBLE."""
@@ -336,7 +371,7 @@ def verify(api, number, policy_raw, trusted_dir, candidate_dir, expected_head_sh
                 'reasons': [{'code': 'EXPECTED_HEAD_INVALID', 'detail': 'the expected head is not a full commit sha'}]}
     try:
         policy = load_policy(policy_raw)
-        facts = collect(api, number, policy, trusted_dir, candidate_dir, generator, head_reader, file_reader, recalculation, work_dir)
+        facts = collect(api, number, policy, trusted_dir, candidate_dir, generator, head_reader, file_reader, recalculation, work_dir, capture_loader)
         return with_expected(decide(policy_raw, json.dumps(facts, sort_keys=True).encode('utf-8')), expected_head_sha)
     except Hold as hold:
         return with_expected({'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)}, expected_head_sha)
@@ -346,7 +381,7 @@ def verify(api, number, policy_raw, trusted_dir, candidate_dir, expected_head_sh
 
 
 def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file,
-         recalculation=run_recalculation):
+         recalculation=run_recalculation, loader_factory=capture_loader_for):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser()
     parser.add_argument('--repository', required=True)
@@ -360,13 +395,17 @@ def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generato
     parser.add_argument('--workflow-ref', required=True)
     parser.add_argument('--trusted-sha', required=True)
     parser.add_argument('--expected-head-sha', default='')
+    parser.add_argument('--capture-run', default='', help='run id of the producer of the single capture (the class coverage_evidence only)')
+    parser.add_argument('--capture-attempt', default='', help='attempt of that run')
+    parser.add_argument('--capture-digest', default='', help='sha256:<hex> digest of the artifact of the capture')
     parser.add_argument('--work-dir', type=Path, default=None, help='empty folder for the chain of the class coverage_evidence (default: a new temporary one)')
     args = parser.parse_args(argv)
     policy_raw = args.policy.read_bytes()
     try:
         api = api_factory(args.repository, environ.get('GH_TOKEN'))
+        loader = loader_factory(api, args.repository, environ.get('GH_TOKEN'), args.capture_run, args.capture_attempt, args.capture_digest)
         decision = verify(api, args.pr, policy_raw, args.trusted_dir, args.candidate_dir, args.expected_head_sha, generator, head_reader, file_reader,
-                          recalculation, args.work_dir)
+                          recalculation, args.work_dir, loader)
     except Hold as hold:
         decision = with_expected({'decision': 'HOLD', 'reasons': [{'code': hold.code, 'detail': hold.detail}], 'policy_sha256': sha256(policy_raw)},
                                  args.expected_head_sha if EXPECTED.fullmatch(args.expected_head_sha) else None)

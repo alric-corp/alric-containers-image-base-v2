@@ -5,7 +5,7 @@ The contract is closed and offline. It holds the lines that the security of the 
 - the only trigger is workflow_dispatch: no pull_request, pull_request_target, push, schedule, workflow_run or
   workflow_call, so no content of a pull request starts a run;
 - no job has id-token, and nothing here names a role or AWS: the workflow never touches the cloud;
-- verify has only contents, pull-requests and checks in read, and **no secret** in the whole job, nor
+- verify has only contents, pull-requests, checks and actions in read, and **no secret** in the whole job, nor
   ``secrets: inherit``; the pull request tree is checked out only as data, in the folder ``candidate``, and no
   step runs, imports or installs anything from it; the code that runs is under ``trusted``;
 - every checkout sets persist-credentials: false and no job runs a local action (``uses: ./``);
@@ -54,18 +54,21 @@ def problems(text):
     if not isinstance(on, dict) or list(on) != ['workflow_dispatch']:
         out.append('the only trigger must be workflow_dispatch')
     inputs = (on or {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'pr', 'expected_head_sha'}:
-        out.append('the only inputs must be pr and expected_head_sha')
-    elif not all(isinstance(inputs[k], dict) and inputs[k].get('required') is True and inputs[k].get('type') == 'string' for k in inputs):
+    captured = {'capture_run', 'capture_attempt', 'capture_digest'}
+    if set(inputs) != {'pr', 'expected_head_sha'} | captured:
+        out.append('the only inputs must be pr, expected_head_sha and the three of the capture')
+    elif not all(isinstance(inputs[k], dict) and inputs[k].get('required') is True and inputs[k].get('type') == 'string' for k in ('pr', 'expected_head_sha')):
         out.append('pr and expected_head_sha must both be required strings')
+    elif not all(inputs[k].get('required') is False and inputs[k].get('type') == 'string' and inputs[k].get('default') == '' for k in captured):
+        out.append('the inputs of the capture must be optional strings with an empty default')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('the top-level permissions must be contents: read')
     if list(doc.get('jobs', {})) != ['verify', 'merge', 'record']:
         out.append('the jobs must be verify, merge and record')
         return out
     verify, merge, record = doc['jobs']['verify'], doc['jobs']['merge'], doc['jobs']['record']
-    if verify.get('permissions') != {'contents': 'read', 'pull-requests': 'read', 'checks': 'read'}:
-        out.append('verify must have contents, pull-requests and checks in read, and nothing else')
+    if verify.get('permissions') != {'contents': 'read', 'pull-requests': 'read', 'checks': 'read', 'actions': 'read'}:
+        out.append('verify must have contents, pull-requests, checks and actions in read, and nothing else')
     if merge.get('permissions') != {'contents': 'read'}:
         out.append('merge must have contents in read, and nothing else')
     if merge.get('needs') != 'verify':
@@ -448,6 +451,19 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertTrue(set(step) <= {'name', 'run'})  # no env, no secret, no action
         self.assertIn('for tool in gpg gpgv', step['run'])
         self.assertIn('exit 2', step['run'])
+
+    def test_the_capture_reaches_the_verify_step_only_through_the_environment_and_never_the_merge_job(self):
+        workflow = load(TEXT)
+        step = next(s for s in workflow['jobs']['verify']['steps'] if s.get('name') == 'Verify the pull request')
+        for name in ('CAPTURE_RUN', 'CAPTURE_ATTEMPT', 'CAPTURE_DIGEST'):
+            self.assertIn('${{ inputs.' + name.lower() + ' }}', step['env'][name])
+        for flag, name in (('--capture-run', 'CAPTURE_RUN'), ('--capture-attempt', 'CAPTURE_ATTEMPT'), ('--capture-digest', 'CAPTURE_DIGEST')):
+            self.assertIn(f'{flag} "${name}"', step['run'])
+        self.assertNotIn('inputs.capture', step['run'])  # no expression inside the shell
+        self.assertEqual(workflow['jobs']['verify']['permissions']['actions'], 'read')  # read only: the artifact of the capture
+        self.assertNotIn('inputs.capture', _job_text(TEXT, 'merge', 'record'))  # the writing job never sees the capture
+        self.refused(self.mutated('actions: read  # the run', 'actions: write  # the run'), 'verify must have')
+        self.refused(self.mutated('        default: \'\'\n        type: string\n      capture_attempt', '        default: x\n        type: string\n      capture_attempt'), 'optional strings')
 
 
 if __name__ == '__main__':

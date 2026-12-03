@@ -4,6 +4,7 @@ Only fixtures and an injected runner: no network, no candidate fabricated, no ac
 checks the command line this module builds (a usage error is exit 2; the tools answer a missing input with a RESULT line instead)."""
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,9 @@ COMPOSED = json.dumps({'schema': 'd41-closure-proposal', 'source_proof': {'sha25
 CARRIED_RAW = b'{"approved":"closure"}\n'
 CARRIED = sha(CARRIED_RAW)
 ASSESSMENT = b'{"subjects": []}\n'
+EVIDENCE = b'{"evidence": "non-regression"}\n'
+RELEASE_BYTES = {'PINS': b'pins', 'SHASUMS256.txt': b'sums\n', 'SHASUMS256.txt.sig': b'sig\n'}
+CUT_BYTES = {'MANIFEST.json': b'{"cut": 1}\n', 'cna/CVE-2026-1.json': b'{"cve": 1}\n'}
 
 
 class Fake:
@@ -50,26 +54,27 @@ class Fake:
         if key in self.override:
             return self.override[key](argv)
         out = lambda text, code=0: subprocess.CompletedProcess(argv, code, (text if isinstance(text, bytes) else text.encode()) + b'', b'')  # noqa: E731
-        if key == 'release_evidence.py:adquirir':
-            capture = Path(argv[4])
-            (capture / 'files').mkdir(parents=True)
-            for arch in cov.ARCHES:
-                (capture / 'files' / f'tarball-{arch}').write_bytes(b'tar-' + arch.encode())
-            return out('RESULT PASS captured into ' + str(capture))
         if key == 'release_evidence.py:montar':
             produced = Path(argv[5])
             (produced / f'v{VERSION}').mkdir(parents=True)
-            (produced / f'v{VERSION}' / 'PINS').write_text('pins')
+            for name, raw in RELEASE_BYTES.items():
+                (produced / f'v{VERSION}' / name).write_bytes(raw)
             return out('RESULT PASS pins_sha256=x producao_sha256=y')
         if tool == 'release_evidence.py':
             return out(json.dumps({'result': 'PASS', 'code': 'reproduced'}))
         if key == 'node_gate.py:medir':
             return out('RESULT PASS measured amd64=aaaaaaaaaaaa arm64=bbbbbbbbbbbb inventory=3 empty=-')
-        if key == 'd46_non_regression.py:capturar':
-            return out('RESULT PASS captured')
+        if key == 'd46_non_regression.py:recortar':
+            cut = Path(argv[6])
+            (cut / 'cna').mkdir(parents=True)
+            (cut / 'MANIFEST.json').write_bytes(CUT_BYTES['MANIFEST.json'])
+            (cut / 'cna' / 'CVE-2026-1.json').write_bytes(CUT_BYTES['cna/CVE-2026-1.json'])
+            return out('RESULT PASS cut')
+        if key == 'd46_non_regression.py:recalcular':
+            return out(EVIDENCE)
         if key == 'd46_non_regression.py:verificar':
             return out(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': [], 'regressions': []}))
-        if tool in ('d41_closure.py', 'd41_source_proof.py') and mode in ('capturar', 'recortar'):
+        if tool in ('d41_closure.py', 'd41_source_proof.py') and mode == 'recortar':
             return out('RESULT PASS')
         if tool in ('d41_closure.py', 'd41_source_proof.py') and mode == 'verificar':
             return out('RESULT PASS reproduced')
@@ -85,6 +90,36 @@ class Fake:
                                                                         'carried_closures': [CARRIED], 'closure': {'sha256': sha(COMPOSED)}}))
             return out('RESULT PROPOSED nodejs22=22.99.1 amd64=PASS arm64=PASS assessment=aaaaaaaaaaaa approval=none')
         raise AssertionError(key)
+
+
+def proposal():
+    """The files the producer publishes for the doubles of the tools: exactly what the chain must recompute, as the paths of the pull request."""
+    base = f'pipeline/release/{UNIT}/'
+    files = {base + 'coverage/assessment.json': ASSESSMENT, base + 'coverage/non-regression.json': EVIDENCE,
+             base + f'coverage/d41-closure/{sha(COMPOSED)}.json': COMPOSED, base + f'coverage/d41-closure/{CARRIED}.json': CARRIED_RAW}
+    files.update({base + f'coverage/d46-sources/{rel}': raw for rel, raw in CUT_BYTES.items()})
+    files.update({base + f'v{VERSION}/{name}': raw for name, raw in RELEASE_BYTES.items()})
+    return files
+
+
+def make_capture(root, *, proposed=None):
+    """A capture folder of the layout the producer publishes (the bytes of the tools are doubles): release/, d46/, c1/, c3/ and proposta/."""
+    root = Path(root)
+    (root / 'release' / 'files').mkdir(parents=True)
+    for arch in cov.ARCHES:
+        (root / 'release' / 'files' / f'tarball-{arch}').write_bytes(b'tar-' + arch.encode())
+    for part in ('d46', 'c1', 'c3'):
+        (root / part).mkdir()
+        (root / part / 'coleta.json').write_text('{}')
+    for path, raw in (proposal() if proposed is None else proposed).items():
+        (root / 'proposta' / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / 'proposta' / path).write_bytes(raw)
+    return root
+
+
+def fake_candidate(trusted, git_dir, base_sha, produced, unit, version, target):
+    target.mkdir(parents=True)
+    return target
 
 
 class Base(unittest.TestCase):
@@ -107,7 +142,8 @@ class Base(unittest.TestCase):
         self.n += 1
         runner = runner or Fake(self.root)
         args = dict(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
-                    work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
+                    work_dir=self.root / f'work{self.n}', runner=runner, env={}, ready=READY, frameworks_dir=FRAMEWORKS,
+                    capture_dir=make_capture(self.root / f'capture{self.n}'), make_candidate=fake_candidate)
         args.update(over)
         return cov.recalculate(**args), runner
 
@@ -175,12 +211,11 @@ class RouteAndPathTests(unittest.TestCase):
 class ChainTests(Base):
     def test_the_nine_steps_run_in_order_with_the_tools_of_the_protected_checkout(self):
         (files, facts), fake = self.recalc()
-        self.assertEqual(fake.calls, ['release_evidence.py:adquirir', 'release_evidence.py:montar', 'release_evidence.py:verificar', 'node_gate.py:medir', 'd46_non_regression.py:capturar',
-                                      'd46_non_regression.py:verificar', 'd41_closure.py:capturar', 'd41_closure.py:recortar', 'd41_closure.py:verificar',
-                                      'd41_source_proof.py:capturar', 'd41_source_proof.py:recortar', 'd41_source_proof.py:verificar',
-                                      'd41_closure.py:decidir', 'd41_closure.py:decidir', 'node_gate.py:avaliar'])
-        self.assertEqual(sorted(files), sorted([RELEASE + 'coverage/assessment.json', RELEASE + f'coverage/d41-closure/{sha(COMPOSED)}.json',
-                                                RELEASE + f'coverage/d41-closure/{CARRIED}.json']))
+        self.assertEqual(fake.calls, ['release_evidence.py:montar', 'release_evidence.py:verificar', 'node_gate.py:medir', 'd46_non_regression.py:recortar',
+                                      'd46_non_regression.py:recalcular', 'd46_non_regression.py:verificar', 'd41_closure.py:recortar', 'd41_closure.py:verificar',
+                                      'd41_source_proof.py:recortar', 'd41_source_proof.py:verificar', 'd41_closure.py:decidir', 'd41_closure.py:decidir',
+                                      'node_gate.py:avaliar'])  # no capture and no acquisition: nothing here reads the network
+        self.assertEqual(files, proposal())
         self.assertEqual((facts['source_proof_sha256'], facts['closure_sha256'], facts['carried_closures']), (PROOF, sha(COMPOSED), [CARRIED]))
 
     def test_the_tarballs_and_the_assembled_release_are_the_ones_of_this_jobs_capture_and_the_trust_is_the_protected_commit(self):
@@ -191,15 +226,15 @@ class ChainTests(Base):
                 seen.setdefault(f'{Path(argv[2]).name}:{argv[3]}', [str(a) for a in argv])
                 return super().__call__(argv, cwd, capture_output, timeout, check, env)
         self.recalc(Recording(self.root))
-        work = self.root / 'work1'
-        for mode in ('adquirir', 'montar', 'verificar'):
+        work, capture = self.root / 'work1', self.root / 'capture1' / 'release'
+        for mode in ('montar', 'verificar'):
             line = seen[f'release_evidence.py:{mode}']
             for flag, value in (('--unit', UNIT), ('--trust-commit', BASE), ('--trust-git-dir', str(self.trusted / '.git'))):
                 self.assertEqual(line[line.index(flag) + 1], value, (mode, flag))
-        self.assertEqual(seen['release_evidence.py:verificar'][4:6], [str(work / 'capture'), str(self.repo)])  # the PR tree is the data compared
+        self.assertEqual(seen['release_evidence.py:verificar'][4:6], [str(capture), str(self.repo)])  # the PR tree is the data compared
         for key in ('node_gate.py:medir', 'node_gate.py:avaliar'):
             for arch in cov.ARCHES:
-                self.assertIn(f'{arch}={work / "capture" / "files" / ("tarball-" + arch)}', seen[key], key)
+                self.assertIn(f'{arch}={capture / "files" / ("tarball-" + arch)}', seen[key], key)
         self.assertEqual(seen['node_gate.py:avaliar'][seen['node_gate.py:avaliar'].index('--produzido') + 1], str(work / 'produced'))
         self.assertNotIn(str(self.repo), seen['node_gate.py:medir'] + seen['node_gate.py:avaliar'])  # the PR's own files feed neither
 
@@ -216,19 +251,25 @@ class ChainTests(Base):
         for key in ('node_gate.py:medir', 'node_gate.py:avaliar'):
             self.assertFalse([a for a in seen[key] if a.startswith(str(self.repo))], key)  # no argument is a path inside the PR tree
 
-    def test_a_tarball_of_the_capture_that_is_a_link_or_missing_and_a_dirty_capture_folder_are_refused(self):
-        def link(argv):
-            capture = Path(argv[4])
-            (capture / 'files').mkdir(parents=True)
-            (capture / 'files' / 'tarball-amd64').symlink_to(self.root)
-            (capture / 'files' / 'tarball-arm64').write_bytes(b'x')
-            return subprocess.CompletedProcess(argv, 0, b'RESULT PASS captured', b'')
-        fake = Fake(self.root, override={'release_evidence.py:adquirir': link})
-        with self.assertRaises(Hold) as caught:
-            self.recalc(fake)
-        self.assertEqual(caught.exception.code, 'FILE_NOT_PLAIN')
-        self.assertNotIn('release_evidence.py:verificar', fake.calls)  # the chain ends before it measures anything
-        for name in ('capture', 'produced'):
+    def test_a_tarball_of_the_capture_that_is_a_link_or_missing_and_a_dirty_or_incomplete_capture_are_refused(self):
+        for label, damage in (('link', lambda tar: (tar.unlink(), tar.symlink_to(self.root))), ('missing', lambda tar: tar.unlink())):
+            with self.subTest(case=label):
+                capture = make_capture(self.root / f'cap-{label}')
+                damage(capture / 'release' / 'files' / 'tarball-amd64')
+                fake = Fake(self.root)
+                with self.assertRaises(Hold) as caught:
+                    self.recalc(fake, capture_dir=capture)
+                self.assertEqual(caught.exception.code, 'FILE_NOT_PLAIN')
+                self.assertNotIn('release_evidence.py:verificar', fake.calls)  # the chain ends before it measures anything
+        for part in ('release', 'd46', 'c1', 'c3', 'proposta'):  # a capture without one of the folders is not an unpacked capture
+            with self.subTest(part=part):
+                capture = make_capture(self.root / f'cap-no-{part}')
+                shutil.rmtree(capture / part)
+                fake = Fake(self.root)
+                with self.assertRaises(Hold) as caught:
+                    self.recalc(fake, capture_dir=capture)
+                self.assertEqual((caught.exception.code, fake.calls), ('CAPTURE_NOT_UNPACKED', []))
+        for name in ('produced', 'd46', 'candidate'):
             work = self.root / f'dirty-{name}'
             (work / name).mkdir(parents=True)
             with self.assertRaises(Hold) as caught:
@@ -247,7 +288,8 @@ class ChainTests(Base):
             'release unreadable': ({'release_evidence.py:verificar': bad('not json')}, 'VERIFICAR_RELEASE_NOT_PASSED'),
             'measurement failed': ({'node_gate.py:medir': bad('RESULT FAIL ValueError: x', 1)}, 'MEDIR_NOT_PASSED'),
             'measurement not a measurement': ({'node_gate.py:medir': bad('RESULT PASS something else')}, 'MEDIR_NOT_PASSED'),
-            'd46 capture failed': ({'d46_non_regression.py:capturar': bad('RESULT FAIL x', 1)}, 'D46_NOT_PASSED'),
+            'd46 cut failed': ({'d46_non_regression.py:recortar': bad('RESULT FAIL x', 1)}, 'D46_NOT_PASSED'),
+            'd46 evidence not written': ({'d46_non_regression.py:recalcular': bad('', 1)}, 'D46_NOT_PASSED'),
             'd46 regression': ({'d46_non_regression.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': [],
                                                                                       'regressions': ['CVE-2026-1']}))}, 'D46_NOT_PASSED'),
             'd46 differences': ({'d46_non_regression.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'reproduced', 'differences': ['x'],
@@ -344,7 +386,8 @@ class CandidateToolsTests(Base):
             with self.subTest(ready=sorted(ready)):
                 with self.assertRaises(Hold) as caught:
                     cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE,
-                                    work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS)
+                                    work_dir=self.root / 'w', runner=fake, env={}, ready=ready, frameworks_dir=FRAMEWORKS,
+                                    capture_dir=make_capture(self.root / f'cap-ready-{abs(hash(tuple(sorted(ready))))}'), make_candidate=fake_candidate)
                 self.assertEqual(caught.exception.code, 'TOOL_NOT_FOR_CANDIDATE')
         self.assertEqual(fake.calls, [])  # nothing ran, nothing was fetched
 
@@ -356,9 +399,9 @@ class CandidateToolsTests(Base):
             lines.append([str(part) for part in argv])
             return fake(argv, cwd, capture_output, timeout, check, env)
         cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, base_sha=BASE, work_dir=self.root / 'w2', runner=recording,
-                        env={}, frameworks_dir=FRAMEWORKS)
+                        env={}, frameworks_dir=FRAMEWORKS, capture_dir=make_capture(self.root / 'cap2'), make_candidate=fake_candidate)
         measurement = self.root / 'w2' / 'measure' / 'medicao.json'
-        want = ['--repo', str(self.repo), '--version', VERSION, '--medicao', str(measurement)]
+        want = ['--repo', str(self.root / 'w2' / 'candidate'), '--version', VERSION, '--medicao', str(measurement)]  # the producer's own tree, never the PR's
         seen = set()
         for argv in lines:
             tool, mode = Path(argv[2]).name, argv[3]
@@ -367,7 +410,7 @@ class CandidateToolsTests(Base):
                 at = argv.index('--repo')
                 self.assertEqual(argv[at:at + 6], want, (tool, mode))
                 seen.add((tool, mode))
-        self.assertEqual(seen, {(t, m) for t in ('d41_closure.py', 'd41_source_proof.py') for m in ('capturar', 'recortar', 'verificar')} | {('d41_closure.py', 'decidir')})
+        self.assertEqual(seen, {(t, m) for t in ('d41_closure.py', 'd41_source_proof.py') for m in ('recortar', 'verificar')} | {('d41_closure.py', 'decidir')})
 
 
 class CompareTests(Base):
@@ -380,7 +423,7 @@ class CompareTests(Base):
         (self.approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
 
     def compare(self, pr=None, recomputed=None, facts=None, approved=None):
-        return cov.compare(unit=UNIT, pr_files=dict(self.recomputed if pr is None else pr), recomputed=self.recomputed if recomputed is None else recomputed,
+        return cov.compare(unit=UNIT, version=VERSION, pr_files=dict(self.recomputed if pr is None else pr), recomputed=self.recomputed if recomputed is None else recomputed,
                            facts=self.facts if facts is None else facts, approved_closures_dir=approved or self.approved)
 
     def refused(self, code, **kwargs):
@@ -464,8 +507,7 @@ class DecisionTests(Base):
         self.approved = self.root / 'approved'
         self.approved.mkdir()
         (self.approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
-        extra = {RELEASE + 'coverage/non-regression.json': b'{"d46":1}\n', RELEASE + f'v{VERSION}/PINS': b'pins\n'}
-        self.pr = {**self.recomputed, **extra}
+        self.pr = dict(self.recomputed)  # the PR holds, byte for byte, the producer's derivation
         self.changed = [{'path': p, 'status': 'added' if 'd41-closure' in p or '/v22' in p else 'modified'} for p in self.pr]
 
     def facts(self, **over):
@@ -643,29 +685,36 @@ class VerifyCollectorTests(Base):
         self.n = 0
         (files, _), _ = self.recalc()
         self.recomputed = files
-        self.extra = {RELEASE + f'v{VERSION}/PINS': b'pins\n', RELEASE + 'coverage/non-regression.json': b'{}\n'}
+        self.extra = {}  # the PR holds exactly what the producer's capture derives: nothing else
         self.repo = tv.FakeRepo(UNIT)
         self.repo.base = {'README.md': b'readme\n'}
         self.repo.head = {**self.repo.base, **self.recomputed, **self.extra}
         self.repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+
+    def loader(self, *, unit, version, trusted_sha, work_dir):
+        """The double of the authenticated capture: the folder the producer's layout has, asked with the protected base the PR names."""
+        self.loaded = {'unit': unit, 'version': version, 'trusted_sha': trusted_sha}
+        return make_capture(self.root / f'loaded{self.n}')
 
     def chain(self, **override):
         calls = []
 
         def recalculation(**kwargs):
             calls.append(kwargs)
-            return cov.recalculate(runner=Fake(self.root, override=override), env={}, ready=READY, frameworks_dir=FRAMEWORKS, **kwargs)
+            return cov.recalculate(runner=Fake(self.root, override=override), env={}, ready=READY, frameworks_dir=FRAMEWORKS, make_candidate=fake_candidate,
+                                   **kwargs)
         recalculation.calls = calls
         return recalculation
 
-    def verify(self, recalculation=None, repo=None, expected=None, **over):
+    def verify(self, recalculation=None, repo=None, expected=None, capture_loader=None, **over):
         tv = self.tv
         repo = repo or self.repo
         head_reader, file_reader = tv.readers(repo)
         self.n += 1
         recalculation = recalculation or self.chain()
+        loader = self.loader if capture_loader is None else capture_loader
         return tv.verify.verify(tv.FakeReadApi(repo), 301, tv.POLICY, self.trusted, self.repo_dir(), expected or tv.HEAD, tv.stub_generator(repo),
-                                head_reader, file_reader, recalculation, self.root / f'w{self.n}'), recalculation
+                                head_reader, file_reader, recalculation, self.root / f'w{self.n}', loader), recalculation
 
     def repo_dir(self):
         return '/candidate'
@@ -737,6 +786,61 @@ class VerifyCollectorTests(Base):
             out, _ = self.verify()
         self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'CLASS_NOT_ENABLED'), out)
         self.assertNotIn('files', out)
+        # the class is checked before anything is downloaded or run: neither the capture nor the chain was touched
+        recalculation, asked = self.chain(), []
+        with mock.patch.object(elig, 'COVERAGE_CLASS_ENABLED', False):
+            out, _ = self.verify(recalculation=recalculation, capture_loader=lambda **kw: asked.append(kw))
+        self.assertEqual((out['reasons'][0]['code'], recalculation.calls, asked), ('CLASS_NOT_ENABLED', [], []))
+
+    def test_the_capture_is_authenticated_against_the_protected_base_and_every_refusal_ends_before_the_chain(self):
+        out, recalculation = self.verify()
+        self.assertEqual(self.loaded, {'unit': UNIT, 'version': VERSION, 'trusted_sha': self.tv.BASE})  # the commit the PR was decided against
+        self.assertEqual(str(recalculation.calls[0]['capture_dir']), str(self.root / f'loaded{self.n}'))
+
+        def refusing(code):
+            def load(**kwargs):
+                raise Hold(code, 'refused')
+            return load
+        for code in ('CAPTURE_RUN_NOT_THE_EXPECTED', 'CAPTURE_DIGEST_MISMATCH', 'CAPTURE_ARTIFACT_NOT_UNIQUE', 'CAPTURE_MANIFEST_NOT_THE_EXPECTED', 'CAPTURE_FILE_DIGEST'):
+            with self.subTest(code=code):
+                recalculation = self.chain()
+                out, _ = self.verify(recalculation=recalculation, capture_loader=refusing(code))
+                self.assertEqual((out['decision'], out['reasons'][0]['code'], recalculation.calls), ('HOLD', code, []))
+                self.assertNotIn('files', out)
+        recalculation = self.chain()  # a dispatch that did not name the capture: no loader at all
+        with self.assertRaises(Hold) as caught:
+            self.tv.verify.collect_coverage(self.tv.FakeReadApi(self.repo), 301, elig.load_policy(self.tv.POLICY), self.trusted, '/candidate', UNIT, VERSION,
+                                            {'head_sha': self.tv.HEAD, 'base_sha': self.tv.BASE}, self.root / 'wn', recalculation)
+        self.assertEqual((caught.exception.code, recalculation.calls), ('CAPTURE_INPUT_MISSING', []))
+
+    def test_a_capture_that_derives_other_bytes_than_the_pr_holds_is_a_hold_and_the_same_capture_gives_the_same_bytes(self):
+        out, recalculation = self.verify()
+        self.assertEqual(out['decision'], 'ELIGIBLE')
+        one, two = self.recalc(repo_dir=self.root / 'prtree')[0][0], self.recalc(repo_dir=self.root / 'prtree')[0][0]
+        self.assertEqual(one, two)  # the same capture, the same bytes
+        first = proposal()
+        victim = next(path for path in first if '/d46-sources/' in path)
+        for label, damaged in (('a byte of the producer proposal', {**first, victim: first[victim] + b' '}),
+                               ('a file the chain does not derive', {**first, RELEASE + 'coverage/d46-sources/extra.json': b'{}'}),
+                               ('a file the producer left out', {k: v for k, v in first.items() if k != victim})):
+            with self.subTest(case=label):
+                with self.assertRaises(Hold) as caught:
+                    self.recalc(repo_dir=self.root / 'prtree', capture_dir=make_capture(self.root / f'damaged-{abs(hash(label))}', proposed=damaged))
+                self.assertEqual(caught.exception.code, 'PROPOSAL_NOT_THE_PRODUCERS')
+
+    def test_a_file_of_the_pr_the_chain_did_not_recompute_is_a_hold(self):
+        extra = RELEASE + 'coverage/d46-sources/not-derived.json'
+        self.repo.head = {**self.repo.head, extra: b'{}\n'}
+        out, _ = self.verify()
+        self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'PR_FILE_NOT_RECOMPUTED'), out)
+
+    def test_the_derivation_reads_no_network_only_the_offline_modes_of_the_tools_run(self):
+        online = {'adquirir', 'capturar'}
+        fake = Fake(self.root, override={f'{tool}:{mode}': (lambda argv: (_ for _ in ()).throw(OSError('network down')))
+                                         for tool in ('release_evidence.py', 'd46_non_regression.py', 'd41_closure.py', 'd41_source_proof.py') for mode in online})
+        (files, facts), fake = self.recalc(fake, repo_dir=self.root / 'prtree')  # a network that is down changes nothing: nothing asks for it
+        self.assertEqual(files, proposal())
+        self.assertFalse({call.split(':')[1] for call in fake.calls} & online)
 
     def test_a_candidate_tree_that_is_not_the_head_or_not_the_objects_is_a_hold_before_any_step(self):
         tv = self.tv
@@ -790,7 +894,7 @@ class VerifyCollectorTests(Base):
         repo.head = {**repo.base, '.github/workflows/x.yml': b'x\n', RELEASE + 'verify-release.sh': b'y\n'}
         head_reader, file_reader = tv.readers(repo)
         out = tv.verify.verify(Counting(repo), 301, tv.POLICY, self.trusted, '/candidate', tv.HEAD, tv.stub_generator(repo), head_reader, file_reader,
-                               self.chain(), self.root / 'wx')
+                               self.chain(), self.root / 'wx', self.loader)
         self.assertEqual(out['reasons'][0]['code'], 'PATH_NOT_OF_THE_CLASS')
         self.assertEqual(read, [])
         self.repo.moves['head'] = 'd' * 40
@@ -849,25 +953,13 @@ class ToolArgumentsTests(unittest.TestCase):
                 lines.append(argv)
                 return Fake(root)(argv, cwd, capture_output, timeout, check, env)
             cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=ROOT, repo_dir=root / 'repo', base_sha=BASE,
-                            work_dir=root / 'work', runner=recording, env={}, ready=READY, frameworks_dir=FRAMEWORKS)
-            self.assertEqual(len(lines), 15)
+                            work_dir=root / 'work', runner=recording, env={}, ready=READY, frameworks_dir=FRAMEWORKS,
+                            capture_dir=make_capture(root / 'capture'), make_candidate=fake_candidate)
+            self.assertEqual(len(lines), 13)
             checked = 0
             for argv in lines:
                 tool, mode = Path(argv[2]).name, argv[3]
-                if mode == 'capturar' and tool == 'd46_non_regression.py':  # uses the network
-                    continue
-                if mode == 'adquirir':  # K16: the real parser; the trust commit of this test is no commit, so the tool refuses BEFORE any network use
-                    done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
-                    self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
-                    self.assertTrue(done.stdout.startswith('RESULT FAIL') and 'trust' in done.stdout, (tool, mode, done.stdout[-200:]))
-                    checked += 1
-                    continue
-                if mode == 'capturar':  # K16: c1 and c3 capturar refuse a candidate tree that is not a directory BEFORE any network use (repo_dir here does not exist)
-                    done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
-                    self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
-                    self.assertTrue(done.stdout.startswith('RESULT FAIL') and 'candidate tree' in done.stdout, (tool, mode, done.stdout[-200:]))
-                    checked += 1
-                    continue
+                self.assertNotIn(mode, ('adquirir', 'capturar'), (tool, mode))  # the derivation never captures: no tool is asked for the network
                 done = subprocess.run([sys.executable, '-B', *argv[2:]], capture_output=True, text=True, timeout=120, cwd=ROOT, check=False)
                 self.assertNotIn('usage:', done.stderr, (tool, mode, done.stderr[-300:]))
                 self.assertNotEqual(done.returncode, 2 if not done.stdout.startswith('RESULT') else -1, (tool, mode, done.stdout[-200:]))

@@ -12,6 +12,7 @@ from the dispatch, authenticates them and derives everything else offline from t
 - ``check_manifest``: the manifest is the closed ``coverage-capture-v1`` document, of this unit, version and trusted commit, and its ``files`` are
   exactly the files extracted, each with its SHA-256; the cvelistV5 bulk is ONE file (``bulk/cvelist-bulk``) whose SHA-256 is the ``cvelist`` one, and
   ``shared`` names exactly the three places (c1, c3, d46) where the tools read it.
+- ``check_records``: each of c1, c3 and d46 names, in its ``coleta.json``, the manifest's package (the D46 complete and on the same tag).
 - ``link_shared``: puts the bulk at those three places (hard link, else copy) before any tool runs.
 
 Every refusal is a ``Hold`` with a code. Nothing here selects an approval: an authentic capture is only the input the recomputation reads.
@@ -245,3 +246,44 @@ def _unique(pairs):
     if len(set(keys)) != len(keys):
         raise ValueError('repeated key')
     return dict(pairs)
+
+
+def check_records(root, manifest):
+    """Each capture (c1, c3, d46) names the package it read: its ``cvelist-bulk`` record has the SHA-256 of the manifest's package, and the D46 declares itself
+    complete and on the same tag. A capture that read another package, or the old source of the D46, is refused here, before any tool runs."""
+    root = Path(root)
+    cvelist = manifest['cvelist']
+    for tool in ('c1', 'c3', 'd46'):
+        path = root / tool / 'coleta.json'
+        if path.is_symlink() or not path.is_file():
+            raise Hold('CAPTURE_RECORD_MISSING', f'{tool}/coleta.json')
+        try:
+            doc = json.loads(path.read_bytes(), object_pairs_hook=_unique)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise Hold('CAPTURE_RECORD_INVALID', f'{tool}/coleta.json') from exc
+        records = doc.get('records') if isinstance(doc, dict) else None
+        bulk = [r for r in records if isinstance(r, dict) and r.get('label') == 'cvelist-bulk'] if isinstance(records, list) else []
+        if len(bulk) != 1 or bulk[0].get('sha256') != cvelist['sha256'] or bulk[0].get('file') != 'files/cvelist-bulk':
+            raise Hold('CAPTURE_BULK_NOT_THE_MANIFESTS', f'{tool}: o registro cvelist-bulk não é o pacote do manifesto')
+        if tool == 'd46' and (doc.get('complete') is not True or doc.get('cvelist_tag') != cvelist['tag']):
+            raise Hold('CAPTURE_D46_NOT_COMPLETE', 'a D46 não declara captura completa sobre o pacote do manifesto')
+        if tool != 'c1' and (bulk[0].get('meta') or {}).get('tag') != cvelist['tag']:
+            raise Hold('CAPTURE_BULK_NOT_THE_MANIFESTS', f'{tool}: a tag do pacote não é a do manifesto')
+
+
+def load(api, *, repository, token, run_id, attempt, digest, unit, version, trusted_sha, work_dir, runner=subprocess.run):
+    """Authenticate, download, unpack and check the single capture; return ``(root, manifest)`` ready for the offline tools, or a Hold.
+
+    ``api`` reads the run of the attempt and the artifacts of the run (``workflow_run``, ``run_artifacts``); nothing here selects an approval."""
+    work_dir = Path(work_dir)
+    artifact_id = authenticate(api.workflow_run(run_id, attempt), api.run_artifacts(run_id), repository=repository, run_id=run_id, attempt=attempt,
+                               digest=digest, trusted_sha=trusted_sha)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    zip_path, root = work_dir / 'capture.zip', work_dir / 'artifact'
+    fetch(artifact_id, zip_path, digest, repository=repository, token=token, runner=runner)
+    sizes = unpack(zip_path, root)
+    zip_path.unlink()
+    manifest = check_manifest(root, sizes, unit=unit, version=version, trusted_sha=trusted_sha)
+    link_shared(root, manifest)
+    check_records(root, manifest)
+    return root, manifest
