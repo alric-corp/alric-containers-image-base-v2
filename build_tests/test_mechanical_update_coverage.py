@@ -283,6 +283,13 @@ class ChainTests(Base):
 
     def test_each_step_that_does_not_pass_ends_the_chain_with_its_own_code(self):
         bad = lambda text, code=0: (lambda argv: subprocess.CompletedProcess(argv, code, text.encode(), b''))  # noqa: E731
+
+        def gate_says(text):
+            """The real gate writes its files for any preview (a REJECT too): the double does, and only its RESULT line changes."""
+            def avaliar(argv):
+                Fake(self.root)(argv, None, True, 1, False, {})
+                return subprocess.CompletedProcess(argv, 0, text.encode(), b'')
+            return avaliar
         cases = {
             'release not reproduced': ({'release_evidence.py:verificar': bad(json.dumps({'result': 'PASS', 'code': 'differs'}))}, 'VERIFICAR_RELEASE_NOT_PASSED'),
             'release unreadable': ({'release_evidence.py:verificar': bad('not json')}, 'VERIFICAR_RELEASE_NOT_PASSED'),
@@ -300,8 +307,8 @@ class ChainTests(Base):
             'proof not reproduced': ({'d41_source_proof.py:verificar': bad('RESULT FAIL differs', 1)}, 'PROVA_C3_NOT_PASSED'),
             'composition fails': ({'d41_closure.py:decidir': bad('RESULT FAIL ClosureError: another cvelistV5 package', 1)}, 'DECIDIR_NOT_PASSED'),
             'composition empty': ({'d41_closure.py:decidir': bad('')}, 'DECIDIR_NOT_PASSED'),
-            'gate rejects': ({'node_gate.py:avaliar': bad('RESULT PROPOSED nodejs22=22.99.1 amd64=REJECT arm64=PASS assessment=aaaaaaaaaaaa approval=none')}, 'GATE_PREVIEW_NOT_PASS'),
-            'gate one arch indeterminate': ({'node_gate.py:avaliar': bad('RESULT PROPOSED nodejs22=22.99.1 amd64=PASS arm64=INDETERMINATE assessment=aaaaaaaaaaaa approval=none')},
+            'gate rejects': ({'node_gate.py:avaliar': gate_says('RESULT PROPOSED nodejs22=22.99.1 amd64=REJECT arm64=PASS assessment=aaaaaaaaaaaa approval=none')}, 'GATE_PREVIEW_NOT_PASS'),
+            'gate one arch indeterminate': ({'node_gate.py:avaliar': gate_says('RESULT PROPOSED nodejs22=22.99.1 amd64=PASS arm64=INDETERMINATE assessment=aaaaaaaaaaaa approval=none')},
                                             'GATE_PREVIEW_NOT_PASS'),
             'gate failed': ({'node_gate.py:avaliar': bad('RESULT FAIL ValueError: x', 1)}, 'AVALIAR_NOT_PASSED'),
         }
