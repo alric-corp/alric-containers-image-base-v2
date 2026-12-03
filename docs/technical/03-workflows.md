@@ -54,8 +54,10 @@ confere todos). O job `evaluate` só lê e registra; o job `dispatch` despacha o
 `schedule` e a variável `CYCLE_DEV_SCHEDULE_ENABLED` é `true`. A variável foi ligada em 2026-12-03T08:29:20Z (#179,
 comentário 7372355683). O primeiro evento agendado depois disso, run `47116615496`, despachou um único ciclo
 (`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
-durante o ciclo (#179, comentário 7380229789). Um ciclo agendado que chegue à promoção ainda não está comprovado (capítulo
-9, seção 9.5).
+durante o ciclo (#179, comentário 7380229789). No mesmo `schedule`, o passo `Dispatch mechanical PINs` do job `dispatch`
+despacha `mechanical-update-open.yml` para os pedidos de pino. Para desligar os dois despachos, a variável
+`CYCLE_DEV_SCHEDULE_ENABLED` deixa de valer `true`. Um ciclo agendado que chegue à promoção ainda não está comprovado
+(capítulo 9, seção 9.5).
 
 **Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
 `tests/contracts/test_*_workflow.py`):
@@ -646,12 +648,13 @@ esta avaliação.
 | `units` | não (vazio) | vazio avalia o catálogo todo; ou até 16 unidades separadas por um espaço; texto fora da forma vira `HOLD` `INPUT_INVALID` no registro |
 | `expected_interval_minutes` | não (`1440`) | o intervalo que o agendamento deve manter entre duas avaliações; o registro diz o atraso desta contra ele (5 a 10080) |
 
-**Permissões e identidade.** Topo: `contents: read`. Job: `actions: read` e `contents: read`. Sem `actions: write`, sem
+**Permissões e identidade.** Topo: `contents: read`. Job `evaluate`: `actions: read` e `contents: read`. Sem `actions: write`, sem
 `id-token`, sem role, sem AWS, sem variável do repositório (não usa `vars` nem `toJSON(vars)`: o `env:` do passo
 carrega só o `GITHUB_TOKEN`). Com `actions: read` o run lê runs, artifacts e conteúdo e **não pode despachar, escrever nem
 cancelar**. O leitor é o `HttpReader` do adaptador (só `get`) e o download de artifact é o do runner do ciclo (só GET);
 o módulo não nomeia nenhum transporte que escreve (o teste confere). A função `cycle_schedule_evaluation` da matriz de
-identidades não precisa de classe alguma da role. Grupo de concorrência próprio, sem cancelar em andamento.
+identidades não precisa de classe alguma da role. O job `dispatch` é outro: tem `actions: write` e `contents: read`, lê
+`vars.CYCLE_DEV_SCHEDULE_ENABLED` e despacha `cycle-dev.yml` e, no `schedule`, `mechanical-update-open.yml`. Grupo de concorrência próprio, sem cancelar em andamento.
 
 **A fonte de "um ciclo é necessário".** O resolvedor do plano (`execution_plan.plan`) pede os fatos `release`, `scan` e
 `block`, que só o observador lê, do S3 e do ECR: sem AWS ele dá `INSUFFICIENT_INFORMATION`. O que se lê **sem AWS** e já é a
@@ -1072,7 +1075,7 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o job `evaluate` do avaliador só lê; o despacho deste workflow pelo job `dispatch` do avaliador não foi lido em run hospedado neste guia (seção 3.13). Não usa
+Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da

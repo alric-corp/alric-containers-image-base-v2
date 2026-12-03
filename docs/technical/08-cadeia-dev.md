@@ -455,8 +455,9 @@ esta cadeia; o caminho mecânico para pinos da rota A está no [capítulo 6](06-
 `pipeline/hom/foundation.sha256` e o read-back D57 hospedado terminou em PASS (run 47057470873, tentativa 1). Os três
 workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`, seção 3.23) estão instalados em
 `.github/workflows/` desde o PR #357, com os moldes mantidos em `pipeline/hom/`. A política
-`policies/promotion/HOM.json` segue desabilitada e a promoção HOM exige uma janela operacional com resultado DEV
-admissível. **Nenhuma execução hospedada desses workflows foi lida e nenhuma promoção HOM foi demonstrada.**
+`policies/promotion/HOM.json` segue desabilitada nesta árvore e a promoção HOM exige uma janela operacional com
+resultado DEV admissível. Esse resultado existe: a release `r47062944127-a1` do ciclo `47062837709` (#179, comentário
+7372105461). **Nenhuma execução hospedada desses workflows foi lida e nenhuma promoção HOM foi demonstrada.**
 
 **Recusas e recuperação aplicáveis.** Cada workflow recusa antes de escrever quando a entrada, a ref ou o SHA não bate
 (seção 8.4). Ao parar, o ciclo registra `HOLD` e não repete nada; a retomada do ciclo parado é

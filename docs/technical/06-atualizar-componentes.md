@@ -3,12 +3,13 @@
 Este capítulo diz onde cada ferramenta e dependência está fixada, quem a atualiza, como se
 prova a atualização e o que os testes cobrem. **A V2 não tem atualização automática geral de
 dependências.** Não existe `.github/dependabot.yml` nem configuração do Renovate, e o único workflow
-com `schedule` é o avaliador `cycle-schedule.yml`, que só decide e registra e não atualiza nada
-(capítulo 3, seção 3.13). A atualização dos componentes das tabelas abaixo é um PR manual.
+com `schedule` é o avaliador `cycle-schedule.yml`. Ele decide, registra e, com `CYCLE_DEV_SCHEDULE_ENABLED=true`,
+despacha o ciclo DEV e a abertura mecânica de pedidos de pino; não atualiza dependências (capítulo 3, seção 3.13). A atualização dos componentes das tabelas abaixo é um PR manual.
 
 Há um caminho **mecânico**, mais estreito, para os pinos da receita da rota A do Node: os workflows
 `mechanical-update-open.yml` (abre o PR de um pedido de pino) e `mechanical-update.yml` (verifica o PR e,
-quando ligado, o mescla). Os dois são manuais, os jobs que escrevem ficam desligados por padrão e a
+quando ligado, o mescla). O `mechanical-update.yml` é manual; o `mechanical-update-open.yml` é despachado à mão ou
+pelo avaliador agendado. Os jobs que escrevem ficam desligados por padrão e a
 revisão independente de código e de workflow continua obrigatória. Ver a seção 6.5 e as seções 3.15 e
 3.16 do capítulo 3. Um mecanismo automático mais amplo é **planejado** e entra aqui quando existir.
 

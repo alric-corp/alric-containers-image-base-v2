@@ -245,10 +245,11 @@ fixado).
 
 **Recusas.** A regra comum é falhar fechado: entrada fora do formato, ref ou SHA diferentes do despachado, ou evidência
 ausente terminam o run antes de qualquer escrita. O ciclo registra `HOLD` e não repete nem pula passos; a retomada é
-explícita (`resume_run`, seção 3.12). O avaliador não tem caminho mutável.
+explícita (`resume_run`, seção 3.12). O job `evaluate` do avaliador não tem caminho mutável; o job `dispatch` só
+despacha, com a variável ligada.
 
 **Recuperação.** O reparo de uma operação de promoção é `reconcile --mode repair` e `promote --resume`, no alcance dos
 runbooks; nenhum workflow roda `reconcile --mode repair`. `recover` não existe (capítulo 8).
 
-**O que o CI não prova.** Estes testes provam o contrato e a lógica offline. Eles não provam uma execução hospedada nem a
-primeira execução completa do ciclo DEV.
+**O que o CI não prova.** Estes testes provam o contrato e a lógica offline. Eles não provam uma execução hospedada; a
+primeira execução completa do ciclo DEV foi provada pelo run `47062837709`, fora do CI.
