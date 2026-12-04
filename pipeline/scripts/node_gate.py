@@ -914,7 +914,15 @@ def verdict(images, freshness, coverage=None):
 # The glibc host of the raw binary (python:3.15-trixie, the image of the offline test cell), by index digest. The
 # process measured is the official bin/node mounted read-only, proven by the SHA-256 of /proc/self/exe.
 RAW_RUNTIME = 'docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09'
-RAW_RUNTIME_REFERENCE = re.compile(r'docker\.io/library/python@sha256:[0-9a-f]{64}')  # an index digest, never a tag
+# The manifest of each platform inside that index, by its own digest. The classic image store of a Docker host (the
+# hosted runner: Docker 28, overlay2) refuses a second platform under the same index reference ("cannot overwrite
+# digest") and then refuses to run the other platform, so each platform is pulled and run by its own manifest
+# digest, proven to be the index's entry for that platform before use (#218/7402381068).
+RAW_RUNTIME_PLATFORMS = {
+    'amd64': 'docker.io/library/python@sha256:407a8b2eb662a33acd1b0fc0363920e8446d8e647393177f137e0d5b6980565f',
+    'arm64': 'docker.io/library/python@sha256:24415ce15cd18c745db52243a58af81f7d03637dbe35804d74699f7e65b77fdc',
+}
+RAW_RUNTIME_REFERENCE = re.compile(r'docker\.io/library/python@(sha256:[0-9a-f]{64})')  # a digest, never a tag
 RAW_MOUNT = '/opt/node'
 PLATFORMS = {'amd64': 'x64', 'arm64': 'arm64'}
 PROCESS_ARCH = {'amd64': 'x64', 'arm64': 'arm64'}
@@ -982,19 +990,31 @@ def elf_of(binary):
 
 
 def raw_runtime(arch, dest):
-    """The runtime image of one platform, present and proven right before its own measurement (#218/7402381068: a
-    fresh runner has no copy, and ``--pull=never`` alone ended the hosted capture with exit 125). The classic image
-    store of a Docker host keeps ONE platform per reference, so each platform is pulled just before it is measured,
-    by the index digest (never a tag); the image that then answers is proven to be of that platform by ``uname -m``
-    inside it, under the flags of the measurement. Anything else is refused before the binary is mounted."""
-    if not RAW_RUNTIME_REFERENCE.fullmatch(RAW_RUNTIME):
+    """The runtime image of one platform, present and proven right before its own measurement; returns its reference
+    (#218/7402381068: a fresh runner has no copy, and ``--pull=never`` alone ended the hosted capture with exit 125).
+    The pinned manifest of the platform (RAW_RUNTIME_PLATFORMS) must be the one entry of RAW_RUNTIME, the index, for
+    linux/<arch>, as the registry answers it now; it is pulled by that digest (never a tag) and the image that then
+    answers is proven to be of that platform by ``uname -m`` inside it, under the flags of the measurement. Anything
+    else is refused before the binary is mounted."""
+    index, reference = RAW_RUNTIME_REFERENCE.fullmatch(RAW_RUNTIME), RAW_RUNTIME_REFERENCE.fullmatch(
+        RAW_RUNTIME_PLATFORMS.get(arch, ''))
+    if index is None or reference is None:
         raise ValueError('a imagem de execução não está fixada por digest')
-    run(['docker', 'pull', '--platform', 'linux/' + arch, RAW_RUNTIME], dest, 'runtime-pull')
+    listed = run(['docker', 'manifest', 'inspect', RAW_RUNTIME], dest, 'runtime-index')
+    try:
+        entries = [m['digest'] for m in json.loads(listed)['manifests']
+                   if m['platform']['os'] == 'linux' and m['platform']['architecture'] == arch]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError('o índice da imagem de execução não é legível') from None
+    if entries != [reference.group(1)]:
+        raise ValueError(f'{arch}: o digest da plataforma não é a entrada linux/{arch} do índice fixado')
+    run(['docker', 'pull', '--platform', 'linux/' + arch, reference.group(0)], dest, 'runtime-pull')
     machine = run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch, '--network', 'none',
                    '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-                   '--entrypoint', '/usr/bin/uname', RAW_RUNTIME, '-m'], dest, 'runtime-platform')
+                   '--entrypoint', '/usr/bin/uname', reference.group(0), '-m'], dest, 'runtime-platform')
     if machine.decode('ascii', 'replace').strip() != ARCHES[arch]:
         raise ValueError(f'{arch}: a imagem de execução não é da plataforma linux/{arch}')
+    return reference.group(0)
 
 
 def medir(unit, pins_path, tarballs, out):
@@ -1026,14 +1046,14 @@ def medir(unit, pins_path, tarballs, out):
     for arch, name, tarball_sha, binary in plan:
         dest = (out / arch).resolve()
         dest.mkdir(parents=True)
-        raw_runtime(arch, dest)
+        runtime = raw_runtime(arch, dest)
         (dest / 'bin').mkdir()
         (dest / 'bin' / 'node').write_bytes(binary)
         (dest / 'bin' / 'node').chmod(0o555)
         process = json.loads(run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch,
                                   '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt',
                                   'no-new-privileges', '-v', f'{dest / "bin"}:{RAW_MOUNT}:ro',
-                                  '--entrypoint', RAW_MOUNT + '/node', RAW_RUNTIME, '-e', PROCESS_PROBE],
+                                  '--entrypoint', RAW_MOUNT + '/node', runtime, '-e', PROCESS_PROBE],
                                  dest, 'process'))
         (dest / 'bin' / 'node').unlink()  # the bytes stay in the official tarball, by its SHA-256
         expected = {'version': version, 'arch': PROCESS_ARCH[arch], 'path': RAW_MOUNT + '/node', 'sha256': sha(binary)}

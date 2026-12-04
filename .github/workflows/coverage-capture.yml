@@ -62,18 +62,19 @@ jobs:
           cache-image: false
 
       - name: Pull the measurement runtime by digest
-        # node_gate.RAW_RUNTIME, by its index digest, for both platforms, proven by uname -m before the capture (a fresh
-        # runner has no copy: #218/7402381068). medir pulls each platform again right before its own run, because the
-        # classic image store keeps one platform per reference
+        # node_gate.RAW_RUNTIME_PLATFORMS: the manifest of each platform of the pinned index, by its own digest (the
+        # classic image store refuses a second platform under one index reference), proven by uname -m before the
+        # capture (a fresh runner has no copy: #218/7402381068). medir binds each digest to the index again and pulls it
         timeout-minutes: 10
         env:
-          RAW_RUNTIME: docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09
+          RAW_RUNTIME_AMD64: docker.io/library/python@sha256:407a8b2eb662a33acd1b0fc0363920e8446d8e647393177f137e0d5b6980565f
+          RAW_RUNTIME_ARM64: docker.io/library/python@sha256:24415ce15cd18c745db52243a58af81f7d03637dbe35804d74699f7e65b77fdc
         run: |
           set -euo pipefail
-          for platform in linux/amd64 linux/arm64; do
-            docker pull --platform "$platform" "$RAW_RUNTIME"
-            docker run --rm --pull=never --platform "$platform" --network none --entrypoint /usr/bin/uname "$RAW_RUNTIME" -m
-          done
+          docker pull --platform linux/amd64 "$RAW_RUNTIME_AMD64"
+          docker run --rm --pull=never --platform linux/amd64 --network none --entrypoint /usr/bin/uname "$RAW_RUNTIME_AMD64" -m
+          docker pull --platform linux/arm64 "$RAW_RUNTIME_ARM64"
+          docker run --rm --pull=never --platform linux/arm64 --network none --entrypoint /usr/bin/uname "$RAW_RUNTIME_ARM64" -m
 
       - name: Capture once and derive the proposal
         timeout-minutes: 80
