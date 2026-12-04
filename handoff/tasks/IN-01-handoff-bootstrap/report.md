@@ -7,7 +7,7 @@ regra de SHA sem autorreferência (`handoff/README.md`).
 
 ## Worktree utilizada
 
-`/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-handoff-bootstrap`
+`/Users/USER/Desktop/distroless-solution/worktrees-v2/kiro-handoff-bootstrap`
 
 ## Branch e SHA inicial
 

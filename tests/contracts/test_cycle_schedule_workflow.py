@@ -7,8 +7,8 @@ It decides, for each unit, whether a cycle is needed, and writes one record. The
 - a scheduled run takes no input: its sha is its own, the mode is fixed `evaluate`, the whole catalog, 720 minutes; the
   guard accepts exactly the manual dispatch and the declared schedule, on develop, and refuses any other event;
 - the one value of the input `mode` is `evaluate`, with a default and a guard that refuse any other;
-- the top-level permissions are contents: read, and the evaluate job adds only actions: read; the optional dispatch job uses actions: write;
-  no id-token, no role, no AWS action, no environment, no repository variable;
+- the top-level permissions are contents: read, and the evaluate job adds only actions: read;
+  the optional dispatch job uses actions: write and reads pull requests and checks; no id-token, role, AWS action or environment;
 - its concurrency group is its own, never cancels in progress, and is neither the group of the destination nor the one
   of the cycle;
 - every action is pinned by commit SHA and is one of the three the other workflows use;
@@ -144,7 +144,8 @@ def dispatch_problems(job):
     out = []
     if job.get('needs') != 'evaluate' or job.get('if') != DISPATCH_IF:
         out.append('dispatch must follow successful evaluation and an explicit activation')
-    if job.get('permissions') != {'actions': 'write', 'contents': 'read'} or job.get('runs-on') != 'ubuntu-24.04':
+    if job.get('permissions') != {'actions': 'write', 'contents': 'read', 'pull-requests': 'read', 'checks': 'read'} \
+            or job.get('runs-on') != 'ubuntu-24.04':
         out.append('dispatch permissions or runner outside contract')
     if set(job) != {'name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'env', 'steps'}:
         out.append('unexpected dispatch job capability')
@@ -154,7 +155,8 @@ def dispatch_problems(job):
                 'Record the dispatch intent', 'Dispatch through the cycle runner', 'Record the dispatched cycle',
                 'Verify repetition of the manual proof', 'Publish pin update requests', 'Advance the PIN history checkpoint',
                 'Upload the PIN history checkpoint', 'Dispatch mechanical PINs ${{ steps.prepare.outputs.pin_keys }}',
-                'Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}')
+                'Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}',
+                'Record the mechanical merge intent', 'Dispatch mechanical merge ${{ steps.pin_send.outputs.merge_operation }}')
     if tuple(step.get('name') for step in steps) != expected:
         return out + ['closed governed dispatch step order']
     if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
@@ -179,7 +181,7 @@ def dispatch_problems(job):
 class CycleScheduleWorkflowContractTests(unittest.TestCase):
     def test_pin_dispatch_uses_the_two_uploaded_zip_identities_only_on_the_authorized_cron(self):
         dispatch = load(TEXT)['jobs']['dispatch']
-        publish, advance, upload, send, stopped = dispatch['steps'][-5:]
+        publish, advance, upload, send, stopped = dispatch['steps'][-7:-2]
         self.assertEqual(publish['id'], 'pin_record')
         self.assertEqual(send['id'], 'pin_send')
         self.assertEqual(stopped['if'], "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''")
@@ -204,7 +206,30 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         for pair in ('--decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT"',
                      '--artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256"',
                      '--request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"',
-                     '--history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256"'):
+                     '--history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256"',
+                     '--prepare-merge "$RUNNER_TEMP/cycle-handoff/merge-intent.json"'):
+            self.assertIn(pair, send['run'])
+
+    def test_mechanical_merge_requires_the_prior_uploaded_intent_and_both_activations(self):
+        dispatch = load(TEXT)['jobs']['dispatch']
+        intent, send = dispatch['steps'][-2:]
+        self.assertEqual(dispatch['env']['MECHANICAL_UPDATE_ENABLED'], '${{ vars.MECHANICAL_UPDATE_ENABLED }}')
+        self.assertEqual(intent['id'], 'merge_intent')
+        self.assertEqual(intent['if'], "!cancelled() && steps.pin_send.outcome == 'success' && steps.pin_send.outputs.merge_operation != ''")
+        self.assertEqual(intent['with'], {'name': 'cycle-schedule-pin-merge-intent-${{ steps.pin_send.outputs.merge_operation }}',
+                                         'path': '${{ runner.temp }}/cycle-handoff/merge-intent.json',
+                                         'if-no-files-found': 'error', 'retention-days': 90})
+        self.assertEqual(send['if'], "!cancelled() && github.event_name == 'schedule' && github.run_attempt == '1' && "
+                         "vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && vars.MECHANICAL_UPDATE_ENABLED == 'true' && "
+                         "steps.merge_intent.outcome == 'success'")
+        self.assertEqual(send['env']['MERGE_INTENT_ID'], '${{ steps.merge_intent.outputs.artifact-id }}')
+        self.assertEqual(send['env']['MERGE_INTENT_SHA256'], '${{ steps.merge_intent.outputs.artifact-digest }}')
+        self.assertEqual(send['env']['MERGE_READS'], '${{ steps.pin_send.outputs.merge_reads }}')
+        self.assertIn('pipeline/scripts/cycle_runner.py dispatch-pin-merge', send['run'])
+        for pair in ('--merge-operation "$MERGE_OPERATION" --merge-reads "$MERGE_READS"',
+                     '--merge-intent-id "$MERGE_INTENT_ID" --merge-intent-sha256 "$MERGE_INTENT_SHA256"',
+                     '--artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256"',
+                     '--request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256"'):
             self.assertIn(pair, send['run'])
 
     def test_the_evaluation_exposes_the_uploaded_decision_identity(self):

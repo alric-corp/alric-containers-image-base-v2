@@ -68,8 +68,8 @@ Só valem referências aos repositórios do componente: `madler/zlib` e o `third
 
 | Modo | Rede | O que faz |
 | --- | --- | --- |
-| `capturar OUT [--local RÓTULO=CAMINHO]` | só GET, sem token | Com o coletor do #215, traz o `node-v<versão>.tar.xz` oficial de cada unidade e o pacote do `cvelistV5` fixado na ferramenta (tag, commit, tamanho e SHA-256, os mesmos da (c1)). O pacote é lido por streaming, com cada salto conferido. Depois, para os advisories em escopo, traz cada patch por commit e cada arquivo citado, no commit em que a tag é resolvida. `--local` registra uma cópia lida antes, só para as fontes do Node e para o pacote, cujo SHA-256 é conhecido antes da leitura |
-| `recortar CAPTURA OUT` | não | Confere a captura. Cada fonte do Node é conferida contra o `SHASUMS256.txt` aprovado no checkout; o pacote, contra o digest e o tamanho fixados e contra a tag; o resto, contra o `coleta.json`. Deriva do pacote os advisories em escopo e recorta os registros, os patches e os arquivos citados. De cada fonte do Node recorta os arquivos que a decisão lê e o inventário de cada cópia (`LISTA.json`). Escreve `ORIGENS.json` e `MANIFEST` |
+| `capturar OUT [--local RÓTULO=CAMINHO] [--cvelist-tag TAG]` | só GET, sem token | Com o coletor do #215, traz o `node-v<versão>.tar.xz` oficial de cada unidade e o pacote do `cvelistV5` da mesma release que a (c1) lê: a mais nova, ou a de `--cvelist-tag` (o produtor da captura única passa a tag da (c1)). Vêm junto a resposta da release, a referência da tag e o asset (#217/7376027022). O pacote é lido por streaming, com cada salto conferido. Depois, para os advisories em escopo, traz cada patch por commit e cada arquivo citado, no commit em que a tag é resolvida. `--local` registra uma cópia lida antes, só para as fontes do Node e para o pacote, cujo SHA-256 é conhecido antes da leitura |
+| `recortar CAPTURA OUT` | não | Confere a captura. Cada fonte do Node é conferida contra o `SHASUMS256.txt` aprovado no checkout; o pacote, pela regra da (c1) (`package_problems`): um único asset na resposta da release, a URL baixada, o tamanho e o SHA-256 publicado iguais aos bytes, e a tag resolvida num commit. Uma captura anterior, do pacote fixado na constante `CVELIST`, continua conferida contra o digest, o tamanho e a tag fixados; o resto, contra o `coleta.json`. Deriva do pacote os advisories em escopo e recorta os registros, os patches e os arquivos citados. De cada fonte do Node recorta os arquivos que a decisão lê e o inventário de cada cópia (`LISTA.json`). Escreve `ORIGENS.json` e `MANIFEST` |
 | `verificar FONTES CAPTURA` | não | Deriva o recorte de novo e compara arquivo a arquivo e o inventário |
 | `decidir FONTES [--json]` | não | Gera a proposta |
 
@@ -129,7 +129,7 @@ Forks e bindings com outro fornecedor ou produto são outro produto: o zlib da C
 ## 4. Limites
 
 - **A saída é proposta, nunca o `assessment.json`.**
-- **Cada proposta vale para as fontes que cita:** o pacote fixado, as duas fontes do Node, os commits e o `MANIFEST`. Um pacote mais novo é uma mudança revisada da constante `CVELIST`.
+- **Cada proposta vale para as fontes que cita:** o pacote (tag, commit e SHA-256), as duas fontes do Node, os commits e o `MANIFEST`. Desde #217/7376027022, o pacote é o da release que a (c1) lê, e a composição exige o mesmo nos dois lados. A constante `CVELIST` só serve às capturas anteriores, do pacote fixado.
 - **O texto dos registros não é lido.** Sem commit e sem código citado, o advisory fica `UNDETERMINED`.
 - **A regra de hunk é a do D46,** conservadora: só leva a `FIXED` quando o lado posterior está fora de condicional.
 - **O pré-processador não é avaliado.**
@@ -145,4 +145,14 @@ python3 -I -B pipeline/scripts/d41_source_proof.py verificar /caminho/fontes /ca
 python3 -I -B pipeline/scripts/d41_source_proof.py decidir /caminho/fontes --json
 ```
 
-Para não baixar de novo as fontes do Node e o pacote, use `--local node-<versão>=<arquivo>` e `--local cvelist-bulk=<arquivo>`. Cada cópia só é aceita com o SHA-256 conhecido antes da leitura.
+Para não baixar de novo as fontes do Node e o pacote, use `--local node-<versão>=<arquivo>` e `--local cvelist-bulk=<arquivo>`. Cada cópia só é aceita com o SHA-256 conhecido antes da leitura: o de cada fonte do Node no `SHASUMS256.txt`, e o do pacote, com o tamanho, na resposta da release capturada. Assim o produtor da captura única entrega à (c3) o pacote que a (c1) baixou, sem baixar de novo.
+
+## 6. Uma candidata (fatia c4)
+
+Sem parâmetros, a prova é da release aprovada do checkout, como antes: `06ab1e7a…` nas fontes de 01/12. Com `--repo REPO --version V --medicao M` em `capturar`, `recortar` e `verificar`, os três juntos e de uma só unidade, a prova é da candidata (`d41_source_proof.candidate_release`):
+
+- **O inventário** é o da medição, ligado ao `PINS` de `REPO/v<V>`, como na (c1) (`fechamento-d41-node.md` §5).
+- **A proposta** traz, por unidade, o `candidate` do recorte (`pins_sha256` e `medicao_sha256`). A composição com a (c1) só a aceita quando é igual ao `candidate` do fechamento. Sem candidata, a proposta não ganha essa chave e os bytes são os de antes.
+- **A fonte do Node** (`node-v<V>.tar.xz`) é a do `SHASUMS256.txt` de `REPO/v<V>`. Ela só vale depois que a assinatura destacada (`SHASUMS256.txt.sig`) é verificada pelo verificador do produtor (`crypto.verify_manifest_signature`), com as chaves fixadas no commit de confiança do checkout (`resolver.load_trust_policy` sobre o `HEAD` do `TRUST_ROOT`), nunca com chaves da árvore avaliada.
+- **Sem GnuPG** (`gpg` e `gpgv`), a verificação não roda e a prova é recusada (`SIGNATURE_VERIFIER_UNAVAILABLE`). Nunca é aceita sem assinatura. Com uma assinatura que não confere, a recusa é `INVALID_SIGNATURE`.
+- **O teste com o verificador real** (`CandidateSignatureTests`) roda na CI. A release assinada do checkout, dada como candidata, é verificada com as chaves fixadas. Um byte trocado no manifesto é recusado.

@@ -180,13 +180,13 @@ class MatrixSTests(unittest.TestCase):
                 self.assertEqual((caught.exception.code, caught.exception.name, caught.exception.field),
                                  (C.SOAK_OUT_OF_RANGE, HOM_FILE, '/soak_hours'))
 
-    def test_s03_the_published_hom_file_is_the_document_of_the_contract_disabled_and_with_no_soak(self):
-        # The file every invocation reads, DEV included, against the bytes CL-08 §5.4 gives for it.
+    def test_s03_the_published_hom_file_matches_the_admitted_window(self):
+        # Every invocation reads the exact policy bytes reviewed for the first HOM window in #42.
         published = (Path(__file__).resolve().parents[3] / 'policies' / HOM_FILE).read_bytes()
-        self.assertEqual(published, INITIAL_DOCUMENTS[HOM_FILE])
-        self.assertEqual(hashlib.sha256(published).hexdigest(), INITIAL_SHA256[HOM_FILE])
+        self.assertEqual(hashlib.sha256(published).hexdigest(),
+                         '7d7f61f3a8aa86d1a5b4590973bca60473c2341aa8b9b9d15f80271f941914ae')
         policy = decode_promotion(HOM_FILE, HOM, published)
-        self.assertEqual(policy, PromotionPolicy(HOM, False, (), timedelta(0)))
+        self.assertEqual(policy, PromotionPolicy(HOM, True, (UnitId('nodejs24'),), timedelta(0)))
 
     def test_s04_the_snapshot_survives_an_emptied_source(self):
         policies, source = self.build(with_quarantine(DIGEST_A))

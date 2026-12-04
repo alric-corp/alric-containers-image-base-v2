@@ -5,7 +5,12 @@ Every refused row checks the exception class and the exact ``code``, ``name`` an
 the valid ones with one change, unless the row says otherwise. Rows that go beyond the
 matrix (edges of the limits and the order of the checks) are marked ``edge``.
 
-The three V1 files of P20, I13 and Q12 are embedded byte for byte. Provenance:
+The V1 files of P20 and Q12 are embedded byte for byte. The V1 file of I13 cannot be: the public
+tree may not carry its original text, so ``V1_SIGNING_IDENTITIES`` is a sanitized structural
+projection (same keys and layout, one name replaced) and is not the I13 attestation object. The
+historical object is identified only by ``HISTORICAL_SIGNING_IDENTITIES`` (size and SHA-256 of the
+V1 bytes at the commit below); its byte-for-byte reading, ``MISSING_FIELD`` at ``/policy``, was
+done when CL-08 was accepted and is not repeatable from this tree. Provenance:
 repository ``alric-corp/alric-containers-image-base`` (V1), commit
 ``87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f``, read with ``git show 87e59b4:<path>``;
 ``V1_SHA256`` holds the SHA-256 of those bytes, which ``test_v1_fixtures_are_the_v1_bytes``
@@ -46,8 +51,10 @@ V1_PROMOTE_DEV = (
 V1_SIGNING_IDENTITIES = (
     b'{\n  "alric-corp/alric-containers-image-base": {\n    "repository_id": "1360616627",\n'
     b'    "owner_id": "178685987",\n'
-    b'    "previous_names": ["alric-corp/itau-xj7-containers-image-base"]\n  }\n}\n'
+    b'    "previous_names": ["alric-corp/legacy-containers-image-base"]\n  }\n}\n'
 )
+# I13 attestation object (V1 bytes at 87e59b4, not embedded): 186 bytes. The projection above has 184.
+HISTORICAL_SIGNING_IDENTITIES = (186, '5508743312b4eab994edf595bde3481d7596ccf5109cd73795874d5a28fe2f91')
 V1_PROMOTION_QUARANTINE = (
     b'{\n  "_comment": "M15: digests retirados de \'stable\' por recover-stable.yml. Sem uma entrada '
     b'aqui, o pr\xc3\xb3ximo ciclo de promo\xc3\xa7\xc3\xa3o selecionaria de novo o build mais recente '
@@ -64,7 +71,7 @@ V1_SHA256 = {
     'policies/pipeline/promote-dev.json':
         (V1_PROMOTE_DEV, '116901c35757805312839215d474a9c78d424d03b4fb15aa803d41fb7f1238a7'),
     'policies/release/signing-identities.json':
-        (V1_SIGNING_IDENTITIES, '5508743312b4eab994edf595bde3481d7596ccf5109cd73795874d5a28fe2f91'),
+        (V1_SIGNING_IDENTITIES, 'b3557706dd19cbb11f262fe2fd05b0cb821bcbe98d287ea6831e5bb5c9ab3c7c'),
     'policies/release/promotion-quarantine.json':
         (V1_PROMOTION_QUARANTINE, 'a9f6c2579b6d1e4e9b5e2bf2e9d4f1c9bee186f36c459b7262b4493b99c63a1e'),
 }
@@ -213,9 +220,16 @@ class ContractSurfaceTests(PolicyCase):
                 self.assertEqual(hashlib.sha256(content).hexdigest(), INITIAL_SHA256[name])
 
     def test_v1_fixtures_are_the_v1_bytes(self):
+        # The signing-identities entry is the sanitized projection (see the module docstring), so
+        # its digest is the projection's own; the I13 object is not reproduced here.
         for path, (content, digest) in V1_SHA256.items():
             with self.subTest(path=path):
                 self.assertEqual(hashlib.sha256(content).hexdigest(), digest)
+
+    def test_the_signing_identities_projection_is_not_the_historical_i13_object(self):
+        size, digest = HISTORICAL_SIGNING_IDENTITIES
+        self.assertNotEqual(len(V1_SIGNING_IDENTITIES), size)
+        self.assertNotEqual(hashlib.sha256(V1_SIGNING_IDENTITIES).hexdigest(), digest)
 
 
 class MatrixLTests(PolicyCase):
@@ -652,7 +666,10 @@ class MatrixITests(PolicyCase):
     def test_i12_empty_list(self):
         self.producers_refused(producers(), C.EMPTY_PRODUCERS, '/producers')
 
-    def test_i13_the_v1_signing_identities_byte_for_byte(self):
+    def test_i13_structural_counterproof_of_the_sanitized_v1_signing_identities(self):
+        # Not the I13 attestation: that one reads the historical V1 bytes (HISTORICAL_SIGNING_IDENTITIES)
+        # and is not repeatable here. This row checks that the V1 shape, without the `producers`
+        # list, is refused with MISSING_FIELD at /policy.
         self.producers_refused(V1_SIGNING_IDENTITIES, C.MISSING_FIELD, '/policy')
 
     def test_i14_one_owner_for_two_producers(self):

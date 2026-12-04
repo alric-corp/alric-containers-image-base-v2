@@ -27,7 +27,7 @@
       "window": null
     },
     "caller_arn": null,
-    "config_sha256": "8fcef72af5a293b3c7db725bff5edc335f680f0197ace00c572d3f1fe63afe15",
+    "config_sha256": "2f3f4aec31c028cfc1bbdc94ebec0d15f3367560aebbc5dd3f6316498a26af1c",
     "executor": {
       "package": "distroless-factory",
       "revision": null,

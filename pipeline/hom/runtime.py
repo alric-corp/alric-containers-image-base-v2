@@ -473,7 +473,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                           'producer': [ref.producer.owner_id, ref.producer.repository_id, ref.producer.repository],
                           'origin': [dev.config.account, dev.config.region], 'target': [cfg.account, cfg.region],
                           'foundation_sha256': digest(canonical(foundation)), 'authority': facts, 'baseline': baseline,
-                          'policies': policies.provenance(),
+                          'policies': policies.provenance,
                           'images': {a: {'dev': repo(dev, a), 'hom': repo(reader, a), 'oci': asdict(graphs[a])}
                                      for a in names}})
         plan_sha = digest(plan)

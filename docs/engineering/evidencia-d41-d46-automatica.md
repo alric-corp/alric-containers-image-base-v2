@@ -148,6 +148,25 @@ A regra é a da #219, "aprovação por política":
 
 O `d46_non_regression.py` tem seis modos. Só o primeiro usa a rede.
 - **`capturar`:** lê as fontes oficiais com o coletor do #215 (`tools/wolfi_monitor/fetch.Collector`: só GET e `https`, cada redirecionamento conferido, início, fim e SHA-256 de cada corpo no `coleta.json`). Para este processo, os hosts são ampliados às fontes oficiais da D46. A versão vem do `PINS` da unidade.
+  - **Sem a API REST do GitHub e sem token** (#217/7371342752). Um identificador sem CVE (um GHSA) é procurado primeiro no OSV. Quando o OSV não o tem, o que acontece com os avisos *unreviewed* (espelhos de uma CVE), ele é lido do `github/advisory-database` como arquivo, em `raw.githubusercontent.com`.
+    - Todos os arquivos vêm do mesmo commit: o que o feed Atom público do repositório (`github.com/github/advisory-database/commits/main.atom`) dá como cabeça.
+    - As CVEs da mesma entrada de `secfixes` só localizam o arquivo: o mês de publicação de cada uma (e o seguinte), em `unreviewed` e em `github-reviewed`.
+    - Quem decide a CVE é o `aliases` do próprio registro, cujo `id` tem de ser o do identificador.
+    - Nenhum GET vai a `api.github.com`, e o `gh api` autenticado saiu.
+    - No ensaio de controle da 22.23.5, a captura antiga fazia 135 GETs REST anônimos, contra o limite de 60 por hora.
+  - **Os registros CVE 5 vêm do pacote do cvelistV5 da (c1), não do `cveawg.mitre.org`** (opção b) da OP 1, #217).
+    - Antes eram 162 GETs por rodada, e um único timeout derrubava a captura; duas rodadas seguidas caíram assim no ensaio de 03/12.
+    - O `capturar` recebe `--cvelist-tag` e `--cvelist-bulk`: a release que a (c1) capturou e a cópia dela do pacote.
+    - Captura a resposta da release e a referência da tag (2 GETs, os mesmos da (c1)) e aceita a cópia só com o tamanho e o SHA-256 publicados na release.
+    - O recorte autentica o pacote pela regra da própria (c1) (`package_problems`) e tira dele cada registro, com a origem `record of the cvelistV5 package (tag …)`.
+    - Um CVE que o recorte precisa e o pacote não tem deixa a captura incompleta (`cves_absent_from_the_package`).
+    - Uma captura anterior, com os registros do `cveawg`, deriva como antes.
+  - **Captura incompleta é explícita.** O `coleta.json` registra:
+    - o estado de cada identificador sem CVE (`resolved`, `not_found`, `not_located`, `transport_failure` ou `ambiguous`), com os resultados de cada leitura;
+    - o commit do `advisory-database`;
+    - `complete`.
+  - Se uma correção fica sem CVE, a captura é salva assim mesmo e termina em `RESULT FAIL incomplete`, com saída 1. Uma recusa 403 ou 429 nunca dá `RESULT PASS`.
+  - O `recortar`, e o `verificar --originais`, recusam uma captura que se declara incompleta. Uma captura anterior a esta regra, sem o campo, continua valendo.
 - **`recortar`:** confere a captura (corpos, instantes) e a assinatura do APKINDEX contra a chave fixada (reuso do `tools/wolfi_monitor/apkindex` do #215). Depois reduz a captura ao que a decisão usa, com o `ORIGENS.json` e o `MANIFEST`.
 - **`recalcular`:** emite o `non-regression.json` no esquema 2 do gerador.
 - **`verificar`:** confere as fontes (`MANIFEST`, links, origens oficiais, instantes, cópias inteiras) e compara byte a byte.
@@ -214,7 +233,16 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
 
 ### 2.5 O que falta, cada parte com reserva própria
 
-1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
+1. **Job de captura só de leitura** (`coverage-capture.yml` e `pipeline/scripts/coverage_capture.py`; #217/7376027022, opção a) de 7372815564).
+   - **Por quê.** Uma recomputação a partir de uma captura nova nunca bate byte a byte com um PR feito de outra captura: cada recorte grava os instantes da própria captura.
+   - **Como.** A captura é feita uma única vez, num job protegido na `develop`, só com `contents: read` e sem token para as ferramentas:
+     - a release assinada (`adquirir` e `montar`);
+     - a medição (`medir`, sem rede);
+     - a c1 da candidata primeiro; depois a D46 e a c3, ambas no pacote exato do cvelistV5 da c1 (`--cvelist-tag` com `--cvelist-bulk` ou `--local cvelist-bulk`, a cópia aceita pelo digest publicado na release). Os registros CVE 5 da D46 saem desse pacote, não do `cveawg`.
+   - **A `proposta/`.** Sem rede, depois das capturas, o mesmo código deriva os arquivos do PR da classe: o recorte e a evidência D46, verificados de novo contra a captura; o fechamento composto duas vezes com os mesmos bytes; e o assessment do `avaliar`.
+   - **O artifact** `coverage-capture-r<run>-a<tentativa>` (90 dias, RD-09) traz `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` (o pacote do cvelistV5, uma vez só) e o `MANIFEST.json`. O manifesto tem o SHA-256 de cada arquivo, o commit de confiança, o pacote e `shared`, que diz onde cada captura tinha o pacote.
+   - **Falha.** Qualquer passo que não passe derruba o job sem artifact.
+   - **Consumo.** O consumidor da classe autentica o run (run, tentativa, commit e digest do artifact) e deriva tudo de novo, offline, dos mesmos bytes. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
 2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2). Do lado D46, o `verificar --json` e a separação entre código e chave confiáveis e dados da candidata (§2.2) são a interface que o verificador consome. O encadeamento proposto, todo a partir do checkout protegido e com a candidata como dado, é:
    1. o produtor (`release_evidence.py verificar --escopo release --json`) exige `reproduced`;
    2. a D46 (`d46_non_regression.py verificar --json`) exige `reproduced`;

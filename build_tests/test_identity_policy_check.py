@@ -218,12 +218,12 @@ class FunctionMutants(unittest.TestCase):
         self.assertIn('V-4', ids(ipc.verify(matrix, MATRIX)))
 
     def test_hom_function_with_needs(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'promote_hom')['needs'] = {'P-4a': ['ecr:PutImage']}
         self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
 
     def test_hom_function_not_marked_pending(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'approve_hom')['status'] = 'DEV completo'
         self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
 
@@ -995,11 +995,39 @@ class BindingV11(unittest.TestCase):
                          sorted(WORKFLOWS))
 
 
+HOM_FILES = {'approve_hom': 'approve-policy-hom.yml', 'promote_hom': 'promote-hom.yml',
+             'recover_hom': 'recover-hom.yml'}
+
+
+def hom_needs(item):
+    return item['planned_needs'] if 'planned_needs' in item else item['needs']
+
+
+def pending_hom_matrix():
+    """The pending fixture is explicit even when the on-disk matrix has already been materialized."""
+    matrix = mutant()
+    matrix['role_hom']['status'] = 'NAO_PROVISIONADA'
+    matrix['role_hom'].pop('read_back', None)
+    matrix['workflows'] = [row for row in matrix['workflows'] if row['file'] not in HOM_FILES.values()]
+    for name, file in HOM_FILES.items():
+        item = function(matrix, name)
+        needs = hom_needs(item)
+        item.update(status='PENDENTE', needs={}, workflows=[], planned_needs=needs, planned_workflows=[
+            {'file': file, 'template': 'pipeline/hom/' + file, 'installed': False, 'triggers': ['workflow_dispatch'],
+             'id_token': True, 'assumes_role': True}])
+    return matrix
+
+
 class HomBlockV12(unittest.TestCase):
     def test_the_real_block_is_one_external_role_not_provisioned(self):
         block = MATRIX['role_hom']
-        self.assertEqual((block['count'], block['environment'], block['external_to_iac'], block['status'], block['decision']),
-                         (1, 'HOM', True, 'NAO_PROVISIONADA', 'D57'))
+        self.assertEqual((block['count'], block['environment'], block['external_to_iac'], block['decision']),
+                         (1, 'HOM', True, 'D57'))
+        if block['status'] == 'NAO_PROVISIONADA':
+            self.assertFalse(set(HOM_FILES.values()) & set(WORKFLOWS))
+        else:
+            self.assertTrue(ipc.hom_provisioned(MATRIX))
+            self.assertLessEqual(set(HOM_FILES.values()), set(WORKFLOWS))
         self.assertEqual(ipc.check_hom_block(MATRIX, WORKFLOWS), [])
 
     def test_the_foundation_reads_object_lock_and_encryption_on_the_hom_bucket(self):
@@ -1007,7 +1035,7 @@ class HomBlockV12(unittest.TestCase):
         self.assertLessEqual(required, set(hom(MATRIX, 'H-1')['actions']))
         for name in ('approve_hom', 'promote_hom'):
             with self.subTest(function=name):
-                self.assertLessEqual(required, set(function(MATRIX, name)['planned_needs']['H-1']))
+                self.assertLessEqual(required, set(hom_needs(function(MATRIX, name))['H-1']))
 
     def test_the_hom_classes_have_no_dev_resource_and_no_destructive_or_iam_action(self):
         for item in MATRIX['role_hom']['classes']:
@@ -1017,98 +1045,98 @@ class HomBlockV12(unittest.TestCase):
                 self.assertNotRegex(action, r'Delete|\*|CreateRepository|PutBucket|PutLifecycle')
 
     def test_block_missing(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         del matrix['role_hom']
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 the matrix must declare the HOM role block'))
 
     def test_block_not_external_wrong_environment_or_status(self):
         for key, value, text in (('external_to_iac', False, 'external to the IaC'), ('environment', 'DEV', 'environment HOM'),
                                  ('status', 'PROVISIONADA', 'neither NAO_PROVISIONADA')):
-            matrix = mutant()
+            matrix = pending_hom_matrix()
             matrix['role_hom'][key] = value
             self.assertTrue(any(text in item for item in messages(ipc.verify(matrix, MATRIX), 'V-12')), key)
 
     def test_second_hom_role_per_account(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         matrix['role_hom']['count'] = 2
         self.assertTrue(any('per account (HOM)' in item for item in messages(ipc.verify(matrix, MATRIX), 'V-1')))
 
     def test_dev_class_inside_the_hom_role_and_the_reverse(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         hom(matrix, 'H-1')['env'] = 'DEV'
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 H-1: class of environment DEV in the HOM role'))
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         klass(matrix, 'P-1')['env'] = 'HOM'
         self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
 
     def test_class_id_declared_in_both_roles(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         hom(matrix, 'H-1')['id'] = 'P-1'
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 P-1: class id declared twice'))
 
     def test_hom_wildcard_forbidden_service_and_destructive_action(self):
         for action, rule in (('s3:*', 'V-1'), ('iam:PassRole', 'V-1'), ('ecr:BatchDeleteImage', 'V-1'), ('sts:AssumeRole', 'V-1')):
-            matrix = mutant()
+            matrix = pending_hom_matrix()
             hom(matrix, 'H-6')['actions'].append(action)
             self.assertIn(rule, ids(ipc.verify(matrix, MATRIX)), action)
 
     def test_hom_trust_is_checked_like_the_dev_trust(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         matrix['role_hom']['trust']['audience_exact'] = False
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-7 T-R3 (HOM)'))
 
     def test_dev_function_needing_a_hom_class(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'detection')['needs']['H-1'] = ['s3:ListBucket']
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: DEV function needs the HOM class H-1'))
 
     def test_hom_function_that_writes_in_dev(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'promote_hom')['planned_needs']['P-3'] = ['s3:PutObject']
         found = ipc.verify(matrix, MATRIX)
         self.assertTrue(messages(found, 'V-12 promote_hom: HOM function writes s3:PutObject@P-3'))
         self.assertTrue(messages(found, 'V-4 promote_hom: aggregates s3:PutObject@P-3'))
 
     def test_planned_need_that_the_hom_class_does_not_grant(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'approve_hom')['planned_needs']['H-3'].append('s3:DeleteObject')
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-3 approve_hom: s3:DeleteObject is not granted by H-3'))
 
     def test_dropping_the_owner_of_a_planned_write_is_a_weakening(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         del matrix['rules']['exclusive_writes']['ecr:PutImage@H-6']
         found = ipc.verify(matrix, MATRIX)
         self.assertIn('V-10', ids(found))  # a dropped owner entry is also a weakening against the base
 
     def test_planned_write_owned_by_the_other_function(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'approve_hom')['planned_needs']['H-6'] = ['ecr:PutImage']
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 approve_hom: aggregates ecr:PutImage@H-6'))
 
     def test_read_only_hom_function_cannot_plan_a_write(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'approve_hom')['read_only'] = True
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-2 approve_hom'))
 
     def test_planned_workflow_installed_before_the_role_is_read_back(self):
         texts = dict(WORKFLOWS)
         texts['promote-hom.yml'] = DISPATCH
-        found = ipc.verify(mutant(), MATRIX, texts)
+        found = ipc.verify(pending_hom_matrix(), MATRIX, texts)
         self.assertTrue(messages(found, 'V-12 promote-hom.yml: installed in the workflows folder before the HOM role was read back'))
         self.assertTrue(messages(found, 'V-5 promote-hom.yml: workflow on disk is not in the matrix'))
 
     def test_planned_workflow_also_in_the_matrix_or_planned_twice(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         matrix['workflows'].append({'file': 'approve-policy-hom.yml', 'function': 'approve_hom', 'triggers': ['workflow_dispatch'],
                                     'id_token': True, 'assumes_role': True})
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned and also installed'))
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'promote_hom')['planned_workflows'].append(
             dict(function(matrix, 'approve_hom')['planned_workflows'][0]))
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 approve-policy-hom.yml: planned twice'))
 
     def test_planned_workflow_must_be_marked_not_installed_and_dispatch_only(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         entry = function(matrix, 'promote_hom')['planned_workflows'][0]
         entry['installed'] = True
         entry['triggers'] = ['workflow_dispatch', 'push']
@@ -1116,44 +1144,29 @@ class HomBlockV12(unittest.TestCase):
         self.assertEqual(len(found), 2)
 
     def test_dev_function_cannot_carry_a_plan(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'detection')['planned_workflows'] = [dict(
             function(matrix, 'promote_hom')['planned_workflows'][0], file='x.yml')]
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-12 detection: planned needs or workflows not allowed'))
 
     def test_hom_function_with_installed_needs_while_not_provisioned_is_v8(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
         self.assertIn('V-8', ids(ipc.verify(matrix, MATRIX)))
 
     def test_after_the_read_back_the_plan_moves_into_needs_and_workflows(self):
-        matrix = mutant()
-        matrix['role_hom']['status'] = 'READ_BACK'
-        matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
-        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml'),
-                           ('recover_hom', 'recover-hom.yml')):
-            item = function(matrix, name)
-            item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
-            del item['planned_workflows']
-            item['status'] = 'HOM completo'
-            matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
-                                        'id_token': True, 'assumes_role': True})
-        texts = dict(WORKFLOWS)
-        for file in ('approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'):
-            texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
-                           '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
+        matrix, texts = self.installed_tree(dict(READ_BACK_PROOF))
         self.assertEqual(ipc.verify(matrix, MATRIX, texts), [])
         # the same tree with the plan left behind is refused
         function(matrix, 'approve_hom')['planned_needs'] = {'H-1': ['s3:ListBucket']}
         self.assertTrue(messages(ipc.verify(matrix, MATRIX, texts), 'V-12 approve_hom: planned needs or workflows not allowed'))
 
     def installed_tree(self, read_back):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         matrix['role_hom']['status'] = 'READ_BACK'
         if read_back is not None:
             matrix['role_hom']['read_back'] = read_back
-        for name, file in (('approve_hom', 'approve-policy-hom.yml'), ('promote_hom', 'promote-hom.yml'),
-                           ('recover_hom', 'recover-hom.yml')):
+        for name, file in HOM_FILES.items():
             item = function(matrix, name)
             item['needs'], item['workflows'] = item.pop('planned_needs'), [file]
             del item['planned_workflows']
@@ -1161,7 +1174,7 @@ class HomBlockV12(unittest.TestCase):
             matrix['workflows'].append({'file': file, 'function': name, 'triggers': ['workflow_dispatch'],
                                         'id_token': True, 'assumes_role': True})
         texts = dict(WORKFLOWS)
-        for file in ('approve-policy-hom.yml', 'promote-hom.yml', 'recover-hom.yml'):
+        for file in HOM_FILES.values():
             texts[file] = ('name: x\non:\n  workflow_dispatch:\npermissions: {}\njobs:\n  a:\n    permissions:\n'
                            '      id-token: write\n    env:\n      ROLE: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}\n')
         return matrix, texts
@@ -1194,27 +1207,27 @@ class HomBlockV12(unittest.TestCase):
                 self.assertFalse(ipc.hom_provisioned(matrix), (key, value))
 
     def test_the_reference_does_not_matter_while_the_role_is_not_provisioned(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         matrix['role_hom']['read_back'] = dict(READ_BACK_PROOF)
         self.assertFalse(ipc.hom_provisioned(matrix))
-        self.assertEqual(ipc.check_hom_block(matrix, WORKFLOWS), [])
+        self.assertEqual(ipc.check_hom_block(matrix, set(WORKFLOWS) - set(HOM_FILES.values())), [])
 
     def test_recovery_operates_only_in_hom_and_never_uploads_layers(self):
-        planned = function(MATRIX, 'recover_hom')['planned_needs']
-        self.assertEqual(set(planned), {'H-1', 'H-2', 'H-3', 'H-4', 'H-5', 'H-6'})
-        self.assertEqual(set(planned['H-6']), {'ecr:GetDownloadUrlForLayer', 'ecr:PutImage'})
-        self.assertEqual(planned['H-3'], ['s3:PutObject'])
-        self.assertEqual(set(planned['H-4']), {'s3:GetObject', 's3:PutObject'})
+        needs = hom_needs(function(MATRIX, 'recover_hom'))
+        self.assertEqual(set(needs), {'H-1', 'H-2', 'H-3', 'H-4', 'H-5', 'H-6'})
+        self.assertEqual(set(needs['H-6']), {'ecr:GetDownloadUrlForLayer', 'ecr:PutImage'})
+        self.assertEqual(needs['H-3'], ['s3:PutObject'])
+        self.assertEqual(set(needs['H-4']), {'s3:GetObject', 's3:PutObject'})
 
     def test_the_hom_functions_read_dev_only(self):
         for name in ('approve_hom', 'promote_hom'):
-            for class_id, actions in function(MATRIX, name)['planned_needs'].items():
+            for class_id, actions in hom_needs(function(MATRIX, name)).items():
                 if class_id.startswith('P-'):
                     self.assertFalse([a for a in actions if ipc.is_write(a, MATRIX['rules']['write_action_prefixes'])], class_id)
 
     def test_excess_reports_hom_functions_only_when_they_have_needs(self):
-        self.assertNotIn('approve_hom', ipc.excess(MATRIX))
-        matrix = mutant()
+        matrix = pending_hom_matrix()
+        self.assertNotIn('approve_hom', ipc.excess(matrix))
         function(matrix, 'approve_hom')['needs'] = {'H-1': ['s3:ListBucket']}
         self.assertTrue(all(key.endswith(tuple(f'@H-{n}' for n in range(1, 7))) for key in ipc.excess(matrix)['approve_hom']))
 
@@ -1311,7 +1324,7 @@ class RulesAgainstTheBase(unittest.TestCase):
         self.assertEqual(messages(ipc.verify(matrix), 'V-4'), [])  # the matrix alone, with no base, would accept it
 
     def test_the_key_declared_by_the_base_is_accepted_for_its_owner(self):
-        matrix = mutant()
+        matrix = pending_hom_matrix()
         self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-4'), [])
         function(matrix, 'approve_hom')['planned_needs']['H-6'] = ['ecr:PutImage']  # owned by promote_hom only
         self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-4 approve_hom: aggregates ecr:PutImage@H-6'))

@@ -13,11 +13,14 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -183,6 +186,29 @@ def package(records: dict[str, dict]) -> bytes:
     return outer.getvalue()
 
 
+def package_of(members, outer=("cves.zip",)) -> bytes:
+    """A package with ``members`` (name, bytes) written in order. A name may come twice: zipfile warns and writes a
+    second physical member under the same name."""
+    import warnings
+    inner, bulk = io.BytesIO(), io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "Duplicate name": the second physical member is the case
+        with zipfile.ZipFile(inner, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(bulk, "w") as archive:
+            for name in outer:
+                archive.writestr(name, inner.getvalue())
+    return bulk.getvalue()
+
+
+def members_in(bulk: bytes) -> list[tuple[str, bytes]]:
+    """The physical members of the archive inside a package, in order, each read by its own entry."""
+    with zipfile.ZipFile(io.BytesIO(bulk)) as outer:
+        with zipfile.ZipFile(io.BytesIO(outer.read(outer.infolist()[0]))) as inner:
+            return [(info.filename, inner.read(info)) for info in inner.infolist()]
+
+
 class Fixture:
     """A capture in the collector's format, the approved releases and the pinned package swapped in."""
 
@@ -235,7 +261,7 @@ class Fixture:
         (cap / "coleta.json").write_text(json.dumps({"schema": 1, "records": records, "units": list(self.units)}))
         return cap
 
-    def release(self, unit):
+    def release(self, unit, candidate=None):
         version, files = self.node[unit]
         body = self.bodies.get(f"node-{version}", (None, tarball(version, files), None))[1]
         return version, sha(body), {"zlib": self.inventory_zlib, "icu": "78.3", "nghttp2": "1.69.0", "sqlite": "3.54.1"}
@@ -534,7 +560,7 @@ class SourceTests(SourceProofCase):
     def test_a_node_source_that_is_not_the_approved_one_is_not_read(self):
         fixture = Fixture(self.tmp)
         proof.CVELIST = fixture.pinned
-        proof.unit_release = lambda unit: (fixture.release(unit)[0], "0" * 64, fixture.release(unit)[2])
+        proof.unit_release = lambda unit, candidate=None: (fixture.release(unit)[0], "0" * 64, fixture.release(unit)[2])
         cap = fixture.write_capture()
         proof.recortar(cap, self.tmp / "fontes")
         proposal = proof.decidir(proof.Sources(self.tmp / "fontes"))
@@ -579,14 +605,19 @@ class SourceTests(SourceProofCase):
             def iso(_):
                 return "2026-12-01T00:00:00Z"
 
+        # Since #217/7376027022 the digest is the one the release publishes for its asset (the producer hands the c1's
+        # package to the c3), no longer a constant of this file: another digest or another size is refused before the copy.
         local = self.tmp / "bulk"
         local.write_bytes(b"not the package")
-        with self.assertRaisesRegex(proof.ProofError, "not the pinned one"):
-            proof._declare_package(Clock, local, self.tmp / "target")
+        url = "https://github.com/CVEProject/cvelistV5/releases/download/t/a_all_CVEs_at_midnight.zip.zip"
+        for published, size in ((f"sha256:{'0' * 64}", len(b"not the package")), (f"sha256:{sha(b'not the package')}", 1),
+                                (sha(b"not the package"), len(b"not the package")), (None, len(b"not the package"))):
+            with self.subTest(published=published, size=size), \
+                    self.assertRaisesRegex(proof.ProofError, "not the one the release publishes"):
+                proof._declare_package(Clock, local, self.tmp / "target", url, size, published)
         self.assertFalse((self.tmp / "target").exists())
-        proof.CVELIST = {**proof.CVELIST, "sha256": sha(b"not the package"), "bytes": len(b"not the package")}
-        doc = proof._declare_package(Clock, local, self.tmp / "target")
-        self.assertEqual((doc["outcome"], (self.tmp / "target").read_bytes()), ("declared", b"not the package"))
+        doc = proof._declare_package(Clock, local, self.tmp / "target", url, len(b"not the package"), f"sha256:{sha(b'not the package')}")
+        self.assertEqual((doc["outcome"], doc["url"], (self.tmp / "target").read_bytes()), ("declared", url, b"not the package"))
 
 
 class ParserTests(unittest.TestCase):
@@ -606,6 +637,487 @@ class ParserTests(unittest.TestCase):
                                                           "cited": [["madler/zlib", "v1", "gzread.c", 5, 5]]})
         self.assertEqual(proof.references("sqlite", doc)["cited"], [["sqlite/sqlite", "t", "src/shell.c.in", 1, 3]])
 
+
+
+def candidate_tree(base: Path, unit: str, version: str, inventory: dict, *, pins_version=None, assessment_inventory=None):
+    """(c4) A candidate as data: <repo>/pipeline/release/<unit>/v<version>/ with PINS, SHASUMS256.txt and its signature,
+    and the measurement of node_gate.py medir bound to that PINS. ``assessment_inventory`` also writes a coverage
+    assessment in the candidate tree (bound to the same executables), which the tools must never read."""
+    gate = proof.node_gate()
+    repo = base / "repo"
+    release = repo / "pipeline" / "release" / unit / f"v{version}"
+    release.mkdir(parents=True)
+    binaries = {arch: sha(f"{unit}-{version}-{arch}".encode()) for arch in gate.ARCHES}
+    names = {arch: f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+    tarballs = {names[arch]: sha(f"tarball-{arch}-{version}".encode()) for arch in gate.ARCHES}
+    source = sha(f"source-{version}".encode())
+    pins = (f"version {pins_version or version}\n" + "".join(f"tarball {n} {h}\n" for n, h in sorted(tarballs.items()))
+            + "".join(f"binary {gate.ARCHES[a]} {binaries[a]}\n" for a in sorted(gate.ARCHES))).encode()
+    (release / "PINS").write_bytes(pins)
+    (release / "SHASUMS256.txt").write_text(f"{source}  node-v{version}.tar.xz\n" + "".join(f"{h}  {n}\n" for n, h in sorted(tarballs.items())))
+    (release / "SHASUMS256.txt.sig").write_bytes(b"fixture signature")
+    measured = {"schema": gate.MEASUREMENT_SCHEMA, "unit": unit, "version": version, "pins_sha256": sha(pins),
+                "runtime_image": "fixture", "subjects": [
+                    {"architecture": a, "elf_machine": gate.ELF_MACHINES[a], "node_sha256": binaries[a], "tarball": names[a],
+                     "tarball_sha256": tarballs[names[a]], "versions": {}, "inventory": dict(inventory), "empty_keys": []}
+                    for a in sorted(gate.ARCHES)]}
+    medicao = base / "medicao.json"
+    medicao.write_text(json.dumps(measured))
+    if assessment_inventory is not None:
+        coverage = repo / "pipeline" / "release" / unit / "coverage"
+        coverage.mkdir(parents=True)
+        (coverage / "assessment.json").write_text(json.dumps({"subjects": [
+            {"architecture": a, "node_sha256": binaries[a], "inventory": dict(assessment_inventory)} for a in sorted(gate.ARCHES)]}))
+    return {"unit": unit, "repo": repo, "version": version, "medicao": medicao}, {"source": source, "pins": pins, "measured": measured}
+
+
+class CandidateTests(unittest.TestCase):
+    """(c4): a candidate is read with the code and keys of this checkout and the candidate tree only as data; its
+    inventory is the authenticated measurement bound to its PINS, never its own assessment; anything partial, other
+    or divergent is refused (ProofError), never read in part. Without a candidate, the approved release as before."""
+
+    INVENTORY = {"zlib": "1.3.2", "icu": "78.4", "nghttp2": "1.70.1", "sqlite": "3.54.2"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def tree(self, **options):
+        return candidate_tree(self.base / f"c{len(list(self.base.iterdir()))}", "nodejs22", "22.99.1", self.INVENTORY, **options)
+
+    def test_the_inventory_is_the_measured_one_bound_to_the_pins_never_the_candidate_assessment(self):
+        candidate, made = self.tree(assessment_inventory={"zlib": "0.0.1"})
+        version, inventory, binding = proof.candidate_inventory("nodejs22", candidate)
+        self.assertEqual((version, inventory), ("22.99.1", self.INVENTORY))
+        self.assertEqual(binding, {"pins_sha256": sha(made["pins"]), "medicao_sha256": sha(candidate["medicao"].read_bytes())})
+        # the candidate's assessment given as the measurement is not a measurement: refused
+        assessment = candidate["repo"] / "pipeline/release/nodejs22/coverage/assessment.json"
+        with self.assertRaisesRegex(proof.ProofError, "cannot be read"):
+            proof.candidate_inventory("nodejs22", {**candidate, "medicao": assessment})
+
+    def test_a_candidate_whose_pins_diverges_from_the_measurement_is_refused(self):
+        cases = {
+            "another PINS": (lambda m, made: m.update(pins_sha256="0" * 64), "not of the PINS of the candidate"),
+            "another executable": (lambda m, made: m["subjects"][0].update(node_sha256="0" * 64), "not of the executables"),
+            "another tarball": (lambda m, made: m["subjects"][1].update(tarball_sha256="0" * 64), "not of the executables"),
+            "another version": (lambda m, made: m.update(version="22.99.2"), "is not of the candidate"),
+            "another unit": (lambda m, made: m.update(unit="nodejs24"), "cannot be read"),
+        }
+        for case, (change, message) in cases.items():
+            with self.subTest(case=case):
+                candidate, made = self.tree()
+                measured = json.loads(candidate["medicao"].read_text())
+                change(measured, made)
+                candidate["medicao"].write_text(json.dumps(measured))
+                with self.assertRaisesRegex(proof.ProofError, message):
+                    proof.candidate_inventory("nodejs22", candidate)
+        candidate, _ = self.tree(pins_version="22.99.2")  # a PINS that declares another version than its directory
+        with self.assertRaisesRegex(proof.ProofError, "PINS of v22.99.1 declares"):
+            proof.candidate_inventory("nodejs22", candidate)
+
+    def test_a_partial_or_other_candidate_is_refused(self):
+        candidate, _ = self.tree()
+        cases = {
+            "no measurement": ({**candidate, "medicao": None}, "needs --repo, --version and --medicao"),
+            "no version": ({**candidate, "version": None}, "needs --repo, --version and --medicao"),
+            "another unit": ({**candidate, "unit": "nodejs24"}, "not of nodejs22"),
+            "a version that is not a directory of the candidate": ({**candidate, "version": "22.99.3"}, "is not a release directory"),
+            "the trusted checkout as the candidate": ({**candidate, "repo": proof.TRUST_ROOT}, "is the trusted checkout"),
+        }
+        for case, (given, message) in cases.items():
+            with self.subTest(case=case), self.assertRaisesRegex(proof.ProofError, message):
+                proof.candidate_inventory("nodejs22", given)
+        link = self.base / "linked"
+        link.symlink_to(candidate["repo"], target_is_directory=True)
+        with self.assertRaisesRegex(proof.ProofError, "is a link"):  # the candidate tree itself is never followed
+            proof.candidate_inventory("nodejs22", {**candidate, "repo": link})
+        inner, _ = self.tree()  # a release directory that is a link inside the candidate tree is not one of its releases
+        real = inner["repo"] / "pipeline/release/nodejs22/v22.99.1"
+        moved = self.base / "elsewhere"
+        real.rename(moved)
+        real.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(proof.ProofError, "is not a release directory"):
+            proof.candidate_inventory("nodejs22", inner)
+
+    def test_the_source_of_a_candidate_comes_from_its_manifest_once_the_trusted_keys_verify_it(self):
+        candidate, made = self.tree()
+        tool = proof.d46()
+        crypto = tool._trusted_module("pipeline.recipe_generator.crypto")
+        resolver = tool._trusted_module("pipeline.recipe_generator.resolver")
+        models = tool._trusted_module("pipeline.recipe_generator.models")
+        seen = {}
+
+        def trust(**kwargs):
+            seen["trust"] = kwargs
+            return "the trust of the checkout"
+
+        def verify(**kwargs):
+            seen["verify"] = kwargs
+
+        with patch.object(resolver, "load_trust_policy", side_effect=trust), patch.object(crypto, "verify_manifest_signature", side_effect=verify):
+            version, source, inventory = proof.candidate_release("nodejs22", candidate)
+        self.assertEqual((version, source, inventory), ("22.99.1", made["source"], self.INVENTORY))
+        self.assertEqual(seen["trust"]["git_dir"], proof.TRUST_ROOT)  # the keys of this checkout, never of the candidate
+        self.assertRegex(seen["trust"]["trust_commit"], "^[0-9a-f]{40}$")
+        self.assertEqual((seen["verify"]["trust"], seen["verify"]["pins_text"], seen["verify"]["signature_bytes"]),
+                         ("the trust of the checkout", made["pins"].decode(), b"fixture signature"))
+        refusal = models.RecipeGenerationError("INVALID_SIGNATURE", "the verifier rejects the signature")
+        with patch.object(resolver, "load_trust_policy", side_effect=trust), \
+                patch.object(crypto, "verify_manifest_signature", side_effect=refusal), \
+                self.assertRaisesRegex(proof.ProofError, "not proven: INVALID_SIGNATURE"):
+            proof.candidate_release("nodejs22", candidate)
+        self.assertEqual(proof.unit_release("nodejs22")[0], proof.d46().release_version(proof.TRUST_ROOT, "nodejs22", None))
+
+    def test_a_run_of_a_candidate_is_of_its_unit_alone(self):
+        candidate, _ = self.tree()
+        with self.assertRaisesRegex(proof.ProofError, "evaluated alone"):
+            proof._candidate_units(["nodejs22", "nodejs24"], candidate)
+        with self.assertRaisesRegex(proof.ProofError, "evaluated alone"):
+            proof._candidate_units(["nodejs24"], candidate)
+        self.assertEqual(proof._candidate_units(["nodejs22"], candidate), ["nodejs22"])
+        self.assertEqual(proof._candidate_units(("nodejs22", "nodejs24"), None), ["nodejs22", "nodejs24"])
+
+    def test_the_arguments_name_a_whole_candidate_or_none(self):
+        parse = lambda *argv: proof.argparse.Namespace(repo=argv[0], version=argv[1], medicao=argv[2])
+        self.assertIsNone(proof.candidate_of(parse(None, None, None), ["nodejs22", "nodejs24"]))
+        with self.assertRaisesRegex(proof.ProofError, "together"):
+            proof.candidate_of(parse(Path("r"), None, None), ["nodejs22"])
+        with self.assertRaisesRegex(proof.ProofError, "alone"):
+            proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22", "nodejs24"])
+        self.assertEqual(proof.candidate_of(parse(Path("r"), "22.99.1", Path("m")), ["nodejs22"])["unit"], "nodejs22")
+
+    def test_each_architecture_is_bound_to_the_official_tarball_of_its_version_in_the_pins(self):
+        # Codex A, P2 (#217/7366255535): the name that looked the tarball up in the PINS came from the subject itself, so a
+        # subject with no tarball, or with the name and digest of the other architecture, passed. The name is now the official
+        # one of the version and the architecture, the PINS must list it, and both digests must be the PINS's.
+        gate = proof.node_gate()
+        names = {arch: f"node-v22.99.1-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+
+        def arm64(m):
+            return next(s for s in m["subjects"] if s["architecture"] == "arm64")
+
+        def amd64(m):
+            return next(s for s in m["subjects"] if s["architecture"] == "amd64")
+
+        cases = {
+            "no tarball in one architecture": lambda m: [arm64(m).pop(k) for k in ("tarball", "tarball_sha256")],
+            "the tarball of the other architecture": lambda m: arm64(m).update(tarball=amd64(m)["tarball"], tarball_sha256=amd64(m)["tarball_sha256"]),
+            "the right name with the other digest": lambda m: arm64(m).update(tarball_sha256=amd64(m)["tarball_sha256"]),
+            "the tarball of another version": lambda m: arm64(m).update(tarball="node-v22.99.0-linux-arm64.tar.xz"),
+            "no executable digest": lambda m: amd64(m).pop("node_sha256"),
+            "the executable of the other architecture": lambda m: amd64(m).update(node_sha256=arm64(m)["node_sha256"]),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                candidate, _ = self.tree()
+                measured = json.loads(candidate["medicao"].read_text())
+                change(measured)
+                candidate["medicao"].write_text(json.dumps(measured))
+                with self.assertRaisesRegex(proof.ProofError, r"not of the executables of the PINS of the candidate \(node-v22\.99\.1-linux-"):
+                    proof.candidate_inventory("nodejs22", candidate)
+        # a PINS that does not list the official tarball of one architecture (only another name with its digest), with a
+        # measurement bound to that very PINS, is refused too: the subject's name is never the key
+        candidate, made = self.tree()
+        pins = made["pins"].replace(names["arm64"].encode(), b"node-v22.99.1-headers.tar.xz")
+        pins_file = candidate["repo"] / "pipeline/release/nodejs22/v22.99.1/PINS"
+        pins_file.write_bytes(pins)
+        measured = json.loads(candidate["medicao"].read_text())
+        measured["pins_sha256"] = sha(pins)
+        arm64(measured).update(tarball="node-v22.99.1-headers.tar.xz")
+        candidate["medicao"].write_text(json.dumps(measured))
+        with self.assertRaisesRegex(proof.ProofError, r"arm64: the measurement is not of the executables .*linux-arm64"):
+            proof.candidate_inventory("nodejs22", candidate)
+        # the same PINS, the subject with the official name and no digest at all: the PINS must list the name
+        arm64(measured).update(tarball=names["arm64"])
+        arm64(measured).pop("tarball_sha256")
+        candidate["medicao"].write_text(json.dumps(measured))
+        with self.assertRaisesRegex(proof.ProofError, r"arm64: the measurement is not of the executables .*linux-arm64"):
+            proof.candidate_inventory("nodejs22", candidate)
+        whole, _ = self.tree()  # the control: the whole measurement passes
+        self.assertEqual(proof.candidate_inventory("nodejs22", whole)[0], "22.99.1")
+
+    def test_the_binding_names_the_bytes_that_were_read_and_a_measurement_that_changes_meanwhile_is_refused(self):
+        candidate, _ = self.tree()
+        gate = proof.node_gate()
+        real = gate.measurement_of
+
+        def changing(unit, path):
+            result = real(unit, path)
+            path.write_bytes(path.read_bytes() + b" ")
+            return result
+
+        with patch.object(gate, "measurement_of", side_effect=changing), \
+                self.assertRaisesRegex(proof.ProofError, "changed while it was read"):
+            proof.candidate_inventory("nodejs22", candidate)
+        link = self.base / "medicao-link.json"
+        link.symlink_to(candidate["medicao"])
+        with self.assertRaisesRegex(proof.ProofError, "cannot be read"):  # never through a link, for the digest too
+            proof.candidate_inventory("nodejs22", {**candidate, "medicao": link})
+
+
+class CandidateProofTests(SourceProofCase):
+    """(c4, Codex A P2 #217/7366255535): the proof of a candidate names the PINS and the measurement its cut is bound to,
+    so the composition can refuse a proof cut on another measurement; the proof of the approved release names none."""
+
+    def cut(self, fixture, name, candidate=None, binding=None):
+        proof.CVELIST = fixture.pinned
+        proof.unit_release = fixture.release
+        cap = fixture.write_capture()
+        out = self.tmp / name
+        with patch.object(proof, "candidate_inventory", side_effect=lambda unit, given: ("22.1.0", {}, binding)):
+            proof.recortar(cap, out, candidate)
+        return proof.decidir(proof.Sources(out))
+
+    def test_the_proof_of_a_candidate_names_the_pins_and_measurement_of_its_cut(self):
+        a = {"pins_sha256": "1" * 64, "medicao_sha256": "2" * 64}
+        b = {"pins_sha256": "1" * 64, "medicao_sha256": "3" * 64}  # the same PINS, another measurement
+        candidate = {"unit": "nodejs22", "repo": self.tmp, "version": "22.1.0", "medicao": self.tmp / "m"}
+        one = self.cut(Fixture(self.tmp / "a", units=("nodejs22",)), "a-out", candidate, a)
+        other = self.cut(Fixture(self.tmp / "b", units=("nodejs22",)), "b-out", candidate, b)
+        self.assertEqual((one["units"]["nodejs22"]["candidate"], other["units"]["nodejs22"]["candidate"]), (a, b))
+        drop = lambda doc: {**doc, "units": {u: {k: v for k, v in e.items() if k != "candidate"} for u, e in doc["units"].items()}}
+        self.assertEqual(drop(one)["units"], drop(other)["units"])  # all else equal: only the binding tells them apart
+        approved = self.cut(Fixture(self.tmp / "approved"), "approved-out")
+        self.assertTrue(all("candidate" not in entry for entry in approved["units"].values()))
+
+
+ASSET = "2026-12-01_all_CVEs_at_midnight.zip.zip"
+ASSET_URL = f"https://github.com/CVEProject/cvelistV5/releases/download/{TAG}/{ASSET}"
+
+
+def release_capture(fixture: Fixture, change=None) -> Path:
+    """The capture of the fixture in the form of #217/7376027022: the release answer of the package, the reference of its
+    tag and the package downloaded from the asset of that release (the (c1) closure's form). ``change`` edits the
+    release answer, the reference and the record of the package before they are written."""
+    cap = fixture.write_capture()
+    doc = json.loads((cap / "coleta.json").read_text())
+    bulk = next(r for r in doc["records"] if r["label"] == "cvelist-bulk")
+    release = {"tag_name": TAG, "assets": [{"name": ASSET, "browser_download_url": ASSET_URL, "size": bulk["bytes"],
+                                            "digest": f"sha256:{bulk['sha256']}"}]}
+    ref = {"ref": f"refs/tags/{TAG}", "object": {"sha": PACKAGE_COMMIT, "type": "commit"}}
+    bulk.update(url=ASSET_URL)
+    if change:
+        change(release, ref, bulk)
+    for label, body in (("cvelist-release", json.dumps(release).encode()), ("cvelist-tag", json.dumps(ref).encode())):
+        (cap / "files" / label).write_bytes(body)
+        record = next((r for r in doc["records"] if r["label"] == label), None)
+        if record is None:
+            record = {"label": label, "kind": label, "method": "GET", "meta": None, "started_at": "2026-12-01T00:00:00Z",
+                      "finished_at": "2026-12-01T00:00:01Z", "outcome": "ok", "status": 200, "file": f"files/{label}"}
+            doc["records"].append(record)
+        record.update(url=f"https://api.github.com/repos/CVEProject/cvelistV5/{label}", bytes=len(body), sha256=sha(body))
+    (cap / "coleta.json").write_text(json.dumps(doc))
+    return cap
+
+
+class PackageOfTheClosureTests(SourceProofCase):
+    """#217/7376027022 (option a of 7372815564): the c3 reads the cvelistV5 release the (c1) closure reads, authenticated
+    by the c1's own rule (release answer, tag reference, published SHA-256 and size of the very asset downloaded), so
+    the composition of the two sees one package; a package the release does not publish is unusable, never read."""
+
+    def cut(self, fixture: Fixture, change=None, name="fontes") -> dict:
+        proof.unit_release = fixture.release
+        proof.CVELIST = {**fixture.pinned, "sha256": "0" * 64}  # the pinned constant plays no part in this form
+        cap = release_capture(fixture, change)
+        out = self.tmp / name
+        proof.recortar(cap, out)
+        return proof.decidir(proof.Sources(out))
+
+    def test_the_package_is_the_release_of_the_closure_authenticated_by_its_rule(self):
+        fixture = Fixture(self.tmp / "f")
+        proposal = self.cut(fixture)
+        cvelist = proposal["cvelist"]
+        self.assertEqual((cvelist["usable"], cvelist["tag"], cvelist["commit"], cvelist["asset"], cvelist["sha256"]),
+                         (True, TAG, PACKAGE_COMMIT, ASSET, fixture.pinned["sha256"]))
+        self.assertTrue(all((self.tmp / "fontes" / "cvelist" / f"{label}.json").is_file() for label in ("cvelist-release", "cvelist-tag")))
+        # the very fields the composition compares with the c1's (tag, SHA-256, commit) and the same decisions
+        _, _, pinned = self.run_fixture(Fixture(self.tmp / "p"), "pinned")
+        self.assertEqual(proposal["units"], pinned["units"])
+        closure = proof.closure()
+        c1 = {"tag": TAG, "sha256": fixture.pinned["sha256"], "ref_object": PACKAGE_COMMIT, "usable": True}
+        self.assertEqual((c1["tag"], c1["sha256"], c1["ref_object"]), (cvelist["tag"], cvelist["sha256"], cvelist["commit"]))
+        self.assertTrue(callable(closure.package_problems))
+
+    def test_a_package_the_release_does_not_publish_is_never_read(self):
+        other = f"sha256:{'0' * 64}"
+        cases = {
+            "another published digest": (lambda rel, ref, bulk: rel["assets"][0].update(digest=other), "is not the published"),
+            "no published digest": (lambda rel, ref, bulk: rel["assets"][0].pop("digest"), "publishes no SHA-256"),
+            "another size": (lambda rel, ref, bulk: rel["assets"][0].update(size=1), "truncated or other"),
+            "two packages": (lambda rel, ref, bulk: rel["assets"].append(dict(rel["assets"][0], name="x" + ASSET)), "lists 2 packages"),
+            "downloaded elsewhere": (lambda rel, ref, bulk: bulk.update(url="https://github.com/other/x.zip.zip"), "not downloaded from the asset"),
+            "the tag of another release": (lambda rel, ref, bulk: ref.update(ref="refs/tags/other"), "not the tag of the release"),
+            "a tag that is not a commit": (lambda rel, ref, bulk: ref["object"].update(type="tag"), "does not resolve to a commit"),
+        }
+        for case, (change, reason) in cases.items():
+            with self.subTest(case=case):
+                proposal = self.cut(Fixture(self.tmp / case.replace(" ", "-")), change, name=case.replace(" ", "-") + "-out")
+                self.assertIs(proposal["cvelist"]["usable"], False)
+                self.assertIn(reason, proposal["cvelist"]["reason"])
+                for unit in proposal["units"].values():  # nothing decided from an unread package
+                    self.assertEqual(unit["zlib"]["state"], "INCONCLUSIVE")
+        fixture = Fixture(self.tmp / "no-release")
+        proof.unit_release = fixture.release
+        cap = release_capture(fixture)
+        doc = json.loads((cap / "coleta.json").read_text())
+        next(r for r in doc["records"] if r["label"] == "cvelist-release").update(outcome="http_403", status=403)
+        (cap / "coleta.json").write_text(json.dumps(doc))
+        proof.recortar(cap, self.tmp / "no-release-out")
+        proposal = proof.decidir(proof.Sources(self.tmp / "no-release-out"))
+        self.assertIn("the release of the package was not captured", proposal["cvelist"]["reason"])
+
+    def test_the_capture_takes_the_tag_named_and_the_local_package_only_with_the_published_digest(self):
+        fixture = Fixture(self.tmp / "f")
+        proof.unit_release = fixture.release
+        bulk_bytes = fixture.bodies["cvelist-bulk"][1]
+        local = self.tmp / "c1-bulk"
+        local.write_bytes(bulk_bytes)
+        release = {"tag_name": TAG, "assets": [{"name": ASSET, "browser_download_url": ASSET_URL, "size": len(bulk_bytes),
+                                                "digest": f"sha256:{sha(bulk_bytes)}"}]}
+        ref = {"ref": f"refs/tags/{TAG}", "object": {"sha": PACKAGE_COMMIT, "type": "commit"}}
+        calls = []
+
+        class Collector:
+            def __init__(self, out):
+                self.out, self.records = Path(out), []
+                (self.out / "files").mkdir(parents=True, exist_ok=True)
+
+            def get(self, label, kind, url, meta=None):
+                calls.append(url)
+                body = {proof.CVELIST_RELEASE_URL.format(tag=TAG): json.dumps(release).encode(),
+                        proof.CVELIST_REF_URL.format(tag=TAG): json.dumps(ref).encode()}.get(url)
+                record = {"label": label, "kind": kind, "url": url, "started_at": "2026-12-01T00:00:00Z",
+                          "finished_at": "2026-12-01T00:00:01Z", "outcome": "ok" if body else "http_404"}
+                if body:
+                    (self.out / "files" / label).write_bytes(body)
+                    record.update(status=200, bytes=len(body), sha256=sha(body), file=f"files/{label}")
+                self.records.append(record)
+                return record, body
+
+            def add_declared(self, *args):
+                self.records.append({"label": args[0], "outcome": "declared"})
+
+            def save(self, extra=None):
+                doc = {"schema": 1, "records": self.records, **(extra or {})}
+                (self.out / "coleta.json").write_text(json.dumps(doc))
+                return doc
+
+        import types
+        fake = types.SimpleNamespace(ALLOWED_HOSTS=frozenset(), Collector=Collector, iso=lambda _: "2026-12-01T00:00:00Z",
+                                     utc_now=lambda: None)
+        tool = proof.d46()
+        with patch.object(tool, "_trusted_module", side_effect=lambda name: fake):
+            doc = proof.capturar(self.tmp / "cap", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            self.assertIn(proof.CVELIST_RELEASE_URL.format(tag=TAG), calls)
+            self.assertNotIn(proof.CVELIST_LATEST_URL, calls)
+            self.assertNotIn(ASSET_URL, calls)  # the c1's package, not downloaded again
+            bulk = next(r for r in doc["records"] if r.get("label") == "cvelist-bulk")
+            self.assertEqual((bulk["outcome"], bulk["url"], bulk["sha256"], bulk["meta"]["tag"]),
+                             ("declared", ASSET_URL, sha(bulk_bytes), TAG))
+            local.write_bytes(bulk_bytes + b" ")
+            with self.assertRaisesRegex(proof.ProofError, "not the one the release publishes"):
+                proof.capturar(self.tmp / "cap2", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            calls.clear()
+            proof.capturar(self.tmp / "cap3", ("nodejs22",), {}, None, None)  # no tag named: the newest, as the c1
+            self.assertIn(proof.CVELIST_LATEST_URL, calls)
+            # the answer for the tag named is the release of another tag: no package is taken from it
+            release["tag_name"] = "cve_other"
+            local.write_bytes(bulk_bytes)
+            with self.assertRaisesRegex(proof.ProofError, "needs the release of the package"):
+                proof.capturar(self.tmp / "cap5", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            doc = proof.capturar(self.tmp / "cap6", ("nodejs22",), {}, None, TAG)
+            self.assertFalse([r for r in doc["records"] if r.get("label") in ("cvelist-bulk", "cvelist-tag")])
+            with self.assertRaisesRegex(proof.ProofError, "is not a tag name"):
+                proof.capturar(self.tmp / "cap4", ("nodejs22",), {}, None, "../x")
+
+    def with_package(self, members, outer=("cves.zip",), name="f") -> Fixture:
+        fixture = Fixture(self.tmp / name)
+        bulk = package_of(members, outer)
+        fixture.bodies["cvelist-bulk"] = ("cvelist-bulk", bulk, {})  # the release answer publishes its size and SHA-256
+        fixture.pinned.update(bytes=len(bulk), sha256=sha(bulk))
+        return fixture
+
+    def test_a_package_whose_members_conflict_is_never_read(self):
+        # #217/7385503797 (Codex A): two physical members under one name, and a read by name returns the last one and
+        # hides the first. The package is refused before any record is read: a name held twice whatever its bytes, and
+        # a CVE under two names with different bytes, even when one of them is outside the scope of the scan.
+        plain = members_in(package(RECORDS))
+        path = next(n for n, _ in plain if n.endswith("/CVE-2026-58055.json"))
+        other = json.dumps(record("CVE-2026-58055", vendor="nghttp2", product="nghttp2")).encode()  # the same cveId
+        zlib_path = next(n for n, _ in plain if n.endswith("/CVE-2026-90002.json"))
+        not_zlib = json.dumps(record("CVE-2026-90002")).encode()  # names no zlib: the scan at d744e849 never compared it
+        cases = {
+            "one path, conflicting bytes": (plain + [(path, other)], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "one path, the same bytes": (plain + [(path, dict(plain)[path])], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "the outer archive holds its name twice": (plain, ("cves.zip", "cves.zip"),
+                                                       "the cvelistV5 package holds cves.zip twice"),
+            "two paths, conflicting bytes": (plain + [("b/" + path, other)], ("cves.zip",),
+                                             "CVE-2026-58055 appears twice with different bytes"),
+            "two paths, one outside the scope": (plain + [("b/" + zlib_path, not_zlib)], ("cves.zip",),
+                                                 "CVE-2026-90002 appears twice with different bytes"),
+        }
+        for case, (members, outer, reason) in cases.items():
+            with self.subTest(case=case):
+                slug = case.replace(" ", "-").replace(",", "")
+                fixture = self.with_package(members, outer, slug)
+                proposal = self.cut(fixture, name=slug + "-out")
+                self.assertIs(proposal["cvelist"]["usable"], False)
+                self.assertIn(f"the package cannot be read: {reason}", proposal["cvelist"]["reason"])
+                for unit in proposal["units"].values():  # nothing decided from an unread package
+                    self.assertEqual(unit["zlib"]["state"], "INCONCLUSIVE")
+                self.assertFalse(list((self.tmp / (slug + "-out")).rglob("CVE-*.json")))  # no record cut
+                with self.assertRaisesRegex(proof.ProofError, re.escape(reason)):  # the capture reads it as the cut
+                    proof.scan_package(fixture.root / "capture" / "files" / "cvelist-bulk")
+
+    def test_a_record_under_two_paths_with_the_same_bytes_is_one_record(self):
+        # the rule of the c1 (d41_closure.scan_cvelist), kept: one CVE under two names with the same bytes is that record
+        plain = members_in(package(RECORDS))
+        path, body = next((n, b) for n, b in plain if n.endswith("/CVE-2026-58055.json"))
+        proposal = self.cut(self.with_package(plain + [("b/" + path, body)], name="two"), name="two-out")
+        self.assertIs(proposal["cvelist"]["usable"], True)
+        self.assertEqual(proposal["units"], self.cut(Fixture(self.tmp / "plain"), name="plain-out")["units"])
+        self.assertEqual((self.tmp / "two-out" / "cvelist" / "CVE-2026-58055.json").read_bytes(), body)
+
+
+GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
+requires_gnupg = unittest.skipUnless(
+    all(shutil.which(tool) for tool in GNUPG_TOOLS) or os.environ.get("CI") == "true",
+    "GnuPG (gpg and gpgv) is not installed here; CI runs these tests",
+)
+
+
+@requires_gnupg
+class CandidateSignatureTests(unittest.TestCase):
+    """(c4), the real verifier: the signed release of this checkout (its PINS, SHASUMS256.txt and Node's detached
+    signature) given as a candidate tree is verified with the pinned keys of the trust commit, and its source is the
+    approved one; one byte changed in the manifest is rejected by GnuPG. In CI this always runs (CI=true)."""
+
+    def test_the_real_signed_manifest_of_a_release_verifies_and_a_changed_one_does_not(self):
+        tool, gate = proof.d46(), proof.node_gate()
+        version, source, inventory = proof.unit_release("nodejs22")
+        rel = f"{tool.unit_policy('nodejs22')['release_dir']}/v{version}"
+        with tempfile.TemporaryDirectory() as name:
+            base = Path(name)
+            release = base / "repo" / rel
+            release.mkdir(parents=True)
+            for file in ("PINS", "SHASUMS256.txt", "SHASUMS256.txt.sig"):
+                (release / file).write_bytes(tool.release_file(proof.TRUST_ROOT, f"{rel}/{file}"))
+            pins = (release / "PINS").read_bytes()
+            _, tarballs, binaries = gate.release_pins(pins.decode())
+            names = {arch: f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz" for arch in gate.ARCHES}
+            measured = {"schema": gate.MEASUREMENT_SCHEMA, "unit": "nodejs22", "version": version, "pins_sha256": sha(pins),
+                        "runtime_image": "fixture", "subjects": [
+                            {"architecture": a, "elf_machine": gate.ELF_MACHINES[a], "node_sha256": binaries[gate.ARCHES[a]],
+                             "tarball": names[a], "tarball_sha256": tarballs[names[a]], "versions": {}, "inventory": dict(inventory),
+                             "empty_keys": []} for a in sorted(gate.ARCHES)]}
+            (base / "medicao.json").write_text(json.dumps(measured))
+            candidate = {"unit": "nodejs22", "repo": base / "repo", "version": version, "medicao": base / "medicao.json"}
+            self.assertEqual(proof.candidate_release("nodejs22", candidate), (version, source, inventory))
+            manifest = (release / "SHASUMS256.txt").read_bytes()
+            (release / "SHASUMS256.txt").write_bytes(manifest.replace(source.encode(), ("0" * 64).encode(), 1))
+            with self.assertRaisesRegex(proof.ProofError, "not proven"):
+                proof.candidate_release("nodejs22", candidate)
 
 if __name__ == "__main__":
     unittest.main()

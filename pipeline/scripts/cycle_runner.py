@@ -286,6 +286,37 @@ D17_READBACK_WORKFLOW = 'health-collect-dev.yml'
 D17_READBACK_WINDOW = f'dev-v2-hold-r{D17_HOLD_RUN}'
 D17_READBACK_TITLE = f'DEV registry readback {D17_READBACK_WINDOW}'
 D17_CLOSED = 'CLOSED_AFTER_REMEDIATION'
+# The single continuity incident admitted by #235/7384752018.
+MOVED_HOLD_RUN = 47116874152
+MOVED_HOLD_PARENT = 47116615496
+MOVED_HOLD_BUILD = 47117016491
+MOVED_HOLD_SIGN = 47117433675
+MOVED_HOLD_UNIT = 'go1-26'
+MOVED_HOLD_RELEASE = f'r{MOVED_HOLD_BUILD}-a1'
+MOVED_HOLD_SHA = '673454ba4fe176a55463cf74410092a44bb0592b'
+MOVED_HOLD_HEAD = '91d9661b39d1dcac9136053d30956a731e83f639'
+MOVED_HOLD_WINDOW = '2026-12-03T00:00:00Z'
+MOVED_HOLD_KEY = 'cb006e13d541b7848961e28a36b4afcd430172714144ff8280726e0e8e0ce89d'
+MOVED_HOLD_ARTIFACTS = {
+    'cycle': (15724483484, 'sha256:3a3f0280744263e3577fe3ee04a3af44ed0321c37b022dfb5dbccb7ec1bbce7b'),
+    'decision': (15726851563, 'sha256:0ea7af4e17d4ea1f1d3bf60e2001b435b1e973b5d2c0a25590d780bb7d5aec87'),
+    'intent': (15725992699, 'sha256:9627ac8e64de4bc95adfe2703a6374dee9be326754a069f2cb8263ffee6b6085'),
+    'receipt': (15725797856, 'sha256:d7bb0a22aceddcb4e937f0eb8fffec140b5ad2f9b1c74ec57ae9e7d6140ebf28'),
+    'publish': (15726783154, 'sha256:f1138d63ca6923a1e5b786031c4665b1e6a193eb4ab0d53940acb88bd4d081a0'),
+    'sign': (15724987879, 'sha256:f48df9587a1b856d68e2243bd1faf14bd6671d335bf451ecd40527ee83e47cc9'),
+}
+MOVED_HOLD_DIGESTS = {
+    'go1-26': 'sha256:b8be3ff861e14fe4de186b2391bdbf264ebf079a35adb7ea128352cd0d36daea',
+    'go1-26-dev': 'sha256:20bdd1350b48bae87a8ffeba4f280d0ad668516274eb893891919dc5f44162a9',
+}
+# The prior promoted release and independently read digests in the Go baseline.
+MOVED_HOLD_STABLE_RELEASE = 'r44981190456-a1'
+MOVED_HOLD_STABLE = {
+    'go1-26': 'sha256:47903382fce8f760b0639f974427a8003c489d6aa39309f49ee19143c37b34c9',
+    'go1-26-dev': 'sha256:946a3830aa8d3ed6d0cb0d9065d9255bdc9bacc87ada80d7c846d38e398e56e6',
+}
+MOVED_HOLD_READBACK_WINDOW = f'dev-v2-hold-r{MOVED_HOLD_RUN}'
+MOVED_CLOSED = 'CLOSED_AFTER_DEVELOP_MOVED'
 RESUME_INPUT = re.compile(r'([1-9][0-9]{0,18})(?:-a([1-9][0-9]{0,18}))?')
 SCHEDULE_ID = r'[1-9][0-9]{0,18}'
 DECISION_TOKEN = rf'r{SCHEDULE_ID}-a{SCHEDULE_ID}\.{SCHEDULE_ID}\.{adapter.SHA256}\.{adapter.SHA256}'
@@ -296,6 +327,13 @@ SCHEDULE_POST_STEP = 'Dispatch through the cycle runner'
 PIN_POST_STEP = 'Dispatch mechanical PINs '
 PIN_UNSENT_STEP = 'Record PINs stopped before POST '
 PIN_WORKFLOW = 'mechanical-update-open.yml'
+PIN_MERGE_WORKFLOW = 'mechanical-update.yml'
+PIN_MERGE_POST_STEP = 'Dispatch mechanical merge '
+PIN_MERGE_INTENT = 'cycle-schedule-pin-merge-intent-'
+PIN_MERGE_UPLOAD_STEP = 'Record the mechanical merge intent'
+PIN_MERGE_RETRY = frozenset(('CI_INCONCLUSIVE', 'CHECKS_INCOMPLETE', 'PR_NOT_CLEAN'))
+PIN_MERGE_EXITS = {'MERGED': '0', 'ALREADY_MERGED': '0', 'HOLD': '2',
+                   'MERGED_UNVERIFIED': '3', 'MERGE_OUTCOME_UNKNOWN': '4'}
 # The protected cycle-schedule.yml at #324 (1b096c2b) and #307 (ea45d10d) had no PIN sender.
 PRE_PIN_SCHEDULE_SHA256 = '3306fb5c80cc793934ad74a9317643aa03d2ac1a81e6dabaefdac5df47e1f6f1'
 # The governed build stays closed until the reviewed first-writer preflight is present in the evaluated commit.
@@ -1949,7 +1987,7 @@ def _schedule_hold(code, detail):
     return Hold(code, detail, 'schedule')
 
 
-def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=False):
+def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=False, one_line=False):
     data = fetcher.artifact_zip(REPOSITORY, row['id'])
     if len(data) > limit or row.get('digest') != 'sha256:' + hashlib.sha256(data).hexdigest():
         raise _schedule_hold('SCHEDULE_ARTIFACT_DIGEST', 'the downloaded ZIP does not match the digest of its listing')
@@ -1959,7 +1997,10 @@ def _artifact_json(fetcher, row, member, *, limit=MAX_EVIDENCE_BYTES, regular=Fa
             if len(entries) != 1 or entries[0].filename != member or entries[0].file_size > limit \
                     or (regular and entries[0].external_attr >> 28 not in (0, 8)):
                 raise ValueError(member)
-            document = _sibling('route_select').strict_json(archive.read(entries[0]))
+            raw = archive.read(entries[0])
+            if one_line and len(raw.splitlines()) != 1:
+                raise ValueError(member)
+            document = _sibling('route_select').strict_json(raw)
         if not isinstance(document, dict):
             raise ValueError(member)
         return document
@@ -1981,9 +2022,9 @@ def _outputs(environ, **values):
                 output.write(f'{name}={value}\n')
 
 
-# ---- closing the D17 incident, with immutable read-only evidence -------------------------------
+# ---- closing admitted incidents with immutable read-only evidence -----------------------------
 
-def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
+def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1, event='workflow_dispatch'):
     path = f'/repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}'
     state, body = adapter._get(reader, path)
     facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
@@ -1992,10 +2033,11 @@ def _hold_attempt(reader, run, workflow, sha, title, conclusion, *, attempt=1):
     if (not facts or not _whole(repository_id) or adapter._object(body.get('head_repository')).get('id') != repository_id
             or (facts['id'], facts['run_attempt'], facts['path'], facts['head_sha'], facts['head_branch'],
                 facts['event'], facts['display_title'], facts['status'], facts['conclusion']) != (
-                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', 'workflow_dispatch', title, 'completed', conclusion)
+                run, attempt, f'.github/workflows/{workflow}', sha, 'develop', event, title, 'completed', conclusion)
             or None in times or times != sorted(times)):
         raise Hold('HOLD_PROOF_RUN', 'the workflow attempt does not have the required identity or completion')
-    return dict(facts, repository_id=repository_id, started=times[1], ended=times[2])
+    owner_id = adapter._object(adapter._object(body['repository']).get('owner')).get('id')
+    return dict(facts, repository_id=repository_id, owner_id=owner_id, started=times[1], ended=times[2])
 
 
 def _hold_artifact(reader, run, name, member, pin=None):
@@ -2016,18 +2058,23 @@ def _hold_artifact(reader, run, name, member, pin=None):
             'name': name, 'digest': artifact['digest'], 'member': member}
 
 
-def _hold_member(reader, fetcher, artifact, *, approval=False):
+def _hold_zip(reader, fetcher, artifact):
     charge = getattr(reader, 'charge', None)
     if charge is not None:
         charge(2)  # one GET for the redirect and one for the authenticated ZIP
     data = fetcher.artifact_zip(REPOSITORY, artifact['id'])
     if len(data) > MAX_EVIDENCE_BYTES or 'sha256:' + hashlib.sha256(data).hexdigest() != artifact['digest']:
         raise Hold('HOLD_PROOF_DIGEST', 'the downloaded ZIP does not match its authenticated digest')
+    return data
+
+
+def _hold_members(reader, fetcher, artifact, members, *, approval=False, collection=False):
+    data = _hold_zip(reader, fetcher, artifact)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             entries = archive.infolist()
             names = [entry.filename for entry in entries]
-            if (len(set(names)) != len(names) or artifact['member'] not in names or
+            if (len(set(names)) != len(names) or not set(members) <= set(names) or
                     any('/' in entry.filename or entry.is_dir() or entry.external_attr >> 28 not in (0, 8)
                         or entry.file_size > MAX_EVIDENCE_BYTES for entry in entries)):
                 raise ValueError('unexpected members')
@@ -2035,15 +2082,21 @@ def _hold_member(reader, fetcher, artifact, *, approval=False):
                 if 'p1-ready.exit' not in names or archive.read('p1-ready.exit') != b'1\n' \
                         or any(name.startswith('p2-approve.') for name in names):
                     raise ValueError('the archive does not prove a first-invocation refusal only')
-            elif names != [artifact['member']]:
+            elif not collection and names != list(members):
                 raise ValueError('unexpected members')
-            content = archive.read(artifact['member'])
-        document = _sibling('route_select').strict_json(content)
-        if not isinstance(document, dict):
-            raise ValueError('the member is not an object')
+            content = {member: archive.read(member) for member in members}
+        documents = {member: _sibling('route_select').strict_json(raw) for member, raw in content.items()}
+        if not all(isinstance(document, dict) for document in documents.values()):
+            raise ValueError('a member is not an object')
     except (OSError, KeyError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
-        raise Hold('HOLD_PROOF_MEMBER', f'the ZIP lacks a readable {artifact["member"]}') from error
-    return document, dict(artifact, member_sha256=hashlib.sha256(content).hexdigest())
+        raise Hold('HOLD_PROOF_MEMBER', f'the ZIP lacks readable evidence: {", ".join(members)}') from error
+    return documents, {member: hashlib.sha256(raw).hexdigest() for member, raw in content.items()}
+
+
+def _hold_member(reader, fetcher, artifact, *, approval=False):
+    member = artifact['member']
+    documents, hashes = _hold_members(reader, fetcher, artifact, (member,), approval=approval)
+    return documents[member], dict(artifact, member_sha256=hashes[member])
 
 
 def _registry_check(gates, names, result):
@@ -2060,7 +2113,7 @@ def _registry_check(gates, names, result):
     return registry[0]
 
 
-def _d17_ancestor(reader, base, head):
+def _hold_ancestor(reader, base, head):
     if base == head:
         return True
     target = f'/compare/{base}...{head}'
@@ -2071,10 +2124,11 @@ def _d17_ancestor(reader, base, head):
             and all(isinstance(body.get(key), str) and body[key].endswith(target) for key in ('url', 'html_url')))
 
 
-def _hold_job(reader, run, name, conclusion):
+def _hold_job(reader, run, name, conclusion, *, single=True):
     path = f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs'
     state, jobs = adapter._listing(reader, path, {}, 'jobs')
-    job = jobs[0] if state == 'OK' and len(jobs) == 1 else {}
+    matches = [job for job in jobs if job.get('name') == name] if state == 'OK' else []
+    job = matches[0] if len(matches) == 1 and (not single or len(jobs) == 1) else {}
     steps = job.get('steps')
     return steps if ((job.get('run_id'), job.get('run_attempt'), job.get('head_sha'), job.get('name'), job.get('conclusion'))
                      == (run['id'], run['run_attempt'], run['head_sha'], name, conclusion) and isinstance(steps, list)) else []
@@ -2148,7 +2202,7 @@ def _d17_readback(reader, fetcher, ended, head, now, names):
 
 def _d17_readback_attempt(reader, fetcher, row, ended, head, now, names):
     sha = row.get('head_sha')
-    if not _full(adapter.SHA, sha) or not _d17_ancestor(reader, sha, head):
+    if not _full(adapter.SHA, sha) or not _hold_ancestor(reader, sha, head):
         raise Hold('HOLD_PROOF_READBACK_ORIGIN', 'the readback is not a first attempt at a protected ancestor')
     run = _hold_attempt(reader, row['id'], D17_READBACK_WORKFLOW, sha, D17_READBACK_TITLE, 'success')
     if not ended < run['started'] <= run['ended'] <= now:
@@ -2263,6 +2317,357 @@ def d17_hold_status(reader, fetcher, row, catalog, head, now):
     return dict(result, state=D17_CLOSED)
 
 
+def _moved_source(reader, fetcher, child, service, selected, now):
+    """Bind the terminal child to the one successful sender of the historical schedule."""
+    parent = _hold_attempt(reader, MOVED_HOLD_PARENT, 'cycle-schedule.yml', MOVED_HOLD_SHA,
+                           f'cycle schedule schedule evaluate at {MOVED_HOLD_SHA}', 'success', event='schedule')
+    state, latest = adapter._get(reader, f'/repos/{REPOSITORY}/actions/runs/{MOVED_HOLD_PARENT}')
+    if state != 'OK' or (latest.get('id'), latest.get('run_attempt')) != (MOVED_HOLD_PARENT, 1):
+        raise Hold('HOLD_PROOF_PARENT', 'the schedule producer has another or unreadable attempt')
+    steps = _hold_job(reader, parent, 'Dispatch the eligible DEV cycle', 'success', single=False)
+    submitted = [step for step in steps if adapter._object(step).get('name') == SCHEDULE_POST_STEP]
+    started, ended = (adapter._epoch(submitted[0].get(field)) if len(submitted) == 1 else None
+                      for field in ('started_at', 'completed_at'))
+    created = adapter._epoch(child['created_at'])
+    if (None in (started, ended, created) or not parent['started'] <= started <= created <= ended <= parent['ended'] <= now
+            or _step_conclusions(steps, SCHEDULE_POST_STEP) != ['success']
+            or _step_conclusions(steps, 'Record the dispatch intent') != ['success']
+            or _step_conclusions(steps, 'Record the dispatched cycle') != ['success']
+            or child['triggering_actor'] != 'github-actions[bot]'):
+        raise Hold('HOLD_PROOF_PARENT', 'the schedule sender and its child cannot be correlated')
+    input_files = {
+        'decision': (f'cycle-schedule-decision-{service.prefix}', 'cycle-schedule-decision.json'),
+        'intent': (service.intent_name(MOVED_HOLD_KEY), 'intent.json'),
+        'receipt': (service.receipt_name(MOVED_HOLD_KEY), 'dispatch-receipt.json'),
+    }
+    evidence, documents = {}, {}
+    for kind, (name, member) in input_files.items():
+        artifact = _hold_artifact(reader, parent, name, member, MOVED_HOLD_ARTIFACTS[kind])
+        documents[kind], evidence[kind] = _hold_member(reader, fetcher, artifact)
+    record = documents['decision']
+    context = adapter._object(record.get('evaluation'))
+    evaluated = adapter._epoch(context.get('evaluated_at'))
+    verdict = adapter._object(record.get('verdict'))
+    units = record.get('units')
+    eligible = [unit for unit in units if adapter._object(unit).get('decision') == 'ELIGIBLE'] if isinstance(units, list) else []
+    row = eligible[0] if len(eligible) == 1 else {}
+    # The pinned decision was accepted at the incident SHA. Bind its historical selection without
+    # reclassifying it against the catalog and policies installed by a later develop.
+    if ((record.get('record'), record.get('schema_version'), record.get('repository')) != ('cycle-schedule-decision', 1, REPOSITORY)
+            or adapter._object(record.get('trigger')).get('event') != 'schedule'
+            or (context.get('sha'), context.get('run_id'), context.get('attempt'),
+                adapter._object(context.get('window')).get('id')) != (MOVED_HOLD_SHA, str(MOVED_HOLD_PARENT), '1', MOVED_HOLD_WINDOW)
+            or evaluated is None or not parent['started'] <= evaluated <= started
+            or (verdict.get('decision'), verdict.get('eligible')) != ('ELIGIBLE', [MOVED_HOLD_UNIT])
+            or (row.get('unit'), row.get('action'), row.get('dedup_key'), row.get('window')) != (
+                MOVED_HOLD_UNIT, 'CYCLE', MOVED_HOLD_KEY, MOVED_HOLD_WINDOW)
+            or 'pin_update' not in row or row['pin_update'] is not None
+            or adapter.canonical(documents['intent']) != adapter.canonical(service.intent(selected))
+            or adapter.canonical(documents['receipt']) != adapter.canonical(service.receipt(selected, child['id']))):
+        raise Hold('HOLD_PROOF_PARENT', 'the decision, intent or receipt does not bind the admitted child and key')
+    return evidence
+
+
+def _moved_terminal(reader, fetcher, child, intent):
+    artifact = _hold_artifact(reader, child, RECORD_ARTIFACT.format(run=child['id'], attempt=1), RECORD_FILE,
+                              MOVED_HOLD_ARTIFACTS['cycle'])
+    document, evidence = _hold_member(reader, fetcher, artifact)
+    read = check_record(document)
+    cycle, hold, entries = read['cycle'], adapter._object(read['hold']), read['entries']
+    units, cycle_run = [MOVED_HOLD_UNIT], str(child['id'])
+    expected_prefix = [(stage, [MOVED_HOLD_UNIT], run, 1, MOVED_HOLD_SHA, 'success', 'DISPATCHED')
+                       for stage, run in (('build', MOVED_HOLD_BUILD), ('sign', MOVED_HOLD_SIGN))]
+    prefix = [tuple(entry.get(key) for key in ('stage', 'units', 'run_id', 'attempt', 'sha', 'conclusion', 'dispatch_outcome'))
+              for entry in entries]
+    steps = _hold_job(reader, child, 'Run the DEV cycle', 'failure')
+    if (read['outcome'] != 'HOLD' or read['links'] or read['advances'] or read['build_sha'] != MOVED_HOLD_SHA
+            or (cycle['units'], cycle['source_sha'], cycle.get('runner_sha', MOVED_HOLD_SHA), cycle['run_id'],
+                cycle['attempt'], cycle['op_id'], cycle['window']) != (
+                units, MOVED_HOLD_SHA, MOVED_HOLD_SHA, cycle_run, '1', cycle_op_id(cycle_run, '1'), cycle_window(cycle_run))
+            or adapter.canonical(read['schedule_decision']) != adapter.canonical(intent)
+            or document.get('decisions') != [] or document.get('destination_waits', []) != []
+            or any(field in document for field in ('resumed_from', 'governed_origin', 'dev_result'))
+            or (hold.get('stage'), hold.get('code'), hold.get('units'), hold.get('expected_title'),
+                hold.get('observed_title')) != ('register', 'DEVELOP_MOVED_CONSUMED', units, None, None)
+            or prefix != expected_prefix or any(entry.get('origin') not in (None, 'DISPATCHED') or entry.get('retried_runs')
+                                                for entry in entries)
+            or _step_conclusions(steps, 'Run the cycle') != ['failure']
+            or _step_conclusions(steps, 'Upload the cycle record') != ['success']):
+        raise Hold('HOLD_PROOF_CYCLE', 'the terminal does not prove a stop before registration after the two admitted stages')
+    return dict(evidence, operation=cycle['op_id']), hold
+
+
+def _moved_compare(reader, head, hold):
+    target = f'/compare/{MOVED_HOLD_SHA}...{MOVED_HOLD_HEAD}'
+    state, body = adapter._get(reader, f'/repos/{REPOSITORY}{target}', {'per_page': COMPARE_PAGE})
+    if (state != 'OK' or not all(isinstance(body.get(key), str) and body[key].endswith(target) for key in ('url', 'html_url'))
+            or not _hold_ancestor(reader, MOVED_HOLD_HEAD, head)):
+        raise Hold('HOLD_PROOF_CONTINUITY', 'the consumed change is not proven on the evaluated develop history')
+    try:
+        judge_compare(body, MOVED_HOLD_SHA, MOVED_HOLD_HEAD)
+    except Hold as error:
+        if (error.code, error.detail, error.evidence) == (hold['code'], hold.get('detail'), hold.get('evidence')):
+            return error.evidence
+    raise Hold('HOLD_PROOF_CONTINUITY', 'the comparison does not reproduce the original stop')
+
+
+def _moved_downstream(reader, child, now):
+    """Confirm the terminal prefix against the whole protected workflow history for this release."""
+    release = r'(r[1-9][0-9]*-a[1-9][0-9]*)'
+    titles = {
+        'register': f'register DEV Release {release}',
+        'consumer_smoke': f'consumer smoke DEV {adapter.NAME} {release}',
+        'approve': f'approve DEV Release {release} by policy',
+        'promote': f'promote DEV {release} window {WINDOW.pattern}',
+        'independent_read': f'independent DEV release {release}',
+    }
+    since = child['created_at']
+    observed = {}
+    for stage, pattern in titles.items():
+        workflow = STAGE_WORKFLOW[stage]
+        path = f'/repos/{REPOSITORY}/actions/workflows/{workflow}/runs'
+        state, rows = adapter._listing(reader, path, {'branch': 'develop', 'created': '>=' + since}, 'workflow_runs')
+        if state != 'OK':
+            raise Hold('HOLD_PROOF_DESTINATION_UNKNOWN', f'the {stage} history is incomplete')
+        for row in rows:
+            run, _ = adapter._run_facts(row, REPOSITORY)
+            title = re.fullmatch(pattern, run['display_title']) if run else None
+            created = adapter._epoch(run['created_at']) if run else None
+            if (not title or not _whole(run['id']) or not _whole(run['run_attempt']) or created is None
+                    or not adapter._epoch(since) <= created <= now or
+                    (run['path'].split('@', 1)[0], run['head_branch'], run['event']) != (
+                        f'.github/workflows/{workflow}', 'develop', 'workflow_dispatch')):
+                raise Hold('HOLD_PROOF_DESTINATION_UNKNOWN', f'the {stage} history contains an unrecognized run')
+            if title[1] == MOVED_HOLD_RELEASE:
+                raise Hold('HOLD_PROOF_DOWNSTREAM_DISPATCH', f'{stage} has run {run["id"]} for the held release')
+        observed[workflow] = {'complete': True, 'runs_read': len(rows), 'matching_dispatches': 0}
+    return {'since': since, 'workflows': observed}
+
+
+def _moved_effects(reader, fetcher, child):
+    build = _hold_attempt(reader, MOVED_HOLD_BUILD, STAGE_WORKFLOW['build'], MOVED_HOLD_SHA,
+                          f'build-scan-publish DEV {MOVED_HOLD_UNIT} window {cycle_window(str(child["id"]))}', 'success')
+    sign = _hold_attempt(reader, MOVED_HOLD_SIGN, STAGE_WORKFLOW['sign'], MOVED_HOLD_SHA,
+                         f'sign DEV {MOVED_HOLD_UNIT} build {MOVED_HOLD_BUILD}', 'success')
+    if not child['started'] <= build['started'] <= build['ended'] <= sign['started'] <= sign['ended'] <= child['ended']:
+        raise Hold('HOLD_PROOF_EFFECT_TIME', 'build and signature do not form the original cycle prefix')
+    steps = _hold_job(reader, sign, 'Sign and attest the unit by digest', 'success')
+    if _step_conclusions(steps, 'Read back the signature and attestations by digest') != ['success']:
+        raise Hold('HOLD_PROOF_EFFECT', 'the signer did not read back its output')
+    publish = _hold_artifact(reader, build, 'publish-evidence-1', None, MOVED_HOLD_ARTIFACTS['publish'])
+    signing = _hold_artifact(reader, sign, 'signing-evidence-1', None, MOVED_HOLD_ARTIFACTS['sign'])
+    published = _hold_zip(reader, fetcher, publish)
+    digests = read_evidence(published, publish['digest'], sorted(MOVED_HOLD_DIGESTS))
+    if digests != MOVED_HOLD_DIGESTS:
+        raise Hold('HOLD_PROOF_EFFECT', 'the published digests differ from the admitted indexes')
+    try:
+        with zipfile.ZipFile(io.BytesIO(published)) as archive:
+            publish['members'] = {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()}
+        with zipfile.ZipFile(io.BytesIO(_hold_zip(reader, fetcher, signing))) as archive:
+            names = archive.namelist()
+            signing['members'] = {}
+            for member, digest in digests.items():
+                name = f'{member}/read-back-signature.json'
+                if names.count(name) != 1 or archive.getinfo(name).file_size > MAX_EVIDENCE_BYTES:
+                    raise ValueError('missing or ambiguous signature')
+                raw = archive.read(name)
+                values = _sibling('route_select').strict_json(raw)
+                if (not isinstance(values, list) or not values or
+                        any(value['critical']['image']['docker-manifest-digest'] != digest for value in values)):
+                    raise ValueError('signature subject')
+                signing['members'][name] = hashlib.sha256(raw).hexdigest()
+    except (ValueError, TypeError, OSError, KeyError, RuntimeError, zipfile.BadZipFile) as error:
+        raise Hold('HOLD_PROOF_EFFECT', 'the signature evidence does not bind the admitted indexes') from error
+    return {'publish': publish, 'sign': signing, 'unregistered_digests': digests}
+
+
+def _guarded_health_read(report, required):
+    guard = adapter._object(report.get('guard'))
+    allowed = _sibling('health_collect_guard').READ_OPERATIONS
+    seen = guard.get('seen')
+    return (guard.get('refused') == [] and guard.get('allowed') == {service: sorted(ops) for service, ops in allowed.items()}
+            and isinstance(seen, list) and all(isinstance(operation, str) for operation in seen)
+            and required <= set(seen) <= {f'{service} {op}' for service, operations in allowed.items() for op in operations})
+
+
+def _moved_release_ref(ref):
+    ref = adapter._object(ref)
+    producer = adapter._object(ref.get('producer'))
+    name, repo, owner, release = (producer.get('repository'), producer.get('repository_id'),
+                                  producer.get('owner_id'), ref.get('release_id'))
+    if not _full(r'[^/\s]+/[^/\s]+', name) or not _whole(repo) or not _whole(owner) \
+            or not _full(r'r[1-9][0-9]*-a[1-9][0-9]*', release):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the destination report has an ambiguous release identity')
+    return name, repo, owner, release
+
+
+def _moved_release_inventory(plan, plan_sha256, receipt, catalog, run, operation):
+    """Bind accepted-producer decisions and the complete DEV record space to the targeted approval."""
+    read = adapter._object(receipt.get('plan'))
+    preflight = adapter._object(plan.get('preflight'))
+    provenance = adapter._object(plan.get('provenance'))
+    result = adapter._object(plan.get('plan'))
+    if (read.get('read') != 'CONCLUDED'
+            or plan_sha256 != read.get('report_sha256') or plan_sha256 != catalog.get('plan_report_sha256')
+            or not _guarded_health_read(receipt, {'sts AssumeRoleWithWebIdentity', 's3 ListObjectVersions', 's3 GetObject'})
+            or (plan.get('record'), plan.get('schema_version'), plan.get('command'), plan.get('environment'),
+                plan.get('op_id'), plan.get('window'), preflight.get('result'), plan.get('error')) != (
+                'operation-report', 2, 'plan', 'DEV', operation, MOVED_HOLD_READBACK_WINDOW, 'MATCH', None)
+            or not _full(adapter.SHA256, provenance.get('config_sha256'))
+            or adapter._object(provenance.get('executor')).get('revision') != run['head_sha']
+            or result.get('status') not in ('NOTHING_TO_DO', 'BLOCKED', 'EXECUTABLE', 'AMBIGUOUS')
+            or (result.get('environment'), result.get('op_id')) != ('DEV', operation) or result.get('resume') is not False
+            or 'requested' not in result or result['requested'] is not None or not isinstance(result.get('decisions'), list)):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded plan did not complete the protected release inventory')
+    planned = {_moved_release_ref(adapter._object(decision).get('release')) for decision in result['decisions']}
+    producer = (REPOSITORY, run['repository_id'], run['owner_id'])
+    previous = (*producer, MOVED_HOLD_STABLE_RELEASE)
+    held = (*producer, MOVED_HOLD_RELEASE)
+    if held in planned or adapter._object(catalog.get('approval')).get('release') == MOVED_HOLD_RELEASE:
+        raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'the destination already references the held release')
+    if len(planned) != len(result['decisions']) or previous not in planned:
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the plan does not identify the prior release unambiguously')
+
+    incident = adapter._object(catalog.get('continuity_hold'))
+    approval = adapter._object(incident.get('approval'))
+    inventory = adapter._object(incident.get('release_inventory'))
+    records = inventory.get('records')
+    if (incident.get('record') != 'dev-continuity-hold-destination-read' or type(incident.get('schema_version')) is not int
+            or incident['schema_version'] != 1 or inventory.get('prefix') != 'v2/DEV/releases/'
+            or inventory.get('complete') is not True or not isinstance(records, list)
+            or approval.get('read') != 'CONCLUDED' or _moved_release_ref(approval.get('release')) != held
+            or approval.get('state') not in ('ABSENT', 'PRESENT')):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the complete inventory or targeted approval read is absent or incongruent')
+    if approval['state'] == 'PRESENT':
+        raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'the targeted approval is present')
+    registered = {}
+    retained_digests = set(MOVED_HOLD_DIGESTS.values())
+    for item in records:
+        record = adapter._object(item)
+        identity = _moved_release_ref(record.get('release'))
+        members = adapter._object(record.get('members'))
+        if (identity in registered or not members
+                or not all(_full(adapter.NAME, member) and _full(DIGEST, digest) for member, digest in members.items())):
+            raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the release inventory has an invalid record or repeats an identity')
+        if identity == held or retained_digests.intersection(members.values()):
+            raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'a registered release already names the held release or its digests')
+        registered[identity] = members
+    if not planned <= registered.keys() or registered.get(previous) != MOVED_HOLD_STABLE:
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the inventory disagrees with the plan or the prior registered release')
+    return {'release_records_read': len(records), 'held_release_registered': False, 'held_approval': 'ABSENT'}
+
+
+def _moved_stable(reader, fetcher, child, head, now):
+    """Read the admitted health plan and catalog observation made after the incident."""
+    workflow = 'health-collect-dev.yml'
+    title = f'health collection DEV window {MOVED_HOLD_READBACK_WINDOW}'
+    path = f'/repos/{REPOSITORY}/actions/workflows/{workflow}/runs'
+    state, rows = adapter._listing(reader, path, {'branch': 'develop', 'event': 'workflow_dispatch',
+                                                 'created': '>=' + child['created_at']}, 'workflow_runs')
+    matches = [row for row in rows if row.get('display_title') == title] if state == 'OK' else []
+    if len(matches) != 1 or matches[0].get('run_attempt') != 1:
+        raise Hold('HOLD_PROOF_STABLE_NOT_READ', 'the unique post-incident catalog read is absent or ambiguous')
+    sha = matches[0].get('head_sha')
+    if not _full(adapter.SHA, sha) or not _hold_ancestor(reader, MOVED_HOLD_HEAD, sha) or not _hold_ancestor(reader, sha, head):
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health read is outside the protected evaluated history')
+    run = _hold_attempt(reader, matches[0]['id'], workflow, sha, title, 'success')
+    if not child['ended'] < run['started'] <= run['ended'] <= now:
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health read is outside the required time range')
+    steps = _hold_job(reader, run, 'Health collection DEV', 'success')
+    if any(_step_conclusions(steps, name) != ['success'] for name in (
+            'Read 1 of 3 - plan (the CLI in-process, under the guard)',
+            'Read 3 of 3 - the catalog through the ports (under the guard)')):
+        raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'the health job did not complete its guarded plan and catalog reads')
+    artifact = _hold_artifact(reader, run, f'factory-v2-dev-health-collect-reports-r{run["id"]}-a1', 'catalog.record.json')
+    members = ('catalog.record.json', 'plan.record.json', 'plan.json')
+    reports, hashes = _hold_members(reader, fetcher, artifact, members, collection=True)
+    operation = f'op-promote-r{run["id"]}-a1'
+    expected = {'record': 'health-collection-reading', 'schema_version': 1, 'environment': 'DEV',
+                'op_id': operation, 'window': MOVED_HOLD_READBACK_WINDOW, 'failure': None, 'complete': True}
+    for name in ('catalog', 'plan'):
+        report = reports[f'{name}.record.json']
+        if (report.get('reading') != name or
+                any(key not in report or type(report[key]) is not type(value) or report[key] != value
+                    for key, value in expected.items())):
+            raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'a reading does not bind to the completed health attempt')
+    report = reports['catalog.record.json']
+    catalog = adapter._object(report.get('catalog'))
+    if not _guarded_health_read(report, {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages',
+                                         's3 ListObjectVersions', 's3 GetObject'}):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded catalog did not prove its destination reads')
+    inventory = _moved_release_inventory(reports['plan.json'], hashes['plan.json'],
+                                         reports['plan.record.json'], catalog, run, operation)
+    stable = adapter._object(catalog.get('stable'))
+    from distroless_factory.catalog.units import canonical_units
+    catalog_members = {member for unit in canonical_units() for member in unit.members}
+    if (catalog.get('writes') != {} or set(stable) != catalog_members
+            or any(not isinstance(entry, dict) or entry.get('read') != 'CONCLUDED' or 'digest' not in entry
+                   or (entry['digest'] is not None and not _full(DIGEST, entry['digest']))
+                   or entry['digest'] in MOVED_HOLD_DIGESTS.values() for entry in stable.values())
+            or any(stable[member]['digest'] != digest for member, digest in MOVED_HOLD_STABLE.items())):
+        raise Hold('HOLD_PROOF_STABLE_DIVERGENT', 'the guarded stable reading does not prove the prior digests')
+    return dict(artifact, member_sha256=hashes[artifact['member']], members=hashes, release_inventory=inventory,
+                check='stable', result='PASSED', release=MOVED_HOLD_STABLE_RELEASE, digests=MOVED_HOLD_STABLE)
+
+
+def _moved_no_other_cycle(service, child):
+    history = service.cycles_since(None)
+    original = [run for run, _, _ in history if run['id'] == child['id']]
+    if len(original) != 1 or any(original[0][key] != child[key] for key in (
+            'run_attempt', 'head_sha', 'status', 'conclusion', 'display_title', 'created_at')):
+        raise Hold('HOLD_PROOF_OTHER_CYCLE', 'the original attempt has changed or the listing no longer proves it')
+    prior_reads = None
+    for run, title, created in history:
+        if run['id'] == child['id']:
+            continue
+        if (title[3] or '').split('-a', 1)[0] == str(child['id']) or (title[4] or '').endswith('.' + MOVED_HOLD_KEY):
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle names the held attempt or key')
+        units = title[1].split()
+        if MOVED_HOLD_UNIT not in units:
+            continue
+        if run['status'] != 'completed' or adapter._epoch(child['created_at']) <= created:
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle of the held unit is open, unknown or later')
+        if prior_reads is None:
+            prior_reads = service.cycle_history(MOVED_HOLD_UNIT)
+        try:
+            kind, _ = prior_reads.record_of(dict(run, created=created, units=units, resume=title[3]))
+        except service.schedule.Stop as error:
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', f'the earlier cycle {run["id"]} is not proven ({error.code})') from error
+        if kind not in ('COMPLETE', 'REFUSAL'):
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', f'the earlier cycle {run["id"]} still has a HOLD')
+    return {'history': 'complete', 'original_attempt': 1, 'other_open_attempts': 0}
+
+
+def moved_hold_status(reader, fetcher, row, head, now):
+    """Dispose only the authenticated pre-register stop, with no dispatch or destination write."""
+    result = {'state': 'OPEN_HOLD', 'cycle_run': MOVED_HOLD_RUN, 'unit': MOVED_HOLD_UNIT, 'release': MOVED_HOLD_RELEASE,
+              'window': MOVED_HOLD_WINDOW, 'key': MOVED_HOLD_KEY, 'stage': 'register',
+              'attempts_used': 1, 'max_attempts': retry.DEFAULT_LIMITS.max_attempts}
+    try:
+        if (row['id'], row['run_attempt'], row['head_sha'], row['units']) != (MOVED_HOLD_RUN, 1, MOVED_HOLD_SHA, [MOVED_HOLD_UNIT]):
+            raise Hold('HOLD_PROOF_SCOPE', 'the listed cycle has another unit, commit or attempt')
+        selection = {'action': 'CYCLE', 'unit': MOVED_HOLD_UNIT, 'key': MOVED_HOLD_KEY, 'window': MOVED_HOLD_WINDOW}
+        artifact, digest = MOVED_HOLD_ARTIFACTS['decision']
+        service = ScheduledDispatch(MOVED_HOLD_SHA, MOVED_HOLD_PARENT, 1, artifact, digest.removeprefix('sha256:'),
+                                    reader, fetcher, lambda: now)
+        title = service.request(selection)['correlation']['expected_display_title']
+        child = _hold_attempt(reader, MOVED_HOLD_RUN, WORKFLOW_FILE, MOVED_HOLD_SHA, title, 'failure')
+        if row['display_title'] != title or row['created_at'] != child['created_at'] or child['ended'] > now:
+            raise Hold('HOLD_PROOF_SCOPE', 'the listed cycle does not match its terminal attempt')
+        result['cycle'], terminal = _moved_terminal(reader, fetcher, child, service.intent(selection))
+        result['continuity'] = _moved_compare(reader, head, terminal)
+        result['schedule'] = _moved_source(reader, fetcher, child, service, selection, now)
+        result['effects'] = _moved_effects(reader, fetcher, child)
+        result['downstream'] = _moved_downstream(reader, child, now)
+        result['readback'] = _moved_stable(reader, fetcher, child, head, now)
+        result['cycle_history'] = _moved_no_other_cycle(service, child)
+    except Hold as error:
+        return dict(result, code=error.code, detail=error.detail)
+    except (OSError, ValueError, HTTPException) as error:
+        return dict(result, code='HOLD_PROOF_NOT_READ', detail=type(error).__name__)
+    return dict(result, state=MOVED_CLOSED)
+
+
 class ScheduledDispatch:
     """The immutable evaluator artifact, its service-visible intent and the one cycle they name."""
 
@@ -2351,8 +2756,10 @@ class ScheduledDispatch:
                             'body': {'ref': 'develop', 'inputs': {'sha': self.sha, 'units': unit, 'decision': token}}}}
 
     def cycles_since(self, since):
-        rows = self.listing(f'workflows/{WORKFLOW_FILE}/runs',
-                            {'branch': 'develop', 'event': 'workflow_dispatch', 'created': '>=' + since}, 'workflow_runs')
+        query = {'branch': 'develop', 'event': 'workflow_dispatch'}
+        if since is not None:
+            query['created'] = '>=' + since
+        rows = self.listing(f'workflows/{WORKFLOW_FILE}/runs', query, 'workflow_runs')
         found = []
         for row in rows:
             run, reason = adapter._run_facts(row, REPOSITORY)
@@ -2361,7 +2768,7 @@ class ScheduledDispatch:
             if not title or created is None or not _whole(run['id']) or not _whole(run['run_attempt']) or run['path'].split('@', 1)[0] != CYCLE_WORKFLOW_PATH \
                     or run['head_branch'] != 'develop' or run['event'] != 'workflow_dispatch':
                 raise _schedule_hold('SCHEDULE_CHILD_HISTORY_NOT_READ', reason or 'a cycle run had a different identity')
-            if created >= adapter._epoch(since):
+            if since is None or created >= adapter._epoch(since):
                 run['updated_at'] = row.get('updated_at')
                 found.append((run, title, created))
         return found
@@ -2709,8 +3116,9 @@ class ScheduledPins(ScheduledDispatch):
     def document(self, name, member, artifact_id=None, digest=None):
         return self.pin_document(self.run, self.sha, name, member, artifact_id, digest)
 
-    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None):
-        found = [row for row in self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if row.get('name') == name]
+    def pin_document(self, run, sha, name, member, artifact_id=None, digest=None, *, proof=None, one_line=False, artifacts=None):
+        rows = self.pages(f'runs/{run}/artifacts', {}, 'artifacts') if artifacts is None else artifacts
+        found = [row for row in rows if row.get('name') == name]
         if len(found) != 1:
             raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'the named artifact of the attempt is absent or ambiguous')
         row = found[0]
@@ -2726,7 +3134,10 @@ class ScheduledPins(ScheduledDispatch):
         except self.schedule.BudgetExceeded as error:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the artifact would exceed the read budget') from error
         limit = MAX_EVIDENCE_BYTES if member == 'cycle-schedule-decision.json' else 256 * 1024
-        return _artifact_json(self.fetcher, row, member, limit=limit, regular=True)
+        document = _artifact_json(self.fetcher, row, member, limit=limit, regular=True, one_line=one_line)
+        if proof is not None:
+            proof.update(id=row['id'], digest=row['digest'], name=name, member=member)
+        return document
 
     def schedule_predates_pin_sender(self, sha):
         if sha not in self.pre_pin_workflows:
@@ -2842,7 +3253,8 @@ class ScheduledPins(ScheduledDispatch):
             if child['status'] != 'completed' or not _whole(child['run_attempt']):
                 raise ValueError('unknown consumer status')
             name = f"factory-v2-mechanical-update-open-receipt-r{child['id']}-a{child['run_attempt']}"
-            doc = self.pin_document(child['id'], child['head_sha'], name, 'open-receipt.json')
+            artifact = {}
+            doc = self.pin_document(child['id'], child['head_sha'], name, 'open-receipt.json', proof=artifact)
             result = doc.get('result')
             exits = {'OPENED': '0', 'EXISTING': '0', 'NOOP': '0', 'HOLD': '2', 'OPEN_INCOMPLETE': '3'}
             if doc.get('receipt') != 'mechanical-update-open' or type(doc.get('schema_version')) is not int or doc['schema_version'] != 1 \
@@ -2869,6 +3281,10 @@ class ScheduledPins(ScheduledDispatch):
                 if (result == 'NOOP' and (pr is not None or doc.get('head_sha') is not None)) or (
                         result != 'NOOP' and (not _whole(pr) or not _full(adapter.SHA, doc.get('head_sha')))):
                     raise ValueError('invalid PR identity')
+                if result != 'NOOP':
+                    evidence.update(head_sha=doc['head_sha'], base_sha=doc['base_sha'], open_artifact=artifact,
+                                    open_created_at=child['created_at'], open_workflow_sha=child['head_sha'],
+                                    open_origin_run=int(doc['decision']['run']))
                 return dict(evidence, result=result, pr=pr, branch=branch, version=version)
         except (Hold, ValueError, KeyError, TypeError, OSError, HTTPException) as error:
             raise Hold('PIN_CONSUMER_RECEIPT_UNKNOWN', 'the completed consumer lacks a proven nominal receipt and request origin',
@@ -2946,26 +3362,6 @@ class ScheduledPins(ScheduledDispatch):
         except history.HistoryError as error:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', str(error)[:200]) from error
 
-    def checkpoint(self, args, env):
-        written = False
-        try:
-            self.authorize_cron(env)
-            self.producer('schedule')
-            decision = self.document('cycle-schedule-decision-' + self.prefix, 'cycle-schedule-decision.json', self.artifact, self.digest)
-            at = adapter._object(decision.get('evaluation'))
-            if (decision.get('repository'), adapter._object(decision.get('trigger')).get('event'), at.get('sha'), at.get('run_id'), at.get('attempt')) != (
-                    REPOSITORY, 'schedule', self.sha, str(self.run), str(self.attempt)):
-                raise _schedule_hold('SCHEDULE_ORIGIN', 'the checkpoint decision differs from its source cron')
-            view = self.history_view()
-            if not isinstance(view.document, dict) or view.document.get('reads') != self.reader.made:
-                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the history could not produce a bounded checkpoint')
-            _handoff_file(args.out, view.document)
-            written = True
-            state = 'complete' if view.complete else 'partial'
-            print(f'::notice::PIN history checkpoint {state} after {self.reader.made} reads', flush=True)
-        finally:
-            _outputs(env, history_written=str(written).lower(), history_reads=getattr(self.reader, 'made', 0))
-
     def handle(self, args, env, transport, sleep):
         self.authorize_cron(env)
         folder = Path(env['RUNNER_TEMP']) / 'cycle-pin-submission'
@@ -2985,7 +3381,7 @@ class ScheduledPins(ScheduledDispatch):
             unsent = [k for k in covered if k not in self.tried and (k in self.reserved or self.journal.read(k)[0] is None)]
             _outputs(env, unsubmitted_pin_keys=' '.join(unsent))
 
-    def deliver(self, args, env, transport, sleep, keys):
+    def pin_inputs(self, args, env, keys, *, used=None):
         if not all(_full(SCHEDULE_ID, value) for value in (args.history_artifact_id, args.request_artifact_id)):
             raise _schedule_hold('PIN_ARTIFACT_IDENTITY', 'a required PIN upload is absent or has an invalid ID')
         args.history_artifact_id, args.request_artifact_id = int(args.history_artifact_id), int(args.request_artifact_id)
@@ -2997,7 +3393,10 @@ class ScheduledPins(ScheduledDispatch):
         if not _full(r'[1-9][0-9]{0,2}', reads) or int(reads) >= self.reader.limit:
             raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the checkpoint reads are unknown or exhaust the shared budget')
         # The count is from the prepare job. The checkpoint reader verifies it again against the authenticated ZIP.
-        self.reader.charge(int(reads))
+        debit = int(reads) if used is None else used
+        if not int(reads) <= debit < self.reader.limit:
+            raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the handoff does not preserve the read debit')
+        self.reader.charge(debit)
         self.history_artifact = (args.history_artifact_id, args.history_artifact_sha256, int(reads))
         _, pins = self.selection('schedule')
         self.pins = pins
@@ -3008,8 +3407,13 @@ class ScheduledPins(ScheduledDispatch):
         if not pins or adapter.canonical(document) != adapter.canonical(self.pin_envelope(pins)):
             raise _schedule_hold('PIN_REQUEST_MISMATCH', 'the uploaded requests differ from the authenticated decision')
         self.pin_origin = (self.run, self.attempt, self.artifact, self.digest, args.request_artifact_id, args.request_artifact_sha256)
+        return pins
+
+    def deliver(self, args, env, transport, sleep, keys):
+        pins = self.pin_inputs(args, env, keys)
         policy = json.loads((Path(__file__).resolve().parents[1] / 'mechanical-update/D19.json').read_bytes())
         holds = False
+        reports = {}
         for pin in pins:
             report = {'key': pin['key'], 'unit': pin['unit']}
             try:
@@ -3020,6 +3424,7 @@ class ScheduledPins(ScheduledDispatch):
             except Hold as error:
                 holds = True
                 report.update(result='HOLD', code=error.code, reason=error.detail, **(error.evidence or {}))
+            reports[pin['key']] = report
             line = 'Mechanical PIN delivery ' + json.dumps(report, sort_keys=True, separators=(',', ':'))
             print(('::error::' if report['result'] == 'HOLD' else '::notice::') + line, flush=True)
             if env.get('GITHUB_STEP_SUMMARY'):
@@ -3027,6 +3432,620 @@ class ScheduledPins(ScheduledDispatch):
                     summary.write(line + '\n')
         if holds:
             raise _schedule_hold('PIN_DELIVERY_HOLD', 'one or more requests require recovery')
+        if args.prepare_merge:
+            self.prepare_merge(args, env, reports)
+
+
+class ScheduledPinMerge(ScheduledPins):
+    """Continue a proven PIN open on the protected base, with a separate merge intent."""
+
+    def checkpoint(self, args, env):
+        written = False
+        try:
+            self.authorize_cron(env)
+            self.producer('schedule')
+            decision = self.document('cycle-schedule-decision-' + self.prefix, 'cycle-schedule-decision.json', self.artifact, self.digest)
+            at = adapter._object(decision.get('evaluation'))
+            if (decision.get('repository'), adapter._object(decision.get('trigger')).get('event'), at.get('sha'), at.get('run_id'), at.get('attempt')) != (
+                    REPOSITORY, 'schedule', self.sha, str(self.run), str(self.attempt)):
+                raise _schedule_hold('SCHEDULE_ORIGIN', 'the checkpoint decision differs from its source cron')
+            view = self.history_view()
+            if not isinstance(view.document, dict) or view.document.get('reads') != self.reader.made:
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the history could not produce a bounded checkpoint')
+            if env.get('MECHANICAL_UPDATE_ENABLED') == 'true':
+                self.observe_recent_merges(env)
+            view.document['reads'] = self.reader.made
+            if len(adapter.canonical(view.document).encode('ascii')) > _sibling('cycle_pin_history').MAX_DOCUMENT:
+                raise _schedule_hold('PIN_HISTORY_UNKNOWN', 'the checkpoint exceeds its artifact limit')
+            _handoff_file(args.out, view.document)
+            written = True
+            state = 'complete' if view.complete else 'partial'
+            print(f'::notice::PIN history checkpoint {state} after {self.reader.made} reads', flush=True)
+        finally:
+            _outputs(env, history_written=str(written).lower(), history_reads=getattr(self.reader, 'made', 0))
+
+    def merge_subject(self, pin, opened):
+        return {**{field: opened[field] for field in ('pr', 'branch', 'version', 'head_sha', 'base_sha', 'child_run',
+                                                       'child_attempt', 'open_artifact', 'open_created_at', 'open_workflow_sha',
+                                                       'open_origin_run')},
+                'key': pin['key'], 'unit': pin['unit']}
+
+    def merge_request(self, subject, workflow_sha):
+        title = f"mechanical update PR {subject['pr']}"
+        return {'repository': REPOSITORY, 'workflow': PIN_MERGE_WORKFLOW, 'workflow_path': '.github/workflows/' + PIN_MERGE_WORKFLOW,
+                'ref': 'develop', 'workflow_sha': workflow_sha, 'correlation': {'expected_display_title': title},
+                'request': {'method': 'POST', 'path': f'/repos/{REPOSITORY}/actions/workflows/{PIN_MERGE_WORKFLOW}/dispatches',
+                            'body': {'ref': 'develop', 'inputs': {'pr': str(subject['pr']), 'expected_head_sha': subject['head_sha']}}}}
+
+    def merge_receipt(self, child, subject, workflow_sha):
+        dispatch = self.merge_request(subject, workflow_sha)
+        if not _whole(child.get('id')) or not _whole(child.get('run_attempt')) or child['run_attempt'] != 1 or any(
+                child.get(field) != value for field, value in adapter._expect(dispatch).items() if value is not None):
+            raise _schedule_hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the merge run differs from the admitted first attempt')
+        evidence = {'merge_run': child['id'], 'merge_attempt': 1}
+        name = f"factory-v2-mechanical-update-merge-receipt-r{child['id']}-a1"
+        if child['status'] in adapter.ACTIVE_STATUSES:
+            return dict(evidence, result='MERGE_IN_FLIGHT', receipt_name=name)
+        if child['status'] != 'completed':
+            raise _schedule_hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the merge run has an unrecognized status')
+        try:
+            artifact = {}
+            doc = self.pin_document(child['id'], child['head_sha'], name, 'merge-receipt.json', proof=artifact, one_line=True)
+            result, commit, decision = doc['result'], doc['merge_commit_sha'], doc['decision_sha256']
+            fields = ('unit', 'version')
+            merged = result in ('MERGED', 'ALREADY_MERGED')
+            reasons = doc['reasons']
+            expected = subject['head_sha']
+            observed, decided = doc['observed_head_sha'], doc['head_sha']
+            if set(doc) != {'receipt', 'schema_version', 'pr', 'result', 'exit', 'reasons', 'merge_commit_sha',
+                            'decision_sha256', 'run_id', 'run_attempt', 'trusted_sha', 'expected_head_sha', 'observed_head_sha',
+                            'head_sha', 'base_sha', *fields} \
+                    or doc['receipt'] != 'mechanical-update-merge' or type(doc['schema_version']) is not int or doc['schema_version'] != 2 \
+                    or (doc['pr'], doc['run_id'], doc['run_attempt'], doc['expected_head_sha']) != (
+                        str(subject['pr']), str(child['id']), '1', expected) \
+                    or result not in PIN_MERGE_EXITS or doc['exit'] != PIN_MERGE_EXITS[result] \
+                    or child['conclusion'] != ('success' if merged else 'failure') \
+                    or not isinstance(reasons, list) or bool(reasons) == merged \
+                    or not all(isinstance(reason, dict) and set(reason) == {'code', 'detail'}
+                               and _full(r'[A-Z0-9_]+', reason['code']) and isinstance(reason['detail'], str)
+                               and len(reason['detail']) <= 300 for reason in reasons) \
+                    or any(doc[field] != subject[field] and (merged or doc[field] is not None) for field in fields) \
+                    or (decision is not None and not _full(adapter.SHA256, decision)) \
+                    or not _full(adapter.SHA, doc['trusted_sha']) \
+                    or (doc['base_sha'] is not None and not _full(adapter.SHA, doc['base_sha'])) \
+                    or (observed is not None and not _full(adapter.SHA, observed)) or decided not in (None, expected) \
+                    or (merged and not (_full(adapter.SHA, commit) and _full(adapter.SHA256, decision)
+                                        and doc['base_sha'] == doc['trusted_sha'] and observed == decided == expected)) \
+                    or (not merged and commit is not None):
+                raise ValueError('the receipt does not bind the admitted pull request and its workflow')
+            codes = [reason['code'] for reason in reasons]
+            if 'EXPECTED_HEAD_DIVERGED' in codes and (result != 'HOLD' or observed in (None, expected) or decided is not None):
+                raise ValueError('the reported head divergence was not observed before the decision')
+            if result == 'HOLD' and set(codes) <= PIN_MERGE_RETRY and observed != expected:
+                raise ValueError('a temporary refusal did not read the expected head')
+        except (Hold, ValueError, KeyError, TypeError, OSError, HTTPException) as error:
+            raise Hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the terminal attempt lacks a coherent nominal merge receipt',
+                       'schedule', evidence=evidence) from error
+        return dict(evidence, result=result, merge_commit_sha=commit, decision_sha256=decision,
+                    merge_artifact=artifact, reasons=codes, observed_head_sha=observed, merge_base_sha=doc['base_sha'],
+                    decided_head_sha=decided, trusted_sha=doc['trusted_sha'])
+
+    def merge_get(self, endpoint):
+        state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/{endpoint}')
+        if state != 'OK':
+            raise _schedule_hold('PIN_MERGE_READ_UNKNOWN', f'cannot authenticate {endpoint}')
+        return body
+
+    def merge_pr(self, subject):
+        pr = self.merge_get(f"pulls/{subject['pr']}")
+        head, base = adapter._object(pr.get('head')), adapter._object(pr.get('base'))
+        if pr.get('number') != subject['pr'] or (head.get('sha'), head.get('ref'), base.get('ref')) != (
+                subject['head_sha'], subject['branch'], 'develop') or any(
+                adapter._object(ref.get('repo')).get('full_name') != REPOSITORY for ref in (head, base)):
+            raise _schedule_hold('PIN_MERGE_PR_CHANGED', 'the PR no longer identifies the opened head, branch and destination')
+        return pr
+
+    def merge_confirm(self, subject, pr, promised, recorded_base):
+        commit = pr.get('merge_commit_sha')
+        if pr.get('state') != 'closed' or pr.get('merged') is not True or not _full(adapter.SHA, commit) \
+                or (promised is not None and promised != commit):
+            raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the PR does not corroborate the merge')
+        detail = self.merge_get(f'commits/{commit}')
+        parents = detail.get('parents')
+        parents = [adapter._object(parent).get('sha') for parent in parents] if isinstance(parents, list) else []
+        if detail.get('sha') != commit or len(parents) != 2 or parents[1] != subject['head_sha'] \
+                or not _full(adapter.SHA, parents[0]) or parents[0] == parents[1] \
+                or parents[0] != recorded_base:
+            raise Hold('PIN_MERGE_EFFECT_UNKNOWN', 'the merge parents differ from the decided head or base', 'schedule',
+                       evidence={'decided_merge_base_sha': recorded_base, 'observed_merge_parents': parents})
+        tip = adapter._ref_head(self.reader, REPOSITORY, 'develop')
+        if not _full(adapter.SHA, tip):
+            raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the protected destination was not read')
+        if tip != commit:
+            compare = self.merge_get(f'compare/{commit}...{tip}')
+            count, commits = compare.get('total_commits'), compare.get('commits')
+            if compare.get('status') != 'ahead' or compare.get('behind_by') != 0 or not _whole(count) \
+                    or compare.get('ahead_by') != count or not isinstance(commits, list) or len(commits) != count \
+                    or any(adapter._object(compare.get(key)).get('sha') != commit for key in ('base_commit', 'merge_base_commit')) \
+                    or not all(_full(adapter.SHA, adapter._object(item).get('sha')) for item in commits) or commits[-1]['sha'] != tip:
+                raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the admitted merge is not proven on develop')
+        return {'merge_commit_sha': commit, 'merge_base_sha': parents[0], 'develop_sha': tip}
+
+    def merge_read_back(self, subject, receipt):
+        result = receipt['result']
+        uncertain = result in ('MERGED_UNVERIFIED', 'MERGE_OUTCOME_UNKNOWN')
+        if not uncertain and result not in ('MERGED', 'ALREADY_MERGED'):
+            return receipt
+        evidence = {key: receipt[key] for key in ('merge_run', 'merge_attempt', 'merge_artifact', 'decision_sha256')}
+        evidence.update(receipt_result=result, decided_merge_base_sha=receipt['merge_base_sha'])
+        try:
+            if (receipt['merge_base_sha'] != receipt['trusted_sha'] or not receipt['decision_sha256']
+                    or receipt['decided_head_sha'] != subject['head_sha'] or receipt['observed_head_sha'] != subject['head_sha']):
+                raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the nominal receipt does not prove the decided head and base')
+            confirmed = self.merge_confirm(subject, self.merge_pr(subject), receipt['merge_commit_sha'], receipt['merge_base_sha'])
+        except Hold as error:
+            raise Hold(error.code, error.detail, 'schedule', evidence={**evidence, **(error.evidence or {})}) from error
+        return dict(receipt, **confirmed, result='MERGE_RECONCILED' if uncertain else result)
+
+    def merge_ready(self, subject, pr):
+        if (pr.get('state'), pr.get('merged'), pr.get('draft'), pr.get('mergeable_state')) != ('open', False, False, 'clean'):
+            raise _schedule_hold('PR_NOT_CLEAN', 'the mechanical PR is still waiting to be clean and open')
+        if adapter._object(pr.get('base')).get('sha') != self.sha or adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
+            raise _schedule_hold('PIN_MERGE_BASE_CHANGED', 'the pull request does not target the currently evaluated protected SHA')
+        eligibility = _sibling('mechanical_update_eligibility')
+        policy = eligibility.load_policy((Path(__file__).resolve().parents[1] / 'mechanical-update/D19.json').read_bytes())
+        state, rows = adapter._listing(self.reader, f"/repos/{REPOSITORY}/commits/{subject['head_sha']}/check-runs", {}, 'check_runs')
+        if state != 'OK':
+            raise _schedule_hold('CHECKS_INCOMPLETE', 'the checks of the opened head could not be read to the end')
+        checks = [dict(row, app_slug=adapter._object(row.get('app')).get('slug')) for row in rows]
+        try:
+            eligibility.check_checks(policy, checks, subject['head_sha'])
+        except eligibility.Hold as error:
+            raise _schedule_hold(error.code, 'the checks of the opened head do not authorize the merge') from error
+
+    def merge_op(self, subject, previous):
+        key = [subject['key'], subject['pr'], subject['head_sha']]
+        return hashlib.sha256(adapter.canonical(['mechanical-update-merge', *key, previous]).encode()).hexdigest()
+
+    def merge_intent(self, subject, previous, operation):
+        return {'record': 'cycle-schedule-pin-merge-intent', 'schema_version': 1, 'repository': REPOSITORY,
+                'operation': operation, 'subject': subject, 'previous': previous,
+                'producer': {'run': self.run, 'attempt': 1, 'sha': self.sha},
+                'decision': {'artifact_id': self.artifact, 'sha256': self.digest},
+                'request': {'artifact_id': self.pin_origin[4], 'sha256': self.pin_origin[5]}, 'reads': self.reader.made}
+
+    def merge_steps(self, run, sha):
+        jobs = self.pages(f'runs/{run}/attempts/1/jobs', {}, 'jobs')
+        sender = [job for job in jobs if job.get('name') == 'Dispatch the eligible DEV cycle']
+        if len(sender) != 1 or (sender[0].get('run_attempt'), sender[0].get('head_sha'), sender[0].get('run_id')) != (1, sha, run) \
+                or not isinstance(sender[0].get('steps'), list):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the mechanical merge sender job is unproven')
+        steps = sender[0]['steps']
+        if not all(isinstance(s, dict) for s in steps):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the mechanical merge steps could not be read')
+        return steps
+
+    def merge_step(self, steps, operation):
+        upload = [s for s in steps if s.get('name') == PIN_MERGE_UPLOAD_STEP]
+        send = [s for s in steps if s.get('name') == PIN_MERGE_POST_STEP + operation]
+        if len(upload) != 1 or len(send) != 1 or (upload[0].get('status'), upload[0].get('conclusion')) != ('completed', 'success') \
+                or not all(_whole(s.get('number')) for s in (*upload, *send)) or upload[0]['number'] >= send[0]['number']:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the intent has no authenticated upload and sender step')
+        return send[0]
+
+    def merge_archive(self, row, operation, *, steps=None):
+        origin = adapter._object(row.get('workflow_run'))
+        run_id, sha, digest = origin.get('id'), origin.get('head_sha'), row.get('digest')
+        if not _whole(run_id) or not _full(adapter.SHA, sha) or not _full(DIGEST, digest) or row.get('expired') is not False:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'a prior merge intent has unavailable identity')
+        run_body = self.merge_get(f'actions/runs/{run_id}/attempts/1')
+        facts, _ = adapter._run_facts(run_body, REPOSITORY)
+        if not facts or (facts['id'], facts['run_attempt'], facts['path'], facts['event'], facts['head_branch'], facts['head_sha']) != (
+                run_id, 1, SCHEDULE_PATH, 'schedule', 'develop', sha):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'a prior intent is not from the protected schedule first attempt')
+        doc = self.pin_document(run_id, sha, PIN_MERGE_INTENT + operation, 'merge-intent.json', row['id'], digest[7:])
+        subject = adapter._object(doc.get('subject'))
+        previous = doc.get('previous')
+        if set(doc) != {'record', 'schema_version', 'repository', 'operation', 'subject', 'previous', 'producer', 'decision',
+                        'request', 'reads'} or type(doc['schema_version']) is not int or doc['schema_version'] != 1 \
+                or (doc['record'], doc['repository'], doc['operation']) != ('cycle-schedule-pin-merge-intent', REPOSITORY, operation) \
+                or adapter.canonical(doc['producer']) != adapter.canonical({'run': run_id, 'attempt': 1, 'sha': sha}) \
+                or not _whole(doc['reads']) or doc['reads'] >= self.schedule.SCHEDULE_AUTHORIZED['max_requests'] \
+                or not all(isinstance(pair, dict) and set(pair) == {'artifact_id', 'sha256'}
+                           and _whole(pair['artifact_id']) and _full(adapter.SHA256, pair['sha256']) for pair in (doc['decision'], doc['request'])) \
+                or doc['decision']['artifact_id'] == doc['request']['artifact_id'] \
+                or set(subject) != {'pr', 'branch', 'version', 'head_sha', 'base_sha', 'child_run', 'child_attempt',
+                                    'open_artifact', 'open_created_at', 'open_workflow_sha', 'open_origin_run', 'key', 'unit'} \
+                or not _whole(subject.get('pr')) or not _full(adapter.SHA256, subject.get('key')) \
+                or not _full(adapter.SHA, subject.get('head_sha')) or self.merge_op(subject, previous) != operation:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'a prior intent contradicts the operation or source artifacts')
+        return doc, self.merge_step(self.merge_steps(run_id, sha) if steps is None else steps, operation)
+
+    def merge_candidates(self, subject):
+        if adapter._epoch(subject['open_created_at']) is None:
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the open has no proven creation time')
+        names = {'branch': 'develop', 'event': 'workflow_dispatch', 'created': '>=' + subject['open_created_at']}
+        rows = self.pages(f'workflows/{PIN_MERGE_WORKFLOW}/runs', names, 'workflow_runs')
+        runs = []
+        title = self.merge_request(subject, self.sha)['correlation']['expected_display_title']
+        for row in rows:
+            run, _ = adapter._run_facts(row, REPOSITORY)
+            if not run or (run['path'], run['head_branch'], run['event']) != (
+                    '.github/workflows/' + PIN_MERGE_WORKFLOW, 'develop', 'workflow_dispatch'):
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the mechanical merge listing contains an unproven run')
+            if ' '.join(run['display_title'].split()) == title:
+                runs.append(run)
+        return runs
+
+    def merge_child(self, subject, workflow_sha, step, candidates, known):
+        started, ended = map(adapter._epoch, (step.get('started_at'), step.get('completed_at')))
+        if step.get('status') != 'completed' or started is None or ended is None or ended < started:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the older merge sender did not leave a proven closed interval')
+        dispatch = self.merge_request(subject, workflow_sha)
+        attempt = {'not_before': started, 'not_after': ended, 'known': known, 'actor': 'github-actions[bot]'}
+        children = [r for r in candidates if not adapter._not_this_dispatch(r, dispatch, attempt)]
+        if len(children) != 1:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the older merge intent lacks one matching child')
+        child = children[0]
+        if child['run_attempt'] != 1:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'a further attempt of the merge child requires destination read-back')
+        run_id = child['id']
+        run, _ = adapter._run_facts(self.merge_get(f'actions/runs/{run_id}/attempts/1'), REPOSITORY)
+        if not run or run['id'] != run_id or adapter._not_this_dispatch(run, dispatch, attempt):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the indexed merge child has an incompatible first attempt')
+        return self.merge_receipt(run, subject, workflow_sha)
+
+    def merge_sender(self, run, operation, with_sender):
+        jobs = self.pages(f"runs/{run['id']}/attempts/1/jobs", {}, 'jobs')
+        senders = [job for job in jobs if job.get('name') == 'Dispatch the eligible DEV cycle']
+        if len(senders) != 1:
+            if not senders and not with_sender:
+                return
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a possible earlier sender job is absent or ambiguous')
+        job = senders[0]
+        steps = job.get('steps')
+        if (job.get('run_attempt'), job.get('head_sha'), job.get('run_id')) != (1, run['head_sha'], run['id']) \
+                or not isinstance(steps, list) or not all(isinstance(adapter._object(s).get('name'), str) for s in steps):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a possible earlier sender job could not be validated')
+        matched = [s for s in steps if s['name'].startswith(PIN_MERGE_POST_STEP.rstrip())]
+        if any(s['name'] == PIN_MERGE_POST_STEP + operation and
+               (s.get('status'), s.get('conclusion')) != ('completed', 'skipped') for s in matched):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'an earlier sender has no available intent; recover by reading')
+        if not with_sender:
+            if matched:
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a sender executed where the protected workflow had no sender')
+            return
+        if (job.get('status'), job.get('conclusion')) == ('completed', 'skipped') and all(
+                (s.get('status'), s.get('conclusion')) == ('completed', 'skipped') for s in matched):
+            return
+        uploads = [s for s in steps if s['name'] == PIN_MERGE_UPLOAD_STEP]
+        if len(uploads) != 1 or len(matched) != 1:
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the previous workflow did not prove a complete sender or a skip')
+        step = matched[0]
+        if (step.get('status'), step.get('conclusion')) != ('completed', 'skipped') and not _full(
+                adapter.SHA256, step['name'].removeprefix(PIN_MERGE_POST_STEP)):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the previous sender step does not name its operation')
+
+    def merge_no_lost_intent(self, subject, operation):
+        origin = self.merge_get(f"actions/runs/{subject['open_origin_run']}/attempts/1")
+        source, _ = adapter._run_facts(origin, REPOSITORY)
+        if not source or (source['id'], source['run_attempt'], source['path'], source['event'], source['head_branch']) != (
+                subject['open_origin_run'], 1, SCHEDULE_PATH, 'schedule', 'develop') or adapter._epoch(source['created_at']) is None:
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the original open had no readable schedule producer')
+        created = source['created_at']
+        query = {'branch': 'develop', 'event': 'schedule', 'created': '>=' + created}
+        rows = self.pages('workflows/cycle-schedule.yml/runs', query, 'workflow_runs')
+        if not any(row['id'] == subject['open_origin_run'] for row in rows):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the schedule history does not include the original open producer')
+        workflow_by_sha = {}
+        for row in rows:
+            run, _ = adapter._run_facts(row, REPOSITORY)
+            if not run or (run['path'], run['event'], run['head_branch']) != (SCHEDULE_PATH, 'schedule', 'develop'):
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a possible merge sender has an unknown identity')
+            if run['id'] == self.run:
+                continue
+            sha = run['head_sha']
+            if sha not in workflow_by_sha:
+                try:
+                    workflow = self.schedule.ContentsAt(self.reader, REPOSITORY, sha).read(SCHEDULE_PATH)
+                except self.schedule.Stop as error:
+                    raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a previous protected sender workflow was not read') from error
+                if workflow is None:
+                    raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a previous protected sender workflow was missing')
+                workflow_by_sha[sha] = b'dispatch-pin-merge' in workflow
+            self.merge_sender(run, operation, workflow_by_sha[sha])
+
+    def merge_progress(self, subject, own=None):
+        pr = self.merge_pr(subject)
+        candidates = self.merge_candidates(subject)
+        previous, known = None, []
+        for _ in range(retry.DEFAULT_LIMITS.max_attempts):
+            operation = self.merge_op(subject, previous)
+            name = PIN_MERGE_INTENT + operation
+            rows = self.pages('artifacts', {'name': name}, 'artifacts')
+            if len(rows) > 1 or any(row.get('name') != name for row in rows):
+                raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the operation does not have a unique intent')
+            if not rows or (own and rows[0]['id'] == own[0]):
+                self.merge_no_lost_intent(subject, operation)
+                if sorted(known) != sorted(r['id'] for r in candidates):
+                    raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the PR has a matching prior merge run without an accounted intent')
+                if pr.get('merged') is True:
+                    raise _schedule_hold('PIN_MERGE_EFFECT_UNKNOWN', 'the closed PR lacks a matching governed merge receipt')
+                if own:
+                    if not rows or own[2] != operation:
+                        raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the prepared intent does not match the next operation')
+                    doc, step = self.merge_archive(rows[0], operation)
+                    expected = self.merge_intent(subject, previous, operation)
+                    expected['reads'] = own[3]
+                    if adapter.canonical(doc) != adapter.canonical(expected) or rows[0]['digest'] != 'sha256:' + own[1] \
+                            or step.get('status') != 'in_progress':
+                        raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the published intent is not the current authenticated handoff')
+                self.merge_ready(subject, pr)
+                return {'result': 'MERGE_READY', 'operation': operation, 'previous': previous, 'known': known}
+            doc, step = self.merge_archive(rows[0], operation)
+            if adapter.canonical([doc['subject'], doc['previous']]) != adapter.canonical([subject, previous]):
+                raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the prior intent has another subject or predecessor')
+            receipt = self.merge_child(subject, doc['producer']['sha'], step, candidates, known)
+            if receipt['result'] != 'HOLD' or not receipt['decision_sha256'] or not set(receipt['reasons']) <= PIN_MERGE_RETRY:
+                return self.merge_read_back(subject, receipt)
+            known.append(receipt['merge_run'])
+            previous = {'id': receipt['merge_artifact']['id'], 'digest': receipt['merge_artifact']['digest']}
+        raise _schedule_hold('PIN_MERGE_ATTEMPT_LIMIT', 'the mechanical update reached the existing attempt limit')
+
+    def observed_merge_inputs(self, document, artifacts):
+        """Prove the two source ZIPs without applying today's catalog to the historical decision."""
+        subject, producer = document['subject'], document['producer']
+        run, sha = producer['run'], producer['sha']
+        prefix = f'r{run}-a1'
+        origin, request = document['decision'], document['request']
+        decision = self.pin_document(run, sha, 'cycle-schedule-decision-' + prefix, 'cycle-schedule-decision.json',
+                                     origin['artifact_id'], origin['sha256'], artifacts=artifacts)
+        stored = self.pin_document(run, sha, 'cycle-schedule-pin-requests-' + prefix, 'pin-update-request.json',
+                                   request['artifact_id'], request['sha256'], artifacts=artifacts)
+        at = adapter._object(decision.get('evaluation'))
+        verdict = adapter._object(decision.get('verdict'))
+        rows = decision.get('units')
+        if (decision.get('record'), decision.get('schema_version'), decision.get('repository'),
+                adapter._object(decision.get('trigger')).get('event'), at.get('sha'), at.get('run_id'), at.get('attempt'),
+                verdict.get('decision'), verdict.get('eligible')) != (
+                self.schedule.RECORD, self.schedule.SCHEMA, REPOSITORY, 'schedule', sha, str(run), '1', 'ELIGIBLE', []) \
+                or type(decision.get('schema_version')) is not int or not isinstance(rows, list) \
+                or not all(isinstance(row, dict) and _full(r'[a-z0-9][a-z0-9-]*', row.get('unit')) for row in rows) \
+                or len({row['unit'] for row in rows}) != len(rows):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former evaluation did not prove a pin-only selection')
+        pins, updates = [], []
+        for row in rows:
+            if row.get('decision') != 'ELIGIBLE':
+                continue
+            unit, key = row['unit'], row.get('dedup_key')
+            update = adapter._object(row.get('pin_update'))
+            packages = update.get('packages')
+            if row.get('action') != 'PIN_UPDATE_REQUEST' or row.get('window') is not None or not _full(adapter.SHA256, key) \
+                    or set(update) != {'dedup_key', 'packages'} or update['dedup_key'] != key \
+                    or not isinstance(packages, list) or not packages \
+                    or not all(isinstance(package, dict) and set(package) == {'package', 'pinned', 'available'}
+                               and all(isinstance(value, str) for value in package.values()) for package in packages) \
+                    or self.schedule.pin_update_key(unit, packages) != key:
+                raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'an eligible row in the former decision is not a bound PIN')
+            pins.append({'unit': unit, 'key': key, 'pins': packages})
+            updates.append({'unit': unit, 'action': 'PIN_UPDATE_REQUEST', **update})
+        expected = dict(self.pin_envelope(pins), sha=sha, decision_run=run, decision_attempt=1,
+                        artifact_id=origin['artifact_id'], artifact_sha256=origin['sha256'])
+        if not pins or adapter.canonical(stored) != adapter.canonical(expected) \
+                or adapter.canonical(verdict.get('pin_updates')) != adapter.canonical(updates) \
+                or (pins[0]['unit'], pins[0]['key']) != (subject['unit'], subject['key']):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former decision and PIN request do not bind the intent')
+        packages = pins[0]['pins']
+        if len(packages) != 1 or packages[0]['available'] != subject['version']:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the former request does not identify the opened version')
+
+    def observed_merge_open(self, subject):
+        """Reread the protected open receipt named by a prior intent. This does not select a PIN again."""
+        identifier = subject.get('child_run')
+        sha = subject.get('open_workflow_sha')
+        unit, version, key = (subject.get(field) for field in ('unit', 'version', 'key'))
+        if (not _whole(identifier) or type(subject.get('child_attempt')) is not int or subject['child_attempt'] != 1
+                or not _full(adapter.SHA, sha)
+                or not _full(r'[a-z0-9][a-z0-9-]*', unit) or not _full(r'[0-9]+\.[0-9]+\.[0-9]+', version)
+                or subject.get('branch') != f'mechanical/{unit}-{version}'
+                or not _whole(subject.get('open_origin_run')) or not _full(adapter.SHA, subject.get('base_sha'))):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the previous intent lacks a complete open identity')
+        body = self.merge_get(f'actions/runs/{identifier}/attempts/1')
+        child, _ = adapter._run_facts(body, REPOSITORY)
+        if not child or (child['id'], child['run_attempt'], child['path'], child['head_branch'], child['head_sha'],
+                         child['event'], child['display_title'], child['status'], child['conclusion'], child['created_at']) != (
+                identifier, 1, '.github/workflows/' + PIN_WORKFLOW, 'develop', sha, 'workflow_dispatch',
+                f'mechanical update open {unit} {key}', 'completed', 'success', subject.get('open_created_at')):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the historical open attempt differs from the prior intent')
+        proof = adapter._object(subject.get('open_artifact'))
+        name = f'factory-v2-mechanical-update-open-receipt-r{identifier}-a1'
+        if (proof.get('name'), proof.get('member')) != (name, 'open-receipt.json') or not _whole(proof.get('id')) \
+                or not _full(DIGEST, proof.get('digest')):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the previous intent lacks an authenticated open artifact identity')
+        document = self.pin_document(identifier, sha, name, 'open-receipt.json', proof['id'], proof['digest'][7:])
+        fields = ('pr', 'head_sha', 'base_sha', 'unit', 'version', 'key', 'branch')
+        if type(document.get('schema_version')) is not int or (document.get('receipt'), document.get('schema_version'),
+                document.get('run_id'), document.get('run_attempt'),
+                document.get('exit'), document.get('reasons'), document.get('trusted_sha'),
+                adapter._object(document.get('decision')).get('run')) != (
+                'mechanical-update-open', 1, str(identifier), '1', '0', [], subject['base_sha'], str(subject['open_origin_run'])) \
+                or document.get('result') not in ('OPENED', 'EXISTING') \
+                or adapter.canonical([document.get(field) for field in fields]) != adapter.canonical([subject[field] for field in fields]):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the saved open receipt differs from the prior intent')
+
+    def observe_recent_merges(self, env):
+        """Use the checkpoint's read budget to finish recent sends when their PIN is no longer selected."""
+        limit = self.reader.limit
+        spare = _sibling('cycle_pin_history').RESERVE
+        self.reader.limit = max(self.reader.made, limit - spare)
+        page = adapter.PAGE_SIZE
+        try:
+            state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/workflows/cycle-schedule.yml/runs',
+                                       {'branch': 'develop', 'event': 'schedule', 'page': 1, 'per_page': page})
+            rows = body.get('workflow_runs') if state == 'OK' else None
+            if not isinstance(rows, list) or len(rows) > page:
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the recent cron page could not be read')
+            runs = [adapter._run_facts(row, REPOSITORY)[0] for row in rows]
+            if any(not run or (run['path'], run['event'], run['head_branch']) != (SCHEDULE_PATH, 'schedule', 'develop') for run in runs):
+                raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'a recent cron differs from the protected origin')
+            for run in sorted(runs, key=lambda item: item['id'], reverse=True):
+                if run['id'] >= self.run:
+                    continue
+                if (run['run_attempt'], run['status'], run['conclusion']) == (1, 'completed', 'startup_failure'):
+                    continue
+                steps = self.merge_steps(run['id'], run['head_sha'])
+                sent = [step['name'].removeprefix(PIN_MERGE_POST_STEP) for step in steps
+                        if isinstance(step.get('name'), str) and step['name'].startswith(PIN_MERGE_POST_STEP)
+                        and step.get('conclusion') != 'skipped']
+                if not sent:
+                    continue
+                if len(sent) != 1 or not _full(adapter.SHA256, sent[0]):
+                    raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'a recent sender did not name one operation')
+                operation = sent[0]
+                artifacts = self.pages(f"runs/{run['id']}/artifacts", {}, 'artifacts')
+                intents = [item for item in artifacts if item.get('name') == PIN_MERGE_INTENT + operation]
+                if len(intents) != 1 or adapter._object(intents[0].get('workflow_run')).get('id') != run['id']:
+                    raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the recent sender lacks its unique nominal intent')
+                document, step = self.merge_archive(intents[0], operation, steps=steps)
+                subject = document['subject']
+                try:
+                    self.observed_merge_inputs(document, artifacts)
+                    self.observed_merge_open(subject)
+                    receipt = self.merge_child(subject, run['head_sha'], step, self.merge_candidates(subject), ())
+                    result = self.merge_read_back(subject, receipt)
+                except Hold as error:
+                    result = {'result': 'HOLD', 'code': error.code, **(error.evidence or {})}
+                self.merge_report(env, subject, dict(result, operation=operation))
+                # The destination guard permits only one in-flight merge. Inspect the newest
+                # sender even if several subsequent crons had no PIN.
+                break
+        except (Hold, self.schedule.BudgetExceeded) as error:
+            code = error.code if isinstance(error, Hold) else 'PIN_MERGE_HISTORY_UNKNOWN'
+            line = f'Mechanical merge observation HOLD {code}'
+            print('::warning::' + line, flush=True)
+            if env.get('GITHUB_STEP_SUMMARY'):
+                with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                    summary.write(line + '\n')
+        finally:
+            self.reader.limit = limit
+
+    def merge_report(self, env, subject, report):
+        record = dict(report, key=subject['key'], pr=subject['pr'], head_sha=subject['head_sha'], base_sha=subject['base_sha'])
+        line = 'Mechanical merge ' + json.dumps(record, sort_keys=True, separators=(',', ':'))
+        print('::notice::' + line, flush=True)
+        if env.get('GITHUB_STEP_SUMMARY'):
+            with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                summary.write(line + '\n')
+
+    def merge_pin(self, env):
+        chosen = self.selected or {}
+        if env.get('MECHANICAL_UPDATE_ENABLED') != 'true' or chosen.get('action') != 'PIN_UPDATE_REQUEST':
+            return None
+        if self.snapshot['gates']['active_runs']['state'] != 'OK':
+            raise _schedule_hold('PIN_MERGE_DESTINATION_NOT_FREE', 'the decision did not prove an available DEV slot')
+        return next((pin for pin in self.pins if pin['key'] == chosen['key']), None)
+
+    def prepare_merge(self, args, env, reports):
+        pin = self.merge_pin(env)
+        opened = reports[pin['key']] if pin else {}
+        if opened.get('result') not in ('OPENED', 'EXISTING'):
+            return
+        if opened['child_attempt'] != 1:
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the open was not read from its first attempt')
+        subject = self.merge_subject(pin, opened)
+        try:
+            decision = self.merge_progress(subject)
+        except Hold as error:
+            self.merge_report(env, subject, {'result': 'HOLD', 'code': error.code, **(error.evidence or {})})
+            return
+        self.merge_report(env, subject, decision)
+        if decision['result'] == 'MERGE_READY':
+            operation = decision['operation']
+            intent = self.merge_intent(subject, decision['previous'], operation)
+            _handoff_file(args.prepare_merge, intent)
+            _outputs(env, merge_operation=operation, merge_reads=intent['reads'])
+
+    def merge_open(self, doc, pin):
+        recorded = adapter._object(doc.get('subject'))
+        open_id = recorded.get('child_run')
+        if not _whole(open_id) or recorded.get('child_attempt') != 1:
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the intent does not name a first open attempt')
+        child, _ = adapter._run_facts(self.merge_get(f'actions/runs/{open_id}/attempts/1'), REPOSITORY)
+        title = f"mechanical update open {pin['unit']} {pin['key']}"
+        if not child or (child['id'], child['run_attempt'], child['path'], child['event'], child['head_branch'], child['display_title']) != (
+                open_id, 1, '.github/workflows/' + PIN_WORKFLOW, 'workflow_dispatch', 'develop', title):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the open attempt is not bound to this PIN request')
+        opened = self.child_result(child, pin, 'ALREADY_OBSERVED')
+        if opened['result'] not in ('OPENED', 'EXISTING'):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the open did not provide a PR')
+        subject = self.merge_subject(pin, opened)
+        if adapter.canonical(recorded) != adapter.canonical(subject):
+            raise _schedule_hold('PIN_MERGE_OPEN_UNPROVEN', 'the prepared PR does not match the authenticated open')
+        return subject
+
+    def follow_merge(self, subject, child, sleep):
+        for _ in range(SETTLE_POLLS - 1):
+            if child['status'] not in adapter.ACTIVE_STATUSES:
+                break
+            sleep(SETTLE_SECONDS)
+            run, _ = adapter._run_facts(self.merge_get(f"actions/runs/{child['id']}/attempts/1"), REPOSITORY)
+            if not run or run['id'] != child['id']:
+                raise _schedule_hold('PIN_MERGE_RECEIPT_UNKNOWN', 'the admitted merge run could not be reread')
+            child = run
+        return self.merge_read_back(subject, self.merge_receipt(child, subject, self.sha))
+
+    def dispatch_merge(self, args, env, transport, sleep):
+        self.authorize_cron(env)
+        operation, digest = args.merge_operation, args.merge_intent_sha256
+        if not _whole(args.merge_intent_id) or not all(_full(adapter.SHA256, value) for value in (operation, digest)) \
+                or args.merge_reads < 1 or args.merge_reads >= self.reader.limit:
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the sender requires the prepared merge intent and its read debit')
+        self.pin_inputs(args, env, [], used=args.merge_reads)
+        pin = self.merge_pin(env)
+        if pin is None:
+            raise _schedule_hold('PIN_MERGE_NOT_AUTHORIZED', 'the authenticated decision and activation do not admit a merge')
+        own = (args.merge_intent_id, digest, operation, args.merge_reads)
+        doc = self.document(PIN_MERGE_INTENT + operation, 'merge-intent.json', own[0], digest)
+        subject = self.merge_open(doc, pin)
+        plan = self.merge_progress(subject, own)
+        if plan['result'] != 'MERGE_READY':
+            self.merge_report(env, subject, plan)
+            return
+        dispatch = self.merge_request(subject, self.sha)
+        workflows = adapter.Workflows(Path(__file__).resolve().parents[2] / '.github/workflows')
+        paths = set(workflows.sharing(OWN_GROUP)) | set(workflows.sharing(adapter.DESTINATION_GROUP.format(destination='DEV')))
+        paths.update((dispatch['workflow_path'], '.github/workflows/' + PIN_WORKFLOW))
+        busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock, before_reread=self.before_destination_reread)
+        if busy['state'] != 'FREE':
+            raise Hold('PIN_MERGE_DESTINATION_NOT_FREE', 'the slot is no longer confirmed free', 'schedule',
+                       evidence={key: busy[key] for key in ('state', 'reason', 'readings')})
+        if self.reader.limit - self.reader.made < (SETTLE_POLLS * 4 + 6):
+            raise _schedule_hold('PIN_MERGE_HISTORY_UNKNOWN', 'the read allowance cannot cover merge settlement')
+        if self.schedule.Evaluation.ci(self)['state'] != 'OK' or adapter._ref_head(self.reader, REPOSITORY, 'develop') != self.sha:
+            raise _schedule_hold('PIN_MERGE_BASE_CHANGED', 'the live base or its push CI no longer matches the decision')
+        self.revalidate()
+        folder = Path(env['RUNNER_TEMP']) / 'cycle-pin-merge'
+        folder.mkdir(exist_ok=True)
+        if not adapter.FileJournal(folder).begin(operation, dispatch['request']['body']):
+            raise _schedule_hold('PIN_MERGE_PRIOR_INTENT_UNKNOWN', 'the runner already attempted this merge operation')
+        began = int(self.clock())
+        try:
+            response = adapter._response(transport.dispatch(dispatch['request']), REPOSITORY)
+        except (OSError, HTTPException, adapter.ClientError):
+            response = adapter._response({}, REPOSITORY)
+        attempt = {'known': plan['known'], 'not_before': began, 'not_after': int(self.clock()),
+                   'actor': None if response['status'] == 200 and response['run_id'] else 'github-actions[bot]'}
+        result, _, _, observed, _ = adapter._settle(dispatch, self.reader, attempt, response, SETTLE_POLLS,
+                                                    lambda: sleep(SETTLE_SECONDS), created_since=subject['open_created_at'])
+        if result not in ('DISPATCHED', 'RECONCILED_BY_LISTING') or not observed or observed['state'] not in ('IN_FLIGHT', 'COMPLETED'):
+            raise _schedule_hold('PIN_MERGE_POST_UNCONFIRMED', 'the single POST has an uncertain result; recover by reading')
+        self.merge_report(env, subject, {'result': result, 'operation': operation, 'merge_run': observed['run']['id'], 'merge_attempt': 1})
+        try:
+            outcome = self.follow_merge(subject, observed['run'], sleep)
+        except Hold as error:
+            self.merge_report(env, subject, {'result': 'HOLD', 'code': error.code, 'operation': operation, **(error.evidence or {})})
+            raise
+        self.merge_report(env, subject, dict(outcome, operation=operation))
 
 
 def historical_schedule_intent(reader, fetcher, token, sha, units, child, attempt, *, conclusion=None):
@@ -3116,27 +4135,38 @@ def main(argv=None, environ=None, *, reader=None, transport=None, fetcher=None, 
                      'alert); without it the consumption of the cycle is measured and reported, nothing is checked')
     scheduled = commands.add_parser('dispatch-scheduled')
     pins = commands.add_parser('dispatch-pin-requests')
+    merge = commands.add_parser('dispatch-pin-merge')
     checkpoint = commands.add_parser('checkpoint-pin-history')
     checkpoint.add_argument('--out', required=True)
-    for command in (scheduled, pins, checkpoint):
+    for command in (scheduled, pins, merge, checkpoint):
         for name in ('sha', 'decision-run', 'decision-attempt', 'artifact-id', 'artifact-sha256'):
             command.add_argument('--' + name, required=True)
-    pins.add_argument('--request-artifact-id', required=True)
-    pins.add_argument('--request-artifact-sha256', required=True)
-    pins.add_argument('--history-artifact-id', required=True)
-    pins.add_argument('--history-artifact-sha256', required=True)
+    for command in (pins, merge):
+        for name in ('request-artifact-id', 'request-artifact-sha256', 'history-artifact-id', 'history-artifact-sha256'):
+            command.add_argument('--' + name, required=True)
+    pins.add_argument('--prepare-merge')
+    merge.add_argument('--merge-operation', required=True)
+    merge.add_argument('--merge-intent-id', type=int, required=True)
+    merge.add_argument('--merge-intent-sha256', required=True)
+    merge.add_argument('--merge-reads', type=int, required=True)
     scheduled.add_argument('--prepare-intent')
     scheduled.add_argument('--intent-artifact-id', type=int)
     scheduled.add_argument('--intent-artifact-sha256')
     scheduled.add_argument('--receipt-out')
     arguments = parser.parse_args(argv)
-    if arguments.command in ('dispatch-scheduled', 'dispatch-pin-requests', 'checkpoint-pin-history'):
+    if arguments.command in ('dispatch-scheduled', 'dispatch-pin-requests', 'dispatch-pin-merge', 'checkpoint-pin-history'):
         try:
-            service_type = ScheduledDispatch if arguments.command == 'dispatch-scheduled' else ScheduledPins
+            service_type = ScheduledDispatch
+            if arguments.command in ('dispatch-pin-merge', 'checkpoint-pin-history') or getattr(arguments, 'prepare_merge', None):
+                service_type = ScheduledPinMerge
+            elif arguments.command != 'dispatch-scheduled':
+                service_type = ScheduledPins
             service = service_type(arguments.sha, arguments.decision_run, arguments.decision_attempt, arguments.artifact_id,
                                    arguments.artifact_sha256, reader or RateReader(), fetcher or HttpFetcher(), clock)
             if arguments.command == 'checkpoint-pin-history':
                 service.checkpoint(arguments, environ)
+            elif arguments.command == 'dispatch-pin-merge':
+                service.dispatch_merge(arguments, environ, transport or adapter.HttpTransport(), sleep)
             else:
                 service.handle(arguments, environ, transport or adapter.HttpTransport(), sleep)
         except (Hold, Refused, ValueError, OSError, KeyError) as error:
