@@ -554,8 +554,13 @@ class WorkflowPlanTests(unittest.TestCase):
                 declared = (ROOT / '.github/workflows' / step['workflow']).read_text().split(
                     '\n    inputs:\n', 1)[1].split('\npermissions:', 1)[0]
                 names = re.findall(r'^      ([a-z_][a-z0-9_]*):\s*$', declared, flags=re.MULTILINE)
-                self.assertEqual(sorted(step['inputs'].keys() | step['bindings'].keys()), sorted(names))
-                self.assertEqual(declared.count('        required: true\n'), len(names))
+                blocks = re.split(r'(?m)^      (?=[a-z_][a-z0-9_]*:\s*$)', declared)[1:]
+                required = sorted(block.split(':', 1)[0] for block in blocks if '        required: true\n' in block)
+                self.assertEqual(sorted(step['inputs'].keys() | step['bindings'].keys()), required)
+                # the optional mode of the smoke (#55) is the only input the plan does not fill; any other fails here
+                self.assertEqual(sorted(set(names) - set(required)),
+                                 ['mode'] if step['workflow'] == 'consumer-smoke-dev.yml' else [])
+                self.assertEqual(declared.count('        required: true\n'), len(required))
             self.assertEqual(approve['depends_on'], ['consumer_smoke'])
             self.assertEqual(smoke['depends_on'], ['register'])
 
