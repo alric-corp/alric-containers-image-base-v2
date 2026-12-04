@@ -451,37 +451,67 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _distinct_members(archive, what: str) -> list:
+    """The members of a ZIP, each name once. A ZIP may hold two physical members under one name, and a read by name
+    returns the last one and hides the other (#217/7384948430): such an archive is refused, whatever the bytes."""
+    infos = archive.infolist()
+    seen: set[str] = set()
+    for info in infos:
+        if info.filename in seen:
+            raise EvidenceError(f"{what} holds {info.filename} twice")
+        seen.add(info.filename)
+    return infos
+
+
 class Package:
-    """The CVE 5 records of a cvelistV5 release package (an archive holding the archive of every record), read by id:
-    the inner archive is spooled once, and a record that appears twice with different bytes is refused."""
+    """The CVE 5 records of a cvelistV5 release package (an archive holding the archive of every record), read by id.
+    Before any record is read, the package is refused when either archive holds a name twice, or when a CVE stands
+    under two names with different bytes (#217/7384948430); each record is then read from its own member, never by
+    name. The inner archive is spooled once; a refused package closes the spool."""
 
     def __init__(self, path: Path) -> None:
         import shutil
         import tempfile
         import zipfile
         self._spool = tempfile.TemporaryFile()
-        with zipfile.ZipFile(path) as outer:
-            inner = [n for n in outer.namelist() if n.endswith(".zip")]
-            if len(inner) != 1:
-                raise EvidenceError(f"the cvelistV5 package holds {len(inner)} archives, not one")
-            with outer.open(inner[0]) as stream:
-                shutil.copyfileobj(stream, self._spool, 1 << 20)
-        self._spool.seek(0)
-        self._zip = zipfile.ZipFile(self._spool)
-        self._names: dict[str, list[str]] = {}
-        for name in self._zip.namelist():
-            match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", name)
-            if match:
-                self._names.setdefault(match.group(1), []).append(name)
+        self._zip = None
+        try:
+            with zipfile.ZipFile(path) as outer:
+                inner = [i for i in _distinct_members(outer, "the cvelistV5 package") if i.filename.endswith(".zip")]
+                if len(inner) != 1:
+                    raise EvidenceError(f"the cvelistV5 package holds {len(inner)} archives, not one")
+                with outer.open(inner[0]) as stream:
+                    shutil.copyfileobj(stream, self._spool, 1 << 20)
+            self._spool.seek(0)
+            self._zip = zipfile.ZipFile(self._spool)
+            self._members = {}
+            repeated: dict = {}
+            for info in _distinct_members(self._zip, "the archive of the cvelistV5 package"):
+                match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", info.filename)
+                if not match:
+                    continue
+                cve = match.group(1)
+                if cve in self._members:
+                    repeated.setdefault(cve, [self._members[cve]]).append(info)
+                else:
+                    self._members[cve] = info
+            for cve, infos in sorted(repeated.items()):  # one CVE under two names: the same bytes, or refused
+                if len({self._zip.read(info) for info in infos}) > 1:
+                    raise EvidenceError(f"{cve} appears twice in the cvelistV5 package with different bytes")
+        except zipfile.BadZipFile as exc:
+            self.close()
+            raise EvidenceError(f"the cvelistV5 package is not a readable archive: {exc}") from None
+        except BaseException:
+            self.close()
+            raise
 
     def record(self, cve: str) -> bytes | None:
-        bodies = {self._zip.read(name) for name in self._names.get(cve, [])}
-        if len(bodies) > 1:
-            raise EvidenceError(f"{cve} appears twice in the cvelistV5 package with different bytes")
-        return next(iter(bodies), None)
+        info = self._members.get(cve)
+        return None if info is None else self._zip.read(info)
 
     def close(self) -> None:
-        self._zip.close()
+        if self._zip is not None:
+            self._zip.close()
         self._spool.close()
 
 

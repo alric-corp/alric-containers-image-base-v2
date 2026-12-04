@@ -1363,6 +1363,44 @@ class OriginalsDerivationTests(unittest.TestCase):
             self.assertEqual(doc["differences"], ["wolfi/secdb-closure.json: not the cut of the preserved original"])
 
 
+def cvelist_package(members, outer=("all_CVEs.zip",)) -> bytes:
+    """A cvelistV5 package: an archive holding one archive of ``members`` (name, bytes), written in order. A name may
+    come twice: zipfile warns and writes a second physical member under the same name."""
+    import warnings
+    import zipfile
+    inner, package = io.BytesIO(), io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "Duplicate name": the second physical member is the case
+        with zipfile.ZipFile(inner, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(package, "w") as archive:
+            for name in outer:
+                archive.writestr(name, inner.getvalue())
+    return package.getvalue()
+
+
+def members_of(package: bytes) -> list[tuple[str, bytes]]:
+    """The physical members of the archive inside a package, in order, each read by its own entry."""
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        with zipfile.ZipFile(io.BytesIO(outer.read(outer.infolist()[0]))) as inner:
+            return [(info.filename, inner.read(info)) for info in inner.infolist()]
+
+
+def reseal(capture: Path, label: str, body: bytes) -> None:
+    """The file of ``label`` in a capture replaced by ``body`` and resealed in coleta.json, as a forger would."""
+    doc = json.loads((capture / "coleta.json").read_text())
+    record = next(r for r in doc["records"] if r["label"] == label)
+    target = capture / record["file"]
+    target.unlink()  # the package is a hard link of the c1's copy: replaced, never written through
+    target.write_bytes(body)
+    record["sha256"] = hashlib.sha256(body).hexdigest()
+    if "bytes" in record:
+        record["bytes"] = len(body)
+    (capture / "coleta.json").write_text(json.dumps(doc))
+
+
 class FakeNetwork:
     """The public sources of a capture, served from the evidence's own sources (SOURCES), with no host reached. A
     GitHub advisory is served only as a file of the advisory-database, in OSV form, at the commit of the Atom feed and
@@ -1459,6 +1497,14 @@ class FakeNetwork:
         path = folder / "c1-cvelist-bulk"
         path.write_bytes(self.bulk)
         return path
+
+    def publish(self, bulk: bytes) -> None:
+        """Another package, which the release answer publishes with its own size and SHA-256."""
+        self.bulk = bulk
+        url = d46.CVELIST_RELEASE_URL.format(tag=self.TAG)
+        release = json.loads(self.bodies[url])
+        release["assets"][0].update(size=len(bulk), digest=f"sha256:{hashlib.sha256(bulk).hexdigest()}")
+        self.bodies[url] = json.dumps(release).encode()
 
 
 class CaptureWithoutTheRestApiTests(unittest.TestCase):
@@ -1650,21 +1696,77 @@ class CaptureWithoutTheRestApiTests(unittest.TestCase):
             network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)] = json.dumps(release).encode()
             with self.network_only(network), self.assertRaisesRegex(d46.EvidenceError, "does not publish exactly one"):
                 d46.capturar(ROOT, Path(name) / "b", UNIT, "24.22.3", FakeNetwork.TAG, bulk)
-        twice = io.BytesIO()  # a record that appears twice with different bytes is never read
-        with zipfile.ZipFile(twice, "w") as archive:
-            archive.writestr("a/CVE-2026-10001.json", b'{"a": 1}')
-            archive.writestr("b/CVE-2026-10001.json", b'{"a": 2}')
-        outer = io.BytesIO()
-        with zipfile.ZipFile(outer, "w") as archive:
-            archive.writestr("all.zip", twice.getvalue())
-        with tempfile.TemporaryDirectory() as name:
-            path = Path(name) / "bulk"
-            path.write_bytes(outer.getvalue())
-            package = d46.Package(path)
-            self.addCleanup(package.close)
-            with self.assertRaisesRegex(d46.EvidenceError, "appears twice"):
-                package.record("CVE-2026-10001")
-            self.assertIsNone(package.record("CVE-2026-10002"))
+        # a record that appears twice with different bytes: test_a_package_whose_members_conflict_is_refused_when_opened
+
+    def test_a_package_whose_members_conflict_is_refused_when_opened(self) -> None:
+        # #217/7384948430 (Codex A) and 7385380722 (Kiro): two physical members under one name, and a read by name
+        # returns the last one and hides the first. The package is refused when it is opened, before any record is
+        # read: a name held twice whatever its bytes, and a CVE under two names with different bytes.
+        name = "cves/2026/10xxx/CVE-2026-10001.json"
+        record = lambda value: json.dumps({"cveMetadata": {"cveId": "CVE-2026-10001"}, "v": value}).encode()
+        cases = {
+            "one path, conflicting bytes": ([(name, record(1)), (name, record(2))], (), f"holds {name} twice"),
+            "one path, the same bytes": ([(name, record(1)), (name, record(1))], (), f"holds {name} twice"),
+            "the outer archive holds its name twice": ([(name, record(1))], ("all.zip", "all.zip"),
+                                                       "the cvelistV5 package holds all.zip twice"),
+            "two paths, conflicting bytes": ([(name, record(1)), ("b/CVE-2026-10001.json", record(2))], (),
+                                             "CVE-2026-10001 appears twice in the cvelistV5 package with different bytes"),
+        }
+        real = tempfile.TemporaryFile
+        for case, (members, outer, reason) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "bulk"
+                path.write_bytes(cvelist_package(members, *([outer] if outer else [])))
+                spools = []
+                with mock.patch("tempfile.TemporaryFile", side_effect=lambda *a, **k: spools.append(real(*a, **k)) or spools[-1]):
+                    with self.assertRaisesRegex(d46.EvidenceError, re.escape(reason)):
+                        d46.Package(path)
+                self.assertEqual(len(spools), 1)
+                self.assertTrue(spools[0].closed)  # a refused package leaves no spool open
+        with tempfile.TemporaryDirectory() as tmp:  # not an archive: refused as the D46's own error, the spool closed
+            path = Path(tmp) / "bulk"
+            path.write_bytes(b"not a zip")
+            spools = []
+            with mock.patch("tempfile.TemporaryFile", side_effect=lambda *a, **k: spools.append(real(*a, **k)) or spools[-1]):
+                with self.assertRaisesRegex(d46.EvidenceError, "is not a readable archive"):
+                    d46.Package(path)
+            self.assertTrue(spools[0].closed)
+
+    def test_a_record_under_two_paths_with_the_same_bytes_is_one_record(self) -> None:
+        # the rule the D46 already had and the c1 has (d41_closure.scan_cvelist): one CVE under two names with the same
+        # bytes is that record; each record is read from its own member
+        body = json.dumps({"cveMetadata": {"cveId": "CVE-2026-10001"}}).encode()
+        for case, members in {"one path": [("a/CVE-2026-10001.json", body)],
+                              "two paths, the same bytes": [("a/CVE-2026-10001.json", body), ("b/CVE-2026-10001.json", body)]}.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "bulk"
+                path.write_bytes(cvelist_package(members + [("a/delta.json", b"{}")]))
+                package = d46.Package(path)
+                self.addCleanup(package.close)
+                self.assertEqual(package.record("CVE-2026-10001"), body)
+                self.assertIsNone(package.record("CVE-2026-10002"))
+
+    def test_a_package_with_a_record_twice_under_one_path_is_neither_captured_nor_cut(self) -> None:
+        # the reproduction of 7384948430: the release publishes the size and SHA-256 of the whole package and the second
+        # member keeps the cveId; at b64fa7f2 capturar wrote complete=true and recortar took the last member
+        network = FakeNetwork()
+        members = members_of(network.bulk)
+        name, body = members[0]
+        doc = json.loads(body)
+        doc["containers"] = {"cna": {"affected": []}}  # the same cveId, other bytes
+        forged = cvelist_package(members + [(name, json.dumps(doc).encode())])
+        with tempfile.TemporaryDirectory() as tmp, self.selection():
+            good = Path(tmp) / "g" / "capture"
+            self.capture(network, good)  # the package of the closure, before it is forged
+            network.publish(forged)
+            capture = Path(tmp) / "f" / "capture"
+            with self.assertRaisesRegex(d46.EvidenceError, f"holds {re.escape(name)} twice"):
+                self.capture(network, capture)
+            self.assertFalse((capture / "coleta.json").exists())  # no capture, complete or not
+            reseal(good, "cvelist-bulk", forged)  # a capture whose package and release answer are swapped and resealed
+            reseal(good, "cvelist-release", network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)])
+            with self.assertRaisesRegex(d46.EvidenceError, f"holds {re.escape(name)} twice"):
+                d46.recortar(good, ROOT, Path(tmp) / "out", UNIT)
 
     def test_the_cut_refuses_a_cve_the_package_does_not_hold(self) -> None:
         # a capture that claims to be complete, over a package without a record the cut needs: refused by name
