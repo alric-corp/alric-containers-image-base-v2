@@ -216,7 +216,7 @@ class DetectorTest(unittest.TestCase):
     def test_triggers_come_only_from_the_findings_left(self):
         u = com_ghsa(vuln(CVE, 'glibc', '2.44-r16', '2.44-r30', GLIBC, 'MEDIUM'), aliases={GHSA: resolvido()})
         self.assertEqual(u['gatilhos_seletor'], [])
-        self.assertEqual(dd.FORMATO_DADOS, 3)
+        self.assertEqual(dd.FORMATO_DADOS, 4)
 
 
 class LoaderTest(unittest.TestCase):
