@@ -167,6 +167,8 @@ Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a rol
 
 ## 8. O que o verificador prova e o que não prova
 
+A primeira etapa da #234 admite o SHA-256 `e443546d73362fbd9ccf35e5fd142b2f9abf7295a2b96b179661d4e75daa13af` do workflow sucessor. O workflow ativo conserva `43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9`. A revisão dos bytes e dos dois hashes antecede a troca do workflow, que publica o veredito em paralelo. [Reserva da rotação](https://github.com/alric-corp/alric-containers-image-base-v2/issues/234#issuecomment-7415298360).
+
 | Regra | Prova | Não prova |
 | --- | --- | --- |
 | V-1 | a matriz das roles não tem curinga, serviço proibido nem ação destrutiva fora do que **`rules.destructive_exempt_actions`** isenta, **por classe e por ação** (hoje `TE-1w` só `ecr:BatchDeleteImage`, `TE-3` só `ecr:BatchDeleteImage`, `ecr:CreateRepository` e `ecr:DeleteRepository`, `TS-2` só `s3:DeleteObject` e `s3:DeleteObjectVersion`; `TS-2` com `s3:PutBucketPolicy` é reprovado), listada ou não como de produção; o mapa isento vem **da base** (uma base que nomeia só classes, ou nada, o tem derivado das suas classes de teste) e só `conformance_tests` pode usar essas classes (V-4); há uma role por conta | o texto real da inline (G-5) |

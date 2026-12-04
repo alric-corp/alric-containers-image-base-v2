@@ -24,9 +24,10 @@ its URL, instant and SHA-256 (``captura``). Reading rules, none of them a guess:
 - the metrics of one container that fall in different severities are settled only inside one policy class (both
   CRITICAL or HIGH: the highest; both MEDIUM or LOW: the highest). One CRITICAL/HIGH and one MEDIUM/LOW is
   ``DIVERGENTE``: no value, never the lower one;
-- a finding whose id is not a CVE id (a GHSA id, say) has no CVE Record: ``NAO_CVE``. The GitHub advisory
-  database is not read (it needs a token at the rate this runs at, and the CVE id of the same flaw is what the policy
-  uses). A CVE Record without a usable metric is ``SEM_METRICA``.
+- a finding whose id is not a CVE id (a GHSA id, say) has no CVE Record: ``NAO_CVE``. No severity is read from the
+  GitHub advisory database: only the CVE id of the same flaw is what the policy uses, and ``alias_ghsa`` reads from
+  that database (as files at a pinned commit, never the REST API) only which CVE a GHSA is, to join the two findings.
+  A CVE Record without a usable metric is ``SEM_METRICA``.
 
 ``valor`` is set only when ``estado`` is ``LIDA``. Everything else leaves it ``None`` and the finding's policy
 severity is ``INDETERMINADA``: an unknown severity is never "below HIGH". Pure: no I/O, no clock.
