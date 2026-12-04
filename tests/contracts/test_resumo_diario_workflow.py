@@ -234,7 +234,7 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
     def test_the_contract_refuses_a_workflow_that_is_not_this_one(self):
         """Each rule has a mutant of the text that the contract refuses."""
         mutants = {
-            'a schedule': TEXT.replace('on:\n  workflow_dispatch:', "on:\n  schedule:\n    - cron: '17 11 * * *'\n  workflow_dispatch:"),
+            'a schedule': TEXT.replace('on:\n  workflow_dispatch:', "on:\n  schedule:\n    - cron: '17 */2 * * *'\n  workflow_dispatch:"),
             'a push trigger': TEXT.replace('on:\n  workflow_dispatch:', 'on:\n  push:\n  workflow_dispatch:'),
             'the permission to write actions': TEXT.replace('      actions: read\n', '      actions: write\n'),
             'a wider job permission': TEXT.replace('      issues: write\n', '      issues: write\n      pull-requests: write\n'),
