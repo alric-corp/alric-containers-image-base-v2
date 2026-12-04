@@ -2,7 +2,8 @@
 # The #179 orchestrator is the future caller. It has no AWS, no OIDC token and no role.
 #
 # Two jobs, two credentials, never mixed:
-#   verify  reads only: contents, pull-requests and checks, with the token of this run. It receives no secret. It
+#   verify  reads only: contents, pull-requests, checks and actions (the run and the artifact of the single capture of the class
+#           coverage_evidence), with the token of this run. It receives no secret. It
 #           checks out the develop at the SHA the API shows (the code of the generator, the policy and the verifier)
 #           and the pull request tree as DATA in another folder; nothing of that tree is imported or executed, and
 #           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD,
@@ -33,6 +34,21 @@ on:
         description: Full sha (40 hex) of the head of that pull request the caller decided on; a run that reads another head refuses before any write
         required: true
         type: string
+      capture_run:
+        description: Run id of the protected capture (coverage-capture.yml) of a pull request of the class coverage_evidence; empty for any other pull request
+        required: false
+        default: ''
+        type: string
+      capture_attempt:
+        description: Attempt of that run
+        required: false
+        default: ''
+        type: string
+      capture_digest:
+        description: 'Digest (sha256:<64 hex>) of its artifact coverage-capture-r<run>-a<attempt>; the verify job refuses any other bytes'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -52,6 +68,7 @@ jobs:
       contents: read
       pull-requests: read
       checks: read
+      actions: read  # the run and the artifact of the capture of the class coverage_evidence (read only; no write permission anywhere in this job)
     outputs:
       result: ${{ steps.decide.outputs.result }}
       decision: ${{ steps.decide.outputs.decision }}
@@ -112,6 +129,15 @@ jobs:
           path: candidate
           persist-credentials: false
 
+      - name: Check the tools of the coverage recalculation
+        # the signature of the release (montar, verificar) and of the C source proofs are checked with gpg and gpgv; the runner image has them, and a
+        # run that does not must stop here, by name, not as a signature failure in the middle of a 90 minute chain
+        run: |
+          set -eu
+          for tool in gpg gpgv; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is not available on the runner"; exit 2; }
+          done
+
       - name: Verify the pull request
         id: decide
         env:
@@ -123,12 +149,16 @@ jobs:
           WORKFLOW_REF: ${{ github.workflow_ref }}
           TRUSTED_SHA: ${{ steps.base.outputs.sha }}
           EXPECTED: ${{ inputs.expected_head_sha }}
+          CAPTURE_RUN: ${{ inputs.capture_run }}
+          CAPTURE_ATTEMPT: ${{ inputs.capture_attempt }}
+          CAPTURE_DIGEST: ${{ inputs.capture_digest }}
         run: |
           set -u
           python3 -B trusted/pipeline/scripts/mechanical_update_verify.py --expected-head-sha "$EXPECTED" --repository "$REPO" --pr "$PR" \
             --trusted-dir trusted --candidate-dir candidate \
             --policy trusted/pipeline/mechanical-update/D19.json --out-dir "$RUNNER_TEMP/decision" \
             --work-dir "$RUNNER_TEMP/coverage" \
+            --capture-run "$CAPTURE_RUN" --capture-attempt "$CAPTURE_ATTEMPT" --capture-digest "$CAPTURE_DIGEST" \
             --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || true
           [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
