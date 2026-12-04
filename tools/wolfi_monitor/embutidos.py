@@ -37,12 +37,15 @@ import json
 import re
 import tarfile
 import urllib.parse
+import zlib
 from dataclasses import dataclass
-
-from . import apkindex
 
 INSTALAVEL, NAO_INSTALAVEL, SEM_PROVA = 'INSTALAVEL', 'NAO_INSTALAVEL', 'SEM_PROVA'
 MAX_PACKAGE_JSON = 1024 * 1024
+# An APK is at most three gzip members (signature, control, data). The whole decompressed APK is bounded too: a fourth
+# member is refused before it is decompressed, and decompression stops at the bound (review 7424282083, P2).
+MAX_MEMBERS = 3
+MAX_DECOMPRESSED = 256 * 1024 * 1024
 # The characters of an APK name and version in the Wolfi index; anything else never becomes a URL or a file name.
 NOME_APK = re.compile(r'[a-z0-9][a-z0-9._+-]*')
 VERSAO_APK = re.compile(r'[0-9][0-9a-z._+-]*')
@@ -94,14 +97,32 @@ def mais_novo(indice, nome, comparar, valida):
     return max(versoes, key=functools.cmp_to_key(comparar))
 
 
-def _membros(bruto):
-    """``(compressed bytes, decompressed bytes)`` of each gzip member of an APK."""
-    try:
-        lidos = apkindex._members(bruto)
-    except apkindex.IndexFormatError as exc:
-        raise ApkInvalido(f'APK ilegível: {exc}') from None
-    limites = [pos for pos, _ in lidos] + [len(bruto)]
-    return [(bruto[limites[i]:limites[i + 1]], dados) for i, (_, dados) in enumerate(lidos)]
+def _membros(bruto, limite=None):
+    """``(compressed bytes, decompressed bytes)`` of each gzip member of an APK.
+
+    At most ``MAX_MEMBERS`` members and ``limite`` decompressed bytes in all: a further member is refused before any of it
+    is decompressed, and a member that would pass the bound stops decompressing at it."""
+    limite = MAX_DECOMPRESSED if limite is None else limite
+    saida, pos, total = [], 0, 0
+    while pos < len(bruto):
+        if len(saida) == MAX_MEMBERS:
+            raise ApkInvalido(f'mais de {MAX_MEMBERS} membros gzip')
+        fluxo = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            dados = fluxo.decompress(bruto[pos:], limite - total + 1)
+        except zlib.error as exc:
+            raise ApkInvalido(f'APK ilegível: gzip inválido: {exc}') from None
+        total += len(dados)
+        if total > limite or fluxo.unconsumed_tail:
+            raise ApkInvalido(f'APK descomprimido acima de {limite} bytes')
+        if not fluxo.eof:
+            raise ApkInvalido('APK ilegível: membro gzip truncado')
+        usado = len(bruto) - pos - len(fluxo.unused_data)
+        saida.append((bruto[pos:pos + usado], dados))
+        pos += usado
+    if not saida:
+        raise ApkInvalido('APK ilegível: arquivo vazio')
+    return saida
 
 
 def _pkginfo(controle):

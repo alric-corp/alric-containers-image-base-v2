@@ -18,6 +18,7 @@ import os
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from tools.wolfi_monitor import apkindex, captura, detecta_diaria as dd, embutidos as em, sbom_dono
 from tools.wolfi_monitor.tests.test_captura import AGORA as AGORA_CAPTURA, CapturaBase, Rede
@@ -109,7 +110,7 @@ class BindingTest(unittest.TestCase):
                                  npm12('12.2.3-r2', '7.5.24', pkgver='12.2.3-r1')[1], 'outro nome ou versão'),
             'quatro membros': (*npm12('12.2.3-r2', '7.5.24', extra=gzip.compress(b'x', mtime=0))[:1], 'npm-12',
                                '12.2.3-r2', npm12('12.2.3-r2', '7.5.24', extra=gzip.compress(b'x', mtime=0))[1],
-                               '4 membros'),
+                               'mais de 3 membros'),
             'não gzip': (b'not an apk', 'npm-12', '12.2.3-r2', registro, 'ilegível'),
         }
         for nome, (dados, pacote, versao, reg, motivo) in casos.items():
@@ -126,6 +127,58 @@ class BindingTest(unittest.TestCase):
         with self.assertRaises(em.ApkInvalido) as erro:
             em.ler_apk(trocado, 'npm-12', '12.2.3-r2', registro)
         self.assertIn('datahash', str(erro.exception))
+
+    def test_a_member_after_the_third_is_never_decompressed(self):
+        # review 7424282083, P2: the refusal comes before a fourth member is read, whatever it holds
+        bruto, registro = npm12('12.2.3-r2', '7.5.24')
+        extra = b''.join(gzip.compress(b'x' * 1024, mtime=0) for _ in range(2))
+        made = []
+        real = em.zlib.decompressobj
+
+        def counted(*args):
+            made.append(args)
+            return real(*args)
+        with mock.patch.object(em.zlib, 'decompressobj', counted):
+            with self.assertRaises(em.ApkInvalido) as erro:
+                em.ler_apk(bruto + extra, 'npm-12', '12.2.3-r2', registro)
+        self.assertIn('mais de 3 membros', str(erro.exception))
+        self.assertEqual(len(made), 3)
+
+    def test_the_whole_decompressed_apk_is_bounded(self):
+        bomba = gzip.compress(b'\0' * (4 * 1024 * 1024), mtime=0)              # 4 MiB that compress to a few KiB
+        pedidos = []
+        real = em.zlib.decompressobj
+
+        class Medido:
+            def __init__(self, *args):
+                self.inner = real(*args)
+
+            def decompress(self, data, max_length=0):
+                pedidos.append(max_length)
+                return self.inner.decompress(data, max_length)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+        with mock.patch.object(em.zlib, 'decompressobj', Medido), mock.patch.object(em, 'MAX_DECOMPRESSED', 1024 * 1024):
+            with self.assertRaises(em.ApkInvalido) as erro:
+                em._membros(bomba)
+            self.assertIn('acima de 1048576 bytes', str(erro.exception))
+            self.assertEqual(pedidos, [1024 * 1024 + 1])                    # it never asked for the 4 MiB
+            # the bound is of the whole APK: members that pass it together are refused too
+            pedidos.clear()
+            metade = gzip.compress(b'\0' * (600 * 1024), mtime=0)
+            with self.assertRaises(em.ApkInvalido):
+                em._membros(metade + metade)
+            self.assertEqual(pedidos, [1024 * 1024 + 1, 1024 * 1024 - 600 * 1024 + 1])
+            # three members that each fit, and pass the bound only together: the third has only what is left
+            pedidos.clear()
+            terco = gzip.compress(b'\0' * (400 * 1024), mtime=0)
+            with self.assertRaises(em.ApkInvalido):
+                em._membros(terco + terco + terco)
+            self.assertEqual(pedidos, [1024 * 1024 + 1, 1024 * 1024 - 400 * 1024 + 1, 1024 * 1024 - 800 * 1024 + 1])
+        # a valid APK under the default bound still binds and is read
+        bruto, registro = npm12('12.2.3-r2', '7.5.24')
+        self.assertEqual(len(em.ler_apk(bruto, 'npm-12', '12.2.3-r2', registro).componentes), 2)
 
     def test_a_package_json_over_the_limit_refuses_the_apk(self):
         bruto, registro = construir('npm-12', '1-r0', {PJ.format('tar'): b' ' * (em.MAX_PACKAGE_JSON + 1)})
