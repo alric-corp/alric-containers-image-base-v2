@@ -1,0 +1,96 @@
+name: Factory - recovery HOM controlado
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        required: true
+        type: string
+      source_op:
+        description: Operação original de promoção HOM
+        required: true
+        type: string
+      reason:
+        description: Motivo registrado na janela KI-28
+        required: true
+        type: string
+      recovery_operation:
+        description: Operação anterior autorizada para reconciliação
+        required: false
+        type: string
+      window:
+        required: true
+        type: string
+
+permissions:
+  contents: none
+concurrency:
+  group: factory-v2-destination-HOM
+  cancel-in-progress: false
+
+env:
+  RELEASE: ${{ inputs.release }}
+  SOURCE_OP: ${{ inputs.source_op }}
+  RECOVERY_REASON: ${{ inputs.reason }}
+  RECOVERY_OPERATION: ${{ inputs.recovery_operation }}
+  DISPATCH_WINDOW: ${{ inputs.window }}
+  DISPATCH_SHA: ${{ github.sha }}
+  FACTORY_V2_HOM_ACCOUNT: ${{ vars.FACTORY_V2_HOM_ACCOUNT }}
+  FACTORY_V2_HOM_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_HOM_OPERATOR_ROLE_ARN }}
+  FACTORY_V2_HOM_RECORDS_BUCKET: ${{ vars.FACTORY_V2_HOM_RECORDS_BUCKET }}
+  FACTORY_V2_HOM_FOUNDATION: ${{ vars.FACTORY_V2_HOM_FOUNDATION }}
+  FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+  TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
+  TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db:1
+
+jobs:
+  recover:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    outputs:
+      operation: ${{ steps.recover.outputs.operation }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - id: recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I pipeline/hom/hosted.py recover
+
+  read-back:
+    needs: recover
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - env:
+          RECOVERY_OPERATION: ${{ needs.recover.outputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I pipeline/hom/hosted.py read-recovery
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: factory-v2-hom-recovery-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/hom-reports/recovery.json
+          if-no-files-found: error
+          retention-days: 90

@@ -22,10 +22,12 @@ from identity import IdentityHold, disposition, permission_pairs, required_condi
 from oci import ClosureReader, publish, sha
 from runtime import approved
 from storage import Journal, canonical
+from distroless_factory.adapters.file_policies import FilePolicies
 from distroless_factory.adapters.hom_records import OriginalRecord
 from distroless_factory.adapters.release_codec import encode_approval
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.model import Environment
+from tests.unit.adapters.policy_sources import INITIAL_DOCUMENTS, MemoryPolicySource, documents_for
 from tests.unit.adapters.test_s3_releases import APPROVED_AT, REF, approval
 
 MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
@@ -339,12 +341,20 @@ class ApprovalTests(unittest.TestCase):
 
     def test_cli_holds_before_opening_any_session_while_policy_disabled(self):
         output = io.StringIO()
-        with redirect_stdout(output), patch.object(promote_hom, 'Endpoint') as session:
-            self.assertEqual(promote_hom.main(['plan', '--release', 'r1-a1', '--operation', 'op-promote-r2-a1',
-                 '--dev-operation', 'op-promote-r3-a1', '--config', 'missing', '--foundation', 'missing',
-                 '--dev-approval-run', 'r4-a1', '--hom-approval-run', 'r5-a1', '--window', 'test-window']), 2)
-        self.assertIn('disabled', output.getvalue())
-        session.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, document in INITIAL_DOCUMENTS.items():
+                policy_file = root / 'policies' / name
+                policy_file.parent.mkdir(parents=True, exist_ok=True)
+                policy_file.write_bytes(document)
+            with (redirect_stdout(output), patch.object(promote_hom, 'ROOT', root),
+                  patch.object(promote_hom, 'Endpoint') as session):
+                code = promote_hom.main(['plan', '--release', 'r1-a1', '--operation', 'op-promote-r2-a1',
+                    '--dev-operation', 'op-promote-r3-a1', '--config', 'missing', '--foundation', 'missing',
+                    '--dev-approval-run', 'r4-a1', '--hom-approval-run', 'r5-a1', '--window', 'test-window'])
+                session.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output.getvalue()), {'result': 'HOLD', 'reason': 'HOM promotion policy is disabled'})
 
 def dev_section(release, operation):
     return {'environment': 'DEV', 'release': str(release.ref.release_id), 'source_sha': release.source_sha,
@@ -447,10 +457,10 @@ class ComposedPromotionTests(unittest.TestCase):
             publish(client, account, client.repo, layout, graph)
         patched(patch.object(runtime, 'publish', side_effect=transfer))
         patched(patch.object(runtime, 'foundation_preflight'))
+        policies = FilePolicies(MemoryPolicySource(documents_for(self.world)))
         self.opts = dict(dev=self.endpoints[0], writer=self.endpoints[1], reader=self.endpoints[1], ref=r.ref, op=OP,
-                         dev_ops=(dev_op,), proofs=self.proofs, policies=Mock(wraps=ports.policies), clock=ports.clock,
+                         dev_ops=(dev_op,), proofs=self.proofs, policies=policies, clock=ports.clock,
                          foundation={'test':'ratified'})
-        self.opts['policies'].provenance = Mock(return_value=(('policy', 'f'*64),))
 
     def test_plan_execute_verify_and_replay(self):
         sha = self.runtime.run('plan', expected_sha=None, **self.opts)['plan_sha256']
@@ -459,6 +469,11 @@ class ComposedPromotionTests(unittest.TestCase):
         self.assertEqual(self.destination.manifests, {})
         first = self.runtime.run('execute', expected_sha=sha, **self.opts)
         self.assertEqual(first['result'], 'RECORDED')
+        reader = self.opts['reader']
+        journal = Journal(reader.s3, reader.transport, bucket=reader.config.records.bucket,
+                          account=reader.config.account)
+        stored_plan = json.loads(journal.plan(self.opts['op']))
+        self.assertEqual(stored_plan['policies'], [list(entry) for entry in self.opts['policies'].provenance])
         again = self.runtime.run('execute', expected_sha=sha, **self.opts)
         self.assertEqual(first, again)
         verified = self.runtime.run('verify', expected_sha=sha, **self.opts)

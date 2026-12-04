@@ -17,6 +17,8 @@ a closed list of read operations is enforced on the session before any request i
 replaces the account number with ``ACCOUNT_MARKER`` everywhere.
 """
 
+import os
+
 __version__ = '1'
 
 # CL-10 §3.1: the DEV account and region. Any other account or region is refused.
@@ -39,10 +41,12 @@ ABSENT_REPOSITORY = 'distroless-v2-conformance-absent'
 IMAGE_BASE_PREFIX = 'image-base-'
 
 CONFORMANCE_ROLE = 'distroless-v2-dev-conformance'
-OPERATOR_ROLE = 'itau-github-repo-factory-distroless-v2'  # E-9, the single pipeline role
+# E-9, the single pipeline role. The real names are not kept in the tree: the owner exports them before a run.
+# shortcut: without the variables the generic placeholders are read, and the role reads report it as absent.
+OPERATOR_ROLE = os.environ.get('FACTORY_V2_DEV_OPERATOR_ROLE_NAME', 'factory-distroless-pipeline-role')
 V2_ROLES = (CONFORMANCE_ROLE, OPERATOR_ROLE)
 
-V1_ROLES = ('alric-image-base-factory-dev', 'itau-github-repo-factory-distroless-v1',
+V1_ROLES = ('alric-image-base-factory-dev', os.environ.get('FACTORY_V1_OPERATOR_ROLE_NAME', 'factory-distroless-pipeline-role-v1'),
             'alric-github-repo-1360616627-infra-plan', 'alric-github-repo-1360616627-infra-apply',
             'alric-github-repo-1360616627', 'github-actions-pipeline')
 V1_POLICY_ARN = f'arn:aws:iam::{ACCOUNT}:policy/alric-github-repo-1360616627-ecr'

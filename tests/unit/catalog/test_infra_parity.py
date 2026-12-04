@@ -11,6 +11,7 @@ against the contract text and against the rules of CL-10 sections 4.7 to 4.9. Ea
 name starts with its PY identifier; tests without one are additions.
 """
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -31,6 +32,24 @@ INFRA = ROOT / 'infra'
 CL10 = ROOT / 'docs' / 'engineering' / 'contrato-ambiente-aws-cl-10.md'
 DEV_EXPECTED = INFRA / 'dev' / 'tests' / 'expected'
 WORKING_DIRECTORIES = frozenset({'.terraform', '__pycache__'})
+
+# The legacy corporate role name may not be written in the public tree, so the guard compares
+# SHA-256 digests of the folded token with every window of the folded text.
+# shortcut: exact-length windows over lowercase text, enough for names; use a token index if the list grows.
+LEGACY_NAME_DIGESTS = (
+    (5, 'bf5a35ba6c611a151e1fb85ed3e71908d9ce303d83848b662228dcad8e4c46f6'),
+    (38, 'e6cdf83fa5adc93b5f38b2674213a2d56fe688868604f0f98ae777855e1d518f'),
+    (38, '8c300d1ef7377738b95a09ba0b41cafc8d2be32a12fc42f1220352457a72808a'),
+)
+
+
+def legacy_name_in(text, digests=LEGACY_NAME_DIGESTS):
+    folded = text.lower()
+    return any(
+        hashlib.sha256(folded[start:start + length].encode('utf-8')).hexdigest() == digest
+        for length, digest in digests
+        for start in range(len(folded) - length + 1)
+    )
 
 ACCOUNT = '712107929769'
 STATE_ARN = 'arn:aws:s3:::712107929769-distroless-v2-tfstate'
@@ -539,7 +558,7 @@ BOOTSTRAP_BACKEND_COMMENT = ('# First apply: local state through an uncommitted 
 LOCK_HASHES = ('h1:HCr4MYgxlkFBOAeWKOoktNNzZaQX8ZZY4YTxmL/1V/Y=', 'h1:L+05gOXA+kdYTtayIw0WxdaTp3JryZCMZpfrJVhoJA0=')
 V1_IDENTIFIERS = (
     '1360616627', 'alric-containers-image-base-tfstate', 'image-base-releases', 'distroless-sbom-analytics',
-    'alric-distroless-sbom', 'itau-github-repo-factory-distroless-v1', 'alric-image-base-factory',
+    'alric-distroless-sbom', 'alric-image-base-factory',
     'alric-github-repo', 'github-actions-pipeline', 'AlricDev', 'factory-distroless-v1',
 )
 ECR_NAME = re.compile(r'[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*')
@@ -733,6 +752,8 @@ class OfflineTestHygieneTests(unittest.TestCase):
             for identifier in V1_IDENTIFIERS:
                 with self.subTest(path=str(path.relative_to(INFRA)), identifier=identifier):
                     self.assertNotIn(identifier.encode('ascii'), content)
+            with self.subTest(path=str(path.relative_to(INFRA)), identifier='legacy role name'):
+                self.assertFalse(legacy_name_in(content.decode('utf-8', 'replace')))
 
     def test_roots_declare_only_the_contract_blocks(self):
         bootstrap = hcl_code((INFRA / 'bootstrap' / 'main.tf').read_text(encoding='ascii'))
@@ -875,7 +896,7 @@ class PolicyDocumentTests(unittest.TestCase):
                 self.assertEqual(json.loads(block), load_json(ROOT / name))
 
 
-def role_leftovers(infra):
+def role_leftovers(infra, digests=LEGACY_NAME_DIGESTS):
     """Every document or piece of code of a role under an infra/ tree (CL-10 sections 4.6 and 6)."""
     found = []
     for path in sorted(infra.rglob('*')):
@@ -897,9 +918,11 @@ def role_leftovers(infra):
                     break
         if path.name.endswith(('.tf', '.tftest.hcl')):
             code = hcl_code(path.read_text(encoding='ascii'))
-            for word in ('aws_iam_', 'operator_role', 'itau-github-repo-factory-distroless-v2', 'output "roles"'):
+            for word in ('aws_iam_', 'operator_role', 'output "roles"'):
                 if word in code:
                     found.append(f'{name}: {word}')
+            if legacy_name_in(code, digests):
+                found.append(f'{name}: legacy role name')
     return found
 
 
@@ -938,8 +961,6 @@ class RoleRequirementTests(unittest.TestCase):
             'roles output back': ('dev/outputs_roles.tf', 'output "roles" {\n  value = {}\n}\n', 'output "roles"'),
             'operator local back': ('dev/locals_role.tf', 'locals {\n  operator_role_name = "x"\n}\n',
                                     'operator_role'),
-            'role name in HCL': ('dev/data_role.tf', 'locals {\n  name = "itau-github-repo-factory-distroless-v2"\n}\n',
-                                 'itau-github-repo-factory-distroless-v2'),
         }
         for name, (relative, content, expected) in mutants.items():
             with self.subTest(mutant=name):
@@ -947,6 +968,13 @@ class RoleRequirementTests(unittest.TestCase):
                 (copy_root / relative).parent.mkdir(parents=True, exist_ok=True)
                 (copy_root / relative).write_text(content, encoding='ascii')
                 self.assertTrue(any(expected in item for item in role_leftovers(copy_root)), role_leftovers(copy_root))
+        # The legacy name itself cannot be written here: the mutant carries a synthetic token whose
+        # digest is passed to the same detector that the real digests feed.
+        sample = ((18, hashlib.sha256(b'sample-legacy-role').hexdigest()),)
+        copy_root = self.infra_copy()
+        (copy_root / 'dev' / 'data_role.tf').write_text('locals {\n  name = "Sample-Legacy-Role"\n}\n', encoding='ascii')
+        self.assertIn('dev/data_role.tf: legacy role name', role_leftovers(copy_root, sample))
+        self.assertNotIn('dev/data_role.tf: legacy role name', role_leftovers(copy_root))
 
     def test_py27_root_outputs_are_the_contract_outputs(self):
         expected_hom = [
