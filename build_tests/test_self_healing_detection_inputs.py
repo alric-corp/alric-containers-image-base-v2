@@ -276,6 +276,18 @@ class AutomaticSelection(StableAssembly):
         self.artifacts[broken.run] = {}            # its report is absent: its unit cannot be known
         result = self.collect([self.row(broken, '2026-11-19T12:30:00Z'), self.row(self.reader_run, '2026-11-19T11:59:00Z')])
         self.assertEqual((result['unidades'], result['codigo']), ([], 'SELECAO_AUTOMATICA_INCOMPLETA'))
+        # a report that names two units, and an attempt that does not authenticate, are unreadable candidates too
+        self.add_read(broken)
+        two = deepcopy(self.read)
+        two['units'] = [UNIT, 'python3-14']
+        self.artifacts[broken.run] = {f'{inputs.READ_ARTIFACT}-{broken}': zipped([('independent-read.json', document(two))])}
+        self.github.listing = Listing([self.row(broken, '2026-11-19T12:30:00Z'), self.row(self.reader_run, '2026-11-19T11:59:00Z')])
+        result = inputs.collect(self.github, inputs.AUTO, self.path / 'two', {UNIT, 'python3-14'}, self.now)
+        self.assertEqual((result['unidades'], result['codigo']), ([], 'SELECAO_AUTOMATICA_INCOMPLETA'))
+        self.add_read(broken)
+        self.by_run[broken] = dict(self.by_run[broken], head_branch='other')
+        result = inputs.collect(self.github, inputs.AUTO, self.path / 'branch', {UNIT, 'python3-14'}, self.now)
+        self.assertEqual((result['unidades'], result['codigo']), ([], 'SELECAO_AUTOMATICA_INCOMPLETA'))
 
     def test_an_unread_or_oversized_listing_selects_nothing(self):
         result = self.collect([], fail=True)
