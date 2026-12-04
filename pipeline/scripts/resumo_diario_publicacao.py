@@ -14,7 +14,10 @@ repository of ``GITHUB_REPOSITORY`` over HTTPS with the standard library.
   reading of the state. No valid state is refused, unless ``--first-run`` says this is the first one and no
   marker exists at all: a lost state is never read as "no counts";
 - the detection of #215: the newest concluded producer run on ``develop``, or the run named by
-  ``--detection-run``. Its exact attempt, ZIP and ``deteccao.json.disponibilidade`` are bound before use.
+  ``--detection-run``. Its exact attempt, ZIP and ``deteccao.json.disponibilidade`` are bound before use. The scheduled
+  link of #215 also names the attempt it authenticated (``--detection-attempt``) and, when it saw one, the digest of that
+  attempt's artifact (``--detection-digest``): that attempt is consumed whatever the current one is, and an artifact that is
+  absent or not the admitted one refuses the build (exit 2, nothing published) instead of reading another source;
   An unavailable report holds all counts. A newer failed attempt is never replaced by an older success;
 - the last due slot and the observed decisions of the DEV evaluator. The scheduler's recorded slot
   and delay identify a late or held evaluation. An inconclusive listing cannot prove that a cron was absent;
@@ -396,8 +399,37 @@ def detection_availability(document, run, now):
             'monitor': monitor}
 
 
-def read_detection(github, now, override=None):
+def read_pinned_detection(github, now, run_id, number, digest):
+    """The detection of attempt ``number`` of run ``run_id``, the one the scheduled link authenticated (#215, review
+    7423688078): never the current attempt. With ``digest``, its artifact has to be that one, or the build is refused."""
     source = 'DETECCAO'
+    row = factory_run(github.json('GET', f'/actions/runs/{run_id}'), DETECTION_WORKFLOW, ACCEPTED_EVENTS, source)
+    if row['id'] != run_id or row['run_attempt'] < number:
+        raise Refused('the named detection run has no such attempt')
+    proof = {**reference(row), 'tentativa': number}
+    try:
+        run = read_attempt(github, row, DETECTION_WORKFLOW, ACCEPTED_EVENTS, source, number)
+        if run.get('status') != 'completed':
+            raise ReadFailed(source, 'TENTATIVA_NAO_CONCLUIDA')
+        document, proof = attempt_document(github, run, DETECTION_ARTIFACT, DETECTION_MEMBER, source)
+    except ReadFailed as error:
+        if digest is not None and error.code in ('SEM_ARTIFACT', 'ARTIFACT_AMBIGUO', 'ARTIFACT_EXPIRADO', 'ZIP_DIVERGENTE'):
+            raise Refused(f'the artifact of the admitted detection attempt is not readable as admitted: {error.code}') from None
+        error.reference = proof
+        raise
+    if digest is not None and proof['zip_digest'] != digest:
+        raise Refused('the artifact of the admitted detection attempt is not the one the link admitted')
+    try:
+        return document, {**proof, **detection_availability(document, run, now)}
+    except ReadFailed as error:
+        error.reference = proof
+        raise
+
+
+def read_detection(github, now, override=None, attempt=None, digest=None):
+    source = 'DETECCAO'
+    if attempt is not None:
+        return read_pinned_detection(github, now, override, attempt, digest)
     if override is None:
         listed = github.json('GET', f'/actions/workflows/{DETECTION_WORKFLOW}/runs',
                              {'branch': 'develop', 'status': 'completed', 'per_page': PAGE},
@@ -672,7 +704,8 @@ def _notice(error, default):
     return {'fonte': error.source if error.source in rd.READ_SOURCES else default, 'codigo': error.code}
 
 
-def build(github, now, *, first_run=False, detection_run=None, declaration=None, out_dir):
+def build(github, now, *, first_run=False, detection_run=None, detection_attempt=None, detection_digest=None,
+          declaration=None, out_dir):
     """Read, summarize, and write ``body.md``, ``plan.json`` and ``record.json``; returns the plan."""
     comments = github.pages(f'/issues/{ISSUE}/comments', {})
     previous, newest, invalid = read_state(comments)
@@ -683,7 +716,7 @@ def build(github, now, *, first_run=False, detection_run=None, declaration=None,
     reads = [{'fonte': 'ESTADO', 'codigo': 'MARCADOR_INVALIDO'}] if invalid else []
     detection, record = None, {'estado_invalido': invalid}
     try:
-        detection, capture = read_detection(github, now, detection_run)
+        detection, capture = read_detection(github, now, detection_run, detection_attempt, detection_digest)
         if capture['estado'] == 'INDISPONIVEL':
             detection = None
             reads.append({'fonte': 'DETECCAO', 'codigo': capture['codigo']})
@@ -798,6 +831,8 @@ def main(argv=None, github=None, clock=None):
     one.add_argument('--out', required=True)
     one.add_argument('--first-run', choices=('true', 'false'), default='false')
     one.add_argument('--detection-run', default='')
+    one.add_argument('--detection-attempt', default='')
+    one.add_argument('--detection-digest', default='')
     one.add_argument('--origins', default='')
     two = sub.add_parser('publish')
     two.add_argument('--plan', required=True)
@@ -810,10 +845,16 @@ def main(argv=None, github=None, clock=None):
                 if not re.fullmatch(r'[1-9][0-9]{0,18}', arguments.detection_run):
                     raise Refused('--detection-run is not a run id')
                 override = int(arguments.detection_run)
+            attempt = digest = None
+            if arguments.detection_attempt or arguments.detection_digest:
+                if override is None or not re.fullmatch(r'[1-9][0-9]{0,2}', arguments.detection_attempt or '') \
+                        or not re.fullmatch(r'(sha256:[0-9a-f]{64})?', arguments.detection_digest):
+                    raise Refused('--detection-attempt (and --detection-digest) name an attempt of --detection-run')
+                attempt, digest = int(arguments.detection_attempt), arguments.detection_digest or None
             declaration = route.load_declaration(Path(arguments.origins)) if arguments.origins else {}
             now = (clock or (lambda: datetime.now(timezone.utc)))().replace(microsecond=0)
             plan = build(github, now, first_run=arguments.first_run == 'true', detection_run=override,
-                         declaration=declaration, out_dir=arguments.out)
+                         detection_attempt=attempt, detection_digest=digest, declaration=declaration, out_dir=arguments.out)
             _output(publicar=plan['publicar'], comentario_anterior=plan['comentario_anterior'] or '',
                     body_sha256=plan.get('body_sha256', ''))
             print(json.dumps({key: value for key, value in plan.items()}, sort_keys=True))

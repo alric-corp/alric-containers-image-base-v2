@@ -419,6 +419,112 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'PRODUTOR_AUSENTE')
 
 
+class AttemptsGitHub(FakeGitHub):
+    """One detection run with several attempts: each has its own row, artifact and ZIP (the API names them by attempt)."""
+
+    def __init__(self, attempts, current):
+        rows = {n: row for n, (row, _, _) in attempts.items()}
+        super().__init__(producer_runs=[rows[current]])
+        self.attempt_rows, self.attempt_items = rows, {n: item for n, (_, item, _) in attempts.items() if item}
+        self.attempt_zips = {item['id']: raw for n, (_, item, raw) in attempts.items() if item}
+
+    def json(self, method, path, query=None, body=None, absent=None):
+        if '/attempts/' in path:
+            self.calls.append((method, path))
+            return self.attempt_rows.get(int(path.rsplit('/', 1)[1]), {})
+        if path.endswith('/artifacts') and int(path.split('/')[3]) == self.producer_runs[0]['id']:
+            self.calls.append((method, path))
+            listed = list(self.attempt_items.values())
+            return {'artifacts': listed, 'total_count': len(listed)}
+        return super().json(method, path, query, body, absent)
+
+    def download(self, path):
+        self.calls.append(('GET', path))
+        return self.attempt_zips[int(path.split('/')[3])]
+
+
+def attempt(number, *, conclusion, created, updated, seen, state='DISPONIVEL', artifact=True):
+    row = run_of(500, conclusion=conclusion, created=created, updated=updated, attempt=number)
+    if not artifact:
+        return row, None, None
+    raw = zipped(detection(unit('go1-25'), seen=seen, attempt=number, state=state))
+    item = artifact_metadata(row, {'id': 9000 + number, 'name': f'{pub.DETECTION_ARTIFACT}500-a{number}', 'expired': False}, raw)
+    return row, item, raw
+
+
+class PinnedDetectionTests(unittest.TestCase):
+    """The scheduled link names the attempt it authenticated (#215, review 7423688078): that attempt, never the current."""
+
+    def world(self, *, a1_conclusion='failure', a1_artifact=True, current=2, a2_conclusion='success'):
+        attempts = {1: attempt(1, conclusion=a1_conclusion, created='2026-11-24T09:00:00Z', updated='2026-11-24T10:01:00Z',
+                               seen=SEEN, state='INDISPONIVEL' if a1_conclusion == 'failure' else 'DISPONIVEL',
+                               artifact=a1_artifact)}
+        if current == 2:
+            attempts[2] = attempt(2, conclusion=a2_conclusion, created='2026-11-24T10:30:00Z',
+                                  updated='2026-11-24T11:01:00Z', seen='2026-11-24T11:00:00Z')
+        return AttemptsGitHub(attempts, current)
+
+    def test_a_failed_first_attempt_is_consumed_and_not_the_manual_second_that_passed(self):
+        github = self.world()
+        digest = github.attempt_items[1]['digest']
+        document, proof = pub.read_detection(github, NOW, 500, 1, digest)
+        self.assertEqual((proof['run'], proof['tentativa'], proof['artifact_id'], proof['zip_digest']), (500, 1, 9001, digest))
+        self.assertEqual((proof['estado'], document['disponibilidade']['tentativa']), ('INDISPONIVEL', '1'))
+        self.assertIn(('GET', '/actions/artifacts/9001/zip'), github.calls)
+        self.assertNotIn(('GET', '/actions/artifacts/9002/zip'), github.calls)
+        self.assertNotIn(('GET', '/actions/runs/500/attempts/2'), github.calls)
+
+    def test_a_current_attempt_other_than_the_admitted_one_never_changes_what_is_read(self):
+        # the swap of attempts between the link's read and this consumption: running, or concluded either way
+        for conclusion in (None, 'success', 'failure'):
+            with self.subTest(a2=conclusion):
+                github = self.world(a1_conclusion='success', a2_conclusion=conclusion)
+                _, proof = pub.read_detection(github, NOW, 500, 1, github.attempt_items[1]['digest'])
+                self.assertEqual((proof['tentativa'], proof['artifact_id']), (1, 9001))
+
+    def test_an_artifact_that_is_not_the_admitted_one_refuses_the_build(self):
+        github = self.world()
+        with self.assertRaises(pub.Refused) as refused:
+            pub.read_detection(github, NOW, 500, 1, 'sha256:' + '0' * 64)
+        self.assertEqual(refused.exception.code, pub.EXIT_REFUSED)
+        github = self.world(a1_artifact=False)
+        with self.assertRaises(pub.Refused):
+            pub.read_detection(github, NOW, 500, 1, 'sha256:' + '0' * 64)
+        # no digest admitted (the attempt left no artifact when the link read it): a reading failure, as today
+        with self.assertRaises(pub.ReadFailed) as failed:
+            pub.read_detection(github, NOW, 500, 1, None)
+        self.assertEqual((failed.exception.code, failed.exception.reference['tentativa']), ('SEM_ARTIFACT', 1))
+
+    def test_an_attempt_the_run_does_not_have_or_that_did_not_end_is_never_read(self):
+        github = self.world(current=1)
+        with self.assertRaises(pub.Refused):
+            pub.read_detection(github, NOW, 500, 2, None)
+        github = self.world(a1_conclusion=None, current=1)
+        with self.assertRaises(pub.ReadFailed) as failed:
+            pub.read_detection(github, NOW, 500, 1, None)
+        self.assertEqual(failed.exception.code, 'TENTATIVA_NAO_CONCLUIDA')
+
+    def test_the_manual_path_reads_the_current_attempt_as_before(self):
+        github = self.world(a2_conclusion='success')
+        _, proof = pub.read_detection(github, NOW, 500)
+        self.assertEqual((proof['tentativa'], proof['artifact_id']), (2, 9002))
+
+    def test_the_command_line_takes_an_attempt_only_of_a_named_run(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__('shutil').rmtree(out))
+        for argv in (['--detection-attempt', '1'], ['--detection-run', '500', '--detection-digest', 'sha256:' + 'd' * 64],
+                     ['--detection-run', '500', '--detection-attempt', '0'],
+                     ['--detection-run', '500', '--detection-attempt', '1', '--detection-digest', 'd' * 64]):
+            with self.subTest(argv=argv), mock.patch.object(pub, 'build') as build:
+                self.assertEqual(pub.main(['build', '--out', out, *argv], github=self.world(), clock=lambda: NOW), pub.EXIT_REFUSED)
+                build.assert_not_called()
+        with mock.patch.object(pub, 'build', return_value={'publicar': False, 'comentario_anterior': None}) as build:
+            self.assertEqual(pub.main(['build', '--out', out, '--detection-run', '500', '--detection-attempt', '1',
+                                       '--detection-digest', 'sha256:' + 'd' * 64], github=self.world(), clock=lambda: NOW), 0)
+        self.assertEqual((build.call_args.kwargs['detection_run'], build.call_args.kwargs['detection_attempt'],
+                          build.call_args.kwargs['detection_digest']), (500, 1, 'sha256:' + 'd' * 64))
+
+
 class ChainTests(unittest.TestCase):
     TITLE = 'cycle DEV go1-25 python3-13 at ' + '0' * 40
 
