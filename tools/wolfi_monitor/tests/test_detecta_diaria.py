@@ -1003,7 +1003,7 @@ class CapturedInputsTest(unittest.TestCase):
         resultado = dd.detectar(CATALOGO, entradas['unidades'], Tabela(REAIS), entradas['secdb'],
                                 entradas['fornecedores'], entradas['monitor'], entradas['historico'], AGORA,
                                 entradas['severidades'], entradas['wolfi'], entradas['fontes'])
-        self.assertEqual((resultado['esquema'], resultado['formato_dados']), (1, 2))
+        self.assertEqual((resultado['esquema'], resultado['formato_dados']), (1, 3))
         fontes = resultado['fontes']
         self.assertEqual(fontes['secdb']['url'], 'https://packages.wolfi.dev/os/security.json')
         self.assertEqual(fontes['secdb']['sha256'], self.m['secdb']['sha256'])
