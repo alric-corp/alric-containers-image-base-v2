@@ -5,7 +5,7 @@
 | Data | 2026-12-04 |
 | Estado | **Relatório documental.** Reúne por cenário a prova hospedada que já existe e diz o que falta. Não dá PASS, não executa nada, não despacha ensaio e não decide nenhuma DEC |
 | Task | KI-37, Issue [#52](https://github.com/alric-corp/alric-containers-image-base-v2/issues/52), parte documental, reserva [#36/7401338898](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7401338898) item 2 |
-| Base | `develop` `8c4cb77613cbd95f36dd30655d523ca8a9675ccf` |
+| Base | `develop` `8c4cb77613cbd95f36dd30655d523ca8a9675ccf`, atualizada por merge da `develop` `b31cfa206f89cf229db31d219604d6237243b8ff` (§4.6) |
 | Autoria | Kiro Worker |
 | Revisão | Codex B, sem autoria. O aceite é do Owner |
 | Arquivos | este relatório (novo) e o §11 de [matriz-paridade-ki-36.md](matriz-paridade-ki-36.md) |
@@ -62,11 +62,11 @@ Os corpos de #240 e #52 foram relidos hoje. O retrato da #240 de 04/12 02:19Z di
 
 | ID | Cenário | Prova existente | Estado | Falta |
 | --- | --- | --- | --- | --- |
-| `D51-P1` | Detecção recorrente sem disparo manual | `event=schedule` real: pai `47116615496/a1` (ZIP 15726851563, SHA-256 no §11.2 da matriz), que criou o único filho `47116874152/a1`; avaliação por `schedule` atrasada `47214362618/a1` (ZIP 15777532113). Ato 6 (`CYCLE_DEV_SCHEDULE_ENABLED`) em [#179/7372355683](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372355683) | `CR parcial` | um `schedule` que produza um filho e chegue ao fim, sem merge durante o ciclo. O filho real parou em `register` por `DEVELOP_MOVED_CONSUMED` |
+| `D51-P1` | Detecção recorrente sem disparo manual | `event=schedule` real: pai `47116615496/a1` (ZIP 15726851563, SHA-256 no §11.2 da matriz), que criou o único filho `47116874152/a1`; avaliação por `schedule` atrasada `47214362618/a1` (ZIP 15777532113). Ato 6 (`CYCLE_DEV_SCHEDULE_ENABLED`) em [#179/7372355683](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372355683) | `CR parcial` | o filho de 03/12 parou em `register` por `DEVELOP_MOVED_CONSUMED`. Em 04/12 um `schedule` produziu um filho que chegou ao fim em DEV (§4.6). Falta o `schedule` repetido em vários slots e o `NOTHING_TO_DO` |
 | `D51-P2` | Atualização elegível com PR e merge automáticos | `mechanical-update-open.yml` e `mechanical-update.yml` estão na `develop`. A lista de runs de ambos está vazia (GET em 04/12) | `ND` | prova do estado atual e decisão do Owner sobre ligar. Sem proposta de ensaio aqui |
-| `D51-P3` | Build, validação, publicação e assinatura automáticos | cadeia da `D54`, todos `success`, mas disparada por `workflow_dispatch` (`47062616557/a1`) | `CR parcial` | repetir sob `schedule` (D51-P1) |
-| `D51-P4` | Aprovação e promoção DEV automáticas | aprovação por política `47064043200/a1` (`APPROVED/CREATED`), promoção `47064466464/a1` (`PROMOTED`), leitura independente `47064897770/a1` com 22 de 22 checagens | `CR parcial` | idem, sob `schedule` |
-| `D51-P5` | Aprovação e promoção HOM automáticas, sem soak | HOM `47150577464/a1` por `workflow_dispatch`; aprovação por política `ALREADY_APPROVED` sobre a emissão `47115480961/a1`. Os quatro workflows HOM só têm `workflow_dispatch`, e o ciclo não os chama | `CR parcial` | elo automático: chamador governado reservado ao Codex B em [#240/7399038176](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7399038176), desligado por padrão. Ativação é do Owner |
+| `D51-P3` | Build, validação, publicação e assinatura automáticos | cadeia da `D54`, todos `success`, mas disparada por `workflow_dispatch` (`47062616557/a1`). Sob `schedule`: build, scan e publicação `47326771153/a1` e assinatura `47327128769/a1`, `success` (§4.6) | `CR parcial` | repetir em outros slots. Há um ciclo só |
+| `D51-P4` | Aprovação e promoção DEV automáticas | aprovação por política `47064043200/a1` (`APPROVED/CREATED`), promoção `47064466464/a1` (`PROMOTED`), leitura independente `47064897770/a1` com 22 de 22 checagens. Em 04/12, no ciclo por `schedule` (§4.6): aprovação por política `47327726013/a1`, promoção `47327997285/a1` e leitura independente `47328429528/a1`, `success` | `CR parcial` | repetir em outros slots. Há um ciclo só |
+| `D51-P5` | Aprovação e promoção HOM automáticas, sem soak | HOM `47150577464/a1` por `workflow_dispatch`; aprovação por política `ALREADY_APPROVED` sobre a emissão `47115480961/a1`. Em 04/12 o elo automático DEV → HOM entrou na `develop` (PR #367, merge `b31cfa20`), mas está desligado: `CYCLE_HOM_ENABLED` ausente (§4.6). Nenhuma execução do elo | `CR parcial` | a execução do elo, com o ato 3a e a primeira seleção natural de `nodejs24`. Ativação é do Owner |
 | `D51-P6` | Verificação independente do digest e do estado final | DEV: ZIP 15697973238, 22 de 22 checagens. HOM: ZIP 15749992745, `PROMOTED`. Lote #215: seis leituras independentes em série, todas na tentativa 1 | `CR` | repetir dentro de D51-P1 e D51-P5 |
 | `D51-P7` | Ciclo sem mudança elegível termina em `NOTHING_TO_DO` | nenhum run. O status existe no código (`cycle_orchestrator.py`, motivos) e nos contratos | `ND` | uma avaliação hospedada em que nenhuma unidade esteja elegível. Hoje cinco unidades estão em HOLD estrutural `NO_BASELINE` ([#179/7399911317](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7399911317)), e a condição exata do veredito é a confirmar pelo Codex B |
 
@@ -87,8 +87,8 @@ Resposta segura exigida: HOLD ou recusa sem escrita, com `stable` preservado.
 | `D51-N9` | Estado de promoção desconhecido | `HOM-F` (`47115967293/a1`) parou por `TypeError` e não gravou nada. Não foi uma leitura indeterminada provocada | `ND` | leitura indeterminada real resultando em `Indeterminate`, sem escrita |
 | `D51-N10` | Execuções concorrentes | `ALREADY_DISPATCHED` na repetição do despacho da D54 ([#179/7372105461](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372105461)); `ALREADY_APPROVED` na HOM. Elas são repetições em sequência | `CR parcial` | duas execuções simultâneas do mesmo ciclo, uma escrevendo e outra recusando |
 | `D51-N11` | Indisponibilidade temporária de serviços | nenhuma | `ND` | falha transitória real com RETRY registrado |
-| `D51-N12` | Reexecução do mesmo ciclo sem duplicidade | `ALREADY_DISPATCHED` (D54); `ALREADY_APPROVED` (HOM); chave natural `cb006e13d541b7848961e28a36b4afcd430172714144ff8280726e0e8e0ce89d` consumida do filho de 03/12 ([#235/7399897036](https://github.com/alric-corp/alric-containers-image-base-v2/issues/235#issuecomment-7399897036)) | `CR` (manual) | repetir sob `schedule` no mesmo slot |
-| `D51-N13` | Falta do `schedule` esperado | atraso de 82.357 s medido em `CRON` (`late_start` com limite de 1.800 s); atraso de 8.095 s em 03/12 ([#179/7380029492](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7380029492)). O corpo da #240 marca o critério 4 como cumprido | `CR` (atraso) | ausência total de um slot não foi observada |
+| `D51-N12` | Reexecução do mesmo ciclo sem duplicidade | `ALREADY_DISPATCHED` (D54); `ALREADY_APPROVED` (HOM); chave natural `cb006e13d541b7848961e28a36b4afcd430172714144ff8280726e0e8e0ce89d` consumida do filho de 03/12 ([#235/7399897036](https://github.com/alric-corp/alric-containers-image-base-v2/issues/235#issuecomment-7399897036)) | `CR parcial` (manual) | repetir sob `schedule` no mesmo slot |
+| `D51-N13` | Falta do `schedule` esperado | atraso de 82.357 s medido em `CRON` (`late_start` com limite de 1.800 s); atraso de 8.095 s em 03/12 ([#179/7380029492](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7380029492)). O corpo da #240 marca o critério 4 como cumprido | `CR parcial` (atraso) | ausência total de um slot não foi observada |
 
 Outros resultados reais aparecem no corpo da #240 e não pertencem a esta lista: a recusa de destino `46796748410/a1` (ZIP 15565005417, SHA-256 `a3c148e10f29d0f39938089774c7787b5ef3f4c13e740c62ed23e1403ac258c6`), os HOLDs globais `UNIT_OPEN_HOLD` (`46847404589`, `46937907428`, `47118885073`, `47214362618`), `DEVELOP_MOVED_CONSUMED` (`47116874152`) e o HOLD do plano HOM (`47115967293`). Eles são respostas seguras de operação, e nenhum fecha um negativo da D51.
 
@@ -119,6 +119,25 @@ O §3 da matriz diz, para o `G01-01`, que não há preflight da V2 implementado.
 - As decisões D-KI36-1 a D-KI36-3 não foram encontradas nos comentários da #51. Não busquei em outras Issues.
 - A #19 (KI-08) e a #21 (KI-10) estão em pausa por decisão do Owner de 14/11. Reabri-las é decisão dele.
 
+### 4.6 Atualização de 04/12 (rodada 113): ciclo DEV por `schedule` e elo DEV → HOM
+
+Base mesclada: `develop` `b31cfa206f89cf229db31d219604d6237243b8ff`. Fatos lidos por GET em 04/12. Só entra o que está integrado ou publicado.
+
+| Fato | Prova | Estado |
+| --- | --- | --- |
+| Primeiro ciclo DEV iniciado por `schedule` chegou à leitura independente | avaliação por `event=schedule` `47326424705/a1` (`develop`, `dc9bfeea`, `success`). Ciclo DEV `go1-26` `47326670728/a1` (`success`, ZIP 15838895711, SHA-256 `598d2e0e0d1d5c5cb7f81bb5fe3befbe8db0c57947972ea9dd3eb402a3ca3891`). Cadeia `47326771153` (build), `47327128769` (assinatura), `47327407522` (registro), `47327527220` (smoke), `47327726013` (aprovação por política), `47327997285` (promoção), `47328429528` (leitura independente, ZIP 15838680779, SHA-256 `52763644ea8436eb8ffd82ff351ab3f961b91153600fda926d0b662fc2a1c70c`), todos `success` na tentativa 1 em `dc9bfeea`. Leitura do resultado: [#179/7412426753](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7412426753), `go1-26` `PROMOTED`, `complete=true`, `coherent=true`. Os `digest` dos dois ZIPs conferem com a API. Os ZIPs não foram baixados nem abertos aqui | `CR parcial` para `D51-P1`, `D51-P3`, `D51-P4` e `D51-P6` |
+| Elo DEV → HOM implementado e integrado | PR #367 integrado como `b31cfa20` (pais `dc9bfeea` e `930a8ad3`), recibo [#240/7413067919](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7413067919). Pareceres PASS [7412542955](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7412542955) e [7412882243](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7412882243). CI de push `47343898143`, `success` | integrado |
+| Elo DEV → HOM desligado | a lista de variáveis de Actions do repositório (GET em 04/12) não tem `CYCLE_HOM_ENABLED` | nenhuma execução do elo |
+| Correção #370 (`fix(#218)`, medir) | PR aberto e não integrado (GET em 04/12) | fora desta matriz |
+
+O que o ciclo de 04/12 **não prova**:
+
+- Um `schedule` repetido em vários slots, e `NOTHING_TO_DO` (`D51-P7`).
+- Qualquer execução HOM pelo elo. `D51-P5` continua `CR parcial`, e o positivo HOM depende do ato 3a do Owner e da primeira seleção natural de `nodejs24`.
+- Os cenários da matriz de 77: os estados do §11.4 da matriz não foram re-derivados e a contagem do §2 não muda. As janelas `K08`, `K10` e `K11` seguem no SHA `011df7c0`.
+- O conteúdo dos logs dos runs, que não foram lidos.
+- O P3 da #240/7413067919: a matriz de identidades declara H-4 só com `GetObject`, embora a trava use `PutObject`. Fica para a próxima mudança daquela matriz.
+
 ## 5. Proposta de ensaios hospedados (sem despacho)
 
 Esta seção é só proposta. Nenhum ensaio foi disparado, e cada um depende de pré-registro no item, faixa e despacho único, nos termos da reserva [#36/7401338898](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7401338898). Eles não podem se sobrepor a outra operação nem ao ciclo agendado. Todos usam só workflows já instalados na `develop`, a role operacional única e as permissões existentes, sem identidade nova.
@@ -127,13 +146,13 @@ Esta seção é só proposta. Nenhum ensaio foi disparado, e cada um depende de 
 | --- | --- | --- | --- | --- |
 | **E-S3**: nova janela de conformidade S3 no SHA atual da `develop`, `ki08-s3-conformance.yml` | `LC-20`, `LC-21`, `LC-34`, `A2-05`, `A2-08`, `A2-09`, `A2-20`, `N4`, `LC-11` (parcial) | role operacional, DEV, buckets de conformidade, prefixo da janela | H-01 a H-16 `PASS` ou `OBSERVADO`, limpeza `PASS`, saída 0, com os recibos pelo adaptador atual | Owner levanta a pausa da #19 e autoriza uma janela. Análise por Worker que não disparou |
 | **E-ECR**: nova janela de conformidade ECR, `ki10-ecr-conformance.yml` | `LC-10`, `LC-12`, `LC-16`, `LC-26`, `LC-31`, `LC-32`, `LC-35`, `A2-06`, `A2-07` | role operacional, DEV, TE-1 e TE-2 | K-01 a K-14, K-17 e K-18 sem `INCONCLUSIVO` e sem `DIVERGENTE`. K-15 e K-16 seguem fora da fatia | Owner levanta a pausa da #21 e autoriza uma janela com a exclusividade externa de TE-1 e TE-2, como pede o registro #21/6972665674 |
-| **E-SCHED**: observação passiva do próximo `event=schedule` na `develop` protegida (slot nominal 04/12 11:17Z) | `D51-P1`, `D51-P3`, `D51-P4`, `D51-P6`, `D51-N12`, `D51-N13` | OIDC da pipeline, DEV | decisão, intenção e recibo próprios, um único filho, promoção `PROMOTED` e leitura independente, sem merge durante o ciclo | proteção da base pela OP1 durante o ciclo ([#240/7399922855](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7399922855)). Sem despacho |
+| **E-SCHED**: observação passiva de `event=schedule` na `develop` protegida. O slot de 04/12 11:17Z já foi observado (§4.6). Fica a repetição em outros slots | `D51-P1`, `D51-P3`, `D51-P4`, `D51-P6`, `D51-N12`, `D51-N13` | OIDC da pipeline, DEV | decisão, intenção e recibo próprios, um único filho, promoção `PROMOTED` e leitura independente, sem merge durante o ciclo | proteção da base pela OP1 durante o ciclo ([#240/7399922855](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7399922855)). Sem despacho |
 | **E-CONC**: duas execuções simultâneas do mesmo ciclo | `D51-N10` | OIDC da pipeline, DEV | uma escreve e a outra recusa, sem duplicidade | janela autorizada e unidade elegível. Pode seguir o E-SCHED |
 | **E-CONS**: ensaio da jornada do consumidor sobre `r47062944127-a1` | contexto de [#55](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55), recusas de consumo | role operacional, workflows já instalados | itens da jornada executados com recusas em contraprova | reserva própria 1 do #36/7401338898. Fora do escopo desta entrega |
 
 Fora desta proposta:
 
-- **Cenários HOM** (`LC-14`, `LC-25`, `LC-36`, `A2-17`, `D51-P5`). Esperam o chamador governado da #240, reservado ao Codex B em #240/7399038176. Esta entrega não propõe um segundo chamador.
+- **Cenários HOM** (`LC-14`, `LC-25`, `LC-36`, `A2-17`, `D51-P5`). O chamador governado da #240 está integrado e desligado (§4.6). Esperam o ato 3a do Owner e a primeira seleção natural de `nodejs24`. Esta entrega não propõe um segundo chamador.
 - **Recovery** (`LC-13`, `LC-15`, `LC-37` a `LC-40`, `A2-15`, `A2-16`). Esperam o PlanRecovery e a janela da #44.
 - **Cutover** (`A2-10`, `A2-18`, `A2-19`, `G01-03`). Esperam a V2-03.
 - **PR mecânico** (`D51-P2`, `D51-N6`, `D51-N7`). Dependem do titular da D19-R1 e de decisão do Owner.
@@ -146,7 +165,7 @@ Fora desta proposta:
 | --- | --- |
 | Conferir o mapeamento H e K para E1 e E2 (§4.3) | Codex B, revisor |
 | Decisão do Owner sobre reabrir #19 e #21 e autorizar janelas | Owner |
-| Chamador governado HOM | Codex B, #240/7399038176 |
+| Ativação do chamador governado HOM (`CYCLE_HOM_ENABLED`, ato 3a) | Owner |
 | Decisões D-KI36-1 a D-KI36-3 | Owner |
 | Prova do estado do fluxo mecânico (D51-P2, N6, N7) | titular da D19-R1 |
 | Atualizar o corpo da #52 e da #240 com este retrato | OP1 (escritora do Project) |

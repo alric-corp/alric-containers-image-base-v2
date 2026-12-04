@@ -657,3 +657,7 @@ Nenhum cenário de cutover (`CUT`), de recovery (`REC`) nem de HOM negativo tem 
 - **Leituras de artefato.** Os ZIPs de `D54` (promoção), `HOM` e `K08` foram abertos. Os demais foram lidos pelo registro publicado e pelo `digest` da API, sem abrir o conteúdo. Os logs dos runs não foram lidos.
 - **Estado offline.** Herdado do §3 (base `66c57a7`, 2026-11-02). Os testes que reivindicam cada cenário na `develop` atual não foram re-derivados.
 - **Decisões D-KI36-1 a D-KI36-3.** Não encontrei registro de decisão nos comentários da #51. Não pesquisei outras Issues.
+
+### 11.6 Atualização de 04/12 (rodada 113)
+
+Depois da base `8c4cb776`, a `develop` `b31cfa206f89cf229db31d219604d6237243b8ff` trouxe o elo automático DEV → HOM (PR #367), desligado, e houve o primeiro ciclo DEV iniciado por `schedule` (`47326424705/a1`, ciclo `47326670728/a1`, leitura independente `47328429528/a1`, todos `success`). Os fatos, os runs e o que não se prova estão no §4.6 de [matriz-paridade-ki-37-provas-existentes.md](matriz-paridade-ki-37-provas-existentes.md). Esses fatos movem a lista da D51 §9, não os estados do §11.4: a contagem do §11.3 não foi re-derivada e continua a de `8c4cb776`.
