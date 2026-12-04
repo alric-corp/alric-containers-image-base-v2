@@ -4,8 +4,8 @@ schema_version = 1
 [environments.DEV]
 account = "712107929769"
 region = "us-east-1"
-profile = "itau-github-repo-factory-distroless-v2"
-role_arn = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+profile = "factory-distroless-pipeline-role"
+role_arn = "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
 policies_dir = "../../../policies"
 clock = "system"
 authorized_window = "dev-2026102401"

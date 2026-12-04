@@ -9,7 +9,7 @@ Transcrição do contrato recebido do Conductor para a tarefa IN-01.
 | ID | IN-01 |
 | Goal | Factory Distroless V2 bootstrap |
 | Worker | Kiro Crew (`kirocrew-worker`) |
-| Worktree | `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/kiro-handoff-bootstrap` |
+| Worktree | `/Users/USER/Desktop/distroless-solution/worktrees-v2/kiro-handoff-bootstrap` |
 | Branch | `v2-05/kiro-handoff-bootstrap` |
 | SHA-base | `14ac194fd59ed978b426a9e5947406fa987284ad` |
 

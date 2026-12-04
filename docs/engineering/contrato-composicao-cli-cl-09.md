@@ -153,8 +153,8 @@ schema_version = 1
 [environments.DEV]
 account = "712107929769"
 region = "us-east-1"
-profile = "itau-github-repo-factory-distroless-v2"
-role_arn = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+profile = "factory-distroless-pipeline-role"
+role_arn = "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"
 policies_dir = "../alric-containers-image-base-v2/policies"
 clock = "system"
 authorized_window = "dev-2026102401"
@@ -171,7 +171,7 @@ repository_prefix = "image-base-"
 ```
 
 - Os Sids são exatamente os seis statements `Deny` da política de registros da CL-10 §4.3 (`infra/dev/tests/expected/records-bucket-policy.json`), na mesma ordem. Mudança nessa política exige alinhar esta lista e `tests/fixtures/config/dev.toml`; o teste usa o fixture da CL-10 como evidência independente da lista. O julgamento continua o alarme por Sid e `Effect` do §6.4, não uma interpretação completa da semântica IAM.
-- `profile` é o nome de um perfil explícito do SDK. A role operator/pipeline `itau-github-repo-factory-distroless-v2`, agora a **role única de pipeline** (CL-10, 2026-11-04), foi provisionada externamente, com uma inline e nenhuma managed policy (CL-10 §4.6/§4.7). A decisão do owner é trust **somente GitHub OIDC**, `sts:AssumeRoleWithWebIdentity`, audience `sts.amazonaws.com` e subject `StringLike` `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`: IDs fixos e qualquer branch; sem principal IAM local nem condição `sts:RoleSessionName`. O nome de sessão é rótulo de auditoria escolhido pelo workflow, não autenticação.
+- `profile` é o nome de um perfil explícito do SDK. A role operator/pipeline `factory-distroless-pipeline-role`, agora a **role única de pipeline** (CL-10, 2026-11-04), foi provisionada externamente, com uma inline e nenhuma managed policy (CL-10 §4.6/§4.7). A decisão do owner é trust **somente GitHub OIDC**, `sts:AssumeRoleWithWebIdentity`, audience `sts.amazonaws.com` e subject `StringLike` `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`: IDs fixos e qualquer branch; sem principal IAM local nem condição `sts:RoleSessionName`. O nome de sessão é rótulo de auditoria escolhido pelo workflow, não autenticação.
 - Para a operator, o perfil do runner usa `role_arn`, `web_identity_token_file` e `role_session_name`, sem `source_profile`. O arquivo efêmero contém o token OIDC do próprio job, com audience `sts.amazonaws.com`; obtenção, descarte e o arquivo de configuração são da futura composição do workflow (M4-01), não da CO-07. São próprios do `RUNNER_TEMP`, com modo `0600`, sem logs/artifacts. Não se presume que `configure-aws-credentials` exportar chaves no ambiente baste: com perfil explícito, `open_session` remove o provedor de credenciais do ambiente (§4.4). A CO-07 não cria workflow, não emite token real nem altera `~/.aws/`.
 - Um perfil com credenciais de usuário produz ARN `arn:aws:iam::…:user/…`, e o preflight o recusa (§5). Um perfil `source_profile` não assume a operator: ele chama `AssumeRole`, não autorizado por essa trust. A conformance hospedada não usa perfil IAM local nem trust própria: roda como job de `workflow_dispatch` que assume a mesma role única por web identity (CL-10, 2026-11-04). O perfil e o ARN de exemplo não abrem uma janela nem conferem autorização de push.
 - O mesmo conteúdo, com `policies_dir` apontando para o `policies/` do repositório, é a fixture `tests/fixtures/config/dev.toml` (§12).
@@ -179,8 +179,8 @@ repository_prefix = "image-base-"
 Exemplo da seção de perfil que o futuro runner prepara, fora do arquivo TOML da aplicação; o caminho abaixo é ilustrativo, não uma credencial persistida ou um arquivo criado pela CO-07:
 
 ```ini
-[profile itau-github-repo-factory-distroless-v2]
-role_arn = arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2
+[profile factory-distroless-pipeline-role]
+role_arn = arn:aws:iam::123456789012:role/factory-distroless-pipeline-role
 web_identity_token_file = /caminho-efemero-do-runner/oidc-token
 role_session_name = github-r200-a1
 region = us-east-1
@@ -468,7 +468,7 @@ O formato `assumed-role/<nome da role>/<nome da sessão>` é o da referência do
 - `ExpectedBucketOwner` em toda chamada: um bucket de mesmo nome recriado por outra conta responde 403 (V-09, V-10; pesquisa infra `SRV-07`), que não se distingue da falta de permissão e é `NOT_CONCLUDED` (§6.4): nenhuma escrita, pelo N2.
 - O check de repositórios cobre os 18 repositórios do catálogo, e não só os membros da release (a V1 conferia só os membros: `87e59b4:scripts/pipeline/release/lifecycle.py` L55-63); O-8, decidida pelo integrador (decisão B).
 - **Um só tipo de registro de check (decisão B).** A composição converte o `RepositoryCheck` da CL-13 em `DestinationCheck`, por papel: `check` é `registry-repositories`; `passed` `True`, `False` e `None` dão `PASSED`, `FAILED` e `NOT_CONCLUDED`; `permission` é `ecr:DescribeRepositories`; `detail` são os `findings` unidos por `; `, ou, sem nenhum, um texto que diz que os 18 repositórios conferem. A CL-09 não tem outro tipo de registro de check.
-- As permissões da coluna 3 estão na role única de pipeline (E-9 da CL-10), a operator/pipeline `itau-github-repo-factory-distroless-v2`, aprovisionada externamente e mantida pelo owner, com uma única policy inline e nenhuma managed policy, sem recurso Terraform para essa role ou sua policy (decisão do owner de 2026-10-23; CL-10 §4.7, RG-2). A inline aplicada é a do read-back do #20 (comentário 6731211911, de 2026-11-09), descrita pela CL-10 em `fbf5c0163724c148f6702eb385ef0edc8fdc571a` (§4.7 e §4.8). O owner aceitou esse texto da CL-10 em `fbf5c0163724c148f6702eb385ef0edc8fdc571a`, no escopo revisado (OWNER_DECISION 6750798325 do #70, de 2026-11-09); uma mudança futura nele refaz este item. A classe de produção (CL-10 §4.7) cobre exatamente (decisões E e G7; decisão do owner de 2026-11-09, CL-10 §12, P-16): no bucket de registros, `s3:ListBucket` sem condição de prefixo, `s3:ListBucketVersions`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no ARN do bucket (P-1); `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, inclusive `v2/HOM/*` (P-2; §10.4); `s3:PutObject` somente nos cinco espaços DEV `v2/DEV/receipts/*`, `v2/DEV/evidence/*`, `v2/DEV/state/*`, `v2/DEV/releases/*` e `v2/DEV/approvals/*` (P-3), e uma chave fora deles, mesmo sob `v2/`, é recusada por falta de permissão; nos repositórios `image-base-*` da conta e da região DEV (RG-4), `ecr:BatchGetImage`, `ecr:DescribeImages`, `ecr:DescribeRepositories` e `ecr:PutImage`, o envio de camadas (`ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart` e `ecr:CompleteLayerUpload`) e a leitura de camadas (`ecr:GetDownloadUrlForLayer`) (P-4, em três `Sid`; o prefixo é o limite de recursos, sem restrição aos 18 artefatos atuais). Fora das classes, a exceção X-1: `ecr:GetAuthorizationToken` em `*`, num statement só e como ação única, porque a ação não tem tipo de recurso. Pela CL-10, o token serve à assinatura e à verificação pelo cosign, e a promoção, os gates e a publicação usam só a API assinada, sem token (CL-10 §4.7). Na classe de produção, nada de exclusão, `CreateRepository`, `UpdateImageStorageClass`, `PutImageTagMutability`, `PutLifecyclePolicy`, `PutBucketPolicy`, `PutBucketVersioning` nem `PutLifecycleConfiguration` (CL-10 §4.9, PR-2 a PR-4). Exclusão existe só nas classes de teste da mesma role, nos recursos de teste (CL-10 §4.8). Outra permissão que o verificador real precise entra por emenda (P-3 da CL-14; pesquisa infra `V2-03`), sem concessão antecipada (CL-10 §4.7).
+- As permissões da coluna 3 estão na role única de pipeline (E-9 da CL-10), a operator/pipeline `factory-distroless-pipeline-role`, aprovisionada externamente e mantida pelo owner, com uma única policy inline e nenhuma managed policy, sem recurso Terraform para essa role ou sua policy (decisão do owner de 2026-10-23; CL-10 §4.7, RG-2). A inline aplicada é a do read-back do #20 (comentário 6731211911, de 2026-11-09), descrita pela CL-10 em `fbf5c0163724c148f6702eb385ef0edc8fdc571a` (§4.7 e §4.8). O owner aceitou esse texto da CL-10 em `fbf5c0163724c148f6702eb385ef0edc8fdc571a`, no escopo revisado (OWNER_DECISION 6750798325 do #70, de 2026-11-09); uma mudança futura nele refaz este item. A classe de produção (CL-10 §4.7) cobre exatamente (decisões E e G7; decisão do owner de 2026-11-09, CL-10 §12, P-16): no bucket de registros, `s3:ListBucket` sem condição de prefixo, `s3:ListBucketVersions`, `s3:GetBucketVersioning` e `s3:GetBucketPolicy` no ARN do bucket (P-1); `s3:GetObject` e `s3:GetObjectVersion` em `v2/*`, inclusive `v2/HOM/*` (P-2; §10.4); `s3:PutObject` somente nos cinco espaços DEV `v2/DEV/receipts/*`, `v2/DEV/evidence/*`, `v2/DEV/state/*`, `v2/DEV/releases/*` e `v2/DEV/approvals/*` (P-3), e uma chave fora deles, mesmo sob `v2/`, é recusada por falta de permissão; nos repositórios `image-base-*` da conta e da região DEV (RG-4), `ecr:BatchGetImage`, `ecr:DescribeImages`, `ecr:DescribeRepositories` e `ecr:PutImage`, o envio de camadas (`ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart` e `ecr:CompleteLayerUpload`) e a leitura de camadas (`ecr:GetDownloadUrlForLayer`) (P-4, em três `Sid`; o prefixo é o limite de recursos, sem restrição aos 18 artefatos atuais). Fora das classes, a exceção X-1: `ecr:GetAuthorizationToken` em `*`, num statement só e como ação única, porque a ação não tem tipo de recurso. Pela CL-10, o token serve à assinatura e à verificação pelo cosign, e a promoção, os gates e a publicação usam só a API assinada, sem token (CL-10 §4.7). Na classe de produção, nada de exclusão, `CreateRepository`, `UpdateImageStorageClass`, `PutImageTagMutability`, `PutLifecyclePolicy`, `PutBucketPolicy`, `PutBucketVersioning` nem `PutLifecycleConfiguration` (CL-10 §4.9, PR-2 a PR-4). Exclusão existe só nas classes de teste da mesma role, nos recursos de teste (CL-10 §4.8). Outra permissão que o verificador real precise entra por emenda (P-3 da CL-14; pesquisa infra `V2-03`), sem concessão antecipada (CL-10 §4.7).
 
 ### 6.2 Agregação e uso
 
@@ -813,10 +813,10 @@ O estado do recibo e a classe são independentes: a classe é a de sempre, e o e
 {
   "command": "promote",
   "configuration": {"account": "712107929769", "authorized_window": "dev-2026102401", "clock": "system",
-                    "environment": "DEV", "fixed_now": null, "policies_dir": "…", "profile": "itau-github-repo-factory-distroless-v2",
+                    "environment": "DEV", "fixed_now": null, "policies_dir": "…", "profile": "factory-distroless-pipeline-role",
                     "records": {"base_prefix": "", "bucket": "712107929769-distroless-v2-records-dev", "policy_deny_sids": […]},
                     "region": "us-east-1", "registry": {"repository_prefix": "image-base-"},
-                    "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"},
+                    "role_arn": "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"},
   "environment": "DEV",
   "error": null,
   "execution": {
@@ -851,12 +851,12 @@ O estado do recibo e a classe são independentes: a classe é a de sempre, e o e
                          "units": ["go1-26", "python3-13", "python3-14"]},
            "release": {…}, "requested": null, "resume": false, "status": "EXECUTABLE", "units": […]},
   "preflight": {"detail": "", "expected": {"account": "712107929769",
-                                           "role_arn": "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"},
+                                           "role_arn": "arn:aws:iam::123456789012:role/factory-distroless-pipeline-role"},
                 "observed": {"account": "712107929769",
-                             "arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+                             "arn": "arn:aws:sts::123456789012:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
                              "user_id": "AROAEXAMPLE:github-r200-a1"},
                 "result": "MATCH"},
-  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::712107929769:assumed-role/itau-github-repo-factory-distroless-v2/github-r200-a1",
+  "provenance": {"arguments": {…}, "caller_arn": "arn:aws:sts::123456789012:assumed-role/factory-distroless-pipeline-role/github-r200-a1",
                  "config_sha256": "…", "executor": {"package": "distroless-factory", "revision": null,
                                                     "version": "0.1.0.dev0"},
                  "finished_at": "…", "operator": "github-r200-a1", "policies": […], "started_at": "…"},
@@ -969,7 +969,7 @@ A janela é o registro escrito pelo owner que autoriza uma sessão AWS (acordo �
 | identificador | igual a `authorized_window` |
 | ambiente, conta e região | DEV, 712107929769, us-east-1 |
 | operador e sessão | quem conduz a janela, o workflow/ref/run/attempt que executa e o nome de sessão do perfil, que aparece no ARN; esses identificadores são procedência, não condições novas da trust |
-| perfil e role | o nome do perfil web identity configurado no runner e `arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2`; o token vem do próprio job, nunca de uma identidade IAM local |
+| perfil e role | o nome do perfil web identity configurado no runner e `arn:aws:iam::123456789012:role/factory-distroless-pipeline-role`; o token vem do próprio job, nunca de uma identidade IAM local |
 | executor | o SHA do checkout instalado e a versão da CLI (`revision` só depois da M4-11) |
 | configuração e políticas | `config_sha256` e o SHA-256 de cada arquivo de política (ou o SHA do checkout de `policies/`) |
 | sequência autorizada | os comandos em ordem, o `op_id` de cada um e as escritas permitidas: `promote` grava estados, recibos e eventos em `v2/DEV/*` e o `stable` dos `image-base-*` das unidades da release; `repair` grava só holds, eventos e estados |
@@ -1236,7 +1236,7 @@ Formas de ausência cobertas: o canal (§9.9, item 7, saída 2), a evidência de
 
 `README.md` (comandos operacionais); acordo §2 (`composition.py` passa a arquivo central; encerra-se a delegação de criação da CO-07); quadro (CO-07, M2-02); roadmap (M1-09, M2-01, M2-02, M2-09, M2-11 e M3-10).
 
-**Decisão operacional posterior às sondas históricas.** O owner escolheu e provisionou a operator GitHub OIDC, renomeou-a para `itau-github-repo-factory-distroless-v2` e confirmou o padrão `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`. Isso atualiza a configuração/fixtures acima, não reclassifica V-17/V-20 como prova de uma autenticação OIDC hospedada. O cenário web identity é requisito do teste futuro; nenhuma chamada real é alegada nesta consolidação.
+**Decisão operacional posterior às sondas históricas.** O owner escolheu e provisionou a operator GitHub OIDC, renomeou-a para `factory-distroless-pipeline-role` e confirmou o padrão `repo:alric-corp@178685987/alric-containers-image-base-v2@1424800881:ref:refs/heads/*`. Isso atualiza a configuração/fixtures acima, não reclassifica V-17/V-20 como prova de uma autenticação OIDC hospedada. O cenário web identity é requisito do teste futuro; nenhuma chamada real é alegada nesta consolidação.
 
 ## 13. Fatos externos e verificações
 
