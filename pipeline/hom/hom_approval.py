@@ -53,13 +53,13 @@ class AutomaticDestinationHold(PromotionHold):
     """A refusal before the automatic approval can call the issuing command."""
 
 
-def automatic_destination(hom, release, ledger, *, journal=None):
+def automatic_destination(hom, release, ledger, foundation, *, journal=None):
     try:
         if journal is not None:
             active, _ = journal._lock()
             if active and active['state'] == 'active':
                 raise AutomaticDestinationHold('HOM_DESTINATION_LOCK_ACTIVE')
-        snapshot = ledger.load()
+        snapshot = ledger.load_for(foundation)
         resolved = set().union(*snapshot.failed.values())
         members = {image.artifact for image in release.images}
         incomplete = snapshot.reserved.keys() - snapshot.completed.keys() - resolved
@@ -103,7 +103,7 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
     corroborate(dev_run, DEV, release, original.sha256, source_approval)
     dev.check_repositories(tuple(i.artifact for i in release.images))
     foundation_preflight(hom.config, foundation, hom.s3, hom.ecr, hom.artifacts, now)
-    ledger = RetentionLedger(hom.transport)
+    ledger = RetentionLedger.for_endpoint(hom)
     identity = release_identity(release.ref)
     cfg = hom.config
     journal = Journal(hom.s3, hom.transport, bucket=cfg.records.bucket, account=cfg.account)
@@ -113,12 +113,12 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
                    'release': str(release.ref.release_id)}
         require(key == canonical_hash(binding) and op.run.attempt == 1, 'invalid automatic approval key or attempt')
         try:
-            snapshot = automatic_destination(hom, release, ledger, journal=journal)
+            snapshot = automatic_destination(hom, release, ledger, foundation, journal=journal)
         except AutomaticDestinationHold as stop:
             args.output_dir.mkdir(parents=True, exist_ok=False)
             return automatic_refusal(args, op, release, original, key, str(stop), 'NOT_ACQUIRED')
     else:
-        snapshot = ledger.load()
+        snapshot = ledger.load_for(foundation)
     require(identity not in snapshot.retired, 'HOM approval belongs to a retired release')
     args.output_dir.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as directory:
@@ -156,7 +156,8 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
         dev.collect(release, stage)
         try:
             with journal.exclusive():
-                snapshot = automatic_destination(hom, release, ledger) if key else ledger.load()
+                snapshot = (automatic_destination(hom, release, ledger, foundation)
+                            if key else ledger.load_for(foundation))
                 require(identity not in snapshot.retired, 'HOM approval belongs to a retired release')
                 with dev.layouts(release, stage):
                     report = invoke([])

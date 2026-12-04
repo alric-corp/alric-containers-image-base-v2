@@ -19,6 +19,12 @@
 # replaces (GitHub docs, "Control the concurrency of workflows and jobs"). Beyond 100, GitHub cancels.
 # GitHub contents:read checks out code and id-token:write obtains the AWS web identity. Artifact upload
 # is evidence output, not a Factory record write.
+# Mode (#55, KI-40 criterion 2; reservation #36/7416186407 item 2): the optional input mode is empty for the D8
+# smoke above, unchanged (the DEV cycle never sends it). mode=verify runs only the job verify: as a consumer, after
+# the fact, the verification of the consumer journey (docs/engineering/jornada-consumidor-v2.md) on the digests of
+# the record, with the pinned cosign, under a short session of the same role narrowed by a session policy, and the
+# certification of the refusal on the same bytes (pipeline/scripts/consumer_verify_dev.py). It signs, attests,
+# pushes, tags and deletes nothing.
 name: Consumer smoke by digest (manual dispatch, DEV)
 
 run-name: consumer smoke DEV ${{ inputs.unit }} ${{ inputs.release }}
@@ -51,6 +57,11 @@ on:
         required: true
         type: string
         default: ''
+      mode:
+        description: Empty for the D8 smoke; verify runs only the consumer verification (KI-40)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -69,6 +80,7 @@ concurrency:
 jobs:
   smoke:
     name: Consumer smoke (${{ matrix.platform }})
+    if: inputs.mode != 'verify'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 160
     permissions:
@@ -403,8 +415,8 @@ jobs:
   summary:
     name: Consumer smoke summary
     needs: smoke
-    # always(): the summary runs when a platform failed or never ran, and then it fails too.
-    if: always()
+    # always(): the summary runs when a platform failed or never ran, and then it fails too; never in mode verify.
+    if: always() && inputs.mode != 'verify'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -484,6 +496,291 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: factory-v2-dev-consumer-smoke-summary-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/public/
+          if-no-files-found: error
+          include-hidden-files: false
+          # RD-09: 90 days, declared in .github/artifact-retention.json.
+          retention-days: 90
+
+  verify:
+    name: Consumer verification (mode verify)
+    if: inputs.mode == 'verify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_WINDOW: ${{ inputs.window }}
+      DISPATCH_CONFIG_SHA256: ${{ inputs.config_sha256 }}
+      DISPATCH_MODE: ${{ inputs.mode }}
+      SMOKE_RELEASE: ${{ inputs.release }}
+      SMOKE_UNIT: ${{ inputs.unit }}
+      FACTORY_PUBLIC_VERSION: 0.1.0.dev0
+    steps:
+      - name: Check the dispatch inputs of the verification
+        timeout-minutes: 2
+        env:
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || fail "manual dispatch required"
+          [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unauthorized emitter"
+          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop required"
+          [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/consumer-smoke-dev.yml@refs/heads/develop" ] || fail "unexpected emitting workflow"
+          [ "$DISPATCH_MODE" = verify ] || fail "the verification runs only in mode verify"
+          [[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ && "$DISPATCH_SHA" = "$GITHUB_SHA" ]] || fail "sha must equal the dispatched head"
+          [[ "$DISPATCH_WINDOW" =~ ^[a-z0-9][a-z0-9-]{2,62}$ ]] || fail "invalid window"
+          [[ "$DISPATCH_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "invalid config digest"
+          [[ "$SMOKE_RELEASE" =~ ^r[1-9][0-9]*-a[1-9][0-9]*$ ]] || fail "invalid release"
+          [[ "$SMOKE_UNIT" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "invalid unit"
+          echo "inputs accepted; the unit is checked by the installed CLI and the window by the configuration before any token"
+
+      - name: Check out the authorized commit
+        timeout-minutes: 10
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm the checked-out commit
+        timeout-minutes: 2
+        run: |
+          [ "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$DISPATCH_SHA" ] || { echo "::error::HEAD is not the authorized commit"; exit 1; }
+          if git -C "$GITHUB_WORKSPACE" symbolic-ref -q HEAD > /dev/null; then echo "::error::the checkout is not detached"; exit 1; fi
+          [ -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          echo "checkout at ${DISPATCH_SHA}, detached and clean"
+
+      - name: Set up Python
+        timeout-minutes: 10
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Extract the shared steps of promote-dev.yml
+        timeout-minutes: 2
+        run: |
+          # The shared steps are read from the promote-dev.yml of this same checked-out commit, by
+          # their exact names, as GitHub reads a literal run block (indentation of the block removed,
+          # one final newline). Each extract is recorded by SHA-256; a missing or repeated step fails.
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/shared"
+          python3 -I - "$GITHUB_WORKSPACE/.github/workflows/promote-dev.yml" "$base/shared" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, pathlib, sys
+          SHARED = {
+              'install-cli.sh': 'Install the pinned CLI (KI-16, slice 2)',
+              'read-back.sh': 'Read back the CLI identity (CL-17 §3.2.8)',
+              'install-sdk.sh': 'Install the pinned AWS SDK into the CLI venv',
+              'prepare.sh': 'Prepare the configuration and the profiles',
+          }
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').split('\n')
+          out = pathlib.Path(sys.argv[2])
+          for file, name in SHARED.items():
+              starts = [i for i, line in enumerate(lines) if line == f'      - name: {name}']
+              if len(starts) != 1:
+                  sys.exit(f'promote-dev.yml has {len(starts)} steps named {name!r}')
+              i = starts[0] + 1
+              while i < len(lines) and lines[i] != '        run: |':
+                  if lines[i].startswith('      - name: '):
+                      sys.exit(f'the step {name!r} has no literal run block')
+                  i += 1
+              body = []
+              for line in lines[i + 1:]:
+                  if line.strip() and not line.startswith(' ' * 10):
+                      break
+                  body.append(line[10:])
+              while body and not body[-1]:
+                  body.pop()
+              if not body:
+                  sys.exit(f'the step {name!r} has an empty run block')
+              text = '\n'.join(body) + '\n'
+              (out / file).write_text(text, encoding='utf-8')
+              print(f'shared step {name!r}: sha256 {hashlib.sha256(text.encode()).hexdigest()}')
+          PY
+
+      - name: Install the pinned CLI (shared with promote-dev)
+        timeout-minutes: 20
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-cli.sh"
+
+      - name: Read back the CLI identity (shared with promote-dev)
+        timeout-minutes: 5
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/read-back.sh"
+
+      - name: Install the pinned AWS SDK (shared with promote-dev)
+        timeout-minutes: 10
+        run: bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/factory-v2/shared/install-sdk.sh"
+
+      - name: Prepare the configuration, the profiles and the helpers of the verification (shared with promote-dev)
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/consumer_smoke_dev.py" "$base/bin/consumer_smoke_dev.py"
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/consumer_verify_dev.py" "$base/bin/consumer_verify_dev.py"
+          install -m 0644 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_guard.py" "$base/bin/health_collect_guard.py"
+          mkdir -p "$base/smoke/private" "$base/smoke/facts" "$base/reports"
+
+      - name: Resolve the unit from the catalog of the installed CLI
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/catalog_unit.py" members \
+            "$base/venv/bin/distroless-factory" "$SMOKE_UNIT" > "$base/smoke/members" \
+            || fail "the dispatched unit is not one unit of the catalog of the installed CLI"
+          [ -s "$base/smoke/members" ] || fail "the unit has no member"
+          echo "members of ${SMOKE_UNIT}: $(tr '\n' ' ' < "$base/smoke/members")"
+
+      - name: Install the pinned cosign and verify its checksum
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          base="$RUNNER_TEMP/factory-v2"
+          # The pin and the SHA-256 of the signer's cosign, from the single source of the repository.
+          pins="$(python3 -I -B -c \
+            'import sys; sys.path.insert(0, sys.argv[1]); from distroless_factory.drivers.verifier_tools import COSIGN_PIN, COSIGN_SHA256; print(COSIGN_PIN, COSIGN_SHA256)' \
+            "$GITHUB_WORKSPACE/src")"
+          read -r version sha <<< "$pins"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "the cosign pin is not of its form"
+          mkdir -p "$base/cosign"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --output "$base/cosign/cosign-linux-amd64" "https://github.com/sigstore/cosign/releases/download/${version}/cosign-linux-amd64"
+          echo "${sha}  $base/cosign/cosign-linux-amd64" | sha256sum -c -
+          install -m 0755 "$base/cosign/cosign-linux-amd64" "$base/bin/cosign"
+          "$base/bin/cosign" version
+
+      - name: Resolve the members by digest in a restricted session and log in to the registry
+        id: resolve
+        timeout-minutes: 10
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/factory-v2/docker-config
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          label=1-inspect
+          members="$(tr '\n' ' ' < "$base/smoke/members")"
+          umask 077
+          trap 'rm -f -- "$base/identity/$label/oidc-token"' EXIT
+          # The configuration must be the one of the window before the token is requested.
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 \
+            "$base/venv/bin/python" -I "$base/bin/consumer_smoke_dev.py" registry-host \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --window "$DISPATCH_WINDOW" \
+            > "$base/smoke/private/registry"
+          host="$(cat "$base/smoke/private/registry")"
+          python3 -I "$base/bin/oidc_token.py" "$base/identity/$label/oidc-token"
+          mkdir -p "$DOCKER_CONFIG"
+          cd "$base/run"
+          # env -i: no ambient AWS configuration or credential. The session is the role's, narrowed by a session
+          # policy to the record, the two repositories and the registry token; the password reaches docker login
+          # by a pipe, never argv.
+          env -i PATH=/usr/bin:/bin HOME="$base/identity/$label" LANG=C.UTF-8 \
+            "$base/venv/bin/python" -I "$base/bin/consumer_verify_dev.py" session-resolve \
+            --config "$base/config/dev.toml" --config-sha256 "$DISPATCH_CONFIG_SHA256" --window "$DISPATCH_WINDOW" \
+            --release "$SMOKE_RELEASE" --unit "$SMOKE_UNIT" --members "$members" \
+            --token-file "$base/identity/$label/oidc-token" --label "github-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}-verify" \
+            --out "$base/smoke" --registry-password \
+            | docker login --username AWS --password-stdin "$host"
+
+      - name: Verify the release as the consumer
+        id: verify
+        timeout-minutes: 45
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/factory-v2/docker-config
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          # cosign and the index read reach the registry with the login of the step above only (DOCKER_CONFIG);
+          # the receipt keeps no tool output, only its SHA-256, and names no host.
+          env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 DOCKER_CONFIG="$DOCKER_CONFIG" \
+            "$base/venv/bin/python" -I "$base/bin/consumer_verify_dev.py" verify \
+            --resolution "$base/smoke/verify-resolution.json" --refs "$base/smoke/private/refs.tsv" \
+            --cosign "$base/bin/cosign" --docker "$(command -v docker)" \
+            --quarantine "$GITHUB_WORKSPACE/policies/quarantine.json" --out "$base/reports/consumer-verify.json" \
+            --run "r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" --sha "$DISPATCH_SHA" --window "$DISPATCH_WINDOW" \
+            --config-sha256 "$DISPATCH_CONFIG_SHA256" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of the registry and remove its configuration
+        # always(): the registry password leaves the disk whatever happened before.
+        if: always()
+        timeout-minutes: 2
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/factory-v2/docker-config
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          if [ -s "$base/smoke/private/registry" ] && [ -d "$DOCKER_CONFIG" ]; then
+            docker logout "$(cat "$base/smoke/private/registry")" || echo "::warning::docker logout failed; the configuration is removed below"
+          fi
+          rm -rf -- "$DOCKER_CONFIG"
+          [ ! -e "$DOCKER_CONFIG" ] || { echo "::error::the registry configuration is still on disk"; exit 1; }
+          echo "no registry login left on disk"
+
+      - name: Keep the resolution with the receipt
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/reports"
+          if [ -f "$base/smoke/verify-resolution.json" ]; then cp "$base/smoke/verify-resolution.json" "$base/reports/verify-resolution.json"; fi
+          [ -f "$base/reports/consumer-verify.json" ] || echo "::warning::no receipt was written; only the resolution, if any, is kept"
+
+      - name: Sanitize the reports
+        # always(): a failed platform keeps its evidence; only the sanitized copy is uploaded.
+        if: always()
+        timeout-minutes: 5
+        env:
+          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          mkdir -p "$base/public"
+          [ -d "$base/reports" ] || { echo "no reports to sanitize"; exit 0; }
+          python3 -I - "$base/reports" "$base/public" <<'PY'
+          import os, pathlib, re, sys
+          source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          account = os.environ.get('FACTORY_V2_DEV_ACCOUNT', '')
+          role_arn = os.environ.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', '')
+          bucket = os.environ.get('FACTORY_V2_DEV_RECORDS_BUCKET', '')
+          if not (account and role_arn and bucket):
+              sys.exit('the identifiers to remove are not known; nothing is published')
+          role = role_arn.rpartition('/')[2]
+          # The registry host first: it holds the account, and the literal below would break its pattern.
+          registry = re.compile(r'[A-Za-z0-9-]+\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com')
+          rules = [(re.compile(r'arn:aws[a-z-]*:[^"\s]*'), '<ARN>'), (re.compile(r'\bARO[A-Z0-9]{12,}'), '<ROLE-ID>')]
+          literals = [(role_arn, '<ARN>'), (bucket, '<BUCKET>'), (role, '<ROLE>'), (account, '<ACCOUNT>')]
+          for path in sorted(source.iterdir()):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              text = registry.sub('<REGISTRY>', path.read_text(encoding='utf-8', errors='replace'))
+              for literal, placeholder in literals:
+                  text = text.replace(literal, placeholder)
+              for pattern, placeholder in rules:
+                  text = pattern.sub(placeholder, text)
+              if any(literal in text for literal, _ in literals) or 'arn:aws' in text or '.dkr.ecr.' in text:
+                  sys.exit(f'{path.name}: an identifier remains after sanitizing; nothing is published')
+              (target / path.name).write_text(text, encoding='utf-8')
+          print(f'sanitized {len(list(target.iterdir()))} file(s)')
+          PY
+
+      - name: Upload the receipt of the verification (retention RD-09)
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-dev-consumer-verify-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/factory-v2/public/
           if-no-files-found: error
           include-hidden-files: false

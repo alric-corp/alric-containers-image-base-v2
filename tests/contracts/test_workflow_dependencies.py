@@ -368,7 +368,8 @@ class TokenContractTests(unittest.TestCase):
         # Not vacuous: the count of steps that write a token, per workflow, at this commit.
         # inspect-dev.yml (#124): one token per read (directed, discovery, independent reads).
         # health-collect-dev.yml (#158): one fresh token per reading (plan, inspect, catalog).
-        # consumer-smoke-dev.yml (#210): one token, for the resolution and the registry password.
+        # consumer-smoke-dev.yml (#210): one token, for the resolution and the registry password; and one more in the
+        # job of mode verify (#55), for its restricted session and the registry password.
         # approve-policy-dev.yml (#219): one token per invocation of approve-by-policy (ready, approve); the
         # token of the pre-fetch is written by the step shared with promote-dev, counted there.
         # approve-dev.yml (one token) was retired by #219, slice 1b-2: a name of the map must be a file.
@@ -377,7 +378,7 @@ class TokenContractTests(unittest.TestCase):
         expected = {'promote-dev.yml': 6, 'release-register-dev.yml': 3, 'inspect-dev.yml': 3,
                     'approve-policy-dev.yml': 3,
                     'health-collect-dev.yml': 3, 'independent-read-dev.yml': 1, 'cycle-observe-dev.yml': 1,
-                    'consumer-smoke-dev.yml': 1, 'aws-readonly-proof.yml': 1,
+                    'consumer-smoke-dev.yml': 2, 'aws-readonly-proof.yml': 1,
                     'ki08-s3-conformance.yml': 1, 'ki10-ecr-conformance.yml': 1, 'ki11-ecr-model-conformance.yml': 1}
         self.assertLessEqual(set(expected), {name for name, _ in _all_workflows()})
         for name, text in _all_workflows():
@@ -500,8 +501,9 @@ class PythonVersionTests(unittest.TestCase):
                    'self-healing-detection-dev.yml', 'sign-dev.yml')
     # One setup-python per job that needs Python. The build workflow has two since #123: its build
     # job installs the pinned CLI to read the catalog, and its publish job already had one.
-    # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary.
-    SETUPS = {'approve-policy-hom.yml': 2, 'build-scan-publish-dev.yml': 2, 'consumer-smoke-dev.yml': 2,
+    # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary; three since #55,
+    # with the job of mode verify.
+    SETUPS = {'approve-policy-hom.yml': 2, 'build-scan-publish-dev.yml': 2, 'consumer-smoke-dev.yml': 3,
               'cycle-dev.yml': 2, 'cycle-schedule.yml': 2, 'promote-hom.yml': 3, 'recover-hom.yml': 2}
 
     def test_each_operational_workflow_sets_up_python_3_15(self):

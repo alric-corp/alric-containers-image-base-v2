@@ -4179,10 +4179,10 @@ class ScheduledDispatchTests(unittest.TestCase):
         add_run(self.github, 8, 'ci.yml', 'CI', SHA, self.created, event='push')
         self.admit(self.parent)
 
-    def admit(self, parent):
-        add_run(self.github, parent, 'cycle-schedule.yml', 'Schedule', SHA, self.created, event='workflow_dispatch')
+    def admit(self, parent, event='workflow_dispatch'):
+        add_run(self.github, parent, 'cycle-schedule.yml', 'Schedule', SHA, self.created, event=event)
         artifact = add_artifact(self.github, parent, SHA, f'cycle-schedule-decision-r{parent}-a1',
-                                record_zip({'trigger': {'event': 'workflow_dispatch'},
+                                record_zip({'trigger': {'event': event},
                                             'evaluation': {'run_id': str(parent), 'attempt': '1', 'sha': SHA,
                                                            'evaluated_at': self.created, 'window': {'id': self.created[:10] + 'T00:00:00Z'}},
                                             'budget': {'cycle_runs_per_day': {'limit': 12}}}, 'cycle-schedule-decision.json'))
@@ -4195,6 +4195,9 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.env = environment(run_id=str(parent), RUNNER_TEMP=str(self.folder), EXECUTE_SELECTED='true',
                                GITHUB_OUTPUT=str(self.folder / 'outputs'),
                                GITHUB_WORKFLOW_REF=f'{R}/{runner.SCHEDULE_PATH}@refs/heads/develop')
+        if event == 'schedule':
+            self.env.update(GITHUB_EVENT_NAME=event, CYCLE_DEV_SCHEDULE_ENABLED='true',
+                            SCHEDULE_CRON='17 */2 * * *')
         self.args = types.SimpleNamespace(prepare_intent=str(self.folder / 'intent.json'), intent_artifact_id=None,
                                           intent_artifact_sha256=None, receipt_out=None)
 
@@ -4239,6 +4242,32 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.assertIn('action=ALREADY_DISPATCHED', (self.folder / 'outputs').read_text())
                 self.assertEqual(len(self.posts), 1)
 
+    def test_two_pending_schedule_events_and_the_next_slot_cannot_dispatch_the_same_key_twice(self):
+        first, second, third = self.parent + 10, self.parent + 11, self.parent + 12
+        self.admit(first, 'schedule')
+        add_run(self.github, second, 'cycle-schedule.yml', 'Schedule', SHA, self.created,
+                event='schedule', status='queued', conclusion=None)
+        self.prepare()
+        self.mode = 'ack'
+        self.handle()
+        self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
+        for parent, created in ((second, self.created), (third, '2026-11-30T06:19:24Z')):
+            with self.subTest(parent=parent):
+                self.created, self.now = created, adapter._epoch(created)
+                self.admit(parent, 'schedule')
+                self.handle()
+                self.assertFalse((self.folder / 'intent.json').exists())
+                self.assertIn('action=ALREADY_DISPATCHED', (self.folder / 'outputs').read_text())
+        self.assertEqual(len(self.posts), 1)
+
+    def test_schedule_with_no_action_writes_neither_intent_nor_post(self):
+        self.admit(self.parent + 10, 'schedule')
+        self.selected = None
+        self.handle()
+        self.assertIn('action=NONE', (self.folder / 'outputs').read_text())
+        self.assertFalse((self.folder / 'intent.json').exists())
+        self.assertEqual(self.posts, [])
+
     def test_final_live_get_crosses_age_or_utc_window_so_the_sender_never_posts(self):
         for evaluated, boundary in [('2026-11-30T04:18:24Z', '2026-11-30T16:18:24Z'),
                                     ('2026-11-30T23:58:12Z', '2026-12-01T00:00:00Z')]:
@@ -4269,7 +4298,7 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.handle()
         self.upload(self.service.receipt_name(self.selected['key']), 'dispatch-receipt.json')
         self.service.rollout = lambda: None
-        self.now = adapter._epoch(self.created) + self.service.schedule.SCHEDULE_INTERVAL_MINUTES * 60 - 1
+        self.now = adapter._epoch(self.created) + self.service.schedule.DECISION_MAX_AGE_MINUTES * 60 - 1
         get = self.github.get
         seen = []
         def delayed(path, query):
@@ -4487,6 +4516,7 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
 
     def test_digest_and_moving_develop_or_busy_destination_hold_before_submission(self):
+        self.admit(self.parent + 10, 'schedule')
         self.prepare()
         self.args.intent_artifact_sha256 = '0' * 64
         with self.assertRaisesRegex(runner.Hold, 'another origin, id or digest'):
@@ -5845,7 +5875,7 @@ class PinDeliveryTests(unittest.TestCase):
         def expired(journal, key, value):
             ok = begin(journal, key, value)
             if ok:
-                self.now += self.schedule.SCHEDULE_INTERVAL_MINUTES * 60
+                self.now += self.schedule.DECISION_MAX_AGE_MINUTES * 60
             return ok
         with unittest.mock.patch.object(adapter.FileJournal, 'begin', expired):
             code, output = self.invoke()
@@ -5928,7 +5958,7 @@ class PinDeliveryTests(unittest.TestCase):
         def late(path, query):
             result = get(path, query)
             if path.endswith('/branches/develop'):
-                self.now = adapter._epoch(self.created) + self.schedule.SCHEDULE_INTERVAL_MINUTES * 60
+                self.now = adapter._epoch(self.created) + self.schedule.DECISION_MAX_AGE_MINUTES * 60
             return result
         with unittest.mock.patch.object(self.github, 'get', late):
             self.assertIn('SCHEDULE_DECISION_NOT_ACTIONABLE', self.invoke()[1])

@@ -370,7 +370,7 @@ class DeclaredInputsTests(unittest.TestCase):
             'release-register-dev.yml': {'sha', 'unit', 'units', 'release', 'source_run',
                                          'source_attempt', 'build_evidence', 'scan_evidence',
                                          'signature', 'signatures'},
-            SMOKE: {'sha', 'window', 'config_sha256', 'release', 'unit'},
+            SMOKE: {'sha', 'window', 'config_sha256', 'release', 'unit', 'mode'},
             APPROVAL: {'sha', 'release', 'units', 'smoke_runs', 'window', 'config_sha256'},
             'promote-dev.yml': {'sha', 'release', 'window', 'config_sha256', 'resume'},
             'independent-read-dev.yml': {'sha', 'window', 'config_sha256', 'release', 'source_sha',
@@ -381,11 +381,14 @@ class DeclaredInputsTests(unittest.TestCase):
         for name, inputs in expected.items():
             self.assertEqual(set(workflows.facts(name)['inputs']), inputs, name)
             self.assertLessEqual(set(adapter.INPUT_SHAPES[name]), inputs, name)
-        # Every input of the consumer smoke and of the approval is required, and each one has a mirrored shape.
+        # Every input of the consumer smoke and of the approval is required, and each one has a mirrored shape; the one
+        # exception is the optional mode of the smoke (#55), which the chain never sends. A new optional input fails here.
+        optional = {SMOKE: {'mode'}, APPROVAL: set()}
         for name in (SMOKE, APPROVAL):
             declared = workflows.facts(name)['inputs']
-            self.assertEqual({item['required'] for item in declared.values()}, {True}, name)
-            self.assertEqual(set(adapter.INPUT_SHAPES[name]), set(declared), name)
+            required = {key for key, item in declared.items() if item['required']}
+            self.assertEqual(set(declared) - required, optional[name], name)
+            self.assertEqual(set(adapter.INPUT_SHAPES[name]), required, name)
 
     def test_inputs_that_are_not_resolved_strings(self):
         for value in ({'binding': 'publish.digest'}, None, 7, ['a'], True):
@@ -895,7 +898,10 @@ class ConsumerSmokeAndApprovalTests(unittest.TestCase):
 
     def test_no_input_the_two_workflows_require_may_be_missing_or_empty(self):
         for name in (SMOKE, APPROVAL):
-            declared = adapter.Workflows(WORKFLOWS).facts(name)['inputs']
+            inputs = adapter.Workflows(WORKFLOWS).facts(name)['inputs']
+            declared = {key: item for key, item in inputs.items() if item['required']}
+            # the optional mode of the smoke (#55) is the only input the chain does not send; any other optional fails
+            self.assertEqual(set(inputs) - set(declared), {'mode'} if name == SMOKE else set())
             self.assertEqual(sorted(step(name)['inputs']), sorted(declared))
             for missing in sorted(declared):
                 for value in (None, ''):
@@ -1005,9 +1011,10 @@ class ConsumerSmokeAndApprovalTests(unittest.TestCase):
         # reader that was declared.
         with workflows_with(SMOKE, lambda t: t.replace(top, '\n')) as directory:
             self.assertEqual(codes(prepare(step(SMOKE), workflows=directory)), {'reader_group_not_the_declared_one'})
+        # only in the job smoke (the first job with that timeout; the job verify of #55 has the same one)
         moved = lambda t: t.replace(top, '\n').replace(in_a_job, in_a_job + (
             '    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n      cancel-in-progress: false\n'
-            '      queue: max\n'))
+            '      queue: max\n'), 1)
         with workflows_with(SMOKE, moved) as directory:
             self.assertEqual(adapter.concurrency_groups(adapter.Workflows(directory).facts(SMOKE)),
                              [{'group': SMOKE_GROUP, 'cancel-in-progress': 'false', 'queue': 'max'}])
