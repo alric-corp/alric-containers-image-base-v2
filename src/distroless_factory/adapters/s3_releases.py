@@ -167,6 +167,17 @@ class S3ReleaseRecords:
             ids.append(ReleaseId.parse(key.split('/')[4][:-5]))
         return tuple(ids)
 
+    def release_inventory(self) -> tuple[Release, ...]:
+        """Read every canonical release in this environment, at its listed version."""
+        call = _Call('release_inventory', self._transport)
+        releases = []
+        for version in self._inspect_versions(call, _space_prefix(self._environment, 'releases')):
+            record = decode_release(self._read_version(call, decode_release, version))
+            if _record_key(self._environment, 'releases', record.release.ref) != version.key:
+                call.fail(RecordIntegrityError, 'get_version', version.key, 'the stored release binds another key')
+            releases.append(record.release)
+        return tuple(releases)
+
     def release(self, ref: ReleaseRef) -> Release | None:
         record = self.release_record(ref)
         return None if record is None else record.release
@@ -221,11 +232,14 @@ class S3ReleaseRecords:
     # --- transport helpers ------------------------------------------------------------------
 
     def _inspect(self, call, prefix):
+        return [version.key for version in self._inspect_versions(call, prefix)]
+
+    def _inspect_versions(self, call, prefix):
         """Every canonical, single non-null object version under ``prefix``, sorted by key."""
         grouped = {}
         for version in self._enumerate(call, prefix):
             grouped.setdefault(version.key, []).append(version)
-        keys = []
+        current = []
         for key in sorted(grouped):
             try:
                 _validate_key(self._environment, key)
@@ -235,8 +249,8 @@ class S3ReleaseRecords:
             if len(versions) != 1 or versions[0].is_delete_marker or versions[0].version_id == 'null':
                 call.fail(RecordIntegrityError, 'list_versions', key,
                           'history requires one non-null object version and no delete marker')
-            keys.append(key)
-        return keys
+            current.append(versions[0])
+        return current
 
     def _enumerate(self, call, prefix):
         markers, used, versions = (None, None), set(), {}
