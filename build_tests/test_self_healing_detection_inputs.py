@@ -200,6 +200,97 @@ class StableAssembly(unittest.TestCase):
         self.assertFalse(got['unidades'])
 
 
+class Listing:
+    """The run listing of one workflow, as the API pages it; ``fail`` answers 500."""
+
+    def __init__(self, rows, fail=False):
+        self.rows, self.fail, self.asked = rows, fail, []
+
+    def get(self, path, query):
+        self.asked.append((path, dict(query)))
+        if self.fail:
+            return 500, {}
+        page, size = query['page'], query['per_page']
+        return 200, {'total_count': len(self.rows), 'workflow_runs': self.rows[(page - 1) * size:page * size]}
+
+
+class AutomaticSelection(StableAssembly):
+    """``stable_reads=auto`` (#215, scheduled link): the newest authenticated read of each unit inside the window."""
+
+    def row(self, run, created):
+        return {'id': run.run, 'run_attempt': run.attempt, 'created_at': created}
+
+    def add_read(self, run, *, completed=None, unit=UNIT):
+        read = deepcopy(self.read)
+        read['units'] = [unit]
+        if completed:
+            read['completed_at'] = completed
+        self.by_run[run] = api_attempt(run, inputs.READ_WORKFLOW, self.read['collector']['sha'],
+                                       self.by_run[self.reader_run]['run_started_at'], self.by_run[self.reader_run]['updated_at'])
+        self.artifacts[run.run] = {f'{inputs.READ_ARTIFACT}-{run}': zipped([('independent-read.json', document(read))])}
+
+    def collect(self, rows, **kw):
+        self.stage()
+        self.github.listing = Listing(rows, **kw)
+        return inputs.collect(self.github, inputs.AUTO, self.path / 'out', {UNIT, 'python3-14'}, self.now)
+
+    def test_the_newest_authenticated_read_of_each_unit_is_collected(self):
+        result = self.collect([self.row(self.reader_run, '2026-11-19T11:59:00Z')])
+        self.assertEqual([item['unidade'] for item in result['unidades']], [UNIT])
+        self.assertEqual(result['indisponiveis'], {'python3-14': 'SEM_LEITURA_STABLE_ADMITIDA'})
+        self.assertEqual((result['selecao'], result['candidatas']),
+                         ('AUTOMATICA', [{'run': str(self.reader_run), 'unidade': UNIT, 'escolhida': True}]))
+        path, query = self.github.listing.asked[0]
+        self.assertEqual(path, f'{inputs.REPO_API}/workflows/{inputs.READ_WORKFLOW}/runs')
+        self.assertEqual({k: query[k] for k in ('branch', 'event', 'status')},
+                         {'branch': 'develop', 'event': 'workflow_dispatch', 'status': 'success'})
+        self.assertEqual(query['created'], '>=' + inputs.stamp(self.now - inputs.AUTO_LOOKBACK))
+
+    def test_an_older_read_of_the_same_unit_is_never_the_one_chosen(self):
+        older = inputs.ReleaseId.parse('r80-a1').build
+        self.stage()
+        self.add_read(older)
+        result = self.collect([self.row(older, '2026-11-19T11:00:00Z'), self.row(self.reader_run, '2026-11-19T11:59:00Z')])
+        self.assertEqual([(c['run'], c['escolhida']) for c in result['candidatas']],
+                         [(str(self.reader_run), True), (str(older), False)])
+        self.assertEqual(result['unidades'][0]['procedencia']['leitura']['run'], str(self.reader_run))
+
+    def test_a_read_outside_the_window_or_of_another_unit_is_not_chosen(self):
+        self.stage()
+        self.read['completed_at'] = (self.now - timedelta(hours=25)).isoformat()
+        self.stage(rebind=False)
+        result = self.collect([self.row(self.reader_run, '2026-11-18T11:00:00Z')])
+        self.assertEqual((result['unidades'], result['indisponiveis'][UNIT]), ([], 'SEM_LEITURA_STABLE_ADMITIDA'))
+        other = inputs.ReleaseId.parse('r81-a1').build
+        self.add_read(other, unit='java99')
+        self.github.listing = Listing([self.row(other, '2026-11-19T11:59:00Z')])
+        result = inputs.collect(self.github, inputs.AUTO, self.path / 'out2', {UNIT}, self.now)
+        self.assertEqual((result['unidades'], result['candidatas']),
+                         ([], [{'run': str(other), 'unidade': 'java99', 'escolhida': False}]))
+
+    def test_one_unreadable_candidate_makes_the_selection_unavailable(self):
+        broken = inputs.ReleaseId.parse('r82-a1').build
+        self.stage()
+        self.by_run[broken] = api_attempt(broken, inputs.READ_WORKFLOW, 'c' * 40, '2026-11-19T11:00:00+00:00',
+                                          '2026-11-19T11:01:00+00:00')
+        self.artifacts[broken.run] = {}            # its report is absent: its unit cannot be known
+        result = self.collect([self.row(broken, '2026-11-19T12:30:00Z'), self.row(self.reader_run, '2026-11-19T11:59:00Z')])
+        self.assertEqual((result['unidades'], result['codigo']), ([], 'SELECAO_AUTOMATICA_INCOMPLETA'))
+
+    def test_an_unread_or_oversized_listing_selects_nothing(self):
+        result = self.collect([], fail=True)
+        self.assertEqual((result['unidades'], result['codigo']), ([], 'SELECAO_AUTOMATICA_ILEGIVEL'))
+        rows = [self.row(inputs.ReleaseId.parse(f'r{100 + n}-a1').build, '2026-11-19T11:00:00Z')
+                for n in range(inputs.AUTO_MAX_CANDIDATES + 1)]
+        self.github.listing = Listing(rows)
+        result = inputs.collect(self.github, inputs.AUTO, self.path / 'out3', {UNIT}, self.now)
+        self.assertEqual(result['codigo'], 'SELECAO_AUTOMATICA_EXCEDIDA')
+
+    def test_a_named_selection_is_unchanged(self):
+        result = self.stage_and_collect()
+        self.assertEqual((result['selecao'], 'candidatas' in result), ('NOMEADA', False))
+
+
 class ArtifactAdmission(unittest.TestCase):
     def test_requires_exact_zip_digest_and_attempt_interval(self):
         attempt = api_attempt(inputs.ReleaseId.parse('r42-a1').build, inputs.READ_WORKFLOW, 'a' * 40,
@@ -296,6 +387,26 @@ class ScanAndAvailability(unittest.TestCase):
             self.assertEqual(result['disponibilidade']['estado'], 'INDISPONIVEL')
             with self.assertRaisesRegex(summary.InvalidInput, 'detection: no unit'):
                 summary.summarize(result, now=inputs.stamp(inputs.now_utc()))
+
+    def test_the_monitor_is_unavailable_by_an_explicit_code_never_by_omission(self):
+        # #30 has no hosted producer yet: every document says so with the code, and a monitor that was read clears it
+        now = inputs.stamp(inputs.now_utc())
+        report = {'esquema': 1, 'ferramenta': inputs.TOOL, 'agora': now,
+                  'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}], 'fontes': {}}
+        inputs.apply_availability(report, [], {}, {}, 'AUTOMATICA')
+        avail = report['disponibilidade']
+        self.assertEqual((avail['estado'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
+                         ('PARCIAL', 'INDISPONIVEL', 'MONITOR_SEM_PRODUTOR', 'AUTOMATICA'))
+        report['fontes'] = {'monitor': {'sha256': '0' * 64}}
+        inputs.apply_availability(report, [], {}, {})
+        self.assertEqual((report['disponibilidade']['estado'], report['disponibilidade']['monitor']), ('DISPONIVEL', 'DISPONIVEL'))
+        self.assertNotIn('codigo_monitor', report['disponibilidade'])
+        self.assertNotIn('selecao', report['disponibilidade'])
+        with tempfile.TemporaryDirectory() as fs:
+            inputs.unavailable(Path(fs), 'SELECAO_AUTOMATICA_INCOMPLETA', None, 'AUTOMATICA')
+            avail = inputs.strict_document((Path(fs) / inputs.REPORT).read_bytes())['disponibilidade']
+            self.assertEqual((avail['codigo'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
+                             ('SELECAO_AUTOMATICA_INCOMPLETA', 'INDISPONIVEL', 'MONITOR_SEM_PRODUTOR', 'AUTOMATICA'))
 
 
 if __name__ == '__main__':

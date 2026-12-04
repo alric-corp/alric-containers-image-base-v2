@@ -12,13 +12,16 @@ It reads the detection, the chain and the origins and posts one comment. The con
 - the closed list of steps, no dispatch input interpolated into a shell, no continue-on-error;
 - the token is handed to the two steps that call GitHub (build and publish) and to no other, and both run the script
   isolated; the publish step runs only when the build says there is something to publish;
-- the record is uploaded always, with the declared name and the 90 days of the policy.
+- the record is uploaded always, with the declared name and the 90 days of the policy;
+- the optional input ``intent`` (the scheduled link of #215) only names the run: it is in the title and nowhere else, and
+  without it the workflow is, byte for byte, the one of before (``BEFORE_SHA256``), so an empty one runs today's summary.
 
 What it does not cover: what the run does (build_tests/test_resumo_diario*.py) and the real GitHub.
 Standard library only; no network, no AWS, no git.
 """
 from importlib import util
 from pathlib import Path
+import hashlib
 import json
 import re
 import subprocess
@@ -34,6 +37,13 @@ NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm che
 ENV = {'DISPATCH_SHA': '${{ inputs.sha }}', 'FIRST_RUN': '${{ inputs.first_run }}',
        'DETECTION_RUN': '${{ inputs.detection_run }}'}
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
+# the title with the intent of the scheduled link (#215), the one of before, and the input that carries it
+TITLE = "run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}"
+TITLE_BEFORE = 'run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}'
+INTENT_INPUT = ("      intent:\n"
+                "        description: Optional. The intent token of the cadence link of the daily detection; it only names the run and nothing reads it\n"
+                "        required: false\n        default: ''\n        type: string\n")
+BEFORE_SHA256 = '5721287b67838f6ba6f55b409c359dcf653580715836e894a5735db6b4e24c71'   # the file at 48ee71a8, before the input
 TOKEN_STEPS = ('Build the summary', 'Publish the summary on the parent item')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
                   'workflow_call', 'environment:', 'secrets.', 'vars.', 'toJSON', 'pull_request', 'push:',
@@ -52,6 +62,11 @@ def _code(text):
     return re.sub(r'(?m)^\s*#.*$', '', text)
 
 
+def _without_title(text):
+    """The text with the one pinned title line left out: ``format(`` is allowed there and nowhere else."""
+    return text.replace(TITLE + '\n', '', 1)
+
+
 def problems(text):
     """The reasons a text is not the closed contract; the empty list is the contract."""
     out = []
@@ -62,7 +77,12 @@ def problems(text):
     if sorted(doc.get('on', {})) != ['workflow_dispatch']:
         out.append('the only trigger is the manual dispatch')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'first_run', 'detection_run'} \
+    intent = inputs.get('intent', {})
+    if not any(line == TITLE for line in text.splitlines()) or text.count('inputs.intent') != 2 \
+            or set(intent) != {'description', 'required', 'default', 'type'} or intent.get('type') != 'string' \
+            or intent.get('required') is not False or intent.get('default') != '':
+        out.append('the optional intent (string, empty by default) is in the pinned title and read nowhere else')
+    if set(inputs) != {'sha', 'first_run', 'detection_run', 'intent'} \
             or inputs.get('sha', {}).get('type') != 'string' or inputs.get('sha', {}).get('required') is not True \
             or inputs.get('first_run', {}).get('type') != 'boolean' or inputs.get('first_run', {}).get('default') is not False \
             or inputs.get('first_run', {}).get('required') is not False \
@@ -124,7 +144,7 @@ def problems(text):
     if tuple(actions) != ALLOWED_ACTIONS:
         out.append('checkout, Python and artifact actions only, in that order')
     for token in FORBIDDEN_TEXT:
-        if token in _code(text):
+        if token in _code(_without_title(text)):
             out.append(f'text {token!r} is not allowed')
     return out
 
@@ -139,9 +159,19 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
         self.assertNotRegex(_code(TEXT), r'(?m)^\s*(schedule|push|pull_request\w*|workflow_run|workflow_call|repository_dispatch):')
         self.assertNotIn('cron', _code(TEXT))
 
-    def test_the_title_is_a_plain_text_with_no_input_and_no_function(self):
+    def test_the_title_is_the_one_of_before_plus_only_the_optional_intent(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
-        self.assertEqual(name, 'run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}')
+        self.assertEqual(name, TITLE)
+        # with an empty intent the expression is '' and the title is the one of before
+        self.assertTrue(TITLE.startswith(TITLE_BEFORE + '${{ inputs.intent && '))
+
+    def test_without_the_intent_the_workflow_is_the_one_of_before_byte_for_byte(self):
+        # #215/7421290241: the input changes nothing the summary reads, publishes or decides
+        self.assertEqual(TEXT.count(INTENT_INPUT), 1)
+        before = TEXT.replace(TITLE, TITLE_BEFORE, 1).replace(INTENT_INPUT, '', 1)
+        self.assertEqual(hashlib.sha256(before.encode('utf-8')).hexdigest(), BEFORE_SHA256)
+        doc = load(TEXT)
+        self.assertNotIn('intent', json.dumps(doc['jobs']))
 
     def test_the_two_token_steps_run_the_build_and_the_publish_once_each_and_in_that_order(self):
         steps = load(TEXT)['jobs']['summary']['steps']
@@ -256,6 +286,12 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
             'a role': TEXT.replace('      issues: write\n', '      issues: write\n    environment: dev\n'),
             'a secret': TEXT.replace('GITHUB_TOKEN: ${{ github.token }}', 'GITHUB_TOKEN: ${{ secrets.PAT }}', 1),
             'a step the list does not know': TEXT.replace('      - name: Set up Python', '      - name: Extra\n        run: echo\n      - name: Set up Python'),
+            'the intent read by the job': TEXT.replace('      DETECTION_RUN: ${{ inputs.detection_run }}\n',
+                                                       '      DETECTION_RUN: ${{ inputs.detection_run }}\n      INTENT: ${{ inputs.intent }}\n'),
+            'the intent required': TEXT.replace(INTENT_INPUT, INTENT_INPUT.replace('required: false', 'required: true')),
+            'another function in the title': TEXT.replace(TITLE, TITLE.replace("format(' intent {0}', inputs.intent)", 'toJSON(inputs)')),
+            'the function outside the title': TEXT.replace('name: Factory - Resumo diario do self-healing (manual)',
+                                                           "name: ${{ format('x{0}', 'y') }}"),
         }
         for name, text in mutants.items():
             with self.subTest(mutant=name):

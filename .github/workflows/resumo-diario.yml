@@ -17,7 +17,7 @@
 # docs/engineering/resumo-diario-self-healing.md, not enabled here (a second `schedule` workflow is refused by
 # build_tests/test_cycle_actions_adapter.py and tests/contracts/test_cycle_schedule_workflow.py).
 name: Factory - Resumo diario do self-healing (manual)
-run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}
+run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}
 
 on:
   workflow_dispatch:
@@ -33,6 +33,11 @@ on:
         type: boolean
       detection_run:
         description: Optional. The run id of the producer of the detection to read instead of the newest successful one
+        required: false
+        default: ''
+        type: string
+      intent:
+        description: Optional. The intent token of the cadence link of the daily detection; it only names the run and nothing reads it
         required: false
         default: ''
         type: string
