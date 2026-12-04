@@ -1,0 +1,111 @@
+# The functioning proof of the consumer of the class coverage_evidence (#218, #217/7376027022), on an authenticated capture and WITHOUT turning the class on.
+# Dispatched on the protected develop: it authenticates the single capture the producer published (coverage-capture.yml: run, attempt, develop commit, artifact
+# name, digest of the zip, manifest), derives everything again offline with the code and the keys of this commit, and publishes only proof.json: REPRODUCED
+# (the capture reproduces the producer's bytes; the gate preview is reported as it is) or a HOLD with its code. It decides nothing, opens no pull request,
+# writes nothing to GitHub and uses no secret and no identity: the read token of the run (actions: read) downloads the artifact.
+name: Factory - Prova de funcionamento do consumidor da cobertura D41/D46
+
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: 'unit of the official binary route (nodejs22)'
+        required: true
+        type: string
+      version:
+        description: 'candidate Node release of the capture, x.y.z'
+        required: true
+        type: string
+      capture_run:
+        description: 'run id of the capture (coverage-capture.yml)'
+        required: true
+        type: string
+      capture_attempt:
+        description: 'attempt of that run'
+        required: true
+        type: string
+      capture_digest:
+        description: 'digest (sha256:<64 hex>) of the artifact coverage-capture-r<run>-a<attempt>'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-capture-proof
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    if: ${{ github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the protected develop
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Check the tools of the proof
+        # the signatures (release, Node sources) need gpg and gpgv, the measurement docker, the trust commit git
+        run: |
+          set -eu
+          for tool in gpg gpgv docker git; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is not available on the runner"; exit 2; }
+          done
+
+      - name: Prove the consumer on the capture
+        timeout-minutes: 80
+        env:
+          UNIT: ${{ inputs.unit }}
+          VERSION: ${{ inputs.version }}
+          CAPTURE_RUN: ${{ inputs.capture_run }}
+          CAPTURE_ATTEMPT: ${{ inputs.capture_attempt }}
+          CAPTURE_DIGEST: ${{ inputs.capture_digest }}
+          PROOF_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$UNIT" =~ ^nodejs(22|24)$ || ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::unit or version out of the contract"
+            exit 2
+          fi
+          if [[ ! "$CAPTURE_RUN" =~ ^[1-9][0-9]*$ || ! "$CAPTURE_ATTEMPT" =~ ^[1-9][0-9]*$ || ! "$CAPTURE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the identity of the capture is out of the contract"
+            exit 2
+          fi
+          if [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::the checkout is not the dispatched commit"
+            exit 2
+          fi
+          base="$RUNNER_TEMP/coverage-proof"
+          mkdir -p "$base"
+          rc=0
+          "$PROOF_PYTHON" -B "$GITHUB_WORKSPACE/pipeline/scripts/mechanical_update_prove.py" \
+            --repository "$REPO" --unit "$UNIT" --version "$VERSION" --trusted-dir "$GITHUB_WORKSPACE" --trusted-sha "$GITHUB_SHA" \
+            --capture-run "$CAPTURE_RUN" --capture-attempt "$CAPTURE_ATTEMPT" --capture-digest "$CAPTURE_DIGEST" \
+            --work-dir "$base/work" --out "$base/proof/proof.json" | tee -a "$GITHUB_STEP_SUMMARY" || rc=$?
+          [ -s "$base/proof/proof.json" ] || { echo "::error::no proof was written"; exit 2; }
+          exit "$rc"
+
+      - name: Publish the proof
+        # also after a HOLD (the proof of a refusal is a result): proof.json only, never the capture or the work folder
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-capture-proof-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-proof/proof/proof.json
+          if-no-files-found: ignore
+          retention-days: 90

@@ -33,6 +33,7 @@ from pathlib import Path
 
 from mechanical_update_eligibility import (VERSION, Hold, apko_paths, check_checks, load_policy, release_paths,
                                            sha256, version_tuple)
+import mechanical_update_eligibility as elig
 
 TIMEOUT = 60
 MERGEABLE_RETRIES = 3
@@ -44,6 +45,7 @@ SHA1 = re.compile(r'[0-9a-f]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 DECISION_KEYS = {'decision', 'reasons', 'policy_sha256', 'facts_sha256', 'pr', 'head_sha', 'base_sha', 'unit',
                  'old_version', 'new_version', 'files', 'author_id', 'checks', 'run', 'trust_binding', 'expected_head_sha', 'observed_head_sha'}
+COVERAGE_DECISION_KEYS = DECISION_KEYS | {'capture'}  # the decision of the class coverage_evidence names the capture it was recomputed from; no other class has the key
 RUN_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
 TRUST_BINDING_KEYS = {'gate', 'satisfied_by', 'trust_commit', 'base_sha'}
 RUN_CONTEXT_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
@@ -98,6 +100,11 @@ class GitHubApi:
                 'head_sha': data['head']['sha'], 'base_sha': data['base']['sha'], 'base_ref': data['base']['ref'],
                 'merge_commit_sha': data.get('merge_commit_sha'), 'mergeable_state': data.get('mergeable_state')}
 
+    def pull_binding(self, number):
+        """The head and the branch of the PR and the body that names the capture (read only by the class coverage_evidence)."""
+        data = self._call(f'pulls/{self._number(number)}')
+        return {'head_sha': data['head']['sha'], 'head_ref': data['head']['ref'], 'body': data.get('body') or ''}
+
     def compare(self, base, head):
         """How ``head`` stands against ``base``: ahead of it and not behind it means the base is an ancestor of the head."""
         data = self._call(f'compare/{self._sha(base)}...{self._sha(head)}')
@@ -143,6 +150,51 @@ class GitHubApi:
         return sha
 
 
+# ---- the class coverage_evidence --------------------------------------------------------------------------------
+# The executor job fetches only this file, the eligibility module, the receipt writer and the policy, each checked against the object of the protected SHA, so the
+# few rules of the class it needs live HERE. ``build_tests/test_mechanical_update_merge.py`` pins every one of them to ``mechanical_update_coverage.py``.
+COVERAGE_IDENTITY_KEYS = {'run_id', 'attempt', 'digest', 'trusted_sha'}
+COVERAGE_BINDING = re.compile(r'Capture: run `([1-9][0-9]{0,18})`, attempt `([1-9][0-9]{0,18})`, protected commit `([0-9a-f]{40})`, ZIP `(sha256:[0-9a-f]{64})`\.')
+COVERAGE_RELEASE_FILES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
+COVERAGE_MAX_FILES = 400
+COVERAGE_UNIT = re.compile(r'nodejs[0-9]{2}')
+
+
+def coverage_identity(identity):
+    ok = (isinstance(identity, dict) and set(identity) == COVERAGE_IDENTITY_KEYS and type(identity['run_id']) is int and identity['run_id'] > 0
+          and type(identity['attempt']) is int and identity['attempt'] > 0 and isinstance(identity['digest'], str)
+          and re.fullmatch('sha256:[0-9a-f]{64}', identity['digest']) is not None and isinstance(identity['trusted_sha'], str)
+          and SHA1.fullmatch(identity['trusted_sha']) is not None)
+    if not ok:
+        raise Hold('CAPTURE_IDENTITY_INVALID', 'a identidade da captura não tem o formato exato')
+    return identity
+
+
+def coverage_binding(body):
+    """The identity the body of the PR names in its ONE ``Capture:`` line, or a Hold."""
+    lines = [line.rstrip('\r') for line in (body if isinstance(body, str) else '').split('\n') if line.startswith('Capture:')]
+    match = COVERAGE_BINDING.fullmatch(lines[0]) if len(lines) == 1 else None
+    if match is None:
+        raise Hold('CAPTURE_BINDING_MISSING', 'o corpo do PR não nomeia a captura em exatamente uma linha no formato fechado')
+    return {'run_id': int(match.group(1)), 'attempt': int(match.group(2)), 'digest': match.group(4), 'trusted_sha': match.group(3)}
+
+
+def coverage_head_ref(unit, version):
+    return f'mechanical/{unit}-coverage-{version}'
+
+
+def coverage_allowed_path(unit, version, path):
+    if not isinstance(unit, str) or not COVERAGE_UNIT.fullmatch(unit) or not VERSION.fullmatch(version) or not isinstance(path, str):
+        return False
+    base = f'pipeline/release/{unit}/'
+    if not path.startswith(base) or '..' in path.split('/') or path != path.strip():
+        return False
+    rest = path[len(base):]
+    patterns = (r'coverage/assessment\.json', r'coverage/non-regression\.json', r'coverage/d41-closure/[0-9a-f]{64}\.json',
+                r'coverage/d46-sources/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*', re.escape(f'v{version}') + r'/(PINS|SHASUMS256\.txt|SHASUMS256\.txt\.sig)')
+    return any(re.fullmatch(pattern, rest) for pattern in patterns)
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
 
@@ -153,7 +205,8 @@ def decision_sha256(decision):
 
 def validate_decision(decision):
     """The exact shape of an ELIGIBLE decision; anything else is not a decision of the verifier."""
-    ok = (isinstance(decision, dict) and set(decision) == DECISION_KEYS and decision['decision'] == 'ELIGIBLE'
+    keys = COVERAGE_DECISION_KEYS if isinstance(decision, dict) and 'capture' in decision else DECISION_KEYS
+    ok = (isinstance(decision, dict) and set(decision) == keys and decision['decision'] == 'ELIGIBLE'
           and decision['reasons'] == []
           and all(isinstance(decision[k], str) and SHA256.fullmatch(decision[k]) for k in ('policy_sha256', 'facts_sha256'))
           and all(isinstance(decision[k], str) and SHA1.fullmatch(decision[k]) for k in ('head_sha', 'base_sha'))
@@ -169,6 +222,8 @@ def validate_decision(decision):
             or binding['satisfied_by'] != 'mechanical-update-verify'
             or not (binding['trust_commit'] == binding['base_sha'] == decision['base_sha'])):
         raise Hold('TRUST_BINDING_NOT_RECORDED', 'a decisão não registra o commit de confiança como a base protegida')
+    if 'capture' in decision and coverage_identity(decision['capture'])['trusted_sha'] != decision['base_sha']:
+        raise Hold('DECISION_INVALID', 'a captura da decisão é de outro commit protegido que a base')
 
 
 def _valid_run(run):
@@ -207,6 +262,10 @@ def check_decision_against_policy(decision, policy):
             raise Hold('DECISION_OUTSIDE_POLICY', f'{key} fora do formato')
     if not version_tuple(decision['new_version']) > version_tuple(decision['old_version']):
         raise Hold('DECISION_OUTSIDE_POLICY', 'a versão nova não é maior')
+    if 'capture' in decision:  # the class coverage_evidence: its own closed set of paths, never the recipe's
+        _check_coverage_files(decision)
+        _check_common(decision, policy)
+        return
     proposal = {'unit': unit, 'old_version': decision['old_version'], 'new_version': decision['new_version']}
     recipe = spec['recipe'].replace('{major}', major)
     release = release_paths(policy, proposal)
@@ -216,6 +275,10 @@ def check_decision_against_policy(decision, policy):
         raise Hold('DECISION_OUTSIDE_POLICY', 'os arquivos da decisão não são os da atualização mecânica da unidade')
     if len(files) > policy['max_files'] + len(apko):
         raise Hold('DECISION_OUTSIDE_POLICY', 'arquivos demais')
+    _check_common(decision, policy)
+
+
+def _check_common(decision, policy):
     if decision['author_id'] not in policy['authors']:
         raise Hold('DECISION_OUTSIDE_POLICY', 'autor fora da política')
     checks = decision['checks']
@@ -223,6 +286,18 @@ def check_decision_against_policy(decision, policy):
             or any(c[1] != 'success' for c in checks)
             or not set(policy['required_checks']) <= {c[0] for c in checks}):
         raise Hold('DECISION_OUTSIDE_POLICY', 'os checks da decisão não são os exigidos, passados')
+
+
+def _check_coverage_files(decision):
+    """The files of a coverage decision are the closed set of the class and carry what every such PR carries; the class must be on."""
+    if elig.COVERAGE_CLASS_ENABLED is not True:
+        raise Hold('CLASS_NOT_ENABLED', 'a classe coverage_evidence só liga com o ato 7 do Owner registrado')
+    unit, new, files = decision['unit'], decision['new_version'], decision['files']
+    base = f'pipeline/release/{unit}/'
+    required = {base + 'coverage/assessment.json', base + 'coverage/non-regression.json', *(base + f'v{new}/{name}' for name in COVERAGE_RELEASE_FILES)}
+    if (files != sorted(set(files)) or not required <= set(files) or len(files) > COVERAGE_MAX_FILES
+            or not all(coverage_allowed_path(unit, new, path) for path in files)):
+        raise Hold('DECISION_OUTSIDE_POLICY', 'os arquivos da decisão não são os do conjunto fechado da classe coverage_evidence')
 
 
 def still_decided(live, policy, head, base):
@@ -295,6 +370,14 @@ def execute(decision, policy_raw, api, *, expected_decision_sha256, run_context)
         if position['behind_by'] != 0 or position['status'] not in ('ahead', 'identical'):
             raise Hold('HEAD_NOT_ON_THE_BASE', f'o head está {position["status"]}, {position["behind_by"]} atrás da base decidida')
         check_checks(policy, api.check_runs(head), head)
+        if 'capture' in decision:  # the PR names, at the decided head and now, the capture the decision was recomputed from
+            bound = api.pull_binding(number)
+            if bound['head_sha'] != head:
+                raise Hold('HEAD_CHANGED', 'o head mudou desde a decisão')
+            if bound['head_ref'] != coverage_head_ref(decision['unit'], decision['new_version']):
+                raise Hold('HEAD_REF_NOT_THE_OPENER', 'o PR não é o da branch do abridor da classe')
+            if coverage_binding(bound['body']) != decision['capture']:
+                raise Hold('CAPTURE_NOT_THE_PRS', 'o PR deixou de nomear a captura da decisão')
         try:
             answer = api.merge(number, head)
         except Hold as hold:

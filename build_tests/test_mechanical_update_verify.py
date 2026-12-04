@@ -93,7 +93,8 @@ class FakeReadApi:
         head = r.moves.get('head') if r.pull_reads > 1 and 'head' in r.moves else r.head_sha
         changed = [p for p in r.head if r.base.get(p) != r.head[p]] + [p for p in r.base if p not in r.head]
         base = r.moves.get('base') if r.pull_reads > 1 and 'base' in r.moves else r.base_sha
-        return {**r.pr, 'head_sha': head, 'base_sha': base, 'changed_files': len(changed)}
+        body = {'body': r.moves['body']} if r.pull_reads > 1 and 'body' in r.moves else {}
+        return {**r.pr, 'head_sha': head, 'base_sha': base, 'changed_files': len(changed), **body}
 
     def develop_sha(self):
         return self.repo.moves.get('develop', self.repo.develop) if self.repo.pull_reads > 1 else self.repo.develop
@@ -583,11 +584,12 @@ class ReadApiTests(unittest.TestCase):
 
     def test_the_pull_request_is_mapped_from_the_api_fields_that_decide(self):
         data = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base': {'ref': 'develop', 'sha': BASE, 'repo': {'id': 7}},
-                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
+                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2,
+                'body': 'the body'}
         api, runner = self.api(data)
         self.assertEqual(api.pull_details(301), {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
                                                  'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7, 'head_ref': 'mechanical/u-1.0.0',
-                                                 'author_id': 4242, 'changed_files': 7, 'commits': 2})
+                                                 'author_id': 4242, 'changed_files': 7, 'commits': 2, 'body': 'the body'})
         self.assertEqual(runner.calls[0][0][5:7], ['GET', 'repos/owner/repo/pulls/301'])
         data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'ref': 'x', 'repo': None}, None
         api, _ = self.api(data)

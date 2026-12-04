@@ -12,11 +12,12 @@ import tempfile
 from distroless_factory import cli, composition
 from distroless_factory.adapters.release_codec import decode_approval
 from distroless_factory.drivers.clock import SystemClock
-from distroless_factory.lifecycle.hom_promotion import require
+from distroless_factory.lifecycle.hom_promotion import PromotionHold, require
 from distroless_factory.lifecycle import approval_policy
 from distroless_factory.lifecycle.identity import OperationId
 
 from approval_runs import ApprovalRun, _get, corroborate
+from identity import canonical_hash
 from runtime import DEV, HOM, approval_composition, approved, release_identity
 from retention import RetentionLedger
 from storage import Journal, canonical, foundation_preflight
@@ -48,6 +49,50 @@ def public_report(report, configs):
     return raw.encode()
 
 
+class AutomaticDestinationHold(PromotionHold):
+    """A refusal before the automatic approval can call the issuing command."""
+
+
+def automatic_destination(hom, release, ledger, *, journal=None):
+    try:
+        if journal is not None:
+            active, _ = journal._lock()
+            if active and active['state'] == 'active':
+                raise AutomaticDestinationHold('HOM_DESTINATION_LOCK_ACTIVE')
+        snapshot = ledger.load()
+        resolved = set().union(*snapshot.failed.values())
+        members = {image.artifact for image in release.images}
+        incomplete = snapshot.reserved.keys() - snapshot.completed.keys() - resolved
+        if snapshot.pending() or any(members & snapshot.reserved[op].indexes.keys() for op in incomplete):
+            raise AutomaticDestinationHold('HOM_DESTINATION_PENDING')
+        observed = hom.view.observe(release, HOM)
+        require([item.unit for item in observed] == list(release.units), 'HOM destination inventory differs')
+        for unit in observed:
+            if unit.held:
+                raise AutomaticDestinationHold('HOM_PERSISTED_DESTINATION_HOLD')
+            if any(state.digest != stable.digest for state, stable in zip(unit.states, unit.stable, strict=True)):
+                raise AutomaticDestinationHold('HOM_DESTINATION_STABLE_DIVERGENT')
+        return snapshot
+    except AutomaticDestinationHold:
+        raise
+    except Exception as error:
+        # At both reads the issuing command has not run. A read error is safe
+        # to refuse, including under the lock that this writer can release.
+        raise AutomaticDestinationHold('HOM_DESTINATION_NOT_READ') from error
+
+
+def automatic_refusal(args, op, release, original, key, code, lock):
+    report = {
+        'record': 'hom-automatic-approval-refusal', 'schema_version': 1, 'result': 'HOLD', 'code': code,
+        'issuer': {'run': str(op.run), 'revision': os.environ['GITHUB_SHA']},
+        'operation': str(op), 'key': key, 'release': str(release.ref.release_id),
+        'release_sha256': original.sha256, 'digests': {image.artifact: image.digest for image in release.images},
+        'lock': lock, 'approval_write': False,
+    }
+    (args.output_dir / 'destination.json').write_bytes(canonical(report))
+    return {'result': 'HOLD', 'reason': code, 'release': report['release']}
+
+
 def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
     clock = SystemClock()
     now = clock.now()
@@ -60,7 +105,21 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
     foundation_preflight(hom.config, foundation, hom.s3, hom.ecr, hom.artifacts, now)
     ledger = RetentionLedger(hom.transport)
     identity = release_identity(release.ref)
-    require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
+    cfg = hom.config
+    journal = Journal(hom.s3, hom.transport, bucket=cfg.records.bucket, account=cfg.account)
+    key = os.getenv('AUTOMATIC_CYCLE_KEY', '')
+    if key:
+        binding = {'environment': 'HOM', 'repository': release.ref.producer.repository,
+                   'release': str(release.ref.release_id)}
+        require(key == canonical_hash(binding) and op.run.attempt == 1, 'invalid automatic approval key or attempt')
+        try:
+            snapshot = automatic_destination(hom, release, ledger, journal=journal)
+        except AutomaticDestinationHold as stop:
+            args.output_dir.mkdir(parents=True, exist_ok=False)
+            return automatic_refusal(args, op, release, original, key, str(stop), 'NOT_ACQUIRED')
+    else:
+        snapshot = ledger.load()
+    require(identity not in snapshot.retired, 'HOM approval belongs to a retired release')
     args.output_dir.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as directory:
         work = Path(directory)
@@ -88,18 +147,22 @@ def issue(dev, hom, args, op, release, original, dev_run, evidence, foundation):
             issuer = approval_policy.parse_policy_approver(saved.approver)
             require(issuer is not None and issuer[0] == approval_policy.policy_for(HOM).policy_id
                     and first['write']['read_back']['approver'] == saved.approver, 'existing HOM issuer differs')
+            if key:
+                return automatic_refusal(args, op, release, original, key, 'HOM_APPROVAL_ALREADY_EXISTS', 'NOT_ACQUIRED')
             return {'result': 'ALREADY_APPROVED', 'release': args.release}
         require(first['decision'] == 'READY_FOR_VERIFIER'
                 and first['release']['release_sha256'] == original.sha256, 'Part B has not admitted the release')
         stage = work / 'dev'
         dev.collect(release, stage)
-        cfg = hom.config
-        journal = Journal(hom.s3, hom.transport, bucket=cfg.records.bucket, account=cfg.account)
-        with journal.exclusive():
-            require(identity not in ledger.load().retired, 'HOM approval belongs to a retired release')
-            with dev.layouts(release, stage):
-                report = invoke([])
-            persisted = hom.records.original(release.ref, approval=True)
+        try:
+            with journal.exclusive():
+                snapshot = automatic_destination(hom, release, ledger) if key else ledger.load()
+                require(identity not in snapshot.retired, 'HOM approval belongs to a retired release')
+                with dev.layouts(release, stage):
+                    report = invoke([])
+                persisted = hom.records.original(release.ref, approval=True)
+        except AutomaticDestinationHold as stop:
+            return automatic_refusal(args, op, release, original, key, str(stop), 'RELEASED')
         require(persisted is not None and dev.records.original(release.ref) == original
                 and dev.records.original(release.ref, approval=True) == doc, 'versioned authority changed')
         proof = ApprovalRun(str(op.run), os.environ['GITHUB_SHA'], '', report, evidence, approved_at)
