@@ -432,15 +432,24 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(ref.split('@')[0], ALLOWED_ACTIONS)
         self.assertTrue(PINS)
 
-    def test_the_class_coverage_evidence_is_off_in_the_code_and_the_merge_switch_does_not_turn_it_on(self):
-        # The merge job runs on MECHANICAL_UPDATE_ENABLED == 'true' and result == 'ELIGIBLE', and says nothing of the class: what keeps the class
-        # coverage_evidence from merging itself is this constant, which only the registered act 7 of the Owner turns on (Kiro P2-3, #347).
+    def test_the_class_coverage_evidence_is_on_by_the_act_7_and_every_use_still_asks_for_the_constant_and_the_merge_switch_stays_the_gate(self):
+        # Act 7 of the Owner (#36/7371873320) turned the constant on. It is only the class's own switch: the merge job still runs only on
+        # MECHANICAL_UPDATE_ENABLED == 'true' and result == 'ELIGIBLE', and every place that uses the class asks the constant first.
         source = (ROOT / 'pipeline/scripts/mechanical_update_eligibility.py').read_text(encoding='utf-8')
-        self.assertEqual(re.findall(r'^COVERAGE_CLASS_ENABLED = (\w+)$', source, re.M), ['False'])
+        self.assertEqual(re.findall(r'^COVERAGE_CLASS_ENABLED = (\w+)$', source, re.M), ['True'])
         body = source[source.index('def decide_coverage('):]
         first = body[:body.index('import mechanical_update_coverage')]
         self.assertIn("if COVERAGE_CLASS_ENABLED is not True:", first)
         self.assertIn("raise Hold('CLASS_NOT_ENABLED'", first)
+
+    def test_every_use_of_the_class_asks_the_constant_first(self):
+        # With the class on, the constant is still the one switch of the class: the verify, the opener, the executor and the decision each refuse with
+        # CLASS_NOT_ENABLED when it is off (their own suites patch it to False and prove the refusal)
+        for name, needle in (('mechanical_update_verify.py', 'if not elig.COVERAGE_CLASS_ENABLED:'), ('mechanical_update_open.py', 'if not elig.COVERAGE_CLASS_ENABLED:'),
+                             ('mechanical_update_merge.py', 'if elig.COVERAGE_CLASS_ENABLED is not True:'), ('mechanical_update_eligibility.py', 'if COVERAGE_CLASS_ENABLED is not True:')):
+            source = (ROOT / 'pipeline/scripts' / name).read_text(encoding='utf-8')
+            self.assertEqual(source.count(needle), 1, name)
+            self.assertIn("'CLASS_NOT_ENABLED'", source, name)
 
     def test_verify_checks_gpg_and_gpgv_before_the_recalculation_and_with_no_secret(self):
         steps = load(TEXT)['jobs']['verify']['steps']
