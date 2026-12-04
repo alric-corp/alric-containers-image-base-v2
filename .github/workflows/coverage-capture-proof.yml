@@ -65,6 +65,30 @@ jobs:
             command -v "$tool" >/dev/null || { echo "::error::$tool is not available on the runner"; exit 2; }
           done
 
+      - name: Set up QEMU for the arm64 measurement
+        # the consumer runs medir again: the official arm64 bin/node in its runtime image needs the arm64 emulation.
+        # The build's pinned action, with the binfmt image fixed by its index digest (no tag) and no cache of it
+        timeout-minutes: 5
+        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+
+      - name: Pull the measurement runtime by digest
+        # node_gate.RAW_RUNTIME, by its index digest, for both platforms, proven by uname -m before the proof (a fresh
+        # runner has no copy: #218/7402381068). medir pulls each platform again right before its own run, because the
+        # classic image store keeps one platform per reference
+        timeout-minutes: 10
+        env:
+          RAW_RUNTIME: docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --platform "$platform" "$RAW_RUNTIME"
+            docker run --rm --pull=never --platform "$platform" --network none --entrypoint /usr/bin/uname "$RAW_RUNTIME" -m
+          done
+
       - name: Prove the consumer on the capture
         timeout-minutes: 80
         env:

@@ -914,6 +914,7 @@ def verdict(images, freshness, coverage=None):
 # The glibc host of the raw binary (python:3.15-trixie, the image of the offline test cell), by index digest. The
 # process measured is the official bin/node mounted read-only, proven by the SHA-256 of /proc/self/exe.
 RAW_RUNTIME = 'docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09'
+RAW_RUNTIME_REFERENCE = re.compile(r'docker\.io/library/python@sha256:[0-9a-f]{64}')  # an index digest, never a tag
 RAW_MOUNT = '/opt/node'
 PLATFORMS = {'amd64': 'x64', 'arm64': 'arm64'}
 PROCESS_ARCH = {'amd64': 'x64', 'arm64': 'arm64'}
@@ -980,11 +981,28 @@ def elf_of(binary):
     return struct.unpack_from('<H', binary, 18)[0]
 
 
+def raw_runtime(arch, dest):
+    """The runtime image of one platform, present and proven right before its own measurement (#218/7402381068: a
+    fresh runner has no copy, and ``--pull=never`` alone ended the hosted capture with exit 125). The classic image
+    store of a Docker host keeps ONE platform per reference, so each platform is pulled just before it is measured,
+    by the index digest (never a tag); the image that then answers is proven to be of that platform by ``uname -m``
+    inside it, under the flags of the measurement. Anything else is refused before the binary is mounted."""
+    if not RAW_RUNTIME_REFERENCE.fullmatch(RAW_RUNTIME):
+        raise ValueError('a imagem de execução não está fixada por digest')
+    run(['docker', 'pull', '--platform', 'linux/' + arch, RAW_RUNTIME], dest, 'runtime-pull')
+    machine = run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch, '--network', 'none',
+                   '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                   '--entrypoint', '/usr/bin/uname', RAW_RUNTIME, '-m'], dest, 'runtime-platform')
+    if machine.decode('ascii', 'replace').strip() != ARCHES[arch]:
+        raise ValueError(f'{arch}: a imagem de execução não é da plataforma linux/{arch}')
+
+
 def medir(unit, pins_path, tarballs, out):
     """process.versions of the official bin/node of each architecture, raw. Every tarball and every binary is checked
     against the PINS before any container runs; one container at a time, without network, read-only, without
-    capabilities, the binary mounted read-only. Empty values of process.versions are kept as empty_keys, never
-    dropped in silence; the inventory is what the image gate measures (metadata out), minus the empty keys."""
+    capabilities, the binary mounted read-only, in the runtime image of that platform (raw_runtime). Empty values of
+    process.versions are kept as empty_keys, never dropped in silence; the inventory is what the image gate measures
+    (metadata out), minus the empty keys."""
     line = UNIT_LINES.get(unit)
     if line is None:
         raise ValueError(f'unidade sem linha Node conhecida: {unit}')
@@ -1008,6 +1026,7 @@ def medir(unit, pins_path, tarballs, out):
     for arch, name, tarball_sha, binary in plan:
         dest = (out / arch).resolve()
         dest.mkdir(parents=True)
+        raw_runtime(arch, dest)
         (dest / 'bin').mkdir()
         (dest / 'bin' / 'node').write_bytes(binary)
         (dest / 'bin' / 'node').chmod(0o555)

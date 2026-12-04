@@ -1043,11 +1043,21 @@ class RawMeasurementTests(unittest.TestCase):
             self.paths[arch].write_bytes(data)
         self.calls = []
 
-    def fake_run(self, versions=None, **change):
+    def fake_run(self, versions=None, machines=None, failing=None, **change):
+        """The docker of a host: ``pull`` answers nothing, ``uname -m`` the machine of the platform (or ``machines``),
+        the measurement the process; ``failing`` names the call (pull, platform) that exits non-zero."""
         def run(argv, out, name, env=None, timeout=600):
             argv = [str(a) for a in argv]
             self.calls.append(argv)
             arch = argv[argv.index('--platform') + 1].split('/')[1]
+            if argv[1] == 'pull':
+                if failing == 'pull':
+                    raise ValueError(f'{name}: exit 1; veja stdout/stderr')
+                return b''
+            if argv[argv.index('--entrypoint') + 1] == '/usr/bin/uname':
+                if failing == 'platform':
+                    raise ValueError(f'{name}: exit 125; veja stdout/stderr')
+                return ((machines or {}).get(arch, gate.ARCHES[arch]) + '\n').encode()
             mount = argv[argv.index('-v') + 1].split(':')[0]
             node = Path(mount) / 'node'
             measured = {'version': self.VERSION, 'arch': gate.PROCESS_ARCH[arch], 'path': gate.RAW_MOUNT + '/node',
@@ -1061,11 +1071,14 @@ class RawMeasurementTests(unittest.TestCase):
     def medir(self, out_name='out', **kwargs):
         return gate.medir('nodejs24', self.pins, self.paths, self.dir / out_name, **kwargs)
 
+    def measurements(self):
+        return [argv for argv in self.calls if argv[1] == 'run' and argv[argv.index('--entrypoint') + 1] != '/usr/bin/uname']
+
     def test_the_container_has_no_network_no_writes_and_no_capabilities(self):
         with self.fake_run():
             doc = self.medir()
-        self.assertEqual(len(self.calls), 2)
-        for argv in self.calls:
+        self.assertEqual(len(self.measurements()), 2)
+        for argv in self.measurements():
             for flags in (['--network', 'none'], ['--read-only'], ['--cap-drop', 'ALL'],
                           ['--security-opt', 'no-new-privileges'], ['--pull=never'],
                           ['--entrypoint', gate.RAW_MOUNT + '/node']):
@@ -1102,6 +1115,45 @@ class RawMeasurementTests(unittest.TestCase):
         with self.fake_run(), self.assertRaisesRegex(ValueError, 'não é da linha 22'):
             gate.medir('nodejs22', self.pins, self.paths, self.dir / 'out-line')
         self.assertEqual(self.calls, [])
+
+    def test_each_platform_is_pulled_by_digest_and_proven_right_before_its_own_measurement(self):
+        """#218/7402381068: on a fresh runner the image was absent and --pull=never ended the capture (exit 125). The
+        classic store keeps one platform per reference, so the pull of one platform must come right before its run."""
+        with self.fake_run():
+            self.medir()
+        self.assertRegex(gate.RAW_RUNTIME, r'@sha256:[0-9a-f]{64}\Z')
+        expected = []
+        for arch in sorted(gate.ARCHES):
+            expected += [['docker', 'pull', '--platform', 'linux/' + arch, gate.RAW_RUNTIME],
+                         ['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch, '--network', 'none',
+                          '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                          '--entrypoint', '/usr/bin/uname', gate.RAW_RUNTIME, '-m'],
+                         'measurement linux/' + arch]
+        seen = [argv if argv[1] == 'pull' or '/usr/bin/uname' in argv else 'measurement ' + argv[argv.index('--platform') + 1]
+                for argv in self.calls]
+        self.assertEqual(seen, expected)
+
+    def test_a_runtime_of_another_platform_is_refused_before_the_binary_is_mounted(self):
+        with self.fake_run(machines={'arm64': 'x86_64'}), \
+                self.assertRaisesRegex(ValueError, 'arm64: a imagem de execução não é da plataforma linux/arm64'):
+            self.medir()
+        self.assertEqual([a[a.index('--platform') + 1] for a in self.measurements()], ['linux/amd64'])
+        self.assertFalse((self.dir / 'out' / 'arm64' / 'bin').exists())
+        for failing in ('pull', 'platform'):
+            self.calls.clear()
+            with self.subTest(failing=failing), self.fake_run(failing=failing), \
+                    self.assertRaisesRegex(ValueError, 'runtime-' + failing + ': exit'):
+                self.medir('out-' + failing)
+            self.assertEqual(self.measurements(), [])
+
+    def test_a_runtime_named_by_tag_is_refused_before_any_container(self):
+        for number, reference in enumerate(('docker.io/library/python:3.15-trixie', 'python@sha256:' + 'a' * 64,
+                                            'docker.io/library/python@sha256:' + 'A' * 64)):
+            self.calls.clear()
+            with self.subTest(reference=reference), patch.object(gate, 'RAW_RUNTIME', reference), self.fake_run(), \
+                    self.assertRaisesRegex(ValueError, 'não está fixada por digest'):
+                self.medir(f'out-tag-{number}')
+            self.assertEqual(self.calls, [])
 
     def test_a_process_that_is_not_the_pinned_binary_is_refused(self):
         with self.fake_run(sha256='0' * 64), self.assertRaisesRegex(ValueError, 'diverge do executável fixado'):
