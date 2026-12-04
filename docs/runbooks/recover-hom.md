@@ -4,8 +4,8 @@
 | --- | --- |
 | Item | #50 (KI-35), fatia 2, só o texto do runbook |
 | Estado | texto para a revisão independente. **Não ensaiado.** Não autoriza comando, janela, despacho nem escrita |
-| Base lida | `develop` `8c4cb77613cbd95f36dd30655d523ca8a9675ccf` |
-| Fontes lidas | `.github/workflows/recover-hom.yml`, `pipeline/hom/hosted.py`, `pipeline/hom/recovery_dispatch.py`, `pipeline/hom/runtime.py` (função `recover`, `recovery_admission`, `confirmed_recovery`), `pipeline/hom/foundation.sha256`, `policies/promotion/HOM.json` |
+| Base lida | `develop` `b31cfa206f89cf229db31d219604d6237243b8ff` (relida no corretivo do BLOCKED #50/7413380493; os arquivos de recovery não mudaram desde `8c4cb77613cbd95f36dd30655d523ca8a9675ccf`) |
+| Fontes lidas | `.github/workflows/recover-hom.yml`, `pipeline/hom/hosted.py`, `pipeline/hom/recovery_dispatch.py`, `pipeline/hom/runtime.py` (funções `recover`, `record_failed`, `recovery_admission`, `confirmed_recovery`, `select_historical`), `pipeline/hom/storage.py` (`Journal.exclusive`), `pipeline/hom/foundation.sha256`, `policies/promotion/HOM.json` |
 | Ensaio R4 | espera o `PlanRecovery` e a janela da #44. A seleção do alvo e a autorização também ficam na #44 |
 | Fallback | não há. A V2 recupera a si mesma; este runbook não prevê voltar à V1 |
 
@@ -28,7 +28,7 @@
 
 ## 2. Inputs
 
-Cinco são obrigatórios e um é opcional **[LIDO]**.
+Quatro são obrigatórios (`release`, `source_op`, `reason`, `window`) e um é opcional (`recovery_operation`) **[LIDO]**.
 
 | Input | Obrigatório | Regra de validação lida no código |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ O despachante também exige que `release` e `source_op` correspondam à janela. 
 
 ## 3. Pré-condições
 
-Todas são verificadas pelo código **antes** de qualquer escrita. Se uma falha, o job termina sem registrar intent.
+Os itens 1 a 10 e a primeira passagem do item 11 rodam no despachante, antes de qualquer escrita. O item 11 repetido e o item 12 rodam depois, **sob a trava exclusiva do diário de HOM**, que é uma escrita, e depois de `record_failed`, que pode gravar registros (seção 4, passo 5). Se uma pré-condição falha, o job termina sem registrar o `recovery_intent`. Isso não significa que nada foi escrito: ver a seção 8.
 
 | # | Pré-condição | Onde é verificada |
 | --- | --- | --- |
@@ -56,8 +56,8 @@ Todas são verificadas pelo código **antes** de qualquer escrita. Se uma falha,
 | 8 | Conta, role e bucket de HOM das variáveis do repositório são coerentes entre si e com a configuração gerada | `hosted.py` (`invalid AWS binding`); `recovery_dispatch.py` (`HOM binding differs`) |
 | 9 | A release original existe no destino HOM e sua identidade confere | `recovery_dispatch.py` (`missing original HOM release`, `original release identity differs`) |
 | 10 | A release está dentro da política ativa de HOM e nenhum digest dela está em quarentena | `check_release_policy` |
-| 11 | O pré-voo da fundação passa (repositórios e registros esperados) | `foundation_preflight`, chamada no despachante e de novo sob a trava |
-| 12 | A admissão do alvo confere: vínculo da release e dos índices com a promoção original, plano de cópia, release original, evidência histórica selada, recibo `PROMOTED` por unidade, fechamento OCI e, com o perfil de retenção `D59-v1`, as marcas de retenção dos manifestos | `recovery_admission`, `runtime.py` |
+| 11 | O pré-voo da fundação passa (repositórios e registros esperados) | `foundation_preflight`, chamada no despachante, de novo no início de `recover` e de novo sob a trava |
+| 12 | Sob a trava: a admissão do alvo confere: vínculo da release e dos índices com a promoção original, plano de cópia, release original, evidência histórica selada, recibo `PROMOTED` por unidade, fechamento OCI e, com o perfil de retenção `D59-v1`, as marcas de retenção dos manifestos | `recovery_admission`, `runtime.py` |
 
 Os valores concretos de conta, role e bucket **não** aparecem neste runbook. Eles vêm das variáveis do repositório e não devem ser copiados para texto público.
 
@@ -72,13 +72,16 @@ Ordem lida no código **[LIDO]**. O operador não dispara os passos individualme
 5. Executa `pipeline/hom/recovery_dispatch.py recover`. Ele:
    - confere a janela e o escopo (seção 3, itens 5 a 7);
    - exige que o escritor esteja protegido na fronteira de envio da AWS e reconfere a janela a cada escrita;
-   - adquire a trava exclusiva do diário de HOM para esta operação de recovery;
-   - recusa se houver outra recovery pendente que não seja esta (`previous HOM recovery is unresolved`) ou se esta operação já for terminal;
-   - exige destino reconciliado, isto é, nenhum membro em hold, numa primeira tentativa (`HOM recovery requires a reconciled destination`);
+   - adquire a trava exclusiva do diário de HOM para esta operação de recovery (escrita no diário). Tudo o que segue, até o fim, roda sob a trava;
+   - relê o diário e recusa se houver outra recovery pendente que não seja esta (`previous HOM recovery is unresolved`) ou se esta operação já for terminal;
+   - chama `record_failed`, que lê o histórico de recibos das unidades e pode acrescentar ao diário registros `failed` e `failed_recovery` de operações anteriores que falharam;
+   - numa retomada (recovery pendente ou já `recovered`), confere que o intent gravado bate com a operação e a linha de base. Se a operação já tem `failed_recovery`, exige que o destino esteja igual à linha de base congelada, grava `recovery_aborted` e para com `failed HOM recovery resolved at the original destination`;
+   - numa primeira tentativa, exige destino reconciliado, isto é, nenhum membro em hold (`HOM recovery requires a reconciled destination`);
    - revalida a admissão da recovery e os portões TRUST e SCAN da release;
-   - grava o `recovery_intent` com o motivo e a linha de base do destino, e só então escreve;
+   - se a operação já está `recovered`, reconfirma o resultado (`confirmed_recovery`), executa `select_historical` e retorna os recibos (seção 8);
+   - numa primeira tentativa, confere que a operação ainda não tem recibo e grava o `recovery_intent` com o motivo e a linha de base do destino, e só então escreve no destino;
    - executa a recuperação, relê o resultado (`confirmed_recovery`) e grava `recovered` com as chaves dos registros;
-   - seleciona a versão histórica.
+   - executa `select_historical`, que pode gravar registros `retire` no diário e, com o perfil `D59-v1`, marcar manifestos no ECR com expiração.
 6. Saída do job: `operation`, com o identificador da operação de recovery. Resultado impresso: `RECORDED`.
 
 Qualquer falha impressa pelo despachante sai como `HOLD` com código de saída 2, e o job falha.
@@ -117,12 +120,13 @@ A verificação de estado do destino (`observe_stable`, `runtime.py`) aceita um 
 
 | Situação | O que o workflow faz | O que o operador faz |
 | --- | --- | --- |
-| Falha antes do `recovery_intent` | O job falha com `HOLD`. Nada foi escrito pela recovery | Corrigir a causa na origem do pin ou da política. Um novo despacho exige janela vigente |
+| Falha antes da trava (pré-condições 1 a 11, primeira passagem) | O job falha com `HOLD`. A recovery não escreveu nada | Corrigir a causa na origem do pin ou da política. Um novo despacho exige janela vigente |
+| Falha depois da trava e antes do `recovery_intent` (admissão, portões, destino não reconciliado, recovery pendente de outra operação) | O job falha com `HOLD`. A trava foi adquirida e, numa falha `PromotionHold`, devolvida (escrita no diário). Antes da recusa, `record_failed` pode ter gravado `failed` e `failed_recovery`; numa retomada de operação com `failed_recovery`, o código grava `recovery_aborted` antes de recusar. Nenhum `recovery_intent` e nenhuma escrita no destino | Ler o diário antes de tentar de novo. Corrigir a causa na origem. Um novo despacho exige janela vigente |
 | Janela fora do intervalo ou com escopo diferente | `outside the recovery execution window` ou `recovery scope differs from the reviewed window` | Não repetir. Pedir uma nova janela na #44 |
 | `previous HOM recovery is unresolved` | Para | Diagnosticar a recovery anterior. Não despachar outra |
-| Falha depois do `recovery_intent` | O código sinaliza `HOM recovery must reconcile the destination`. O destino pode ter mudado e o hold **não** é liberado | Tratar como efeito incerto (seção 9). Não reexecutar sem prova e sem nova janela |
-| Recovery já `recovered` | A operação reconfirma e retorna os recibos sem reescrever | Executar o `read-back` e anotar o resultado |
-| Operação já terminal (`recovery_aborted`) | Recusa | Nova operação só com nova janela |
+| Falha depois do `recovery_intent` | O código sinaliza `HOM recovery must reconcile the destination`. O destino pode ter mudado, o hold **não** é liberado e, como o erro não é `PromotionHold`, a trava fica retida para reconciliação (`storage.py`) | Tratar como efeito incerto (seção 9). Não reexecutar sem prova e sem nova janela |
+| Recovery já `recovered` | A operação refaz a admissão e os portões, reconfirma os recibos (`confirmed_recovery`) e executa `select_historical`, que pode gravar registros `retire` no diário e, com `D59-v1`, marcar manifestos no ECR com expiração. Não regrava `recovery_intent` nem `recovered` e não repete a escrita no destino, mas **não** é uma leitura pura | Executar o `read-back` e anotar o resultado, ciente de que o diário e o ECR podem ter mudado |
+| Operação já terminal (`recovery_aborted`) | Recusa (`HOM recovery operation is already terminal`), sem `record_failed` | Nova operação só com nova janela |
 
 ## 9. Retomada de efeito incerto
 
