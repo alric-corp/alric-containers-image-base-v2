@@ -43,7 +43,7 @@ class RecoveryWrites:
         self.authorized = authorized
         self.release_proof = ContextVar('recovery_release_proof', default=None)
         # Register before constructing any direct client or adapter transport.
-        for event in ('before-send.s3.PutObject', 'before-send.ecr.PutImage'):
+        for event in ('before-send.s3.PutObject', 'before-send.s3.PutObjectTagging', 'before-send.ecr.PutImage'):
             session.events.register(event, self.before_send)
 
     def before_send(self, request, event_name, **kwargs):
@@ -193,15 +193,20 @@ def foundation_preflight(config, foundation, s3, ecr, artifacts, now):
     enabled = datetime.fromisoformat(foundation['versioning_enabled_at'])
     require(enabled.utcoffset() is not None and now - enabled >= timedelta(minutes=15),
             'versioning activation interval is unproven')
-    from retention import LEDGER_PREFIX, ecr_rules
+    from retention import LEDGER_PREFIX, R3_PROFILE, ecr_rules, s3_rules
     profile = foundation.get('retention_profile')
-    require(profile in (None, 'D59-v1'), 'unknown HOM retention profile')
+    require(profile in (None, 'D59-v1', R3_PROFILE), 'unknown HOM retention profile')
     if profile:
         require(foundation.get('retention_ledger_prefix') == LEDGER_PREFIX,
                 'HOM retention ledger namespace differs from reviewed foundation')
     lifecycle = optional(s3.get_bucket_lifecycle_configuration, 'NoSuchLifecycleConfiguration', **scope)
     rules = lifecycle['Rules'] if lifecycle else None
-    require(rules is None, 'unapproved HOM S3 lifecycle selectors')
+    if profile == R3_PROFILE:
+        require(isinstance(rules, list) and all(isinstance(rule, dict) and isinstance(rule.get('ID'), str)
+                for rule in rules) and canonical(sorted(rules, key=lambda rule: rule['ID'])) == canonical(s3_rules()),
+                'unapproved HOM S3 lifecycle selectors')
+    else:
+        require(rules is None, 'unapproved HOM S3 lifecycle selectors')
     lock = optional(s3.get_object_lock_configuration, 'ObjectLockConfigurationNotFoundError', **scope)
     require(lock is None, 'HOM Object Lock must be disabled')
     policy_bytes = s3.get_bucket_policy(**scope)['Policy']
