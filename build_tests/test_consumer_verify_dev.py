@@ -4,6 +4,8 @@ No network, no AWS, no real tool: the runner is a function that answers like ``d
 and like cosign v3.1.3 (a DSSE envelope per line for ``verify-attestation``). Covered: the index bytes and platforms,
 the five calls with the exact identity and issuer, the provenance against the record, the quarantine of the checkout,
 the two refusals that change only the expectation, the three states and the receipt without host or account.
+The restricted session and the resolution of both platforms run over a fake STS and fake drivers (#55/7422816660, P2):
+the session policy and its 900 seconds reach AssumeRoleWithWebIdentity, and two platform reads that disagree refuse.
 """
 import base64
 import hashlib
@@ -11,8 +13,11 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('consumer_verify_dev', ROOT / 'pipeline/scripts/consumer_verify_dev.py')
@@ -281,6 +286,166 @@ class CommandTest(Base):
             with self.subTest(text=text):
                 self.assertEqual(cv.classify(1, text)[0], state)
         self.assertEqual(cv.classify(None, b'')[0], cv.INDETERMINADO)
+
+
+# --- the restricted session and the resolution of both platforms (#55/7422816660, P2) -----------------------------
+CONFIGURATION = types.SimpleNamespace(region='us-east-1', role_arn='arn:aws:iam::123456789012:role/synthetic',
+                                      account='123456789012', records=types.SimpleNamespace(bucket='records-synthetic'),
+                                      registry=types.SimpleNamespace(repository_prefix='image-base-'))
+MEMBERS = ('nodejs24', 'nodejs24-dev')     # a unit of the catalog: the arguments are checked as in the job
+
+
+class FakeCore:
+    """botocore.session.Session: records the configuration and the credentials it is given."""
+
+    def __init__(self):
+        self.variables, self.client_config, self.credentials = {}, None, None
+
+    def set_config_variable(self, name, value):
+        self.variables[name] = value
+
+    def set_default_client_config(self, config):
+        self.client_config = config
+
+    def set_credentials(self, *values):
+        self.credentials = values
+
+
+class RestrictedSessionTest(unittest.TestCase):
+    def test_the_policy_and_its_900_seconds_reach_sts_and_only_the_answer_signs_the_session(self):
+        cores, calls = [], []
+
+        def new_core():
+            cores.append(FakeCore())
+            return cores[-1]
+
+        class Client:
+            def assume_role_with_web_identity(self, **request):
+                calls.append(request)
+                return {'Credentials': {'AccessKeyId': 'AK', 'SecretAccessKey': 'SK', 'SessionToken': 'ST'}}
+
+        class Session:
+            def __init__(self, botocore_session, region_name=None):
+                self.core, self.region = botocore_session, region_name
+
+            def client(self, service, region_name):
+                calls.append(('client', service, region_name, self.core))
+                return Client()
+
+        boto3 = types.ModuleType('boto3')
+        boto3.session = types.SimpleNamespace(Session=Session)
+        botocore = types.ModuleType('botocore')
+        botocore.session = types.SimpleNamespace(Session=new_core)
+        sts = types.SimpleNamespace(session_variables=lambda region: {'region': region, 'retries': 'pinned'},
+                                    client_config=lambda region: ('pinned-config', region))
+        import distroless_factory.drivers as drivers
+        policy = cv.session_policy(CONFIGURATION, MEMBERS)
+        with mock.patch.dict(sys.modules, {'boto3': boto3, 'botocore': botocore, 'botocore.session': botocore.session,
+                                           'distroless_factory.drivers.sts': sts}), \
+                mock.patch.object(drivers, 'sts', sts, create=True):
+            session = cv.restricted_session(CONFIGURATION, 'oidc-token', policy, 'consumer-verify')
+        self.assertEqual(calls[0][:3], ('client', 'sts', 'us-east-1'))
+        self.assertEqual(calls[1], {'RoleArn': CONFIGURATION.role_arn, 'RoleSessionName': 'consumer-verify',
+                                    'WebIdentityToken': 'oidc-token', 'DurationSeconds': 900,
+                                    'Policy': json.dumps(policy, sort_keys=True, separators=(',', ':'))})
+        self.assertEqual(cv.SESSION_SECONDS, 900)
+        # the STS client runs on the pinned configuration and no credential; the returned session has only the answer's
+        sts_core, restricted = cores
+        self.assertIs(calls[0][3], sts_core)
+        self.assertEqual((sts_core.variables, sts_core.client_config, sts_core.credentials),
+                         ({'region': 'us-east-1', 'retries': 'pinned'}, ('pinned-config', 'us-east-1'), None))
+        self.assertEqual((restricted.variables, restricted.client_config, restricted.credentials),
+                         ({'region': 'us-east-1', 'retries': 'pinned'}, ('pinned-config', 'us-east-1'), ('AK', 'SK', 'ST')))
+        self.assertEqual((session.core, session.region), (restricted, 'us-east-1'))
+
+
+class SessionResolveTest(unittest.TestCase):
+    """``session_resolve_main`` over a fake STS and fake drivers, with the real checks of the smoke module."""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.dir = Path(holder.name)
+        (self.dir / 'token').write_text('oidc-token\n', encoding='ascii')
+        self.real = cv._smoke()
+        self.sessions, self.reads = [], []
+        self.answers = {platform: self.read(platform) for platform in cv.PLATFORMS}
+
+    @staticmethod
+    def read(platform, index='sha256:' + 'e' * 64):
+        return {'source_sha': SOURCE_SHA, 'members': [
+            {'artifact': member, 'repository': 'image-base-' + member, 'index_digest': index,
+             'platform_digest': 'sha256:' + hashlib.sha256(f'{member}/{platform}'.encode()).hexdigest()}
+            for member in MEMBERS]}
+
+    def smoke(self):
+        fake = types.SimpleNamespace(**{name: getattr(self.real, name) for name in dir(self.real) if not name.startswith('__')})
+        fake._dev_configuration = lambda args: CONFIGURATION
+        fake._producer = lambda configuration, path: 'producer'
+        fake._guard = lambda: types.SimpleNamespace(seen=[('sts', 'AssumeRoleWithWebIdentity')], refused=[])
+        fake.registry_host = lambda configuration: '123456789012.dkr.ecr.us-east-1.amazonaws.com'
+        fake.registry_password = lambda client, host: 'registry-password'
+
+        def resolve(args, configuration, producer, *, identity, s3, ecr):
+            self.reads.append((args.platform, s3, ecr))
+            return self.answers[args.platform]
+        fake.resolve = resolve
+        return fake
+
+    def run_main(self, *extra):
+        def restricted(configuration, token, policy, label):
+            self.sessions.append((configuration, token, policy, label))
+            return 'restricted-session'
+        drivers = {'ecr': types.SimpleNamespace(new_ecr_client=lambda session, region: ('ecr-client', session, region),
+                                                Boto3EcrTransport=lambda client, region: ('ecr', client)),
+                   's3': types.SimpleNamespace(new_s3_client=lambda session, region: ('s3-client', session, region),
+                                               S3Transport=lambda client, **kw: ('s3', client, kw)),
+                   'sts': types.SimpleNamespace(caller_identity=lambda session, region: {'Account': '123456789012'})}
+        import distroless_factory.drivers as package
+        out, err = io.StringIO(), io.StringIO()
+        argv = ['--config', 'factory.toml', '--config-sha256', 'f' * 64, '--window', 'dev-v2-consumer-verify-r1',
+                '--release', RELEASE, '--unit', 'nodejs24', '--members', ' '.join(MEMBERS),
+                '--token-file', str(self.dir / 'token'), '--out', str(self.dir / 'out'), *extra]
+        with mock.patch.object(cv, '_smoke', self.smoke), mock.patch.object(cv, 'restricted_session', restricted), \
+                mock.patch.dict(sys.modules, {f'distroless_factory.drivers.{name}': module for name, module in drivers.items()}), \
+                mock.patch.object(package, 'ecr', drivers['ecr'], create=True), \
+                mock.patch.object(package, 's3', drivers['s3'], create=True), \
+                mock.patch.object(package, 'sts', drivers['sts'], create=True):
+            code = cv.session_resolve_main(argv, out, err)
+        document = json.loads((self.dir / 'out' / 'verify-resolution.json').read_text())
+        return code, document, out.getvalue(), err.getvalue()
+
+    def test_the_session_has_the_policy_of_the_unit_and_900_seconds_and_both_platforms_are_read(self):
+        code, document, out, _ = self.run_main()
+        self.assertEqual((code, document['resolved'], document['reason'], out), (0, True, None, ''))
+        (configuration, token, policy, label), = self.sessions
+        self.assertEqual((configuration, token, label), (CONFIGURATION, 'oidc-token', 'consumer-verify'))
+        self.assertEqual(policy, cv.session_policy(CONFIGURATION, MEMBERS))
+        self.assertEqual(document['session'], {'seconds': 900, 'actions': cv.policy_actions(policy)})
+        self.assertEqual([platform for platform, _, _ in self.reads], list(cv.PLATFORMS))
+        self.assertEqual({(s3[0], s3[1][1]) for _, s3, _ in self.reads}, {('s3', 'restricted-session')})
+        self.assertEqual({(e[0], e[1][1]) for _, _, e in self.reads}, {('ecr', 'restricted-session')})
+        self.assertEqual([m['platforms'] for m in document['members']],
+                         [{p: self.answers[p]['members'][i]['platform_digest'] for p in cv.PLATFORMS} for i in range(2)])
+        self.assertEqual((self.dir / 'out' / 'private' / 'refs.tsv').read_text(),
+                         ''.join(f'{m}\t123456789012.dkr.ecr.us-east-1.amazonaws.com/image-base-{m}\n' for m in MEMBERS))
+        self.assertEqual(document['guard'], {'seen': [['sts', 'AssumeRoleWithWebIdentity']], 'refused': []})
+
+    def test_two_platform_reads_that_disagree_refuse_and_write_no_reference(self):
+        for name, change in (('the index', {'index_digest': 'sha256:' + '0' * 64}), ('the member', {'artifact': 'other'})):
+            with self.subTest(name):
+                self.answers[cv.PLATFORMS[1]] = self.read(cv.PLATFORMS[1])
+                self.answers[cv.PLATFORMS[1]]['members'][0].update(change)
+                code, document, out, err = self.run_main('--registry-password')
+                self.assertEqual((code, document['resolved'], out), (1, False, ''))
+                self.assertEqual(document['reason'], 'nodejs24: the two platform reads disagree on the index')
+                self.assertIn('disagree on the index', err)
+                self.assertFalse((self.dir / 'out' / 'private' / 'refs.tsv').exists())
+
+    def test_the_registry_password_goes_to_stdout_only_when_asked(self):
+        self.assertEqual(self.run_main()[2], '')
+        (self.dir / 'out' / 'private' / 'refs.tsv').unlink()
+        self.assertEqual(self.run_main('--registry-password')[2], 'registry-password')
 
 
 if __name__ == '__main__':
