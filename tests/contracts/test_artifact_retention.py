@@ -199,6 +199,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(hom_reports, {
             ('approve-policy-hom.yml', 'factory-v2-hom-approve-policy-reports-r'),
             ('promote-hom.yml', 'factory-v2-hom-promotion-reports-r'),
+            ('recover-hom.yml', 'factory-v2-hom-recovery-plan-r'),
             ('recover-hom.yml', 'factory-v2-hom-recovery-reports-r'),
         })
 
