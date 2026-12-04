@@ -9,6 +9,7 @@
 | Autoria | Claude Code, pelo [IMPLEMENTATION_REQUEST](https://github.com/alric-corp/alric-containers-image-base-v2/issues/51#issuecomment-6585488411) de 2026-11-02 |
 | Revisão | Codex, REVIEW_RESULT no SHA exato; aceite e decisões são do owner |
 | Escopo de arquivos | só este documento, novo. O catálogo tem só o integrador como escritor; o que parecer necessário nele está no §9 como emenda proposta |
+| Preenchimento | KI-37 ([#52](https://github.com/alric-corp/alric-containers-image-base-v2/issues/52)), em 2026-12-04: o §11 registra, por cenário, a prova hospedada que já existe. Os §0 a §10 ficam como estavam |
 
 ## 0. Como ler
 
@@ -510,3 +511,149 @@ O catálogo e o `catalog.json` têm só o integrador como escritor. Nada abaixo 
 - **O que não houve:**
   - nenhuma chamada AWS, nenhuma execução hospedada e nenhuma escrita remota além da publicação dos handoffs no #51;
   - nenhuma mudança no catálogo, em contratos, no quadro, em `src/` ou em `tests/`.
+
+## 11. Preenchimento da KI-37 com as provas hospedadas existentes
+
+Esta seção foi acrescentada pela KI-37 ([#52](https://github.com/alric-corp/alric-containers-image-base-v2/issues/52)), parte documental, sobre a `develop` `8c4cb77613cbd95f36dd30655d523ca8a9675ccf`. Ela não altera os §0 a §10, não dá PASS a nenhum cenário, não executa nada e não decide nenhuma DEC. O fechamento de cada cenário continua sendo da revisão independente e do aceite do Owner. O relatório de método, a lista da D51 §9 da [#240](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240) e a proposta de ensaios estão em [matriz-paridade-ki-37-provas-existentes.md](matriz-paridade-ki-37-provas-existentes.md).
+
+### 11.1 Escala e regras
+
+| Estado | Significado |
+| --- | --- |
+| `CR` | comprovado em execução real: a execução hospedada exibiu o comportamento que o critério de encerramento do §7.3 pede, lido em artefato ou em registro publicado |
+| `CR parcial` | uma parte do critério foi exibida em execução real; a coluna "Falta" diz qual |
+| `TC` | só teste de código: há teste que reivindica o cenário (herdado do §3) e nenhuma prova hospedada própria |
+| `TC parcial` | só a regra pura tem teste (herdado do §3) e nenhuma prova hospedada própria |
+| `ND` | não demonstrado: sem teste com o ID (herdado do §3) e sem prova hospedada |
+
+Regras aplicadas:
+
+- Ausência de leitura não é prova. Um cenário sem registro encontrado fica `TC` ou `ND`, nunca `CR`.
+- Um resultado positivo hospedado não prova a recusa do cenário negativo. O caminho positivo aparece na coluna de evidência, e o estado não sobe.
+- `INCONCLUSIVO` e `NÃO EXECUTADO` nas janelas de conformidade não contam como prova.
+- Nenhuma prova hospedada foi simulada, e nenhum ensaio foi disparado por esta entrega.
+- O estado offline (`TC`, `TC parcial`, `ND`) vem da coluna "Prova offline na base" do §3, de 2026-11-02. Ele não foi derivado de novo nesta entrega.
+
+### 11.2 Fontes hospedadas
+
+Todas as linhas foram relidas por GET da API do GitHub em 2026-12-04. O SHA-256 dos ZIPs vem do campo `digest` da API de artefatos. Para os ZIPs marcados com `*`, o ZIP foi também baixado e o SHA-256 recalculado coincidiu.
+
+| Sigla | O que é | Run e artefato | SHA-256 do ZIP | Registro |
+| --- | --- | --- | --- | --- |
+| `D54` | primeira DEV completa de `nodejs24`, `r47062944127-a1`, `develop` `47d1eb63`. Avaliação `47062616557/a1` e ciclo `47062837709/a1` por `workflow_dispatch`. Build `47062944127`, assinatura `47063289584`, registro `47063643874`, smoke `47063850198`, aprovação `47064043200`, promoção `47064466464`, leitura independente `47064897770`, todos `success` | [promoção `47064466464/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47064466464), ZIP 15698422403* | `0d4c443704d7c8049e365737b81a7a372ead5e25740690325400f896c15f1782` | [#179/7372105461](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372105461), [#179/7372109268](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372109268) |
+| `D54-L` | leitura independente DEV da mesma release, 22 de 22 checagens | [`47064897770/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47064897770), ZIP 15697973238 | `811bec0778508d5661edefba714282b87be34751edb5eaab37df8011c6726616` | #179/7372109268 |
+| `D54-A` | aprovação por política da mesma release | [`47064043200/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47064043200), ZIP 15698436924 | `87040c6d42c4fb9b2daab471f355a6cdfcdb095c13436ea32b8d97677205035f` | #179/7372109268 |
+| `HOM` | primeira promoção HOM, `develop` `94cf467e`, `PROMOTED`, leitura em job separado | [`47150577464/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47150577464), ZIP 15749992745* | `1697e27dfb641b9570766125320cf33f1a6d49e3c1a4585647931e1ae2bba42b` | [#42/7385219260](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42#issuecomment-7385219260), [#42/7398736205](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42#issuecomment-7398736205) |
+| `HOM-F` | primeira janela HOM: HOLD por `TypeError`, nada gravado, sem artefato | [`47115967293/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47115967293), `failure` | não há | #42/7398736205 |
+| `ENC` | encerramento governado `CLOSED_AFTER_DEVELOP_MOVED` da `go1-26`, `develop` `188b02c9`, `workflow_dispatch` de leitura | [`47257725340/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47257725340), ZIP 15804541891 | `a904832ddc235e4d84e2e6780ae9f2f988951ec025b45faf25dadc4d99d5bd86` | [#235/7399897036](https://github.com/alric-corp/alric-containers-image-base-v2/issues/235#issuecomment-7399897036), [#179/7399911317](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7399911317) |
+| `LOTE` | lote #215 de 04/12: coleta do catálogo `47261123210/a1`, seis leituras independentes, detector `47261307224/a1`, resumo `47261559830/a1` | [coleta `47261123210/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47261123210), ZIP 15806118672 | `6e6ebb3774900fe3f1de528ea3515782dd620d22b2eb7ba0b24027cc17d4217e` | [#215/7400475763](https://github.com/alric-corp/alric-containers-image-base-v2/issues/215#issuecomment-7400475763) |
+| `CRON` | avaliação por `schedule` atrasada 82.357 s, veredito global HOLD, zero filhos, `develop` `94cf467e`, run `failure` pelo HOLD | [`47214362618/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47214362618), ZIP 15777532113 | `34790d0b0ae323060de65ea128a17716650479ffe4a480441c3223d6e82a3db0` | [#179/7398862193](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7398862193) |
+| `FILHO` | primeiro `event=schedule` real (pai `47116615496/a1`, ZIP 15726851563, SHA-256 `0ea7af4e17d4ea1f1d3bf60e2001b435b1e973b5d2c0a25590d780bb7d5aec87`) e seu único filho `47116874152/a1`, parado em `register` por `DEVELOP_MOVED_CONSUMED` | [filho `47116874152/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47116874152), ZIP 15724483484 | `3a3f0280744263e3577fe3ee04a3af44ed0321c37b022dfb5dbccb7ec1bbce7b` | [#179/7380029492](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7380029492) |
+| `K08` | janela de conformidade S3, `dev-v2-ki08-20261109`, `develop` `011df7c0`: 15 `PASS`, 1 `OBSERVADO` (H-11), 1 `NAO_EXECUTADO` (H-17), 22 de 22 hipóteses confirmadas | [`42694019658/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/42694019658), ZIP 13707892673* | `551446fd3b46b473a9488c6c17a1cbbf04673e0c17fe346f9c26f25b28448fde` | [análise #72/6750905696](https://github.com/alric-corp/alric-containers-image-base-v2/issues/72#issuecomment-6750905696), [decisão #72/6756279721](https://github.com/alric-corp/alric-containers-image-base-v2/issues/72#issuecomment-6756279721) |
+| `K10` | janela de conformidade ECR, `dev-v2-ki10-20261109`, `develop` `011df7c0`: 9 conformes, 3 inconclusivos (K-06, K-07, K-08), 1 divergente (K-18), 3 observados, 2 não executados. Para o corte atual o próprio registro diz que todos os cenários estão NÃO EXECUTADOS | [`42735858377/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/42735858377), ZIP 13726109878 | `4ac9f8e1fa8f81b59eed213e079e0c3d868a32033772a978f861032d0b92264f` | [#21/6972665674](https://github.com/alric-corp/alric-containers-image-base-v2/issues/21#issuecomment-6972665674), [análise #73/6756424682](https://github.com/alric-corp/alric-containers-image-base-v2/issues/73#issuecomment-6756424682) |
+| `K11` | janela de conformidade do modelo ECR, fase 1, `dev-v2-ki11-20261109`, `develop` `011df7c0`: 49 conformes, 24 não executados, 0 divergentes | [`42560833865/a1`](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/42560833865), ZIP 13649676100 | `e41a2acc1ec34d46b82402a3a802e35175c1a2023502e600cd90c7ea61f562f6` | [análise #9/6732215882](https://github.com/alric-corp/alric-containers-image-base-v2/issues/9#issuecomment-6732215882) |
+
+### 11.3 Contagem por estado
+
+Cada cenário tem um estado. A soma é 77.
+
+| Estado | Cenários |
+| --- | --- |
+| `CR` | 4 (`A2-01`, `LC-20`, `A2-09`, `A2-20`), todos com ressalva de SHA na coluna "Falta" |
+| `CR parcial` | 15 |
+| `TC` | 36 |
+| `TC parcial` | 5 |
+| `ND` | 17 |
+
+Nenhum cenário de cutover (`CUT`), de recovery (`REC`) nem de HOM negativo tem prova hospedada. `CR` e `CR parcial` não somam "cenários fechados": cada um só cobre o que a coluna "Falta" não lista.
+
+### 11.4 Cenário a cenário
+
+| ID | Estado | Evidência hospedada existente | Falta |
+| --- | --- | --- | --- |
+| `LC-01` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-02` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-03` | ND | só o caminho positivo: `47064043200/a1` `APPROVED/CREATED` | resultado incompleto ou não aprovado nunca autorizando (E4) |
+| `LC-04` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-05` | CR parcial | D54: o plano real do `promote` `47064466464/a1` tem 11 de 21 decisões `BLOCKED` com `WATERMARK_AHEAD` (ZIP 15698422403) | parte de recovery do cenário (E7); a monotonicidade na escrita |
+| `LC-06` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-07` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-08` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-09` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-10` | CR parcial | K10: K-09 OBSERVADO (`ImageTagAlreadyExistsException`), K-10 CONFORME (bytes de B com digest de A recusados) | E2 do `put-image` com o adaptador atual; segunda tag falhando com holds mantidos |
+| `LC-11` | CR parcial | D54: o relatório do `promote` lista `hold:nodejs24`, `hold:nodejs24-dev` antes de `stable:*` e `receipt` em `confirmed` (ZIP 15698422403). K08: H-02 e H-14 PASS (criação e releitura de registros) | E5: histórico de versões do S3 e evento `PutImage` com carimbo de tempo. A ordem na lista não é carimbo |
+| `LC-12` | TC | D54 e HOM só mostram o caminho positivo (`effects=CONFIRMED`, `stable` relido). K10: K-06 e K-08 INCONCLUSIVO | read-back real diferente do candidato nunca produzindo `PROMOTED` (E2) |
+| `LC-13` | TC | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-14` | ND | HOM `47150577464/a1` é positivo (`PROMOTED`); HOM `47115967293/a1` falhou por `TypeError` e não gravou (#42/7398736205), o que não é recusa por política de cópia, trust ou scan | falha real de cópia, trust ou scan sem mover `stable` |
+| `LC-15` | TC parcial | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-16` | CR parcial | K10: K-05, K-10 e K-11 CONFORME (bytes exatos por digest, recusa de divergente, LF preservado) | teste com o ID no adaptador; K-06 a K-08 INCONCLUSIVO; `ecr_index.py` e `ecr_registry.py` mudaram depois de `011df7c0` |
+| `LC-17` | ND | nenhuma retomada depois de soak observada | identidade validada persistindo e retomada sem refazer o build (E4, E5) |
+| `LC-18` | TC | D54: gates TRUST e SCAN `PASSED` na chamada real do verificador (positivo) | resultado real reprovado, inclusive atrasado, sem escrever `stable` (E3) |
+| `LC-19` | ND | K08: H-02 (`ALREADY_PRESENT`) e H-06 (escrita sem condição recusada, 403) | falha de persistência da aprovação relatada e repetida (E4); E1 só parcial |
+| `LC-20` | CR | K08 `42694019658/a1`: H-12 (ausência confirmada, `None`), H-13 (403 `AccessDenied`) e H-08 (marcador corrente, 404) PASS (artefato 13707892673; análise #72/6750905696) | K08 sobre `011df7c0`; o adaptador de recibos mudou depois (`s3_receipts.py`); só valida o critério E1 |
+| `LC-21` | CR parcial | K08: H-03 PASS (412 `PreconditionFailed`, uma única versão) | teste com o ID no adaptador (E0); K08 sobre `011df7c0`; o adaptador de recibos mudou depois (`s3_receipts.py`) |
+| `LC-22` | ND | D54: TRUST `PASSED` com cosign `v3.1.3`; SBOM autenticado no artefato 15698485747 (conteúdo não lido nesta entrega) | teste com o ID e verificação real do predicado SPDX original e do sujeito exato (E3) |
+| `LC-23` | CR parcial | HOM `47150577464/a1`: cópia entre contas sem build; o leitor comparou manifestos, blobs e referrers (#42/7385219260; ZIP 15749992745) | teste com o ID; anexos legados; E2 no ECR de conformidade |
+| `LC-24` | CR parcial | D54: 1 decisão `APPROVAL_MISSING` no plano real do `promote` (ZIP 15698422403); aprovação por política `47064043200/a1` positiva | recusa antes de qualquer cópia em HOM; produtor definitivo da `Approval` (E4) |
+| `LC-25` | ND | HOM só positivo; o original create-once ficou com bytes iguais aos de DEV | manifesto HOM divergente para a mesma release sendo recusado |
+| `LC-26` | ND | K10: K-08 INCONCLUSIVO (80 leituras viram B, uma não concluiu) | tag de destino resolvendo para outro digest bloqueando a release (E2) |
+| `LC-27` | TC | D54: verificador real devolveu `PASSED`; nenhum digest em quarentena foi apresentado | quarentena real recusando antes da cópia (E3) |
+| `LC-28` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-29` | TC | D54: gates `PASSED` (positivo) | gate reprovado real e saída de saúde sem promoção (E3) |
+| `LC-30` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-31` | TC | K10: K-06 INCONCLUSIVO; sem leitura de `stable` movido fora da fábrica | plano recusando antes de holds e escritas, em ECR real (E2) |
+| `LC-32` | TC | K10: K-06 teve 3 leituras que não concluíram; o Owner aceitou a classificação "falha do harness" (#21/6972665674). Não é prova de hold mantido | resposta indeterminada real mantendo todos os holds (E2) |
+| `LC-33` | TC | sem reconciliação sobre registros reais interrompidos | E1: reconciliação real deixando holds e nenhum sucesso |
+| `LC-34` | CR parcial | K08: H-02, H-04 e H-14 PASS (escrita condicional e releitura) | resposta perdida (U-02, NAO_EXERCITADO) |
+| `LC-35` | CR parcial | K10: K-03 e K-13 CONFORME (ausência confirmada), K-04 CONFORME (`RepositoryNotFoundException`) | throttling, 401 e 403 (K-16 NÃO EXECUTADO) e resposta ilegível; código ECR mudou depois de `011df7c0` |
+| `LC-36` | ND | sem interrupção real na cópia HOM | interrupção entre manifesto e escritas concluindo uma única vez |
+| `LC-37` | TC parcial | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-38` | ND | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-39` | TC parcial | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-40` | TC | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `LC-41` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-42` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-43` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-44` | ND | decisão D-KI36-3 não localizada em #51 nesta leitura | decisão do Owner e teste que confere cada ID do roteiro |
+| `LC-45` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-46` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-47` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-48` | TC | a `go1-26` parou em `register` por `DEVELOP_MOVED_CONSUMED` (filho `47116874152/a1`); é outra causa, não falha local isolada de uma unidade | R2: falha local isolada de uma unidade e outra promovida |
+| `LC-49` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `LC-50` | ND | D54 aprovou os dois membros de `nodejs24` juntos (positivo) | isolamento por perna e aprovação exigindo todas (E4) |
+| `A2-01` | CR | D54: `op-promote-r47064466464-a1` = run 47064466464, tentativa 1 (`context.json`, ZIP 15698422403). HOM: `op-promote-r47150577464-a1` = run 47150577464, tentativa 1 | a não-colisão entre operações concorrentes não foi medida |
+| `A2-02` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `A2-03` | ND | decisão D-KI36-1 não localizada em #51 nesta leitura | decisão do Owner (não aplicável na V2 ou contrato próprio) |
+| `A2-04` | ND | decisão D-KI36-1 não localizada em #51 nesta leitura | decisão do Owner |
+| `A2-05` | CR parcial | K08: H-06 PASS (`put` sem condição em recibos e evidências recusado com 403; controle de estado aceito), H-14 PASS | resposta perdida do `put` (U-02); E0 já coberto |
+| `A2-06` | TC | K10 não observou falha depois de escrita aceita | E2: falha real pós-escrita com holds mantidos |
+| `A2-07` | TC | K10: K-06 INCONCLUSIVO; D54 e HOM só positivos | falha real de read-back nunca produzindo `PROMOTED` |
+| `A2-08` | CR parcial | K08: H-02, H-03 e H-04 PASS (`create` condicional) | resposta perdida antes e depois do efeito (U-02, NAO_EXERCITADO) |
+| `A2-09` | CR | K08: H-03 (412 real, versão original preservada) e H-04 (mesmos bytes `ALREADY_PRESENT`, outros bytes `RecordConflict`) PASS | K08 sobre `011df7c0`; o adaptador de recibos mudou depois (`s3_receipts.py`); só valida o critério E1 |
+| `A2-10` | ND | nenhuma prova de exclusão de escritores, lease ou fencing | V2-03 e escolha do A.4 pelo Owner (E8) |
+| `A2-11` | TC | idem LC-48; D54 e HOM promoveram só `nodejs24` | R2: unidades independentes sob falha e concorrência |
+| `A2-12` | CR parcial | D54: mesmo plano, 11 decisões `WATERMARK_AHEAD` (ZIP 15698422403) | prova de que a marca nunca regride numa escrita; só a decisão do plano foi observada |
+| `A2-13` | TC | D54: gates `PASSED` (positivo) | gate global real reprovado recusando todas as unidades (E3) |
+| `A2-14` | CR parcial | HOM `47150577464/a1`: digests preservados, TRUST e SCAN por membro, bytes do registro original iguais (#42/7385219260, #42/7398736205) | leitura explícita de assinatura, SLSA e SPDX nos referrers do destino; teste com o ID |
+| `A2-15` | TC parcial | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `A2-16` | TC parcial | `recover-hom.yml` está instalado na `develop` e não tem nenhuma execução (GET em 04/12) | execução controlada de recovery (E7, R4); #44 aberta |
+| `A2-17` | TC | D54: `aggregate_ready=true` no relatório do `promote` (positivo) | recusa do agregado quando uma unidade não é re-comprovada (E6) |
+| `A2-18` | ND | nenhuma prova de exclusão de escritores, lease ou fencing | V2-03 e escolha do A.4 pelo Owner (E8) |
+| `A2-19` | ND | nenhuma prova de exclusão de escritores, lease ou fencing | V2-03 e escolha do A.4 pelo Owner (E8) |
+| `A2-20` | CR | K08: H-03 PASS (reescrita divergente recusada, terminal original preservado) | K08 sobre `011df7c0`; o adaptador de recibos mudou depois (`s3_receipts.py`); só valida o critério E1 |
+| `G01-01` | CR parcial | D54: `s3-records-preflight` do `promote` com 5 verificações PASS às 08:13:04Z, antes do início do `promote` às 08:14:32Z (ZIP 15698422403) | não são os 20 checks do G01 nem as condições C1 a C5; zero escritas até a autorização não foi conferido. A nota do §3.3 ("não há preflight da V2") está desatualizada |
+| `G01-02` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `G01-03` | ND | nenhuma prova de exclusão de escritores, lease ou fencing | V2-03 e escolha do A.4 pelo Owner (E8) |
+| `N1` | TC | nenhuma prova hospedada própria | nada hospedado exigido pelo §7.3 (só E0) |
+| `N2` | TC | D54: preflight de identidade `MATCH` (positivo) | contexto ausente ou incoerente sendo recusado antes dos gates (E5) |
+| `N3` | TC | D54: o relatório traz `execution.replan` com `EXECUTABLE` (positivo) | replan sob trava diferente terminando em `STALE` (E8) |
+| `N4` | CR parcial | K08: H-07 PASS (`history` com três recibos, paginação com `max_keys=1`) e H-02 | variantes N4a e N4b por `op_id` com holds reais |
+
+### 11.5 Limites desta seção
+
+- **SHA das janelas.** `K08`, `K10` e `K11` rodaram em `011df7c0`, que é ancestral da `develop` `8c4cb776`. Desde então mudaram `s3_receipts.py` (+94 linhas), `s3_releases.py`, `ecr_index.py`, `ecr_registry.py` e a harness `hosted/ecr_conformance/`. O driver S3, `s3_states.py` e `hosted/s3_conformance/` não mudaram. Os `CR` de S3 valem para o SHA da janela. Para o código atual do adaptador de recibos e do adaptador ECR, a conformidade não foi medida.
+- **Mapeamento das hipóteses para os critérios do §7.3.** A relação entre as hipóteses `H-xx` e `K-xx` e os critérios E1 e E2 é leitura desta entrega, feita sobre o texto dos critérios e sobre os relatórios das janelas. Nenhum relatório de janela cita o ID do cenário. A revisão independente deve conferi-la.
+- **Janelas sintéticas.** `K08` e `K10` usam registros e repositórios sintéticos de conformidade. Elas provam a hipótese de serviço. Elas não provam que um ciclo real de promoção passou pelo mesmo caminho.
+- **Leituras de artefato.** Os ZIPs de `D54` (promoção), `HOM` e `K08` foram abertos. Os demais foram lidos pelo registro publicado e pelo `digest` da API, sem abrir o conteúdo. Os logs dos runs não foram lidos.
+- **Estado offline.** Herdado do §3 (base `66c57a7`, 2026-11-02). Os testes que reivindicam cada cenário na `develop` atual não foram re-derivados.
+- **Decisões D-KI36-1 a D-KI36-3.** Não encontrei registro de decisão nos comentários da #51. Não pesquisei outras Issues.
