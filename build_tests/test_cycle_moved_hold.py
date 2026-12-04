@@ -255,6 +255,11 @@ class MovedHoldTests(unittest.TestCase):
         self.evidence.comparison['files'][-1]['filename'] = 'pipeline/unadmitted.py'
         self.assert_open('HOLD_PROOF_CONTINUITY')
 
+    def test_terminal_code_outside_the_admitted_continuity_stop(self):
+        self.evidence.document['hold']['code'] = 'RETRY_NOT_AUTHORIZED'
+        self.evidence.seal_cycle()
+        self.assert_open('HOLD_PROOF_CYCLE')
+
     def test_wrong_release_or_attempt_in_submitted_evidence(self):
         build = self.evidence.document['stages'][0]
         build['attempt'] = 2
@@ -315,6 +320,13 @@ class MovedHoldTests(unittest.TestCase):
         self.evidence.runs.pop(READBACK)
         self.assert_open('HOLD_PROOF_STABLE_NOT_READ')
 
+    def test_an_internally_consistent_publish_zip_cannot_change_the_admitted_digest(self):
+        digest = 'sha256:' + '0' * 64
+        entry = self.evidence.publish[f'{UNIT}.json']
+        entry.update(published_digest=digest, expected_index_digest=digest, read_back_digest=digest)
+        self.evidence.seal('publish', BUILD, 'publish-evidence-1', self.evidence.publish)
+        self.assert_open('HOLD_PROOF_EFFECT')
+
     def test_incomplete_or_mutating_health_report_cannot_close(self):
         self.evidence.stable['catalog']['writes'] = {'ecr PutImage': 1}
         self.evidence.seal_stable()
@@ -323,6 +335,22 @@ class MovedHoldTests(unittest.TestCase):
         self.evidence.stable['catalog']['stable'].pop(UNIT + '-dev')
         self.evidence.seal_stable()
         self.assert_open('HOLD_PROOF_STABLE_DIVERGENT')
+
+    def test_refused_operations_or_an_incongruent_allowlist_keep_hold(self):
+        readings = ((self.evidence.plan_record, 'HOLD_PROOF_RELEASE_INVENTORY'),
+                    (self.evidence.stable, 'HOLD_PROOF_STABLE_DIVERGENT'))
+        for reading, code in readings:
+            guard = deepcopy(reading['guard'])
+            altered = [
+                dict(guard, refused=['s3 PutObject']),
+                dict(guard, allowed={**guard['allowed'], 's3': [*guard['allowed']['s3'], 'PutObject']}),
+            ]
+            for replacement in altered:
+                with self.subTest(reading=reading['reading'], refused=replacement['refused']):
+                    reading['guard'] = replacement
+                    self.evidence.seal_stable()
+                    self.assert_open(code)
+            reading['guard'] = guard
 
     def test_readback_never_closes_a_release_the_plan_or_catalog_references(self):
         decisions = self.evidence.plan['plan']['decisions']
@@ -355,6 +383,10 @@ class MovedHoldTests(unittest.TestCase):
         artifact['workflow_run']['head_sha'] = SOURCE
         self.evidence.zips[identifier] += b'tampered'
         self.assert_open('HOLD_PROOF_DIGEST')
+
+    def test_a_different_triggering_actor_cannot_claim_the_scheduled_child(self):
+        self.evidence.runs[CHILD]['triggering_actor']['login'] = 'another-actor'
+        self.assert_open('HOLD_PROOF_PARENT')
 
     def test_another_open_cycle_or_reexecution_preserves_hold(self):
         old = self.evidence.runs[CHILD]
