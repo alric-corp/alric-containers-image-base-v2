@@ -808,6 +808,144 @@
       }
     },
     {
+      "unit": "go1-27",
+      "release": "r47405288572-a1",
+      "build_run": 47405288572,
+      "build_sha": "48ee71a8c8f7ad32b824b4a0ceef8c57442b1017",
+      "release_record": {
+        "object_sha256": "eef01da26d845ac833954464708e765c2dc6dfc3c983d56a07768161ad602c79"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47407458546-a1",
+        "completed_at": "2026-12-04T19:22:09Z",
+        "members": {
+          "go1-27": "sha256:2f825d61c1fe86a599fa5ee7ec7d05c751292490823b196bbe6b88be6b199fb6",
+          "go1-27-dev": "sha256:166ceb050223451d40f9a8c2807a9a4a2ce2d40421050d5b8a906d76dfa7b4f2"
+        },
+        "stable": {
+          "go1-27": "sha256:2f825d61c1fe86a599fa5ee7ec7d05c751292490823b196bbe6b88be6b199fb6",
+          "go1-27-dev": "sha256:166ceb050223451d40f9a8c2807a9a4a2ce2d40421050d5b8a906d76dfa7b4f2"
+        }
+      },
+      "sbom": {
+        "sha256": "eaa19362e32ac9e4f0bfcb794a921458a1eeef7ac1ee6053cc14490c9de63633",
+        "packages_sha256": "d2e2c98ff231893d087c2b61201128f9eda0bceb1ade2f814dc9a28131e4a8ed",
+        "packages": [
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "go-1.27",
+            "arch": "aarch64",
+            "version": "1.27.4-r0"
+          },
+          {
+            "package": "go-1.27",
+            "arch": "x86_64",
+            "version": "1.27.4-r0"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          }
+        ]
+      }
+    },
+    {
       "unit": "java21",
       "release": "r43074218085-a1",
       "build_run": 43074218085,

@@ -128,7 +128,7 @@ NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if un
 # The units the repository baselines by evidence (pipeline/cycle-baselines.json): their NO_BASELINE pair left the table in the same change. The tests
 # above (REAL_STATE, REAL_PAIRS) are the evaluator with the evidence file empty (``real_reader``), the table as it was before: what the repository
 # carries now is told by RepositoryBaselineTests.
-EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs24', 'python3-13', 'python3-14')
+EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs24', 'python3-13', 'python3-14')
 # The table of the repository: the NO_BASELINE pairs of the units with no evidence, and for each unit with evidence the standing pair of the day its
 # entry expires (BASELINE_EXPIRED), so that the expiry is a green structural block and never the red STRUCTURAL_PAIR_UNKNOWN.
 REPOSITORY_PAIRS = tuple(sorted([pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS] +
@@ -3006,7 +3006,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = 'a0d333c5c9669a2bd5d57ccac63f95d3d90419454d162f40635d43342557de56'
+    HASH = '170bd731add11c82c5ab882a5381d205b9d8287d8ca7406932ec1e03da3d5b96'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -4699,14 +4699,15 @@ REAL_DIR = Path(__file__).resolve().parent / 'baseline_real'
 
 
 class RepositoryBaselineTests(unittest.TestCase):
-    """What the repository carries in pipeline/cycle-baselines.json: eight real entries (including the COMPLETE Python 3.13 release and the Java 25 of the chain of 04/12), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
+    """What the repository carries in pipeline/cycle-baselines.json: nine real entries (including the COMPLETE Python 3.13 release and the Java 25 and Go 1.27 of the chains of 04/12), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
     table (the other tests read the file empty, ``real_reader``)."""
 
-    RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456),
+    RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456), 'go1-27': ('r47405288572-a1', 47405288572),
                 'java21': ('r43074218085-a1', 43074218085), 'java25': ('r47377672413-a1', 47377672413), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-13': ('r45294038230-a1', 45294038230), 'python3-14': ('r43079769916-a1', 43079769916)}
     SBOMS = {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
              'go1-25': '41878c2442574d9bdadbe8884a0be4ed3211d44f27461d9048b61d7547bc19bd',
              'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
+             'go1-27': 'eaa19362e32ac9e4f0bfcb794a921458a1eeef7ac1ee6053cc14490c9de63633',
              'java21': 'f1d4e65a311a4e91fbc5f8f5af09859ba2cef1a5e9094003bff3d8cef92256a8',
              'java25': '3f9a7af4e3fb6eb53dd6731068632e7bfda8f9ee0b8283632dc070edfb967a17',
              'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58',
@@ -4730,7 +4731,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
         return Index(built=None if now is None else now - 3600)
 
-    def test_the_file_has_exactly_the_eight_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
+    def test_the_file_has_exactly_the_nine_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
         loaded = self.entries()
         self.assertEqual((list(loaded['entries']), loaded['max_age_days']), (list(EVIDENCE_UNITS), 80))
         self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()}, self.RELEASES)
@@ -4892,7 +4893,7 @@ class RepositoryBaselineTests(unittest.TestCase):
         row, _ = self.retained_build('java21', now=schedule.baseline_evidence.epoch_of('2027-02-16T12:00:00Z'))
         self.assertEqual((row['decision'], row['code']), ('HOLD', 'BASELINE_EXPIRED'), row)
 
-    def run_at(self, unit, days, table_pairs=None, others=('go1-27',)):
+    def run_at(self, unit, days, table_pairs=None, others=('nodejs26',)):     # a unit of the catalog with no entry (go1-27 has one since B14)
         """The real tree, the real table (or the real table without some pairs) and the real entry of ``unit`` on the day ``days`` after its read."""
         loaded = self.entries()
         entry = loaded['entries'][unit]
@@ -4936,7 +4937,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                     self.assertEqual((verdict['decision'], verdict['indeterminate']), ('STRUCTURAL_ONLY', []))      # green: nothing red for anyone
                     self.assertEqual(verdict['baselines_expired'], [{'unit': unit, 'release': self.RELEASES[unit][0], 'baseline_age_days': days, 'max_age_days': 80}])
                     self.assertIn({'unit': unit, 'code': 'BASELINE_EXPIRED'}, verdict['structural'])
-                    self.assertEqual(unit_of(record, 'go1-27')['code'], 'NO_BASELINE')                               # the other unit is not touched
+                    self.assertEqual(unit_of(record, 'nodejs26')['code'], 'NO_BASELINE')                               # the other unit is not touched
                     self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
             with self.subTest(unit=unit, without_the_pair=True):
                 pairs = {(pair['unit'], pair['code']) for pair in self.table()['pairs']} - {(unit, 'BASELINE_EXPIRED')}
@@ -5016,12 +5017,12 @@ class RepositoryBaselineTests(unittest.TestCase):
         be) vanished from the log of the red run, though ``baselines_expired`` of the verdict listed it. The red run keeps the exit code 3 and the
         error of the other cause, and says the expiry before it."""
         def stuck(sim, now):
-            sim.add_run(45299999999, 'go1-27', HEAD, status='in_progress', conclusion=None, created=now - 800 * 60)     # older than a cycle can be
+            sim.add_run(45299999999, 'nodejs26', HEAD, status='in_progress', conclusion=None, created=now - 800 * 60)     # older than a cycle can be
 
         def no_ci(sim, now):
             sim.ci = []
         for unit in EVIDENCE_UNITS:
-            for cause, prepare, units, code_expected in (('CYCLE_STUCK', stuck, f'{unit} go1-27', 'CYCLE_STUCK'),
+            for cause, prepare, units, code_expected in (('CYCLE_STUCK', stuck, f'{unit} nodejs26', 'CYCLE_STUCK'),
                                                          ('DEVELOP_CI_ABSENT', no_ci, unit, 'DEVELOP_CI_ABSENT')):
                 for days in (60, 69, 70, 75, 80, 81, 100):
                     with self.subTest(unit=unit, cause=cause, days=days):
