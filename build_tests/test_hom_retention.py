@@ -13,7 +13,7 @@ from retention import EXPIRE_ECR, KEEP_TAG, RetentionLedger, ecr_rules, tag_mani
 from storage import Journal, canonical
 from tests.reference_s3.model import FakeBucket
 from tests.unit.adapters.model_transport import ModelTransport
-from tests.unit.adapters.test_s3_receipts import RECEIPT
+from tests.unit.adapters.test_s3_receipts import EVENT, RECEIPT
 
 
 def sample(n, *, members=None):
@@ -193,6 +193,47 @@ class RetentionPersistenceTests(unittest.TestCase):
                 read()
         self.assertNotIn(key, self.bucket.versions)
 
+    def test_durable_maturity_still_requires_live_seals_and_fences_reuse_in_both_namespaces(self):
+        from distroless_factory.adapters.s3_receipts import _record_key
+
+        store = S3TerminalReceipts(self.transport)
+        hom = Environment.HOM
+        old = replace(RECEIPT, environment=hom)
+        event = replace(EVENT, environment=hom)
+        live = replace(old, op_id=OperationId.parse('op-promote-r201-a1'))
+        store.create(old)
+        store.create(live)
+        store.record(event)
+        sealed = self.reader.objects([_record_key(r) for r in (old, live, event)])
+        matured = {key: sealed[key] for key in (_record_key(old), _record_key(event))}
+        def scope(prefix):
+            return tuple({key: value for key, value in records.items() if key.startswith(prefix)}
+                         for records in (sealed, matured))
+        reader = S3TerminalReceipts(self.reader.transport, hom_history=scope)
+        live_key = _record_key(live)
+        for key in matured:
+            self.bucket.delete_object(key)
+        self.assertEqual(reader.history(hom, old.unit), (live,))
+        self.assertEqual(reader.evidence(hom, old.unit, old.op_id), ())
+        for key in matured:
+            del self.bucket.versions[key]
+        with self.assertRaises(RecordConflict):
+            reader.create(old)
+        with self.assertRaises(RecordConflict):
+            reader.record(event)
+        version, checksum = sealed[live_key]
+        for invalid in ([version, '0' * 64], ['another-version', checksum]):
+            sealed[live_key] = invalid
+            with self.assertRaises(RecordIntegrityError):
+                reader.history(hom, old.unit)
+        sealed[live_key] = [version, checksum]
+        del self.bucket.versions[live_key]
+        with self.assertRaisesRegex(RecordIntegrityError, 'sealed HOM record is missing'):
+            reader.history(hom, old.unit)
+        mismatched = S3TerminalReceipts(self.transport, hom_history=lambda prefix: ({}, matured))
+        with self.assertRaisesRegex(RecordIntegrityError, 'lacks a sealed binding'):
+            mismatched.read(hom, old.unit, old.op_id)
+
     def test_ledger_readback_requires_the_version_returned_by_create(self):
         from unittest.mock import patch
         create = self.transport.put_if_absent
@@ -324,6 +365,9 @@ class RecoverySendTests(unittest.TestCase):
         gate = RecoveryWrites(self.session, lambda: False)
         client = s3.new_s3_client(self.session, REGION)
         wire = CannedResponder().respond(200).register(client)
+        with self.assertRaisesRegex(PromotionHold, 'before send'):
+            client.put_object_tagging(Bucket=BUCKET, Key='v2/HOM/receipts/test', VersionId='example',
+                                      Tagging={'TagSet': [{'Key': 'factory-hom-retire', 'Value': 'r3-mature-v1'}]})
         nonce = '1' * 32
         params = dict(Bucket=BUCKET, Key=LOCK, Body=canonical({'state': 'idle', 'nonce': nonce}), IfMatch='"held"')
         with self.assertRaisesRegex(PromotionHold, 'before send'):

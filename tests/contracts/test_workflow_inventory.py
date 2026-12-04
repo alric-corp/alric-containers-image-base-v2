@@ -265,7 +265,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         jobs = {job for jobs in writers.values() for job in jobs}
         expected = {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
                     'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
-                    'readonly-proof'}
+                    'verify', 'readonly-proof'}
         if installed:
             expected.update({'approve', 'copy', 'recover', 'read-back'})
         self.assertEqual(jobs, expected)
@@ -386,19 +386,25 @@ class WorkflowInventoryTests(unittest.TestCase):
         # #210, D15: consumer-smoke-dev has a group of its own, outside the destination group.
         self.edit('consumer-smoke-dev.yml', '  group: factory-v2-consumer-smoke-DEV\n', '  group: factory-v2-destination-DEV\n')
         self.assertEqual(self.problems(), ['consumer-smoke-dev: job smoke is in the group factory-v2-destination-DEV, '
+                                           'but §10.6 lists it as a reader outside it',
+                                           'consumer-smoke-dev: job verify is in the group factory-v2-destination-DEV, '
                                            'but §10.6 lists it as a reader outside it'])
 
     def test_a_reader_outside_the_group_without_a_group_of_its_own_fails(self):
         self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
                   '  cancel-in-progress: false\n  queue: max\n', '')
         self.assertEqual(self.problems(), ['consumer-smoke-dev: job smoke is a reader outside the group without a '
-                                           'group of its own'])
+                                           'group of its own', 'consumer-smoke-dev: job verify is a reader outside '
+                                           'the group without a group of its own'])
 
     def test_a_job_level_group_of_its_own_also_counts_for_a_reader_outside(self):
         self.edit('consumer-smoke-dev.yml', 'concurrency:\n  group: factory-v2-consumer-smoke-DEV\n'
                   '  cancel-in-progress: false\n  queue: max\n', '')
         self.edit('consumer-smoke-dev.yml', '    runs-on: ${{ matrix.runner }}\n',
                   '    runs-on: ${{ matrix.runner }}\n    concurrency:\n      group: factory-v2-consumer-smoke-DEV\n')
+        self.edit('consumer-smoke-dev.yml', '    runs-on: ubuntu-24.04\n    timeout-minutes: 160\n',
+                  '    runs-on: ubuntu-24.04\n    timeout-minutes: 160\n    concurrency:\n'
+                  '      group: factory-v2-consumer-smoke-DEV\n')
         self.assertEqual(self.problems(), [])
 
     def test_the_consumer_smoke_unlisted_or_listed_in_the_group_fails(self):
@@ -416,7 +422,8 @@ class WorkflowInventoryTests(unittest.TestCase):
         self.assertIn(listed, self.contract)
         self.assertEqual(self.problems(), ['synthetic-reader: listed in §10.6, but no workflow of that name obtains '
                                            'the token', 'consumer-smoke-dev: job smoke obtains the token outside the '
-                                           'group factory-v2-destination-DEV'])
+                                           'group factory-v2-destination-DEV', 'consumer-smoke-dev: job verify obtains '
+                                           'the token outside the group factory-v2-destination-DEV'])
 
     def test_a_contract_that_moves_a_workflow_fails_until_the_workflows_follow(self):
         self.contract = self.contract.replace('`sign-dev`, ', '', 1).replace(

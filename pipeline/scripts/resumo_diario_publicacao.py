@@ -434,22 +434,25 @@ def schedule_decision(github, run, now):
     if not all(isinstance(part, dict) for part in (evaluation, trigger, verdict)):
         raise ReadFailed(source, 'DECISAO_RECUSADA')
     if (evaluation.get('run_id'), evaluation.get('attempt'), evaluation.get('sha')) != (
-            str(run['id']), '1', run['head_sha']) or trigger.get('cron') not in schedule.SCHEDULE_CRONS:
+            str(run['id']), '1', run['head_sha']):
         raise ReadFailed(source, 'DECISAO_DIVERGENTE')
     seen = run_instant(evaluation.get('evaluated_at'), source)
     started, ended = (run_instant(run.get(key), source) for key in ('run_started_at', 'updated_at'))
-    recorded = schedule.trigger_of({'event': run['event'], 'cron': trigger['cron']}, seen.timestamp())
-    if not started <= seen <= min(ended, now) or any(trigger.get(key) != value for key, value in recorded.items()):
+    if not started <= seen <= min(ended, now):
         raise ReadFailed(source, 'SLOT_DIVERGENTE')
+    try:
+        schedule.trigger_interval_minutes(trigger, seen.timestamp(), event=run['event'])
+    except ValueError as error:
+        raise ReadFailed(source, 'SLOT_DIVERGENTE') from error
     decision, holds = verdict.get('decision'), verdict.get('indeterminate')
     if (decision not in SCHEDULE_VERDICTS or not isinstance(holds, list) or (decision == 'HOLD') != bool(holds)
             or any(not isinstance(row, dict) or 'unit' not in row or (
                 row['unit'] is not None and (not isinstance(row['unit'], str) or not rd.UNIT.fullmatch(row['unit'])))
                 or not isinstance(row.get('code'), str) or not rd.CODE.fullmatch(row['code']) for row in holds)):
         raise ReadFailed(source, 'DECISAO_RECUSADA')
-    return {**proof, 'resultado': decision, 'conclusao': run['conclusion'], 'slot': recorded['scheduled_slot'],
-            'avaliado_em': rd._text(seen), 'atraso_segundos': recorded['start_delay_seconds'],
-            'atrasado': recorded['late_start'], 'holds': [{'unidade': row['unit'], 'codigo': row['code']} for row in holds]}
+    return {**proof, 'resultado': decision, 'conclusao': run['conclusion'], 'slot': trigger['scheduled_slot'],
+            'avaliado_em': rd._text(seen), 'atraso_segundos': trigger['start_delay_seconds'],
+            'atrasado': trigger['late_start'], 'holds': [{'unidade': row['unit'], 'codigo': row['code']} for row in holds]}
 
 
 def latest_slot(now):

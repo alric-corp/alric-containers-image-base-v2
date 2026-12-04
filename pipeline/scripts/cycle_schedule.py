@@ -77,10 +77,10 @@ write the destination or in the cycle workflow, the same notion of destination a
 (``BUDGET_ACTIVE_UNITS``: the units beyond the slots are DEFERRED, green, the one that waited longest first); the history of the evaluations (``SCHEDULE_HISTORY_NOT_READ``).
 
 Lateness. The record says when the last concluded evaluation ended and how late this one is against the expected
-interval (a declared parameter): ``since_last_seconds``, ``late_by_seconds``, ``late``. The first evaluation has
-no earlier one (``FIRST_EVALUATION``). Cron is not what detects a change: the schedule of 3c-2 only calls this.
+interval: ``since_last_seconds``, ``late_by_seconds``, ``late``. The search starts at ``history_since``. With no
+earlier completed evaluation in that period, the result is ``NO_RECENT_EVALUATION``.
 
-The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedule`` event of two daily slots,
+The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedule`` event of twelve daily slots,
 ``SCHEDULE_CRONS`` (UTC). The record says which (``trigger``: event, cron, start, slot, ``start_delay_seconds``,
 ``late_start``) and the schedule gate adds ``missed_slots`` (declared slots with no concluded evaluation after them). A
 scheduled run takes no input and is refused outside the limits D58 authorizes; it is evaluation only, as before.
@@ -228,7 +228,7 @@ UNIT = re.compile(adapter.NAME)
 SHA = re.compile(adapter.SHA)
 DAY_SECONDS = 86400
 # The parameters and their bounds (the Owner fixes the values; these are the declared defaults of this cut).
-DEFAULT_INTERVAL_MINUTES = 1440
+DEFAULT_INTERVAL_MINUTES = 120
 DEFAULT_WINDOW_HOURS = 24
 # D60 section 4 (the Owner approved the raise from 9 to 12 units per evaluation; the other limits stay as D58 fixed them).
 DEFAULT_MAX_UNITS = 12
@@ -239,21 +239,24 @@ DEFAULT_MAX_REQUESTS = 400
 # (``cycle_runner.DEADLINE_MINUTES``, 340) and its job is killed by GitHub at ``CYCLE_JOB_TIMEOUT_MINUTES`` (355, the
 # ``timeout-minutes`` of ``cycle-dev.yml``, read by a test): a run older than that is not working. The declared default is
 # twice the budget (680 minutes = 11 h 20): the room is for the time a run waits to start (queued, a busy runner pool), which
-# counts from its creation, and it stays inside the day between two evaluations, so a stuck cycle is flagged by the next
-# one and never deferred a second day. Below the job timeout a healthy cycle would be flagged: the bound refuses it.
+# counts from its creation. Evaluations every two hours can observe the same healthy cycle before this threshold.
+# Below the job timeout a healthy cycle would be flagged: the bound refuses it.
 CYCLE_JOB_TIMEOUT_MINUTES = 355
 DEFAULT_MAX_IN_FLIGHT_MINUTES = 2 * runner.DEADLINE_MINUTES
 ACTIVE_RUNS_READ_LIMIT = 20       # the active runs of the destination whose age is read; more is not a normal state
-# The schedule trigger (#179 cut 3c-2; D58 authorizes the scheduled evaluation and only it). Two daily slots, in UTC; the
-# workflow declares the same two expressions (a test reads both). ``17 11`` is 08:17 in Sao Paulo (UTC-3, no daylight time)
-# and ``17 23`` is 20:17, the later safe window of the same day. Minute 17 is off the start of the hour, the high-load time
-# the GitHub documentation names. Two evaluations a day stay inside the 12 a day authorized.
+# The workflow declares the same expression. Historical receipts retain their original UTC slots and interval.
 SCHEDULE_EVENT = 'schedule'
-SCHEDULE_CRONS = ('17 11 * * *', '17 23 * * *')
-# The slots are 12 hours apart, so the interval the schedule keeps is 720 minutes (a delay that drifts a slot shows as late).
-SCHEDULE_INTERVAL_MINUTES = 720
+SCHEDULE_CRONS = ('17 */2 * * *',)
+SCHEDULE_INTERVAL_MINUTES = DEFAULT_INTERVAL_MINUTES
+LEGACY_SCHEDULE_CRONS = ('17 11 * * *', '17 23 * * *')
+LEGACY_SCHEDULE_INTERVAL_MINUTES = 720
+# Safety deadline for existing governed decisions, including each stage of an admitted cycle.
+DECISION_MAX_AGE_MINUTES = 720
+# Bound the diagnostic search below the GitHub cap of 1,000 filtered runs. At 12 slots a day, 30 days gives 360
+# scheduled runs plus room for manual evaluations. This search does not establish absence of an intent or cycle.
+SCHEDULE_HISTORY_DAYS = 30
 # A start later than this after its slot is ``late_start``. GitHub says a scheduled run can be delayed under load; 30 minutes
-# is far over the minutes seen at an off-the-hour minute and far under the 12 hours to the next slot. It informs, it decides nothing.
+# is the observation tolerance. It informs, it decides nothing.
 LATE_START_SECONDS = 1800
 # What a scheduled evaluation is authorized to do (D58): at most these, whatever the arguments say. They are the defaults.
 SCHEDULE_AUTHORIZED = {'max_units': 12, 'max_cycle_runs_per_day': 12, 'max_requests': 400, 'window_hours': 24}
@@ -824,8 +827,7 @@ def scheduled_arguments(context, arguments, params):
               'max_requests': params['max_requests'], 'window_hours': params['window_seconds'] // 3600}
     if limits != SCHEDULE_AUTHORIZED:
         raise Refused('a scheduled evaluation runs inside the limits D58 authorizes, no more and no less')
-    # The other parameters (cut 3c-1c) keep their declared defaults too: a cycle in flight is deferred only up to
-    # ``max_in_flight_minutes``, which must stay under the 720 minutes between two evaluations.
+    # The other parameters (cut 3c-1c) keep their declared defaults, including the lifetime of a cycle in flight.
     defaults = {'max_baseline_age_days': DEFAULT_MAX_BASELINE_AGE_DAYS, 'max_in_flight_minutes': DEFAULT_MAX_IN_FLIGHT_MINUTES,
                 'deadline_seconds': DEFAULT_DEADLINE_SECONDS, 'max_active_units': retry.DEFAULT_LIMITS.max_active_units}
     if {name: params[name] for name in defaults} != defaults:
@@ -833,31 +835,36 @@ def scheduled_arguments(context, arguments, params):
                       'and the active units')
 
 
-def _daily(expression):
-    """Second of the day of a daily cron ``M H * * *``; Refused for any other form."""
-    found = re.fullmatch(r'([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) \* \* \*', expression or '')
+def _daily_slots(expression):
+    """Seconds of the UTC day for a fixed hour or an every-other-hour step."""
+    found = re.fullmatch(r'([0-5]?[0-9]) ([01]?[0-9]|2[0-3]|\*/2) \* \* \*', expression or '')
     if found is None:
-        raise Refused('only the daily form of cron is declared here')
-    return int(found.group(2)) * 3600 + int(found.group(1)) * 60
+        raise Refused('only a fixed hour or an every-other-hour cron is declared here')
+    minute, hour = found.groups()
+    hours = range(0, 24, 2) if hour == '*/2' else (int(hour),)
+    return tuple(hour * 3600 + int(minute) * 60 for hour in hours)
 
 
 def previous_slot(expression, at):
-    """The latest instant (epoch) of the daily cron ``expression`` that is not after ``at``."""
+    """The latest instant (epoch) of ``expression`` at or before ``at``."""
     # The clock of a real run is a float (``time.time()``): the day is whole seconds by integer arithmetic, the comparison with
     # ``at`` stays exact, and the slot is always an int.
-    day = int(at // DAY_SECONDS) * DAY_SECONDS + _daily(expression)
-    return day if day <= at else day - DAY_SECONDS
+    midnight = int(at // DAY_SECONDS) * DAY_SECONDS
+    offsets = _daily_slots(expression)
+    return max((midnight + offset for offset in offsets if midnight + offset <= at),
+               default=midnight - DAY_SECONDS + offsets[-1])
 
 
 def slots_between(after, until, inclusive=False):
     """How many slots of the declared crons fall after ``after`` and before ``until`` (at ``until`` too if inclusive)."""
     count = 0
     for expression in SCHEDULE_CRONS:
-        second = _daily(expression)
+        offsets = _daily_slots(expression)
         for day in range(int(after // DAY_SECONDS), int(until // DAY_SECONDS) + 1):   # ``range`` takes ints; a float clock is exact below
-            slot = day * DAY_SECONDS + second
-            if after < slot < until or (inclusive and slot == until):
-                count += 1
+            for offset in offsets:
+                slot = day * DAY_SECONDS + offset
+                if after < slot and (slot < until or (inclusive and slot == until)):
+                    count += 1
     return count
 
 
@@ -868,10 +875,10 @@ def slot_of(context, now):
     return previous_slot(context['cron'], now)
 
 
-def trigger_of(context, now):
+def trigger_of(context, now, *, crons=SCHEDULE_CRONS):
     """What started this evaluation. ``started_at`` is the clock of the evaluator (the GitHub context has no run start): a few
-    minutes after the run was created, so ``start_delay_seconds`` can be a little over; the run in the API has the exact start
-    and its ``event`` is the independent evidence that the trigger was the schedule."""
+    minutes after the run was created, so ``start_delay_seconds`` can be a little over. GitHub supplies the expression
+    and the run event, and the latest matching slot is inferred from the clock."""
     now = int(now)   # whole seconds: the delay is an int whatever the clock (a real clock is a float)
     slot = slot_of(context, now)
     delay = None if slot is None else now - slot
@@ -879,7 +886,26 @@ def trigger_of(context, now):
             'started_at': _stamp(now), 'started_at_source': 'evaluator clock',
             'scheduled_slot': None if slot is None else _stamp(slot), 'start_delay_seconds': delay,
             'late_start': None if delay is None else delay > LATE_START_SECONDS, 'late_start_limit_seconds': LATE_START_SECONDS,
-            'declared_crons': list(SCHEDULE_CRONS)}
+            'declared_crons': list(crons)}
+
+
+def trigger_interval_minutes(trigger, at, *, event=None):
+    """Verify a recorded trigger with the cadence that produced it."""
+    if not isinstance(trigger, dict):
+        raise ValueError('malformed decision trigger')
+    profiles = ((SCHEDULE_CRONS, SCHEDULE_INTERVAL_MINUTES), (LEGACY_SCHEDULE_CRONS, LEGACY_SCHEDULE_INTERVAL_MINUTES))
+    for crons, minutes in profiles:
+        if trigger.get('declared_crons') == list(crons):
+            break
+    else:
+        raise ValueError('unknown decision cadence')
+    observed_event, cron = trigger.get('event'), trigger.get('cron')
+    if (event is not None and observed_event != event) or not (
+            (observed_event == SCHEDULE_EVENT and cron in crons) or (observed_event == 'workflow_dispatch' and cron is None)):
+        raise ValueError('unknown decision trigger')
+    if trigger != trigger_of({'event': observed_event, 'cron': cron}, at, crons=crons):
+        raise ValueError('decision trigger differs from its evaluation')
+    return minutes
 
 
 def window_of(now, seconds):
@@ -1073,17 +1099,19 @@ def _selection_context(record, sha, run_id, attempt, now):
                        and (evaluation['sha'], evaluation['run_id'], evaluation['attempt']) == (sha, str(run_id), str(attempt)),
                        'decision identity differs from the expected SHA, run or attempt')
     at = adapter._epoch(evaluation['evaluated_at'])
-    _require_selection(at is not None and type(now) in (int, float) and 0 <= now - at < SCHEDULE_INTERVAL_MINUTES * 60,
+    _require_selection(at is not None and type(now) in (int, float), 'invalid evaluation time')
+    trigger = record['trigger']
+    interval = trigger_interval_minutes(trigger, at) * 60
+    _require_selection(0 <= now - at < DECISION_MAX_AGE_MINUTES * 60,
                        'decision is stale or dated in the future')
     seconds = SCHEDULE_AUTHORIZED['window_hours'] * 3600
     window = window_of(at, seconds)[0]
     _require_selection(evaluation['window'] == {'id': window, 'seconds': seconds} and window_of(now, seconds)[0] == window
                        and params['window_seconds'] == seconds, 'evaluation is outside its declared window')
-    trigger = record['trigger']
-    event, cron = trigger['event'], trigger['cron']
-    _require_selection((event == SCHEDULE_EVENT and cron in SCHEDULE_CRONS) or (event == 'workflow_dispatch' and cron is None),
-                       'unknown decision trigger')
-    _require_selection(trigger == trigger_of({'event': event, 'cron': cron}, at), 'decision trigger differs from its evaluation')
+    event = trigger['event']
+    if event == SCHEDULE_EVENT:
+        _require_selection(params['expected_interval_seconds'] == record['schedule']['expected_interval_seconds'] == interval,
+                           'decision interval differs from its declared cadence')
     gates = record['gates']
     _require_selection(all(gates[g]['state'] == 'OK' and gates[g]['code'] is None for g in ('develop', 'ci')) and gates['develop']['head'] == sha
                        and type(gates['ci']['run']) is int and gates['ci']['run'] > 0 and record['schedule']['state'] == 'OK'
@@ -1361,11 +1389,12 @@ class Evaluation:
     def schedule(self):
         """The last concluded evaluation and how late this one is (a record for 3c-2 to observe)."""
         interval = self.params['expected_interval_seconds']
+        since_stamp = _stamp(self.now - SCHEDULE_HISTORY_DAYS * DAY_SECONDS)
+        scope = {'expected_interval_seconds': interval, 'history_since': since_stamp}
         state, rows = adapter._listing(self.reader, f'/repos/{self.repository}/actions/workflows/{WORKFLOW_FILE}/runs',
-                                       {'branch': adapter.ADMITTED_REF}, 'workflow_runs')
+                                       {'branch': adapter.ADMITTED_REF, 'created': '>=' + since_stamp}, 'workflow_runs')
         if state != 'OK':
-            return {'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ', 'reason': rows,
-                    'expected_interval_seconds': interval}
+            return {'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ', 'reason': rows, **scope}
         done = []
         for row in rows:
             if row['id'] == int(self.context['run_id']) or row.get('status') != 'completed':
@@ -1373,11 +1402,11 @@ class Evaluation:
             ended = adapter._epoch(row.get('updated_at'))
             if ended is None or not isinstance(row.get('conclusion'), str):
                 return {'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ',
-                        'reason': 'a concluded evaluation has no readable end', 'expected_interval_seconds': interval}
+                        'reason': 'a concluded evaluation has no readable end', **scope}
             done.append((ended, row))
         if not done:
-            return {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'FIRST_EVALUATION',
-                    'expected_interval_seconds': interval, 'late': None, 'missed_slots': None}
+            return {'state': 'OK', 'code': None, 'last_evaluation': None, 'reason': 'NO_RECENT_EVALUATION',
+                    'late': None, 'missed_slots': None, **scope}
         ended, last = max(done, key=lambda item: item[1]['id'])
         since = max(0, int(self.now - ended))
         late_by = max(0, since - interval)
@@ -1386,7 +1415,7 @@ class Evaluation:
             if row['conclusion'] == 'success':
                 break
             failed += 1
-        return {'state': 'OK', 'code': None, 'expected_interval_seconds': interval, 'since_last_seconds': since,
+        return {'state': 'OK', 'code': None, **scope, 'since_last_seconds': since,
                 'late_by_seconds': late_by, 'late': late_by > 0, 'failed_since_last_success': failed,
                 'missed_slots': self.missed_slots(ended),
                 'last_evaluation': {'run_id': last['id'], 'conclusion': last['conclusion'], 'ended_at': _stamp(ended)}}

@@ -24,7 +24,7 @@ from distroless_factory.lifecycle.identity import OperationAction, OperationId, 
 from distroless_factory.lifecycle.model import Environment, Operation
 
 from approval_runs import _get
-from retention import RetentionLedger
+from retention import R3_PROFILE, RetentionLedger
 from runtime import Endpoint, confirmed_recovery, plan_recovery, recover, recovery_admission
 from storage import Journal, canonical, foundation_preflight
 
@@ -77,13 +77,13 @@ def writer_terminated(previous, window, operation, env, get=_get):
 
 
 def read_back(endpoint, operation, source, release, root, foundation, *, quarantined=frozenset()):
-    ledger = RetentionLedger(endpoint.transport)
-    snapshot = ledger.load()
+    ledger = RetentionLedger.for_endpoint(endpoint)
+    snapshot = ledger.load_for(foundation)
     op_id = operation.op_id
     require(str(op_id) in snapshot.recovered_ops and snapshot.recovering[str(op_id)] == str(source),
             'recovery completion absent from the destination journal')
     recovery_admission(snapshot, endpoint, release, source, root,
-                       verify_marks=foundation.get('retention_profile') == 'D59-v1', quarantined=quarantined)
+                       verify_marks=foundation.get('retention_profile') in ('D59-v1', R3_PROFILE), quarantined=quarantined)
     endpoint.gates(release, root, op_id)
     receipts = confirmed_recovery(endpoint, operation, release, snapshot.intents[str(op_id)])
     hashes = {str(receipt.unit): hashlib.sha256(encode_receipt(receipt)).hexdigest() for receipt in receipts}

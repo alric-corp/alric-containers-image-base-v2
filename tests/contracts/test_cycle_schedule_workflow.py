@@ -2,9 +2,8 @@
 
 It decides, for each unit, whether a cycle is needed, and writes one record. The contract is closed and offline:
 
-- the triggers are workflow_dispatch and the schedule of two daily slots, 17 11 and 17 23 UTC (08:17 and 20:17 in Sao
-  Paulo), the same two the evaluator declares; no other trigger, no workflow_call;
-- a scheduled run takes no input: its sha is its own, the mode is fixed `evaluate`, the whole catalog, 720 minutes; the
+- the triggers are workflow_dispatch and the schedule at minute 17 of each even UTC hour, as declared by the evaluator;
+- a scheduled run takes no input: its sha is its own, the mode is fixed `evaluate`, the whole catalog, 120 minutes; the
   guard accepts exactly the manual dispatch and the declared schedule, on develop, and refuses any other event;
 - the one value of the input `mode` is `evaluate`, with a default and a guard that refuse any other;
 - the top-level permissions are contents: read, and the evaluate job adds only actions: read;
@@ -32,13 +31,14 @@ from tests.contracts.test_promote_dev_workflow import PINS, load
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/cycle-schedule.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
-CRONS = ('17 11 * * *', '17 23 * * *')
+CRON = '17 */2 * * *'
+CRONS = (CRON,)
 NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
          'Install the pinned core package', 'Evaluate the schedule', 'Upload the decision record')
 ENV = {'DISPATCH_SHA': "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}",
        'DISPATCH_MODE': "${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}",
        'DISPATCH_UNITS': "${{ github.event_name == 'schedule' && '' || inputs.units }}",
-       'DISPATCH_INTERVAL': "${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}"}
+       'DISPATCH_INTERVAL': "${{ github.event_name == 'schedule' && '120' || inputs.expected_interval_minutes }}"}
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
                   'workflow_call', 'environment:', 'secrets.', 'vars.', 'toJSON', 'pull_request', 'push:',
@@ -62,7 +62,7 @@ def problems(text):
     if sorted(doc.get('on', {})) != ['schedule', 'workflow_dispatch']:
         out.append('the triggers are the manual dispatch and the schedule only')
     if doc.get('on', {}).get('schedule') != [{'cron': cron} for cron in CRONS]:
-        out.append('the schedule is the two declared daily slots')
+        out.append('the schedule is the twelve daily slots at even hours')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
     if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes', 'execute_selected'} \
             or any(inputs[name].get('type') != 'string' for name in inputs if name != 'execute_selected') \
@@ -71,7 +71,7 @@ def problems(text):
             or inputs.get('mode', {}).get('required') is not True or inputs.get('mode', {}).get('default') != 'evaluate' \
             or inputs.get('units', {}).get('required') is not False or inputs.get('units', {}).get('default') != '' \
             or inputs.get('expected_interval_minutes', {}).get('required') is not False \
-            or inputs.get('expected_interval_minutes', {}).get('default') != '1440':
+            or inputs.get('expected_interval_minutes', {}).get('default') != '120':
         out.append('inputs are sha, mode (evaluate by default), units (optional, empty) and expected_interval_minutes (optional)')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('top-level contents read only')
@@ -110,12 +110,12 @@ def problems(text):
     if evaluate.get('env') != {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'}:
         out.append('the evaluate step has the token and the cron that fired the run, nothing else')
     if job.get('env') != ENV:
-        out.append('a scheduled run takes no input: its sha, the fixed mode, no units and 720 minutes')
+        out.append('a scheduled run takes no input: its sha, the fixed mode, no units and 120 minutes')
     guard = next((step.get('run', '') for step in steps if step.get('name') == NAMES[0]), '')
     for line in ('[ "$DISPATCH_MODE" = evaluate ]', '[[ "$DISPATCH_INTERVAL" =~ ^[1-9][0-9]{0,4}$ ]]',
                  'case "$GITHUB_EVENT_NAME" in', 'workflow_dispatch) ;;',
-                 "[ \"$SCHEDULE_CRON\" = '17 11 * * *' ] || [ \"$SCHEDULE_CRON\" = '17 23 * * *' ]",
-                 "[ \"$DISPATCH_UNITS\" = '' ]", '[ "$DISPATCH_INTERVAL" = 720 ]',
+                 "[ \"$SCHEDULE_CRON\" = '17 */2 * * *' ]",
+                 "[ \"$DISPATCH_UNITS\" = '' ]", '[ "$DISPATCH_INTERVAL" = 120 ]',
                  '*) fail "manual dispatch or the declared schedule required" ;;', '[ "$GITHUB_REF" = refs/heads/develop ]',
                  '[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]', '[[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]',
                  '.github/workflows/cycle-schedule.yml@$GITHUB_REF'):
@@ -412,9 +412,9 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         script = _script()
         self.assertEqual(tuple(item['cron'] for item in load(TEXT)['on']['schedule']), script.SCHEDULE_CRONS)
         self.assertEqual(script.SCHEDULE_CRONS, CRONS)
-        self.assertEqual(script.SCHEDULE_INTERVAL_MINUTES, 720)
-        for line in ('#   17 11 * * *  =  11:17 UTC  =  08:17 in Sao Paulo', '#   17 23 * * *  =  23:17 UTC  =  20:17 in Sao Paulo'):
-            self.assertIn(line, TEXT)
+        self.assertEqual(script.SCHEDULE_INTERVAL_MINUTES, 120)
+        self.assertEqual(script.slots_between(0, 86400), 12)
+        self.assertEqual(script.previous_slot(CRON, 11 * 3600), 10 * 3600 + 17 * 60)
 
     def test_the_guard_accepts_exactly_the_dispatch_and_the_declared_schedule_on_develop(self):
         guard = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == NAMES[0])['run']
@@ -431,23 +431,23 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         refs = ('refs/heads/develop', 'refs/heads/main', 'refs/tags/v1', 'refs/pull/1/merge', '')
         events = ('schedule', 'workflow_dispatch', 'push', 'pull_request', 'pull_request_target', 'workflow_run',
                   'repository_dispatch', 'workflow_call', 'issue_comment', '')
-        inputs = (('17 11 * * *', '720', ''), ('17 23 * * *', '720', ''), ('', '1440', ''), ('', '1440', 'go1-26'),
-                  ('0 6 * * *', '720', ''), ('17 11 * * *', '1440', ''), ('17 11 * * *', '720', 'go1-26'))
+        inputs = ((CRON, '120', ''), (CRON, '720', ''), (CRON, '120', 'go1-26'),
+                  ('', '120', ''), ('', '1440', 'go1-26'), ('17 11 * * *', '120', ''),
+                  ('17 23 * * *', '720', ''), ('17 */3 * * *', '120', ''))
         accepted = 0
         for event in events:
             for ref in refs:
                 for cron, interval, units in inputs:
                     expected = ref == 'refs/heads/develop' and (
-                        (event == 'schedule' and cron in CRONS and interval == '720' and units == '')
+                        (event == 'schedule' and cron == CRON and interval == '120' and units == '')
                         or event == 'workflow_dispatch')
                     got = status(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, SCHEDULE_CRON=cron, DISPATCH_INTERVAL=interval,
                                  DISPATCH_UNITS=units)
                     self.assertEqual(got, 0 if expected else 2, (event, ref, cron, interval, units))
                     accepted += got == 0
-        self.assertEqual(accepted, 2 + 7)   # the schedule with each declared slot; the dispatch with each of the seven inputs
-        schedule = dict(GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON='17 11 * * *', DISPATCH_INTERVAL='720')
+        self.assertEqual(accepted, 1 + len(inputs))
+        schedule = dict(GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=CRON, DISPATCH_INTERVAL='120')
         self.assertEqual(status(**schedule), 0)
-        self.assertEqual(status(**dict(schedule, SCHEDULE_CRON='17 23 * * *')), 0)
         self.assertEqual(status(GITHUB_EVENT_NAME='workflow_dispatch'), 0)
         # a schedule never takes another mode, another sha, another repository, workflow file or run id
         for change in (dict(DISPATCH_MODE='run'), dict(DISPATCH_MODE=''), dict(DISPATCH_SHA='e' * 40), dict(DISPATCH_SHA='short'),
@@ -475,33 +475,33 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
 
     def test_every_mutant_is_reported(self):
         cases = {
-            'a third slot': self.broken("    - cron: '17 23 * * *'\n", "    - cron: '17 23 * * *'\n    - cron: '0 6 * * *'\n"),
-            'an hourly slot': self.broken("'17 11 * * *'\n    - cron", "'17 * * * *'\n    - cron"),
-            'the slot moved': self.broken("    - cron: '17 11 * * *'\n", "    - cron: '17 12 * * *'\n"),
-            'slot removed': self.broken("    - cron: '17 23 * * *'\n", ''),
-            'schedule removed': self.broken("  schedule:\n    - cron: '17 11 * * *'\n    - cron: '17 23 * * *'\n", ''),
+            'an additional expression': self.broken(f"    - cron: '{CRON}'\n", f"    - cron: '{CRON}'\n    - cron: '0 6 * * *'\n"),
+            'an hourly slot': self.broken(f"    - cron: '{CRON}'\n", "    - cron: '17 * * * *'\n"),
+            'the slot moved': self.broken(f"    - cron: '{CRON}'\n", "    - cron: '18 */2 * * *'\n"),
+            'slot removed': self.broken(f"    - cron: '{CRON}'\n", ''),
+            'schedule removed': self.broken(f"  schedule:\n    - cron: '{CRON}'\n", ''),
             'dispatch removed': self.broken('  workflow_dispatch:\n    inputs:', '  push:\n    inputs:'),
             'mode read on the schedule': self.broken("      DISPATCH_MODE: ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}",
                                                      '      DISPATCH_MODE: ${{ inputs.mode }}'),
             'sha from the input on the schedule': self.broken("      DISPATCH_SHA: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}",
                                                               '      DISPATCH_SHA: ${{ inputs.sha }}'),
-            'interval from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}",
+            'interval from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '120' || inputs.expected_interval_minutes }}",
                                                                    '${{ inputs.expected_interval_minutes }}'),
-            'interval 1440 on the schedule': self.broken("&& '720' ||", "&& '1440' ||"),
+            'interval 1440 on the schedule': self.broken("&& '120' ||", "&& '1440' ||"),
             'units from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '' || inputs.units }}", '${{ inputs.units }}'),
             'checkout of the input only': self.broken("ref: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}", 'ref: ${{ inputs.sha }}'),
-            'any cron accepted': self.broken("""              [ "$SCHEDULE_CRON" = '17 11 * * *' ] || [ "$SCHEDULE_CRON" = '17 23 * * *' ] || fail "unexpected schedule expression"\n""", ''),
+            'any cron accepted': self.broken("""              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || fail "unexpected schedule expression"\n""", ''),
             'units not guarded on the schedule': self.broken("""              [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"\n""", ''),
-            'interval not guarded on the schedule': self.broken("""              [ "$DISPATCH_INTERVAL" = 720 ] || fail "a scheduled run keeps the 720 minute interval" ;;""", '              true ;;'),
+            'interval not guarded on the schedule': self.broken("""              [ "$DISPATCH_INTERVAL" = 120 ] || fail "a scheduled run keeps the 120 minute interval" ;;""", '              true ;;'),
             'any event accepted': self.broken('*) fail "manual dispatch or the declared schedule required" ;;', '*) ;;'),
             'push accepted': self.broken('            workflow_dispatch) ;;\n', '            workflow_dispatch|push) ;;\n'),
             'develop ref guard removed': self.broken('          [ "$GITHUB_REF" = refs/heads/develop ] || fail "develop ref required"\n', ''),
             'cron not given to the evaluator': self.broken('          GITHUB_TOKEN: ${{ github.token }}\n          SCHEDULE_CRON: ${{ github.event.schedule }}\n',
                                                            '          GITHUB_TOKEN: ${{ github.token }}\n'),
             'a secret': self.broken('      DISPATCH_UNITS:', '      X: ${{ secrets.TOKEN }}\n      DISPATCH_UNITS:'),
-            'workflow_run added': self.broken('on:\n  # Two daily', 'on:\n  workflow_run:\n  # Two daily'),
-            'workflow_call added': self.broken('on:\n  # Two daily', 'on:\n  workflow_call:\n  # Two daily'),
-            'push added': self.broken('on:\n  # Two daily', 'on:\n  push:\n  # Two daily'),
+            'workflow_run added': self.broken('on:\n  # Twelve daily', 'on:\n  workflow_run:\n  # Twelve daily'),
+            'workflow_call added': self.broken('on:\n  # Twelve daily', 'on:\n  workflow_call:\n  # Twelve daily'),
+            'push added': self.broken('on:\n  # Twelve daily', 'on:\n  push:\n  # Twelve daily'),
             'actions write': self.broken('      actions: read\n', '      actions: write\n'),
             'id-token at the job': self.broken('      actions: read\n', '      actions: read\n      id-token: write\n'),
             'write-all': self.broken('    permissions:\n      actions: read\n      contents: read', '    permissions: write-all'),
