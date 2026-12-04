@@ -34,7 +34,8 @@ REPO = 'alric-corp/alric-containers-image-base-v2'
 PLAN_READS = {
     'sts': {'AssumeRoleWithWebIdentity', 'GetCallerIdentity'},
     's3': {'HeadBucket', 'GetBucketVersioning', 'GetBucketLifecycleConfiguration', 'GetObjectLockConfiguration',
-           'GetBucketPolicy', 'GetBucketEncryption', 'GetObject', 'ListObjectVersions'},
+           'GetBucketPolicy', 'GetBucketEncryption', 'GetObject', 'ListObjectVersions',
+           'HeadObject'},  # the R3 diary, once matured, reads each version's head (#318)
     'ecr': {'DescribeRepositories', 'GetLifecyclePolicy', 'DescribeImages', 'BatchGetImage',
             'ListImageReferrers', 'GetDownloadUrlForLayer'},
 }
@@ -103,12 +104,12 @@ def check_release_policy(release, policies):
 def plan_read_back(reader, operation, source, release, root, foundation, policies):
     cfg = reader.config
     journal = Journal(reader.s3, reader.transport, bucket=cfg.records.bucket, account=cfg.account)
-    ledger = RetentionLedger(reader.transport)
+    ledger = RetentionLedger.for_endpoint(reader)     # the S3 client too: a matured R3 diary reads each version's head
     before = journal._lock()
     require(before[0] is None or before[0]['state'] == 'idle', 'HOM destination lock is held')
-    snapshot = ledger.load()
+    snapshot = ledger.load_for(foundation)
     plan = plan_recovery(reader, snapshot, operation, release, source, root, foundation, policies)
-    require(ledger.load().sequence == snapshot.sequence and journal._lock() == before,
+    require(ledger.load_for(foundation).sequence == snapshot.sequence and journal._lock() == before,
             'HOM recovery ledger or lock changed during planning')
     return {'result': 'VALID', 'operation': str(operation.op_id), 'plan': plan,
             'plan_sha256': hashlib.sha256(canonical(plan)).hexdigest()}

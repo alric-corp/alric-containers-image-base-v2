@@ -150,6 +150,24 @@ class PlanRecoveryTests(unittest.TestCase):
                               self.root / label, foundation if foundation is not None else self.foundation,
                               policies if policies is not None else self.policies)
 
+    def test_the_plan_loads_the_diary_with_the_s3_client_and_the_foundation(self):
+        # #318: the diary of the R3 profile needs the S3 client of the endpoint (head_object) and the foundation's profile
+        built, loads = [], []
+        init, load_for = RetentionLedger.__init__, RetentionLedger.load_for
+
+        def spy_init(ledger, transport, **kwargs):
+            built.append(kwargs.get('s3'))
+            init(ledger, transport, **kwargs)
+
+        def spy_load_for(ledger, foundation):
+            loads.append(foundation)
+            return load_for(ledger, foundation)
+        with patch.object(RetentionLedger, '__init__', spy_init), patch.object(RetentionLedger, 'load_for', spy_load_for):
+            self.plan(self.previous)
+        self.assertTrue(built)
+        self.assertNotIn(None, built)
+        self.assertEqual(loads, [self.foundation, self.foundation])
+
     def test_plan_uses_real_retained_receipts_and_never_writes(self):
         before = deepcopy(self.reader.transport.bucket.versions)
         manifests = deepcopy(self.reader.ecr.manifests)
@@ -248,6 +266,27 @@ class PlanRecoveryTests(unittest.TestCase):
             model.name = operation
             with self.subTest(operation=operation), self.assertRaises(WriteRefused):
                 guard.check(model)
+
+
+class PlanReadsTests(unittest.TestCase):
+    def test_a_matured_r3_diary_loads_with_the_plan_reads_only(self):
+        # #318: once the R3 diary holds records_mature, loading it reads each version's head (HeadObject). The plan loads
+        # it through the endpoint ledger, so every S3 call of that load has to be one the plan guard admits.
+        from datetime import timedelta
+        from build_tests import test_hom_retirement_maturity as maturity
+        from retention import R3_PROFILE
+        scenario = maturity.RetirementMaturityTests('test_90_days_from_retirement_exact_versions_only_and_retry_after_expiry')
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+        scenario.bucket.now += timedelta(days=90)
+        scenario.reconcile()
+        scenario.reader.s3.reset_mock()
+        snapshot = scenario.reader.load_for({'retention_profile': R3_PROFILE})
+        self.assertTrue(snapshot.matured)
+        operations = {''.join(part.title() for part in call[0].split('_')) for call in scenario.reader.s3.method_calls}
+        self.assertIn('HeadObject', operations)
+        self.assertLessEqual(operations, PLAN_READS['s3'])
+        self.assertNotIn('GetObjectTagging', PLAN_READS['s3'])     # the executor's reconciliation, never the plan's
 
 
 class RecoveryWorkflowTests(unittest.TestCase):
