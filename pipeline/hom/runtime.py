@@ -247,7 +247,7 @@ def observe_stable(reader, names):
 
 
 def recovery_admission(snapshot, reader, release, original_op, root, *, verify_marks=True):
-    """KI-28 whole-release target check for the existing, separately authorized executor."""
+    """Verify the original promotion and all retained bytes for the whole release."""
     target = snapshot.target(str(original_op))
     require(target.release == release_identity(release.ref) and target.indexes ==
             {image.artifact: image.digest for image in release.images}, 'HOM recovery release binding differs')
@@ -261,10 +261,12 @@ def recovery_admission(snapshot, reader, release, original_op, root, *, verify_m
     require(records.objects(snapshot.completed[target.op]) == snapshot.completed[target.op],
             'HOM recovery historical evidence differs')
     from distroless_factory.lifecycle.rules import recovery_target
+    receipts = []
     for unit in release.units:
         receipt = reader.view.receipts.read(HOM, unit, original_op)
         require(receipt is not None and recovery_target(release, unit, HOM, (receipt,), op_id=original_op),
                 'HOM recovery promotion receipt differs')
+        receipts.append(receipt)
     observed = reader.collect(release, root)
     require({artifact: list(graph.manifests()) for artifact, graph in observed.items()} == target.manifests,
             'HOM recovery OCI closure differs')
@@ -273,7 +275,69 @@ def recovery_admission(snapshot, reader, release, original_op, root, *, verify_m
             repo = reader.config.registry.repository_prefix + artifact
             for member in members:
                 assert_kept(reader.ecr, reader.config.account, repo, member)
-    return target
+    return target, receipts
+
+
+def recovery_destination(snapshot, reader, release):
+    """Bind a consistent stable that is distinct from the requested historical release."""
+    observations = reader.view.observe(release, HOM)
+    images = {image.artifact: image.digest for image in release.images}
+    require(tuple(item.unit for item in observations) == release.units, 'HOM recovery requires the whole destination')
+    bound = {}
+    for item in observations:
+        for state, stable in zip(item.states, item.stable, strict=True):
+            require(state.artifact == stable.artifact and state.artifact not in bound
+                    and state.current is not None and state.current != release.ref
+                    and not state.held and state.digest == stable.digest,
+                    'HOM recovery requires a distinct, reconciled stable')
+            bound[state.artifact] = state
+        require(len({state.current for state in item.states}) == 1, 'HOM stable is split across releases')
+    require(set(bound) == set(images) and any(bound[name].digest != value for name, value in images.items()),
+            'HOM recovery requires a complete historical target with an observable change')
+    snapshot.checked_stable({name: (release_identity(state.current), state.digest) for name, state in bound.items()})
+    return bound
+
+
+def plan_recovery(reader, snapshot, operation, release, original_op, root, foundation, policies):
+    """Observe KI-28 admission without acquiring a write lock or changing remote state."""
+    require(operation.environment is HOM and operation.action is OperationAction.RECOVER
+            and operation.release == release.ref and operation.units == release.units and len(release.units) == 1
+            and operation.reason.strip() and original_op.action is OperationAction.PROMOTE,
+            'HOM recovery plan requires a reason and a whole V2 release with a promotion source')
+    op = str(operation.op_id)
+    require(not snapshot.pending() and op not in snapshot.recovering and op not in snapshot.failed_recoveries,
+            'HOM recovery plan requires a fresh operation and no unresolved recovery')
+    for unit in release.units:
+        require(reader.view.receipts.read(HOM, unit, operation.op_id) is None,
+                'HOM recovery operation already has a receipt')
+        require(not any(receipt.status is TerminalStatus.FAILED
+                        and receipt.op_id.action is not OperationAction.RECOVER and receipt.release == release.ref
+                        for receipt in reader.view.receipts.history(HOM, unit)), 'HOM target has a FAILED veto')
+    baseline = recovery_destination(snapshot, reader, release)
+    target, receipts = recovery_admission(snapshot, reader, release, original_op, root,
+                                          verify_marks=foundation.get('retention_profile') is not None)
+    require(policies.quarantined().isdisjoint(digest for manifests in target.manifests.values() for digest in manifests),
+            'HOM recovery closure contains a quarantined digest')
+    original = reader.records.original(release.ref)
+    require(original is not None and decode_release(original.body).release == release,
+            'HOM recovery requires the original release')
+    reader.gates(release, root, operation.op_id)
+    require(recovery_destination(snapshot, reader, release) == baseline, 'HOM destination changed during planning')
+    # The later execution window is separate authority and may be pinned after this read.
+    foundation_scope = {key: value for key, value in foundation.items() if key != 'recovery_execution'}
+    return {
+        'schema_version': 1, 'environment': HOM.value, 'release': str(release.ref.release_id),
+        'source_op': str(original_op), 'source_sha': release.source_sha, 'release_sha256': original.sha256,
+        'reason_sha256': digest(operation.reason.encode()), 'foundation_scope_sha256': digest(canonical(foundation_scope)),
+        'policy_sha256': digest(canonical(policies.provenance)),
+        'historical': {'copy_plan_sha256': target.plan_sha, 'digests': target.indexes, 'manifests': target.manifests,
+                       'evidence_sha256': digest(canonical(snapshot.completed[target.op])),
+                       'receipts': [json.loads(encode_receipt(receipt)) for receipt in receipts]},
+        'stable_before': {name: {'release': str(state.current.release_id), 'digest': state.digest,
+                                 'state_sha256': digest(encode_state(state))} for name, state in baseline.items()},
+        'gates': [{'gate': gate, 'artifact': image.artifact, 'digest': image.digest, 'status': 'PASSED'}
+                  for image in release.images for gate in ('TRUST', 'SCAN')],
+    }
 
 
 def verify_protected(snapshot, reader, independent):
@@ -347,7 +411,7 @@ def confirmed_recovery(reader, operation, release, intent):
 
 
 def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
-            execution, terminated=None):
+            execution, terminated=None, check_plan=None):
     """KI-28 boundary for a future authorized dispatcher; no hosted entrypoint."""
     require(operation.environment is HOM and operation.action is OperationAction.RECOVER
             and operation.release == release.ref and operation.units == release.units,
@@ -377,6 +441,9 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
         require(op not in snapshot.aborted_ops,
                 'HOM recovery operation is already terminal')
         profiles_active = foundation.get('retention_profile') == 'D59-v1'
+        reviewed = None
+        if check_plan is not None and not pending and op not in snapshot.recovered_ops:
+            reviewed = check_plan(snapshot, root)
         record_failed(snapshot, write_ledger, read_ledger, reader.view, release.units)
         observations = reader.view.observe(release, HOM)
         if pending or op in snapshot.recovered_ops:
@@ -395,8 +462,14 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             snapshot.checked_stable(observe_stable(reader, artifacts))
             require(all(not obs.held for obs in observations), 'HOM recovery requires a reconciled destination')
             baseline = {state.artifact: state for obs in observations for state in obs.states}
-        recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active)
-        reader.gates(release, root, operation.op_id)
+        if reviewed is None:
+            recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active)
+            reader.gates(release, root, operation.op_id)
+        else:
+            snapshot.target(str(original_op))
+            require({name: digest(encode_state(state)) for name, state in baseline.items()} ==
+                    {name: item['state_sha256'] for name, item in reviewed['stable_before'].items()},
+                    'HOM destination differs from the reviewed recovery plan')
         check_window()
         if op in snapshot.recovered_ops:
             snapshot.checked_stable(observe_stable(reader, artifacts))

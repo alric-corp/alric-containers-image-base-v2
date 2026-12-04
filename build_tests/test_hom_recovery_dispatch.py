@@ -1,16 +1,23 @@
-"""Contract of the separately authorized recovery writer and its fresh destination reader."""
+"""Contract of the recovery planner, authorized writer and independent reader."""
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+import hashlib
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline/hom'))
-from recovery_dispatch import WORKFLOW, check_release_policy, check_window, read_back, writer_terminated
+from recovery_dispatch import (
+    PLAN_READS, WORKFLOW, check_release_policy, check_window, plan_read_back, read_back, writer_terminated,
+)
+from health_collect_guard import Guard, WriteRefused
+from retention import RetentionLedger
+from storage import Journal, canonical
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.identity import OperationId
 from distroless_factory.lifecycle.model import Environment, Operation
@@ -99,3 +106,151 @@ class ReadBackTests(unittest.TestCase):
             endpoint.view.states.write(replace(state, watermark=None))
             with self.assertRaisesRegex(PromotionHold, 'state differs'):
                 read_back(endpoint, op, source, target, root / 'lost-watermark', {})
+
+
+class PlanRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from build_tests import test_promote_hom as fixtures
+
+        self.scenario = fixtures.ComposedPromotionTests()
+        self.addCleanup(self.scenario.doCleanups)
+        self.scenario.setUp()
+        self.retired, self.previous, _, self.stable = self.scenario.promote_series()
+        self.reader = self.scenario.endpoints[1]
+        self.policies = self.scenario.opts['policies']
+        self.foundation = self.scenario.opts['foundation']
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.ledger = RetentionLedger(self.reader.transport)
+        self.journal = Journal(self.reader.s3, self.reader.transport, bucket=self.reader.config.records.bucket,
+                               account=self.reader.config.account)
+
+    def operation(self, target, run=700, reason='restore approved release'):
+        identity = OperationId.parse(f'op-recover-r{run}-a1')
+        return Operation(identity, Environment.HOM, target.ref, target.units, reason)
+
+    def plan(self, pair, label='first', *, run=700, reason='restore approved release', foundation=None, policies=None):
+        release, source = pair
+        return plan_read_back(self.reader, self.operation(release, run, reason), source, release,
+                              self.root / label, foundation if foundation is not None else self.foundation,
+                              policies if policies is not None else self.policies)
+
+    def test_plan_uses_real_retained_receipts_and_never_writes(self):
+        before = deepcopy(self.reader.transport.bucket.versions)
+        manifests = deepcopy(self.reader.ecr.manifests)
+        with patch.object(self.reader.s3, 'put_object', wraps=self.reader.s3.put_object) as write_lock:
+            report = self.plan(self.previous)
+            write_lock.assert_not_called()
+        self.assertEqual(self.reader.transport.bucket.versions, before)
+        self.assertEqual(self.reader.ecr.manifests, manifests)
+        self.assertEqual(report['result'], 'VALID')
+        plan = report['plan']
+        target, source = self.previous
+        self.assertEqual(plan['historical']['digests'], {image.artifact: image.digest for image in target.images})
+        self.assertEqual(plan['source_op'], str(source))
+        self.assertEqual(len(plan['historical']['receipts']), len(target.units))
+        self.assertEqual(plan['release_sha256'], self.reader.records.original(target.ref).sha256)
+        self.assertEqual({item['release'] for item in plan['stable_before'].values()},
+                         {str(self.stable[0].ref.release_id)})
+        self.assertEqual({(item['artifact'], item['gate'], item['status']) for item in plan['gates']},
+                         {(image.artifact, gate, 'PASSED') for image in target.images for gate in ('TRUST', 'SCAN')})
+        self.assertEqual(report['plan_sha256'], hashlib.sha256(canonical(plan)).hexdigest())
+
+    def test_new_operation_and_separate_window_preserve_the_binding_but_new_reason_does_not(self):
+        proof = self.plan(self.previous)
+        execution = {**self.foundation, 'recovery_execution': {'window': 'later', 'plan_sha256': proof['plan_sha256']}}
+        repeated = self.plan(self.previous, 'later', run=710, foundation=execution)
+        self.assertNotEqual(proof['operation'], repeated['operation'])
+        self.assertEqual(proof['plan_sha256'], repeated['plan_sha256'])
+        self.assertNotEqual(proof['plan_sha256'], self.plan(self.previous, 'reason', reason='changed')['plan_sha256'])
+
+    def test_refuses_current_retired_quarantined_or_unverified_target(self):
+        with self.assertRaisesRegex(PromotionHold, 'distinct'):
+            self.plan(self.stable)
+        with self.assertRaisesRegex(PromotionHold, 'retention window'):
+            self.plan(self.retired)
+        target = self.ledger.load().target(str(self.previous[1]))
+        non_index = next(value for member, manifests in target.manifests.items()
+                         for value in manifests if value != target.indexes[member])
+        policies = Mock(provenance=self.policies.provenance)
+        policies.quarantined.return_value = frozenset({non_index})
+        with self.assertRaisesRegex(PromotionHold, 'closure contains a quarantined digest'):
+            self.plan(self.previous, 'quarantine', policies=policies)
+        self.reader.gates.side_effect = PromotionHold('TRUST/SCAN inconclusive')
+        with self.assertRaisesRegex(PromotionHold, 'TRUST/SCAN'):
+            self.plan(self.previous, 'gate')
+        self.assertFalse(self.ledger.load().pending())
+
+    def test_in_flight_writer_or_lock_change_prevents_a_valid_plan(self):
+        with self.journal.exclusive(), self.assertRaisesRegex(PromotionHold, 'lock is held'):
+            self.plan(self.previous)
+
+        def competing_writer(*_):
+            with self.journal.exclusive():
+                pass
+
+        self.reader.gates.side_effect = competing_writer
+        with self.assertRaisesRegex(PromotionHold, 'ledger or lock changed'):
+            self.plan(self.previous, 'concurrent')
+        self.assertEqual(self.journal._lock()[0]['state'], 'idle')
+
+    def test_revalidation_happens_under_lock_before_any_recovery_intent(self):
+        runtime = self.scenario.runtime
+        target, source = self.previous
+        op = self.operation(target, run=710)
+        proof = self.plan(self.previous)
+        before = deepcopy(self.reader.transport.bucket.versions)
+
+        def compare(expected):
+            def check(snapshot, layout):
+                self.assertEqual(self.journal._lock()[0]['recovery'], str(op.op_id))
+                plan = runtime.plan_recovery(self.reader, snapshot, op, target, source, layout,
+                                             self.foundation, self.policies)
+                runtime.require(hashlib.sha256(canonical(plan)).hexdigest() == expected, 'reviewed plan changed')
+                return plan
+            return check
+
+        options = dict(writer=self.reader, reader=self.reader, operation=op, release=target, original_op=source,
+                       clock=self.scenario.opts['clock'], foundation=self.foundation,
+                       authorize=lambda *_: True, execution='r710-a1')
+        with self.assertRaisesRegex(PromotionHold, 'reviewed plan changed'):
+            runtime.recover(**options, root=self.root / 'refused', check_plan=compare('0' * 64))
+        state = self.reader.view.states.read(Environment.HOM, target.images[0].artifact)
+        self.reader.view.states.write(replace(state, watermark=None))
+        with self.assertRaisesRegex(PromotionHold, 'reviewed plan changed'):
+            runtime.recover(**options, root=self.root / 'changed-state', check_plan=compare(proof['plan_sha256']))
+        self.assertEqual(self.reader.transport.bucket.versions, before)
+        self.reader.view.states.write(state)
+        runtime.recover(**options, root=self.root / 'executed', check_plan=compare(proof['plan_sha256']))
+        result = read_back(self.reader, op, source, target, self.root / 'confirmed', self.foundation)
+        self.assertEqual(result['result'], 'RECOVERED')
+
+    def test_plan_sdk_guard_refuses_s3_and_ecr_writes(self):
+        guard = Guard(PLAN_READS)
+        for service, operation in (('s3', 'PutObject'), ('s3', 'DeleteObject'), ('ecr', 'PutImage')):
+            model = Mock()
+            model.service_model.service_name = service
+            model.name = operation
+            with self.subTest(operation=operation), self.assertRaises(WriteRefused):
+                guard.check(model)
+
+
+class RecoveryWorkflowTests(unittest.TestCase):
+    def test_plan_and_writer_paths_are_mutually_exclusive_and_keep_the_independent_reader(self):
+        from tests.contracts.test_promote_dev_workflow import load
+
+        raw = (ROOT / WORKFLOW).read_text()
+        document = load(raw)
+        self.assertEqual(raw, (ROOT / 'pipeline/hom/recover-hom.yml').read_text())
+        self.assertEqual(document['on']['workflow_dispatch']['inputs']['plan_only']['default'], False)
+        recover_job = document['jobs']['recover']
+        plan, = [step for step in recover_job['steps'] if step.get('id') == 'plan']
+        writer, = [step for step in recover_job['steps'] if step.get('id') == 'recover']
+        receipt, = [step for step in recover_job['steps']
+                    if step.get('with', {}).get('name', '').startswith('factory-v2-hom-recovery-plan-r')]
+        self.assertEqual((plan['if'], plan['run']), ('${{ inputs.plan_only }}', 'python3 -I pipeline/hom/hosted.py plan-recovery'))
+        self.assertEqual(writer['if'], '${{ !inputs.plan_only }}')
+        self.assertIn('${{ !cancelled() && steps.plan.outcome', receipt['if'])
+        self.assertIn('&& !inputs.plan_only', document['jobs']['read-back']['if'])
+        self.assertEqual(document['jobs']['read-back']['needs'], 'recover')
