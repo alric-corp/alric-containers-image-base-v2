@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 | --- | --- |
-| Estado | Texto verificável, 01/12/2026. **Não foi executado contra o registry nesta entrega.** A prova numa execução DEV real é a fatia do Codex B. |
+| Estado | Texto verificável, 01/12/2026. **Não foi executado contra o registry nesta entrega.** A prova numa execução DEV real é a fatia do Codex B. O [ensaio sobre a release r47062944127-a1](ensaio-jornada-consumidor-r47062944127.md) (04/12/2026, offline) mapeia cada passo e recusa para a evidência existente e para as lacunas. |
 | Fonte das regras | CL-14 §2 (verificação por digest), §3.3 (quarentena) e §8.2 e §8.3 (identidade e attestations, DEC-35); `sign-dev.yml` (assinatura e read-back); `src/distroless_factory/adapters/trust_policy.py` (o `TrustCheck`); `pipeline/scripts/build_provenance.py` (a provenance) |
 | Teste que prende o texto ao código | `build_tests/test_jornada_consumidor.py`. Ele falha se a identidade, o emissor, os tipos, a versão ou o SHA-256 do cosign deixarem de ser os do repositório |
 | O que não afirma | Nenhum critério da #55 está atendido por este texto (§7). |
@@ -157,7 +157,7 @@ Com as cinco verificações em 0, consuma a imagem pelo mesmo digest. O [roteiro
 - o build do consumidor a partir de `RUNTIME_IMAGE="$REPO@$INDEX_DIGEST"`;
 - a execução com `--network none --read-only --cap-drop ALL`.
 
-A evidência de consumo daquele roteiro é só arm64. **A amd64 não foi executada.**
+A evidência de consumo daquele roteiro é só arm64. **A amd64 não foi executada nele.** Para a release `r47062944127-a1`, o smoke de pipeline (D8) rodou em amd64 e arm64 nativos, mas não verifica assinatura nem executa os passos do §3 (ver o [ensaio](ensaio-jornada-consumidor-r47062944127.md)).
 
 ## 6. Escopo da identidade
 
@@ -170,7 +170,7 @@ A evidência de consumo daquele roteiro é só arm64. **A amd64 não foi executa
 | Critério da #55 | Situação em 01/12/2026 |
 | --- | --- |
 | 1. Pré-condições, referência e passos de verificação conforme o contrato aceito | **O texto está aqui.** O "contrato aceito" depende do fechamento de aceite da #25 (CL-14) e da #35 (KI-20), que o pacote do Owner leva (#36). |
-| 2. Exemplos no SHA registrado, com comportamento esperado e recusa | **Não executados nesta entrega.** A prova numa execução DEV real é do Codex B. |
+| 2. Exemplos no SHA registrado, com comportamento esperado e recusa | **Não executados nesta entrega.** A prova numa execução DEV real é do Codex B. O [ensaio](ensaio-jornada-consumidor-r47062944127.md) registra o que já tem evidência hospedada indireta (read-back do assinador, smoke D8) e o que está só em teste ou não demonstrado. |
 | 3. Republicação no destino aprovado; o runbook de entrada aponta para a jornada | **O destino é decisão do Owner.** O plano de entrada ([KI-38](plano-entrada-operacao-ki-38.md) §7, A-2 e A-4) já aponta para este texto. |
 
 **Também pendentes:**
