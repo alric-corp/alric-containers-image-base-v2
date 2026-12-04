@@ -46,6 +46,7 @@ import json
 import pathlib
 import re
 import sys
+import tomllib
 
 from distroless_factory.adapters.health_classification import Invocation, Read, ReadClass
 from distroless_factory.adapters.health_collection import CatalogSources, CliSources
@@ -57,6 +58,9 @@ READINGS = ('plan', 'inspect', 'catalog')
 READING_RECORD = 'health-collection-reading'
 REGISTRY_READBACK = 'registry-readback'
 REGISTRY_WINDOW = 'dev-v2-hold-r46795777125'
+CONTINUITY_WINDOW = 'dev-v2-hold-r47116874152'
+CONTINUITY_REPOSITORY = 'alric-corp/alric-containers-image-base-v2'
+CONTINUITY_RELEASE = 'r47117016491-a1'
 _WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
 
 
@@ -147,11 +151,30 @@ def report_read(body):
     return Read.indeterminate()
 
 
+def _public_plan_bytes(body, config):
+    """Use the upload's redactions before hashing the plan for this incident."""
+    with open(config, 'rb') as stream:
+        dev = tomllib.load(stream)['environments'][ENVIRONMENT]
+    role_arn, bucket, account = dev['role_arn'], dev['records']['bucket'], dev['account']
+    role = role_arn.rpartition('/')[2]
+    literals = ((role_arn, '<ARN>'), (bucket, '<BUCKET>'), (role, '<ROLE>'), (account, '<ACCOUNT>'))
+    if not all(literal for literal, _ in literals):
+        raise ValueError('the configuration does not identify the redactions')
+    text = body.decode('utf-8')
+    for literal, replacement in literals:
+        text = text.replace(literal, replacement)
+    text = re.sub(r'arn:aws[a-z-]*:[^"\s]*', '<ARN>', text)
+    text = re.sub(r'\bARO[A-Z0-9]{12,}', '<ROLE-ID>', text)
+    return text.encode('utf-8')
+
+
 def cli_plan(main, *, config, op_id, window, step, record):
     """``run_plan``: ``plan`` of the CLI in-process, as the Invocation the job ran."""
     def run_plan():
         argv = ['plan', '--config', config, '--env', ENVIRONMENT, '--op-id', str(op_id), '--window', window]
         code, body, err = run_cli(main, argv)
+        if body and window == CONTINUITY_WINDOW:
+            body = _public_plan_bytes(body, config)
         record['plan'] = (code, body, err)
         return Invocation(step, op_id, code, report_read(body))
     return run_plan
@@ -261,6 +284,31 @@ def catalog_entry(values):
             'stable': {name: _stable(value) for name, value in sorted(values['stable'].items())},
             'histories': {str(unit): _history(value) for unit, value in sorted(values['histories'].items(), key=str)},
             'approval': _approval(values['approval']), 'policy': _policy(values['policy'])}
+
+
+def _release_ref(ref):
+    producer = ref.producer
+    return {'release_id': str(ref.release_id),
+            'producer': {'repository': producer.repository, 'repository_id': producer.repository_id,
+                         'owner_id': producer.owner_id}}
+
+
+def continuity_hold_read(ports, environment):
+    """Read the exact approval key, plus the complete versioned DEV release space."""
+    producer, = [item for item in ports.policies.accepted_producers() if item.repository == CONTINUITY_REPOSITORY]
+    target = ReleaseRef(producer, ReleaseId.parse(CONTINUITY_RELEASE))
+    approval = ports.releases.approval(target, environment)
+    releases = ports.releases.release_inventory()
+    return {
+        'record': 'dev-continuity-hold-destination-read',
+        'schema_version': 1,
+        'approval': {'read': 'CONCLUDED', 'state': 'ABSENT' if approval is None else 'PRESENT',
+                     'release': _release_ref(target)},
+        'release_inventory': {'prefix': 'v2/DEV/releases/', 'complete': True, 'records': [
+            {'release': _release_ref(release.ref), 'members': {image.artifact: image.digest for image in release.images}}
+            for release in releases
+        ]},
+    }
 
 
 def _concluded(reading, entry):
@@ -426,6 +474,8 @@ def main(argv=None, *, guard=None):
                 raise RuntimeError('the collection runs no write')
             body = plan_report['body']
             entry = dict(catalog_entry(values), writes={}, plan_report_sha256=_sha256(body) if body else None)
+            if args.window == CONTINUITY_WINDOW:
+                entry['continuity_hold'] = continuity_hold_read(ports(), Environment.DEV)
     except Exception as error:   # noqa: BLE001 -- recorded by its class only; the step fails
         failure = type(error).__name__
     if args.step in runs:
