@@ -26,6 +26,7 @@ Fontes, todas oficiais (nada de terceiros: sem NVD, sem agregador, sem outro ban
 | `APKINDEX.tar.gz` das duas arquiteturas | `packages.wolfi.dev` | **assinatura conferida com a chave pública fixada no repositório** (`pipeline/melange/keys/wolfi-signing.rsa.pub`); índice que não confere para tudo, sem manifesto |
 | chave que o canal serve | `packages.wolfi.dev` | só comparada com a fixada (`IGUAL` ou `DIFERENTE` em `captura.json`), nunca preferida a ela |
 | registros CVE (CVE JSON 5) | `cveawg.mitre.org` (cve.org) | um por id CVE que a detecção lê; falha vira falha registrada |
+| avisos GHSA (OSV), só para a CVE que cada um nomeia | `github.com` (só o feed Atom de `github/advisory-database`), `raw.githubusercontent.com` (o arquivo de cada aviso) | todos no **mesmo commit**, o que o feed Atom nomeia como cabeça de `main`; nunca a API REST, sem token; seção 1.1 |
 | Node.js | `nodejs.org`, `raw.githubusercontent.com` (agenda do projeto `nodejs/Release`) | TLS ao host do fornecedor |
 | Go | `go.dev` | idem |
 | .NET | `builds.dotnet.microsoft.com` | idem |
@@ -34,7 +35,15 @@ Fontes, todas oficiais (nada de terceiros: sem NVD, sem agregador, sem outro ban
 
 Nenhum documento de fornecedor lido aqui é assinado pelo seu publicador; a autenticidade é TLS ao host do fornecedor, e o manifesto diz isso ao guardar URL e hash. Só as famílias das unidades da entrada são lidas.
 
-Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS` (cada destino de redirecionamento é conferido contra a mesma lista), sem credencial, cookie, proxy nem `Authorization`, corpo limitado a 64 MiB, cada corpo criado de forma exclusiva em `files/`.
+Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS` (cada destino de redirecionamento é conferido contra a mesma lista), sem credencial, cookie, proxy nem `Authorization`, corpo limitado a 64 MiB, cada corpo criado de forma exclusiva em `files/`. Em `github.com` só o caminho do feed Atom do banco de avisos é admitido (`captura.SO_ESTES_CAMINHOS`), sem query.
+
+### 1.1 Avisos GHSA (`alias_ghsa.py`, #215)
+
+O secdb do Wolfi lista uma correção sob cada id da falha (`2.44-r30: [CVE-2026-124024, GHSA-357v-hpjh-7cmw]`). Um GHSA não tem registro CVE, então cada um era um segundo achado, `INDETERMINADO`, de uma falha que a CVE já classificava (676 no run `47261307224/a1`). A captura lê o registro do próprio GitHub, que diz qual CVE o aviso é:
+
+- o arquivo `advisories/{unreviewed|github-reviewed}/AAAA/MM/<GHSA>/<GHSA>.json` do repositório `github/advisory-database`, por `raw.githubusercontent.com`, no commit que o feed Atom público (`github.com/github/advisory-database/commits/main.atom`) nomeia como cabeça de `main`. Todos os arquivos de uma captura são do mesmo commit, e o arquivo pode ser lido de novo byte a byte;
+- o ano e o mês do caminho são os da publicação do aviso, que o id não traz. Eles vêm do `datePublished` das CVEs da **mesma chave** do achado (membro, arquitetura, pacote, versão instalada, versão corrigida e classe), e do mês seguinte, primeiro em `unreviewed` e depois em `github-reviewed`. As CVEs **só localizam** o arquivo: a CVE é o `aliases` do próprio registro, nunca a coocorrência (o método da D46, #359);
+- um GHSA sem CVE da mesma chave não é pedido (não há o que unir); um GHSA cujos pedidos deram todos 404 fica `nao_localizado`; outra falha é falha de captura (código 11); sem o commit do feed, nenhum arquivo é lido.
 
 ### Entradas
 
@@ -57,9 +66,9 @@ Restrições do coletor: só `GET`, só `https`, só os hosts de `captura.HOSTS`
 
 ### Saídas e código de saída
 
-`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s: o timeout de socket de cada GET é o menor entre o que resta do prazo e o limite de 60 s por operação, e depois do prazo cada GET é recusado e registrado como `prazo_total`; o prazo não corta uma resposta que chega a conta-gotas dentro do timeout do socket) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
+`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s: o timeout de socket de cada GET é o menor entre o que resta do prazo e o limite de 60 s por operação, e depois do prazo cada GET é recusado e registrado como `prazo_total`; o prazo não corta uma resposta que chega a conta-gotas dentro do timeout do socket) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`, `ghsa_pedidos`, `falhas_de_ghsa`, `ghsa_nao_localizados`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
 
-Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE: o detector mostra cada uma como indeterminada); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
+Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE, o feed ou um arquivo de aviso GHSA: o detector mostra cada uma como indeterminada, e o GHSA fica como está); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
 
 ## 2. Manifesto do detector (`manifesto.json`, esquema 1)
 
@@ -72,15 +81,17 @@ Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não 
 | `fonte_indice` | `https://packages.wolfi.dev/os` |
 | `fornecedores` | por família, por documento: `{arquivo, sha256, url, obtido_em, formato?}` |
 | `registros_cve` | por id CVE: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante é obrigatório e tem de estar na janela de 24 horas |
+| `advisory_database` | `{arquivo, sha256, url, obtido_em, commit}` do feed Atom, ou `{falha, url, obtido_em}`; o feed capturado tem de nomear `commit`, senão o manifesto é recusado |
+| `registros_ghsa` | por id GHSA: `{arquivo, sha256, url, obtido_em, commit}` ou `{falha, url, obtido_em, tentativas?, localizadores?}` (`falha` `nao_localizado`, `advisory_database_head` ou o resultado do GET); um arquivo de outro commit ou de outra URL que não a do aviso é lido como `INVALIDO`. Ausente num manifesto anterior à junção: nada é unido |
 | `monitor`, `historico_receitas` | opcionais, como acima |
 
 Um arquivo cujo SHA-256 diverge, uma captura fora da janela ou um campo ausente recusa o manifesto inteiro (`erro de entrada`, saída 3).
 
 ## 3. Saída da detecção (`deteccao.json`)
 
-`esquema` continua **1** e `ferramenta` continua `tools/wolfi_monitor/detecta_diaria`, para o consumidor atual (`resumo_diario.py`) seguir aceitando. A D21-R1 só **acrescentou campos**; `formato_dados` é **2** e diz que eles existem. Os campos antigos mantêm o significado, com uma exceção: `severidade` de um achado é a do feed (Trivy), **informativa**, e a política lê `severidade_politica`.
+`esquema` continua **1** e `ferramenta` continua `tools/wolfi_monitor/detecta_diaria`, para o consumidor atual (`resumo_diario.py`) seguir aceitando. A D21-R1 só **acrescentou campos** (`formato_dados` 2), e a junção dos GHSA também (`formato_dados` **3**: `fontes.registros_ghsa`, `unidos_por_alias` e `alias_cve`). Os campos antigos mantêm o significado, com uma exceção: `severidade` de um achado é a do feed (Trivy), **informativa**, e a política lê `severidade_politica`.
 
-Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que foi lido: `secdb`, `chave`, `apkindex` por arquitetura com `assinatura`, `registros_cve` com `declarados` e `falhas_de_captura`, `fornecedores`, `monitor`), `unidades`, `resumo` (unidade para ação).
+Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que foi lido: `secdb`, `chave`, `apkindex` por arquitetura com `assinatura`, `registros_cve` com `declarados` e `falhas_de_captura`, `registros_ghsa` com `declarados`, `falhas_de_captura`, `commit` e `resolvidos`, `fornecedores`, `monitor`), `unidades`, `resumo` (unidade para ação).
 
 ### Unidade
 
@@ -88,6 +99,7 @@ Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que
 
 - `contagem_por_severidade_oficial`: contagem dos achados pela severidade que a política lê (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INDETERMINADA`);
 - `subpacotes`: `{estado, problemas, plataformas}` (um campo `o` do APKINDEX vazio, só com espaço ou tabulação, ausente ou fora do padrão `[A-Za-z0-9][A-Za-z0-9._+-]*`, no registro exato ou em qualquer registro do nome, deixa a plataforma `INDETERMINADO`); por plataforma `{membro, arquitetura, estado, apks_com_origem_diferente, derivados, problemas, mapa}`, onde `mapa` lista cada subpacote com `{pacote, versao, origem, fonte}` (`apkindex`, `apkindex-nome` ou `sbom`). `estado` `INDETERMINADO` (um APK não mapeado, uma origem em conflito) ou `NAO_AVALIADO` faz a unidade sair `INDETERMINADO`: um `NENHUMA` nunca vale com subpacotes não mapeados.
+- `unidos_por_alias` (formato 3): cada achado GHSA que saiu de `achados` por ser a mesma falha de um achado CVE: `{id, cve, membro, arquitetura, pacote, instalada, corrigida, classe_trivy, acao_do_ghsa, acao_da_cve, severidade_politica_da_cve, fonte}`, com `fonte` `{url, sha256, obtido_em, commit}` do registro do aviso. Só sai o GHSA cujo registro nomeia **exatamente uma** CVE e cuja CVE é achado de **exatamente a mesma chave** (membro, arquitetura, pacote, instalada, corrigida, classe); o achado da CVE fica como estava e é o que conta, com a severidade oficial do seu registro (D21-R1). `contagem_por_severidade` continua a do feed, como lida; `contagem_por_severidade_oficial`, `achados_sem_dono`, os gatilhos e `acoes` vêm dos achados que ficaram.
 
 ### Achado (cada item de `achados`)
 
@@ -102,6 +114,7 @@ Novos:
 | `categoria_severidade` | `GRAVE` (CRITICAL ou HIGH), `LEVE` (MEDIUM ou LOW) ou `INDETERMINADA` |
 | `via`, `origem_oficial`, `ambigua`, `versoes_do_secdb` | só nos achados que um subpacote recebeu do secdb da origem (`via` `subpacote-origem-secdb`); `ambigua` é a correção em mais de uma linha, com uma já instalada: nunca recebe ação |
 | `fornecedor.instante` | `{estado, publicada, fonte, base}`: `PROVADO` (a data de publicação da release do fornecedor que traz a correção, com `fonte` `{documento, url, sha256, obtido_em}`) ou `SEM_PROVA` (a fonte não data a release) |
+| `alias_cve` | só nos achados GHSA que **ficaram** (formato 3): `{estado, cve, cves, motivo, fonte}`. `estado` `SEM_CVE` (o registro não nomeia CVE), `CONFLITANTE` (nomeia duas ou mais), `RETIRADO`, `INVALIDO` (outro id, outro commit, outra URL), `NAO_LOCALIZADO`, `FALHA_DE_CAPTURA`, `NAO_CAPTURADO`, `SEM_GEMEO` (a CVE nomeada não é achado da mesma chave) ou `GEMEOS_REPETIDOS` (é mais de um). **Informativo**: o achado mantém severidade, classe e ação de antes |
 | `correcao_wolfi` | só quando a correção é instalável: `{pacote, versao, construido_em, fonte}`, o carimbo `t` do registro do pacote corrigido no APKINDEX; `NAO_ENCONTRADA` se nenhum o oferece; `None` sem os índices |
 
 Todo achado do relatório é avaliado (a severidade do feed não escolhe: um achado que o feed dá como LOW e o registro dá como CRITICAL, sem correção, registra a pendência). Ação por achado: com severidade `GRAVE`, a regra de sempre (`RELEASE_NOVA`, `ROTA_ALTERNATIVA`, `REGISTRAR`, `INDETERMINADO`); `LEVE`, `ROTA_ALTERNATIVA` (com a janela), `REGISTRAR` (sem correção em nenhuma origem: "continuar monitorando e registrar a pendência", D21-R1) ou `INDETERMINADO`, nunca pedido de release (o ciclo normal a leva); `INDETERMINADA`: **nunca `NENHUMA`** e nunca `ROTA_ALTERNATIVA`; `RELEASE_NOVA` ou `REGISTRAR` só se o feed disser CRITICAL ou HIGH, e em todo outro caso `INDETERMINADO`. Um registro CVE ilegível ou uma captura que falhou nunca deixa a unidade "sem pendência".
@@ -123,7 +136,7 @@ Antigos: `tipo` (`CORRECAO_SO_NO_FORNECEDOR` ou `RECEITA_REMOVIDA`), `achado`, `
 ## 4. Limites
 
 - Os instantes dos fornecedores são as datas de publicação das releases (Node, Go, .NET, Python). **O Temurin não tem data oficial da release na API:** o `updated_at` do binário da GA mais nova não prova quando a correção ficou disponível (uma correção de uma release mais velha seria datada pela mais nova), então fica só como `referencia_nao_provada`, o instante é `SEM_PROVA` e a janela de um achado MEDIUM/LOW do Java é `NAO_INICIADA`.
-- Um id que não é CVE (GHSA) não tem registro CVE: severidade `INDETERMINADA`. O banco de avisos do GitHub não é lido.
+- Um id que não é CVE (GHSA) não tem registro CVE: severidade `INDETERMINADA`. Do banco de avisos do GitHub só se lê o `aliases` de cada aviso, para unir o GHSA à CVE da mesma chave (seção 1.1); a severidade continua vindo só do registro CVE. Um GHSA sem CVE da mesma chave não é localizado, e um aviso publicado fora do mês da CVE e do seguinte fica `NAO_LOCALIZADO`: nos dois casos ele fica como está.
 - Uma CNA sem métrica CVSS (por exemplo a do Go) deixa a severidade ao container do CISA-ADP, rotulado `ADP`; sem ele, `INDETERMINADA`.
 - Só gerenciador APK; nada afirma cobertura de outro.
 - Os SBOMs e o Trivy das releases stable vêm do build da release; ler os attestations das imagens em ECR exige a role e é uma etapa à parte. O relatório do monitor do #30 e o histórico de remoção de receitas também são entradas, não capturas.

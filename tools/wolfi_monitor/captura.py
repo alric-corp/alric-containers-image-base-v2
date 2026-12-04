@@ -14,6 +14,12 @@ What it reads, and from whom:
 - **CVE Records** (CVE JSON 5) from the CVE Services API of cve.org, one per CVE id the detection needs (the findings of
   the feed with a fix or rated CRITICAL/HIGH, and the ones the secdb of an origin gives the subpackages). A record that could
   not be read stays in the manifest as a failed capture, so its severity is ``INDETERMINADA`` and never guessed;
+- **GHSA advisories** (OSV), only for the CVE each one names (``alias_ghsa``): the file of every GHSA id of the findings
+  in the ``github/advisory-database`` repository, from ``raw.githubusercontent.com`` and never through the REST API, all at
+  the one commit the public Atom feed of the repository (``github.com``) names as the head of ``main``. The file is located
+  by the ``datePublished`` month of the CVEs of the same finding key (and the month after), in ``unreviewed`` and then
+  ``github-reviewed``; a GHSA whose file is not found stays in the manifest as not located, and one whose request failed as
+  a failed capture: its finding is then kept as it is, never joined by a guess;
 - **vendor release data**, from the vendor's own host: Node.js (``nodejs.org``, ``raw.githubusercontent.com`` for the
   release schedule of the ``nodejs/Release`` project), Go (``go.dev``), .NET (``builds.dotnet.microsoft.com``), Python
   (``www.python.org``, ``peps.python.org``) and Eclipse Temurin (``api.adoptium.net``). None of these documents is
@@ -48,19 +54,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__, apkindex, detecta_diaria, fetch, severidade
+from . import __version__, alias_ghsa, apkindex, detecta_diaria, fetch, severidade
 
 HOSTS = frozenset({
     'packages.wolfi.dev',            # security.json, APKINDEX and the channel's public key
     'cveawg.mitre.org',              # CVE Services API of cve.org: the CVE Records
+    'github.com',                    # the Atom feed of github/advisory-database: the commit every GHSA file is read at
     'nodejs.org',                    # Node.js releases (index.json)
-    'raw.githubusercontent.com',     # the release schedule of the nodejs/Release project
+    'raw.githubusercontent.com',     # the release schedule of nodejs/Release; the GHSA files of github/advisory-database
     'go.dev',                        # Go releases and release history
     'builds.dotnet.microsoft.com',   # .NET release metadata
     'www.python.org',                # Python releases (API)
     'peps.python.org',               # Python release cycle (PEP 602 data)
     'api.adoptium.net',              # Eclipse Temurin releases
 })
+# a host that serves one document here and nothing else: github.com is only the Atom feed of the advisory database
+# (never a page, an API path, an attachment or a redirect target elsewhere on it)
+SO_ESTES_CAMINHOS = {'github.com': frozenset({urllib.parse.urlsplit(alias_ghsa.URL_CABECA).path})}
 BASE_WOLFI = 'https://packages.wolfi.dev/os'
 URL_SECDB = f'{BASE_WOLFI}/security.json'
 URL_INDICE = BASE_WOLFI + '/{arq}/APKINDEX.tar.gz'
@@ -123,6 +133,8 @@ def conferir_url(url):
     if partes.scheme != 'https' or partes.hostname not in HOSTS or partes.username or partes.password \
             or partes.port not in (None, 443):
         raise fetch.HostNotAllowed(f'URL fora da lista: {_url_publica(url)}')
+    if partes.hostname in SO_ESTES_CAMINHOS and (partes.path not in SO_ESTES_CAMINHOS[partes.hostname] or partes.query):
+        raise fetch.HostNotAllowed(f'URL fora dos caminhos admitidos em {partes.hostname}: {_url_publica(url)}')
     return partes
 
 
@@ -314,8 +326,8 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
         manifesto['historico_receitas'] = _historico(historico)
     # the CVE Records of the findings the detection will read
     manifesto['registros_cve'] = {}
-    ids = _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave)
-    falhas_cve = []
+    ids, ghsas = _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave)
+    falhas_cve, corpos_cve = [], {}
     for identificador in ids:
         registro, corpo = cap.get(f'cve-{identificador.lower()}.json', 'cve_record', URL_CVE.format(id=identificador),
                                   meta={'cve': identificador})
@@ -324,18 +336,78 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
             manifesto['registros_cve'][identificador] = {'falha': registro['outcome'], 'url': registro['url'],
                                                          'obtido_em': registro['finished_at']}
         else:
+            corpos_cve[identificador] = corpo
             manifesto['registros_cve'][identificador] = _entrada(registro)
+    # the GHSA advisories of the findings, only for the CVE each one names (``alias_ghsa``)
+    falhas_ghsa, nao_localizados = _registros_ghsa(cap, manifesto, ghsas, corpos_cve, agora_fn)
     captura = {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/captura', 'versao': __version__,
                'hosts_permitidos': sorted(HOSTS), 'iniciada_em': iniciada, 'concluida_em': _instante(agora_fn),
                'chave_fixada': {'caminho': CHAVE_FIXADA, 'sha256': sha_chave, 'chave_servida': chave_servida},
                'assinaturas': assinaturas, 'registros': cap.registros,
                'resumo': {'registros': len(cap.registros), 'falhas_de_fornecedor': falhas_fornecedor,
-                          'falhas_de_cve': falhas_cve, 'cves_pedidos': len(ids)}}
+                          'falhas_de_cve': falhas_cve, 'cves_pedidos': len(ids), 'ghsa_pedidos': len(ghsas),
+                          'falhas_de_ghsa': falhas_ghsa, 'ghsa_nao_localizados': nao_localizados}}
     fetch.write_file(os.path.join(saida, 'captura.json'),
                      (json.dumps(captura, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
     fetch.write_file(os.path.join(saida, 'manifesto.json'),
                      (json.dumps(manifesto, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
-    return COM_FALHAS if falhas_fornecedor or falhas_cve else 0
+    return COM_FALHAS if falhas_fornecedor or falhas_cve or falhas_ghsa else 0
+
+
+def _registro_cve(corpo):
+    try:
+        return json.loads(corpo) if corpo is not None else None
+    except ValueError:
+        return None
+
+
+def _registros_ghsa(cap, manifesto, ghsas, corpos_cve, agora_fn):
+    """Read the advisory-database file of each GHSA of ``ghsas`` (GHSA id -> the CVEs of the same finding key, which
+    only locate the file) into ``manifesto['registros_ghsa']``; ``(failed, not located)``, both lists of GHSA ids.
+
+    All files are read at one commit, the head of ``main`` the Atom feed names; without it nothing is read and every GHSA
+    is a failed capture. A file is the first one found, by month and then by folder; a GHSA whose every request answered
+    404 (or that no CVE of its key could locate) is not located; any other failure is a failed capture."""
+    manifesto['registros_ghsa'] = {}
+    falhas, nao_localizados = [], []
+    if not ghsas:
+        return falhas, nao_localizados
+    cabeca, corpo_cabeca = cap.get('advisory-database-main.atom', 'advisory_database_head', alias_ghsa.URL_CABECA)
+    commit = alias_ghsa.commit_do_atom(corpo_cabeca)
+    if commit:
+        manifesto['advisory_database'] = {**_entrada(cabeca), 'commit': commit}
+    else:
+        manifesto['advisory_database'] = {'falha': cabeca['outcome'] if corpo_cabeca is None else 'sem_commit',
+                                          'url': cabeca['url'], 'obtido_em': cabeca['finished_at']}
+    for ghsa, cves in ghsas.items():
+        if not commit:
+            falhas.append(ghsa)
+            manifesto['registros_ghsa'][ghsa] = {'falha': 'advisory_database_head', 'url': cabeca['url'],
+                                                 'obtido_em': cabeca['finished_at']}
+            continue
+        meses = sorted({m for cve in cves for m in alias_ghsa.meses_de_publicacao(_registro_cve(corpos_cve.get(cve)))})
+        tentativas, achado = [], None
+        for mes in meses:
+            for pasta in alias_ghsa.PASTAS:
+                registro, corpo = cap.get(f'adb-{ghsa.lower()}-{pasta}-{mes.replace("-", "")}.json', 'ghsa_record',
+                                          alias_ghsa.url_do_arquivo(commit, pasta, mes, ghsa),
+                                          meta={'ghsa': ghsa, 'localizadores': cves})
+                tentativas.append(registro)
+                if corpo is not None:
+                    achado = registro
+                    break
+            if achado:
+                break
+        if achado:
+            manifesto['registros_ghsa'][ghsa] = {**_entrada(achado), 'commit': commit}
+            continue
+        transporte = [r['outcome'] for r in tentativas if r['outcome'] != 'http_404']
+        (falhas if transporte else nao_localizados).append(ghsa)
+        ultimo = tentativas[-1] if tentativas else cabeca
+        manifesto['registros_ghsa'][ghsa] = {
+            'falha': transporte[0] if transporte else 'nao_localizado', 'url': ultimo['url'],
+            'obtido_em': ultimo['finished_at'], 'tentativas': [r['url'] for r in tentativas], 'localizadores': cves}
+    return falhas, nao_localizados
 
 
 def _essencial(registro, corpo):
@@ -382,9 +454,11 @@ def _historico(caminho):
 
 
 def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
-    """The CVE ids whose record the detector will read: every finding of the very platforms the detector builds (the
-    feed's and the subpackages' derived ones), so the two never disagree. The feed's severity does not choose: only the
-    official record can say that a finding the feed rates LOW is CRITICAL."""
+    """``(cves, ghsas)``: the CVE ids whose record the detector will read, every finding of the very platforms the
+    detector builds (the feed's and the subpackages' derived ones), so the two never disagree; and each GHSA id of those
+    findings with the CVE ids of the same finding key (member, architecture, package, installed and fixed versions,
+    scanner class), which only locate its advisory file. The feed's severity does not choose: only the official record
+    can say that a finding the feed rates LOW is CRITICAL."""
     caminho = os.path.join(saida, '.manifesto-parcial.json')
     fetch.write_file(caminho, (json.dumps({**manifesto, 'registros_cve': {}}) + '\n').encode('utf-8'))
     try:
@@ -395,11 +469,23 @@ def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
         raise CapturaInvalida(f'as entradas estáveis não carregam no detector: {exc}') from None
     finally:
         os.unlink(caminho)
-    ids = set()
+    ids, ghsas = set(), {}
     for _, plataformas in entradas['unidades'].values():
         for plataforma in plataformas:
             ids |= {a['id'] for a in plataforma.achados if severidade.eh_cve(a['id'])}
-    return sorted(ids)
+            por_chave = {}
+            for a in plataforma.achados:
+                por_chave.setdefault(_chave_local(a), set()).add(a['id'])
+            for a in plataforma.achados:
+                if alias_ghsa.eh_ghsa(a['id']):
+                    ghsas.setdefault(a['id'], set()).update(i for i in por_chave[_chave_local(a)]
+                                                            if severidade.eh_cve(i))
+    return sorted(ids), {g: sorted(c) for g, c in sorted(ghsas.items())}
+
+
+def _chave_local(achado):
+    """The key of a finding inside one platform (the member and the architecture are the platform's)."""
+    return tuple(achado.get(k) for k in ('pacote', 'instalada', 'corrigida', 'classe_trivy'))
 
 
 def main(argv=None, obter=obter_pela_rede, agora_fn=fetch.utc_now):

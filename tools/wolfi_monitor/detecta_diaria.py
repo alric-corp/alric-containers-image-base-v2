@@ -31,6 +31,11 @@ unknown severity is ``INDETERMINADA`` (never "below HIGH", never a swap). The wi
 instant an official source proves for the fix (the vendor's publication date of the release that carries it);
 without that proof it is ``NAO_INICIADA`` and no instant is invented. The output format is in ``DETECTOR.md``.
 
+A GHSA finding whose advisory names exactly one CVE (``alias_ghsa``: the GitHub Advisory Database's own record, at a pinned
+commit) that is a finding of the very same key (member, architecture, package, installed and fixed versions, scanner
+class) is the same flaw: it leaves the findings of the unit for ``unidos_por_alias``, and the CVE's finding, rated by its
+CVE Record, is the one that counts. Any other GHSA finding keeps its classification and only gains ``alias_cve``.
+
 The unit's action is the first of ``PRECEDENCIA`` among its findings and triggers; every finding keeps
 its own action. The tool recommends only: no dispatch, no AWS, no write other than its two output
 files. The vendor rules generalize ``pipeline/scripts/node_freshness.py`` (which stays untouched) to
@@ -73,7 +78,7 @@ import os
 import re
 import sys
 
-from . import apkindex, dado_seletor, fetch, sbom_dono, severidade, subpacotes
+from . import alias_ghsa, apkindex, dado_seletor, fetch, sbom_dono, severidade, subpacotes
 
 RELEASE_NOVA, ROTA_ALTERNATIVA, REGISTRAR, SAIDA = 'RELEASE_NOVA', 'ROTA_ALTERNATIVA', 'REGISTRAR', 'SAIDA'
 NENHUMA, INDETERMINADO, SEM_RELEASE_STABLE = 'NENHUMA', 'INDETERMINADO', 'SEM_RELEASE_STABLE'
@@ -85,7 +90,8 @@ IDADE_MAXIMA = timedelta(hours=24)          # the age node_freshness accepts for
 CORRIGIDO, SEM_CORRECAO, SO_EM_OUTRA_LINHA = 'CORRIGIDO', 'SEM_CORRECAO', 'SO_EM_OUTRA_LINHA'
 # the document of each vendor source that dates the releases (the start of the window, D21-R1)
 FONTE_DA_DATA = {'node': 'index', 'go': 'historico', 'dotnet': 'releases', 'python': 'releases', 'java': 'latest'}
-FORMATO_DADOS = 2     # 1: e942f520; 2: official severity, window state and sources (additive, ``esquema`` stays 1)
+FORMATO_DADOS = 3     # 1: e942f520; 2: official severity, window state and sources; 3: GHSA joined by alias (additive,
+                      # ``esquema`` stays 1)
 GRAVE, LEVE = 'GRAVE', 'LEVE'          # the policy class of a finding by its official severity; else INDETERMINADA
 # Wolfi side of one finding, from the class of the #111 classifier (CL-14 §9.2)
 INSTALAVEL, NAO_INSTALAVEL, SEM_PROVA, NAO_AFETADO = 'INSTALAVEL', 'NAO_INSTALAVEL', 'SEM_PROVA', 'NAO_AFETADO'
@@ -486,14 +492,16 @@ def _no_fornecedor(linha_lida, achado, wolfi, necessaria, correcao_sem_versao):
 
 
 def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_lida, monitor, historico, agora,
-                    severidades=None, wolfi=None):
+                    severidades=None, wolfi=None, aliases=None):
     """The findings, triggers and action of one unit; ``plataformas`` is a tuple of ``Plataforma``.
 
     The coverage of the platforms (``cobertura``) is checked by ``detectar`` and by the loader before.
     ``severidades`` maps a finding id to ``severidade.ler``'s answer (the official severity); an id it does not hold,
     or None, is ``NAO_CAPTURADA`` and the policy severity of the finding is ``INDETERMINADA``. ``wolfi`` maps an
     architecture to ``{'indice': apkindex.Index, 'comparador': (compare, valid), 'fonte': {...}}`` to date the
-    Wolfi build of an installable fix; without it that datum is absent.
+    Wolfi build of an installable fix; without it that datum is absent. ``aliases`` maps a GHSA id to
+    ``alias_ghsa.ler``'s answer; a GHSA finding is joined to its CVE's finding only as ``alias_ghsa.unir`` says, and an
+    id it does not hold (or None) is ``NAO_CAPTURADO``: the finding stays as it is.
     """
     fam = familia(unidade)
     if fam is None:
@@ -521,13 +529,16 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
         if len(diretas) != len(p.achados):
             raise EntradaInvalida('o classificador não devolveu uma classe por achado')
         for achado, (classe, lacuna) in zip(p.achados, diretas):
-            item = _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime,
-                                   severidades, (wolfi or {}).get(p.arquitetura))
-            if item['acao'] == ROTA_ALTERNATIVA and item['fornecedor'].get('estado') == CORRIGIDO \
-                    and item['rota_atual'] == 'wolfi':
-                gatilhos.append({'achado': achado['id'], 'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
-                                 **_gatilho_da_correcao(item, agora)})
-            itens.append(item)
+            itens.append(_avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida, origens_runtime,
+                                         severidades, (wolfi or {}).get(p.arquitetura)))
+    # a GHSA finding of the same flaw as a CVE finding of the same key leaves the findings (``alias_ghsa``); the
+    # triggers and the actions are taken from what is left, so a joined finding can never act or trigger
+    itens, unidos = alias_ghsa.unir(itens, aliases)
+    for item in itens:
+        if item['acao'] == ROTA_ALTERNATIVA and item['fornecedor'].get('estado') == CORRIGIDO \
+                and item['rota_atual'] == 'wolfi':
+            gatilhos.append({'achado': item['id'], 'membro': item['membro'], 'arquitetura': item['arquitetura'],
+                             **_gatilho_da_correcao(item, agora)})
     receitas = _receitas(runtime, monitor, historico, agora, gatilhos)
     versoes = sorted({_numeros(v) for vs in runtime.values() for v in vs})
     unica = next(iter(runtime.values())).copy().pop() if len(versoes) == 1 and len(runtime) == 1 else None
@@ -539,22 +550,28 @@ def avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha_l
                                  'plataformas': [{'membro': p.membro['membro'], 'arquitetura': p.arquitetura,
                                                   **(p.subpacotes or {'estado': 'NAO_AVALIADO'})}
                                                  for p in plataformas]},
+                     unidos_por_alias=unidos,
                      achados_sem_dono=sum(1 for i in itens if i['dono'] == sbom_dono.SEM_DONO), receitas=receitas,
                      contagem_por_severidade_oficial=_contagem_oficial(itens),
                      gatilhos_seletor=gatilhos, runtime={o: sorted(v) for o, v in sorted(runtime.items())},
                      frescor=frescor(linha_lida, unica))
+    resultado['acoes'], resultado['acao'] = acoes_da_unidade(itens, receitas, bool(problemas_sub), linha_lida)
+    return resultado
+
+
+def acoes_da_unidade(itens, receitas, subpacotes_indeterminados, linha_lida):
+    """``(acoes, acao)`` of one unit: the count of each action of its findings and of the unit's own conditions, and the
+    first of ``PRECEDENCIA`` among them (``NENHUMA`` when there is none)."""
     acoes = [i['acao'] for i in itens] + [ROTA_ALTERNATIVA] * len(receitas['removidas'])
     if receitas['estado'] == INDETERMINADO:
         acoes.append(INDETERMINADO)
-    if problemas_sub:                        # a clean answer never rests on an APK that was not mapped to its origin
+    if subpacotes_indeterminados:            # a clean answer never rests on an APK that was not mapped to its origin
         acoes.append(INDETERMINADO)
     if linha_lida.get('estado') != 'LIDA' or linha_lida.get('suportada') is None:
         acoes.append(INDETERMINADO)
     elif linha_lida.get('suportada') is False:
         acoes.append(SAIDA)
-    resultado['acoes'] = {a: acoes.count(a) for a in PRECEDENCIA if a in acoes}
-    resultado['acao'] = next((a for a in PRECEDENCIA if a in acoes), NENHUMA)
-    return resultado
+    return {a: acoes.count(a) for a in PRECEDENCIA if a in acoes}, next((a for a in PRECEDENCIA if a in acoes), NENHUMA)
 
 
 def _contagem_oficial(itens):
@@ -737,11 +754,12 @@ def _membros_do_catalogo(catalogo):
 
 
 def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, historico, agora, severidades=None,
-             wolfi=None, fontes=None):
+             wolfi=None, fontes=None, aliases=None):
     """Every catalog unit, one at a time; a unit outside the catalog, or one whose platforms do not cover
     exactly its members on both architectures, is refused (``catalogo`` maps each unit to its members).
 
-    ``severidades`` and ``wolfi`` are the official severities and the Wolfi indexes of ``avaliar_unidade``;
+    ``severidades``, ``wolfi`` and ``aliases`` are the official severities, the Wolfi indexes and the GHSA aliases of
+    ``avaliar_unidade``;
     ``fontes`` is the record of what was read (the manifest's sources), copied to the output untouched."""
     if not isinstance(agora, datetime) or agora.utcoffset() != timedelta(0):
         raise EntradaInvalida('agora deve ser um instante UTC informado')
@@ -763,7 +781,7 @@ def detectar(catalogo, unidades, classificador, secdb, fornecedores, monitor, hi
         fam = familia(unidade)
         linha = linha_do_fornecedor(fam[0], fam[1], (fornecedores or {}).get(fam[0]), agora) if fam else {}
         saida.append(avaliar_unidade(unidade, release, plataformas, classificador, secdb, linha, monitor, historico,
-                                     agora, severidades, wolfi))
+                                     agora, severidades, wolfi, aliases))
     return {'esquema': 1, 'formato_dados': FORMATO_DADOS, 'ferramenta': 'tools/wolfi_monitor/detecta_diaria',
             'agora': _iso(agora),
             'nota': 'só recomenda: sem dispatch, sem AWS e sem escrita fora dos arquivos de saída',
@@ -895,6 +913,7 @@ def _carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
         severidades[identificador] = severidade.ler(
             identificador, _json(_ler(base, entrada, f'registro {identificador}'), f'registro {identificador}'), fonte)
     fontes['registros_cve'] = {'declarados': len(severidades), 'falhas_de_captura': falhas}
+    aliases = _aliases(base, m, agora, fontes)
     unidades = {}
     for u in m.get('unidades') or []:
         unidade = u['unidade']
@@ -946,7 +965,50 @@ def _carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
         fontes['monitor'] = {'sha256': m['monitor']['sha256'], 'gerado_em': monitor['generated_at']}
     return {'unidades': unidades, 'secdb': secdb, 'indices': indices, 'fornecedores': fornecedores,
             'monitor': monitor, 'historico': m.get('historico_receitas') or {}, 'fonte_indice': fonte_indice,
-            'severidades': severidades, 'wolfi': wolfi, 'fontes': fontes}
+            'severidades': severidades, 'wolfi': wolfi, 'fontes': fontes, 'aliases': aliases}
+
+
+def _aliases(base, m, agora, fontes):
+    """GHSA id -> ``alias_ghsa.ler``'s answer, from the manifest's ``registros_ghsa`` (absent in a manifest older than
+    the join: then nothing is joined). Every file is checked by its SHA-256 and capture instant like a CVE Record; the
+    Atom feed must name the commit the manifest declares, and a record read at another commit, or from a URL that is not
+    exactly the advisory-database file of its id, is ``INVALIDO`` (its finding is kept as it is)."""
+    if 'registros_ghsa' not in m:
+        return {}
+    registros = m['registros_ghsa']
+    if not isinstance(registros, dict):
+        raise EntradaInvalida('registros_ghsa: esperado {GHSA: entrada}')
+    cabeca = m.get('advisory_database') or {}
+    commit = None
+    if cabeca.get('arquivo') is not None:
+        _fonte(cabeca, 'advisory-database', agora)
+        commit = alias_ghsa.commit_do_atom(_ler(base, cabeca, 'advisory-database'))
+        if commit is None or commit != cabeca.get('commit'):
+            raise EntradaInvalida('advisory-database: o feed Atom capturado não nomeia o commit declarado no manifesto')
+    aliases, falhas = {}, 0
+    for ghsa, entrada in registros.items():
+        if not alias_ghsa.eh_ghsa(ghsa):
+            raise EntradaInvalida(f'registros_ghsa: {ghsa!r} não é um id GHSA')
+        fonte = _fonte(entrada, f'aviso {ghsa}', agora)
+        if entrada.get('falha'):
+            nao_localizado = entrada['falha'] == 'nao_localizado'
+            falhas += 0 if nao_localizado else 1
+            aliases[ghsa] = alias_ghsa.sem_registro(
+                ghsa, alias_ghsa.NAO_LOCALIZADO if nao_localizado else alias_ghsa.FALHA_DE_CAPTURA,
+                'nenhum arquivo do aviso nos meses que as CVEs da mesma chave dão' if nao_localizado else
+                f'a captura do aviso falhou: {entrada["falha"]}', fonte)
+            continue
+        fonte['commit'] = entrada.get('commit')
+        documento = _json(_ler(base, entrada, f'aviso {ghsa}'), f'aviso {ghsa}')
+        lido_em = alias_ghsa.commit_da_url(entrada.get('url'), ghsa)
+        if commit is None or lido_em != commit or entrada.get('commit') != commit:
+            aliases[ghsa] = alias_ghsa.sem_registro(
+                ghsa, alias_ghsa.INVALIDO, 'o arquivo não é o do aviso no commit do feed Atom capturado', fonte)
+            continue
+        aliases[ghsa] = alias_ghsa.ler(ghsa, documento, fonte)
+    fontes['registros_ghsa'] = {'declarados': len(aliases), 'falhas_de_captura': falhas, 'commit': commit,
+                                'resolvidos': sum(1 for a in aliases.values() if a['estado'] == alias_ghsa.RESOLVIDO)}
+    return aliases
 
 
 def main(argv=None, classificador=None, catalogo=None):
@@ -969,7 +1031,7 @@ def main(argv=None, classificador=None, catalogo=None):
             classificador = ClassificadorCl14(entradas['indices'], agora, entradas['fonte_indice'])
         resultado = detectar(catalogo, entradas['unidades'], classificador, entradas['secdb'],
                              entradas['fornecedores'], entradas['monitor'], entradas['historico'], agora,
-                             entradas['severidades'], entradas['wolfi'], entradas['fontes'])
+                             entradas['severidades'], entradas['wolfi'], entradas['fontes'], entradas['aliases'])
     except (EntradaInvalida, ClassificadorIndisponivel, sbom_dono.SbomInvalido, apkindex.IndexFormatError,
             ValueError, OSError) as exc:
         print(f'erro de entrada: {exc}', file=sys.stderr)
