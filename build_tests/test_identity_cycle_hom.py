@@ -1,18 +1,22 @@
 """Offline continuation tests. The simulated service exposes the run, jobs and original ZIPs."""
 
 import copy
+from contextlib import nullcontext
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from test_cycle_runner import FakeGitHub, add_artifact, add_run, evidence_zip, record_zip
+from test_promote_hom import ConditionalBucket
 from tests.contracts.test_promote_dev_workflow import load
 
 
@@ -64,7 +68,7 @@ class GitHub(FakeGitHub):
         self.members = [unit, unit + "-dev"]
         self.digests = dict(zip(self.members, ("sha256:" + "a" * 64, "sha256:" + "b" * 64)))
         self.named_jobs, self.mode = {}, "ack"
-        self.promote_effect, self.modified_hom_report = None, None
+        self.promote_effect, self.modified_hom_report, self.refuse = None, None, None
 
     def sleep(self, seconds):
         self.now += seconds
@@ -144,7 +148,18 @@ class GitHub(FakeGitHub):
         self.run(identifier, workflow, f"auto HOM {stage} {inputs['release']} {inputs['cycle_key']}", offset=self.now - BASE)
         if stage == "approve":
             self.named_jobs[identifier] = {hom.RECEIVER_JOB["approve"]: [], "approve": []}
-            self.approval(identifier, "HOM")
+            if self.refuse is None:
+                self.approval(identifier, "HOM")
+            else:
+                code, lock, writes = self.refuse
+                name = hom.run_name(identifier)
+                receipt = {"record": "hom-automatic-approval-refusal", "schema_version": 1,
+                           "result": "HOLD", "code": code, "operation": f"op-promote-{name}",
+                           "issuer": {"run": name, "revision": SHA}, "key": inputs["cycle_key"], "release": RELEASE,
+                           "release_sha256": RELEASE_HASH, "digests": self.digests, "lock": lock,
+                           "approval_write": writes}
+                self.upload(identifier, f"factory-v2-hom-approve-policy-reports-{name}",
+                            {hom.DESTINATION_REPORT: receipt})
         else:
             self.named_jobs[identifier] = {hom.RECEIVER_JOB["promote"]: [], "copy": [], "read-back": []}
             name = hom.run_name(identifier)
@@ -425,6 +440,21 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(caller.record["effect"], "UNKNOWN")
         self.assertNotEqual(caller.record["outcome"], "PROMOTED")
 
+    def test_hom_destination_refusal_never_dispatches_promotion(self):
+        for lock, writes, effect, reason in (
+                ("NOT_ACQUIRED", False, "NONE", "HOM_PERSISTED_DESTINATION_HOLD"),
+                ("RELEASED", False, "LOCK_ONLY", "HOM_PERSISTED_DESTINATION_HOLD"),
+                ("RELEASED", True, "UNKNOWN", "HOM_DESTINATION_REFUSAL_EVIDENCE")):
+            github, caller = self.world()
+            github.refuse = ("HOM_PERSISTED_DESTINATION_HOLD", lock, writes)
+            self.assertTrue(caller.prepare())
+            self.publish(github, caller, "approval")
+            with self.assertRaisesRegex(hom.Hold, reason):
+                caller.approve()
+            self.assertEqual(caller.record["effect"], effect)
+            self.assertEqual(len(github.dispatches), 1)
+            self.assertFalse((caller.folder / "promotion-intent.json").exists())
+
     def test_missing_promotion_intent_and_unbound_hom_issuer_do_not_advance(self):
         github, caller = self.world()
         self.first_two(github, caller)
@@ -508,6 +538,123 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaisesRegex(hom.Hold, "HOM_PRIOR_RESULT_UNKNOWN"):
             caller.history(service, {"id": 608})
         self.assertEqual(len(github.dispatches), 2)
+
+class AutomaticApprovalTests(unittest.TestCase):
+    def attempt(self, mode):
+        import hom_approval as approval
+        from distroless_factory.lifecycle.hom_retention import Retention
+        from storage import LOCK
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        args = SimpleNamespace(config=root / "factory.toml", output_dir=root / "reports",
+                               release=RELEASE, dev_operation=[DEV_OPERATION])
+        operation = approval.OperationId.parse("op-promote-r330-a1")
+        unit, member = "nodejs24", "nodejs24"
+        value = "sha256:" + "b" * 64
+        ref = SimpleNamespace(producer=SimpleNamespace(repository=R), release_id=RELEASE)
+        release = SimpleNamespace(ref=ref, units=(unit,), images=(SimpleNamespace(artifact=member, digest=value),))
+        original = SimpleNamespace(sha256=RELEASE_HASH)
+        cfg = SimpleNamespace(account="123456789012", records=SimpleNamespace(bucket="test"),
+                              role_arn="arn:aws:iam::123456789012:role/example")
+        bucket = ConditionalBucket()
+        if mode == "busy":
+            bucket.put_object(Key=LOCK, Body=approval.canonical({"state": "active", "nonce": "a" * 32}))
+
+        def put_object(**request):
+            if mode == "release-unknown" and json.loads(request["Body"])["state"] == "idle":
+                raise TimeoutError()
+            return bucket.put_object(**request)
+
+        s3 = SimpleNamespace(get_object=bucket.get_object, put_object=Mock(side_effect=put_object))
+        destination = SimpleNamespace(config=cfg, view=Mock(), records=Mock(), ecr=Mock(), s3=s3,
+                                      transport=Mock(), artifacts=(member,))
+        source = SimpleNamespace(config=cfg, check_repositories=Mock(), collect=Mock(), records=Mock(),
+                                 layouts=Mock(return_value=nullcontext()))
+        steady = SimpleNamespace(unit=unit, held=False, states=(SimpleNamespace(digest=None),),
+                                 stable=(SimpleNamespace(digest=None),))
+        held = SimpleNamespace(**(vars(steady) | {"held": True}))
+        divergent = SimpleNamespace(**(vars(steady) | {"stable": (SimpleNamespace(digest=value),)}))
+        destination.view.observe.return_value = [steady]
+        snapshot = Retention()
+        if mode == "held":
+            destination.view.observe.return_value = [held]
+        elif mode == "divergent":
+            destination.view.observe.return_value = [divergent]
+        elif mode == "pending":
+            snapshot.recovering["op-recover-r400-a1"] = DEV_OPERATION
+        elif mode in ("race", "release-unknown"):
+            destination.view.observe.side_effect = [[steady], [held]]
+        elif mode == "read-unknown":
+            destination.view.observe.side_effect = TimeoutError()
+
+        def policy(words, **_):
+            self.assertIn("--before-verifier", words)
+            print(json.dumps({"exit_code": 0, "error": None, "refusals": [], "decision": "READY_FOR_VERIFIER",
+                              "release": {"release_sha256": original.sha256}}))
+            return 0
+
+        key = hom.operation_key(RELEASE) if mode != "wrong-key" else "0" * 64
+        with (patch.dict(os.environ, {"AUTOMATIC_CYCLE_KEY": key, "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": SHA}),
+              patch.object(approval, "current_start", return_value=stamp(BASE)),
+              patch.object(approval, "approved", return_value=(True, SimpleNamespace(body=b"approval"))),
+              patch.object(approval, "decode_approval"), patch.object(approval, "corroborate"),
+              patch.object(approval, "foundation_preflight"), patch.object(approval, "release_identity"),
+              patch.object(approval.RetentionLedger, "load", return_value=snapshot),
+              patch.object(approval.cli, "main", side_effect=policy) as command,
+              patch.object(approval.composition, "VERIFIER_LAYOUT_DIRECTORY", root)):
+            def issue():
+                return approval.issue(source, destination, args, operation, release, original, Mock(), b"{}", {})
+            if mode in ("release-unknown", "wrong-key"):
+                with self.assertRaises(TimeoutError if mode == "release-unknown" else approval.PromotionHold):
+                    issue()
+                self.assertFalse((args.output_dir / "destination.json").exists())
+                self.assertFalse(destination.records.mock_calls)
+                return None, s3.put_object.call_args_list, command.call_count, bucket
+            result = issue()
+
+        receipt = json.loads((args.output_dir / "destination.json").read_bytes())
+        self.assertEqual(result["result"], "HOLD")
+        self.assertFalse(receipt["approval_write"])
+        self.assertEqual(receipt["operation"], str(operation))
+        self.assertEqual(receipt["key"], key)
+        self.assertEqual(receipt["issuer"], {"run": "r330-a1", "revision": SHA})
+        self.assertEqual(receipt["digests"], {member: value})
+        self.assertEqual(receipt["release_sha256"], original.sha256)
+        self.assertFalse(destination.records.mock_calls)
+        return receipt, s3.put_object.call_args_list, command.call_count, bucket
+
+    def test_persisted_hold_and_unreadable_or_busy_destination_refuse_before_lock(self):
+        for mode, code in (("held", "HOM_PERSISTED_DESTINATION_HOLD"),
+                           ("pending", "HOM_DESTINATION_PENDING"), ("busy", "HOM_DESTINATION_LOCK_ACTIVE"),
+                           ("divergent", "HOM_DESTINATION_STABLE_DIVERGENT"),
+                           ("read-unknown", "HOM_DESTINATION_NOT_READ")):
+            with self.subTest(mode=mode):
+                result, writes, invocations, _ = self.attempt(mode)
+                self.assertEqual((result["code"], result["lock"]), (code, "NOT_ACQUIRED"))
+                self.assertEqual((writes, invocations), ([], 0))
+        _, writes, invocations, _ = self.attempt("wrong-key")
+        self.assertEqual((writes, invocations), ([], 0))
+
+    def test_hold_arriving_under_lock_never_issues_an_approval(self):
+        from storage import LOCK
+
+        receipt, writes, invocations, bucket = self.attempt("race")
+        self.assertEqual((receipt["code"], receipt["lock"]), ("HOM_PERSISTED_DESTINATION_HOLD", "RELEASED"))
+        acquire, release = (call.kwargs for call in writes)
+        self.assertEqual((acquire["Key"], release["Key"]), (LOCK, LOCK))
+        self.assertEqual(acquire["IfNoneMatch"], "*")
+        active, idle = (json.loads(request["Body"]) for request in (acquire, release))
+        self.assertEqual((active["state"], idle), ("active", {"state": "idle", "nonce": active["nonce"]}))
+        self.assertTrue(release["IfMatch"])
+        self.assertEqual(json.loads(bucket.val), idle)
+        self.assertEqual(invocations, 1)
+
+        receipt, writes, invocations, bucket = self.attempt("release-unknown")
+        self.assertIsNone(receipt)
+        self.assertEqual((len(writes), invocations, json.loads(bucket.val)["state"]), (2, 1, "active"))
+
 
 class WorkflowTests(unittest.TestCase):
     def test_permissions_default_and_intent_order_in_the_installed_workflows(self):

@@ -34,6 +34,12 @@ BOT = "github-actions[bot]"
 DOC = "cycle-hom-result"
 DESTINATION = "factory-v2-destination-HOM"
 APPROVAL_MEMBERS = ("p2-approve.json", "p1-ready.json", "evidence.json")
+DESTINATION_REPORT = "destination.json"
+DESTINATION_FIELDS = frozenset({"record", "schema_version", "result", "code", "issuer", "operation", "key", "release",
+                               "release_sha256", "digests", "lock", "approval_write"})
+BEFORE_LOCK = frozenset({"HOM_DESTINATION_LOCK_ACTIVE", "HOM_APPROVAL_ALREADY_EXISTS"})
+REFUSALS = frozenset({"HOM_DESTINATION_PENDING", "HOM_PERSISTED_DESTINATION_HOLD",
+                      "HOM_DESTINATION_STABLE_DIVERGENT", "HOM_DESTINATION_NOT_READ"}) | BEFORE_LOCK
 WAIT_MINUTES = {"approve": 64, "promote": 120}
 RECEIVER_JOB = {"approve": "Admit the automatic HOM approval", "promote": "Admit the automatic HOM promotion"}
 
@@ -127,7 +133,22 @@ def successful_job(jobs, name):
 def approval_result(reader, fetcher, run, environment, source, *, allow_existing=False):
     name = f"factory-v2-{environment.lower()}-approve-policy-reports-{run_name(run['id'], run['run_attempt'])}"
     artifact = runner._hold_artifact(reader, run, name, "p2-approve.json")
-    files, proof = artifact_members(reader, fetcher, artifact, APPROVAL_MEMBERS)
+    members = (*APPROVAL_MEMBERS, DESTINATION_REPORT) if environment == "HOM" else APPROVAL_MEMBERS
+    files, proof = artifact_members(reader, fetcher, artifact, members)
+    if DESTINATION_REPORT in files:
+        report = strict_json(files[DESTINATION_REPORT])
+        require(set(files) == {DESTINATION_REPORT} and set(report) == DESTINATION_FIELDS
+                and type(report["schema_version"]) is int and
+                (report["record"], report["schema_version"], report["result"], report["operation"], report["key"],
+                 report["release"], report["release_sha256"], report["digests"]) ==
+                ("hom-automatic-approval-refusal", 1, "HOLD", f"op-promote-{run_name(run['id'])}",
+                 operation_key(source["release"]), source["release"], source["release_sha256"], source["digests"])
+                and report["issuer"] == {"run": run_name(run["id"]), "revision": run["head_sha"]}
+                and report["approval_write"] is False and report["code"] in REFUSALS
+                and report["lock"] in ("NOT_ACQUIRED", "RELEASED")
+                and (report["lock"] == "NOT_ACQUIRED" or report["code"] not in BEFORE_LOCK),
+                "HOM_DESTINATION_REFUSAL_EVIDENCE")
+        return report, dict(proof, member=DESTINATION_REPORT)
     original = "p2-approve.json" in files
     member = "p2-approve.json" if original else "p1-ready.json"
     require(member in files and (original or allow_existing), "HOM_APPROVAL_ORIGINAL_MISSING")
@@ -274,6 +295,10 @@ def operation_key(release):
     return actions.digest({"environment": "HOM", "repository": REPO, "release": release})
 
 
+def refusal_effect(report):
+    return "NONE" if report["lock"] == "NOT_ACQUIRED" else "LOCK_ONLY"
+
+
 def scheduled_child(reader, fetcher, *, token, sha, unit, run_id, clock=time.time):
     source, key = runner.ScheduledDispatch.from_token(token, sha, reader, fetcher, clock)
     parent = source.producer()
@@ -410,7 +435,8 @@ def admit_receiver(stage, env, reader, fetcher, *, root=ROOT, clock=time.time):
         require(prior["triggering_actor"] == BOT, "HOM_RECEIVER_APPROVAL")
         successful_job(jobs_of(reader, prior), RECEIVER_JOB["approve"])
         report, proof = approval_result(reader, fetcher, prior, "HOM", source)
-        require(approval == {"run": run_name(prior["id"]), "artifact": proof, "approved": report["write"]["read_back"]},
+        require(report.get("decision") == "APPROVED"
+                and approval == {"run": run_name(prior["id"]), "artifact": proof, "approved": report["write"]["read_back"]},
                 "HOM_RECEIVER_APPROVAL")
     inputs = hom_inputs(input_stage, source, key, sha, approval=approval, window=window)
     fields = {"release": "RELEASE", "dev_operations": "DEV_OPERATIONS", "dev_approval_run": "DEV_APPROVAL_RUN",
@@ -495,6 +521,9 @@ def reconcile_previous(reader, fetcher, child, job, approval_intent, approved_ar
         require(all(actual[key] == value for key, value in source.items()), "HOM_PRIOR_RESULT_UNKNOWN")
         run = historical_write(reader, child, "approve", approval)
         report, proof = approval_result(reader, fetcher, run, "HOM", actual)
+        if report.get("result") == "HOLD":
+            return {"cycle": identity, "key": approval["key"], "effect": refusal_effect(report),
+                    "intent": approved_artifact, "approval_refusal": proof, "code": report["code"]}
         return {"cycle": identity, "key": approval["key"], "effect": "APPROVAL_ONLY", "intent": approved_artifact,
                 "run": run_name(run["id"]), "approval": proof, "approved": report["write"]["read_back"]}
     intent, published = runner._hold_member(reader, fetcher, artifact)
@@ -601,7 +630,7 @@ class Continuation:
             if ((observed.get("record"), observed.get("key"), observed.get("sha"), observed.get("cycle"),
                  observed.get("unit")) == (DOC, prior["key"], existing["head_sha"], identity, self.unit)
                     and ((observed.get("outcome"), observed.get("effect")) == ("PROMOTED", "CONFIRMED")
-                         or observed.get("effect") == "NONE" and observed.get("code") not in
+                         or observed.get("effect") in ("NONE", "LOCK_ONLY") and observed.get("code") not in
                          (None, "HOM_APPROVAL_PENDING", "HOM_PROMOTION_PENDING", "HOM_NOT_PREPARED"))):
                 return
             try:
@@ -731,6 +760,10 @@ class Continuation:
         successful_job(jobs, RECEIVER_JOB["approve"])
         successful_job(jobs, "approve")
         report, artifact = approval_result(self.reader, self.fetcher, run, "HOM", self.record["dev"])
+        if report.get("result") == "HOLD":
+            self.record["approval_refusal"] = {"report": report, "artifact": artifact}
+            self.record["effect"] = refusal_effect(report)
+            raise Hold(report["code"], report["lock"])
         self.record["approval"] = {"run": run_name(run["id"]), "artifact": artifact,
                                    "approved": report["write"]["read_back"]}
         self.record["effect"] = "APPROVAL_ONLY"
