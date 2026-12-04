@@ -196,8 +196,11 @@ jobs:
     permissions:
       contents: read
       actions: write
+      pull-requests: read
+      checks: read
     env:
       CYCLE_DEV_SCHEDULE_ENABLED: ${{ vars.CYCLE_DEV_SCHEDULE_ENABLED }}
+      MECHANICAL_UPDATE_ENABLED: ${{ vars.MECHANICAL_UPDATE_ENABLED }}
       EXECUTE_SELECTED: ${{ inputs.execute_selected }}
       SCHEDULE_CRON: ${{ github.event.schedule }}
       DECISION_ID: ${{ needs.evaluate.outputs.decision_artifact_id }}
@@ -347,8 +350,43 @@ jobs:
             --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
             --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
             --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256" \
-            --history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256"
+            --history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256" \
+            --prepare-merge "$RUNNER_TEMP/cycle-handoff/merge-intent.json"
 
       - name: Record PINs stopped before POST ${{ steps.pin_send.outputs.unsubmitted_pin_keys }}
         if: "!cancelled() && steps.pin_send.outputs.unsubmitted_pin_keys != ''"
         run: echo 'Runner confirmed no submission for the PIN keys named in this step.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the mechanical merge intent
+        id: merge_intent
+        if: "!cancelled() && steps.pin_send.outcome == 'success' && steps.pin_send.outputs.merge_operation != ''"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-pin-merge-intent-${{ steps.pin_send.outputs.merge_operation }}
+          path: ${{ runner.temp }}/cycle-handoff/merge-intent.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Dispatch mechanical merge ${{ steps.pin_send.outputs.merge_operation }}
+        id: merge_send
+        if: "!cancelled() && github.event_name == 'schedule' && github.run_attempt == '1' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && vars.MECHANICAL_UPDATE_ENABLED == 'true' && steps.merge_intent.outcome == 'success'"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PIN_ID: ${{ steps.pin_record.outputs.artifact-id }}
+          PIN_SHA256: ${{ steps.pin_record.outputs.artifact-digest }}
+          PIN_HISTORY_ID: ${{ steps.pin_history_record.outputs.artifact-id }}
+          PIN_HISTORY_SHA256: ${{ steps.pin_history_record.outputs.artifact-digest }}
+          PIN_HISTORY_READS: ${{ steps.pin_history.outputs.history_reads }}
+          MERGE_OPERATION: ${{ steps.pin_send.outputs.merge_operation }}
+          MERGE_READS: ${{ steps.pin_send.outputs.merge_reads }}
+          MERGE_INTENT_ID: ${{ steps.merge_intent.outputs.artifact-id }}
+          MERGE_INTENT_SHA256: ${{ steps.merge_intent.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cycle-dispatch-venv/bin/python" -I -B pipeline/scripts/cycle_runner.py dispatch-pin-merge \
+            --sha "$GITHUB_SHA" --decision-run "$GITHUB_RUN_ID" --decision-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-id "$DECISION_ID" --artifact-sha256 "$DECISION_SHA256" \
+            --request-artifact-id "$PIN_ID" --request-artifact-sha256 "$PIN_SHA256" \
+            --history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256" \
+            --merge-operation "$MERGE_OPERATION" --merge-reads "$MERGE_READS" \
+            --merge-intent-id "$MERGE_INTENT_ID" --merge-intent-sha256 "$MERGE_INTENT_SHA256"

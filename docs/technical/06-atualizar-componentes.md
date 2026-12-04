@@ -8,8 +8,9 @@ despacha o ciclo DEV e a abertura mecânica de pedidos de pino; não atualiza de
 
 Há um caminho **mecânico**, mais estreito, para os pinos da receita da rota A do Node: os workflows
 `mechanical-update-open.yml` (abre o PR de um pedido de pino) e `mechanical-update.yml` (verifica o PR e,
-quando ligado, o mescla). O `mechanical-update.yml` é manual; o `mechanical-update-open.yml` é despachado à mão ou
-pelo avaliador agendado. Os jobs que escrevem ficam desligados por padrão e a
+quando ligado, o mescla). O `mechanical-update.yml` é despachado à mão ou, no `schedule`, pelo job `dispatch` do avaliador
+agendado (implementado, mas desativado: exige `MECHANICAL_UPDATE_ENABLED` igual a `true`, variável que não existe no repositório); o
+`mechanical-update-open.yml` é despachado à mão ou pelo avaliador agendado. Os jobs que escrevem ficam desligados por padrão e a
 revisão independente de código e de workflow continua obrigatória. Ver a seção 6.5 e as seções 3.15 e
 3.16 do capítulo 3. Um mecanismo automático mais amplo é **planejado** e entra aqui quando existir.
 
@@ -139,7 +140,7 @@ procedimento manual da seção 6.2.
    `CYCLE_DEV_SCHEDULE_ENABLED` (seção 3.13).
 2. `mechanical-update-open.yml` (manual, só `workflow_dispatch`) lê o pedido como dado, reproduz a evidência
    da release e, se tudo bate, abre o PR. Sem a variável de habilitação, ele termina em `HOLD` e grava o recibo.
-3. `mechanical-update.yml` (manual) julga o PR com o código da base protegida, sem executar nada que venha do
+3. `mechanical-update.yml` (manual, ou despachado pelo avaliador agendado quando `MECHANICAL_UPDATE_ENABLED` é `true`) julga o PR com o código da base protegida, sem executar nada que venha do
    PR. O job `merge` só roda quando ligado.
 
 **O que não faz.** Não atualiza o SDK, o Trivy, o cosign, as ações do GitHub nem as imagens `apko` e

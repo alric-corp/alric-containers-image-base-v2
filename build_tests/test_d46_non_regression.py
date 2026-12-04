@@ -1363,6 +1363,431 @@ class OriginalsDerivationTests(unittest.TestCase):
             self.assertEqual(doc["differences"], ["wolfi/secdb-closure.json: not the cut of the preserved original"])
 
 
+def cvelist_package(members, outer=("all_CVEs.zip",)) -> bytes:
+    """A cvelistV5 package: an archive holding one archive of ``members`` (name, bytes), written in order. A name may
+    come twice: zipfile warns and writes a second physical member under the same name."""
+    import warnings
+    import zipfile
+    inner, package = io.BytesIO(), io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "Duplicate name": the second physical member is the case
+        with zipfile.ZipFile(inner, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(package, "w") as archive:
+            for name in outer:
+                archive.writestr(name, inner.getvalue())
+    return package.getvalue()
+
+
+def members_of(package: bytes) -> list[tuple[str, bytes]]:
+    """The physical members of the archive inside a package, in order, each read by its own entry."""
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(package)) as outer:
+        with zipfile.ZipFile(io.BytesIO(outer.read(outer.infolist()[0]))) as inner:
+            return [(info.filename, inner.read(info)) for info in inner.infolist()]
+
+
+def reseal(capture: Path, label: str, body: bytes) -> None:
+    """The file of ``label`` in a capture replaced by ``body`` and resealed in coleta.json, as a forger would."""
+    doc = json.loads((capture / "coleta.json").read_text())
+    record = next(r for r in doc["records"] if r["label"] == label)
+    target = capture / record["file"]
+    target.unlink()  # the package is a hard link of the c1's copy: replaced, never written through
+    target.write_bytes(body)
+    record["sha256"] = hashlib.sha256(body).hexdigest()
+    if "bytes" in record:
+        record["bytes"] = len(body)
+    (capture / "coleta.json").write_text(json.dumps(doc))
+
+
+class FakeNetwork:
+    """The public sources of a capture, served from the evidence's own sources (SOURCES), with no host reached. A
+    GitHub advisory is served only as a file of the advisory-database, in OSV form, at the commit of the Atom feed and
+    under the month of its CVE's publication: the REST API of GitHub answers nothing here."""
+
+    COMMIT = "5" * 40
+    INSTANT = "2026-11-30T00:00:00.000000Z"
+    TAG = "cve_2026-11-30_2300Z"
+    ASSET = "2026-11-30_all_CVEs_at_midnight.zip.zip"
+
+    def __init__(self, refuse=(), omit=(), month_after=(), aliases=None, reviewed=(), wrong_id=()):
+        src = d46.Sources(SOURCES)
+        self.calls: list[str] = []
+        self.refuse = set(refuse)
+        self.bodies: dict[str, bytes] = {d46.ADVISORY_DATABASE_HEAD: (
+            f"<feed><entry><id>tag:github.com,2008:Grit::Commit/{self.COMMIT}</id></entry></feed>").encode()}
+        # the cvelistV5 package of the c1: every CVE 5 record of the evidence, in an archive held by an archive
+        import zipfile
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as archive:
+            for rel in sorted(src.origins["files"]):
+                if rel.startswith("cna/"):
+                    cve = rel[len("cna/"):-len(".json")]
+                    archive.writestr(f"cvelistV5-main/cves/{cve.split('-')[1]}/{cve.split('-')[2][:-3]}xxx/{cve}.json", src.bytes(rel))
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, "w") as archive:
+            archive.writestr("all_CVEs.zip", inner.getvalue())
+        self.bulk = outer.getvalue()
+        url = f"https://github.com/CVEProject/cvelistV5/releases/download/{self.TAG}/{self.ASSET}"
+        self.bodies[d46.CVELIST_RELEASE_URL.format(tag=self.TAG)] = json.dumps({"tag_name": self.TAG, "assets": [
+            {"name": self.ASSET, "browser_download_url": url, "size": len(self.bulk),
+             "digest": f"sha256:{hashlib.sha256(self.bulk).hexdigest()}"}]}).encode()
+        self.bodies[d46.CVELIST_REF_URL.format(tag=self.TAG)] = json.dumps(
+            {"ref": f"refs/tags/{self.TAG}", "object": {"sha": "6" * 40, "type": "commit"}}).encode()
+        secdb = src.json("wolfi/secdb-closure.json")
+        self.bodies["https://packages.wolfi.dev/os/security.json"] = json.dumps(
+            {"packages": [{"pkg": {"name": k, "secfixes": v}} for k, v in secdb.items()]}).encode()
+        for arch in ("x86_64", "aarch64"):
+            self.bodies[f"https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz"] = b"mocked"
+        self.ghsa: dict[str, str] = {}
+        for rel, origin in src.origins["files"].items():
+            if rel.startswith(("osv/", f"{V}/", "zlib/")) or rel == "nodejs/security-wg-core.json":
+                self.bodies[origin["url"]] = src.bytes(rel)
+            elif rel.startswith("ghsa/"):
+                doc = src.json(rel)
+                (cve,) = d46.alias_cves(doc)
+                ghsa = doc["ghsa_id"]
+                self.ghsa[ghsa] = cve
+                if ghsa in omit:
+                    continue
+                months = d46._publication_months(src.json(f"cna/{cve}.json"))
+                month = months[1] if ghsa in month_after else months[0]
+                url = d46.ADVISORY_DATABASE_FILE.format(commit=self.COMMIT, folder="github-reviewed" if ghsa in reviewed else "unreviewed",
+                                                        year=month[:4], month=month[5:], ident=ghsa)
+                named = (aliases or {}).get(ghsa, [cve])
+                own = "GHSA-zzzz-zzzz-zzzz" if ghsa in wrong_id else ghsa  # a file at the path that is another advisory
+                self.bodies[url] = json.dumps({"schema_version": "1.4.0", "id": own, "aliases": named}).encode()
+
+    def fetch(self):
+        network = self
+
+        class Collector:
+            def __init__(self, out):
+                self.out, self.records = Path(out), []
+                (self.out / "files").mkdir(parents=True, exist_ok=True)
+
+            def get(self, label, kind, url):
+                network.calls.append(url)
+                record = {"label": label, "kind": kind, "url": url, "final_url": url, "redirects": [],
+                          "started_at": network.INSTANT, "finished_at": network.INSTANT}
+                body = None if url in network.refuse else network.bodies.get(url)
+                if url in network.refuse:
+                    record.update(outcome="http_403", status=403, error="HTTP Error 403: rate limit exceeded")
+                elif body is None:
+                    record.update(outcome="http_404", status=404, error="HTTP Error 404: Not Found")
+                else:
+                    (self.out / "files" / label).write_bytes(body)
+                    record.update(outcome="ok", status=200, sha256=hashlib.sha256(body).hexdigest(), file=f"files/{label}")
+                self.records.append(record)
+                return record, body
+
+            def save(self, extra=None):
+                doc = {"schema": 1, "records": self.records, **(extra or {})}
+                (self.out / "coleta.json").write_text(json.dumps(doc))
+                return doc
+
+        import types
+        return types.SimpleNamespace(ALLOWED_HOSTS=frozenset(), Collector=Collector, iso=lambda _: network.INSTANT,
+                                     utc_now=lambda: None)
+
+    def bulk_file(self, folder: Path) -> Path:
+        """The c1's copy of the package, as the producer hands it to the D46."""
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "c1-cvelist-bulk"
+        path.write_bytes(self.bulk)
+        return path
+
+    def publish(self, bulk: bytes) -> None:
+        """Another package, which the release answer publishes with its own size and SHA-256."""
+        self.bulk = bulk
+        url = d46.CVELIST_RELEASE_URL.format(tag=self.TAG)
+        release = json.loads(self.bodies[url])
+        release["assets"][0].update(size=len(bulk), digest=f"sha256:{hashlib.sha256(bulk).hexdigest()}")
+        self.bodies[url] = json.dumps(release).encode()
+
+
+class CaptureWithoutTheRestApiTests(unittest.TestCase):
+    """#217/7371342752: the capture resolves GHSA -> CVE without the REST API of GitHub (anonymous: 60 calls an hour)
+    and without a token, from the advisory-database at one pinned commit; an incomplete capture is saved with the state
+    of each identifier and ends in RESULT FAIL incomplete, never in RESULT PASS with refusals."""
+
+    selection = CaptureTests.selection
+
+    @staticmethod
+    def network_only(network: FakeNetwork):
+        """Only the collector is the fake one: every other module of the checkout stays the real one."""
+        real, fake = d46._trusted_module, network.fetch()
+        return mock.patch.object(d46, "_trusted_module", side_effect=lambda name: fake if name == "tools.wolfi_monitor.fetch" else real(name))
+
+    def capture(self, network: FakeNetwork, into: Path) -> None:
+        with self.network_only(network):
+            d46.capturar(ROOT, into, UNIT, "24.22.3", FakeNetwork.TAG, network.bulk_file(into.parent / "c1"))
+
+    def test_the_advisories_come_from_the_advisory_database_at_one_commit_and_the_decisions_stay(self) -> None:
+        network = FakeNetwork()
+        self.assertGreater(len(network.ghsa), 10)
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = Path(name) / "capture", Path(name) / "sources"
+            self.capture(network, capture)
+            rest = sorted(url for url in network.calls if url.startswith("https://api.github.com/"))
+            # never the REST API for an advisory; only the release answer and the tag reference of the c1's package, as the c1
+            self.assertEqual(rest, sorted([d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG), d46.CVELIST_REF_URL.format(tag=FakeNetwork.TAG)]))
+            self.assertFalse([url for url in network.calls if "cveawg" in url])
+            self.assertEqual(network.calls.count(d46.ADVISORY_DATABASE_HEAD), 1)
+            adb = [url for url in network.calls if url.startswith("https://raw.githubusercontent.com/github/advisory-database/")]
+            self.assertTrue(adb and all(f"/{FakeNetwork.COMMIT}/advisories/" in url for url in adb))
+            doc = json.loads((capture / "coleta.json").read_text())
+            self.assertEqual((doc["complete"], doc["advisory_database_commit"]), (True, FakeNetwork.COMMIT))
+            for ghsa, cve in network.ghsa.items():
+                self.assertEqual((doc["identifiers"][ghsa]["state"], doc["identifiers"][ghsa]["cve"]), ("resolved", cve), ghsa)
+            d46.recortar(capture, ROOT, out, UNIT)
+            cut = d46.Sources(out)
+            self.assertFalse([r for r in cut.origins["files"] if r.startswith("ghsa/")])
+            self.assertEqual(len([r for r in cut.origins["files"] if r.startswith("advisory-database/")]), len(network.ghsa))
+            d46.check_originals(cut, capture, ROOT, UNIT)
+            decided = lambda src: sorted((r["id"], r["decision"]) for r in d46.decide(src, ROOT, UNIT)["rows"])
+            self.assertEqual(decided(cut), decided(d46.Sources(SOURCES)))  # the same CVEs, the same decisions
+
+    def test_a_refused_request_makes_an_incomplete_capture_that_fails_closed(self) -> None:
+        plain = FakeNetwork()
+        ghsa = sorted(plain.ghsa)[0]
+        month = d46._publication_months(d46.Sources(SOURCES).json(f"cna/{plain.ghsa[ghsa]}.json"))[0]
+        refused = d46.ADVISORY_DATABASE_FILE.format(commit=FakeNetwork.COMMIT, folder="unreviewed", year=month[:4],
+                                                    month=month[5:], ident=ghsa)
+        for case, network, state in (("the file refused", FakeNetwork(refuse=[refused]), "transport_failure"),
+                                     ("the head of the Atom feed refused", FakeNetwork(refuse=[d46.ADVISORY_DATABASE_HEAD]), "transport_failure"),
+                                     ("absent at every path", FakeNetwork(omit=[ghsa]), "not_found")):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as name, self.selection():
+                capture = Path(name) / "capture"
+                with self.assertRaisesRegex(d46.CaptureIncomplete, "without a CVE record"):
+                    self.capture(network, capture)
+                doc = json.loads((capture / "coleta.json").read_text())  # saved, with its state
+                self.assertIs(doc["complete"], False)
+                self.assertEqual(doc["identifiers"][ghsa]["state"], state)
+                with self.assertRaisesRegex(d46.EvidenceError, "the capture declares itself incomplete"):
+                    d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+                buffer = io.StringIO()
+                with self.network_only(network), redirect_stdout(buffer):
+                    code = d46.main(["capturar", str(ROOT), str(Path(name) / "again"), "--unit", UNIT, "--version", "24.22.3",
+                                     "--cvelist-tag", FakeNetwork.TAG, "--cvelist-bulk", str(network.bulk_file(Path(name) / "c1b"))])
+                self.assertEqual(code, 1)
+                self.assertTrue(buffer.getvalue().startswith("RESULT FAIL incomplete: "), buffer.getvalue())
+                self.assertNotIn("RESULT PASS", buffer.getvalue())
+
+    def test_an_advisory_published_the_month_after_its_cve_is_found(self) -> None:
+        ghsa = sorted(FakeNetwork().ghsa)[0]
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(month_after=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "resolved")
+        self.assertEqual(d46._publication_months({"cveMetadata": {"datePublished": "2025-12-31T23:59:00Z"}}), ["2025-12", "2026-01"])
+        self.assertEqual(d46._publication_months({"cveMetadata": {"datePublished": "2025-13-01T00:00:00Z"}}), [])
+        self.assertEqual(d46._publication_months(None), [])
+
+    def test_the_record_decides_the_cve_the_secfix_entry_only_locates_it(self) -> None:
+        plain = FakeNetwork()
+        ghsa = sorted(plain.ghsa)[0]
+        recorded = sorted(r[len("cna/"):-len(".json")] for r in d46.Sources(SOURCES).origins["files"] if r.startswith("cna/"))
+        other = next(cve for cve in recorded if cve != plain.ghsa[ghsa])  # a CVE with its own record, not the co-listed one
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(aliases={ghsa: [other]}), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["cve"], other)
+        with tempfile.TemporaryDirectory() as name, self.selection():  # a record that names two CVEs decides nothing
+            with self.assertRaises(d46.CaptureIncomplete):
+                self.capture(FakeNetwork(aliases={ghsa: [plain.ghsa[ghsa], other]}), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "ambiguous")
+
+    def test_a_reviewed_advisory_is_found_and_a_file_of_another_advisory_never_resolves(self) -> None:
+        ghsa = sorted(FakeNetwork().ghsa)[0]
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            self.capture(FakeNetwork(reviewed=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "resolved")
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            with self.assertRaises(d46.CaptureIncomplete):
+                self.capture(FakeNetwork(wrong_id=[ghsa]), Path(name) / "capture")
+            doc = json.loads((Path(name) / "capture" / "coleta.json").read_text())
+            self.assertEqual(doc["identifiers"][ghsa]["state"], "not_found")
+
+    def test_the_cut_takes_an_advisory_database_record_only_for_its_own_identifier(self) -> None:
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = Path(name) / "capture"
+            self.capture(FakeNetwork(), capture)
+            doc = json.loads((capture / "coleta.json").read_text())
+            record = next(r for r in doc["records"] if r["label"].startswith("adb-") and r["outcome"] == "ok")
+            body = json.dumps({"id": "GHSA-zzzz-zzzz-zzzz", "aliases": ["CVE-2026-27171"]}).encode()
+            (capture / record["file"]).write_bytes(body)  # resealed in coleta.json, as a forger would
+            record["sha256"] = hashlib.sha256(body).hexdigest()
+            (capture / "coleta.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(d46.EvidenceError, "is not the advisory"):
+                d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+
+    def test_the_cve_records_come_from_the_package_of_the_closure_and_only_from_it(self) -> None:
+        # #217, option b of the OP 1: the CVE 5 records are the c1's cvelistV5 package, never cveawg
+        network = FakeNetwork()
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture, out = Path(name) / "capture", Path(name) / "sources"
+            self.capture(network, capture)
+            d46.recortar(capture, ROOT, out, UNIT)
+            cut = d46.Sources(out)
+            cna = {rel: origin for rel, origin in cut.origins["files"].items() if rel.startswith("cna/")}
+            self.assertTrue(cna)
+            for rel, origin in cna.items():
+                self.assertEqual(origin["cut"], f"record of the cvelistV5 package (tag {FakeNetwork.TAG})", rel)
+                self.assertEqual(cut.bytes(rel), d46.Sources(SOURCES).bytes(rel), rel)  # the very bytes of the record
+            self.assertTrue(cut.has("cvelist/cvelist-release.json") and cut.has("cvelist/cvelist-tag.json"))
+        with tempfile.TemporaryDirectory() as name, self.selection():  # a copy the release does not publish
+            other = network.bulk_file(Path(name) / "other")
+            other.write_bytes(network.bulk + b" ")
+            with self.network_only(network), self.assertRaisesRegex(d46.EvidenceError, "not the one the release publishes"):
+                d46.capturar(ROOT, Path(name) / "capture", UNIT, "24.22.3", FakeNetwork.TAG, other)
+            self.assertFalse((Path(name) / "capture" / "files" / "cvelist-bulk").exists())
+        with tempfile.TemporaryDirectory() as name, self.selection():  # the package changed after the capture
+            capture = Path(name) / "capture"
+            self.capture(network, capture)
+            bulk = capture / "files" / "cvelist-bulk"
+            bulk.unlink()  # a hard link of the c1's copy: replaced, never written through
+            bulk.write_bytes(network.bulk + b" ")
+            doc = json.loads((capture / "coleta.json").read_text())
+            record = next(r for r in doc["records"] if r["label"] == "cvelist-bulk")
+            record.update(sha256=hashlib.sha256(network.bulk + b" ").hexdigest(), bytes=len(network.bulk) + 1)  # resealed
+            (capture / "coleta.json").write_text(json.dumps(doc))
+            with self.assertRaisesRegex(d46.EvidenceError, "not the one its release publishes"):
+                d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+
+    def test_a_cve_the_package_does_not_hold_makes_the_capture_incomplete(self) -> None:
+        network = FakeNetwork()
+        import zipfile
+        outer = zipfile.ZipFile(io.BytesIO(network.bulk))
+        inner = zipfile.ZipFile(io.BytesIO(outer.read(outer.namelist()[0])))
+        dropped = sorted(inner.namelist())[0]
+        smaller = io.BytesIO()
+        with zipfile.ZipFile(smaller, "w") as archive:
+            for member in inner.namelist():
+                if member != dropped:
+                    archive.writestr(member, inner.read(member))
+        rebuilt = io.BytesIO()
+        with zipfile.ZipFile(rebuilt, "w") as archive:
+            archive.writestr("all_CVEs.zip", smaller.getvalue())
+        network.bulk = rebuilt.getvalue()
+        release = json.loads(network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)])
+        release["assets"][0].update(size=len(network.bulk), digest=f"sha256:{hashlib.sha256(network.bulk).hexdigest()}")
+        network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)] = json.dumps(release).encode()
+        cve = dropped.rsplit("/", 1)[1][:-len(".json")]
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = Path(name) / "capture"
+            with self.assertRaisesRegex(d46.CaptureIncomplete, "not_in_the_package"):
+                self.capture(network, capture)
+            doc = json.loads((capture / "coleta.json").read_text())
+            self.assertEqual((doc["complete"], doc["cves_absent_from_the_package"]), (False, [cve]))
+
+    def test_the_package_its_release_and_its_records_are_each_checked(self) -> None:
+        import zipfile
+        network = FakeNetwork()
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            bulk = network.bulk_file(Path(name) / "c1")
+            with self.network_only(network), self.assertRaisesRegex(d46.EvidenceError, "is not a tag name"):
+                d46.capturar(ROOT, Path(name) / "a", UNIT, "24.22.3", "../x", bulk)
+            release = json.loads(network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)])
+            release["tag_name"] = "cve_other"  # the answer for the tag named is the release of another tag
+            network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)] = json.dumps(release).encode()
+            with self.network_only(network), self.assertRaisesRegex(d46.EvidenceError, "does not publish exactly one"):
+                d46.capturar(ROOT, Path(name) / "b", UNIT, "24.22.3", FakeNetwork.TAG, bulk)
+        # a record that appears twice with different bytes: test_a_package_whose_members_conflict_is_refused_when_opened
+
+    def test_a_package_whose_members_conflict_is_refused_when_opened(self) -> None:
+        # #217/7384948430 (Codex A) and 7385380722 (Kiro): two physical members under one name, and a read by name
+        # returns the last one and hides the first. The package is refused when it is opened, before any record is
+        # read: a name held twice whatever its bytes, and a CVE under two names with different bytes.
+        name = "cves/2026/10xxx/CVE-2026-10001.json"
+        record = lambda value: json.dumps({"cveMetadata": {"cveId": "CVE-2026-10001"}, "v": value}).encode()
+        cases = {
+            "one path, conflicting bytes": ([(name, record(1)), (name, record(2))], (), f"holds {name} twice"),
+            "one path, the same bytes": ([(name, record(1)), (name, record(1))], (), f"holds {name} twice"),
+            "the outer archive holds its name twice": ([(name, record(1))], ("all.zip", "all.zip"),
+                                                       "the cvelistV5 package holds all.zip twice"),
+            "two paths, conflicting bytes": ([(name, record(1)), ("b/CVE-2026-10001.json", record(2))], (),
+                                             "CVE-2026-10001 appears twice in the cvelistV5 package with different bytes"),
+        }
+        real = tempfile.TemporaryFile
+        for case, (members, outer, reason) in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "bulk"
+                path.write_bytes(cvelist_package(members, *([outer] if outer else [])))
+                spools = []
+                with mock.patch("tempfile.TemporaryFile", side_effect=lambda *a, **k: spools.append(real(*a, **k)) or spools[-1]):
+                    with self.assertRaisesRegex(d46.EvidenceError, re.escape(reason)):
+                        d46.Package(path)
+                self.assertEqual(len(spools), 1)
+                self.assertTrue(spools[0].closed)  # a refused package leaves no spool open
+        with tempfile.TemporaryDirectory() as tmp:  # not an archive: refused as the D46's own error, the spool closed
+            path = Path(tmp) / "bulk"
+            path.write_bytes(b"not a zip")
+            spools = []
+            with mock.patch("tempfile.TemporaryFile", side_effect=lambda *a, **k: spools.append(real(*a, **k)) or spools[-1]):
+                with self.assertRaisesRegex(d46.EvidenceError, "is not a readable archive"):
+                    d46.Package(path)
+            self.assertTrue(spools[0].closed)
+
+    def test_a_record_under_two_paths_with_the_same_bytes_is_one_record(self) -> None:
+        # the rule the D46 already had and the c1 has (d41_closure.scan_cvelist): one CVE under two names with the same
+        # bytes is that record; each record is read from its own member
+        body = json.dumps({"cveMetadata": {"cveId": "CVE-2026-10001"}}).encode()
+        for case, members in {"one path": [("a/CVE-2026-10001.json", body)],
+                              "two paths, the same bytes": [("a/CVE-2026-10001.json", body), ("b/CVE-2026-10001.json", body)]}.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "bulk"
+                path.write_bytes(cvelist_package(members + [("a/delta.json", b"{}")]))
+                package = d46.Package(path)
+                self.addCleanup(package.close)
+                self.assertEqual(package.record("CVE-2026-10001"), body)
+                self.assertIsNone(package.record("CVE-2026-10002"))
+
+    def test_a_package_with_a_record_twice_under_one_path_is_neither_captured_nor_cut(self) -> None:
+        # the reproduction of 7384948430: the release publishes the size and SHA-256 of the whole package and the second
+        # member keeps the cveId; at b64fa7f2 capturar wrote complete=true and recortar took the last member
+        network = FakeNetwork()
+        members = members_of(network.bulk)
+        name, body = members[0]
+        doc = json.loads(body)
+        doc["containers"] = {"cna": {"affected": []}}  # the same cveId, other bytes
+        forged = cvelist_package(members + [(name, json.dumps(doc).encode())])
+        with tempfile.TemporaryDirectory() as tmp, self.selection():
+            good = Path(tmp) / "g" / "capture"
+            self.capture(network, good)  # the package of the closure, before it is forged
+            network.publish(forged)
+            capture = Path(tmp) / "f" / "capture"
+            with self.assertRaisesRegex(d46.EvidenceError, f"holds {re.escape(name)} twice"):
+                self.capture(network, capture)
+            self.assertFalse((capture / "coleta.json").exists())  # no capture, complete or not
+            reseal(good, "cvelist-bulk", forged)  # a capture whose package and release answer are swapped and resealed
+            reseal(good, "cvelist-release", network.bodies[d46.CVELIST_RELEASE_URL.format(tag=FakeNetwork.TAG)])
+            with self.assertRaisesRegex(d46.EvidenceError, f"holds {re.escape(name)} twice"):
+                d46.recortar(good, ROOT, Path(tmp) / "out", UNIT)
+
+    def test_the_cut_refuses_a_cve_the_package_does_not_hold(self) -> None:
+        # a capture that claims to be complete, over a package without a record the cut needs: refused by name
+        network = FakeNetwork()
+        with tempfile.TemporaryDirectory() as name, self.selection():
+            capture = Path(name) / "capture"
+            self.capture(network, capture)
+            with mock.patch.object(d46.Package, "record", lambda self, cve: None):
+                with self.assertRaisesRegex(d46.EvidenceError, "is not in the cvelistV5 package"):
+                    d46.recortar(capture, ROOT, Path(name) / "out", UNIT)
+
+    def test_no_authenticated_reader_is_left(self) -> None:
+        self.assertFalse(hasattr(d46, "_gh_reader"))
+        self.assertEqual(list(__import__("inspect").signature(d46.capturar).parameters),
+                         ["repo", "out", "unit", "version", "cvelist_tag", "cvelist_bulk"])
+        source = (ROOT / "pipeline/scripts/d46_non_regression.py").read_text()
+        self.assertNotIn('"gh", "api"', source)
+        self.assertNotIn("https://api.github.com/advisories/", source)
+        self.assertNotIn("https://cveawg.mitre.org/api/cve/", source)  # the CVE records come from the c1's package
+
+
 class ReleaseDataConfinementTests(unittest.TestCase):
     """REPO_ROOT is a candidate tree read as data (#320 review, P2 of 7293942714): its PINS and assessment.json are
     read confined to it by the trusted resolver, never through a symbolic link at any component, and the release

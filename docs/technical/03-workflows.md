@@ -1,7 +1,7 @@
 # 3. Catálogo dos workflows
 
 Todos os 27 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
-`322a6de9`. Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`188b02c9` (27 arquivos, 21 com o nome `Factory - `; só o `cycle-schedule.yml` e o `mechanical-update.yml` mudaram desde `322a6de9`). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
 `aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.23). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
@@ -55,7 +55,10 @@ confere todos). O job `evaluate` só lê e registra; o job `dispatch` despacha o
 comentário 7372355683). O primeiro evento agendado depois disso, run `47116615496`, despachou um único ciclo
 (`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
 durante o ciclo (#179, comentário 7380229789). No mesmo `schedule`, o passo `Dispatch mechanical PINs` do job `dispatch`
-despacha `mechanical-update-open.yml` para os pedidos de pino. Para desligar os dois despachos, a variável
+despacha `mechanical-update-open.yml` para os pedidos de pino; e os passos `Record the mechanical merge intent` e `Dispatch mechanical merge`
+(`cycle_runner.py dispatch-pin-merge`) despacham `mechanical-update.yml`, só na tentativa 1 do `schedule` e só com
+`MECHANICAL_UPDATE_ENABLED` igual a `true`. Essa segunda variável **não existe** no repositório (GET da lista de variáveis), então o despacho
+do merge mecânico está implementado e **desativado**. Para desligar os despachos, a variável
 `CYCLE_DEV_SCHEDULE_ENABLED` deixa de valer `true`. Um ciclo agendado que chegue à promoção ainda não está comprovado
 (capítulo 9, seção 9.5).
 
@@ -1040,8 +1043,8 @@ detecção é o `self-healing-detection-dev.yml` (seção 3.20), manual: sem um 
 ## 3.15 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
 
 **Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
-receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o orquestrador (#179) é o chamador
-futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o chamador automático é o job `dispatch` do `cycle-schedule.yml` (seção 3.13), no `schedule`, só com `MECHANICAL_UPDATE_ENABLED`
+igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
 
 **Dois jobs, duas credenciais.**
 
@@ -1079,6 +1082,8 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 (`actions: read`, sem secret) é o único passo que envia o prefixo do recibo e termina o run em falha se o recibo não for sucesso. A entrada do workflow continua sendo só `pr`.
 
 **Head esperado (#218).** O `workflow_dispatch` exige `expected_head_sha`, um SHA completo (40 hex minúsculos), em todo despacho, inclusive o manual. O primeiro passo que lê o PR (`head`) encerra o run com HOLD se o head lido for outro, antes de qualquer checkout ou decisão; o `verify` recusa de novo (`EXPECTED_HEAD_DIVERGED`) em vez de produzir decisão elegível, e o executor mantém o PUT condicional ao `sha`, de modo que um head que mude entre a leitura e a escrita não entra. Campo ausente ou fora do formato é `EXPECTED_HEAD_INVALID`. A decisão e o recibo (`schema_version` 2) registram `expected_head_sha` e `observed_head_sha`; o `head_sha` decidido é sempre o esperado, e é `null` na recusa. A base fica apenas registrada.
+
+**Classe `coverage_evidence` (#218, ato 7/8, em construção).** Um PR da classe traz a evidência de cobertura D41/D46 de uma release nova do binário oficial do Node e só é elegível se cada arquivo for, byte a byte, o que o código protegido recalcula (`pipeline/scripts/mechanical_update_coverage.py`); nada aceita, e a aceitação automática depende da decisão do Owner. A decisão usa fatos próprios e fechados (`pr`, `commit_details`, `checks`, `proposal` com `change_class` `coverage_evidence`, `coverage`), os mesmos controles da atualização de receita (autor, commits, checks, base atual) e a branch `mechanical/<unidade>-coverage-<versão>`. Escopo: só a rota do binário oficial (`nodejs22`; a `nodejs24` usa o Wolfi e não tem sujeito). Caminhos: conjunto fechado sob `pipeline/release/<unidade>/` (`coverage/assessment.json`, `coverage/non-regression.json`, `coverage/d46-sources/`, `coverage/d41-closure/<sha256>.json` com até 8, `v<versão>/{PINS,SHASUMS256.txt,.sig}`), com limites próprios da classe (400 arquivos, 8 MiB por arquivo, 32 MiB no total; valores para ratificação do Owner). A cadeia de recálculo tem nove passos, cada um com a sua condição; enquanto o fechamento (c1) e a prova de fonte (c3) só avaliarem a release aprovada, a cadeia recusa com `TOOL_NOT_FOR_CANDIDATE` antes de qualquer passo de rede. No job `verify` de `mechanical-update.yml` a coleta é `collect_coverage` (`mechanical_update_verify.py`): a branch do abridor escolhe a classe; os arquivos do PR vêm dos objetos git do head (só caminhos do conjunto fechado, com os limites acima, e a pasta `candidate` igual a eles); o job adquire e monta ele mesmo a release assinada (`release_evidence.py adquirir` e `montar`, com o commit de confiança e o `.git` do checkout protegido), reproduz o `v<versão>` do PR a partir dela (`verificar`) e mede os tarballs da captura do próprio job, nunca os do PR. As ferramentas rodam com ambiente limpo (sem token), numa pasta nova (`--work-dir`, fora da pasta da decisão) e o job tem 90 minutos. Os arquivos de `v<versão>` são só os da versão reproduzida (os de outra versão da unidade recusam com `PATH_NOT_OF_THE_CLASS`); um fechamento herdado que o checkout protegido já tem com os mesmos bytes não precisa estar no PR. A classe nasce **desligada** no código (`COVERAGE_CLASS_ENABLED = False` em `mechanical_update_eligibility.py`, `HOLD CLASS_NOT_ENABLED`): só o ato 7 registrado do Owner a liga, e o interruptor `MECHANICAL_UPDATE_ENABLED` não a leva junto. O caminho da atualização de receita não muda.
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
@@ -1220,7 +1225,7 @@ fica no resumo do job.
 
 **Estado.** Houve execução hospedada com PASS: run 47057470873, tentativa 1, sobre a `develop` `47d1eb63`, registrada
 no #41 (comentário 7370954461). O PASS é a releitura do recibo de identidade da HOM contra o pin integrado. Ele **não**
-é uma promoção HOM nem prova a operação de HOM; a política de promoção HOM segue desabilitada (`policies/promotion/HOM.json`).
+é uma promoção HOM nem prova a operação de HOM; a promoção HOM aconteceu depois, no run `promote-hom.yml` `47150577464` (seção 3.23).
 
 ## 3.22 `identity-gate.yml`: gate de identidade com base protegida
 
@@ -1244,8 +1249,10 @@ coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem 
 
 **Estado.** Os três foram instalados em `.github/workflows/` pelo PR #357, a partir dos moldes de `pipeline/hom/`, e têm
 contrato testado offline (`tests/contracts/test_identity_matrix_workflow_binding.py`, `test_artifact_retention.py`
-e `test_workflow_dependencies.py`). **Este guia não leu nenhum run hospedado deles, e a política de promoção HOM segue
-desabilitada** (`policies/promotion/HOM.json`: `enabled: false`). Nada nesta seção descreve a HOM como operacional.
+e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada só para `nodejs24`
+(`policies/promotion/HOM.json`: `enabled: true`). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
+(tentativa 1, sobre a `develop` `94cf467e`, success), com leitura independente `PROMOTED` e aceite no #42 (comentário
+7399010511). É uma promoção, de uma unidade; não prova recorrência nem operação contínua da HOM.
 
 **Propriedades comuns** (lidas nos YAMLs): só `workflow_dispatch`; `permissions: contents: none` no topo e, em cada job,
 `contents: read`, `actions: read` e `id-token: write`; os jobs só rodam no repositório esperado, em `refs/heads/develop`
@@ -1260,5 +1267,5 @@ repositório, nunca do texto do repositório.
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
-exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). Nesta árvore a política HOM está
-desabilitada, e estes workflows recusam sem promover.
+exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
+unidade, estes workflows recusam sem promover. Só há despacho manual: o elo automático do resultado DEV para a HOM é da #240.

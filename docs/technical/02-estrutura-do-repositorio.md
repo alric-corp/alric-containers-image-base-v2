@@ -75,7 +75,7 @@ Os subdiretórios `<membro>.oci/`, `reports/` e `upload-*` que o build cria dent
 | --- | --- |
 | `producers.json` | Produtores aceitos (repositório e identificadores numéricos) |
 | `promotion/DEV.json` | Política de promoção de DEV: habilitada, as doze unidades com seus membros, `soak_hours` 0 |
-| `promotion/HOM.json` | Política de HOM: **desabilitada**, sem unidades, `soak_hours` 0 (o HOM não tem piso de soak desde a D51; antes era 6) |
+| `promotion/HOM.json` | Política de HOM: **habilitada** só para `nodejs24` (`nodejs24` e `nodejs24-dev`), `soak_hours` 0 (o HOM não tem piso de soak desde a D51; antes era 6) |
 | `quarantine.json` | Digests de índice em quarentena; a lista está vazia |
 
 A CLI lê esses arquivos pelo `drivers/policy_files.py` e registra o SHA-256 de cada um

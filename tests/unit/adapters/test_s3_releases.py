@@ -176,6 +176,29 @@ class PortReadTests(unittest.TestCase):
         self.assertEqual(sorted(str(rid) for rid in adapter.release_ids(PRODUCER)),
                          ['r42346308351-a1', 'r42346308351-a2'])
 
+    def test_inventory_reads_listed_versions_across_producers_without_a_write(self):
+        _, transport, adapter = arrangement(page_size=1)
+        foreign = ReleaseRef(ProducerIdentity('example/other', 789, 456), RID)
+        adapter.create_release(release(), PROVENANCE)
+        adapter.create_release(release(foreign), PROVENANCE)
+        adapter.create_approval(approval(), APPROVER)
+        transport.reset_mock()
+        observed = adapter.release_inventory()
+        self.assertEqual(set(observed), {release(), release(foreign)})
+        self.assertEqual(names(transport), ['list_versions', 'list_versions', 'get_version', 'get_version'])
+
+    def test_inventory_rejects_an_incoherent_record_or_more_than_one_version(self):
+        bucket, transport, adapter = arrangement(page_size=1)
+        foreign = encode_release(release(OTHER_REF), {**PROVENANCE, 'source_attempt': '2'})
+        bucket.put_object(RELEASE_KEY, foreign)
+        with self.assertRaises(RecordIntegrityError):
+            adapter.release_inventory()
+        bucket.put_object(RELEASE_KEY, encode_release(release(), PROVENANCE))
+        transport.reset_mock()
+        with self.assertRaises(RecordIntegrityError):
+            adapter.release_inventory()
+        self.assertNotIn('get_version', names(transport))
+
     def test_v1_promotion_is_always_confirmed_absent(self):
         _, _, adapter = arrangement()
         self.assertIsNone(adapter.v1_promotion(REF))

@@ -42,17 +42,23 @@ Em resumo, na `develop` lida para esta revisão:
 - **Implementado e integrado:** o pacote, o catálogo, a CLI e os workflows manuais da cadeia DEV
   (qualquer unidade do catálogo, uma por release). Há também um avaliador agendado do ciclo, que
   decide, registra e, com a variável `CYCLE_DEV_SCHEDULE_ENABLED` ligada, despacha o ciclo DEV
-  elegível, e uma atualização mecânica de receitas, manual e desligada por padrão.
+  elegível, e uma atualização mecânica de receitas, manual e desligada por padrão. O despacho do
+  merge mecânico pelo avaliador está implementado, mas desativado: depende da variável
+  `MECHANICAL_UPDATE_ENABLED`, que não existe no repositório.
 - **Demonstrado no DEV:** a cadeia de unidades individuais (por exemplo `python3-13` e `go1-26`),
   com as ressalvas dos guias, e a primeira execução completa do ciclo DEV: o run `47062837709`
   (`nodejs24`, D54 de 03/12) despachou build, assinatura, registro, smoke, aprovação, promoção e
   leitura independente, todos em success (#179, comentários 7372105461 e 7372109268).
 - **Primeiro ciclo agendado:** o evento `schedule` `47116615496` despachou um único ciclo
   (`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`)
-  porque a `develop` avançou durante o ciclo (#179, comentário 7380229789).
-- **HOM:** a fundação está provisionada, o read-back D57 hospedado terminou em PASS e os três workflows de
-  HOM estão instalados em `.github/workflows/` (PR #357). A política de promoção HOM segue desabilitada na
-  `develop`: não há promoção HOM nem execução hospedada desses três workflows.
+  porque a `develop` avançou durante o ciclo (#179, comentário 7380229789). Esse `HOLD` foi encerrado
+  de forma governada (`CLOSED_AFTER_DEVELOP_MOVED`) pelo run manual `47257725340`, sem despacho nem
+  escrita AWS (#235, comentário 7399897036).
+- **HOM:** a fundação está provisionada, o read-back D57 hospedado terminou em PASS, os três workflows de
+  HOM estão instalados em `.github/workflows/` (PR #357) e a política de promoção HOM está habilitada só para
+  `nodejs24`. A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
+  na leitura independente (aceite no #42, comentário 7399010511). Os workflows de HOM só recebem
+  `workflow_dispatch`: o elo automático do resultado DEV para a HOM não existe (#240).
 - **Ainda não comprovado:** um ciclo agendado que chegue à promoção e à leitura independente.
   Nenhum guia descreve a recorrência ponta a ponta como operacional.
 

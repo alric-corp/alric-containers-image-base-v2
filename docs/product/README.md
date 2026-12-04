@@ -291,7 +291,7 @@ Está no ramo `develop` (testado por CI):
 - O registro de release e a aprovação para **várias unidades** (Issue #117, F-1), sobre o modelo
   de registros, com revisão independente PASS (comentário 6888396471).
 - Política de promoção DEV (`policies/promotion/DEV.json`) com as doze unidades. A política HOM
-  existe, desabilitada.
+  existe e está habilitada só para `nodejs24`.
 - Roteiros e contratos em `docs/engineering/` e decisões em `docs/adr/`.
 
 ### 7.2 Validado offline
@@ -354,13 +354,15 @@ Não use como pronto:
 - **12/12 unidades em `stable`**: depende da `nodejs22` e da primeira cadeia de `go1-27`, `nodejs26` e
   `python3-15`, depois do apply dos seis repositórios (D17).
 - **HOM** (ambiente de homologação): a fundação está provisionada e o read-back D57 hospedado terminou em PASS (run
-  47057470873). Os três workflows de HOM estão instalados (PR #357), mas a política de promoção HOM segue
-  desabilitada e nenhuma execução hospedada deles foi lida. **Não há promoção HOM**; não use HOM como ambiente de
-  consumo.
+  47057470873). Os três workflows de HOM estão instalados (PR #357) e a política de promoção HOM está habilitada só para
+  `nodejs24`. A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
+  na leitura independente (aceite no #42, comentário 7399010511). Isso vale para essa unidade e essa release; não use
+  HOM como ambiente de consumo.
 - **Automação programada:** o avaliador agendado (`cycle-schedule.yml`) decide, registra e, com a variável
   `CYCLE_DEV_SCHEDULE_ENABLED` ligada (desde 2026-12-03T08:29:20Z, #179, comentário 7372355683), despacha o ciclo
   elegível. O primeiro evento agendado, run `47116615496`, despachou um ciclo de `go1-26` que parou em `HOLD` antes do
-  registro porque a `develop` avançou durante o ciclo (#179, comentário 7380229789). Um ciclo agendado que chegue à
+  registro porque a `develop` avançou durante o ciclo (#179, comentário 7380229789); esse `HOLD` foi encerrado de forma
+  governada (`CLOSED_AFTER_DEVELOP_MOVED`, run `47257725340`, #235, comentário 7399897036). Um ciclo agendado que chegue à
   promoção **ainda não está comprovado**. Rebuild periódico e detecção automática de versões novas não estão em
   operação.
 

@@ -21,6 +21,7 @@ real workflows do with these inputs. No network, no AWS, no real dispatch.
 Run from the repository root:
     <python> -m unittest discover -s build_tests -t build_tests -p 'test_cycle_runner.py' -v
 """
+import base64
 import contextlib
 import copy
 import hashlib
@@ -5027,7 +5028,7 @@ class PinDeliveryTests(unittest.TestCase):
             return self.github.page('workflow_runs', sorted(rows, key=lambda r: -r['run_number']), query)
         return self.original_get(path, query)
 
-    def admit(self, run):
+    def admit(self, run, *, observe_merge=False):
         self.root = self.folder / str(run)
         self.root.mkdir()
         add_run(self.github, run, 'cycle-schedule.yml', 'schedule', SHA, self.created, event='schedule')
@@ -5037,7 +5038,16 @@ class PinDeliveryTests(unittest.TestCase):
                                CYCLE_DEV_SCHEDULE_ENABLED='true', SCHEDULE_CRON=self.schedule.SCHEDULE_CRONS[0],
                                GITHUB_STEP_SUMMARY=str(self.root / 'summary'), GITHUB_OUTPUT=str(self.root / 'outputs'),
                                GITHUB_REPOSITORY_ID='12345')
-        decision = {'trigger': {'event': 'schedule'}, 'repository': R, 'evaluation': {'sha': SHA, 'attempt': '1', 'run_id': str(run), 'evaluated_at': self.created,
+        if observe_merge:
+            self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        decision = {'record': self.schedule.RECORD, 'schema_version': self.schedule.SCHEMA, 'trigger': {'event': 'schedule'},
+                    'repository': R, 'gates': {'active_runs': {'state': 'OK'}},
+                    'verdict': {'decision': 'ELIGIBLE', 'eligible': [], 'pin_updates': [
+                        {'unit': pin['unit'], 'action': 'PIN_UPDATE_REQUEST', 'dedup_key': pin['key'], 'packages': pin['pins']}
+                        for pin in self.pins]},
+                    'units': [{'unit': pin['unit'], 'decision': 'ELIGIBLE', 'action': 'PIN_UPDATE_REQUEST', 'dedup_key': pin['key'],
+                               'pin_update': {'dedup_key': pin['key'], 'packages': pin['pins']}} for pin in self.pins],
+                    'evaluation': {'sha': SHA, 'attempt': '1', 'run_id': str(run), 'evaluated_at': self.created,
                     'window': {'id': self.created[:10] + 'T00:00:00Z'}}, 'budget': {'cycle_runs_per_day': {'limit': 12}}}
         self.did = add_artifact(self.github, run, SHA, f'cycle-schedule-decision-r{run}-a1', record_zip(decision, 'cycle-schedule-decision.json'))
         self.envelope = {'record': 'cycle-schedule-pin-requests', 'schema_version': 1, 'repository': R, 'sha': SHA,
@@ -5085,17 +5095,17 @@ class PinDeliveryTests(unittest.TestCase):
     def digest(self, identifier):
         return self.github.artifacts[identifier]['digest'][7:]
 
-    def invoke(self, **over):
+    def invoke(self, *, command='dispatch-pin-requests', transport=None, **over):
         hid, hdigest = self.checkpoints.get(int(self.env['GITHUB_RUN_ID']), (999999999991, '0' * 64))
         values = {'sha': SHA, 'decision_run': self.env['GITHUB_RUN_ID'], 'decision_attempt': '1',
                   'artifact_id': self.did, 'artifact_sha256': self.digest(self.did),
                   'request_artifact_id': self.rid, 'request_artifact_sha256': self.digest(self.rid),
                   'history_artifact_id': hid, 'history_artifact_sha256': hdigest, **over}
-        argv = ['dispatch-pin-requests']
+        argv = [command]
         for key, value in values.items():
             argv.extend(('--' + key.replace('_', '-'), str(value)))
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            code = runner.main(argv, self.env, reader=self.github, fetcher=self.github, transport=self,
+            code = runner.main(argv, self.env, reader=self.github, fetcher=self.github, transport=transport or self,
                                clock=lambda: self.now, sleep=lambda _: None)
         return code, out.getvalue() + err.getvalue()
 
@@ -5384,6 +5394,434 @@ class PinDeliveryTests(unittest.TestCase):
                     code, output = self.invoke()
                 self.assertEqual((code, self.posts), (3, []))
                 self.assertIn('PIN_ARTIFACT_IDENTITY', output)
+
+    def opened_merge(self, open_base=SHA):
+        self.assertEqual(self.invoke()[0], 0)
+        self.complete(46390000001, self.pins[0], 'OPENED', base_sha=open_base, trusted_sha=open_base)
+        self.complete(46390000002, self.pins[1], 'NOOP')
+        self.github.runs[self.parent]['created_at'] = '2026-12-01T11:18:40Z'
+        self.steps[self.parent].extend([
+            {'name': runner.PIN_MERGE_UPLOAD_STEP, 'number': 3, 'status': 'completed', 'conclusion': 'skipped'},
+            {'name': runner.PIN_MERGE_POST_STEP.rstrip(), 'number': 4, 'status': 'completed', 'conclusion': 'skipped'},
+        ])
+        self.admit(self.parent + 1)
+        self.schedule.scheduled_selection = lambda record, **context: {
+            'action': 'PIN_UPDATE_REQUEST', 'window': None, **self.pins[0]}
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        unit = self.pins[0]['unit']
+        version = self.pins[0]['pins'][0]['available']
+        self.merge_commit = 'e' * 40
+        self.merge_base = SHA
+        self.pr = {'number': 373, 'state': 'open', 'merged': False, 'draft': False, 'mergeable_state': 'clean',
+                   'head': {'sha': OTHER_SHA, 'ref': f'mechanical/{unit}-{version}', 'repo': {'full_name': R}},
+                   'base': {'sha': SHA, 'ref': 'develop', 'repo': {'full_name': R}}}
+        policy = json.loads((ROOT / 'pipeline/mechanical-update/D19.json').read_bytes())
+        self.checks = [{'id': n, 'name': name, 'status': 'completed', 'conclusion': 'success',
+                        'head_sha': OTHER_SHA, 'app': {'slug': policy['required_checks_app']}}
+                       for n, name in enumerate(policy['required_checks'], 1)]
+        read = self.github.get
+
+        def mechanical_get(path, query):
+            base = f'/repos/{R}'
+            if path == base + '/contents/' + runner.SCHEDULE_PATH:
+                self.api_reads += 1
+                data = b'run: cycle_runner.py dispatch-pin-merge\n'
+                return 200, {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(data).decode(), 'size': len(data),
+                             'sha': hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).hexdigest()}
+            if path == base + '/actions/workflows/cycle-schedule.yml/runs' and query.get('created'):
+                self.api_reads += 1
+                rows = [self.github.body(run) for run in self.github.runs.values() if run['workflow'] == 'cycle-schedule.yml' and
+                        run['event'] == 'schedule' and run['created_at'] >= query['created'].removeprefix('>=')]
+                return self.github.page('workflow_runs', rows, query)
+            if path == base + '/pulls/373':
+                self.api_reads += 1
+                return 200, copy.deepcopy(self.pr)
+            if path == base + f'/commits/{OTHER_SHA}/check-runs':
+                self.api_reads += 1
+                return self.github.page('check_runs', self.checks, query)
+            if path == base + '/commits/' + self.merge_commit:
+                self.api_reads += 1
+                return 200, {'sha': self.merge_commit, 'parents': [{'sha': self.merge_base}, {'sha': OTHER_SHA}]}
+            return read(path, query)
+
+        self.github.get = mechanical_get
+
+    def prepare_merge_attempt(self):
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual(code, 0, output)
+        self.assertIn('MERGE_READY', output)
+        intent = json.loads(path.read_bytes())
+        run = int(self.env['GITHUB_RUN_ID'])
+        op = intent['operation']
+        identifier = add_artifact(self.github, run, SHA, runner.PIN_MERGE_INTENT + op, record_zip(intent, 'merge-intent.json'))
+        self.github.artifacts[identifier]['workflow_run'].update(head_branch='develop', repository_id=12345, head_repository_id=12345)
+        self.steps[run].extend([
+            {'name': runner.PIN_MERGE_UPLOAD_STEP, 'number': 3, 'status': 'completed', 'conclusion': 'success'},
+            {'name': runner.PIN_MERGE_POST_STEP + op, 'number': 4, 'status': 'in_progress', 'started_at': self.created},
+        ])
+        return intent, {'merge_operation': op, 'merge_intent_id': identifier, 'merge_intent_sha256': self.digest(identifier),
+                        'merge_reads': intent['reads']}
+
+    def seal_merge_child(self, identifier, result, reasons=(), *, multiline=False, **changes):
+        add_run(self.github, identifier, runner.PIN_MERGE_WORKFLOW, 'mechanical update PR 373', SHA, self.created,
+                conclusion='success' if result in ('MERGED', 'ALREADY_MERGED') else 'failure')
+        doc = {'receipt': 'mechanical-update-merge', 'schema_version': 2, 'run_id': str(identifier), 'run_attempt': '1',
+               'pr': '373', 'unit': self.pins[0]['unit'], 'version': self.pins[0]['pins'][0]['available'], 'head_sha': OTHER_SHA,
+               'expected_head_sha': OTHER_SHA, 'observed_head_sha': OTHER_SHA, 'base_sha': self.merge_base,
+               'trusted_sha': self.merge_base, 'decision_sha256': 'a' * 64,
+               'merge_commit_sha': self.merge_commit if result in ('MERGED', 'ALREADY_MERGED') else None,
+               'result': result, 'exit': runner.PIN_MERGE_EXITS[result], 'reasons': [{'code': code, 'detail': ''} for code in reasons]}
+        doc.update(changes)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('merge-receipt.json', json.dumps(doc, sort_keys=True, indent=2 if multiline else None) + '\n')
+        artifact = add_artifact(self.github, identifier, SHA, f'factory-v2-mechanical-update-merge-receipt-r{identifier}-a1', buffer.getvalue())
+        self.github.artifacts[artifact]['workflow_run'].update(head_branch='develop', repository_id=12345, head_repository_id=12345)
+        return artifact
+
+    def test_mechanical_merge_uses_an_authenticated_intent_and_reads_the_exact_terminal_receipt(self):
+        self.opened_merge()
+        intent, fields = self.prepare_merge_attempt()
+        self.assertEqual((intent['subject']['child_run'], intent['subject']['head_sha'], intent['subject']['key']),
+                         (46390000001, OTHER_SHA, self.pins[0]['key']))
+        self.assertNotEqual(intent['decision']['artifact_id'], intent['request']['artifact_id'])
+        identifier = 46390000003
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.seal_merge_child(identifier, 'MERGED')
+                self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+                self.github.head = self.merge_commit
+                return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+            self.assertEqual(code, 0, output)
+            self.assertIn('"result":"MERGED"', output)
+            self.assertIn('"merge_run":46390000003', output)
+            self.assertEqual(self.posts[-1]['body'], {'ref': 'develop', 'inputs': {'pr': '373', 'expected_head_sha': OTHER_SHA}})
+            self.assertEqual(len(self.posts), 3)
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+            self.assertEqual((code, len(self.posts)), (3, 3), output)
+            self.assertIn('PIN_MERGE_PRIOR_INTENT_UNKNOWN', output)
+
+    def test_mechanical_merge_pending_checks_do_not_create_an_intent_or_dispatch(self):
+        self.opened_merge()
+        self.checks[0].update(status='in_progress', conclusion=None)
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('CI_INCONCLUSIVE', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_lost_intent_and_inconclusive_effect_never_dispatch_again(self):
+        self.opened_merge()
+        intent, fields = self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='failure', completed_at=self.created)
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        path = self.root / 'prepared.json'
+        for lose in (False, True):
+            if lose:
+                del self.github.artifacts[fields['merge_intent_id']]
+            code, output = self.invoke(prepare_merge=path)
+            self.assertEqual((code, len(self.posts)), (0, 2), output)
+            self.assertIn('PIN_MERGE_PRIOR_INTENT_UNKNOWN', output)
+            self.assertFalse(path.exists())
+        self.assertEqual(intent['subject']['key'], self.pins[0]['key'])
+
+    def test_mechanical_merge_retry_requires_an_authenticated_pending_receipt(self):
+        self.opened_merge()
+        first, _ = self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
+        pending = self.seal_merge_child(46390000003, 'HOLD', ['PR_NOT_CLEAN'])
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        second, _ = self.prepare_merge_attempt()
+        self.assertEqual(second['subject'], first['subject'])
+        self.assertEqual(second['previous'], {'id': pending, 'digest': 'sha256:' + self.digest(pending)})
+        self.assertNotEqual(second['operation'], first['operation'])
+        self.assertEqual(len(self.posts), 2)
+
+    def test_mechanical_merge_receipt_of_another_head_holds_without_new_submission(self):
+        self.opened_merge()
+        self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
+        self.seal_merge_child(46390000003, 'HOLD', ['PR_NOT_CLEAN'], observed_head_sha='f' * 40)
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_RECEIPT_UNKNOWN', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_preserves_binding_across_a_new_base(self):
+        self.opened_merge(open_base='a' * 40)
+        intent, fields = self.prepare_merge_attempt()
+        self.assertEqual(intent['subject']['base_sha'], 'a' * 40)
+        self.assertEqual(intent['producer']['sha'], SHA)
+        identifier = 46390000003
+        base_seen_by_verifier = 'b' * 40
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.merge_base = base_seen_by_verifier
+                self.seal_merge_child(identifier, 'MERGED')
+                self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+                self.github.head = self.merge_commit
+                return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (0, 3), output)
+        self.assertIn('"result":"MERGED"', output)
+        self.assertIn(f'"merge_base_sha":"{base_seen_by_verifier}"', output)
+
+    def test_mechanical_merge_head_moved_before_verify_stays_held(self):
+        self.opened_merge()
+        _, fields = self.prepare_merge_attempt()
+        identifier = 46390000003
+        observed_head = 'f' * 40
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.seal_merge_child(identifier, 'HOLD', ['EXPECTED_HEAD_DIVERGED'], observed_head_sha=observed_head, head_sha=None,
+                                      unit=None, version=None, base_sha=None, decision_sha256=None)
+                self.pr['head']['sha'] = observed_head
+                return {'status': 200, 'body': {'workflow_run_id': identifier}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (0, 3), output)
+        self.assertIn('"result":"HOLD"', output)
+        self.assertIn(f'"observed_head_sha":"{observed_head}"', output)
+        self.assertIn('EXPECTED_HEAD_DIVERGED', output)
+        self.assertEqual(self.pr['merged'], False)
+
+    def test_mechanical_merge_only_accepts_the_v2_receipt_bound_to_the_opened_head(self):
+        self.opened_merge()
+        intent, _ = self.prepare_merge_attempt()
+        identifier = 46390000003
+        service = runner.ScheduledPinMerge(SHA, self.parent + 1, 1, self.did, self.digest(self.did),
+                                           self.github, self.github, lambda: self.now)
+        service.authorize_cron(self.env)
+        for change in ({'schema_version': 1}, {'expected_head_sha': 'f' * 40}, {'observed_head_sha': None}, {'head_sha': 'f' * 40},
+                       {'exit': '3'}, {'merge_commit_sha': 'abcd'}, {'trusted_sha': 'f' * 40},
+                       {'run_id': '1'}, {'pr': 373}, {'extra': 'unknown'}, {'multiline': True}):
+            with self.subTest(change=change):
+                artifact = self.seal_merge_child(identifier, 'MERGED', **change)
+                try:
+                    with self.assertRaises(runner.Hold) as hold:
+                        service.merge_receipt(self.github.runs[identifier], intent['subject'], SHA)
+                    self.assertEqual(hold.exception.code, 'PIN_MERGE_RECEIPT_UNKNOWN')
+                finally:
+                    del self.github.artifacts[artifact]
+        artifact = self.seal_merge_child(identifier, 'ALREADY_MERGED')
+        receipt = service.merge_receipt(self.github.runs[identifier], intent['subject'], SHA)
+        self.assertEqual((receipt['result'], receipt['observed_head_sha'], receipt['merge_artifact']['id']),
+                         ('ALREADY_MERGED', OTHER_SHA, artifact))
+
+    def test_mechanical_merge_cannot_clear_old_attempt_if_the_child_was_rerun(self):
+        self.opened_merge()
+        self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
+        self.seal_merge_child(46390000003, 'HOLD', ['PR_NOT_CLEAN'])
+        self.github.runs[46390000003]['run_attempt'] = 2
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_PRIOR_INTENT_UNKNOWN', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_missing_intent_reads_the_original_open_sender_even_if_created_before_the_open(self):
+        self.opened_merge()
+        service = runner.ScheduledPinMerge(SHA, self.parent + 1, 1, self.did, self.digest(self.did),
+                                           self.github, self.github, lambda: self.now)
+        operation = service.merge_op({'key': self.pins[0]['key'], 'pr': 373, 'head_sha': OTHER_SHA}, None)
+        self.steps[self.parent][-1].update(name=runner.PIN_MERGE_POST_STEP + operation, conclusion='failure')
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_PRIOR_INTENT_UNKNOWN', output)
+        self.assertFalse(path.exists())
+        del self.steps[self.parent][-1]
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_HISTORY_UNKNOWN', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_only_reconciles_unknown_effect_from_the_same_parents_and_protected_ref(self):
+        self.opened_merge()
+        self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='failure', completed_at=self.created)
+        artifact = self.seal_merge_child(46390000003, 'MERGE_OUTCOME_UNKNOWN', ['MERGER_NO_EXIT'])
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_EFFECT_UNKNOWN', output)
+
+        self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+        self.github.head = self.merge_commit
+        self.merge_base = 'b' * 40
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_EFFECT_UNKNOWN', output)
+        self.assertIn(f'"decided_merge_base_sha":"{SHA}"', output)
+        self.assertIn(f'"observed_merge_parents":["{self.merge_base}","{OTHER_SHA}"]', output)
+
+        self.merge_base = SHA
+        tip = 'f' * 40
+        self.github.head = tip
+        self.github.compares[self.merge_commit, tip] = (200, compare_body(self.merge_commit, tip, [], [], 'identical', 0, 0))
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_EFFECT_UNKNOWN', output)
+
+        self.github.history = [(self.merge_commit, []), (tip, ['pipeline/recipes/example.yml'])]
+        del self.github.compares[self.merge_commit, tip]
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('MERGE_RECONCILED', output)
+        self.assertIn(f'"id":{artifact}', output)
+        self.assertIn('"merge_run":46390000003', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_with_closed_pr_still_requires_a_nominal_v2_receipt(self):
+        self.opened_merge()
+        self.prepare_merge_attempt()
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
+        self.seal_merge_child(46390000003, 'MERGED', schema_version=1)
+        self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+        self.github.head = self.merge_commit
+        self.admit(self.parent + 2)
+        self.env['MECHANICAL_UPDATE_ENABLED'] = 'true'
+        path = self.root / 'prepared.json'
+        code, output = self.invoke(prepare_merge=path)
+        self.assertEqual((code, len(self.posts)), (0, 2), output)
+        self.assertIn('PIN_MERGE_RECEIPT_UNKNOWN', output)
+        self.assertNotIn('MERGE_RECONCILED', output)
+        self.assertFalse(path.exists())
+
+    def test_mechanical_merge_refuses_immediate_readback_of_another_decided_base(self):
+        self.opened_merge()
+        _, fields = self.prepare_merge_attempt()
+        child = 46390000003
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                self.seal_merge_child(child, 'MERGED_UNVERIFIED', ['MERGE_READ_BACK'])
+                self.merge_base = 'b' * 40
+                self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+                self.github.head = self.merge_commit
+                return {'status': 200, 'body': {'workflow_run_id': child}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (3, 3), output)
+        self.assertIn('PIN_MERGE_EFFECT_UNKNOWN', output)
+        self.assertIn('"receipt_result":"MERGED_UNVERIFIED"', output)
+        self.assertNotIn('MERGE_RECONCILED', output)
+
+    def test_mechanical_merge_rereads_late_receipt_on_a_cron_without_any_pin(self):
+        self.opened_merge()
+        intent, fields = self.prepare_merge_attempt()
+        child = 46390000003
+
+        class MergeTransport:
+            def dispatch(transport, request):
+                self.posts.append(request)
+                add_run(self.github, child, runner.PIN_MERGE_WORKFLOW, 'mechanical update PR 373', SHA, self.created,
+                        status='in_progress')
+                return {'status': 200, 'body': {'workflow_run_id': child}}
+
+        with unittest.mock.patch.object(self.schedule.Evaluation, 'ci', return_value={'state': 'OK'}):
+            code, output = self.invoke(command='dispatch-pin-merge', transport=MergeTransport(), **fields)
+        self.assertEqual((code, len(self.posts)), (0, 3), output)
+        self.assertIn('MERGE_IN_FLIGHT', output)
+        self.assertIn(f'factory-v2-mechanical-update-merge-receipt-r{child}-a1', output)
+
+        self.steps[self.parent + 1][-1].update(status='completed', conclusion='success', completed_at=self.created)
+        artifact = self.seal_merge_child(child, 'MERGED')
+        self.pr.update(state='closed', merged=True, merge_commit_sha=self.merge_commit)
+        self.github.head = self.merge_commit
+        self.pins = []
+        for offset in range(2, 6):
+            parent = self.parent + offset
+            self.admit(parent)
+            self.github.runs[parent].update(status='completed', conclusion='startup_failure' if offset == 4 else 'success')
+            self.steps[parent] = [{'name': runner.PIN_POST_STEP.rstrip(), 'number': 2, 'status': 'completed',
+                                   'conclusion': 'skipped'}]
+        before = self.api_reads
+        with unittest.mock.patch.object(self.schedule, 'scheduled_selection', side_effect=AssertionError('read-only recovery')):
+            self.admit(self.parent + 6, observe_merge=True)
+        summary = (self.root / 'summary').read_text()
+        self.assertIn(f'"operation":"{intent["operation"]}"', summary)
+        self.assertIn(f'"merge_run":{child}', summary)
+        self.assertIn(f'"id":{artifact}', summary)
+        self.assertIn('"result":"MERGED"', summary)
+        self.assertEqual(self.api_reads - before, int(self.env['PIN_HISTORY_READS']))
+        self.assertLessEqual(int(self.env['PIN_HISTORY_READS']), self.schedule.SCHEDULE_AUTHORIZED['max_requests'])
+        self.assertEqual(len(self.posts), 3)
+
+        intent_id = fields['merge_intent_id']
+        original_zip = self.github.zips[intent_id]
+        swapped = dict(intent, decision=intent['request'], request=intent['decision'])
+        altered_zip = record_zip(swapped, 'merge-intent.json')
+        self.github.zips[intent_id] = altered_zip
+        self.github.artifacts[intent_id]['digest'] = 'sha256:' + hashlib.sha256(altered_zip).hexdigest()
+        self.admit(self.parent + 7, observe_merge=True)
+        summary = (self.root / 'summary').read_text()
+        self.assertIn('PIN_ARTIFACT_IDENTITY', summary)
+        self.assertNotIn('"result":"MERGED"', summary)
+
+        self.github.zips[intent_id] = original_zip
+        self.github.artifacts[intent_id]['digest'] = 'sha256:' + hashlib.sha256(original_zip).hexdigest()
+        del self.github.artifacts[intent['request']['artifact_id']]
+        self.admit(self.parent + 8, observe_merge=True)
+        summary = (self.root / 'summary').read_text()
+        self.assertIn('PIN_ARTIFACT_IDENTITY', summary)
+        self.assertNotIn('"result":"MERGED"', summary)
+        self.assertEqual(len(self.posts), 3)
+
+    def test_mechanical_merge_binds_the_order_and_priority_of_the_former_selection(self):
+        self.opened_merge()
+        intent, _ = self.prepare_merge_attempt()
+        reader = runner.ScheduledPinMerge(SHA, self.parent + 1, 1, self.did, self.digest(self.did),
+                                          self.github, self.github, lambda: self.now)
+        reader.authorize_cron(self.env)
+        artifacts = [item for item in self.github.artifacts.values() if item['workflow_run']['id'] == self.parent + 1]
+        reader.observed_merge_inputs(intent, artifacts)
+        with zipfile.ZipFile(io.BytesIO(self.github.zips[self.did])) as archive:
+            decision = json.loads(archive.read('cycle-schedule-decision.json'))
+
+        reversed_decision = dict(decision, units=list(reversed(decision['units'])),
+                                 verdict=dict(decision['verdict'], pin_updates=list(reversed(decision['verdict']['pin_updates']))))
+        with_cycle = dict(decision, units=[decision['units'][0], dict(decision['units'][1], action='CYCLE')])
+        for changed in (reversed_decision, with_cycle):
+            with self.subTest(units=changed['units']):
+                decision_zip = record_zip(changed, 'cycle-schedule-decision.json')
+                decision_hash = hashlib.sha256(decision_zip).hexdigest()
+                request_zip = record_zip(dict(self.envelope, artifact_sha256=decision_hash), 'pin-update-request.json')
+                request_hash = hashlib.sha256(request_zip).hexdigest()
+                for artifact, raw, digest in ((self.did, decision_zip, decision_hash), (self.rid, request_zip, request_hash)):
+                    self.github.zips[artifact] = raw
+                    self.github.artifacts[artifact]['digest'] = 'sha256:' + digest
+                altered = dict(intent, decision={'artifact_id': self.did, 'sha256': decision_hash},
+                               request={'artifact_id': self.rid, 'sha256': request_hash})
+                with self.assertRaises(runner.Hold) as refused:
+                    reader.observed_merge_inputs(altered, artifacts)
+                self.assertEqual(refused.exception.code, 'PIN_MERGE_PRIOR_INTENT_UNKNOWN')
+        self.assertEqual(len(self.posts), 2)
 
     def test_unrelated_malformed_title_cannot_block_a_different_authenticated_unit_and_key(self):
         add_run(self.github, 9999, runner.PIN_WORKFLOW, 'mechanical update open bad-unit malformed-key', SHA, self.created)
