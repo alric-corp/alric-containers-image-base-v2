@@ -53,6 +53,7 @@ class GitHub:
         self.develop = SHA
         self.runs = {}                    # run id -> run body
         self.children = {}                # workflow file -> run rows
+        self.first = {}                   # run id -> body of its first attempt, when it differs from the run
         self.fail = set()
         self.asked = []
 
@@ -74,6 +75,9 @@ class GitHub:
             return 200, {'total_count': len(rows), 'workflow_runs': rows}
         if path == f'{base}/branches/develop':
             return 200, {'commit': {'sha': self.develop}}
+        if path.startswith(f'{base}/actions/runs/') and path.endswith('/attempts/1'):
+            run = self.first.get(int(path.split('/')[-3])) or self.runs.get(int(path.split('/')[-3]))
+            return (200, dict(run, run_attempt=1)) if run else (404, {})
         if path.startswith(f'{base}/actions/runs/'):
             run = self.runs.get(int(path.split('/')[-1]))
             return (200, run) if run else (404, {})
@@ -117,11 +121,11 @@ class Base(unittest.TestCase):
     def link(self, **env):
         return link.Link({**self.env, **env}, self.github, self.fetcher, lambda: self.now)
 
-    def artifact(self, run, name, member, document, sha=SHA):
+    def artifact(self, run, name, member, document, sha=SHA, created='2026-12-05T08:19:00Z'):
         self.next_artifact += 1
         raw = zipped(member, document)
         row = {'id': self.next_artifact, 'name': name, 'workflow_run': {'id': run, 'head_sha': sha}, 'expired': False,
-               'digest': 'sha256:' + hashlib.sha256(raw).hexdigest()}
+               'digest': 'sha256:' + hashlib.sha256(raw).hexdigest(), 'created_at': created}
         self.fetcher.zips[row['id']] = raw
         self.github.artifacts.setdefault(run, []).append(row)
         if not any(r['id'] == run for r in self.github.schedule_runs):
@@ -140,6 +144,12 @@ class Base(unittest.TestCase):
                            'motivo': None, 'filho': {'workflow': link.STEPS[step], 'id': child, 'attempt': 1, 'sha': SHA}
                            if child else None})
         return intent
+
+    def child(self, run_id, intent, **changes):
+        """The run the intent's request created (authentic unless ``changes`` say otherwise)."""
+        body = dict(run_body(run_id, intent['workflow'], intent['titulo']), **changes)
+        self.github.runs[run_id] = body
+        return body
 
 
 class Authorization(Base):
@@ -228,15 +238,94 @@ class Prepare(Base):
                           {'sha': SHA, 'first_run': 'false', 'detection_run': '500', 'intent': token}))
 
     def test_a_detection_that_is_not_the_one_of_the_intent_is_never_named(self):
-        self.prior('deteccao', 800, receipt=link.SENT, child=500)
+        intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
         self.github.runs[500] = run_body(500, 'promote-dev.yml', 'x')
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+        # the first attempt authenticates, and the run read to enable the summary is no longer that detection
+        self.child(500, intent)
+        self.github.first[500] = dict(self.github.runs[500])
+        self.github.runs[500] = dict(self.github.runs[500], head_sha='c' * 40)
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+        # a read that fails is deferred, never decided
+        del self.github.runs[500]
         with self.assertRaises(link.Deferred) as deferred:
             self.prepare()
         self.assertEqual(deferred.exception.code, 'DETECCAO_ILEGIVEL')
 
+    def test_the_child_is_authenticated_on_every_path_by_its_first_attempt(self):
+        # review 7422804990, P2: actor, first attempt, creation window and the whole identity, or HOLD with no request
+        intent = self.prior('deteccao', 800)                  # no receipt: found by its title
+        cases = {'a person dispatched it': {'triggering_actor': {'login': 'someone'}},
+                 'created before the intent': {'created_at': '2026-12-05T08:10:00Z'},
+                 'created after the job': {'created_at': '2026-12-05T08:45:00Z'},
+                 'another commit': {'head_sha': 'c' * 40},
+                 'another branch': {'head_branch': 'other'}}
+        for name, changes in cases.items():
+            with self.subTest(name):
+                child = self.child(501, intent, **changes)
+                self.github.children[link.DETECTION] = [child]
+                with self.assertRaises(link.Hold) as hold:
+                    self.prepare()
+                self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+        # a re-run of the child keeps the identity of its first attempt
+        child = self.child(501, intent, status='in_progress', run_attempt=2)
+        self.github.first[501] = run_body(501, intent['workflow'], intent['titulo'])
+        self.github.children[link.DETECTION] = [child]
+        with self.assertRaises(link.Deferred) as deferred:
+            self.prepare()
+        self.assertEqual(deferred.exception.code, 'DETECCAO_EM_CURSO')
+        # an authentic child next to one with the same title that is not: HOLD
+        self.github.children[link.DETECTION] = [child, run_body(502, intent['workflow'], intent['titulo'])]
+        self.github.runs[502] = dict(run_body(502, intent['workflow'], intent['titulo']), triggering_actor={'login': 'someone'})
+        with self.assertRaises(link.Hold):
+            self.prepare()
+
+    def test_the_summary_child_is_authenticated_too(self):
+        # the summary step has no later read: its own authentication is the only one
+        intent = self.prior('resumo', 801)                   # no receipt: found by its title
+        self.github.children[link.SUMMARY] = [self.child(600, intent, triggering_actor={'login': 'someone'})]
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+
+    def test_a_summary_receipt_whose_child_is_on_another_commit_holds(self):
+        intent = self.prior('resumo', 801, receipt=link.SENT, child=600)
+        self.child(600, intent, head_sha='c' * 40)
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+
+    def test_two_authentic_children_of_one_title_hold(self):
+        intent = self.prior('deteccao', 800)
+        self.github.children[link.DETECTION] = [self.child(501, intent), self.child(503, intent)]
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_PRIOR_UNKNOWN')
+
+    def test_a_receipt_keeps_its_child_bound_to_the_intent(self):
+        intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
+        self.child(500, intent, display_title=intent['titulo'] + 'x')      # its first attempt is not the request
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
+        receipt_row = self.github.artifacts[800][1]
+        for changes in ({'sha': 'c' * 40}, {'workflow': 'resumo-diario.yml'}, {'attempt': 2}, {'id': '500'}):
+            with self.subTest(changes):
+                raw = zipped('receipt.json', {'intencao': intent, 'estado': link.SENT,
+                                              'filho': dict({'workflow': link.DETECTION, 'id': 500, 'attempt': 1, 'sha': SHA}, **changes)})
+                self.fetcher.zips[receipt_row['id']] = raw
+                receipt_row['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()
+                with self.assertRaises(link.Hold) as hold:
+                    self.prepare()
+                self.assertEqual(hold.exception.code, 'SELF_HEALING_HISTORY_NOT_READ')
+
     def test_the_day_ends_with_the_summary(self):
         self.prior('deteccao', 800, receipt=link.SENT, child=500)
-        self.prior('resumo', 801, receipt=link.SENT, child=600)
+        self.child(600, self.prior('resumo', 801, receipt=link.SENT, child=600))
         self.assertEqual(self.prepare(), {'action': 'NOTHING_DUE', 'motivo': 'DIA_CONCLUIDO', 'intent_key': ''})
 
     def test_an_intent_that_was_never_sent_frees_the_step_and_another_day_is_ignored(self):
@@ -257,9 +346,12 @@ class Prepare(Base):
             self.prepare()
         self.assertEqual((deferred.exception.code, deferred.exception.detail), ('DETECCAO_EM_CURSO', [501]))
         # the same title on another commit is not this child, and two children are never chosen between
-        self.github.children[link.DETECTION] = [dict(child, head_sha='c' * 40)]
+        other = dict(child, head_sha='c' * 40)
+        self.github.children[link.DETECTION] = [other]
+        self.github.runs[501] = other
         with self.assertRaises(link.Hold):
             self.prepare()
+        self.github.runs[501] = child
         self.github.children[link.DETECTION] = [child, dict(child, id=502)]
         with self.assertRaises(link.Hold):
             self.prepare()
@@ -269,17 +361,19 @@ class Prepare(Base):
             self.prepare()
 
     def test_two_requests_of_one_step_hold(self):
-        self.prior('deteccao', 800, receipt=link.SENT, child=500)
-        self.prior('deteccao', 801, receipt=link.SENT, child=501)
+        self.child(500, self.prior('deteccao', 800, receipt=link.SENT, child=500))
+        self.child(501, self.prior('deteccao', 801, receipt=link.SENT, child=501))
         with self.assertRaises(link.Hold) as hold:
             self.prepare()
         self.assertEqual(hold.exception.code, 'SELF_HEALING_HISTORY_AMBIGUOUS')
 
     def test_a_history_that_does_not_bind_holds(self):
         intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
-        # a receipt of another intent
+        self.child(500, intent)
+        # a receipt of another intent, with a child that would authenticate
         row = self.github.artifacts[800][1]
-        raw = zipped('receipt.json', {'intencao': dict(intent, sha='c' * 40), 'estado': link.SENT, 'filho': {'id': 500}})
+        raw = zipped('receipt.json', {'intencao': dict(intent, sha='c' * 40), 'estado': link.SENT,
+                                      'filho': {'workflow': link.DETECTION, 'id': 500, 'attempt': 1, 'sha': SHA}})
         self.fetcher.zips[row['id']] = raw
         row['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()
         with self.assertRaises(link.Hold) as hold:
@@ -340,7 +434,8 @@ class Send(Base):
 
     def test_an_intent_taken_meanwhile_is_not_sent(self):
         _, _, row = self.prepared()
-        self.prior('deteccao', 805, receipt=link.SENT, child=500)
+        # taken by another attempt whose detection is still running: superseded, never deferred
+        self.child(500, self.prior('deteccao', 805, receipt=link.SENT, child=500), status='in_progress')
         transport = mock.Mock()
         out = self.send(row, transport, mock.Mock())
         self.assertEqual((out['estado'], out['motivo']), ('NAO_ENVIADO', 'INTENCAO_SUPERADA'))

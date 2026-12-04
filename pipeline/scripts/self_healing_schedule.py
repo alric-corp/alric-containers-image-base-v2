@@ -75,6 +75,8 @@ ARTIFACT = re.compile(rf'self-healing-(intent|dispatch)-([0-9]{{8}})-(deteccao|r
 INTENT_MEMBER, RECEIPT_MEMBER = 'intent.json', 'receipt.json'
 SENT, NOT_SENT, UNCERTAIN = 'ENVIADO', 'NAO_ENVIADO', 'INCERTO'
 LOOKBACK_SECONDS = 86400            # a run created the day before may carry an intent of this day
+SEND_WINDOW_SECONDS = 15 * 60       # the job's timeout: a child is created after its intent was uploaded and before the job ended
+ACTOR = 'github-actions[bot]'       # the triggering actor of a dispatch made with the token of a run
 
 
 class Hold(Exception):
@@ -185,22 +187,49 @@ class Link:
         return found
 
     def children(self, step, intent):
+        """Every run of the child workflow on develop whose title is the intent's (``runs_like``), authenticated or not."""
         dispatch = {'repository': REPOSITORY, 'workflow': STEPS[step], 'ref': 'develop',
                     'correlation': {'expected_display_title': intent['titulo']}}
         state, rows = adapter.runs_like(self.reader, dispatch, created_since=_stamp(_day_start(intent['dia']) - LOOKBACK_SECONDS))
         if state != 'OK':
             raise Hold('SELF_HEALING_HISTORY_NOT_READ', 'the runs of the child workflow were not read')
-        return [row for row in rows if row['path'] == f'.github/workflows/{STEPS[step]}' and row['head_branch'] == 'develop'
-                and row['event'] == 'workflow_dispatch' and row['head_sha'] == intent['sha']]
+        return rows
+
+    def authenticate_child(self, child_id, intent, intent_row):
+        """The facts of the first attempt of ``child_id`` when it is the request of ``intent`` (review 7422804990, P2).
+
+        The title is the weakest identifier (the ``intent`` input is open to a manual dispatch too), so the first attempt must be
+        the intent's workflow on develop, a ``workflow_dispatch`` of the intent's commit with its title, triggered by the token of a
+        run (``github-actions[bot]``), and created after the intent was uploaded and before the job that uploaded it ended. Any
+        difference, or a read that does not prove it, is a HOLD: never a new request."""
+        state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/runs/{child_id}/attempts/1')
+        facts, reason = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, f'{state.lower()} read')
+        if facts is None:
+            raise Hold('SELF_HEALING_CHILD_NOT_AUTHENTICATED', f'the first attempt of run {child_id} was not read ({reason})')
+        expected = {'id': child_id, 'run_attempt': 1, 'path': f'.github/workflows/{intent["workflow"]}', 'head_branch': 'develop',
+                    'event': 'workflow_dispatch', 'head_sha': intent['sha'], 'triggering_actor': ACTOR}
+        wrong = [name for name, value in expected.items() if facts.get(name) != value]
+        if ' '.join(facts['display_title'].split()) != intent['titulo']:
+            wrong.append('display_title')
+        uploaded, created = adapter._epoch(intent_row.get('created_at')), adapter._epoch(facts['created_at'])
+        if uploaded is None or created is None \
+                or not uploaded - adapter.CLOCK_SKEW <= created <= uploaded + SEND_WINDOW_SECONDS + adapter.CLOCK_SKEW:
+            wrong.append('created_at')
+        if wrong:
+            raise Hold('SELF_HEALING_CHILD_NOT_AUTHENTICATED',
+                       f'run {child_id} is not the request of the intent {intent["token"]}: {", ".join(wrong)}')
+        return facts
 
     def taken(self, history, day, step, *, except_self=False):
-        """The child run id that took ``step`` on ``day``, or None; a HOLD when a prior request is unknown."""
-        children = []
+        """``(child run id, intent, intent artifact)`` of the request that took ``step`` on ``day``, or None; a HOLD when a
+        prior request is unknown, or its child does not authenticate (``authenticate_child``)."""
+        children = {}
         for (kind, run, attempt), entry in sorted(history.items()):
             if kind != step or (except_self and (run, attempt) == (self.run, self.attempt)):
                 continue
             intent = self.document(entry['intent'], INTENT_MEMBER)
-            if (intent.get('run'), intent.get('attempt'), intent.get('dia'), intent.get('passo')) != (run, attempt, day, step):
+            if (intent.get('run'), intent.get('attempt'), intent.get('dia'), intent.get('passo'), intent.get('workflow')) \
+                    != (run, attempt, day, step, STEPS[step]):
                 raise Hold('SELF_HEALING_HISTORY_NOT_READ', f'the intent of r{run}-a{attempt} names another attempt or step')
             receipt = self.document(entry['receipt'], RECEIPT_MEMBER) if entry['receipt'] else None
             if receipt is not None and receipt.get('intencao') != intent:
@@ -208,23 +237,37 @@ class Link:
             state = receipt.get('estado') if receipt else None
             if state == NOT_SENT:
                 continue
-            if state == SENT and isinstance(adapter._object(receipt.get('filho')).get('id'), int):
-                children.append(receipt['filho']['id'])
+            if state == SENT:
+                child = adapter._object(receipt.get('filho'))
+                if not isinstance(child.get('id'), int) or (child.get('workflow'), child.get('sha'), child.get('attempt')) \
+                        != (STEPS[step], intent['sha'], 1):
+                    raise Hold('SELF_HEALING_HISTORY_NOT_READ', f'the receipt of r{run}-a{attempt} names another child')
+                self.authenticate_child(child['id'], intent, entry['intent'])
+                children[child['id']] = (child['id'], intent, entry['intent'])
                 continue
+            # no receipt, or INCERTO: the request may have reached the service; every run with its title must be it, and one
             found = self.children(step, intent)
+            for row in found:
+                self.authenticate_child(row['id'], intent, entry['intent'])
             if len(found) != 1:
                 raise Hold('SELF_HEALING_PRIOR_UNKNOWN',
                            f'the {step} of r{run}-a{attempt} may have reached the service and {len(found)} child runs carry its title')
-            children.append(found[0]['id'])
-        if len(set(children)) > 1:
-            raise Hold('SELF_HEALING_HISTORY_AMBIGUOUS', f'{len(set(children))} requests took the {step} of {day}')
-        return children[0] if children else None
+            children[found[0]['id']] = (found[0]['id'], intent, entry['intent'])
+        if len(children) > 1:
+            raise Hold('SELF_HEALING_HISTORY_AMBIGUOUS', f'{len(children)} requests took the {step} of {day}')
+        return next(iter(children.values())) if children else None
 
-    def child_run(self, run_id):
+    def child_run(self, taken):
+        """The current state of the detection that took the day, still bound to its intent (review 7422804990, P2)."""
+        run_id, intent, intent_row = taken
+        self.authenticate_child(run_id, intent, intent_row)
         state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/runs/{run_id}')
         facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
-        if facts is None or facts['id'] != run_id or facts['path'] != f'.github/workflows/{DETECTION}':
+        if facts is None:
             raise Deferred('DETECCAO_ILEGIVEL')
+        if (facts['id'], facts['path'], facts['head_branch'], facts['event'], facts['head_sha'], ' '.join(facts['display_title'].split())) \
+                != (run_id, f'.github/workflows/{DETECTION}', 'develop', 'workflow_dispatch', intent['sha'], intent['titulo']):
+            raise Hold('SELF_HEALING_CHILD_NOT_AUTHENTICATED', f'run {run_id} is no longer the detection of {intent["token"]}')
         return facts
 
     def exclusion(self):
@@ -260,8 +303,8 @@ class Link:
             return day, 'deteccao', {'stable_reads': 'auto'}
         child = self.child_run(detection)
         if child['status'] != 'completed':
-            raise Deferred('DETECCAO_EM_CURSO', [detection])
-        return day, 'resumo', {'first_run': 'false', 'detection_run': str(detection)}
+            raise Deferred('DETECCAO_EM_CURSO', [child['id']])
+        return day, 'resumo', {'first_run': 'false', 'detection_run': str(child['id'])}
 
     def intent(self, day, step, extra):
         intent_token = token(self.run, self.attempt, day, step)
