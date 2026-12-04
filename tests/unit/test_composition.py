@@ -77,8 +77,8 @@ schema_version = 1
 [environments.DEV]
 account = "712107929769"
 region = "us-east-1"
-profile = "itau-github-repo-factory-distroless-v2"
-role_arn = "arn:aws:iam::712107929769:role/itau-github-repo-factory-distroless-v2"
+profile = "factory-distroless-pipeline-role"
+role_arn = "arn:aws:iam::712107929769:role/factory-distroless-pipeline-role"
 policies_dir = "../alric-containers-image-base-v2/policies"
 clock = "system"
 authorized_window = "dev-2026102401"
@@ -303,13 +303,13 @@ class SchemaTests(unittest.TestCase):
             ('region = "us-east-1"', 'region = "sa-east-1"', f'{D}.region'),
             ('region = "us-east-1"', 'region = "US-EAST-1"', f'{D}.region'),
             ('region = "us-east-1"', 'region = "us-east-2"', f'{D}.region'),
-            ('profile = "itau-github-repo-factory-distroless-v2"', 'profile = "default"', f'{D}.profile'),
-            ('profile = "itau-github-repo-factory-distroless-v2"', 'profile = "Default"', f'{D}.profile'),
-            ('profile = "itau-github-repo-factory-distroless-v2"', 'profile = "DEFAULT"', f'{D}.profile'),
-            ('profile = "itau-github-repo-factory-distroless-v2"', 'profile = "-x"', f'{D}.profile'),
-            ('profile = "itau-github-repo-factory-distroless-v2"', f'profile = "{"p" * 129}"', f'{D}.profile'),
-            ('profile = "itau-github-repo-factory-distroless-v2"\n', '', f'{D}.profile'),
-            ('role/itau-github-repo-factory-distroless-v2"', 'role/path/operator"', f'{D}.role_arn'),
+            ('profile = "factory-distroless-pipeline-role"', 'profile = "default"', f'{D}.profile'),
+            ('profile = "factory-distroless-pipeline-role"', 'profile = "Default"', f'{D}.profile'),
+            ('profile = "factory-distroless-pipeline-role"', 'profile = "DEFAULT"', f'{D}.profile'),
+            ('profile = "factory-distroless-pipeline-role"', 'profile = "-x"', f'{D}.profile'),
+            ('profile = "factory-distroless-pipeline-role"', f'profile = "{"p" * 129}"', f'{D}.profile'),
+            ('profile = "factory-distroless-pipeline-role"\n', '', f'{D}.profile'),
+            ('role/factory-distroless-pipeline-role"', 'role/path/operator"', f'{D}.role_arn'),
             ('arn:aws:iam::712107929769:role', 'arn:aws:iam::248908662184:role', f'{D}.role_arn'),
             ('policies_dir = "../policies"', 'policies_dir = ""', f'{D}.policies_dir'),
             ('policies_dir = "../policies"', 'policies_dir = "../pol\\u0000icies"', f'{D}.policies_dir'),
@@ -539,7 +539,7 @@ class CompositionOrderTests(unittest.TestCase):
         result = compose(invocation(workspace.config), aws=aws, backends=backends(World()))
         self.assertEqual([call[0] for call in aws.calls],
                          ['open_session', 'caller_identity', 'records_transport', 'bucket_configuration'])
-        self.assertEqual(aws.calls[0], ('open_session', 'itau-github-repo-factory-distroless-v2', 'us-east-1'))
+        self.assertEqual(aws.calls[0], ('open_session', 'factory-distroless-pipeline-role', 'us-east-1'))
         self.assertEqual(aws.calls[1], ('caller_identity', aws.session, 'us-east-1'))
         self.assertIsInstance(result.ports, LifecyclePorts)
         self.assertIs(result.ports.states._transport, result.ports.receipts._transport)
@@ -753,7 +753,7 @@ class PreflightTests(unittest.TestCase):
                          ('712107929769', self.configuration.role_arn))
 
     def test_mismatch_rows(self):
-        role = 'itau-github-repo-factory-distroless-v2'
+        role = 'factory-distroless-pipeline-role'
         for arn, account in ((f'arn:aws:sts::248908662184:assumed-role/{role}/s1', '712107929769'),
                              (CALLER_ARN, '248908662184'),
                              (f'arn:aws:sts::248908662184:assumed-role/{role}/s1', '248908662184'),
@@ -770,7 +770,7 @@ class PreflightTests(unittest.TestCase):
                 self.assertTrue(found.detail)
 
     def test_not_concluded_rows(self):
-        role = 'itau-github-repo-factory-distroless-v2'
+        role = 'factory-distroless-pipeline-role'
         for changes in ({'Arn': ...}, {'Account': ...}, {'UserId': ...}, {'Account': 712107929769},
                         {'Arn': None}, {'UserId': ['x']}):
             with self.subTest(changes=changes):

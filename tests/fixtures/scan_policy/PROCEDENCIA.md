@@ -1,7 +1,7 @@
 # Procedência das fixtures de scan (DecScanJudge, DEC-23)
 
 Relatórios reais do Trivy v0.72.0 gerados na J1 (run 42346308351), copiados byte a byte do
-pacote do executor `/Users/tomasalric/Developer/distroless-v2-worktrees/_out/kiro/dev-v2-j1-executor/f7/build-2/scan-evidence-1/reports/`.
+pacote do executor `/Users/USER/Developer/distroless-v2-worktrees/_out/kiro/dev-v2-j1-executor/f7/build-2/scan-evidence-1/reports/`.
 São limpos (sem `Vulnerabilities`, sem `Secrets`) e foram gerados com `--ignore-unfixed`, então
 **não** provam o registro de vulnerabilidades sem correção; esse registro vem do scan do
 verificador (sem `--ignore-unfixed`). Usados aqui só para exercer o juízo sobre um relatório
