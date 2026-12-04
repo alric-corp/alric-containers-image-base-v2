@@ -186,3 +186,83 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: false
           retention-days: 90
+
+  hom:
+    name: Continue the cycle in HOM
+    needs: cycle
+    if: github.ref_protected && github.run_attempt == 1 && inputs.decision != '' && vars.CYCLE_HOM_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 185
+    # The DEV result is already sealed. The HOM terminal records its own outcome.
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    env:
+      CYCLE_HOM_ENABLED: ${{ vars.CYCLE_HOM_ENABLED }}
+      HOM_WINDOW: ${{ fromJSON(vars.FACTORY_V2_HOM_FOUNDATION || '{}').window }}
+      DISPATCH_SHA: ${{ inputs.sha }}
+      DISPATCH_UNITS: ${{ inputs.units }}
+      DISPATCH_DECISION: ${{ inputs.decision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - name: Install the pinned core for HOM verification
+        env:
+          DISTROLESS_FACTORY_BUILD_MODE: pinned
+          DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 -I -m venv "$RUNNER_TEMP/cycle-hom-venv"
+          "$RUNNER_TEMP/cycle-hom-venv/bin/python" -I -m pip install --no-deps "$GITHUB_WORKSPACE"
+      - name: Authenticate the DEV result and plan HOM approval
+        id: prepare_hom
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: '"$RUNNER_TEMP/cycle-hom-venv/bin/python" -I -B pipeline/scripts/cycle_hom.py prepare'
+      - name: Persist the HOM approval intent
+        id: approval_intent
+        if: steps.prepare_hom.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cycle-hom-approval-intent-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-hom/approval-intent.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Dispatch and verify HOM policy approval
+        id: approve_hom
+        if: steps.approval_intent.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INTENT_ID: ${{ steps.approval_intent.outputs.artifact-id }}
+          INTENT_DIGEST: ${{ steps.approval_intent.outputs.artifact-digest }}
+        run: '"$RUNNER_TEMP/cycle-hom-venv/bin/python" -I -B pipeline/scripts/cycle_hom.py approve'
+      - name: Persist the HOM approval receipt and promotion intent
+        id: promotion_intent
+        if: steps.approve_hom.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cycle-hom-promotion-intent-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-hom/promotion-intent.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Dispatch HOM promotion and authenticate its independent read
+        if: steps.promotion_intent.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INTENT_ID: ${{ steps.promotion_intent.outputs.artifact-id }}
+          INTENT_DIGEST: ${{ steps.promotion_intent.outputs.artifact-digest }}
+        run: '"$RUNNER_TEMP/cycle-hom-venv/bin/python" -I -B pipeline/scripts/cycle_hom.py promote'
+      - name: Upload the HOM cycle result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cycle-hom-result-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-hom/result.json
+          if-no-files-found: error
+          retention-days: 90

@@ -1,8 +1,19 @@
 name: Factory - promoção HOM controlada
+run-name: ${{ inputs.cycle_key != '' && format('auto HOM promote {0} {1}', inputs.release, inputs.cycle_key) || 'Factory - promoção HOM controlada' }}
 
 on:
   workflow_dispatch:
     inputs:
+      expected_sha:
+        description: Protected head bound by the automatic DEV cycle
+        required: false
+        default: ''
+        type: string
+      cycle_key:
+        description: Natural key of the automatic HOM continuation
+        required: false
+        default: ''
+        type: string
       release:
         required: true
         type: string
@@ -46,7 +57,7 @@ env:
 
 jobs:
   copy:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected && ((inputs.cycle_key == '' && inputs.expected_sha == '' && github.actor != 'github-actions[bot]' && github.triggering_actor != 'github-actions[bot]') || (vars.CYCLE_HOM_ENABLED == 'true' && inputs.cycle_key != '' && inputs.expected_sha == github.sha && github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]' && github.run_attempt == 1)) }}
     permissions:
       contents: read
       actions: read
@@ -71,7 +82,7 @@ jobs:
 
   read-back:
     needs: copy
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected && ((inputs.cycle_key == '' && inputs.expected_sha == '' && github.actor != 'github-actions[bot]' && github.triggering_actor != 'github-actions[bot]') || (vars.CYCLE_HOM_ENABLED == 'true' && inputs.cycle_key != '' && inputs.expected_sha == github.sha && github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]' && github.run_attempt == 1)) }}
     permissions:
       contents: read
       actions: read
