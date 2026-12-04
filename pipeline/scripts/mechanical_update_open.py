@@ -30,11 +30,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import mechanical_update_coverage as cov
+import mechanical_update_eligibility as elig
 from mechanical_update_eligibility import (VERSION, Hold, apko_paths, load_policy, pins, release_paths, sha256, strict_json,
                                            version_tuple)
 from mechanical_update_merge import SHA1, SHA256, TIMEOUT, GitHubApi
 
 PACKAGE_KEYS = {'unit', 'version', 'base_sha', 'files'}
+COVERAGE_KEYS = PACKAGE_KEYS | {'class', 'capture'}  # a package of the class coverage_evidence names it; the recipe update never does
 FILE_KEYS = {'path', 'sha256', 'content_b64'}
 MAX_BYTES = 256 * 1024
 EXIT = {'OPENED': 0, 'EXISTING': 0, 'NOOP': 0, 'HOLD': 2, 'OPEN_INCOMPLETE': 3}
@@ -43,20 +46,30 @@ TRANSIENT = ('API_TIMEOUT', 'API_INVALID_RESPONSE', 'API_SERVER_ERROR', 'API_UNA
 RUN_CONTEXT_KEYS = {'repository', 'run_id', 'run_attempt', 'workflow_ref', 'trusted_sha'}
 
 
-def branch_of(unit, version):
-    return f'mechanical/{unit}-{version}'
+def branch_of(unit, version, change_class=None):
+    """The branch of the PR: the recipe update's, or (class coverage_evidence) the one the verify job recognises for the class and no other."""
+    return cov.head_ref(unit, version) if change_class == cov.CLASS else f'mechanical/{unit}-{version}'
 
 
-def title_of(unit, version):
+def title_of(unit, version, change_class=None):
+    if change_class == cov.CLASS:
+        return f'chore({unit}): coverage evidence for {version}'
     return f'chore({unit}): update to {version}'
 
 
-def message_of(unit, version):
+def message_of(unit, version, change_class=None):
+    if change_class == cov.CLASS:
+        return (f'{title_of(unit, version, change_class)}\n\nMechanical coverage evidence of the official Node release (class coverage_evidence). The files are the '
+                'proposal of the protected capture, copied as published: the verify job recomputes every one of them offline from that capture.\n')
     return (f'{title_of(unit, version)}\n\nMechanical update of the official Node release (D19-R1). The files are the ones of the '
             'contract of the generator, built by the protected code; the verify job judges this pull request like any other.\n')
 
 
-def body_of(unit, version, base):
+def body_of(unit, version, base, change_class=None, capture=None):
+    if change_class == cov.CLASS:
+        return (f'Coverage evidence of `{unit}` `{version}`, on the base `{base}`.\n\n{cov.binding_line(capture)}\n\nOpened by the mechanical opener from the proposal of the protected capture. '
+                'Nothing in it is trusted: the verify job authenticates the capture and recomputes every file, and the executor merges only an ELIGIBLE decision.\n\n'
+                'Refs #218.\n')
     return (f'Mechanical update of `{unit}` to `{version}`, on the base `{base}`.\n\nOpened by the mechanical opener (#218, D19-R1). '
             'Nothing in it is trusted: the verify job recalculates the generator and the executor merges only an ELIGIBLE decision.\n\n'
             'Refs #218.\n')
@@ -109,6 +122,20 @@ class OpenApi(GitHubApi):
 
     def create_commit(self, message, tree, parent):
         return self._json('git/commits', {'message': message, 'tree': tree, 'parents': [parent]})['sha']
+
+    def release_versions(self, sha, unit):
+        """The version folders (``v<x.y.z>``) of the unit at a commit: what the base already approved."""
+        data = self._call(f'contents/pipeline/release/{unit}?ref={self._sha(sha)}')
+        if not isinstance(data, list):
+            raise Hold('API_INVALID_RESPONSE', 'a pasta de release não é uma lista')
+        return [d['name'] for d in data if isinstance(d, dict) and d.get('type') == 'dir' and isinstance(d.get('name'), str)]
+
+    def paths_under(self, sha, prefix):
+        """The files of the base commit under ``prefix`` (the recursive tree); a truncated answer is no answer."""
+        data = self._call(f'git/trees/{self.commit_tree(sha)["tree"]}?recursive=1')
+        if not isinstance(data, dict) or data.get('truncated') is not False or not isinstance(data.get('tree'), list):
+            raise Hold('API_INVALID_RESPONSE', 'a árvore da base veio truncada ou ilegível')
+        return sorted(e['path'] for e in data['tree'] if isinstance(e, dict) and e.get('type') == 'blob' and str(e.get('path')).startswith(prefix))
 
     def file_at(self, sha, path):
         """The text of a file at a commit, through the contents API."""
@@ -199,6 +226,54 @@ def validate_package(package, policy):
     return unit, version, files
 
 
+def validate_coverage_package(package, policy):
+    """A package of the class coverage_evidence: the closed set of paths of the class, its limits, every file required of the proposal."""
+    ok = (isinstance(package, dict) and set(package) == COVERAGE_KEYS and package['class'] == cov.CLASS and isinstance(package['unit'], str)
+          and isinstance(package['version'], str) and VERSION.fullmatch(package['version'])
+          and isinstance(package['base_sha'], str) and SHA1.fullmatch(package['base_sha'])
+          and isinstance(package['files'], list) and package['files'])
+    if not ok:
+        raise Hold('PACKAGE_INVALID', 'o pacote da classe não tem o formato exato')
+    if cov.check_identity(package['capture'])['trusted_sha'] != package['base_sha']:
+        raise Hold('PACKAGE_INVALID', 'a captura do pacote é de outro commit protegido que a base')
+    unit, version = package['unit'], package['version']
+    major = policy['contract']['units'].get(unit)
+    if major is None:
+        raise Hold('PACKAGE_OUTSIDE_POLICY', f'unidade {unit}')
+    if not version.startswith(f'{major}.'):
+        raise Hold('VERSION_NOT_OF_THE_UNIT', f'{version} não pertence à linha {major} de {unit}')
+    if len(package['files']) > cov.MAX_FILES:
+        raise Hold('PACKAGE_INVALID', f'{len(package["files"])} arquivos (máximo {cov.MAX_FILES})')
+    base = f'pipeline/release/{unit}/'
+    seen, files, total = set(), {}, 0
+    for entry in package['files']:
+        if not isinstance(entry, dict) or set(entry) != FILE_KEYS or not isinstance(entry['path'], str):
+            raise Hold('PACKAGE_INVALID', 'arquivo fora do formato')
+        if entry['path'] in seen:
+            raise Hold('PACKAGE_INVALID', f'caminho repetido: {entry["path"]}')
+        seen.add(entry['path'])
+        if not cov.allowed_path(unit, version, entry['path']):
+            raise Hold('PACKAGE_OUTSIDE_POLICY', f'caminho fora da classe: {entry["path"]}')
+        if not isinstance(entry['sha256'], str) or not SHA256.fullmatch(entry['sha256']) or not isinstance(entry['content_b64'], str):
+            raise Hold('PACKAGE_INVALID', f'{entry["path"]}: hash ou conteúdo fora do formato')
+        try:
+            data = base64.b64decode(entry['content_b64'], validate=True)
+        except ValueError as exc:
+            raise Hold('PACKAGE_INVALID', f'{entry["path"]}: base64 inválido') from exc
+        total += len(data)
+        if not data or len(data) > cov.MAX_FILE_BYTES or total > cov.MAX_TOTAL_BYTES:
+            raise Hold('PACKAGE_INVALID', f'{entry["path"]}: tamanho fora do limite da classe')
+        if sha256(data) != entry['sha256']:
+            raise Hold('PACKAGE_INVALID', f'{entry["path"]}: o SHA-256 não é o do conteúdo')
+        files[entry['path']] = entry['content_b64']
+    mandatory = {base + 'coverage/assessment.json', base + 'coverage/non-regression.json',
+                 *(base + f'v{version}/{name}' for name in ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig'))}
+    closures = [p for p in seen if p.startswith(base + 'coverage/d41-closure/')]
+    if not mandatory <= seen or not closures or len(closures) > cov.MAX_CLOSURES or not any(p.startswith(base + 'coverage/d46-sources/') for p in seen):
+        raise Hold('PACKAGE_OUTSIDE_POLICY', 'faltam arquivos da proposta da classe')
+    return unit, version, files
+
+
 def reconcile_ref(api, out, branch, commit):
     """The answer to the ref creation was lost or refused: read the ref back. The commit there means it was persisted
     (OPEN_INCOMPLETE, repeating completes it); none means nothing visible was written; any other answer is reported as unknown."""
@@ -229,16 +304,30 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
         if not isinstance(run_context, dict) or set(run_context) != RUN_CONTEXT_KEYS:
             raise Hold('RUN_CONTEXT_MISSING', 'o abridor não recebeu o run e o SHA em que o código foi buscado')
         policy = load_policy(policy_raw)
-        unit, version, files = validate_package(package, policy)
+        change_class = package.get('class') if isinstance(package, dict) else None
+        if change_class is None:
+            unit, version, files = validate_package(package, policy)
+        else:
+            if change_class != cov.CLASS:
+                raise Hold('PACKAGE_INVALID', 'classe de pacote desconhecida')
+            if not elig.COVERAGE_CLASS_ENABLED:  # nothing is opened for a class the verify job refuses: only the act 7 of the Owner turns it on
+                raise Hold('CLASS_NOT_ENABLED', 'a classe coverage_evidence está desligada no código')
+            unit, version, files = validate_coverage_package(package, policy)
         base = package['base_sha']
         if run_context['trusted_sha'] != base:
             raise Hold('FETCHED_CODE_IS_NOT_THE_BASE', 'o código foi buscado em outro SHA que a base do pacote')
         if api.develop_sha() != base:
             raise Hold('BASE_CHANGED', 'a develop mudou desde o pacote')
-        branch = branch_of(unit, version)
+        branch = branch_of(unit, version, change_class)
         out.update(unit=unit, version=version, branch=branch, base_sha=base)
-        # the version the base already pins decides, not a comparison of generated files with the repository's
-        current = pins(api.file_at(base, policy['contract']['recipe'].replace('{major}', policy['contract']['units'][unit])))['version'][0]
+        if change_class is None:
+            # the version the base already pins decides, not a comparison of generated files with the repository's
+            current = pins(api.file_at(base, policy['contract']['recipe'].replace('{major}', policy['contract']['units'][unit])))['version'][0]
+        else:  # the class: the highest release the base already approved for the unit
+            approved = [m.group(1) for m in (re.fullmatch(r'v(\d+\.\d+\.\d+)', name) for name in api.release_versions(base, unit)) if m]
+            if not approved:
+                raise Hold('NO_APPROVED_RELEASE', f'{unit}: a base não tem release aprovada')
+            current = max(approved, key=version_tuple)
         if version_tuple(version) == version_tuple(current):
             out.update(result='NOOP', current_version=current)
             return out
@@ -248,6 +337,9 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             raise Hold('PULL_CLOSED_FOR_BRANCH', f'{branch} já teve um PR encerrado; reabrir é decisão humana, não uma repetição')
         entries = [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': api.create_blob(content)}
                    for path, content in sorted(files.items())]
+        if change_class is not None:  # a new release replaces the cut of the D46 sources: the files of the old cut go (the only removals the class allows)
+            cut = f'pipeline/release/{unit}/coverage/d46-sources/'
+            entries += [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': None} for path in api.paths_under(base, cut) if path not in files]
         tree = api.create_tree(base, entries)
         out['tree'] = tree
         existing = api.get_ref(branch)
@@ -258,7 +350,7 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             commit = existing
             ref_there = True
         else:
-            commit = api.create_commit(message_of(unit, version), tree, base)
+            commit = api.create_commit(message_of(unit, version, change_class), tree, base)
             out['head_sha'] = commit
             # the first visible write: the base must still be the develop, or nothing visible is written
             if api.develop_sha() != base:
@@ -282,7 +374,7 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             # the first visible write of a resumed run is this POST: the base must still be the develop's, ref or no ref
             if api.develop_sha() != base:
                 raise Hold('BASE_CHANGED', 'a develop avançou antes do PR; a ref existente é preservada e nenhum PR é criado')
-            pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version), body_of(unit, version, base)), 'OPENED'
+            pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version, change_class), body_of(unit, version, base, change_class, package.get('capture'))), 'OPENED'
             if pull['head_ref'] != branch or pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
                 raise Hold('OPEN_READBACK_DIFFERS', 'o PR aberto não tem o head, o ramo e o estado decididos')
         out['pr'] = pull['number']

@@ -2420,11 +2420,13 @@ class VerdictTests(unittest.TestCase):
             self.assertIn('Cycle schedule evaluation: DEFERRED', summary.read_text(encoding='utf-8'))
 
     def test_the_deferred_limit_is_twice_the_cycle_budget_and_above_the_job_timeout(self):
+        from tests.contracts.test_promote_dev_workflow import load
         workflow = (ROOT / '.github/workflows/cycle-dev.yml').read_text(encoding='utf-8')
-        timeouts = [int(number) for number in re.findall(r'^    timeout-minutes: ([0-9]+)$', workflow, re.M)]
-        self.assertEqual(timeouts, [schedule.CYCLE_JOB_TIMEOUT_MINUTES])      # the job of the cycle is killed there
+        jobs = load(workflow)['jobs']
+        self.assertEqual(jobs['cycle']['timeout-minutes'], schedule.CYCLE_JOB_TIMEOUT_MINUTES)
         self.assertEqual(schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES, 2 * schedule.runner.DEADLINE_MINUTES)
-        self.assertGreater(schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES, schedule.CYCLE_JOB_TIMEOUT_MINUTES)
+        self.assertGreater(schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES,
+                           jobs['cycle']['timeout-minutes'] + jobs['hom']['timeout-minutes'])
         low, high = schedule.BOUNDS['max_in_flight_minutes']
         self.assertGreater(low, schedule.CYCLE_JOB_TIMEOUT_MINUTES)           # a healthy cycle is never flagged
         self.assertLess(high, 1440)                                           # flagged before the next daily evaluation

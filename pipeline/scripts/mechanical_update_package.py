@@ -26,7 +26,8 @@ from pathlib import Path
 
 import mechanical_update_contract as contract_mod
 from mechanical_update_eligibility import Hold, load_policy, sha256
-from mechanical_update_open import MAX_BYTES, PACKAGE_KEYS
+import mechanical_update_coverage as cov
+from mechanical_update_open import MAX_BYTES, PACKAGE_KEYS, validate_coverage_package
 
 RELEASE_NAMES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
 
@@ -79,6 +80,29 @@ def build_package(contract_raw, produced_dir, policy_raw, base_sha, *, reader=re
                          for p, d in sorted(files.items())]}
     if set(package) != PACKAGE_KEYS or any(len(d) == 0 or len(d) > min(MAX_BYTES, policy['max_file_bytes']) for d in files.values()):
         raise Hold('PACKAGE_TOO_LARGE', 'um arquivo vazio ou maior que o limite')
+    return package
+
+
+def build_coverage_package(capture_dir, unit, version, base_sha, policy_raw, capture):
+    """The closed package of the class coverage_evidence: the ``proposta/`` of the AUTHENTICATED capture (``mechanical_update_capture.load``), copied as published.
+
+    Nothing is recomputed here: the verify job recomputes every file offline from that same capture and refuses any difference, so this copy adds no trust. The
+    package is validated again by the opener against the policy and the closed paths of the class."""
+    policy = load_policy(policy_raw)
+    if not isinstance(base_sha, str) or len(base_sha) != 40:
+        raise Hold('PACKAGE_INVALID', 'commit base fora do formato')
+    root = Path(capture_dir) / 'proposta'
+    if root.is_symlink() or not root.is_dir():
+        raise Hold('CAPTURE_NOT_UNPACKED', 'proposta')
+    files = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or (not path.is_file() and not path.is_dir()):
+            raise Hold('FILE_NOT_PLAIN', path.relative_to(root).as_posix())
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = path.read_bytes()
+    package = {'class': cov.CLASS, 'unit': unit, 'version': version, 'base_sha': base_sha, 'capture': cov.check_identity(capture),
+               'files': [{'path': p, 'sha256': sha256(d), 'content_b64': base64.b64encode(d).decode('ascii')} for p, d in sorted(files.items())]}
+    validate_coverage_package(package, policy)
     return package
 
 
