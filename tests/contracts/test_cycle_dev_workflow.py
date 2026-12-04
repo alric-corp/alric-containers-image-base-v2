@@ -28,6 +28,8 @@ WORKFLOW = ROOT / '.github/workflows/cycle-dev.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
 NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
          'Install the pinned core package', 'Run the cycle', 'Upload the cycle record')
+HOM_GUARD = ("github.ref_protected && github.run_attempt == 1 && inputs.decision != '' "
+             "&& vars.CYCLE_HOM_ENABLED == 'true'")
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
 CHAIN = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
          'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
@@ -66,8 +68,21 @@ def problems(text):
     if doc.get('concurrency') != {'group': 'factory-v2-cycle-DEV', 'cancel-in-progress': False}:
         out.append('own concurrency group that never cancels in progress')
     jobs = doc.get('jobs', {})
-    if list(jobs) != ['cycle']:
-        return out + ['one cycle job only']
+    if list(jobs) != ['cycle', 'hom']:
+        return out + ['only the DEV job and the gated HOM continuation']
+    hom = jobs['hom']
+    if hom.get('needs') != 'cycle' or hom.get('if') != HOM_GUARD or hom.get('continue-on-error') is not True:
+        out.append('HOM is separately gated after the sealed DEV job')
+    if hom.get('permissions') != {'actions': 'write', 'contents': 'read'} or any(
+            key in hom for key in ('concurrency', 'environment', 'container', 'services', 'uses')):
+        out.append('HOM caller has only actions write and contents read')
+    for step in hom.get('steps', []):
+        if 'uses' in step:
+            action, _, revision = step['uses'].partition('@')
+            if action not in ALLOWED_ACTIONS or PINS.get(action) != revision:
+                out.append('HOM action outside the pinned list')
+        if re.search(r'\$\{\{\s*inputs\.', step.get('run', '')):
+            out.append('dispatch input interpolated into the HOM shell')
     job = jobs['cycle']
     if job.get('permissions') != {'actions': 'write', 'contents': 'read'}:
         out.append('job permissions are actions write and contents read, nothing else')
@@ -263,6 +278,8 @@ class CycleWorkflowMutantTests(unittest.TestCase):
                                             '      DISPATCH_UNITS: ${{ inputs.units }}\n      GH_TOKEN: ${{ github.token }}\n'),
             'runner not isolated': self.broken('"$python" -I -B ', '"$python" -B '),
             'step removed': self.broken('      - name: Confirm checked-out commit', '      - name: Another'),
+            'HOM enabled by default': self.broken("vars.CYCLE_HOM_ENABLED == 'true'", "vars.CYCLE_HOM_ENABLED != 'false'"),
+            'HOM loses DEV dependency': self.broken('    needs: cycle', '    needs: other'),
         }
         for case, text in cases.items():
             with self.subTest(case=case):
