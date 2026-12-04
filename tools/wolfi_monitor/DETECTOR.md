@@ -43,7 +43,8 @@ O secdb do Wolfi lista uma correção sob cada id da falha (`2.44-r30: [CVE-2026
 
 - o arquivo `advisories/{unreviewed|github-reviewed}/AAAA/MM/<GHSA>/<GHSA>.json` do repositório `github/advisory-database`, por `raw.githubusercontent.com`, no commit que o feed Atom público (`github.com/github/advisory-database/commits/main.atom`) nomeia como cabeça de `main`. Todos os arquivos de uma captura são do mesmo commit, e o arquivo pode ser lido de novo byte a byte;
 - o ano e o mês do caminho são os da publicação do aviso, que o id não traz. Eles vêm do `datePublished` das CVEs da **mesma chave** do achado (membro, arquitetura, pacote, versão instalada, versão corrigida e classe), e do mês seguinte, primeiro em `unreviewed` e depois em `github-reviewed`. As CVEs **só localizam** o arquivo: a CVE é o `aliases` do próprio registro, nunca a coocorrência (o método da D46, #359);
-- um GHSA sem CVE da mesma chave não é pedido (não há o que unir); um GHSA cujos pedidos deram todos 404 fica `nao_localizado`; outra falha é falha de captura (código 11); sem o commit do feed, nenhum arquivo é lido.
+- um GHSA sem CVE da mesma chave não é pedido (não há o que unir); um GHSA cujos pedidos deram todos 404 fica `nao_localizado`; outra falha é falha de captura (código 11); sem o commit do feed, nenhum arquivo é lido;
+- o feed e os arquivos do banco de avisos só valem lidos da própria URL pedida: um redirecionamento, mesmo para um host admitido, é recusado (`host_not_allowed`), para que os bytes guardados sob a URL sejam os que ela serviu. Um registro CVE ilegível (por exemplo, `cveMetadata` que não é objeto) não localiza nada e não interrompe a captura.
 
 ### Entradas
 
@@ -81,7 +82,7 @@ Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não 
 | `fonte_indice` | `https://packages.wolfi.dev/os` |
 | `fornecedores` | por família, por documento: `{arquivo, sha256, url, obtido_em, formato?}` |
 | `registros_cve` | por id CVE: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante é obrigatório e tem de estar na janela de 24 horas |
-| `advisory_database` | `{arquivo, sha256, url, obtido_em, commit}` do feed Atom, ou `{falha, url, obtido_em}`; o feed capturado tem de nomear `commit`, senão o manifesto é recusado |
+| `advisory_database` | `{arquivo, sha256, url, obtido_em, commit}` do feed Atom, ou `{falha, url, obtido_em}`; o feed capturado tem de nomear `commit`, senão o manifesto é recusado. O commit só fixa os arquivos quando `url` é exatamente a URL Atom contratada; com outra URL nenhum aviso é lido, e cada GHSA fica `INVALIDO` e preservado |
 | `registros_ghsa` | por id GHSA: `{arquivo, sha256, url, obtido_em, commit}` ou `{falha, url, obtido_em, tentativas?, localizadores?}` (`falha` `nao_localizado`, `advisory_database_head` ou o resultado do GET); um arquivo de outro commit ou de outra URL que não a do aviso é lido como `INVALIDO`. Ausente num manifesto anterior à junção: nada é unido |
 | `monitor`, `historico_receitas` | opcionais, como acima |
 

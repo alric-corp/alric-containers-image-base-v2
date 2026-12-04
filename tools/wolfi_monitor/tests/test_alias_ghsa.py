@@ -12,8 +12,9 @@ import os
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 
-from tools.wolfi_monitor import alias_ghsa as ag, captura, detecta_diaria as dd, severidade as sv
+from tools.wolfi_monitor import alias_ghsa as ag, captura, detecta_diaria as dd, fetch, severidade as sv
 from tools.wolfi_monitor.tests.test_captura import (ADB_COMMIT, ATOM, CHAVE, GHSA_DOTNET, CapturaBase, Rede, adb,
                                                     registro_ghsa)
 from tools.wolfi_monitor.tests.test_detecta_diaria import (AGORA, FEED, JAVA_SBOM, Tabela, oficial, plataforma, trivy,
@@ -71,6 +72,31 @@ class ReadTest(unittest.TestCase):
                          ['2026-12', '2027-01'])
         for registro in (None, {}, {'cveMetadata': {}}, {'cveMetadata': {'datePublished': '2026-13-01'}}, []):
             self.assertEqual(ag.meses_de_publicacao(registro), [])
+
+    def test_an_unreadable_cve_record_locates_nothing_and_never_raises(self):
+        # review 7416539337, P2-2: the severity judge reads these as SEM_REGISTRO; the locator must not stop the capture
+        for registro in ({'cveMetadata': []}, {'cveMetadata': 'x'}, {'cveMetadata': 1}, {'cveMetadata': None},
+                         {'cveMetadata': {'datePublished': 202611}}, {'cveMetadata': {'datePublished': ['2026-11-01']}},
+                         {'cveMetadata': {'datePublished': None}}, 'x', 1):
+            with self.subTest(registro=registro):
+                self.assertEqual(ag.meses_de_publicacao(registro), [])
+
+    def test_the_advisory_database_is_read_only_from_the_url_asked(self):
+        # review 7416539337, P2-1: a redirect of the feed or of a file, even to an admitted host, is refused
+        manipulador = captura._Redirecionamentos()
+        for pedido, destino in ((ag.URL_CABECA, ag.URL_CABECA), (ag.URL_CABECA, 'https://raw.githubusercontent.com/x'),
+                                (adb(GHSA, 'unreviewed'), adb(GHSA, 'github-reviewed')),
+                                (adb(GHSA), 'https://raw.githubusercontent.com/nodejs/Release/main/schedule.json')):
+            with self.subTest(pedido=pedido, destino=destino):
+                with self.assertRaises(fetch.HostNotAllowed):
+                    manipulador.redirect_request(urllib.request.Request(pedido), None, 302, 'Found', {}, destino)
+        self.assertTrue(ag.origem_fixa('https://raw.githubusercontent.com/github/advisory-database/x'))
+        for url in ('https://raw.githubusercontent.com/nodejs/Release/main/schedule.json', 'https://go.dev/dl/', None,
+                    ag.URL_CABECA + '?x=1'):
+            self.assertFalse(ag.origem_fixa(url))
+        novo = manipulador.redirect_request(urllib.request.Request('https://go.dev/dl/?mode=json'), None, 302, 'Found',
+                                            {}, 'https://go.dev/dl/other')
+        self.assertEqual(novo.full_url, 'https://go.dev/dl/other')       # the vendor sources keep their rule
 
     def test_only_the_exact_file_url_of_the_id_names_a_commit(self):
         self.assertEqual(ag.commit_da_url(adb(GHSA, 'unreviewed'), GHSA), ADB_COMMIT)
@@ -231,6 +257,18 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(fontes['registros_ghsa'], {'declarados': 3, 'falhas_de_captura': 1, 'commit': ADB_COMMIT,
                                                     'resolvidos': 1})
 
+    def test_the_commit_pins_only_when_read_from_the_contracted_feed(self):
+        # review 7416539337, P2-1: same bytes, hash and instant, another URL the capture admits: nothing is joined
+        for url in ('https://raw.githubusercontent.com/nodejs/Release/main/schedule.json', ag.URL_CABECA + '?page=2',
+                    'https://github.com/github/advisory-database/commits/other.atom', None):
+            with self.subTest(url=url):
+                m = self.manifesto()
+                m['advisory_database']['url'] = url
+                aliases, fontes = self.carregar(m)
+                self.assertEqual((aliases[GHSA]['estado'], aliases[GHSA]['cve'], fontes['registros_ghsa']['commit']),
+                                 (ag.INVALIDO, None, None))
+                self.assertIn('não é o feed Atom contratado', aliases[GHSA]['motivo'])
+
     def test_a_manifest_before_the_join_joins_nothing(self):
         self.assertEqual(self.carregar({}), ({}, {}))
 
@@ -328,6 +366,26 @@ class CaptureTest(CapturaBase):
         m = self.manifesto()
         self.assertEqual(m['registros_ghsa']['GHSA-vmv3-wvjp-wqpj']['falha'], 'timeout')
         self.assertEqual(self.registros()['resumo']['falhas_de_ghsa'], ['GHSA-vmv3-wvjp-wqpj'])
+        self.assertNotIn('falha', m['registros_ghsa']['GHSA-x33c-w48q-qrgc'])
+
+    def test_an_unreadable_locator_record_keeps_the_capture_going(self):
+        # review 7416539337, P2-2: before, AttributeError left capturar without a manifest
+        invalido = json.dumps({'dataType': 'CVE_RECORD', 'cveMetadata': 'x'}).encode()     # truthy, not an object
+        rede = Rede(extra={captura.URL_CVE.format(id=c): invalido for c in ('CVE-2026-114149', 'CVE-2026-118747')})
+        codigo, rede = self.capturar(rede)
+        self.assertEqual(codigo, 0)
+        m = self.manifesto()
+        for ghsa in GHSA_DOTNET:
+            self.assertEqual((m['registros_ghsa'][ghsa]['falha'], m['registros_ghsa'][ghsa]['tentativas']),
+                             ('nao_localizado', []))
+        self.assertFalse([u for u in rede.pedidos if u.startswith('https://raw.githubusercontent.com/github/')])
+
+    def test_a_refused_redirect_is_a_failed_capture_of_that_advisory_only(self):
+        alvo = adb('GHSA-vmv3-wvjp-wqpj')
+        codigo, _ = self.capturar(Rede(falhas={alvo: fetch.HostNotAllowed('redirecionamento recusado')}))
+        self.assertEqual(codigo, captura.COM_FALHAS)
+        m = self.manifesto()
+        self.assertEqual(m['registros_ghsa']['GHSA-vmv3-wvjp-wqpj']['falha'], 'host_not_allowed')
         self.assertNotIn('falha', m['registros_ghsa']['GHSA-x33c-w48q-qrgc'])
 
     def test_without_the_head_commit_no_file_is_read(self):

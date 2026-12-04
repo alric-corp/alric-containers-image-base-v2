@@ -140,6 +140,11 @@ def conferir_url(url):
 
 class _Redirecionamentos(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # the advisory database is read only from the URL asked: its feed names the commit and its files are pinned by
+        # that commit, so a redirect (even to an admitted host) would record bytes of another origin under that URL
+        if alias_ghsa.origem_fixa(req.full_url):
+            raise fetch.HostNotAllowed(f'redirecionamento recusado: {_url_publica(req.full_url)} tem de responder '
+                                       f'sem redirecionar')
         conferir_url(newurl)
         novo = super().redirect_request(req, fp, code, msg, headers, newurl)
         if novo is not None and novo.get_method() != 'GET':

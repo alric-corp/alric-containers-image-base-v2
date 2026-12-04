@@ -979,12 +979,18 @@ def _aliases(base, m, agora, fontes):
     if not isinstance(registros, dict):
         raise EntradaInvalida('registros_ghsa: esperado {GHSA: entrada}')
     cabeca = m.get('advisory_database') or {}
-    commit = None
+    commit, sem_commit = None, 'o arquivo não é o do aviso no commit do feed Atom capturado'
     if cabeca.get('arquivo') is not None:
         _fonte(cabeca, 'advisory-database', agora)
-        commit = alias_ghsa.commit_do_atom(_ler(base, cabeca, 'advisory-database'))
-        if commit is None or commit != cabeca.get('commit'):
+        lido = alias_ghsa.commit_do_atom(_ler(base, cabeca, 'advisory-database'))
+        if lido is None or lido != cabeca.get('commit'):
             raise EntradaInvalida('advisory-database: o feed Atom capturado não nomeia o commit declarado no manifesto')
+        # the commit pins the files only when it was read from the contracted feed itself (review 7416539337, P2-1):
+        # bytes recorded under another URL, however admitted, pin nothing and every GHSA is kept as it is
+        if cabeca.get('url') == alias_ghsa.URL_CABECA:
+            commit = lido
+        else:
+            sem_commit = 'o feed capturado não é o feed Atom contratado: o commit dele não fixa nenhum arquivo'
     aliases, falhas = {}, 0
     for ghsa, entrada in registros.items():
         if not alias_ghsa.eh_ghsa(ghsa):
@@ -1002,8 +1008,7 @@ def _aliases(base, m, agora, fontes):
         documento = _json(_ler(base, entrada, f'aviso {ghsa}'), f'aviso {ghsa}')
         lido_em = alias_ghsa.commit_da_url(entrada.get('url'), ghsa)
         if commit is None or lido_em != commit or entrada.get('commit') != commit:
-            aliases[ghsa] = alias_ghsa.sem_registro(
-                ghsa, alias_ghsa.INVALIDO, 'o arquivo não é o do aviso no commit do feed Atom capturado', fonte)
+            aliases[ghsa] = alias_ghsa.sem_registro(ghsa, alias_ghsa.INVALIDO, sem_commit, fonte)
             continue
         aliases[ghsa] = alias_ghsa.ler(ghsa, documento, fonte)
     fontes['registros_ghsa'] = {'declarados': len(aliases), 'falhas_de_captura': falhas, 'commit': commit,

@@ -67,14 +67,29 @@ def commit_do_atom(corpo):
 
 
 def meses_de_publicacao(registro_cve):
-    """``['YYYY-MM', next 'YYYY-MM']`` of a CVE Record's ``datePublished``; [] when it has none."""
+    """``['YYYY-MM', next 'YYYY-MM']`` of a CVE Record's ``datePublished``; [] when it has none or the record is not
+    the expected shape (a CVE Record that is not an object, ``cveMetadata`` that is not one, a date that is not text):
+    an unreadable record only locates nothing, it never stops the capture (review 7416539337, P2-2)."""
     meta = registro_cve.get('cveMetadata') if isinstance(registro_cve, dict) else None
-    achado = _DATA.match(str((meta or {}).get('datePublished') or ''))
+    data = meta.get('datePublished') if isinstance(meta, dict) else None
+    achado = _DATA.match(data) if isinstance(data, str) else None
     if not achado:
         return []
     ano, mes = int(achado.group(1)), int(achado.group(2))
     seguinte = (ano + 1, 1) if mes == 12 else (ano, mes + 1)
     return [f'{ano:04d}-{mes:02d}', f'{seguinte[0]:04d}-{seguinte[1]:02d}']
+
+
+def origem_fixa(url):
+    """True for a URL of the advisory database the capture reads (the Atom feed, or any file of the repository on
+    raw.githubusercontent.com): such a request must be answered by that very URL, never through a redirect, so the bytes
+    recorded under it are the bytes that URL served (review 7416539337, P2-1)."""
+    if not isinstance(url, str):
+        return False
+    if url == URL_CABECA:
+        return True
+    partes = urllib.parse.urlsplit(url)
+    return partes.netloc == 'raw.githubusercontent.com' and partes.path.startswith('/github/advisory-database/')
 
 
 def url_do_arquivo(commit, pasta, mes, ghsa):
