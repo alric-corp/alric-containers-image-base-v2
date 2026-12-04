@@ -144,16 +144,22 @@ code span e trocado por um aviso fixo quando casa o padrão proibido, e o corpo 
 
 ## 6. Cadência do resumo
 
-D49 definiu o dispatch e deixou o agendamento ao #179. Um segundo workflow com `schedule` também derruba
-`build_tests/test_cycle_actions_adapter.py` (`test_every_workflow_of_this_checkout_is_read` e
-`test_the_facts_a_schedule_would_depend_on_are_read_and_nothing_is_enabled`) e
-`tests/contracts/test_cycle_schedule_workflow.py` (`test_no_workflow_has_a_schedule_trigger...`), que são de outra reserva, e o
-texto da seção 3.1 do guia ("só um workflow tem `schedule`"). Por isso o cron **não está** no YAML. Para ligá-lo, a coordenação
-decide e faz, num commit próprio: (1) acrescentar `schedule: - cron: '41 9 * * *'` (minuto fora da hora cheia, 09:41 UTC, 06:41
-em São Paulo) ao `on:`; (2) no job, trocar `DISPATCH_SHA` por `${{ github.event_name == 'schedule' && github.sha || inputs.sha }}`
-e o `ref` do checkout igual, e aceitar `schedule) [ "${SUMMARY_CRON:-}" = '41 9 * * *' ] ...` no guarda; (3) ajustar os três
-testes acima e a seção 3.1; (4) o contrato `tests/contracts/test_resumo_diario_workflow.py` (hoje exige só o dispatch). A
-execução agendada não tem `first_run` (sempre falso) nem `detection_run`.
+D49 definiu o dispatch e deixou o agendamento ao #179. O `resumo-diario.yml` continua sem `schedule`: o único workflow com
+`schedule` é o `cycle-schedule.yml`, e é ele que despacha o resumo, pelo job `self-healing` (#215; reserva 7415305859,
+aprovação 7421230200; seção 3.13 do guia). Cada slot da cadência de 2 h dá no máximo um passo. A detecção vem a partir do slot
+das 08:17Z (05:17 em São Paulo), e o resumo num slot seguinte, depois de a detecção do dia concluir, em geral o das 10:17Z.
+O resumo despachado assim recebe:
+
+- `sha`: o do run do agendador, que tem de ser a cabeça da `develop` no envio;
+- `first_run`: sempre `false`;
+- `detection_run`: o id do run da detecção que a intenção do dia nomeou;
+- `detection_attempt`: `1`, a tentativa que o elo autenticou, consumida mesmo que exista uma tentativa corrente posterior;
+- `detection_digest`: o digest do artifact dessa tentativa (vazio se ela não deixou artifact). Um artifact ausente ou outro recusa
+  o build, sem publicar;
+- `intent`: o token da intenção, que só entra no título do run.
+
+Com os três inputs do elo vazios, o workflow é o de antes, byte a byte, como prova o contrato. A variável `SELF_HEALING_SCHEDULE_ENABLED` nasce
+desligada. O despacho manual (seção 7) continua igual.
 
 ## 7. Primeira execução real (da coordenação)
 

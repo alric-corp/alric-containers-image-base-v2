@@ -661,3 +661,7 @@ Nenhum cenário de cutover (`CUT`), de recovery (`REC`) nem de HOM negativo tem 
 ### 11.6 Atualização de 04/12 (rodada 113)
 
 Depois da base `8c4cb776`, a `develop` `b31cfa206f89cf229db31d219604d6237243b8ff` trouxe o elo automático DEV → HOM (PR #367), desligado, e houve o primeiro ciclo DEV iniciado por `schedule` (`47326424705/a1`, ciclo `47326670728/a1`, leitura independente `47328429528/a1`, todos `success`). Os fatos, os runs e o que não se prova estão no §4.6 de [matriz-paridade-ki-37-provas-existentes.md](matriz-paridade-ki-37-provas-existentes.md). Esses fatos movem a lista da D51 §9, não os estados do §11.4: a contagem do §11.3 não foi re-derivada e continua a de `8c4cb776`.
+
+### 11.7 Atualização de 04/12 (rodada 114)
+
+Sobre a `develop` `707d3a6b77786184d555f191675090b1dd5bb85e`, entraram os recibos concluídos depois de 15:40Z: as cadeias DEV manuais de `java25` (`47377566788/a1`) e `go1-27` (`47405217805/a1`), a cadência de 2 h do #377, o primeiro slot de 20:17Z sem evento `schedule` e o ato 7 do #218 (`HOLD D46_NOT_PASSED`). Os fatos, os runs e o que não se prova estão no §4.7 de [matriz-paridade-ki-37-provas-existentes.md](matriz-paridade-ki-37-provas-existentes.md). Nenhum estado do §11.4 muda e a contagem do §11.3 continua a de `8c4cb776`: não foi re-derivada. O `recover-hom.yml` segue sem execução.
