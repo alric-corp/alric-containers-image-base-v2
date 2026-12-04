@@ -12,6 +12,7 @@ run "initial_foundation_preserves_originals_and_images" {
   assert {
     condition = (
       length(module.records_bucket.settings.lifecycle_rules) == 0 &&
+      length(aws_s3_bucket_lifecycle_configuration.mature_historical_records) == 0 &&
       length(module.image_base_repository) == 24 &&
       alltrue([for repository in values(module.image_base_repository) :
         repository.settings.lifecycle_policy == null && repository.settings.lifecycle_repository == null
@@ -19,4 +20,16 @@ run "initial_foundation_preserves_originals_and_images" {
     )
     error_message = "The complete initial foundation must have no records or image-base lifecycle."
   }
+}
+
+run "refuse_r3_activation_in_the_foundation" {
+  command = plan
+  override_module {
+    target = module.retention_readiness
+    outputs = {
+      records_lifecycle_profile   = "D59-R3-v1"
+      image_base_lifecycle_policy = null
+    }
+  }
+  expect_failures = [data.aws_caller_identity.current]
 }

@@ -131,6 +131,7 @@ class _Call:
     version_id: str | None = None
     precondition_error: StorageError | None = None
     sealed: dict | None = None
+    matured: dict | None = None
 
     def fail(self, error_type: type[PortError], operation: str, key: str,
              condition: str, cause: Exception | None = None) -> None:
@@ -281,14 +282,20 @@ class _Call:
 class S3TerminalReceipts:
     """TerminalReceipts over an injected ReceiptTransport (G2 §8.1)."""
 
-    def __init__(self, transport: ReceiptTransport, *, hom_expiration=None, hom_sealed=None) -> None:
-        if hom_expiration is not None and hom_sealed is not None:
+    def __init__(self, transport: ReceiptTransport, *, hom_expiration=None, hom_sealed=None, hom_history=None) -> None:
+        if sum(authority is not None for authority in (hom_expiration, hom_sealed, hom_history)) > 1:
             raise ValueError('HOM history must use one retention authority')
+        self._hom_history = hom_history
         self._hom_sealed = hom_sealed
         self._transport = transport
         self._hom_expiration = hom_expiration
 
     def _call(self, method, environment, prefix):
+        if environment is Environment.HOM and self._hom_history is not None:
+            sealed, matured = self._hom_history(prefix)
+            if any(sealed.get(key) != bound for key, bound in matured.items()):
+                raise RecordIntegrityError('HOM record maturity lacks a sealed binding')
+            return _Call(method, self._transport, sealed=sealed, matured=matured)
         sealed = self._hom_sealed(prefix) if environment is Environment.HOM and self._hom_sealed else None
         return _Call(method, self._transport, sealed=sealed)
 
@@ -308,7 +315,7 @@ class S3TerminalReceipts:
                       'receipt retirement does not authorize observed object history')
         # Version IDs are immutable. Confirm intact receipts against the seal;
         # once a marker is present the authorized version can disappear mid-read.
-        if objects and not markers:
+        if objects and (not markers or call.matured is not None):
             # If expiration removes this object after listing, verify the new
             # observed state against the same version-bound authorization.
             try:
@@ -324,12 +331,16 @@ class S3TerminalReceipts:
             if sha256(body).hexdigest() != expected[1]:
                 call.fail(RecordIntegrityError, 'get_version', key, 'expired receipt differs from retention seal')
 
-    def _receipts(self, call, prefix, expired):
+    def _visible(self, call, prefix, expired):
+        if call.matured is not None:
+            expired = call.matured
         if not expired:
             return tuple(call.read_version(version)[0] for version in call.inspect(prefix))
         grouped = {}
         for entry in call.enumerate(prefix):
             grouped.setdefault(entry.key, []).append(entry)
+        if call.sealed and call.sealed.keys() - expired.keys() - grouped.keys():
+            call.fail(RecordIntegrityError, 'list_versions', prefix, 'sealed HOM record is missing')
         result = []
         for key in sorted(grouped):
             versions = grouped[key]
@@ -343,39 +354,43 @@ class S3TerminalReceipts:
             if len(versions) != 1 or versions[0].is_delete_marker or versions[0].version_id == 'null':
                 call.fail(RecordIntegrityError, 'list_versions', key,
                           'history requires one non-null object version and no delete marker')
+            if call.sealed and key in call.sealed and versions[0].version_id != call.sealed[key][0]:
+                call.fail(RecordIntegrityError, 'list_versions', key, 'sealed HOM version differs')
             result.append(call.read_version(versions[0])[0])
         return tuple(result)
 
     def create(self, receipt: TerminalReceipt) -> CreateOutcome:
         body = encode_receipt(receipt)
         key = _record_key(receipt)
-        if key in self._expiration(receipt.environment, key):
+        call = self._call('create', receipt.environment, key)
+        if key in (call.matured or self._expiration(receipt.environment, key)):
             raise RecordConflict('HOM operation already used by an expired receipt')
-        return self._call('create', receipt.environment, key).create(key, body)
+        return call.create(key, body)
 
     def read(self, environment: Environment, unit: UnitId,
              op_id: OperationId) -> TerminalReceipt | None:
         key = _receipt_key(environment, unit, op_id)
         call = self._call('read', environment, key)
-        receipts = self._receipts(call, key, self._expiration(environment, key))
+        receipts = self._visible(call, key, self._expiration(environment, key))
         return receipts[0] if receipts else None
 
     def history(self, environment: Environment, unit: UnitId) -> tuple[TerminalReceipt, ...]:
         prefix = _unit_prefix(environment, unit, 'receipts')
         call = self._call('history', environment, prefix)
-        return self._receipts(call, prefix, self._expiration(environment, prefix))
+        return self._visible(call, prefix, self._expiration(environment, prefix))
 
     def record(self, evidence: DerivedEvidence) -> CreateOutcome:
         body = encode_evidence(evidence)
         key = _record_key(evidence)
-        if key in self._expiration(evidence.environment, key):
+        call = self._call('record', evidence.environment, key)
+        if key in (call.matured or self._expiration(evidence.environment, key)):
             raise RecordConflict('HOM operation already used by expired evidence')
-        return self._call('record', evidence.environment, key).create(key, body)
+        return call.create(key, body)
 
     def evidence(self, environment: Environment, unit: UnitId,
                  op_id: OperationId) -> tuple[DerivedEvidence, ...]:
         prefix = _evidence_prefix(environment, unit, op_id)
         call = self._call('evidence', environment, prefix)
-        records = [call.read_version(version)[0] for version in call.inspect(prefix)]
+        records = self._visible(call, prefix, {})
         order = {kind: index for index, kind in enumerate(EvidenceKind)}
         return tuple(sorted(records, key=lambda record: order[record.kind]))

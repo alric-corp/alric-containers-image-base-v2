@@ -31,7 +31,7 @@ from distroless_factory.lifecycle.model import Environment, Operation, TerminalS
 
 from approval_runs import corroborate
 from oci import ClosureReader, publish
-from retention import RetentionLedger, assert_kept, tag_manifest
+from retention import R3_PROFILE, RetentionLedger, assert_kept, reconcile_records, tag_manifest
 from storage import Journal, RecoveryWrites, canonical, foundation_preflight
 
 DEV, HOM = Environment.DEV, Environment.HOM
@@ -103,11 +103,11 @@ class Endpoint:
         self.records = PromotionRecords(self.transport, config.environment)
         self.artifacts = tuple(release_artifacts)
         registry = registry_backend(self.drivers, self.session, config, self.artifacts).port
-        sealed = None
+        history = None
         if config.environment is HOM:
-            ledger = RetentionLedger(self.transport)
-            sealed = lambda prefix: ledger.load().sealed(prefix)
-        self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport, hom_sealed=sealed),
+            ledger = RetentionLedger.for_endpoint(self)
+            history = lambda prefix: ledger.load().history_bindings(prefix)
+        self.view = RecordsView(S3UnitStates(self.transport), S3TerminalReceipts(self.transport, hom_history=history),
                                 registry)
 
     def check_repositories(self, artifacts):
@@ -251,7 +251,7 @@ def recovery_admission(snapshot, reader, release, original_op, root, *, verify_m
     target = snapshot.target(str(original_op))
     require(target.release == release_identity(release.ref) and target.indexes ==
             {image.artifact: image.digest for image in release.images}, 'HOM recovery release binding differs')
-    records = RetentionLedger(reader.transport)
+    records = RetentionLedger.for_endpoint(reader)
     plan = Journal(reader.s3, reader.transport, bucket=reader.config.records.bucket,
                    account=reader.config.account).plan(original_op)
     require(plan is not None and digest(plan) == target.plan_sha, 'HOM recovery copy plan differs')
@@ -365,18 +365,19 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             'HOM recovery requires a writer guarded at the AWS send boundary')
     journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account,
                       recovery_writes=send_guard)
-    write_ledger = RetentionLedger(writer.transport, before_write=check_window)
-    read_ledger = RetentionLedger(reader.transport)
+    write_ledger = RetentionLedger.for_endpoint(writer, before_write=check_window)
+    read_ledger = RetentionLedger.for_endpoint(reader)
     op = str(operation.op_id)
     with journal.exclusive(recovery=op, execution=execution, terminated=terminated, before_acquire=check_window):
         check_window()
         foundation_preflight(cfg, foundation, reader.s3, reader.ecr, scope_artifacts, clock.now())
-        snapshot = read_ledger.load()
+        snapshot = read_ledger.load_for(foundation)
         pending = snapshot.pending()
         require(not pending or pending == {op}, 'previous HOM recovery is unresolved')
         require(op not in snapshot.aborted_ops,
                 'HOM recovery operation is already terminal')
-        profiles_active = foundation.get('retention_profile') == 'D59-v1'
+        profile = foundation.get('retention_profile')
+        profiles_active = profile in ('D59-v1', R3_PROFILE)
         record_failed(snapshot, write_ledger, read_ledger, reader.view, release.units)
         observations = reader.view.observe(release, HOM)
         if pending or op in snapshot.recovered_ops:
@@ -403,6 +404,8 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             receipts = confirmed_recovery(reader, operation, release, snapshot.intents[op])
             select_historical(snapshot, write_ledger, read_ledger, writer, reader,
                               profiles_active=profiles_active, recovery_artifacts=artifacts)
+            if profile == R3_PROFILE:
+                reconcile_records(snapshot, write_ledger, read_ledger, artifacts=artifacts)
             return receipts
         if not pending:
             require(all(reader.view.receipts.read(HOM, unit, operation.op_id) is None for unit in release.units),
@@ -422,6 +425,8 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             raise RuntimeError('HOM recovery must reconcile the destination') from exc
         select_historical(snapshot, write_ledger, read_ledger, writer, reader,
                           profiles_active=profiles_active, recovery_artifacts=artifacts)
+        if profile == R3_PROFILE:
+            reconcile_records(snapshot, write_ledger, read_ledger, artifacts=artifacts)
         return receipts
 
 
@@ -457,9 +462,9 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
         dev.gates(release, staged, op)
         journal = Journal(writer.s3, writer.transport, bucket=cfg.records.bucket, account=cfg.account)
         independent = Journal(reader.s3, reader.transport, bucket=cfg.records.bucket, account=cfg.account)
-        write_ledger = RetentionLedger(writer.transport)
-        read_ledger = RetentionLedger(reader.transport)
-        snapshot = read_ledger.load()
+        write_ledger = RetentionLedger.for_endpoint(writer)
+        read_ledger = RetentionLedger.for_endpoint(reader)
+        snapshot = read_ledger.load_for(foundation)
         require(release_identity(ref) not in snapshot.retired, 'HOM release has already expired from recovery')
         previous = independent.plan(op)
         baseline = (json.loads(previous)['baseline'] if previous is not None
@@ -475,7 +480,8 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
         item = Activation(release_identity(ref), str(op), {image.artifact: image.digest for image in release.images},
                           {artifact: list(graph.manifests()) for artifact, graph in graphs.items()}, plan_sha)
         snapshot.admission(item)
-        profiles_active = foundation.get('retention_profile') == 'D59-v1'
+        profile = foundation.get('retention_profile')
+        profiles_active = profile in ('D59-v1', R3_PROFILE)
         require(previous in (None, plan), 'stored plan conflicts with current authority or OCI closure')
 
         def transfer(*, read_only):
@@ -527,7 +533,7 @@ def run(mode, *, dev, writer, reader, ref, op, dev_ops, proofs, policies, clock,
                 dev.gates(release, snapshot, op)
                 all_names = tuple(getattr(reader, 'artifacts', ()) or names)
                 foundation_preflight(cfg, foundation, reader.s3, reader.ecr, all_names, clock.now())
-                snapshot = read_ledger.load()
+                snapshot = read_ledger.load_for(foundation)
                 record_failed(snapshot, write_ledger, read_ledger, reader.view, release.units)
                 require(not snapshot.pending(), 'HOM recovery is unresolved')
                 snapshot.admission(item)
