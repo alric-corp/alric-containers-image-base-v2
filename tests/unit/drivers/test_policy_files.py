@@ -12,11 +12,11 @@ package, which carries only ``src/``.
 
 What RP2 and RP3 assume (owner lesson 1): RP2 holds D5 as confirmed by the owner on
 2026-10-26, option A (only the V2 producer); another choice is a republication of
-``policies/producers.json`` by the integrator, with RP2 changed with it. RP3 holds the
-inherited rule D-A2 (HOM is born disabled) until the HOM extension contract, which would
-change the file and RP3 together.
+``policies/producers.json`` by the integrator, with RP2 changed with it. RP3 checks
+the unit and soak admitted for the first HOM promotion window in #42.
 """
 import ast
+from datetime import timedelta
 import hashlib
 import json
 import os
@@ -38,7 +38,7 @@ from distroless_factory.adapters.file_policies import (
 from distroless_factory.adapters.policy_codec import PolicyConfigurationError, PolicyErrorCode
 from distroless_factory.drivers import clock, policy_files
 from distroless_factory.drivers.policy_files import PolicyDirectory
-from distroless_factory.lifecycle.identity import ProducerIdentity
+from distroless_factory.lifecycle.identity import ProducerIdentity, UnitId
 from distroless_factory.lifecycle.model import Environment
 from tests.architecture.test_domain_import import probe
 from tests.unit.adapters.policy_sources import DEV_FILE, HOM_FILE, INITIAL_DOCUMENTS
@@ -382,8 +382,11 @@ class CheckoutPoliciesTests(unittest.TestCase):
                                                       178685987),))
         self.assertNotIn(1360616627, [producer.repository_id for producer in producers])
 
-    def test_rp3_hom_is_disabled(self):
-        self.assertIs(FilePolicies(PolicyDirectory(POLICIES)).promotion(Environment.HOM).enabled, False)
+    def test_rp3_hom_covers_the_admitted_unit_with_no_soak(self):
+        policy = FilePolicies(PolicyDirectory(POLICIES)).promotion(Environment.HOM)
+        self.assertIs(policy.enabled, True)
+        self.assertEqual(policy.units, (UnitId('nodejs24'),))
+        self.assertEqual(policy.soak, timedelta(0))
 
     def test_rp4_exactly_the_four_files_with_their_spelling(self):
         promotion = sorted(entry for entry in os.listdir(POLICIES / 'promotion') if entry.endswith('.json'))

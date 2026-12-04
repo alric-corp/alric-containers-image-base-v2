@@ -960,6 +960,28 @@ Uso: `python3 -I -B infra/tools/verify_plan.py --root {bootstrap,dev} --plan-jso
 - Aceita também o primeiro plano do `dev` depois da reconciliação de 2026-11-09: 53 `no-op`, a saída `roles` que o estado ainda guarda com `delete`, `buckets` e `repositories` com `no-op`, e `applyable: true`. É o único efeito esperado da remoção (nenhum recurso muda), e aplicá-lo só reescreve as saídas no estado; a decisão é do owner. Uma saída do contrato com `update` reprova mesmo num plano retomado: falha fechada, e o owner investiga. A única exceção (#132, emenda de 2026-11-11) é a saída `repositories` do `dev` que o estado anterior já tem, quando o mesmo plano cria repositórios `image-base-*`: passa só se `before` for o valor que o estado guarda (não sensível), `after` mantiver cada entrada de `before` e o `conformance` sem mudança, ganhar exatamente uma entrada `<artefato> = "image-base-<artefato>"` por `module.image_base_repository["<artefato>"].aws_ecr_repository.this` em `["create"]` no plano, e nenhuma parte for desconhecida (`after_unknown`) ou sensível. Entrada removida, renomeada ou substituída, chave nova, entrada sem criação ou criação sem entrada reprovam. A regra é só da saída: as ações de recurso continuam como acima, e um `update` de recurso existente reprova. Não muda o procedimento do §8, que continua exigindo `PASS`.
 - Forma do JSON observada no Terraform 1.15.8, offline, com recursos internos: `format_version` `1.2`; `applyable`, `complete` e `errored` presentes; um plano estável traz `applyable: false`, entradas `no-op` em `resource_changes` e `prior_state` com os endereços aplicados ([F43], VERIFICADO). Por isso o verificador compara `applyable` com a existência de mudanças, em vez de exigir `true`. Uma mudança de saída da raiz conta como mudança: no Terraform 1.15.8, `ChangesSrc.Empty` considera a ação de cada saída da raiz, `applyable` é a negação disso, e `-detailed-exitcode` devolve 2 nesse caso ([F59], VERIFICADO no código-fonte; não reproduzido com um plano).
 
+#### Primeiro plano do backend HOM
+
+No Terraform 1.15.8, o primeiro plano do root `bootstrap-hom` pode incluir a saída `state_bucket` em `prior_state` após o refresh de `data.aws_caller_identity.current`. No plano observado na #41, a saída tem ação `create`. Para verificar se ela já existia no início, é preciso ler o snapshot da execução anterior (`tfstate-prev`) no mesmo binário. O Terraform grava separadamente o estado após o refresh em `tfstate`. [Formato gravado pelo Terraform 1.15.8](https://github.com/hashicorp/terraform/blob/v1.15.8/internal/plans/planfile/writer.go)
+
+O ponto de entrada continua em `infra/tools/verify_plan.py`. A extensão HOM da #41 acrescenta o auxiliar `infra/tools/verify_saved_bootstrap.py` ao pacote do operador. O modo `--root bootstrap-hom --saved-plan <arquivo> --expected-sha256 <digest>` verifica esse primeiro plano. O digest vem do registro de revisão do binário. O verificador confere o SHA-256 dos bytes privados, deles lê os snapshots e deles deriva o JSON com `terraform show -json`. O modo aceita Terraform 1.15.8, formato público 1.2 e snapshots internos v4, com uma única entrada de cada um de `tfplan`, `tfstate-prev` e `tfstate`. Qualquer ambiguidade reprova o plano. O modo `--plan-json` continua julgando a entrada pelo estado representado no JSON.
+
+Para reconhecer uma primeira criação de `state_bucket`, o verificador exige todas as condições abaixo.
+
+1. O estado anterior tem serial zero, linhagem vazia, zero recursos e zero saídas. O estado após o refresh conserva o serial e a linhagem e contém apenas a leitura raiz `data.aws_caller_identity.current` da conta HOM e a saída `state_bucket`. O estado publicado por `terraform show` corrobora essa leitura e essa saída. Em state v4, a ausência do atributo `sensitive` na saída tem valor falso.
+2. O conjunto de recursos gerenciados coincide com os seis endereços de `infra/bootstrap-hom/tests/expected/plan-addresses.txt`. Cada um tem ação `create` e `before: null`. Alteração, destruição, substituição, importação, movimentação, endereço repetido ou estado gerenciado anterior reprovam o plano.
+3. A única mudança de saída é a criação de `state_bucket`, com `before: null` e valores integralmente conhecidos e não sensíveis. O nome do bucket na criação do recurso deve coincidir com o inventário HOM. A partir desse nome, o verificador forma `arn:aws:s3:::<nome>` e confere o par nome/ARN em `output_changes`, em `planned_values` e nas representações interna e pública do estado após o refresh. O atributo `arn` calculado pelo provider pode estar desconhecido no plano do recurso.
+4. O verificador aplica os demais checks do §6.9, inclusive os de integridade do plano, drift, endereços, ações, política do bucket e ausência de IAM. Somente o check de criação de `state_bucket` admite a evidência complementar do estado anterior. Falha de leitura, renderização, vínculo do digest ou qualquer outro check produz `FAIL` e código de saída 1.
+
+#### Primeira fundação de dados HOM com RD-02 e RD-06 fechados
+
+**Proposta para ratificação específica do Owner na #41.** O primeiro plano de `infra/hom` usa o backend S3 já conferido, o Terraform 1.15.8 e o provider AWS 6.70.0 do lock revisado. O modo suplementar é `--root hom --saved-plan <binário> --expected-sha256 <SHA-256>`. O operador parte do root inicializado e preserva o binário e o relatório em área privada. A aceitação do mecanismo e a autorização do hash do plano são atos distintos.
+
+1. O verificador lê o binário cujo digest foi revisado. Confere os arquivos de configuração e a seleção de módulos da exportação revisada, o lock e a igualdade entre catálogo, recursos e policies projetadas. O estado anterior está vazio, com serial zero e lineage vazio. Após o refresh existe apenas a identidade raiz da conta HOM e o conjunto exato das dez saídas. Cada saída tem o tipo e o valor esperados e coincide no snapshot atualizado, no JSON renderizado e na projeção planejada. Cada mudança de saída é uma criação conhecida, com `before: null` e sem dados sensíveis.
+2. Os 45 recursos gerenciados de `hom/tests/expected/foundation-plan-addresses.txt` têm ação única de criação. Drift, movimento, importação, estado gerenciado anterior e qualquer ação adicional reprovam. Os seletores de expiração de registros e de imagens de release ficam ausentes. As três lifecycles descartáveis apontam exclusivamente aos recursos de conformidade. O modo JSON independente continua com as regras gerais do §6.9.
+3. Nos 25 ECR a criptografia planejada deve ser `AES256`. Para essa configuração o provider pode deixar apenas a folha opcional `kms_key` computada mesmo com entrada nula nos módulos revisados. Nesse caso, a projeção conhecida tem exatamente um bloco com `encryption_type: AES256`, e sua máscara de valores desconhecidos é exatamente `[{"kms_key":true}]`. Tipo de criptografia desconhecido, outra folha desconhecida no bloco, chave concreta, configuração KMS ou marca sensível reprovam. O recibo indica a leitura pendente. Depois da aplicação autorizada, a leitura independente dos 25 repositórios deve confirmar `encryptionConfiguration` igual a `{"encryptionType":"AES256"}`, conferindo ARN e região para cada um.
+4. O Owner confirma a sessão administrativa temporária, conta, região, chave de backend `hom/terraform.tfstate` e bloqueio do estado antes da geração do plano. Usa o root e lock revisados, os endpoints da conta HOM e o comando normal de plan, sem override nem `-target`. Registra a geração e o hash e confere os mesmos bytes antes do apply. O verificador consegue reproduzir a forma do plano também com serviços simulados. A origem AWS da execução, a autorização administrativa e a existência das configurações após o apply exigem os respectivos recibos reais.
+
 ## 7. Testes offline
 
 Os testes e contagens abaixo são requisitos da entrega futura. Evidência histórica do Anexo B não equivale a execução desta versão alinhada. Os 2 runs de bootstrap permanecem; no `dev` ficam os runs de S3, ECR e guardas e **saem** os de IAM (TF-I1 a TF-I10), que não têm mais objeto. O autor informa a contagem real e qualquer teste adicional.
@@ -1127,6 +1149,32 @@ owner aws sts get-caller-identity --output json
 - Esperado: `Account` igual a `712107929769` e `Arn` igual ao ARN do owner, que nunca é a role única nem `assumed-role/distroless-v2-*`. Qualquer outro resultado encerra a sessão ([F29], VERIFICADO).
 - `env -i` descarta as variáveis que mudariam credenciais, endpoints ou argumentos sem aparecer no comando: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` e `AWS_SESSION_TOKEN`, que na CLI prevalecem sobre o perfil ([F55], VERIFICADO); `AWS_ENDPOINT_URL*`, `AWS_USE_FIPS_ENDPOINT`, `AWS_CA_BUNDLE`, `AWS_MAX_ATTEMPTS`, `AWS_RETRY_MODE` ([F55]); e `TF_VAR_*`, `TF_CLI_ARGS*`, `TF_WORKSPACE` e `TF_DATA_DIR` do Terraform ([F56], VERIFICADO). `AWS_PAGER` vazio desliga o paginador da CLI ([F55]); `CHECKPOINT_DISABLE=1` evita a consulta de versão à HashiCorp ([F56], PROVÁVEL). Um perfil SSO continua funcionando, porque o cache fica em `$HOME/.aws`.
 - `git archive` exporta exatamente os arquivos versionados no SHA, inclusive os dois `.terraform.lock.hcl`. Estado local, planos, o arquivo de variáveis e o `backend_override.tf` ficam em `$APPLY_DIR`, fora do Git.
+
+#### Conferência do binário do primeiro bootstrap HOM
+
+Depois da ratificação desta extensão e da integração do verificador, o Owner usa a cópia do código revisado, o Terraform 1.15.8 e o provedor AWS local conferido contra o lock dessa revisão. A configuração embarcada deve corresponder aos arquivos de bootstrap e do módulo S3 dessa revisão e ao único override de backend local vazio. A sessão de planejamento confirma por STS a conta e o ARN do operador HOM. Os arquivos revisados de provider e backend estabelecem a região de HOM. Para esse root, o Owner usa a conta, a região e os nomes de bucket HOM da #41 nas verificações dos §§8.2 e 8.3. O binário do plano, os snapshots, os identificadores AWS e os relatórios completos permanecem em diretório privado.
+
+Com o root `infra/bootstrap-hom` preparado, o Owner fornece o digest de 64 dígitos hexadecimais **já registrado para o plano em revisão**. A verificação local usa os schemas instalados e dispensa sessão AWS.
+
+```sh
+cd "$APPLY_DIR/src/infra/bootstrap-hom" || exit 1
+python3 -I -B "$APPLY_DIR/src/infra/tools/verify_plan.py" --root bootstrap-hom \
+  --saved-plan "$APPLY_DIR/bootstrap-hom.tfplan" --expected-sha256 "$REVIEWED_PLAN_SHA256"
+```
+
+O Owner registra o SHA do código, o SHA-256 do binário, os seis endereços com `create`, o resultado de cada check e o código de saída. Para aplicar, obtém a autorização correspondente a esse plano e reconfere o digest do arquivo salvo imediatamente antes da execução. O plano da fundação `infra/hom` segue o seu próprio procedimento e os gates RD-02/RD-06 da #41.
+
+#### Conferência da primeira fundação de dados HOM
+
+Após as decisões da #41 sobre o inventário inicial e o modo suplementar do §6.9, o Owner registra conta, região, identidade temporária, backend e bloqueio do estado. Com a configuração revisada em `infra/hom`, salva o plano e seu SHA-256 em área privada. A conferência usa a mesma exportação, o mesmo arquivo e o digest previamente registrado.
+
+```sh
+cd "$APPLY_DIR/src/infra/hom" || exit 1
+python3 -I -B "$APPLY_DIR/src/infra/tools/verify_plan.py" --root hom \
+  --saved-plan "$APPLY_DIR/hom.tfplan" --expected-sha256 "$REVIEWED_HOM_PLAN_SHA256"
+```
+
+Ao pedido de aplicação, juntar o SHA de código, o SHA-256 do binário, as 45 criações, os alvos descartáveis e o relatório completo. Após o aceite desse hash e a aplicação dos mesmos bytes, a leitura independente de S3 e dos 25 ECR da etapa alimenta o inventário real da #41.
 
 ### 8.3 Bootstrap com estado local
 

@@ -1,4 +1,9 @@
 output "buckets" {
+  precondition {
+    condition     = length(module.records_bucket.settings.lifecycle_rules) == 0
+    error_message = "The initial plan must contain zero lifecycle rules on the durable records bucket."
+  }
+
   description = "Names of the records bucket and the two conformance buckets."
   value = {
     records                 = module.records_bucket.name
@@ -8,6 +13,13 @@ output "buckets" {
 }
 
 output "repositories" {
+  precondition {
+    condition = alltrue([for repository in values(module.image_base_repository) :
+      repository.settings.lifecycle_policy == null
+    ])
+    error_message = "An image-base repository has a lifecycle policy in the initial plan."
+  }
+
   description = "Repository name per catalog artifact and the conformance repository."
   value = {
     image_base  = { for artifact, repository in module.image_base_repository : artifact => repository.name }
