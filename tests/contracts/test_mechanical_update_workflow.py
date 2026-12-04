@@ -388,6 +388,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('--policy trusted/pipeline/mechanical-update/D19.json', '--policy candidate/pipeline/mechanical-update/D19.json'), 'candidate folder')
         self.refused(self.mutated('          path: trusted\n          persist-credentials: false', '          path: trusted'), 'persist-credentials')
 
+    def test_the_recalculation_of_the_class_has_its_own_empty_folder_outside_the_decision_and_enough_time(self):
+        doc = load(TEXT)
+        self.assertEqual(doc['jobs']['verify']['timeout-minutes'], 90)
+        self.assertIn('--work-dir "$RUNNER_TEMP/coverage"', TEXT)  # not the decision folder: the artifact of the run must not carry tarballs
+        self.assertNotIn('--work-dir "$RUNNER_TEMP/decision"', TEXT)
+        self.assertNotIn('--work-dir candidate', TEXT)
+        self.assertNotIn('--work-dir trusted', TEXT)
+
     def test_no_aws_no_id_token_no_local_action_no_install(self):
         for needle in ('id-token', 'role-to-assume', 'uses: ./', 'pip install', 'secrets: inherit', 'setup-python'):
             with self.subTest(needle=needle):
@@ -420,6 +428,16 @@ class WorkflowContractTests(unittest.TestCase):
         for ref in pinned:
             self.assertIn(ref.split('@')[0], ALLOWED_ACTIONS)
         self.assertTrue(PINS)
+
+    def test_the_class_coverage_evidence_is_off_in_the_code_and_the_merge_switch_does_not_turn_it_on(self):
+        # The merge job runs on MECHANICAL_UPDATE_ENABLED == 'true' and result == 'ELIGIBLE', and says nothing of the class: what keeps the class
+        # coverage_evidence from merging itself is this constant, which only the registered act 7 of the Owner turns on (Kiro P2-3, #347).
+        source = (ROOT / 'pipeline/scripts/mechanical_update_eligibility.py').read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'^COVERAGE_CLASS_ENABLED = (\w+)$', source, re.M), ['False'])
+        body = source[source.index('def decide_coverage('):]
+        first = body[:body.index('import mechanical_update_coverage')]
+        self.assertIn("if COVERAGE_CLASS_ENABLED is not True:", first)
+        self.assertIn("raise Hold('CLASS_NOT_ENABLED'", first)
 
 
 if __name__ == '__main__':

@@ -139,17 +139,117 @@ def d46():
     return _D46
 
 
-def unit_release(unit: str) -> tuple[str, str, dict]:
+def _source_of(manifest: str, unit: str, version: str) -> str:
+    found = re.findall(rf"^([0-9a-f]{{64}})  node-v{re.escape(version)}\.tar\.xz$", manifest, re.M)
+    if len(found) != 1:
+        raise ProofError(f"SHASUMS256.txt of {unit} v{version} does not list node-v{version}.tar.xz once")
+    return found[0]
+
+
+def unit_release(unit: str, candidate: dict | None = None) -> tuple[str, str, dict]:
     """(Node version, SHA-256 of node-v<version>.tar.xz in the approved SHASUMS256.txt, inventory) of the approved
-    release of ``unit`` in this checkout."""
+    release of ``unit`` in this checkout; with ``candidate``, of that candidate (``candidate_release``)."""
+    if candidate is not None:
+        return candidate_release(unit, candidate)
     tool = d46()
     version = tool.release_version(TRUST_ROOT, unit, None)
     _, inventory = tool.release_inputs(TRUST_ROOT, unit, version)
     manifest = tool.release_file(TRUST_ROOT, f"{tool.unit_policy(unit)['release_dir']}/v{version}/SHASUMS256.txt").decode()
-    found = re.findall(rf"^([0-9a-f]{{64}})  node-v{re.escape(version)}\.tar\.xz$", manifest, re.M)
-    if len(found) != 1:
-        raise ProofError(f"SHASUMS256.txt of {unit} v{version} does not list node-v{version}.tar.xz once")
-    return version, found[0], inventory
+    return version, _source_of(manifest, unit, version), inventory
+
+
+_GATE = None
+
+
+def node_gate():
+    global _GATE
+    if _GATE is None:
+        _GATE = _trusted("d41_source_proof_node_gate", "pipeline/scripts/node_gate.py")
+    return _GATE
+
+
+def candidate_inventory(unit: str, candidate: dict) -> tuple[str, dict, dict]:
+    """(Node version, inventory, binding) of a candidate release: the code of this checkout (TRUST_ROOT), the tree under
+    evaluation only as data. ``candidate`` names the unit, ``repo`` (the candidate tree), ``version`` (a real
+    v<version> directory of it whose PINS declares it) and ``medicao`` (the measurement of node_gate.py medir). The
+    inventory is the measured one, bound to that PINS by its SHA-256 and its executables; the candidate's own
+    assessment is never read. Anything missing or another is refused (ProofError), never read in part."""
+    if not isinstance(candidate, dict) or candidate.get("unit") != unit:
+        raise ProofError(f"the candidate is not of {unit}")
+    repo, version, medicao = (candidate.get(key) for key in ("repo", "version", "medicao"))
+    if repo is None or not isinstance(version, str) or medicao is None:
+        raise ProofError("a candidate needs --repo, --version and --medicao")
+    tool, gate = d46(), node_gate()
+    repo = Path(repo)
+    if repo.is_symlink() or not repo.is_dir():
+        raise ProofError("the candidate tree is a link or not a directory: it is never followed")
+    if repo.resolve() == TRUST_ROOT.resolve():
+        raise ProofError("the candidate tree is the trusted checkout: without --repo the approved release is read")
+    try:
+        version = tool.release_version(repo, unit, version)  # a real v<version> directory of REPO, PINS declares it
+        pins = tool.release_file(repo, f"{tool.unit_policy(unit)['release_dir']}/v{version}/PINS")
+    except tool.EvidenceError as exc:
+        raise ProofError(f"candidate: {exc}") from None
+    try:
+        raw = gate.plain_file(Path(medicao))  # the bytes the binding names: read before and after, never through a link
+        measured, measured_version, by_arch, inventory, _ = gate.measurement_of(unit, Path(medicao))
+        pinned_version, pinned_tarballs, pinned_binaries = gate.release_pins(pins.decode())
+        if gate.plain_file(Path(medicao)) != raw:
+            raise ValueError("it changed while it was read")
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise ProofError(f"the measurement of the candidate cannot be read: {exc}") from None
+    if measured_version != version or pinned_version != version:
+        raise ProofError(f"the measurement ({measured_version}) is not of the candidate v{version}")
+    if measured.get("pins_sha256") != sha256(pins):
+        raise ProofError("the measurement is not of the PINS of the candidate")
+    for arch in sorted(gate.ARCHES):  # measurement_of gives exactly one subject per architecture
+        subject = by_arch[arch]
+        # the official tarball of this version and architecture: its name never comes from the subject, and the PINS lists it
+        name = f"node-v{version}-linux-{gate.PLATFORMS[arch]}.tar.xz"
+        if (name not in pinned_tarballs or subject.get("tarball") != name
+                or subject.get("tarball_sha256") != pinned_tarballs[name]
+                or subject.get("node_sha256") != pinned_binaries[gate.ARCHES[arch]]):
+            raise ProofError(f"{arch}: the measurement is not of the executables of the PINS of the candidate ({name})")
+    return version, dict(inventory), {"pins_sha256": sha256(pins), "medicao_sha256": sha256(raw)}
+
+
+def _trust_commit() -> str:
+    import subprocess
+    done = subprocess.run(["git", "-C", str(TRUST_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    commit = done.stdout.strip()
+    if done.returncode or not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ProofError("the trusted checkout has no commit: the keys of a candidate cannot be read")
+    return commit
+
+
+def verified_manifest(unit: str, repo: Path, version: str, pins: bytes) -> str:
+    """The SHASUMS256.txt of the candidate, only once its detached signature is valid under the keys of the trust
+    commit of this checkout, by the producer's own verifier (never the keys of the tree under evaluation)."""
+    tool = d46()
+    rel = f"{tool.unit_policy(unit)['release_dir']}/v{version}"
+    try:
+        manifest = tool.release_file(repo, f"{rel}/SHASUMS256.txt")
+        signature = tool.release_file(repo, f"{rel}/SHASUMS256.txt.sig")
+    except tool.EvidenceError as exc:
+        raise ProofError(f"candidate: {exc}") from None
+    resolver = tool._trusted_module("pipeline.recipe_generator.resolver")
+    crypto = tool._trusted_module("pipeline.recipe_generator.crypto")
+    models = tool._trusted_module("pipeline.recipe_generator.models")
+    try:
+        trust = resolver.load_trust_policy(git_dir=TRUST_ROOT, trust_commit=_trust_commit(), unit=unit)
+        crypto.verify_manifest_signature(trust=trust, pins_text=pins.decode(), manifest_bytes=manifest, signature_bytes=signature)
+    except models.RecipeGenerationError as exc:
+        raise ProofError(f"the SHASUMS256.txt of the candidate is not proven: {exc.code}: {exc.message}") from None
+    return manifest.decode()
+
+
+def candidate_release(unit: str, candidate: dict) -> tuple[str, str, dict]:
+    """(Node version, SHA-256 of node-v<version>.tar.xz in the candidate's signed SHASUMS256.txt, measured inventory)."""
+    version, inventory, _ = candidate_inventory(unit, candidate)
+    tool = d46()
+    pins = tool.release_file(Path(candidate["repo"]), f"{tool.unit_policy(unit)['release_dir']}/v{version}/PINS")
+    return version, _source_of(verified_manifest(unit, Path(candidate["repo"]), version, pins), unit, version), inventory
 
 
 def _slug(text: str) -> str:
@@ -303,15 +403,23 @@ def _declare_package(fetch, local: Path, target: Path) -> dict:
             "registered_at": now, "bytes": CVELIST["bytes"], "sha256": digest}
 
 
-def capturar(out: Path, units=UNITS, local: dict[str, str] | None = None) -> dict:
+def _candidate_units(units, candidate):
+    """The units of a run: with a candidate, exactly its unit (a candidate is of one unit)."""
+    units = list(units)
+    if candidate is not None and units != [candidate.get("unit")]:
+        raise ProofError(f"a candidate is evaluated alone: units {units} for a candidate of {candidate.get('unit')}")
+    return units
+
+
+def capturar(out: Path, units=UNITS, local: dict[str, str] | None = None, candidate: dict | None = None) -> dict:
     fetch = d46()._trusted_module("tools.wolfi_monitor.fetch")  # #215, from this checkout only
     local = dict(local or {})
     previous = fetch.ALLOWED_HOSTS
     fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS  # this process only; every hop checked
     try:
         collector = fetch.Collector(str(out))
-        for unit in units:
-            version, expected, _ = unit_release(unit)
+        for unit in _candidate_units(units, candidate):
+            version, expected, _ = unit_release(unit, candidate)
             label, url = f"node-{version}", NODE_SOURCE_URL.format(version=version)
             if label in local:
                 collector.add_declared(label, "node-source", local.pop(label), url, fetch.iso(fetch.utc_now()), expected,
@@ -614,9 +722,11 @@ def node_cut(tarball: Path, version: str, wanted: set[str]) -> tuple[dict[str, b
     return kept, listing
 
 
-def derive_cut(capture: Capture) -> dict[str, bytes]:
-    """Every file of the cut (ORIGENS.json included, MANIFEST not): the one derivation of recortar and verificar."""
-    units = capture.doc.get("units") or list(UNITS)
+def derive_cut(capture: Capture, candidate: dict | None = None) -> dict[str, bytes]:
+    """Every file of the cut (ORIGENS.json included, MANIFEST not): the one derivation of recortar and verificar.
+    With ``candidate``, the release is that candidate's (candidate_release) and its entry names the PINS and the
+    measurement it is bound to."""
+    units = _candidate_units(capture.doc.get("units") or list(UNITS), candidate)
     files: dict[str, bytes] = {}
     origins: dict[str, dict] = {}
     missing: dict[str, str] = {}
@@ -662,15 +772,18 @@ def derive_cut(capture: Capture) -> dict[str, bytes]:
     wanted |= set(d46().NODE_SOURCES) | set(BUILD_FILES)
     unit_index = {}
     for unit in units:
-        version, expected, inventory = unit_release(unit)
+        version, expected, inventory = unit_release(unit, candidate)
         label = f"node-{version}"
         record = capture.by_label.get(label)
         entry = {"version": version, "inventory": {k: inventory.get(k) for k in sorted(COMPONENTS)},
                  "node_source_sha256": expected, "usable": False}
+        if candidate is not None:
+            entry["candidate"] = candidate_inventory(unit, candidate)[2]
         if record is None:
             entry["reason"] = "the Node source was not captured: " + capture.missing.get(label, "absent")
         elif record["sha256"] != expected:
-            entry["reason"] = f"the Node source {record['sha256']} is not the one of the approved SHASUMS256.txt"
+            entry["reason"] = (f"the Node source {record['sha256']} is not the one of the "
+                               f"{'signed SHASUMS256.txt of the candidate' if candidate else 'approved SHASUMS256.txt'}")
         else:
             try:
                 kept, listing = node_cut(capture.path(record["file"]), version, wanted)
@@ -690,8 +803,8 @@ def derive_cut(capture: Capture) -> dict[str, bytes]:
     return files
 
 
-def recortar(capture_dir: Path, out: Path) -> None:
-    files = derive_cut(Capture(capture_dir))
+def recortar(capture_dir: Path, out: Path, candidate: dict | None = None) -> None:
+    files = derive_cut(Capture(capture_dir), candidate)
     out.mkdir(parents=True, exist_ok=False)
     for rel, data in files.items():
         (out / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -740,10 +853,10 @@ class Sources:
         return (self.root / rel).read_text(errors="replace")
 
 
-def verificar(sources: Path, capture_dir: Path) -> list[str]:
+def verificar(sources: Path, capture_dir: Path, candidate: dict | None = None) -> list[str]:
     """Differences between the sources and a new derivation of the capture (empty: the cut is the capture's)."""
     src = Sources(sources)
-    expected = derive_cut(Capture(capture_dir))
+    expected = derive_cut(Capture(capture_dir), candidate)
     diffs = [f"{rel}: {'missing' if rel not in src.files else 'differs'}" for rel in sorted(expected)
              if rel not in src.files or (sources / rel).read_bytes() != expected[rel]]
     return diffs + [f"{rel}: not derived from the capture" for rel in sorted(src.files - set(expected))]
@@ -1097,6 +1210,8 @@ def decidir(src: Sources) -> dict:
     for unit, data in sorted(index["units"].items()):
         entry = {"node_version": data["version"], "node_source_sha256": data["node_source_sha256"],
                  "v8": {"state": "INCONCLUSIVE", "basis": "class C without a catalogue of fixes per Chromium version"}}
+        if "candidate" in data:  # the PINS and the measurement the cut of a candidate is bound to: the composition compares them
+            entry["candidate"] = data["candidate"]
         if not data["usable"] or not cvelist["usable"]:
             reason = data.get("reason") or cvelist.get("reason")
             entry["zlib"] = {"state": "INCONCLUSIVE", "basis": reason, "advisories": []}
@@ -1127,6 +1242,25 @@ def decidir(src: Sources) -> dict:
             "missing": index["missing"], "units": units}
 
 
+def add_candidate_arguments(p) -> None:
+    p.add_argument("--repo", type=Path, default=None, help="a candidate tree, read as data only (the code and keys are this checkout's)")
+    p.add_argument("--version", default=None, help="the candidate release: a real v<version> directory of --repo")
+    p.add_argument("--medicao", type=Path, default=None, help="the measurement of the candidate (node_gate.py medir)")
+
+
+def candidate_of(args, units) -> dict | None:
+    """The candidate the arguments name, or None for the approved release of this checkout; a partial one is refused."""
+    given = [value is not None for value in (args.repo, args.version, args.medicao)]
+    if not any(given):
+        return None
+    if not all(given):
+        raise ProofError("a candidate needs --repo, --version and --medicao together")
+    units = list(units)
+    if len(units) != 1:
+        raise ProofError(f"a candidate is evaluated alone: one unit, not {units}")
+    return {"unit": units[0], "repo": args.repo, "version": args.version, "medicao": args.medicao}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="d41_source_proof", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -1135,12 +1269,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--units", default=",".join(UNITS))
     p.add_argument("--local", action="append", default=[], metavar="LABEL=PATH",
                    help="a copy read earlier of node-<version> or cvelist-bulk, accepted only with its known SHA-256")
+    add_candidate_arguments(p)
     p = sub.add_parser("recortar")
     p.add_argument("capture", type=Path)
     p.add_argument("out", type=Path)
+    add_candidate_arguments(p)
     p = sub.add_parser("verificar")
     p.add_argument("sources", type=Path)
     p.add_argument("capture", type=Path)
+    add_candidate_arguments(p)
     p = sub.add_parser("decidir")
     p.add_argument("sources", type=Path)
     p.add_argument("--json", action="store_true", help="the whole proposal as one JSON document")
@@ -1153,16 +1290,16 @@ def main(argv: list[str] | None = None) -> int:
             local = dict(item.split("=", 1) for item in args.local if "=" in item)
             if len(local) != len(args.local):
                 raise ProofError("--local takes LABEL=PATH")
-            doc = capturar(args.out, units, local)
+            doc = capturar(args.out, units, local, candidate_of(args, units))
             failed = [r["label"] for r in doc["records"] if r.get("outcome") not in ("ok", "declared")]
             print(f"RESULT PASS captured into {args.out}" + (f" (not captured: {', '.join(failed)})" if failed else ""))
             return 0
         if args.mode == "recortar":
-            recortar(args.capture, args.out)
+            recortar(args.capture, args.out, candidate_of(args, Capture(args.capture).doc.get("units") or UNITS))
             print(f"RESULT PASS sources_manifest_sha256={sha256((args.out / 'MANIFEST').read_bytes())}")
             return 0
         if args.mode == "verificar":
-            diffs = verificar(args.sources, args.capture)
+            diffs = verificar(args.sources, args.capture, candidate_of(args, Capture(args.capture).doc.get("units") or UNITS))
             print("RESULT FAIL differs: " + "; ".join(diffs[:20]) if diffs else "RESULT PASS reproduced")
             return 1 if diffs else 0
         proposal = decidir(Sources(args.sources))

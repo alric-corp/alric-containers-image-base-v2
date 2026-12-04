@@ -1,8 +1,9 @@
 # Provisionamento de ECR por política: fase 1, incremento determinístico
 
-Fonte: #236 (D52 seção 3). Esta fase entrega só o cálculo do incremento. Não executa Terraform, apply, IAM nem
-chamada AWS. A fase 2 (plano imutável, verificação estendida de `infra/tools/verify_plan.py`, apply por identidade
-própria e read-back) depende de #316, #325 e da emenda da CL-10, e não está implementada.
+Fonte: #236 (D52 seção 3). A fase 1 entrega o cálculo do incremento; a fase 2, o verificador do plano bruto (seção
+"Fase 2" abaixo) e a proposta de emenda da CL-10 (`emenda-cl-10-provisionamento-ecr.md`, ainda sem aceite do Owner).
+Nada aqui executa Terraform, apply, IAM nem chamada AWS. O apply por identidade própria e o read-back dependem do
+aceite da emenda e do bootstrap do Owner, e não estão implementados.
 
 ## Política
 
@@ -61,3 +62,24 @@ layout `singleton` reproduz byte a byte `plan-increment-d11.txt`.
 nomes só do catálogo, recusas da observação e do plano, determinismo e 23 mutantes dos guardas aplicados em memória
 sobre o código-fonte do módulo, cada um com o cenário que deve falhar. Roda em Python 3.12 e 3.15 sem skips e sem
 Terraform, rede ou credencial.
+
+## Fase 2: verificador do plano bruto
+
+`tools/infra_plan/verify_plan_raw.py --plan-json <plano> --observed <observação> [--layout indexed|singleton]`
+recalcula o incremento (`compute_increment`) e decide GO (saída 0) ou HOLD (saída 1) sobre o JSON de
+`terraform show -json`. Reaproveita `verify_plan_increment.verify` (D17, 94/94 no plano real) e, por ele,
+`infra/tools/verify_plan.py` (fundação HOM, 95/95), sem alterá-los. Acrescenta: endereço repetido em
+`resource_changes` (qualquer modo), `importing` em qualquer lugar, recurso IAM ou de registro por tipo além do
+endereço, `check_plan_changes` sobre as mudanças gerenciadas, e o vínculo do estado anterior (nomes dos repositórios)
+com a observação.
+
+Decisão sobre `read` de data source: a camada de `check_plan_changes`, que só vê mudanças gerenciadas, recusa `read`
+(P3-3 da fase 1). A camada do plano bruto segue o `_data_check` de `infra/tools/verify_plan.py` (CL-10 §6.9): só a
+leitura de `data.aws_caller_identity.current` passa, e qualquer outro `read` é HOLD.
+
+Fase 1, P3 fechados: endereço repetido vira `DUPLICATE_CHANGE`; `check_plan_changes` valida o `Increment` recebido
+(`INVALID_INCREMENT`: criação fora do catálogo, de tipo ou endereço inconsistente, repetida ou fora do contrato).
+
+Limite: incremento só de política de ciclo é HOLD (o D17 exige o par). Não prova a fidelidade da observação ao
+registro. Testes: `tests/unit/catalog/test_verify_plan_raw.py` (plano real D11 e 13 mutantes) e os 27 mutantes de
+`test_ecr_catalog_increment.py`.

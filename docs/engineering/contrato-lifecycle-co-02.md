@@ -11,7 +11,7 @@
 
 ## 1. Como começar
 
-- Worktree: `/Users/tomasalric/Desktop/distroless-solution/worktrees-v2/codex-domain`.
+- Worktree: `/Users/USER/Desktop/distroless-solution/worktrees-v2/codex-domain`.
 - Branch nova `v2-01/codex-lifecycle-rules`, criada pelo Codex a partir do SHA-base. A branch `v2-00/codex-domain` já foi integrada e não recebe mais commits.
 - Caminhos de escrita:
   - `src/distroless_factory/lifecycle/rules.py`, ou um pacote `lifecycle/rules/`;
