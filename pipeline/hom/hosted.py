@@ -146,9 +146,8 @@ def main(mode):
                 result = subprocess.run(cmd, env=active, stdout=subprocess.PIPE, check=False, text=True)
                 report = json.loads(result.stdout)
                 print(json.dumps(report, sort_keys=True), flush=True)
-            require(result.returncode == 0 or (command == 'plan-recovery' and result.returncode == 2
-                                              and report.get('result') == 'REFUSED'),
-                    'HOLD: see sanitized promotion outcome')
+                refusal = command == 'plan-recovery' and result.returncode == 2 and report.get('result') == 'REFUSED'
+                require(result.returncode == 0 or refusal, 'HOLD: see sanitized promotion outcome')
                 return report
 
         if mode == 'plan-recovery':

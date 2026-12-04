@@ -255,6 +255,8 @@ class RecoveryWorkflowTests(unittest.TestCase):
         receipt, = [step for step in recover_job['steps']
                     if step.get('with', {}).get('name', '').startswith('factory-v2-hom-recovery-plan-r')]
         self.assertEqual((plan['if'], plan['run']), ('${{ inputs.plan_only }}', 'python3 -I pipeline/hom/hosted.py plan-recovery'))
+        entrypoint = ROOT / 'pipeline/hom/hosted.py'
+        compile(entrypoint.read_bytes(), str(entrypoint), 'exec')
         self.assertEqual(writer['if'], '${{ !inputs.plan_only }}')
         self.assertIn('${{ !cancelled() && steps.plan.outcome', receipt['if'])
         self.assertIn('&& !inputs.plan_only', document['jobs']['read-back']['if'])
