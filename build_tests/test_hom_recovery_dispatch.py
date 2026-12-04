@@ -1,25 +1,34 @@
 """Contract of the recovery planner, authorized writer and independent reader."""
+from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 import hashlib
+from io import StringIO
 import json
+import os
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline/hom'))
+import hosted
+import recovery_dispatch
 from recovery_dispatch import (
     PLAN_READS, WORKFLOW, check_release_policy, check_window, plan_read_back, read_back, writer_terminated,
 )
 from health_collect_guard import Guard, WriteRefused
 from retention import RetentionLedger
 from storage import Journal, canonical
+from distroless_factory import _build_info
+from distroless_factory.adapters.release_codec import encode_release
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
-from distroless_factory.lifecycle.identity import OperationId
+from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity
 from distroless_factory.lifecycle.model import Environment, Operation
 from tests.unit.lifecycle.usecase_fakes import GO, NOW, release
 
@@ -261,3 +270,159 @@ class RecoveryWorkflowTests(unittest.TestCase):
         self.assertIn('${{ !cancelled() && steps.plan.outcome', receipt['if'])
         self.assertIn('&& !inputs.plan_only', document['jobs']['read-back']['if'])
         self.assertEqual(document['jobs']['read-back']['needs'], 'recover')
+
+
+def protected_environment():
+    revision = 'a' * 40
+    return dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY=recovery_dispatch.REPO,
+                GITHUB_REF='refs/heads/develop', GITHUB_REF_PROTECTED='true',
+                GITHUB_WORKFLOW_REF=f'{recovery_dispatch.REPO}/{WORKFLOW}@refs/heads/develop',
+                GITHUB_SHA=revision, DISPATCH_SHA=revision, GITHUB_RUN_ID='700', GITHUB_RUN_ATTEMPT='1')
+
+
+class RecoveryCommandTests(unittest.TestCase):
+    def test_dispatch_compares_the_recomputed_plan_to_the_pinned_hash(self):
+        target = release(units=(GO,), producer=ProducerIdentity(recovery_dispatch.REPO, 100, 10))
+        grant = dict(window='ki28', workflow=WORKFLOW, release=str(target.ref.release_id), unit=str(GO),
+                     source_op='op-promote-r301-a1', reason='restore approved release', executor='operator',
+                     starts_at=NOW.isoformat(), ends_at=(NOW + timedelta(minutes=20)).isoformat())
+        hom = SimpleNamespace(environment=Environment.HOM, clock='system', account='222222222222',
+                              role_arn='arn:aws:iam::222222222222:role/operator', authorized_window='ki28',
+                              records=SimpleNamespace(bucket='test', base_prefix=''))
+        env = dict(protected_environment(), GITHUB_REPOSITORY_ID='100', GITHUB_REPOSITORY_OWNER_ID='10',
+                   GITHUB_ACTOR='operator', GITHUB_TRIGGERING_ACTOR='operator',
+                   FACTORY_V2_HOM_ACCOUNT=hom.account, FACTORY_V2_HOM_OPERATOR_ROLE_ARN=hom.role_arn,
+                   FACTORY_V2_HOM_RECORDS_BUCKET=hom.records.bucket)
+        original = encode_release(target, dict(source_run='100', source_attempt='1', build_evidence='build',
+                                               scan_evidence='scan', signature='sign'))
+        endpoint = Mock()
+        endpoint.records.original.return_value = SimpleNamespace(body=original)
+        policies = Mock()
+        policies.accepted_producers.return_value = (target.ref.producer,)
+        policies.promotion.return_value = SimpleNamespace(enabled=True, units=target.units)
+        policies.quarantined.return_value = frozenset()
+        plan = {'stable_before': {}, 'release': str(target.ref.release_id)}
+        expected = hashlib.sha256(canonical(plan)).hexdigest()
+        clock = SimpleNamespace(now=lambda: NOW)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pin = root / 'pipeline/hom/foundation.sha256'
+            pin.parent.mkdir(parents=True)
+            foundation = root / 'foundation.json'
+            args = SimpleNamespace(mode='recover', operation='op-recover-r700-a1', window='ki28',
+                                   release=grant['release'], source_op=grant['source_op'], reason=grant['reason'],
+                                   foundation=foundation, config=root / 'factory.toml')
+
+            def bind_plan(value):
+                raw = canonical({'recovery_execution': dict(grant, plan_sha256=value)})
+                foundation.write_bytes(raw)
+                pin.write_text(hashlib.sha256(raw).hexdigest() + '\n')
+
+            def revalidate(**params):
+                self.assertEqual(params['check_plan'](Mock(), root), plan)
+
+            loaded = SimpleNamespace(environments=(hom,))
+            with (patch.object(recovery_dispatch, 'ROOT', root),
+                  patch.object(_build_info, 'REVISION', env['GITHUB_SHA']),
+                  patch.object(recovery_dispatch.composition, 'load_configuration', return_value=(loaded, None)),
+                  patch.object(recovery_dispatch.composition, 'VERIFIER_LAYOUT_DIRECTORY', root),
+                  patch.object(recovery_dispatch, 'FilePolicies', return_value=policies),
+                  patch.object(recovery_dispatch, 'Endpoint', return_value=endpoint),
+                  patch.object(recovery_dispatch, 'SystemClock', return_value=clock),
+                  patch.object(recovery_dispatch, 'foundation_preflight'),
+                  patch.object(recovery_dispatch, 'plan_recovery', return_value=plan),
+                  patch.object(recovery_dispatch, 'recover', side_effect=revalidate) as writer):
+                bind_plan('')
+                with self.assertRaisesRegex(PromotionHold, 'reviewed HOM recovery plan is required'):
+                    recovery_dispatch.dispatch(args, env)
+                writer.assert_not_called()
+
+                bind_plan('0' * 64)
+                with self.assertRaisesRegex(PromotionHold, 'reviewed HOM recovery plan changed'):
+                    recovery_dispatch.dispatch(args, env)
+                bind_plan(expected)
+                self.assertEqual(recovery_dispatch.dispatch(args, env),
+                                 {'result': 'RECORDED', 'operation': args.operation})
+
+    def test_plan_command_installs_the_read_guard_before_dispatch(self):
+        argv = ['recovery_dispatch.py', 'plan-recovery', '--operation', 'op-recover-r700-a1',
+                '--source-op', 'op-promote-r301-a1', '--reason', 'restore approved release',
+                '--release', 'r100-a1', '--window', 'ki28', '--config', 'config', '--foundation', 'foundation']
+        install = Mock()
+
+        def dispatch(args, _env):
+            install.assert_called_once_with(PLAN_READS)
+            self.assertEqual(args.mode, 'plan-recovery')
+            return {'result': 'VALID'}
+
+        with (patch.object(sys, 'argv', argv), patch('health_collect_guard.install', install),
+              patch.object(recovery_dispatch, 'dispatch', side_effect=dispatch), redirect_stdout(StringIO()) as output):
+            self.assertEqual(recovery_dispatch.main(), 0)
+        self.assertEqual(json.loads(output.getvalue()), {'result': 'VALID'})
+
+
+class HostedRecoveryPlanTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        foundation = json.dumps(dict(window='ki28', repository_prefix='image-base-',
+                                     policy_deny_sids={'HOM': []}))
+        self.env = dict(protected_environment(), DISPATCH_WINDOW='ki28', RELEASE='r100-a1',
+                        SOURCE_OP='op-promote-r301-a1', RECOVERY_REASON='restore approved release',
+                        RUNNER_TEMP=folder.name, FACTORY_V2_HOM_FOUNDATION=foundation,
+                        FACTORY_V2_HOM_ACCOUNT='222222222222',
+                        FACTORY_V2_HOM_OPERATOR_ROLE_ARN='arn:aws:iam::222222222222:role/operator',
+                        FACTORY_V2_HOM_RECORDS_BUCKET='test')
+        files = {
+            'pipeline/hom/foundation.sha256': hashlib.sha256(foundation.encode()).hexdigest(),
+            'policies/promotion/HOM.json': '{"enabled":true}',
+            '.github/workflows/promote-dev.yml': (ROOT / '.github/workflows/promote-dev.yml').read_text(),
+        }
+        for name, content in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        self.enterContext(patch.object(hosted, 'ROOT', self.root))
+        (self.root / 'factory-v2').mkdir()  # Created by the CLI install step on the runner.
+        self.receipt = self.root / 'factory-v2/hom-reports/recovery-plan.json'
+
+    def run_hosted(self, env, invoke):
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(hosted.subprocess, 'check_output', side_effect=[env['GITHUB_SHA'], '']),
+              patch.object(hosted.subprocess, 'run', invoke), redirect_stdout(StringIO())):
+            hosted.main('plan-recovery')
+
+    def test_plan_rejects_a_retry_or_resume_before_preparing_credentials(self):
+        for change in ({'GITHUB_RUN_ATTEMPT': '2'}, {'RECOVERY_OPERATION': 'op-recover-r600-a1'}):
+            with self.subTest(change=change):
+                invoke = Mock()
+                with self.assertRaisesRegex(SystemExit, 'requires a fresh attempt'):
+                    self.run_hosted(dict(self.env, **change), invoke)
+                invoke.assert_not_called()
+
+    def test_only_a_valid_plan_or_an_explicit_refusal_has_an_uploadable_receipt(self):
+        for code, result, error, receipt in ((0, 'VALID', None, True),
+                                             (2, 'REFUSED', 'plan refused', True),
+                                             (2, 'VALID', 'sanitized promotion outcome', False),
+                                             (1, 'REFUSED', 'sanitized promotion outcome', False)):
+            with self.subTest(code=code, result=result):
+                def invoke(args, **_kwargs):
+                    if len(args) > 3 and str(args[2]).endswith('/recovery_dispatch.py'):
+                        self.assertEqual(args[3], 'plan-recovery')
+                        return CompletedProcess(args, code, stdout=json.dumps({'result': result}))
+                    return CompletedProcess(args, 0)
+
+                if error is None:
+                    self.run_hosted(self.env, invoke)
+                else:
+                    with self.assertRaisesRegex(SystemExit, error):
+                        self.run_hosted(self.env, invoke)
+                self.assertEqual(self.receipt.exists(), receipt)
+                if receipt:
+                    evidence = json.loads(self.receipt.read_bytes())
+                    self.assertEqual((evidence['result'], evidence['operation']), (result, 'op-recover-r700-a1'))
+                    self.assertEqual(evidence['revision'], self.env['GITHUB_SHA'])
+                    self.receipt.unlink()
+                    self.receipt.parent.rmdir()
