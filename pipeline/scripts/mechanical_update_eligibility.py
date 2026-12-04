@@ -396,7 +396,8 @@ def decide_coverage(policy, facts, pr):
     check_checks(policy, facts['checks'], pr['head_sha'])
     checks = facts['checks']
     return {'decision': 'ELIGIBLE', 'unit': unit, 'old_version': old, 'new_version': new, 'files': paths, 'author_id': pr['author_id'],
-            'checks': sorted((c['name'], c['conclusion']) for c in checks)}
+            'checks': sorted((c['name'], c['conclusion']) for c in checks),
+            'capture': detail['capture']}  # the capture the files were recomputed from, validated by cov.check: the next consumer compares it with the PR
 
 
 def decide(policy_raw, facts_raw):
