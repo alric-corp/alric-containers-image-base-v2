@@ -2250,6 +2250,294 @@
       }
     },
     {
+      "unit": "nodejs26",
+      "release": "r47422968380-a1",
+      "build_run": 47422968380,
+      "build_sha": "707d3a6b77786184d555f191675090b1dd5bb85e",
+      "release_record": {
+        "object_sha256": "e6dfffecaf6e2fbb20a12fb605ec211e70ebaae76a2dcd0a640933d17ef74046"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47424921116-a1",
+        "completed_at": "2026-12-04T21:04:41Z",
+        "members": {
+          "nodejs26": "sha256:f475ec0534b0f92e1157cbc0f5c15d7bb4cb8a2ec3cfd342becc4a49fe782a7a",
+          "nodejs26-dev": "sha256:83fa2aa5353cafda3b76a16fab60d89a2701c3e1bde6bf75f94e8b9e959716df"
+        },
+        "stable": {
+          "nodejs26": "sha256:f475ec0534b0f92e1157cbc0f5c15d7bb4cb8a2ec3cfd342becc4a49fe782a7a",
+          "nodejs26-dev": "sha256:83fa2aa5353cafda3b76a16fab60d89a2701c3e1bde6bf75f94e8b9e959716df"
+        }
+      },
+      "sbom": {
+        "sha256": "3348c2a139c8bc09f3a34eafb4277868b2f6af6ee68719bf98bda51ea337575a",
+        "packages_sha256": "20a2c4095f53329123b486f7ba89a6dc0351b701ce2ac0a99352023ff7ff161b",
+        "packages": [
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "c-ares",
+            "arch": "aarch64",
+            "version": "1.34.9-r1"
+          },
+          {
+            "package": "c-ares",
+            "arch": "x86_64",
+            "version": "1.34.9-r1"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "icu79-data-full",
+            "arch": "aarch64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "icu79-data-full",
+            "arch": "x86_64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libicu79",
+            "arch": "aarch64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "libicu79",
+            "arch": "x86_64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "libnghttp2-14",
+            "arch": "aarch64",
+            "version": "1.71.0-r2"
+          },
+          {
+            "package": "libnghttp2-14",
+            "arch": "x86_64",
+            "version": "1.71.0-r2"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libuv",
+            "arch": "aarch64",
+            "version": "1.53.0-r1"
+          },
+          {
+            "package": "libuv",
+            "arch": "x86_64",
+            "version": "1.53.0-r1"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "node-gyp",
+            "arch": "aarch64",
+            "version": "13.1.0-r2"
+          },
+          {
+            "package": "node-gyp",
+            "arch": "x86_64",
+            "version": "13.1.0-r2"
+          },
+          {
+            "package": "nodejs-26",
+            "arch": "aarch64",
+            "version": "26.14.0-r0"
+          },
+          {
+            "package": "nodejs-26",
+            "arch": "x86_64",
+            "version": "26.14.0-r0"
+          },
+          {
+            "package": "npm-12",
+            "arch": "aarch64",
+            "version": "12.2.3-r2"
+          },
+          {
+            "package": "npm-12",
+            "arch": "x86_64",
+            "version": "12.2.3-r2"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "aarch64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "x86_64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "zlib",
+            "arch": "aarch64",
+            "version": "1.4-r0"
+          },
+          {
+            "package": "zlib",
+            "arch": "x86_64",
+            "version": "1.4-r0"
+          }
+        ]
+      }
+    },
+    {
       "unit": "python3-13",
       "release": "r45294038230-a1",
       "build_run": 45294038230,
