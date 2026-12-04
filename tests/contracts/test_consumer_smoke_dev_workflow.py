@@ -42,14 +42,22 @@ TEXT = WORKFLOW.read_text(encoding='utf-8')
 DOC = load(TEXT)
 SMOKE = DOC['jobs']['smoke']
 SUMMARY = DOC['jobs']['summary']
+VERIFY = DOC['jobs']['verify']
 MODEL = load((ROOT / '.github/workflows/independent-read-dev.yml').read_text(encoding='utf-8'))
 MODEL_STEPS = {step['name']: step for step in MODEL['jobs']['independent-read-dev']['steps']}
 ALL_PINS = {**PINS, 'actions/download-artifact': 'd3f86a106a0bac45b974a628896c90dbdf5c8093'}
 INPUTS = ('sha', 'window', 'config_sha256', 'release', 'unit')
+# #55 (reservation #36/7416186407 item 2): one optional input; empty is the D8 smoke, the DEV cycle never sends it.
+MODE = {'description': 'Empty for the D8 smoke; verify runs only the consumer verification (KI-40)',
+        'required': False, 'type': 'string', 'default': ''}
+JOBS = ('smoke', 'summary', 'verify')
+JOB_CONDITIONS = {'smoke': "inputs.mode != 'verify'", 'summary': "always() && inputs.mode != 'verify'",
+                  'verify': "inputs.mode == 'verify'"}
 GROUP = 'factory-v2-consumer-smoke-DEV'
 IDENTIFIERS = ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'FACTORY_V2_DEV_RECORDS_BUCKET')
 # The two steps that receive them (D33): GitHub prints their env header unmasked, so no other step may.
 IDENTIFIER_STEPS = ('Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
+                    'Prepare the configuration, the profiles and the helpers of the verification (shared with promote-dev)',
                     'Sanitize the reports')
 SHARED = ('Check out the authorized commit', 'Confirm the checked-out commit', 'Set up Python',
           'Extract the shared steps of promote-dev.yml', 'Install the pinned CLI (shared with promote-dev)',
@@ -66,9 +74,22 @@ SMOKE_STEPS = (
 SUMMARY_STEPS = ('Check the dispatch inputs', 'Check out the authorized commit', 'Confirm the checked-out commit',
                  'Set up Python', 'Download the reports of this run', 'Summarize the platforms',
                  'Upload the summary (retention RD-09)')
+VERIFY_STEPS = (
+    'Check the dispatch inputs of the verification', 'Check out the authorized commit', 'Confirm the checked-out commit',
+    'Set up Python', 'Extract the shared steps of promote-dev.yml', 'Install the pinned CLI (shared with promote-dev)',
+    'Read back the CLI identity (shared with promote-dev)', 'Install the pinned AWS SDK (shared with promote-dev)',
+    'Prepare the configuration, the profiles and the helpers of the verification (shared with promote-dev)',
+    'Resolve the unit from the catalog of the installed CLI', 'Install the pinned cosign and verify its checksum',
+    'Resolve the members by digest in a restricted session and log in to the registry', 'Verify the release as the consumer',
+    'Log out of the registry and remove its configuration', 'Keep the resolution with the receipt', 'Sanitize the reports',
+    'Upload the receipt of the verification (retention RD-09)')
+# The one step allowed to reach the network directly: the download of the signer's cosign, checked by its SHA-256.
+COSIGN_INSTALL = 'Install the pinned cosign and verify its checksum'
 ALWAYS = {('smoke', 'Log out of the registry and remove its configuration'), ('smoke', 'Write the report of this platform'),
           ('smoke', 'Sanitize the reports'), ('smoke', 'Upload the sanitized reports (retention RD-09)'),
-          ('summary', 'Summarize the platforms'), ('summary', 'Upload the summary (retention RD-09)')}
+          ('summary', 'Summarize the platforms'), ('summary', 'Upload the summary (retention RD-09)'),
+          ('verify', 'Log out of the registry and remove its configuration'), ('verify', 'Keep the resolution with the receipt'),
+          ('verify', 'Sanitize the reports'), ('verify', 'Upload the receipt of the verification (retention RD-09)')}
 # The reviewed shell blocks of this workflow, by SHA-256 of the run text. A changed block fails closed here.
 BLOCKS = {
     'Check the dispatch inputs': '7338329f73318682db4c7015cc44abd98d4217e0a01855e5a7f598eb9643b9fe',
@@ -82,6 +103,13 @@ BLOCKS = {
     'Write the report of this platform': 'f89e79897d111bb2715a3cd74f0460c084565afd148ace473d464a0ab6f93f48',
     'Sanitize the reports': '5a6977fd6fa0147103bfcf9708d4e0c2b5a7999a544e9a0eed08df83f42523e1',
     'Summarize the platforms': 'b283312c475a28d1a3e827baa97de0b924581d423c9a0a9104334482b912cde2',
+    # #55: the blocks of the job verify
+    'Check the dispatch inputs of the verification': '9f6d0c5fb1ba237c056a94ec4307a3bd139bfac89eb110e529719e7c77778f5e',
+    'Prepare the configuration, the profiles and the helpers of the verification (shared with promote-dev)': 'd8ea82800a14fdc8512153992ecd35a73d25803e7edb0b5e200c6fa129341c08',
+    'Install the pinned cosign and verify its checksum': '1d08883d4cade46f43fddc286c4d10b9a223727722e1029f92cdd26a411e8aaf',
+    'Resolve the members by digest in a restricted session and log in to the registry': 'a334e41f41c647bfae488db08bdd3962d8fab6f07ca7da941cab9bdd5e81e1ed',
+    'Verify the release as the consumer': '1e9321dc027a168bea4e7e7db54f117cbdc411b47b55c915fad982bca7d89c92',
+    'Keep the resolution with the receipt': '7dcb0d92ceaa62686950f8be40bd9d4e9c744c0ec072304904d613ba583e5005',
 }
 DOCKER_COMMANDS = {'pull', 'image', 'build', 'run', 'login', 'logout'}
 
@@ -108,9 +136,11 @@ def workflow_problems(text):
     if list(doc.get('on', {})) != ['workflow_dispatch']:
         problems.append('manual dispatch is the only trigger')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {}) if isinstance(doc.get('on'), dict) else {}
-    if tuple(inputs) != INPUTS or any(spec != {'description': spec.get('description'), 'required': True,
-                                               'type': 'string', 'default': ''} for spec in inputs.values()):
-        problems.append('the inputs are sha, window, config_sha256, release and unit, required strings')
+    if tuple(inputs) != INPUTS + ('mode',) or inputs.get('mode') != MODE \
+            or any(inputs[name] != {'description': inputs[name].get('description'), 'required': True,
+                                    'type': 'string', 'default': ''} for name in INPUTS if name in inputs):
+        problems.append('the inputs are sha, window, config_sha256, release and unit, required strings, and the '
+                        'optional mode, empty by default')
     if doc.get('permissions') != {'contents': 'read'}:
         problems.append('the workflow permissions are contents: read')
     # queue: max (GitHub docs): up to 100 pending runs wait instead of the default single pending run that a
@@ -118,9 +148,15 @@ def workflow_problems(text):
     if doc.get('concurrency') != {'group': GROUP, 'cancel-in-progress': False, 'queue': 'max'}:
         problems.append('the workflow has its own group, never cancelled in progress, every pending run kept')
     jobs = doc.get('jobs', {})
-    if list(jobs) != ['smoke', 'summary']:
-        return problems + ['the jobs are smoke and summary']
-    smoke, summary = jobs['smoke'], jobs['summary']
+    if tuple(jobs) != JOBS:
+        return problems + ['the jobs are smoke, summary and verify']
+    smoke, summary, verify = jobs['smoke'], jobs['summary'], jobs['verify']
+    for name, condition in JOB_CONDITIONS.items():
+        if jobs[name].get('if') != condition:
+            problems.append(f'{name}: the mode selects the jobs ({condition})')
+    if verify.get('permissions') != {'contents': 'read', 'id-token': 'write'} or verify.get('runs-on') != 'ubuntu-24.04' \
+            or 'needs' in verify or 'strategy' in verify or 'concurrency' in verify:
+        problems.append('the verify job reads contents and obtains the OIDC token, on ubuntu-24.04, alone')
     if smoke.get('permissions') != {'contents': 'read', 'id-token': 'write'}:
         problems.append('the smoke job reads contents and obtains the OIDC token, nothing else')
     if summary.get('permissions') != {'contents': 'read'}:
@@ -137,12 +173,12 @@ def workflow_problems(text):
         problems.append('the matrix is linux/amd64 on ubuntu-24.04 and linux/arm64 on ubuntu-24.04-arm, native')
     if smoke.get('runs-on') != '${{ matrix.runner }}':
         problems.append('each platform runs on its own runner')
-    if summary.get('needs') != 'smoke' or summary.get('if') != 'always()':
+    if summary.get('needs') != 'smoke':
         problems.append('the summary needs the smoke and runs always')
     platforms = summary.get('env', {}).get('SMOKE_PLATFORMS', '').split()
     if include and platforms != [item.get('platform') for item in include]:
         problems.append('the summary expects exactly the platforms of the matrix')
-    for job, names in (('smoke', SMOKE_STEPS), ('summary', SUMMARY_STEPS)):
+    for job, names in (('smoke', SMOKE_STEPS), ('summary', SUMMARY_STEPS), ('verify', VERIFY_STEPS)):
         steps = jobs[job].get('steps', [])
         if tuple(s.get('name') for s in steps) != names:
             problems.append(f'{job}: a step outside the closed list')
@@ -182,7 +218,9 @@ def workflow_problems(text):
         problems.append('a docker command that writes or lists images is not admitted')
     if re.search(r'--password(?!-stdin)\b|\bdocker\s+login\b[^\n|]*\s-p\s', code):
         problems.append('a password on a command line')
-    if re.search(r'(?m)^\s*(aws|curl|wget)\s', code):
+    shell = '\n'.join(_code(s.get('run', '')) for job in jobs.values() for s in job.get('steps', [])
+                      if s.get('name') != COSIGN_INSTALL)
+    if re.search(r'(?m)^\s*(aws|curl|wget)\s', shell):
         problems.append('a command that reaches AWS or the network directly')
     for name in sorted({unit.unit_id for unit in canonical_units()} | set(catalog_artifacts())):
         if re.search(rf'(?<![a-z0-9-]){re.escape(name)}(?![a-z0-9-])', code):
@@ -195,7 +233,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(workflow_problems(TEXT), [])
 
     def test_every_reviewed_block_is_pinned(self):
-        for job in ('smoke', 'summary'):
+        for job in JOBS:
             for s in DOC['jobs'][job]['steps']:
                 if 'run' in s and s['name'] not in SHARED:
                     with self.subTest(job=job, step=s['name']):
@@ -206,7 +244,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(step('smoke', 'Check the dispatch inputs'), step('summary', 'Check the dispatch inputs'))
 
     def test_the_timeout_of_each_job_covers_its_steps(self):
-        for job in ('smoke', 'summary'):
+        for job in JOBS:
             with self.subTest(job=job):
                 steps = DOC['jobs'][job]['steps']
                 self.assertTrue(all(isinstance(s.get('timeout-minutes'), int) for s in steps))
@@ -223,7 +261,7 @@ class WorkflowContractTests(unittest.TestCase):
         # the two steps that need them, and no secrets.*. The values appear unmasked in the env header of those
         # two steps; that exposure is declared, not prevented.
         self.assertNotRegex(TEXT, r'\bsecrets\.')
-        for job in ('smoke', 'summary'):
+        for job in JOBS:
             for s in DOC['jobs'][job]['steps']:
                 env = s.get('env', {})
                 with self.subTest(job=job, step=s['name']):
@@ -239,7 +277,7 @@ class WorkflowContractTests(unittest.TestCase):
         """The id of 02236ee1 is kept, so no test id is removed. D33 revoked the secrets of D15, so this test now holds
         the revocation itself: no step, job or expression reads a secret. Where the variables go is the test above."""
         self.assertEqual(re.findall(r'secrets\.[A-Za-z0-9_]+', _code(TEXT)), [])
-        for job in ('smoke', 'summary'):
+        for job in JOBS:
             self.assertNotIn('secrets.', json.dumps(DOC['jobs'][job].get('env', {})))
             for s in DOC['jobs'][job]['steps']:
                 with self.subTest(job=job, step=s['name']):
@@ -267,8 +305,9 @@ class WorkflowContractTests(unittest.TestCase):
             'no group': TEXT.replace(smoke_concurrency, ''),
             'fail fast': TEXT.replace('fail-fast: false', 'fail-fast: true'),
             'summary only on success': TEXT.replace("    needs: smoke\n    # always(): the summary runs when a platform "
-                                                    "failed or never ran, and then it fails too.\n    if: always()\n",
-                                                    '    needs: smoke\n'),
+                                                    "failed or never ran, and then it fails too; never in mode verify.\n"
+                                                    "    if: always() && inputs.mode != 'verify'\n",
+                                                    "    needs: smoke\n    if: inputs.mode != 'verify'\n"),
             'report hidden on failure': TEXT.replace("        # always(): a failed platform keeps its report; the step fails "
                                                      "unless the result is PASSED.\n        if: always()\n", ''),
             'one platform': TEXT.replace('          - platform: linux/arm64\n            arch: arm64\n'
@@ -764,3 +803,173 @@ class SummaryStepTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# --- #55: the job verify (mode verify) -------------------------------------------------------------------------
+
+# A stand-in of consumer_verify_dev.py in the CLI venv: records each call and answers like it.
+VERIFIER = r'''import json, os, pathlib, sys
+base = pathlib.Path(__file__).parent.parent
+command = sys.argv[1]
+with (base / 'run' / 'verify-calls.jsonl').open('a') as handle:
+    token = base / 'identity' / '1-inspect' / 'oidc-token'
+    handle.write(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ),
+                             'token': token.read_text() if token.exists() else None}) + '\n')
+code = int((base / 'run' / ('exit-' + command)).read_text()) if (base / 'run' / ('exit-' + command)).exists() else 0
+if command == 'session-resolve' and not code:
+    out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])
+    (out / 'private').mkdir(parents=True, exist_ok=True)
+    (out / 'verify-resolution.json').write_text('{}')
+    sys.stdout.write('synthetic-registry-password')
+if command == 'verify':
+    out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text('{"result": "VERIFICADO"}')
+sys.exit(code)
+'''
+
+
+def _module(name, path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class VerifyJobTests(unittest.TestCase):
+    """The job of mode verify: closed like the smoke, isolated by the mode, narrowed by its session policy."""
+
+    def test_each_mutant_of_the_verify_job_is_refused(self):
+        mutants = {
+            'verify without the mode': TEXT.replace("    if: inputs.mode == 'verify'\n", ''),
+            'smoke also in mode verify': TEXT.replace("    if: inputs.mode != 'verify'\n    runs-on: ${{ matrix.runner }}\n",
+                                                      '    runs-on: ${{ matrix.runner }}\n'),
+            'verify may write': TEXT.replace("  verify:\n    name: Consumer verification (mode verify)\n"
+                                             "    if: inputs.mode == 'verify'\n    runs-on: ubuntu-24.04\n"
+                                             "    timeout-minutes: 160\n    permissions:\n      contents: read\n",
+                                             "  verify:\n    name: Consumer verification (mode verify)\n"
+                                             "    if: inputs.mode == 'verify'\n    runs-on: ubuntu-24.04\n"
+                                             "    timeout-minutes: 160\n    permissions:\n      contents: write\n"),
+            'cosign without its checksum': TEXT.replace(
+                '          echo "${sha}  $base/cosign/cosign-linux-amd64" | sha256sum -c -\n', ''),
+            'a download in another step': TEXT.replace(
+                '          [ -f "$base/reports/consumer-verify.json" ] || echo',
+                '          curl -fsSL https://example.invalid/x\n          [ -f "$base/reports/consumer-verify.json" ] || echo'),
+            'the mode required': TEXT.replace("      mode:\n        description: Empty for the D8 smoke; verify runs only "
+                                              "the consumer verification (KI-40)\n        required: false\n",
+                                              "      mode:\n        description: Empty for the D8 smoke; verify runs only "
+                                              "the consumer verification (KI-40)\n        required: true\n"),
+            'a sign in the verify job': TEXT.replace('            --config-sha256 "$DISPATCH_CONFIG_SHA256" | tee -a',
+                                                     '            --config-sha256 "$DISPATCH_CONFIG_SHA256"\n'
+                                                     '          "$base/bin/cosign" sign x | tee -a'),
+        }
+        for label, mutant in mutants.items():
+            with self.subTest(mutant=label):
+                self.assertNotEqual(mutant, TEXT)
+                self.assertNotEqual(workflow_problems(mutant), [])
+
+    def test_the_session_policy_stays_inside_the_consumer_smoke_line_of_the_matrix(self):
+        module = _module('consumer_verify_dev_contract', ROOT / 'pipeline/scripts/consumer_verify_dev.py')
+        matrix = json.loads((ROOT / 'pipeline/identity/matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
+        line = next(item for item in matrix['functions'] if item['id'] == 'consumer_smoke')
+        declared = {action for actions in line['needs'].values() for action in actions}
+
+        class Configuration:
+            account, region = '123456789012', 'us-east-1'
+
+            class records:
+                bucket = 'synthetic-records'
+
+            class registry:
+                repository_prefix = 'image-base-'
+
+        policy = module.session_policy(Configuration, ('synthetic1-0', 'synthetic1-0-dev'))
+        self.assertTrue(set(module.policy_actions(policy)) <= declared, set(module.policy_actions(policy)) - declared)
+        members = next(s for s in policy['Statement'] if s['Sid'] == 'MemberRepositories')
+        self.assertEqual(members['Resource'], [
+            'arn:aws:ecr:us-east-1:123456789012:repository/image-base-synthetic1-0',
+            'arn:aws:ecr:us-east-1:123456789012:repository/image-base-synthetic1-0-dev'])
+        self.assertTrue(all(s['Effect'] == 'Allow' and '*' not in ''.join(s['Action']) for s in policy['Statement']))
+        self.assertEqual(module.SESSION_SECONDS, 900)
+
+    def test_the_verify_step_runs_the_module_alone_with_the_login_of_the_job(self):
+        run = step('verify', 'Verify the release as the consumer')['run']
+        self.assertIn('env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 DOCKER_CONFIG="$DOCKER_CONFIG"', run)
+        self.assertIn('--quarantine "$GITHUB_WORKSPACE/policies/quarantine.json"', run)
+        self.assertEqual(step('verify', 'Verify the release as the consumer')['env'],
+                         {'DOCKER_CONFIG': '${{ runner.temp }}/factory-v2/docker-config'})
+        self.assertEqual(step('verify', 'Log out of the registry and remove its configuration'),
+                         step('smoke', 'Log out of the registry and remove its configuration'))
+        self.assertEqual(step('verify', 'Sanitize the reports'), step('smoke', 'Sanitize the reports'))
+        upload = step('verify', 'Upload the receipt of the verification (retention RD-09)')['with']
+        self.assertEqual(upload['name'], 'factory-v2-dev-consumer-verify-r${{ github.run_id }}-a${{ github.run_attempt }}')
+        self.assertEqual((upload['retention-days'], upload['if-no-files-found']), (90, 'error'))
+
+
+class VerifyShellBlockTests(unittest.TestCase):
+    """The run blocks of the job verify, with bash, over the stand-ins of the smoke's tests (not its tests again)."""
+
+    reader_calls = ShellBlockTests.reader_calls
+    docker_calls = ShellBlockTests.docker_calls
+
+    def setUp(self):
+        ShellBlockTests.setUp(self)
+        (self.base / 'bin/consumer_verify_dev.py').write_text(VERIFIER)
+
+    def verify_calls(self):
+        path = self.base / 'run/verify-calls.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def run_verify(self, name, **changes):
+        return bash(step('verify', name)['run'], {**self.environ, 'DISPATCH_MODE': 'verify', **changes})
+
+    def test_the_restricted_session_hands_the_password_by_stdin_and_removes_the_token(self):
+        done = self.run_verify('Resolve the members by digest in a restricted session and log in to the registry')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([call['argv'][0] for call in self.reader_calls()], ['registry-host'])
+        calls = self.verify_calls()
+        self.assertEqual([call['argv'][0] for call in calls], ['session-resolve'])
+        argv = calls[0]['argv']
+        self.assertEqual(argv[argv.index('--token-file') + 1], str(self.base / 'identity/1-inspect/oidc-token'))
+        self.assertEqual(calls[0]['token'], 'synthetic-oidc-token')
+        self.assertIn('--registry-password', argv)
+        self.assertNotIn('synthetic-oidc-token', json.dumps(argv))
+        self.assertFalse({'AWS_ACCESS_KEY_ID', 'PYTHONPATH', 'AWS_CONFIG_FILE'} & set(calls[0]['env']))
+        self.assertEqual(self.docker_calls(), [{'argv': ['login', '--username', 'AWS', '--password-stdin',
+                                                         '123456789012.dkr.ecr.us-east-1.amazonaws.com'],
+                                                'stdin': 'synthetic-registry-password'}])
+        self.assertFalse((self.base / 'identity/1-inspect/oidc-token').exists())
+
+    def test_a_refused_session_never_logs_in_and_removes_the_token(self):
+        (self.base / 'run/exit-session-resolve').write_text('1')
+        done = self.run_verify('Resolve the members by digest in a restricted session and log in to the registry')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse((self.base / 'identity/1-inspect/oidc-token').exists())
+        self.assertTrue(all(call.get('stdin') == '' for call in self.docker_calls()))
+
+    def test_the_verification_result_is_the_result_of_the_step(self):
+        for code in ('0', '1'):
+            with self.subTest(code=code):
+                (self.base / 'run/exit-verify').write_text(code)
+                done = self.run_verify('Verify the release as the consumer')
+                self.assertEqual(done.returncode != 0, code != '0', done.stderr)
+                call = self.verify_calls()[-1]
+                self.assertEqual(call['argv'][0], 'verify')
+                self.assertEqual(call['env'].get('DOCKER_CONFIG'), str(self.base / 'docker-config'))
+                self.assertFalse({'AWS_ACCESS_KEY_ID', 'PYTHONPATH'} & set(call['env']))
+
+    def test_a_wrong_cosign_checksum_stops_before_the_install(self):
+        curl = self.base / 'tools/curl'
+        curl.write_text('#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = --output ] && { echo fake > "$2"; }; shift; done\n')
+        curl.chmod(0o755)
+        done = self.run_verify(COSIGN_INSTALL)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse((self.base / 'bin/cosign').exists())
+
+    def test_the_guard_of_the_verification_refuses_another_mode(self):
+        for mode in ('', 'smoke', 'verify '):
+            with self.subTest(mode=mode):
+                self.assertNotEqual(self.run_verify('Check the dispatch inputs of the verification', DISPATCH_MODE=mode)
+                                    .returncode, 0)
+        self.assertEqual(self.run_verify('Check the dispatch inputs of the verification').returncode, 0)

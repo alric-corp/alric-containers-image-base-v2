@@ -99,7 +99,7 @@ digest_ref "$REPO@$ARM64_DIGEST"
 "$COSIGN" verify-attestation --type spdxjson --certificate-identity "$COSIGN_IDENTITY" --certificate-oidc-issuer "$COSIGN_ISSUER" "$REPO@$ARM64_DIGEST" > spdx-arm64.json
 ```
 
-**Uma saída diferente de 0, em qualquer das cinco chamadas, é recusa:** a imagem não é adotada (§4). Este é o mesmo conjunto que o `TrustCheck` exige e que o `sign-dev.yml` relê depois de assinar: a assinatura, o SBOM do índice, a provenance e os dois SBOM de arquitetura.
+**Uma saída diferente de 0, em qualquer das cinco chamadas, é recusa:** a imagem não é adotada (§4). O modo `verify` do `consumer-smoke-dev.yml` (#55) roda estas cinco chamadas e a leitura da §3.3 como consumidor, sobre os digests do registro, com o cosign fixado e uma sessão de leitura restrita, e certifica a recusa no mesmo run trocando só a identidade e o sujeito esperados; o recibo é o artifact `factory-v2-dev-consumer-verify-r<run>-a<tentativa>`. Este é o mesmo conjunto que o `TrustCheck` exige e que o `sign-dev.yml` relê depois de assinar: a assinatura, o SBOM do índice, a provenance e os dois SBOM de arquitetura.
 
 ### 3.3 Ler o que foi verificado
 
