@@ -2728,7 +2728,7 @@ class ScheduledDispatch:
         self.cycle_limit = record['budget']['cycle_runs_per_day']['limit']
         self.evaluated_at = adapter._epoch(record['evaluation']['evaluated_at'])
         window_start = adapter._epoch(record['evaluation']['window']['id'])
-        self.expires_at = min(self.evaluated_at + self.schedule.SCHEDULE_INTERVAL_MINUTES * 60,
+        self.expires_at = min(self.evaluated_at + self.schedule.DECISION_MAX_AGE_MINUTES * 60,
                               window_start + self.schedule.SCHEDULE_AUTHORIZED['window_hours'] * 3600)
         self.snapshot, self.selected = record, selected
         return selected, pins
