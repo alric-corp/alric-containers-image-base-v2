@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -33,7 +34,8 @@ BOT = "github-actions[bot]"
 DOC = "cycle-hom-result"
 DESTINATION = "factory-v2-destination-HOM"
 APPROVAL_MEMBERS = ("p2-approve.json", "p1-ready.json", "evidence.json")
-WAIT_MINUTES = {"approve": 57, "promote": 114}
+WAIT_MINUTES = {"approve": 64, "promote": 120}
+RECEIVER_JOB = {"approve": "Admit the automatic HOM approval", "promote": "Admit the automatic HOM promotion"}
 
 
 class Hold(Exception):
@@ -267,6 +269,246 @@ def prove_dev(reader, fetcher, child, document, unit, sha, catalog):
     return source
 
 
+
+def operation_key(release):
+    return actions.digest({"environment": "HOM", "repository": REPO, "release": release})
+
+
+def scheduled_child(reader, fetcher, *, token, sha, unit, run_id, clock=time.time):
+    source, key = runner.ScheduledDispatch.from_token(token, sha, reader, fetcher, clock)
+    parent = source.producer()
+    require(parent["event"] == "schedule" and source.attempt == 1, "HOM_NOT_SCHEDULE_ORIGIN")
+    child_title = f"cycle DEV {unit} at {sha} decision {token}"
+    child = expected_run(reader, run_id, 1, runner.WORKFLOW_FILE, sha, title=child_title, child=True)
+    require(child["triggering_actor"] == BOT, "HOM_CHILD_ACTOR")
+    parent = expected_run(reader, source.run, source.attempt, "cycle-schedule.yml", sha,
+                          title=f"cycle schedule schedule evaluate at {sha}", event="schedule")
+    require(parent["started"] <= child["created"] <= parent["ended"] <= int(clock())
+            and (parent["repository_id"], parent["owner_id"]) == (child["repository_id"], child["owner_id"]),
+            "HOM_SCHEDULE_CHRONOLOGY")
+    # The DEV child consumed the decision at admission, potentially hours before this job.
+    source.clock = lambda: child["started"]
+    selected, _ = source.selection("schedule")
+    require(selected is not None and (selected["action"], selected["unit"], selected["key"]) ==
+            ("CYCLE", unit, key), "HOM_SCHEDULE_SELECTION")
+    jobs = jobs_of(reader, parent)
+    successful_job(jobs, "Evaluate the cycle schedule")
+    dispatch = successful_job(jobs, "Dispatch the eligible DEV cycle")
+    for step in (runner.SCHEDULE_POST_STEP, "Record the dispatched cycle"):
+        require(runner._step_conclusions(dispatch["steps"], step) == ["success"], "HOM_SCHEDULE_RECEIPT")
+    decision = runner._hold_artifact(reader, parent, f"cycle-schedule-decision-{source.prefix}",
+                                     "cycle-schedule-decision.json", (source.artifact, "sha256:" + source.digest))
+    intent = runner._hold_artifact(reader, parent, source.intent_name(key), "intent.json")
+    receipt = runner._hold_artifact(reader, parent, source.receipt_name(key), "dispatch-receipt.json")
+    for artifact, wanted in ((intent, source.intent(selected)), (receipt, source.receipt(selected, child["id"]))):
+        document, member = runner._hold_member(reader, fetcher, artifact)
+        require(document == wanted, "HOM_SCHEDULE_RECEIPT")
+        artifact.update(member)
+    children = source.matching_children(selected)
+    require([(row["id"], row["run_attempt"], row["head_sha"], row["display_title"]) for row in children] ==
+            [(child["id"], 1, sha, child_title)], "HOM_SCHEDULE_CHILD_NOT_UNIQUE")
+    schedule = {"key": key, "window": selected["window"], "trigger": source.snapshot["trigger"],
+                "decision": decision, "intent": intent, "receipt": receipt}
+    return child, source, schedule
+
+
+def dev_record(reader, fetcher, child):
+    completed = successful_job(jobs_of(reader, child), "Run the DEV cycle")
+    require(runner._step_conclusions(completed["steps"], "Upload the cycle record") == ["success"],
+            "HOM_DEV_RECORD_NOT_UPLOADED")
+    artifact = runner._hold_artifact(reader, child,
+                                     f"cycle-dev-record-{run_name(child['id'])}", "cycle-record.json")
+    return runner._hold_member(reader, fetcher, artifact)
+
+
+def live_head(reader, sha):
+    state, branch = actions._get(reader, f"/repos/{REPO}/branches/develop")
+    require(state == "OK" and branch.get("protected") is True
+            and (branch.get("commit") or {}).get("sha") == sha, "HOM_DEVELOP_MOVED_OR_UNREADABLE")
+
+
+def hom_inputs(stage, source, key, sha, *, approval=None, window=None):
+    inputs = {"release": source["release"], "dev_operations": source["dev_operation"],
+              "dev_approval_run": source["dev_approval"]["run"], "cycle_key": key, "expected_sha": sha}
+    if stage == "approval":
+        inputs["dev_read_run"] = source["dev_read_run"]
+    else:
+        inputs.update(hom_approval_run=approval["run"], window=window)
+    return inputs
+
+
+def hom_request(stage, inputs, sha):
+    workflow = WORKFLOWS[stage]
+    return {"repository": REPO, "workflow": workflow, "workflow_path": f".github/workflows/{workflow}",
+            "ref": "develop", "source_sha": sha, "workflow_sha": sha,
+            "correlation": {"expected_display_title": f"auto HOM {stage} {inputs['release']} {inputs['cycle_key']}"},
+            "request": {"method": "POST", "path": f"/repos/{REPO}/actions/workflows/{workflow}/dispatches",
+                        "body": {"ref": "develop", "inputs": inputs}}}
+
+
+def admission_intent(child, artifact):
+    return f"{run_name(child['id'])}.{artifact['id']}.{artifact['digest'][7:]}"
+
+
+def admit_receiver(stage, env, reader, fetcher, *, root=ROOT, clock=time.time):
+    """Authorize the exact automatic writer with the read-only token of its preceding job."""
+    workflow = WORKFLOWS[stage]
+    sha, key, release = (env.get(name) for name in ("GITHUB_SHA", "AUTOMATIC_CYCLE_KEY", "RELEASE"))
+    reference = env.get("AUTOMATIC_CYCLE_INTENT", "")
+    matched = re.fullmatch(r"r([1-9][0-9]{0,18})-a1\.([1-9][0-9]{0,18})\.([0-9a-f]{64})", reference)
+    require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_REPOSITORY") == REPO
+            and env.get("GITHUB_REF") == "refs/heads/develop" and env.get("GITHUB_REF_PROTECTED") == "true"
+            and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/.github/workflows/{workflow}@refs/heads/develop"
+            and env.get("GITHUB_JOB") == "admit" and env.get("GITHUB_RUN_ATTEMPT") == "1"
+            and env.get("CYCLE_HOM_ENABLED") == "true" and matched is not None
+            and runner._full(actions.SHA, sha) and env.get("AUTOMATIC_EXPECTED_SHA") == sha
+            and runner._full(r"r[1-9][0-9]*-a[1-9][0-9]*", release)
+            and key == operation_key(release), "HOM_RECEIVER_ORIGIN")
+    input_stage = "approval" if stage == "approve" else "promotion"
+    child_id, artifact_id, zip_sha = matched.groups()
+    child = expected_run(reader, int(child_id), 1, runner.WORKFLOW_FILE, sha, child=True)
+    title = runner.CYCLE_TITLE.fullmatch(child["display_title"])
+    require(title is not None and title[4], "HOM_RECEIVER_CHILD")
+    unit, token = title[1], title[4]
+    child, schedule, receipt = scheduled_child(reader, fetcher, token=token, sha=sha, unit=unit,
+                                                run_id=int(child_id), clock=clock)
+    jobs = [job for job in jobs_of(reader, child) if job.get("name") == JOB]
+    uploaded = ("Persist the HOM approval intent" if stage == "approve" else
+                "Persist the HOM approval receipt and promotion intent")
+    require(len(jobs) == 1 and jobs[0]["status"] == "in_progress"
+            and runner._step_conclusions(jobs[0]["steps"], uploaded) == ["success"], "HOM_RECEIVER_INTENT_JOB")
+    artifact = runner._hold_artifact(reader, child, stage_name(input_stage, run_name(child_id)),
+                                     f"{input_stage}-intent.json", (int(artifact_id), "sha256:" + zip_sha))
+    intent, _ = runner._hold_member(reader, fetcher, artifact)
+    require((intent["record"], intent["schema_version"], intent["repository"], intent["cycle"], intent["stage"],
+             intent["unit"], intent["sha"], intent["key"], intent["decision"]) ==
+            ("cycle-hom-intent", 1, REPO, run_name(child_id), input_stage, unit, sha, key, token),
+            "HOM_RECEIVER_INTENT")
+    document, proof = dev_record(reader, fetcher, child)
+    require(intent["dev_artifact"] == proof
+            and document["schedule_decision"] == schedule.intent({"unit": unit, "key": receipt["key"],
+                                                                  "window": receipt["window"]}),
+            "HOM_RECEIVER_DEV_ORIGIN")
+    window = env.get("AUTOMATIC_FOUNDATION_WINDOW")
+    pin = (root / "pipeline/hom/foundation.sha256").read_text(encoding="utf-8").strip()
+    require(runner._full(runner.WINDOW, window) and runner._full(actions.SHA256, pin)
+            and intent["foundation"] == {"window": window, "sha256": pin}, "HOM_RECEIVER_FOUNDATION")
+    from distroless_factory.catalog.units import canonical_units
+    catalog = {entry.runtime: tuple(entry.members) for entry in canonical_units()}
+    require(unit in catalog, "HOM_UNKNOWN_UNIT")
+    policy_admits(root, unit, catalog[unit])
+    source = prove_dev(reader, fetcher, child, document, unit, sha, catalog)
+    require((source["release"], source["release_sha256"], source["digests"]) ==
+            (release, intent["release_sha256"], intent["digests"]), "HOM_RECEIVER_DEV_BINDING")
+    approval = None
+    if stage == "promote":
+        approval = intent["approval"]
+        approval_id = ReleaseId.parse(approval["run"]).build
+        require(approval_id.attempt == 1 and env.get("DISPATCH_WINDOW") == window, "HOM_RECEIVER_APPROVAL")
+        prior = expected_run(reader, approval_id.run, 1, WORKFLOWS["approve"], sha,
+                             title=f"auto HOM approve {release} {key}")
+        require(prior["triggering_actor"] == BOT, "HOM_RECEIVER_APPROVAL")
+        successful_job(jobs_of(reader, prior), RECEIVER_JOB["approve"])
+        report, proof = approval_result(reader, fetcher, prior, "HOM", source)
+        require(approval == {"run": run_name(prior["id"]), "artifact": proof, "approved": report["write"]["read_back"]},
+                "HOM_RECEIVER_APPROVAL")
+    inputs = hom_inputs(input_stage, source, key, sha, approval=approval, window=window)
+    fields = {"release": "RELEASE", "dev_operations": "DEV_OPERATIONS", "dev_approval_run": "DEV_APPROVAL_RUN",
+              "expected_sha": "AUTOMATIC_EXPECTED_SHA", "cycle_key": "AUTOMATIC_CYCLE_KEY"}
+    fields.update({"dev_read_run": "DEV_READ_RUN"} if stage == "approve" else
+                  {"hom_approval_run": "HOM_APPROVAL_RUN", "window": "DISPATCH_WINDOW"})
+    require(intent["inputs"] == inputs == {name: env.get(var) for name, var in fields.items()}, "HOM_RECEIVER_INPUTS")
+    request = hom_request(stage, inputs, sha)
+    own_id = int(runner._positive(env.get("GITHUB_RUN_ID"), "receiver run"))
+    own = expected_run(reader, own_id, 1, workflow, sha, title=request["correlation"]["expected_display_title"],
+                       child=True)
+    require(own["triggering_actor"] == BOT and child["started"] <= own["created"], "HOM_RECEIVER_ORIGIN")
+    state, prior = actions.runs_like(reader, request)
+    require(state == "OK" and [(row["id"], row["run_attempt"]) for row in prior] == [(own_id, 1)],
+            "HOM_RECEIVER_NOT_UNIQUE")
+    live_head(reader, sha)
+    return artifact
+
+
+
+def hom_promotion(reader, fetcher, run, source, foundation):
+    jobs = jobs_of(reader, run)
+    successful_job(jobs, RECEIVER_JOB["promote"])
+    copy = successful_job(jobs, "copy")
+    read = successful_job(jobs, "read-back")
+    require(runner._whole(copy.get("id")) and runner._whole(read.get("id")) and copy["id"] != read["id"],
+            "HOM_INDEPENDENT_JOB")
+    name = f"factory-v2-hom-promotion-reports-{run_name(run['id'])}"
+    artifact = runner._hold_artifact(reader, run, name, "promotion.json")
+    report, proof = runner._hold_member(reader, fetcher, artifact)
+    operation = f"op-promote-{run_name(run['id'])}"
+    require((report["record"], report["schema_version"], report["result"], report["operation"],
+             report["release"], report["release_sha256"], report["foundation_sha256"]) ==
+            ("hom-promotion-attestation", 1, "PROMOTED", operation, source["release"],
+             source["release_sha256"], foundation)
+            and report["issuer"] == {"actor_type": "pipeline", "automated": True, "repository": REPO,
+                                     "revision": run["head_sha"], "run": run_name(run["id"]),
+                                     "workflow_ref": f"{REPO}/.github/workflows/promote-hom.yml@refs/heads/develop"}
+            and set(report["receipts"]) == {source["unit"]}
+            and runner._full(actions.SHA256, report["receipts"][source["unit"]])
+            and runner._full(actions.SHA256, report["plan_sha256"]), "HOM_INDEPENDENT_EVIDENCE")
+    # PROMOTED binds the original release bytes, the stable digests from that release,
+    # and the destination receipts checked independently of the writer.
+    return {"operation": operation, "release": report["release"], "digests": source["digests"],
+            "plan_sha256": report["plan_sha256"], "receipts": report["receipts"],
+            "copy_job": copy["id"], "independent_job": read["id"], "independent": proof}
+
+
+def historical_write(reader, child, stage, intent):
+    inputs, sha = intent["inputs"], child["head_sha"]
+    request = hom_request(stage, inputs, sha)
+    state, runs = actions.runs_like(reader, request)
+    require(state == "OK" and len(runs) == 1, "HOM_PRIOR_RESULT_UNKNOWN")
+    run, = runs
+    observed = expected_run(reader, run["id"], 1, request["workflow"], sha,
+                            title=request["correlation"]["expected_display_title"])
+    require(run["run_attempt"] == 1 and observed["triggering_actor"] == BOT
+            and child["started"] <= observed["created"], "HOM_PRIOR_RESULT_UNKNOWN")
+    successful_job(jobs_of(reader, observed), RECEIVER_JOB[stage])
+    return observed
+
+
+def reconcile_previous(reader, fetcher, child, job, approval_intent, approved_artifact):
+    """Resolve a late, authenticated effect by GET. This never acquires a transport."""
+    identity = run_name(child["id"])
+    approval = approval_intent
+    source = {"unit": approval["unit"], "release": approval["inputs"]["release"],
+              "release_sha256": approval["release_sha256"], "digests": approval["digests"]}
+    require(approval["key"] == operation_key(source["release"]), "HOM_PRIOR_RESULT_UNKNOWN")
+    try:
+        artifact = runner._hold_artifact(reader, child, stage_name("promotion", identity), "promotion-intent.json")
+    except runner.Hold:
+        # The installed sender cannot dispatch promotion without both steps.
+        names = ("Persist the HOM approval receipt and promotion intent",
+                 "Dispatch HOM promotion and authenticate its independent read")
+        require(all(runner._step_conclusions(job["steps"], name) == ["skipped"] for name in names),
+                "HOM_PRIOR_RESULT_UNKNOWN")
+        draft, evidence = dev_record(reader, fetcher, child)
+        require(evidence == approval["dev_artifact"], "HOM_PRIOR_RESULT_UNKNOWN")
+        actual = prove_dev(reader, fetcher, child, draft, source["unit"], child["head_sha"],
+                           {source["unit"]: tuple(source["digests"])})
+        require(all(actual[key] == value for key, value in source.items()), "HOM_PRIOR_RESULT_UNKNOWN")
+        run = historical_write(reader, child, "approve", approval)
+        report, proof = approval_result(reader, fetcher, run, "HOM", actual)
+        return {"cycle": identity, "key": approval["key"], "effect": "APPROVAL_ONLY", "intent": approved_artifact,
+                "run": run_name(run["id"]), "approval": proof, "approved": report["write"]["read_back"]}
+    intent, published = runner._hold_member(reader, fetcher, artifact)
+    immutable = ("record", "schema_version", "repository", "cycle", "unit", "sha", "key", "decision",
+                 "dev_artifact", "digests", "release_sha256", "foundation")
+    require(intent["stage"] == "promotion" and all(intent[field] == approval[field] for field in immutable)
+            and intent["inputs"]["release"] == source["release"]
+            and intent["inputs"]["window"] == approval["foundation"]["window"]
+            and intent["inputs"]["hom_approval_run"] == intent["approval"]["run"], "HOM_PRIOR_RESULT_UNKNOWN")
+    run = historical_write(reader, child, "promote", intent)
+    result = hom_promotion(reader, fetcher, run, source, approval["foundation"]["sha256"])
+    return {"cycle": identity, "key": approval["key"], "effect": "CONFIRMED", "intent": published, "hom": result}
+
+
 class Continuation:
     def __init__(self, env, reader, fetcher, transport, *, root=ROOT, clock=time.time, sleep=time.sleep):
         self.env, self.root = env, root
@@ -299,46 +541,6 @@ class Continuation:
                 and runner._full(runner.DECISION_TOKEN, self.token) and runner._full(actions.NAME, self.unit),
                 "HOM_ORIGIN_REFUSED")
 
-    def schedule(self):
-        source, key = runner.ScheduledDispatch.from_token(self.token, self.sha, self.reader, self.fetcher, self.clock)
-        parent = source.producer()
-        require(parent["event"] == "schedule" and source.attempt == 1, "HOM_NOT_SCHEDULE_ORIGIN")
-        child_title = f"cycle DEV {self.unit} at {self.sha} decision {self.token}"
-        child = expected_run(self.reader, int(self.run), 1, runner.WORKFLOW_FILE, self.sha,
-                             title=child_title, child=True)
-        require(child["triggering_actor"] == BOT, "HOM_CHILD_ACTOR")
-        parent = expected_run(self.reader, source.run, source.attempt, "cycle-schedule.yml", self.sha,
-                              title=f"cycle schedule schedule evaluate at {self.sha}", event="schedule")
-        require(parent["started"] <= child["created"] <= parent["ended"] <= int(self.clock())
-                and (parent["repository_id"], parent["owner_id"]) == (child["repository_id"], child["owner_id"]),
-                "HOM_SCHEDULE_CHRONOLOGY")
-        # The DEV child consumed the decision at admission, potentially hours before this job.
-        source.clock = lambda: child["started"]
-        selected, _ = source.selection("schedule")
-        require(selected is not None and (selected["action"], selected["unit"], selected["key"]) ==
-                ("CYCLE", self.unit, key), "HOM_SCHEDULE_SELECTION")
-        evaluate = jobs_of(self.reader, parent)
-        successful_job(evaluate, "Evaluate the cycle schedule")
-        dispatch = successful_job(evaluate, "Dispatch the eligible DEV cycle")
-        for step in (runner.SCHEDULE_POST_STEP, "Record the dispatched cycle"):
-            require(runner._step_conclusions(dispatch["steps"], step) == ["success"], "HOM_SCHEDULE_RECEIPT")
-        decision = runner._hold_artifact(self.reader, parent, f"cycle-schedule-decision-{source.prefix}",
-                                         "cycle-schedule-decision.json", (source.artifact, "sha256:" + source.digest))
-        intent = runner._hold_artifact(self.reader, parent, source.intent_name(key), "intent.json")
-        receipt = runner._hold_artifact(self.reader, parent, source.receipt_name(key), "dispatch-receipt.json")
-        for artifact, wanted in ((intent, source.intent(selected)), (receipt, source.receipt(selected, child["id"]))):
-            document, member = runner._hold_member(self.reader, self.fetcher, artifact)
-            require(document == wanted, "HOM_SCHEDULE_RECEIPT")
-            artifact.update(member)
-        children = source.matching_children(selected)
-        require([(row["id"], row["run_attempt"], row["head_sha"], row["display_title"]) for row in children] ==
-                [(child["id"], 1, self.sha, child_title)], "HOM_SCHEDULE_CHILD_NOT_UNIQUE")
-        self.record["schedule"] = {"key": key, "window": selected["window"], "trigger": source.snapshot["trigger"],
-                                   "decision": decision, "intent": intent, "receipt": receipt}
-        self.record["child"] = {k: child[k] for k in
-                                ("id", "run_attempt", "path", "head_sha", "repository_id", "owner_id")}
-        return child, source
-
     def own_artifact(self, stage):
         artifact = runner._hold_artifact(self.reader, self.record["child"], stage_name(stage, self.identity),
                                          f"{stage}-intent.json")
@@ -352,9 +554,7 @@ class Continuation:
         return saved, proof
 
     def live(self):
-        state, branch = actions._get(self.reader, f"/repos/{REPO}/branches/develop")
-        require(state == "OK" and branch.get("protected") is True
-                and (branch.get("commit") or {}).get("sha") == self.sha, "HOM_DEVELOP_MOVED_OR_UNREADABLE")
+        live_head(self.reader, self.sha)
         caller = [job for job in jobs_of(self.reader, self.record["child"]) if job.get("name") == JOB]
         require(len(caller) == 1 and (caller[0].get("status"), caller[0].get("conclusion")) == ("in_progress", None),
                 "HOM_CALLER_NOT_ACTIVE")
@@ -386,51 +586,53 @@ class Continuation:
             try:
                 approval = runner._hold_artifact(self.reader, existing, stage_name("approval", identity),
                                                  "approval-intent.json")
-                prior, _ = runner._hold_member(self.reader, self.fetcher, approval)
-                terminal = runner._hold_artifact(self.reader, existing, f"{DOC}-{identity}", "result.json")
-                observed, _ = runner._hold_member(self.reader, self.fetcher, terminal)
+                prior, approval = runner._hold_member(self.reader, self.fetcher, approval)
             except runner.Hold as error:
                 raise Hold("HOM_PRIOR_RESULT_UNKNOWN", identity) from error
             require((prior["record"], prior["sha"], prior["cycle"], prior["stage"], prior["unit"]) ==
                     ("cycle-hom-intent", existing["head_sha"], identity, "approval", self.unit),
                     "HOM_PRIOR_RESULT_UNKNOWN")
             require(prior["key"] != self.record["key"], "HOM_OPERATION_ALREADY_SUBMITTED")
-            require((observed["record"], observed["key"], observed["sha"], observed["cycle"], observed["unit"]) ==
-                    (DOC, prior["key"], existing["head_sha"], identity, self.unit), "HOM_PRIOR_RESULT_UNKNOWN")
-            require((observed["outcome"], observed["effect"]) == ("PROMOTED", "CONFIRMED")
-                    or observed["effect"] == "NONE" and observed["code"] not in
-                    ("HOM_APPROVAL_PENDING", "HOM_PROMOTION_PENDING", "HOM_NOT_PREPARED"),
-                    "HOM_PRIOR_RESULT_UNKNOWN", identity)
-            # Later admissions already checked the earlier history. A resolved intent is the high-water mark.
+            try:
+                terminal = runner._hold_artifact(self.reader, existing, f"{DOC}-{identity}", "result.json")
+                observed, _ = runner._hold_member(self.reader, self.fetcher, terminal)
+            except runner.Hold:
+                observed = {}
+            if ((observed.get("record"), observed.get("key"), observed.get("sha"), observed.get("cycle"),
+                 observed.get("unit")) == (DOC, prior["key"], existing["head_sha"], identity, self.unit)
+                    and ((observed.get("outcome"), observed.get("effect")) == ("PROMOTED", "CONFIRMED")
+                         or observed.get("effect") == "NONE" and observed.get("code") not in
+                         (None, "HOM_APPROVAL_PENDING", "HOM_PROMOTION_PENDING", "HOM_NOT_PREPARED"))):
+                return
+            try:
+                resolved = reconcile_previous(self.reader, self.fetcher, existing, job[0], prior, approval)
+            except (Hold, runner.Hold, *READ_FAILURES) as error:
+                raise Hold("HOM_PRIOR_RESULT_UNKNOWN", identity) from error
+            self.record.setdefault("reconciled", []).append(resolved)
             return
 
     def intent(self, stage):
         proof = self.record["dev"]
-        request = {"release": proof["release"], "dev_operations": proof["dev_operation"],
-                   "dev_approval_run": proof["dev_approval"]["run"], "cycle_key": self.record["key"],
-                   "expected_sha": self.sha}
+        approval = self.record.get("approval")
+        request = hom_inputs(stage, proof, self.record["key"], self.sha, approval=approval, window=self.window)
         saved = {"record": "cycle-hom-intent", "schema_version": 1, "stage": stage, "cycle": self.identity,
                  "repository": REPO, "unit": self.unit, "sha": self.sha, "key": self.record["key"],
                  "decision": self.token, "dev_artifact": self.record["dev_artifact"], "digests": proof["digests"],
-                 "release_sha256": proof["release_sha256"], "inputs": request}
-        if stage == "approval":
-            request["dev_read_run"] = proof["dev_read_run"]
-        else:
-            request.update(hom_approval_run=self.record["approval"]["run"], window=self.window)
-            saved["approval"] = self.record["approval"]
+                 "release_sha256": proof["release_sha256"], "foundation": self.record["foundation"], "inputs": request}
+        if stage == "promotion":
+            saved["approval"] = approval
         return saved
 
     def prepare(self):
         if (self.folder / "result.json").exists():
             self.restore()
             return False
-        child, service = self.schedule()
-        jobs = jobs_of(self.reader, child)
-        completed = successful_job(jobs, "Run the DEV cycle")
-        require(runner._step_conclusions(completed["steps"], "Upload the cycle record") == ["success"],
-                "HOM_DEV_RECORD_NOT_UPLOADED")
-        artifact = runner._hold_artifact(self.reader, child, f"cycle-dev-record-{self.identity}", "cycle-record.json")
-        document, proof = runner._hold_member(self.reader, self.fetcher, artifact)
+        child, service, self.record["schedule"] = scheduled_child(
+            self.reader, self.fetcher, token=self.token, sha=self.sha, unit=self.unit,
+            run_id=int(self.run), clock=self.clock)
+        self.record["child"] = {key: child[key] for key in
+                                ("id", "run_attempt", "path", "head_sha", "repository_id", "owner_id")}
+        document, proof = dev_record(self.reader, self.fetcher, child)
         record = runner.check_record(document)
         require(record["schedule_decision"] == service.intent({"unit": self.unit,
                 "window": self.record["schedule"]["window"], "key": self.record["schedule"]["key"]})
@@ -445,8 +647,7 @@ class Continuation:
         pin = (self.root / "pipeline/hom/foundation.sha256").read_text(encoding="utf-8").strip()
         require(runner._full(runner.WINDOW, self.window) and runner._full(actions.SHA256, pin), "HOM_FOUNDATION")
         self.record.update(foundation={"window": self.window, "sha256": pin},
-                           key=actions.digest({"environment": "HOM", "repository": REPO,
-                                               "release": self.record["dev"]["release"]}))
+                           key=operation_key(self.record["dev"]["release"]))
         self.history(service, child)
         self.live()
         self.write("approval-intent.json", self.intent("approval"))
@@ -460,16 +661,9 @@ class Continuation:
         self.record = record
         return record["code"]
 
-    def request(self, stage, intent):
-        workflow = WORKFLOWS[stage]
-        return {"repository": REPO, "workflow": workflow, "workflow_path": f".github/workflows/{workflow}",
-                "ref": "develop", "source_sha": self.sha, "workflow_sha": self.sha,
-                "correlation": {"expected_display_title": f"auto HOM {stage} {intent['inputs']['release']} {intent['key']}"},
-                "request": {"method": "POST", "path": f"/repos/{REPO}/actions/workflows/{workflow}/dispatches",
-                            "body": {"ref": "develop", "inputs": intent["inputs"]}}}
-
     def submit(self, stage, intent, proof):
-        dispatch = self.request(stage, intent)
+        inputs = dict(intent["inputs"], caller_intent=admission_intent(self.record["child"], proof))
+        dispatch = hom_request(stage, inputs, self.sha)
         state, previous = actions.runs_like(self.reader, dispatch)
         require(state == "OK", "HOM_DISPATCH_HISTORY_UNKNOWN")
         require(not previous, "HOM_OPERATION_ALREADY_SUBMITTED")
@@ -534,6 +728,7 @@ class Continuation:
         intent, proof = self.own_artifact("approval")
         run = self.submit("approve", intent, proof)
         jobs = jobs_of(self.reader, run)
+        successful_job(jobs, RECEIVER_JOB["approve"])
         successful_job(jobs, "approve")
         report, artifact = approval_result(self.reader, self.fetcher, run, "HOM", self.record["dev"])
         self.record["approval"] = {"run": run_name(run["id"]), "artifact": artifact,
@@ -549,53 +744,54 @@ class Continuation:
         require(self.record["foundation"]["window"] == self.window, "HOM_FOUNDATION")
         intent, proof = self.own_artifact("promotion")
         run = self.submit("promote", intent, proof)
-        jobs = jobs_of(self.reader, run)
-        copy = successful_job(jobs, "copy")
-        read = successful_job(jobs, "read-back")
-        require(runner._whole(copy.get("id")) and runner._whole(read.get("id")) and copy["id"] != read["id"],
-                "HOM_INDEPENDENT_JOB")
-        name = f"factory-v2-hom-promotion-reports-{run_name(run['id'])}"
-        artifact = runner._hold_artifact(self.reader, run, name, "promotion.json")
-        report, proof = runner._hold_member(self.reader, self.fetcher, artifact)
-        operation = f"op-promote-{run_name(run['id'])}"
-        require((report["record"], report["schema_version"], report["result"], report["operation"],
-                 report["release"], report["release_sha256"], report["foundation_sha256"]) ==
-                ("hom-promotion-attestation", 1, "PROMOTED", operation, self.record["dev"]["release"],
-                 self.record["dev"]["release_sha256"], self.record["foundation"]["sha256"])
-                and report["issuer"] == {"actor_type": "pipeline", "automated": True, "repository": REPO,
-                                         "revision": self.sha, "run": run_name(run["id"]),
-                                         "workflow_ref": f"{REPO}/.github/workflows/promote-hom.yml@refs/heads/develop"}
-                and set(report["receipts"]) == {self.unit}
-                and runner._full(actions.SHA256, report["receipts"][self.unit])
-                and runner._full(actions.SHA256, report["plan_sha256"]), "HOM_INDEPENDENT_EVIDENCE")
-        # PROMOTED is produced only after the independent job verifies the original release bytes,
-        # all the stable digests from that release, and the destination receipts.
-        self.record["hom"] = {"operation": operation, "release": report["release"], "digests": self.record["dev"]["digests"],
-                              "plan_sha256": report["plan_sha256"], "receipts": report["receipts"],
-                              "copy_job": copy["id"], "independent_job": read["id"], "independent": proof}
+        self.record["hom"] = hom_promotion(self.reader, self.fetcher, run, self.record["dev"],
+                                             self.record["foundation"]["sha256"])
         self.record["effect"] = "CONFIRMED"
         self.save("PROMOTED")
 
 
+def check_checkout(sha):
+    from distroless_factory import _build_info
+    require(_build_info.REVISION == sha
+            and subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip() == sha
+            and not subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True),
+            "HOM_CHECKOUT_IDENTITY")
+
+
+READ_FAILURES = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, zipfile.BadZipFile,
+                 subprocess.CalledProcessError, actions.ClientError)
+
+
+def receiver(stage):
+    try:
+        check_checkout(os.environ["GITHUB_SHA"])
+        proof = admit_receiver(stage, os.environ, runner.RateReader(), runner.HttpFetcher())
+        runner._outputs(os.environ, admitted="true")
+        print(f"Admitted automatic HOM {stage} from intent artifact {proof['id']}")
+        return 0
+    except (Hold, runner.Hold) as error:
+        print(f"::error::HOM receiver HOLD {error.code}")
+    except READ_FAILURES:
+        print("::error::HOM receiver HOLD HOM_EVIDENCE_NOT_READ")
+    return 3
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "approve", "promote"))
+    parser.add_argument("phase", choices=("prepare", "approve", "promote", "admit-approve", "admit-promote"))
     phase = parser.parse_args(argv).phase
+    if phase.startswith("admit-"):
+        return receiver(phase.removeprefix("admit-"))
     caller = Continuation(os.environ, runner.RateReader(), runner.HttpFetcher(), actions.HttpTransport())
     try:
         caller.read_context()
-        from distroless_factory import _build_info
-        require(_build_info.REVISION == caller.sha
-                and subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip() == caller.sha
-                and not subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True),
-                "HOM_CHECKOUT_IDENTITY")
+        check_checkout(caller.sha)
         if getattr(caller, phase)():
             runner._outputs(os.environ, ready="true")
     except (Hold, runner.Hold) as error:
         neutral = error.code in ("HOM_NOT_SCHEDULE_ORIGIN", "HOM_UNIT_OUTSIDE_POLICY")
         caller.save("REFUSED" if neutral else "HOLD", error.code, error.detail if isinstance(error, Hold) else None)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, zipfile.BadZipFile,
-            subprocess.CalledProcessError, actions.ClientError) as error:
+    except READ_FAILURES as error:
         caller.save("HOLD", "HOM_EVIDENCE_NOT_READ", type(error).__name__)
     line = f"HOM continuation {caller.identity} {caller.record['outcome']}"
     if caller.record["code"]:

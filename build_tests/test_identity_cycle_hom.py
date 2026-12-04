@@ -143,10 +143,10 @@ class GitHub(FakeGitHub):
         workflow = hom.WORKFLOWS[stage]
         self.run(identifier, workflow, f"auto HOM {stage} {inputs['release']} {inputs['cycle_key']}", offset=self.now - BASE)
         if stage == "approve":
-            self.named_jobs[identifier] = {"approve": []}
+            self.named_jobs[identifier] = {hom.RECEIVER_JOB["approve"]: [], "approve": []}
             self.approval(identifier, "HOM")
         else:
-            self.named_jobs[identifier] = {"copy": [], "read-back": []}
+            self.named_jobs[identifier] = {hom.RECEIVER_JOB["promote"]: [], "copy": [], "read-back": []}
             name = hom.run_name(identifier)
             report = {"record": "hom-promotion-attestation", "schema_version": 1, "result": "PROMOTED",
                       "operation": f"op-promote-{name}", "release": RELEASE, "release_sha256": RELEASE_HASH,
@@ -369,7 +369,7 @@ class ContinuationTests(unittest.TestCase):
             elif mode == "base":
                 github.head = "0" * 40
             elif mode == "prior":
-                request = caller.request("approve", caller.intent("approval"))
+                request = hom.hom_request("approve", caller.intent("approval")["inputs"], SHA)
                 github.run(355, request["workflow"], request["correlation"]["expected_display_title"])
             with self.assertRaisesRegex((hom.Hold, runner.Hold), reason):
                 caller.approve()
@@ -441,6 +441,73 @@ class ContinuationTests(unittest.TestCase):
             caller.approve()
         self.assertEqual(len(github.dispatches), 1)
 
+    def receiver(self, github, caller, stage):
+        is_approval = stage == "approve"
+        request = caller.intent("approval" if is_approval else "promotion")["inputs"]
+        key = request["cycle_key"]
+        workflow = hom.WORKFLOWS[stage]
+        github.run(408, workflow, f"auto HOM {stage} {RELEASE} {key}", status="in_progress", offset=85)
+        step = ("Persist the HOM approval intent" if is_approval else "Persist the HOM approval receipt and promotion intent")
+        github.named_jobs[CHILD][hom.JOB] = steps((step, "success"))
+        env = dict(caller.env, GITHUB_JOB="admit", GITHUB_RUN_ID="408", GITHUB_WORKFLOW_REF=
+                   f"{R}/.github/workflows/{workflow}@refs/heads/develop",
+                   AUTOMATIC_CYCLE_KEY=key, AUTOMATIC_EXPECTED_SHA=SHA,
+                   AUTOMATIC_FOUNDATION_WINDOW=FOUNDATION_WINDOW,
+                   AUTOMATIC_CYCLE_INTENT=f"r{CHILD}-a1.{caller.env['INTENT_ID']}.{caller.env['INTENT_DIGEST']}",
+                   RELEASE=request["release"], DEV_OPERATIONS=request["dev_operations"],
+                   DEV_APPROVAL_RUN=request["dev_approval_run"])
+        if is_approval:
+            env["DEV_READ_RUN"] = request["dev_read_run"]
+        else:
+            env.update(DISPATCH_WINDOW=request["window"], HOM_APPROVAL_RUN=request["hom_approval_run"])
+        return env
+
+    def test_receiver_checks_original_uploaded_intent_before_oidc_for_both_stages(self):
+        for stage in ("approve", "promote"):
+            github, caller = self.world()
+            if stage == "approve":
+                self.assertTrue(caller.prepare())
+                self.publish(github, caller, "approval")
+            else:
+                self.first_two(github, caller)
+            env = self.receiver(github, caller, stage)
+            before = len(github.dispatches)
+            read = hom.admit_receiver(stage, env, github, github, clock=lambda: github.now)
+            self.assertEqual(read["id"], int(caller.env["INTENT_ID"]))
+            for field, value, error in (("CYCLE_HOM_ENABLED", "TRUE", "HOM_RECEIVER_ORIGIN"),
+                                         ("AUTOMATIC_CYCLE_INTENT", "", "HOM_RECEIVER_ORIGIN"),
+                                         ("AUTOMATIC_CYCLE_INTENT", f"r{CHILD}-a1.1000." + "0" * 64, "HOLD_PROOF_ARTIFACT"),
+                                         ("DEV_OPERATIONS", "op-promote-r1-a1", "HOM_RECEIVER_INPUTS")):
+                with self.assertRaisesRegex((hom.Hold, runner.Hold), error):
+                    hom.admit_receiver(stage, dict(env, **{field: value}), github, github, clock=lambda: github.now)
+            github.run(409, hom.WORKFLOWS[stage], github.runs[408]["display_title"], status="in_progress")
+            with self.assertRaisesRegex(hom.Hold, "HOM_RECEIVER_NOT_UNIQUE"):
+                hom.admit_receiver(stage, env, github, github, clock=lambda: github.now)
+            self.assertEqual(len(github.dispatches), before)
+
+    def test_late_promotion_resolves_the_old_intent_with_no_additional_post(self):
+        github, caller = self.world()
+        self.first_two(github, caller)
+        promotion, proof = caller.own_artifact("promotion")
+        request = hom.hom_request("promote", promotion["inputs"], SHA)
+        github.dispatch(request["request"])  # the simulated earlier POST took effect while its observer failed
+        old = github.runs[CHILD]
+        old.update(status="completed", conclusion="success", updated_at=stamp(github.now + 3))
+        github.named_jobs[CHILD][hom.JOB] = steps(("Persist the HOM approval intent", "success"))
+        caller.save("HOLD", "HOM_POST_UNCONFIRMED")
+        github.upload(CHILD, f"cycle-hom-result-r{CHILD}-a1", {"result.json": caller.record})
+        service, _ = runner.ScheduledDispatch.from_token(caller.token, SHA, github, github, lambda: github.now)
+        caller.record["key"] = "4" * 64
+        caller.history(service, {"id": 608})
+        found, = caller.record["reconciled"]
+        self.assertEqual((found["effect"], found["intent"]["id"], found["hom"]["digests"]),
+                         ("CONFIRMED", proof["id"], github.digests))
+        self.assertEqual(len(github.dispatches), 2)
+        artifact = found["hom"]["independent"]["id"]
+        github.artifacts.pop(artifact)
+        with self.assertRaisesRegex(hom.Hold, "HOM_PRIOR_RESULT_UNKNOWN"):
+            caller.history(service, {"id": 608})
+        self.assertEqual(len(github.dispatches), 2)
 
 class WorkflowTests(unittest.TestCase):
     def test_permissions_default_and_intent_order_in_the_installed_workflows(self):
@@ -460,6 +527,17 @@ class WorkflowTests(unittest.TestCase):
         for filename in hom.WORKFLOWS.values():
             text = (path / filename).read_text()
             self.assertEqual(text, (ROOT / "pipeline/hom" / filename).read_text())
-            for setting in ("inputs.expected_sha == github.sha", "vars.CYCLE_HOM_ENABLED == 'true'",
-                            "github.triggering_actor == 'github-actions[bot]'", "inputs.cycle_key == ''"):
+            writer = load(text)["jobs"]
+            self.assertEqual(writer["admit"]["permissions"], {"actions": "read", "contents": "read"})
+            self.assertNotIn("environment", writer["admit"])
+            effect = "approve" if filename.startswith("approve") else "copy"
+            guard = writer[effect]["if"]
+            self.assertIn("needs.admit.result == 'skipped'", guard)
+            self.assertIn("needs.admit.outputs.admitted == 'true'", guard)
+            if effect == "copy":
+                self.assertEqual(writer["read-back"]["needs"], "copy")
+                self.assertIn("needs.copy.outputs.admitted == 'true'", writer["read-back"]["if"])
+            for setting in ("inputs.expected_sha == github.sha", "CYCLE_HOM_ENABLED: ${{ vars.CYCLE_HOM_ENABLED }}",
+                            "github.triggering_actor == 'github-actions[bot]'", "inputs.cycle_key == ''",
+                            "inputs.caller_intent == ''"):
                 self.assertIn(setting, text)

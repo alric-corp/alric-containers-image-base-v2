@@ -192,7 +192,7 @@ jobs:
     needs: cycle
     if: github.ref_protected && github.run_attempt == 1 && inputs.decision != '' && vars.CYCLE_HOM_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 185
+    timeout-minutes: 200
     # The DEV result is already sealed. The HOM terminal records its own outcome.
     continue-on-error: true
     permissions:
