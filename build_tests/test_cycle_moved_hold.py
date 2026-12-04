@@ -224,7 +224,7 @@ class MovedHoldTests(unittest.TestCase):
 
     def assert_open(self, code, **kwargs):
         result = self.evidence.classify(**kwargs)
-        self.assertEqual((result['state'], result['code']), ('OPEN_HOLD', code))
+        self.assertEqual((result['state'], result.get('code')), ('OPEN_HOLD', code))
         return result
 
     def test_closure_is_reproducible_and_preserves_the_original_and_effects(self):
@@ -320,11 +320,14 @@ class MovedHoldTests(unittest.TestCase):
         self.evidence.runs.pop(READBACK)
         self.assert_open('HOLD_PROOF_STABLE_NOT_READ')
 
-    def test_an_internally_consistent_publish_zip_cannot_change_the_admitted_digest(self):
+    def test_matching_publish_and_signature_zips_cannot_change_the_admitted_digest(self):
         digest = 'sha256:' + '0' * 64
         entry = self.evidence.publish[f'{UNIT}.json']
         entry.update(published_digest=digest, expected_index_digest=digest, read_back_digest=digest)
+        signature = self.evidence.signatures[f'{UNIT}/read-back-signature.json'][0]
+        signature['critical']['image']['docker-manifest-digest'] = digest
         self.evidence.seal('publish', BUILD, 'publish-evidence-1', self.evidence.publish)
+        self.evidence.seal('sign', SIGN, 'signing-evidence-1', self.evidence.signatures)
         self.assert_open('HOLD_PROOF_EFFECT')
 
     def test_incomplete_or_mutating_health_report_cannot_close(self):
