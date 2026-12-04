@@ -1043,11 +1043,37 @@ class RawMeasurementTests(unittest.TestCase):
             self.paths[arch].write_bytes(data)
         self.calls = []
 
-    def fake_run(self, versions=None, **change):
+    def index(self, **entries):
+        """The answer of `docker manifest inspect RAW_RUNTIME`: the linux entries of the pinned index (or others)."""
+        digests = {arch: gate.RAW_RUNTIME_PLATFORMS[arch].split('@', 1)[1] for arch in gate.ARCHES}
+        digests.update(entries)
+        manifests = [{'digest': d, 'platform': {'os': 'linux', 'architecture': arch, **({'variant': 'v8'} if arch == 'arm64' else {})}}
+                     for arch, digest in digests.items() for d in ([digest] if isinstance(digest, str) else digest)]
+        manifests.append({'digest': 'sha256:' + 'e' * 64, 'platform': {'os': 'unknown', 'architecture': 'unknown'}})
+        return json.dumps({'schemaVersion': 2, 'manifests': manifests}).encode()
+
+    def fake_run(self, versions=None, machines=None, failing=None, index=None, transient=(), **change):
+        """The docker of a host: ``manifest inspect`` answers the index, ``pull`` nothing, ``uname -m`` the machine of
+        the platform (or ``machines``), the measurement the process; ``failing`` names the call that always exits
+        non-zero, ``transient`` the calls whose first try exits non-zero."""
+        tried = set()
+        def fails(kind, name):
+            if failing == kind or (kind in transient and kind not in tried):
+                tried.add(kind)
+                raise ValueError(f'{name}: exit 1; veja stdout/stderr')
         def run(argv, out, name, env=None, timeout=600):
             argv = [str(a) for a in argv]
             self.calls.append(argv)
+            if argv[1] == 'manifest':
+                fails('index', name)
+                return self.index() if index is None else index
             arch = argv[argv.index('--platform') + 1].split('/')[1]
+            if argv[1] == 'pull':
+                fails('pull', name)
+                return b''
+            if argv[argv.index('--entrypoint') + 1] == '/usr/bin/uname':
+                fails('platform', name)
+                return ((machines or {}).get(arch, gate.ARCHES[arch]) + '\n').encode()
             mount = argv[argv.index('-v') + 1].split(':')[0]
             node = Path(mount) / 'node'
             measured = {'version': self.VERSION, 'arch': gate.PROCESS_ARCH[arch], 'path': gate.RAW_MOUNT + '/node',
@@ -1061,21 +1087,25 @@ class RawMeasurementTests(unittest.TestCase):
     def medir(self, out_name='out', **kwargs):
         return gate.medir('nodejs24', self.pins, self.paths, self.dir / out_name, **kwargs)
 
+    def measurements(self):
+        return [argv for argv in self.calls if argv[1] == 'run' and argv[argv.index('--entrypoint') + 1] != '/usr/bin/uname']
+
     def test_the_container_has_no_network_no_writes_and_no_capabilities(self):
         with self.fake_run():
             doc = self.medir()
-        self.assertEqual(len(self.calls), 2)
-        for argv in self.calls:
+        self.assertEqual(len(self.measurements()), 2)
+        for arch, argv in zip(sorted(gate.ARCHES), self.measurements()):
             for flags in (['--network', 'none'], ['--read-only'], ['--cap-drop', 'ALL'],
                           ['--security-opt', 'no-new-privileges'], ['--pull=never'],
                           ['--entrypoint', gate.RAW_MOUNT + '/node']):
                 self.assertTrue(any(argv[i:i + len(flags)] == flags for i in range(len(argv))), (flags, argv))
             self.assertTrue(argv[argv.index('-v') + 1].endswith(':' + gate.RAW_MOUNT + ':ro'))
-            self.assertEqual(argv[-3:], [gate.RAW_RUNTIME, '-e', gate.PROCESS_PROBE])
+            self.assertEqual(argv[-3:], [gate.RAW_RUNTIME_PLATFORMS[arch], '-e', gate.PROCESS_PROBE])
         self.assertEqual([s['node_sha256'] for s in doc['subjects']], [gate.sha(self.binaries[a]) for a in sorted(gate.ARCHES)])
         self.assertEqual(doc['subjects'][0]['inventory'], dict(sorted(INVENTORY.items())))
         self.assertEqual(doc['subjects'][0]['empty_keys'], ['nghttp3', 'ngtcp2'])  # kept, never dropped in silence
         self.assertEqual(doc['pins_sha256'], gate.sha(self.pins.read_bytes()))
+        self.assertEqual(doc['runtime_image'], gate.RAW_RUNTIME)  # the measurement names the index, as before
         self.assertEqual(json.loads((self.dir / 'out' / 'medicao.json').read_text()), doc)
         self.assertFalse(any((self.dir / 'out').rglob('node')))  # the measured copies are not kept
 
@@ -1102,6 +1132,90 @@ class RawMeasurementTests(unittest.TestCase):
         with self.fake_run(), self.assertRaisesRegex(ValueError, 'não é da linha 22'):
             gate.medir('nodejs22', self.pins, self.paths, self.dir / 'out-line')
         self.assertEqual(self.calls, [])
+
+    def test_each_platform_is_bound_to_the_index_pulled_by_its_digest_and_proven_before_its_measurement(self):
+        """#218/7402381068: on a fresh runner the image was absent and --pull=never ended the capture (exit 125). The
+        classic store of the hosted runner refuses a second platform under one index reference, so each platform is
+        pulled and run by its own manifest digest, the index's entry for it."""
+        with self.fake_run():
+            self.medir()
+        expected = []
+        for arch in sorted(gate.ARCHES):
+            platform = gate.RAW_RUNTIME_PLATFORMS[arch]
+            expected += [['docker', 'manifest', 'inspect', gate.RAW_RUNTIME],
+                         ['docker', 'pull', '--platform', 'linux/' + arch, platform],
+                         ['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch, '--network', 'none',
+                          '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                          '--entrypoint', '/usr/bin/uname', platform, '-m'],
+                         'measurement linux/' + arch]
+        seen = [argv if argv[1] in ('manifest', 'pull') or '/usr/bin/uname' in argv
+                else 'measurement ' + argv[argv.index('--platform') + 1] for argv in self.calls]
+        self.assertEqual(seen, expected)
+
+    def test_the_pinned_digests_are_the_platform_manifests_of_the_pinned_index(self):
+        """Read with `docker buildx imagetools inspect --raw` on 04/12 (the raw bytes hash to the index digest)."""
+        self.assertEqual(gate.RAW_RUNTIME, 'docker.io/library/python@sha256:cc8e02af50fcaf0944fd02158cd77abce78eb4b41ac0217a8434bbc475225e09')
+        self.assertEqual(gate.RAW_RUNTIME_PLATFORMS, {
+            'amd64': 'docker.io/library/python@sha256:407a8b2eb662a33acd1b0fc0363920e8446d8e647393177f137e0d5b6980565f',
+            'arm64': 'docker.io/library/python@sha256:24415ce15cd18c745db52243a58af81f7d03637dbe35804d74699f7e65b77fdc'})
+
+    def test_a_digest_that_is_not_the_index_entry_of_its_platform_is_refused_before_any_pull(self):
+        other = 'sha256:' + 'b' * 64
+        for label, answer in (('another arm64', self.index(arm64=other)),
+                              ('two arm64', self.index(arm64=[gate.RAW_RUNTIME_PLATFORMS['arm64'].split('@')[1], other])),
+                              ('no arm64', self.index(arm64=[])),
+                              ('the amd64 digest as arm64', self.index(arm64=gate.RAW_RUNTIME_PLATFORMS['amd64'].split('@')[1]))):
+            self.calls.clear()
+            with self.subTest(label), self.fake_run(index=answer), \
+                    self.assertRaisesRegex(ValueError, 'arm64: o digest da plataforma não é a entrada linux/arm64 do índice fixado'):
+                self.medir('out-' + label.replace(' ', '-'))
+            self.assertEqual([a[a.index('--platform') + 1] for a in self.calls if a[1] == 'pull'], ['linux/amd64'])
+            self.assertEqual([a[a.index('--platform') + 1] for a in self.measurements()], ['linux/amd64'])
+        for number, answer in enumerate((b'not json', b'{"manifests": [{"digest": "x"}]}', b'[]')):
+            self.calls.clear()
+            with self.subTest(answer=answer), self.fake_run(index=answer), \
+                    self.assertRaisesRegex(ValueError, 'o índice da imagem de execução não é legível'):
+                self.medir(f'out-illegible-{number}')
+            self.assertEqual(self.measurements(), [])
+
+    def test_a_runtime_of_another_platform_is_refused_before_the_binary_is_mounted(self):
+        with self.fake_run(machines={'arm64': 'x86_64'}), \
+                self.assertRaisesRegex(ValueError, 'arm64: a imagem de execução não é da plataforma linux/arm64'):
+            self.medir()
+        self.assertEqual([a[a.index('--platform') + 1] for a in self.measurements()], ['linux/amd64'])
+        self.assertFalse((self.dir / 'out' / 'arm64' / 'bin').exists())
+        # a read of the registry is tried twice, then refused; the container that proves the platform, once
+        for failing, verb, tries in (('index', 'manifest', 2), ('pull', 'pull', 2), ('platform', 'run', 1)):
+            self.calls.clear()
+            with self.subTest(failing=failing), self.fake_run(failing=failing), \
+                    self.assertRaisesRegex(ValueError, 'runtime-' + failing + ('-retry' if tries == 2 else '') + ': exit'):
+                self.medir('out-' + failing)
+            self.assertEqual(self.measurements(), [])
+            self.assertEqual(len([a for a in self.calls if a[1] == verb]), tries)
+
+    def test_a_transient_failure_of_a_registry_read_is_tried_once_more_and_never_a_container(self):
+        for kind, verb in (('index', 'manifest'), ('pull', 'pull')):
+            self.calls.clear()
+            with self.subTest(kind=kind), self.fake_run(transient={kind}):
+                doc = self.medir('out-transient-' + kind)
+            self.assertEqual(len(doc['subjects']), 2)
+            self.assertEqual(len([a for a in self.calls if a[1] == verb]), 3)  # one retry, then one call for arm64
+        self.calls.clear()
+        with self.fake_run(transient={'platform'}), self.assertRaisesRegex(ValueError, 'runtime-platform: exit'):
+            self.medir('out-transient-platform')
+        self.assertEqual(len([a for a in self.calls if '/usr/bin/uname' in a]), 1)
+
+    def test_a_runtime_named_by_tag_is_refused_before_any_container(self):
+        cases = [('RAW_RUNTIME', 'docker.io/library/python:3.15-trixie'), ('RAW_RUNTIME', 'python@sha256:' + 'a' * 64),
+                 ('RAW_RUNTIME', 'docker.io/library/python@sha256:' + 'A' * 64),
+                 ('RAW_RUNTIME_PLATFORMS', {**gate.RAW_RUNTIME_PLATFORMS, 'amd64': 'docker.io/library/python:3.15-trixie'}),
+                 ('RAW_RUNTIME_PLATFORMS', {'arm64': gate.RAW_RUNTIME_PLATFORMS['arm64']})]
+        for number, (name, value) in enumerate(cases):
+            self.calls.clear()
+            with self.subTest(name=name, value=value), patch.object(gate, name, value), self.fake_run(), \
+                    self.assertRaisesRegex(ValueError, 'não está fixada por digest'):
+                self.medir(f'out-tag-{number}')
+            self.assertEqual(self.calls, [])
 
     def test_a_process_that_is_not_the_pinned_binary_is_refused(self):
         with self.fake_run(sha256='0' * 64), self.assertRaisesRegex(ValueError, 'diverge do executável fixado'):
