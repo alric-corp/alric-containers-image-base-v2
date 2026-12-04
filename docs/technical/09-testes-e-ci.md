@@ -20,7 +20,7 @@ branch não mudou) e só confere os outros:
 
 | Item | Valor |
 | --- | --- |
-| Gatilhos | `push` e `pull_request` em `develop`. Nenhum `workflow_dispatch`, `schedule`, `pull_request_target` ou `workflow_run` |
+| Gatilhos | `push` e `pull_request` em `develop`. O `ci.yml` não tem `workflow_dispatch`, `schedule`, `pull_request_target` nem `workflow_run` (o `pull_request_target` do `identity-gate.yml` é outro workflow; seção 3.22) |
 | Permissões | `contents: read`. Sem OIDC, sem AWS, sem segredo |
 | Ambiente | `ubuntu-24.04`, Python `3.15`; limites por job (a faixa de 20 a 30 minutos dos jobs de teste e o nome do check são contrato de `tests/contracts/test_ci_timeout.py`; o resto, de `tests/contracts/test_ci_shards.py`) |
 | Instalação | `python -m pip install '.[aws]'`, instalação **normal** (não editável); o `build` usa o venv de pacote fixado |
@@ -117,22 +117,32 @@ pacote antes de rodar a suíte** (seção 5.3), como o CI faz.
 
 ## 9.5 Operação agendada
 
-Nenhum workflow tem `schedule`. Uma execução automática periódica (por exemplo, do monitor
-de pacotes do Wolfi, da coleta de saúde ou da cadeia) é **planejada**: não está implementada,
-e nenhum trecho deste guia pode afirmar que roda sozinha. Quando for entregue, este capítulo
-e a seção 3.1 passam a documentar o gatilho real, os inputs, o responsável por acompanhar
-e como pará-lo.
+**Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (capítulo 3, seção 3.13), que roda
+duas vezes por dia (11:17 e 23:17 UTC). O job `evaluate` lê o GitHub, decide por unidade se um ciclo é necessário e
+grava o registro da decisão. O job `dispatch` despacha o ciclo DEV elegível quando a variável `CYCLE_DEV_SCHEDULE_ENABLED`
+é `true` (ligada em 2026-12-03T08:29:20Z, #179, comentário 7372355683). O avaliador não tem OIDC nem AWS; o ciclo
+despachado usa os gates dos próprios workflows. O teste
+`tests/contracts/test_cycle_schedule_workflow.py` confere os `on:` de todos os workflows.
+
+Prova real lida: o primeiro evento agendado depois da ativação, run `47116615496`, despachou um único ciclo
+(`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
+durante o ciclo (#179, comentário 7380229789). A primeira execução completa do ciclo DEV foi um despacho manual, run
+`47062837709` (#179, comentário 7372105461). **Ainda não está comprovado** um ciclo agendado que chegue à promoção e à
+leitura independente. Continuam **planejados** o rebuild periódico e a execução automática do monitor de pacotes do
+Wolfi, da coleta de saúde e da detecção; nenhum trecho deste guia pode afirmar que isso roda sozinho.
 
 ```mermaid
 flowchart LR
-    M["workflow_dispatch<br/>(hoje)"] --> W["workflow DEV"]
-    S["schedule<br/>(planejado)"] -.-> W
+    M["workflow_dispatch<br/>(manual)"] --> W["workflows da cadeia DEV"]
+    S["schedule<br/>cycle-schedule.yml"] --> E["avalia e registra a decisão"]
+    E -->|"dispatch, com CYCLE_DEV_SCHEDULE_ENABLED=true"| C["cycle-dev.yml"]
+    C --> W
     W --> R["relatórios e artifacts<br/>(90 dias)"]
     R --> H["leitura humana ou coleta de saúde manual"]
 ```
 
-*Legenda.* Linha cheia existe hoje; linha pontilhada é planejada. Nada dispara um workflow de
-DEV por conta própria.
+*Legenda.* Linha cheia existe hoje. O `schedule` existe só no avaliador; a seta dele para a cadeia passa pelo job
+`dispatch` e pelo `cycle-dev.yml`, e só existe com a variável ligada.
 
 ## 9.6 Ambiente de desenvolvimento e manutenção por vários autores
 
@@ -214,3 +224,32 @@ de 45686710273, 45688356065, 45689144977 e 45718055233), oito passaram e o prime
 argumento `--receipt` em qualquer workflow, o shard `unit` 2 falhou e o agregador ficou vermelho com `unit:
 failure`, a prova real do fail-closed. A duração de um mesmo módulo varia até 40% de um run para outro
 (`test_build_identity` de 86 a 123 s), por isso o tempo de cada shard varia de 95 a 190 s.
+
+## 9.8 Testes, recusas e recuperação dos workflows de ciclo, detecção e identidade
+
+Cada workflow das seções 3.12 a 3.22 tem teste de contrato offline em `tests/contracts/`, que lê o YAML. As regras de
+cada recusa estão nos scripts de `pipeline/scripts/`, testados em `build_tests/` (que o CI roda no job `build`, no pacote
+fixado).
+
+| Workflow | Teste de contrato | Testes do script |
+| --- | --- | --- |
+| `consumer-smoke-dev.yml` | `test_consumer_smoke_dev_workflow.py` | `build_tests/test_consumer_smoke_dev.py` |
+| `cycle-dev.yml` | `test_cycle_dev_workflow.py` | `build_tests/test_cycle_orchestrator.py`, `test_cycle_actions_adapter.py` e `test_cycle_retry_policy.py` |
+| `cycle-schedule.yml` | `test_cycle_schedule_workflow.py` | `build_tests/test_cycle_schedule.py`, `test_cycle_necessity.py` e `test_cycle_baseline.py` |
+| `cycle-observe-dev.yml` | `test_cycle_observe_dev_workflow.py` | `build_tests/test_cycle_observer.py` |
+| `cycle-facts.yml` | `test_cycle_facts_workflow.py` | `build_tests/test_cycle_facts.py` |
+| `self-healing-detection-dev.yml` | `test_self_healing_detection_workflow.py` | `build_tests/test_self_healing_detection_inputs.py` |
+| `hom-d57-readback.yml` | `test_identity_d57_workflow.py` | `build_tests/test_identity_d57_receipt.py` |
+| `identity-gate.yml` | `test_identity_gate_workflow.py` | `build_tests/test_identity_gate.py` |
+| `mechanical-update*.yml` | `test_mechanical_update_*_workflow.py` | `build_tests/test_mechanical_update_*.py` |
+
+**Recusas.** A regra comum é falhar fechado: entrada fora do formato, ref ou SHA diferentes do despachado, ou evidência
+ausente terminam o run antes de qualquer escrita. O ciclo registra `HOLD` e não repete nem pula passos; a retomada é
+explícita (`resume_run`, seção 3.12). O job `evaluate` do avaliador não tem caminho mutável; o job `dispatch` só
+despacha, com a variável ligada.
+
+**Recuperação.** O reparo de uma operação de promoção é `reconcile --mode repair` e `promote --resume`, no alcance dos
+runbooks; nenhum workflow roda `reconcile --mode repair`. `recover` não existe (capítulo 8).
+
+**O que o CI não prova.** Estes testes provam o contrato e a lógica offline. Eles não provam uma execução hospedada; a
+primeira execução completa do ciclo DEV foi provada pelo run `47062837709`, fora do CI.
