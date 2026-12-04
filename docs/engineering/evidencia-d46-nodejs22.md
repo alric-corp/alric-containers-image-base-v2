@@ -138,6 +138,9 @@ São 304 arquivos recortados, mais o `ORIGENS.json` e o `MANIFEST`. O formato é
 - `wolfi/secdb-closure.json`: os `secfixes` das origens do fechamento. O ICU e o `openssl-provider-legacy-allowed` não têm entrada no secdb.
 - `cna/`: 148 registros CVE 5 inteiros.
 - `osv/` e `ghsa/`: 20 e 121 registros inteiros. Destes, 63 são cópias declaradas lidas com `gh api` autenticado, só de leitura, porque a API pública do GitHub limitou a taxa.
+  - Esta evidência é anterior ao corretivo #217/7371342752.
+  - Uma captura nova não usa a API REST do GitHub nem `gh api`. O GHSA que o OSV não tem vem do `advisory-database`, num commit fixado, para a pasta `advisory-database/` (`evidencia-d41-d46-automatica.md` §2.2).
+  - Os registros `ghsa/` desta evidência continuam válidos e lidos como antes.
 - `nodejs/security-wg-core.json`: as entradas do índice do Node que nomeiam um CVE do fechamento.
 - `node-v22.23.5/...`: os 10 arquivos do zlib, do `v8.gyp` e do `GN-scraper.py` da tag.
 - `zlib/df84af25….patch`: o commit da correção upstream.
