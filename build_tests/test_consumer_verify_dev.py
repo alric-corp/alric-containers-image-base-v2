@@ -274,7 +274,10 @@ class CommandTest(Base):
                             (b'none of the expected identities matched what was in the certificate', cv.RECUSADO),
                             (b'error: 429 Too Many Requests', cv.INDETERMINADO),
                             (b'remote error: tls: handshake failure x509: certificate', cv.INDETERMINADO),
-                            (b'context deadline exceeded', cv.INDETERMINADO)):
+                            (b'context deadline exceeded', cv.INDETERMINADO),
+                            (b"docker: 'buildx' is not a docker command.", cv.INDETERMINADO),
+                            (b'Error: unknown flag: --certificate-identityx', cv.INDETERMINADO),
+                            (b'exec: "cosign": executable file not found in $PATH', cv.INDETERMINADO)):
             with self.subTest(text=text):
                 self.assertEqual(cv.classify(1, text)[0], state)
         self.assertEqual(cv.classify(None, b'')[0], cv.INDETERMINADO)

@@ -93,10 +93,14 @@ ECR_MEMBER_ACTIONS = ('ecr:BatchGetImage', 'ecr:DescribeImages', 'ecr:GetDownloa
 ECR_TOKEN_ACTIONS = ('ecr:GetAuthorizationToken',)
 TIMEOUT = 300
 VERIFICADO, RECUSADO, INDETERMINADO = 'VERIFICADO', 'RECUSADO', 'INDETERMINADO'
-# A non-zero exit whose error output carries one of these is a failure to conclude, never a refusal.
+# A non-zero exit whose error output carries one of these is a failure to conclude, never a refusal: transport and
+# access (401/403/429/5xx, DNS, TLS, timeouts), and a tool that is missing or was called wrongly (a usage error says
+# nothing about the release, so it must not read as a refusal of it).
 TRANSPORT = re.compile(r'\b(?:401|403|429|5\d\d)\b|unauthori[sz]ed|forbidden|denied|toomanyrequests|'
                        r'i/o timeout|timed? ?out|deadline exceeded|connection (?:refused|reset)|no such host|'
-                       r'tls handshake|x509|network is unreachable|temporary failure in name resolution',
+                       r'tls handshake|x509|network is unreachable|temporary failure in name resolution|'
+                       r'is not a docker command|unknown (?:flag|command|shorthand flag)|command not found|'
+                       r'no such file or directory|executable file not found',
                        re.IGNORECASE)
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 SHA = re.compile(r'[0-9a-f]{40}')
