@@ -773,6 +773,7 @@ class OfflineTestHygieneTests(unittest.TestCase):
         self.assertEqual(declaration.findall(hom), [
             ('data', 'aws_caller_identity', 'current'), ('module', 'retention_readiness', ''),
             ('module', 'records_bucket', ''),
+            ('resource', 'aws_s3_bucket_lifecycle_configuration', 'mature_historical_records'),
             ('module', 'conformance_bucket', ''), ('module', 'conformance_unversioned_bucket', ''),
             ('module', 'image_base_repository', ''), ('module', 'conformance_repository', ''),
         ])
@@ -1166,6 +1167,26 @@ class EcrLifecycleTests(unittest.TestCase):
         self.assertNotIn('countNumber=3', main + json.dumps(document))
         bucket_module = (INFRA / 'modules' / 's3-bucket' / 'main.tf').read_text(encoding='ascii')
         self.assertNotIn('factory-hom-retire', bucket_module)
+
+    def test_hom_historical_lifecycle_has_no_delete_marker_or_unfiltered_rule(self):
+        main = hcl_code((INFRA / 'hom' / 'main.tf').read_text(encoding='ascii'))
+        records_bucket = main.split('module "records_bucket" {', 1)[1].split('\n}', 1)[0]
+        self.assertRegex(records_bucket, r'(?m)^\s*lifecycle_profile\s*=\s*"NONE"\s*$')
+        declaration = 'resource "aws_s3_bucket_lifecycle_configuration" "mature_historical_records" {'
+        self.assertEqual(main.count(declaration), 1)
+        block = main.split(declaration, 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('expired_object_delete_marker', block)
+        self.assertNotRegex(block, r'filter\s*\{\s*\}')
+        self.assertIn('module.retention_readiness.records_lifecycle_profile == "D59-R3-v1" ? 1 : 0', block)
+        self.assertRegex(block, r'bucket\s*=\s*module\.records_bucket\.name')
+        self.assertIn('toset(["approvals", "evidence", "receipts"])', block)
+        self.assertIn('"hom-r3-mature-${rule.value}"', block)
+        self.assertRegex(block, r'status\s*=\s*"Enabled"')
+        self.assertRegex(block, r'filter\s*\{\s*and\s*\{\s*prefix\s*=\s*"v2/HOM/\$\{rule\.value\}/"'
+                                r'\s*tags\s*=\s*\{\s*factory-hom-retire\s*=\s*"r3-mature-v1"\s*\}\s*\}\s*\}')
+        self.assertRegex(block, r'\bexpiration\s*\{\s*days\s*=\s*1\s*\}')
+        self.assertRegex(block, r'\bnoncurrent_version_expiration\s*\{\s*noncurrent_days\s*=\s*1\s*\}')
+        self.assertNotRegex(block, r'(?m)^\s*(transition|noncurrent_version_transition|abort_incomplete_multipart_upload)\s*\{')
 
     def test_shared_ecr_module_makes_lifecycle_optional_without_changing_dev_calls(self):
         code = hcl_code((INFRA / 'modules' / 'ecr-repository' / 'main.tf').read_text(encoding='ascii'))
