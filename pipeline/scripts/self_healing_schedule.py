@@ -258,9 +258,14 @@ class Link:
         return next(iter(children.values())) if children else None
 
     def child_run(self, taken):
-        """The current state of the detection that took the day, still bound to its intent (review 7422804990, P2)."""
+        """``(first attempt, artifact digest)`` of the detection that took the day (reviews 7422804990 and 7423688078).
+
+        The step is decided on the **authenticated attempt** (the first one, the request of the intent) and its terminal
+        state, never on the current attempt a later manual re-run may have made; the summary is then given that attempt and
+        the digest of its artifact (``self-healing-detection-r<run>-a1``, empty when the attempt left none), so it consumes
+        exactly the source this read admitted."""
         run_id, intent, intent_row = taken
-        self.authenticate_child(run_id, intent, intent_row)
+        first = self.authenticate_child(run_id, intent, intent_row)
         state, body = adapter._get(self.reader, f'/repos/{REPOSITORY}/actions/runs/{run_id}')
         facts, _ = adapter._run_facts(body, REPOSITORY) if state == 'OK' else (None, None)
         if facts is None:
@@ -268,7 +273,18 @@ class Link:
         if (facts['id'], facts['path'], facts['head_branch'], facts['event'], facts['head_sha'], ' '.join(facts['display_title'].split())) \
                 != (run_id, f'.github/workflows/{DETECTION}', 'develop', 'workflow_dispatch', intent['sha'], intent['titulo']):
             raise Hold('SELF_HEALING_CHILD_NOT_AUTHENTICATED', f'run {run_id} is no longer the detection of {intent["token"]}')
-        return facts
+        if first['status'] != 'completed':
+            return first, None
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/runs/{run_id}/artifacts', {}, 'artifacts')
+        if state != 'OK':
+            raise Deferred('DETECCAO_ILEGIVEL')
+        found = [row for row in rows if row.get('name') == f'self-healing-detection-r{run_id}-a1']
+        for row in found:
+            origin = adapter._object(row.get('workflow_run'))
+            if len(found) != 1 or row.get('expired') is not False or (origin.get('id'), origin.get('head_sha')) != (run_id, intent['sha']) \
+                    or not isinstance(row.get('digest'), str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', row['digest']):
+                raise Hold('SELF_HEALING_DETECTION_ARTIFACT', f'the artifact of the first attempt of run {run_id} is not readable as one')
+        return first, found[0]['digest'] if found else ''
 
     def exclusion(self):
         """Raises ``Deferred`` when a run operates or a read fails (Actions API only, approval 7421230200)."""
@@ -301,10 +317,11 @@ class Link:
             if completing is False and self.event == 'schedule' and now - _day_start(day) < START:
                 return day, None, 'ANTES_DO_INICIO'
             return day, 'deteccao', {'stable_reads': 'auto'}
-        child = self.child_run(detection)
-        if child['status'] != 'completed':
-            raise Deferred('DETECCAO_EM_CURSO', [child['id']])
-        return day, 'resumo', {'first_run': 'false', 'detection_run': str(child['id'])}
+        first, digest = self.child_run(detection)
+        if first['status'] != 'completed':
+            raise Deferred('DETECCAO_EM_CURSO', [first['id']])
+        return day, 'resumo', {'first_run': 'false', 'detection_run': str(first['id']), 'detection_attempt': '1',
+                               'detection_digest': digest}
 
     def intent(self, day, step, extra):
         intent_token = token(self.run, self.attempt, day, step)
@@ -353,8 +370,11 @@ class Link:
             if any(self.taken(history, day, kind, except_self=True) is not None for kind in later):
                 return receipt(NOT_SENT, 'INTENCAO_SUPERADA')
             again_day, again_step, extra = self.due(int(self.clock()), completing=True)
-            if (again_day, again_step) != (day, step) or saved != self.intent(day, step, extra):
+            if (again_day, again_step) != (day, step):
                 return receipt(NOT_SENT, 'INTENCAO_SUPERADA')
+            if saved != self.intent(day, step, extra):
+                # the same step with other inputs: the source admitted in the intent changed (an attempt or an artifact)
+                raise Hold('SELF_HEALING_INTENT_DIVERGED', 'the step admitted in the intent no longer reads the same source')
             self.exclusion()
         except Deferred as deferred:
             return receipt(NOT_SENT, deferred.code)

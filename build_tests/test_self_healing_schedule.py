@@ -145,6 +145,14 @@ class Base(unittest.TestCase):
                            if child else None})
         return intent
 
+    def detection_artifact(self, run_id, attempt=1, raw=b'detection', run=None, sha=SHA):
+        """The artifact a detection attempt uploads (``self-healing-detection-r<run>-a<attempt>``)."""
+        row = {'id': 5000 + run_id * 10 + attempt, 'name': f'self-healing-detection-r{run_id}-a{attempt}', 'expired': False,
+               'workflow_run': {'id': run or run_id, 'head_sha': sha}, 'digest': 'sha256:' + hashlib.sha256(raw).hexdigest(),
+               'created_at': '2026-12-05T08:40:00Z'}
+        self.github.artifacts.setdefault(run_id, []).append(row)
+        return row
+
     def child(self, run_id, intent, **changes):
         """The run the intent's request created (authentic unless ``changes`` say otherwise)."""
         body = dict(run_body(run_id, intent['workflow'], intent['titulo']), **changes)
@@ -229,13 +237,15 @@ class Prepare(Base):
             self.prepare()
         self.assertEqual((deferred.exception.code, deferred.exception.detail), ('DETECCAO_EM_CURSO', [500]))
         self.github.runs[500] = run_body(500, link.DETECTION, intent['titulo'])
+        artifact = self.detection_artifact(500)
         self.now = at(10, 20)
         self.assertEqual(self.prepare(), {'action': 'RESUMO', 'motivo': '', 'intent_key': f'{DAY}-resumo'})
         saved = json.loads((self.dir / 'intent.json').read_text())
         token = f'r{RUN}-a{ATTEMPT}.{DAY}.resumo'
         self.assertEqual((saved['workflow'], saved['titulo'], saved['inputs']),
                          ('resumo-diario.yml', f'resumo diario workflow_dispatch at {SHA} intent {token}',
-                          {'sha': SHA, 'first_run': 'false', 'detection_run': '500', 'intent': token}))
+                          {'sha': SHA, 'first_run': 'false', 'detection_run': '500', 'detection_attempt': '1',
+                           'detection_digest': artifact['digest'], 'intent': token}))
 
     def test_a_detection_that_is_not_the_one_of_the_intent_is_never_named(self):
         intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
@@ -271,18 +281,52 @@ class Prepare(Base):
                 with self.assertRaises(link.Hold) as hold:
                     self.prepare()
                 self.assertEqual(hold.exception.code, 'SELF_HEALING_CHILD_NOT_AUTHENTICATED')
-        # a re-run of the child keeps the identity of its first attempt
+        # a re-run of the child keeps the identity of its first attempt, and the step is decided on that attempt
         child = self.child(501, intent, status='in_progress', run_attempt=2)
         self.github.first[501] = run_body(501, intent['workflow'], intent['titulo'])
         self.github.children[link.DETECTION] = [child]
-        with self.assertRaises(link.Deferred) as deferred:
-            self.prepare()
-        self.assertEqual(deferred.exception.code, 'DETECCAO_EM_CURSO')
+        first = self.detection_artifact(501, 1, b'a1')
+        self.assertEqual(self.prepare()['action'], 'RESUMO')
+        inputs = json.loads((self.dir / 'intent.json').read_text())['inputs']
+        self.assertEqual((inputs['detection_attempt'], inputs['detection_digest']), ('1', first['digest']))
+        (self.dir / 'intent.json').unlink()
+        self.github.artifacts[501].remove(first)
         # an authentic child next to one with the same title that is not: HOLD
         self.github.children[link.DETECTION] = [child, run_body(502, intent['workflow'], intent['titulo'])]
         self.github.runs[502] = dict(run_body(502, intent['workflow'], intent['titulo']), triggering_actor={'login': 'someone'})
         with self.assertRaises(link.Hold):
             self.prepare()
+
+    def test_the_summary_names_the_authenticated_attempt_and_its_artifact_never_the_current(self):
+        # review 7423688078: a1 failed, a manual a2 passed; the summary consumes a1, the request of the intent
+        intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
+        self.child(500, intent, run_attempt=2)                              # the current attempt: a2, success
+        self.github.first[500] = dict(run_body(500, link.DETECTION, intent['titulo']), conclusion='failure')
+        first = self.detection_artifact(500, 1, b'a1 unavailable')
+        self.detection_artifact(500, 2, b'a2 available')
+        self.assertEqual(self.prepare()['action'], 'RESUMO')
+        inputs = json.loads((self.dir / 'intent.json').read_text())['inputs']
+        self.assertEqual((inputs['detection_run'], inputs['detection_attempt'], inputs['detection_digest']),
+                         ('500', '1', first['digest']))
+
+    def test_an_authenticated_attempt_that_left_no_artifact_is_named_with_no_digest(self):
+        intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
+        self.child(500, intent)
+        self.prepare()
+        self.assertEqual(json.loads((self.dir / 'intent.json').read_text())['inputs']['detection_digest'], '')
+
+    def test_an_artifact_of_the_first_attempt_that_is_not_one_holds(self):
+        for name, extra in (('two', {}), ('another run', {'run': 7}), ('another commit', {'sha': 'c' * 40})):
+            with self.subTest(name):
+                self.setUp()
+                intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
+                self.child(500, intent)
+                self.detection_artifact(500, 1, b'one', **extra)
+                if name == 'two':
+                    self.detection_artifact(500, 1, b'two')['id'] += 1000
+                with self.assertRaises(link.Hold) as hold:
+                    self.prepare()
+                self.assertEqual(hold.exception.code, 'SELF_HEALING_DETECTION_ARTIFACT')
 
     def test_the_summary_child_is_authenticated_too(self):
         # the summary step has no later read: its own authentication is the only one
@@ -450,6 +494,21 @@ class Send(Base):
         self.assertEqual((hold.exception.code, hold.exception.outputs['estado']), ('SELF_HEALING_PRIOR_UNKNOWN', 'NAO_ENVIADO'))
         receipt = json.loads((self.dir / 'receipt.json').read_text())
         self.assertEqual((receipt['estado'], receipt['motivo']), ('NAO_ENVIADO', 'SELF_HEALING_PRIOR_UNKNOWN'))
+        transport.dispatch.assert_not_called()
+
+    def test_a_source_that_changed_after_the_intent_holds_without_a_request(self):
+        # review 7423688078: the artifact of the admitted attempt is another one at the request: HOLD, NAO_ENVIADO, no POST
+        intent = self.prior('deteccao', 800, receipt=link.SENT, child=500)
+        self.child(500, intent)
+        artifact = self.detection_artifact(500)
+        self.now = at(10, 20)
+        _, saved, row = self.prepared()
+        self.assertEqual(saved['inputs']['detection_digest'], artifact['digest'])
+        artifact['digest'] = 'sha256:' + '0' * 64
+        transport = mock.Mock()
+        with self.assertRaises(link.Hold) as hold:
+            self.send(row, transport, mock.Mock())
+        self.assertEqual((hold.exception.code, hold.exception.outputs['estado']), ('SELF_HEALING_INTENT_DIVERGED', 'NAO_ENVIADO'))
         transport.dispatch.assert_not_called()
 
     def test_an_unconfirmed_request_writes_an_uncertain_receipt_and_holds(self):

@@ -153,9 +153,12 @@ O resumo despachado assim recebe:
 - `sha`: o do run do agendador, que tem de ser a cabeça da `develop` no envio;
 - `first_run`: sempre `false`;
 - `detection_run`: o id do run da detecção que a intenção do dia nomeou;
+- `detection_attempt`: `1`, a tentativa que o elo autenticou, consumida mesmo que exista uma tentativa corrente posterior;
+- `detection_digest`: o digest do artifact dessa tentativa (vazio se ela não deixou artifact). Um artifact ausente ou outro recusa
+  o build, sem publicar;
 - `intent`: o token da intenção, que só entra no título do run.
 
-Com `intent` vazio, o workflow é o de antes, byte a byte, como prova o contrato. A variável `SELF_HEALING_SCHEDULE_ENABLED` nasce
+Com os três inputs do elo vazios, o workflow é o de antes, byte a byte, como prova o contrato. A variável `SELF_HEALING_SCHEDULE_ENABLED` nasce
 desligada. O despacho manual (seção 7) continua igual.
 
 ## 7. Primeira execução real (da coordenação)

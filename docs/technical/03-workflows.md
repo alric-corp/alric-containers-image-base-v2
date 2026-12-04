@@ -982,9 +982,13 @@ concorrência.
   - **Detecção:** uma por dia, a partir do slot das 08:17Z. Despacha `self-healing-detection-dev.yml@develop` com
     `stable_reads=auto` (a leitura independente mais nova de cada unidade, autenticada pela própria detecção) e o token da
     intenção no título.
-  - **Resumo:** num slot seguinte, com a detecção do dia concluída. Despacha `resumo-diario.yml@develop` com o
-    `detection_run` dessa detecção, que é o filho que a intenção nomeou e o título confirmou, e com `first_run=false`. O fim da
-    cadeia é o comentário do resumo na #214.
+  - **Resumo:** num slot seguinte, com a **tentativa 1** da detecção do dia (a autenticada) terminada, pelo estado terminal
+    dela, e nunca pelo de uma tentativa corrente posterior. Despacha `resumo-diario.yml@develop` com o `detection_run`, que é o
+    filho que a intenção nomeou e a tentativa 1 autenticou; com `detection_attempt=1`; com o `detection_digest` do artifact
+    `self-healing-detection-r<run>-a1`, vazio se a tentativa não deixou artifact; e com `first_run=false`. O resumo consome essa
+    tentativa e esse artifact (revisão 7423688078). O fim da cadeia é o comentário do resumo na #214.
+  - **Fonte que mudou:** se a tentativa ou o artifact admitidos mudam entre o preparo e o POST, o passo é HOLD
+    (`SELF_HEALING_INTENT_DIVERGED`), com recibo `NAO_ENVIADO` e sem pedido.
 - **Um passo por dia.**
   - Uma intenção do mesmo dia e passo toma o passo quando tem recibo `ENVIADO`, ou quando pode ter chegado ao serviço
     (`INCERTO`, ou sem recibo); nesse caso o filho é procurado pelo título.
@@ -1020,7 +1024,11 @@ passo recusa qualquer outro evento.
 | `sha` | sim | 40 hex minúsculos, igual ao `GITHUB_SHA` do run |
 | `first_run` | não (`false`) | `true` só para o primeiro resumo, quando não existe marcador de resumo anterior na #214; qualquer outro run recusa começar sem estado válido |
 | `detection_run` | não (vazio) | o id de um run do workflow produtor da detecção, no lugar do mais novo com sucesso |
-| `intent` | não (vazio) | o token da intenção do elo do #215; só entra no título do run, e nada o lê. Vazio, o workflow é o de antes, byte a byte |
+| `intent` | não (vazio) | o token da intenção do elo do #215; só entra no título do run, e nada o lê |
+| `detection_attempt` | não (vazio) | só com `detection_run`: a tentativa a consumir no lugar da corrente, a que o elo autenticou (a 1). Uma tentativa corrente posterior, manual, não muda o que é lido |
+| `detection_digest` | não (vazio) | só com `detection_attempt`: o digest do artifact dessa tentativa que o elo admitiu. Um artifact ausente ou outro recusa o build (saída 2, nada publicado) |
+
+Com os três inputs do elo vazios, o workflow é o de antes, byte a byte, e o caminho manual lê a tentativa corrente como antes.
 
 **Permissões e identidade.** Topo `contents: read`. Job: `actions: read`, `contents: read` e `issues: write`. Sem `id-token`,
 sem role, sem AWS, sem segredo e sem variável do repositório. O token vai só aos passos `build` (só GET) e `publish` (relê os

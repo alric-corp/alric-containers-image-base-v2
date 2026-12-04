@@ -41,6 +41,16 @@ on:
         required: false
         default: ''
         type: string
+      detection_attempt:
+        description: Optional, with detection_run. The attempt to consume instead of the current one, the one the cadence link authenticated
+        required: false
+        default: ''
+        type: string
+      detection_digest:
+        description: Optional, with detection_attempt. The digest of the artifact of that attempt the link admitted; another one refuses
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -66,6 +76,8 @@ jobs:
       DISPATCH_SHA: ${{ inputs.sha }}
       FIRST_RUN: ${{ inputs.first_run }}
       DETECTION_RUN: ${{ inputs.detection_run }}
+      DETECTION_ATTEMPT: ${{ inputs.detection_attempt }}
+      DETECTION_DIGEST: ${{ inputs.detection_digest }}
     steps:
       - name: Check dispatch origin
         timeout-minutes: 2
@@ -85,6 +97,9 @@ jobs:
           [ "$DISPATCH_SHA" = "$GITHUB_SHA" ] || fail "input SHA differs from executed ref"
           [[ "$FIRST_RUN" =~ ^(true|false)$ ]] || fail "first_run is true or false"
           [[ "$DETECTION_RUN" =~ ^([1-9][0-9]{0,18})?$ ]] || fail "detection_run is empty or a run id"
+          [[ "$DETECTION_ATTEMPT" =~ ^([1-9][0-9]{0,2})?$ ]] || fail "detection_attempt is empty or an attempt number"
+          [[ "$DETECTION_DIGEST" =~ ^(sha256:[0-9a-f]{64})?$ ]] || fail "detection_digest is empty or a SHA-256 digest"
+          [ -z "$DETECTION_ATTEMPT$DETECTION_DIGEST" ] || [ -n "$DETECTION_RUN" -a -n "$DETECTION_ATTEMPT" ] || fail "an attempt is of a named detection_run"
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "invalid run ID"
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "invalid run attempt"
 
@@ -125,7 +140,8 @@ jobs:
           # Reads the state, the detection, the chain and the origins; writes body.md, plan.json and record.json
           # to a new folder and the step outputs. It posts nothing.
           python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/resumo_diario_publicacao.py" build \
-            --out "$RUNNER_TEMP/resumo-diario" --first-run "$FIRST_RUN" --detection-run "$DETECTION_RUN"
+            --out "$RUNNER_TEMP/resumo-diario" --first-run "$FIRST_RUN" --detection-run "$DETECTION_RUN" \
+            --detection-attempt "$DETECTION_ATTEMPT" --detection-digest "$DETECTION_DIGEST"
 
       - name: Publish the summary on the parent item
         if: steps.build.outputs.publicar == 'true'
