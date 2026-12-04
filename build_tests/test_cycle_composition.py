@@ -451,8 +451,11 @@ class StepsOfTheAdapterTests(Case):
             self.assertEqual((report['accepted'], [step['outcome'] for step in report['steps']]), (True, ['PREPARED']), report)
             dispatch = report['steps'][0]['dispatch']
             declared = workflows.facts(dispatch['workflow'])['inputs']
-            self.assertEqual(sorted(dispatch['request']['body']['inputs']), sorted(declared))
-            self.assertTrue(all(item['required'] for item in declared.values()))
+            required = {key for key, item in declared.items() if item['required']}
+            self.assertEqual(sorted(dispatch['request']['body']['inputs']), sorted(required))
+            # the optional mode of the smoke (#55) is never sent by the chain; any other optional input fails here
+            self.assertEqual(set(declared) - required,
+                             {'mode'} if dispatch['workflow'] == 'consumer-smoke-dev.yml' else set())
             self.assertEqual((dispatch['correlation']['expected_display_title'], dispatch['origin_run']),
                              (title, {'run_id': 1001, 'attempt': 1}))
         # The run of the pair is the one of the proven consumer smoke result, with its attempt.
