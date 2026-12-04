@@ -327,28 +327,59 @@ def is_zlib_advisory(record: dict) -> bool:
     return legacy and cites
 
 
+def _distinct_members(archive: zipfile.ZipFile, what: str) -> list[zipfile.ZipInfo]:
+    """The members of a ZIP, each name once. A ZIP may hold two physical members under one name, and a read by name
+    returns the last one and hides the other (#217/7385503797): such an archive is refused, whatever the bytes."""
+    infos = archive.infolist()
+    seen: set[str] = set()
+    for info in infos:
+        if info.filename in seen:
+            raise ProofError(f"{what} holds {info.filename} twice")
+        seen.add(info.filename)
+    return infos
+
+
+def _refuse_conflicting_records(archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> None:
+    """One CVE under two names is one record when the bytes are the same (as the c1 reads it); with different bytes
+    the package is refused, before any record is read."""
+    first: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", info.filename)
+        if not match:
+            continue
+        if match.group(1) not in first:
+            first[match.group(1)] = info
+        elif archive.read(first[match.group(1)]) != archive.read(info):
+            raise ProofError(f"{match.group(1)} appears twice with different bytes")
+
+
 def scan_package(bulk: Path) -> tuple[dict[str, bytes], dict[str, list[str]], int]:
     """The records in scope, read from the cvelistV5 release package as a stream (an archive of the archive of every
-    record): CVE id -> original bytes, component -> sorted CVE ids, records scanned."""
+    record): CVE id -> original bytes, component -> sorted CVE ids, records scanned. Before any record is read, the
+    package is refused when either archive holds a name twice, or when a CVE stands under two names with different
+    bytes (#217/7385503797); each record is then read from its own member, never by name."""
     wanted = {cve: component for component, cves in FINDINGS.items() for cve in cves}
     kept: dict[str, bytes] = {}
     found: dict[str, set[str]] = {c: set() for c in COMPONENTS}
     scanned = 0
     with zipfile.ZipFile(bulk) as outer:
-        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
-        if len(inner_names) != 1:
-            raise ProofError(f"the cvelistV5 package holds {len(inner_names)} archives, not one")
+        inner_infos = [i for i in _distinct_members(outer, "the cvelistV5 package") if i.filename.endswith(".zip")]
+        if len(inner_infos) != 1:
+            raise ProofError(f"the cvelistV5 package holds {len(inner_infos)} archives, not one")
         with tempfile.TemporaryFile() as spool:
-            with outer.open(inner_names[0]) as stream:
+            with outer.open(inner_infos[0]) as stream:
                 shutil.copyfileobj(stream, spool, 1 << 20)
             spool.seek(0)
             with zipfile.ZipFile(spool) as inner:
-                for name in inner.namelist():
+                infos = _distinct_members(inner, "the archive of the cvelistV5 package")
+                _refuse_conflicting_records(inner, infos)
+                for info in infos:
+                    name = info.filename
                     match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", name)
                     if not match:
                         continue
                     scanned += 1
-                    cve, data = match.group(1), inner.read(name)
+                    cve, data = match.group(1), inner.read(info)
                     hits = {wanted[cve]} if cve in wanted else set()
                     if b"zlib" in data.lower():
                         try:

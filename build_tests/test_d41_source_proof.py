@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
@@ -183,6 +184,29 @@ def package(records: dict[str, dict]) -> bytes:
     with zipfile.ZipFile(outer, "w") as archive:
         archive.writestr("cves.zip", inner.getvalue())
     return outer.getvalue()
+
+
+def package_of(members, outer=("cves.zip",)) -> bytes:
+    """A package with ``members`` (name, bytes) written in order. A name may come twice: zipfile warns and writes a
+    second physical member under the same name."""
+    import warnings
+    inner, bulk = io.BytesIO(), io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "Duplicate name": the second physical member is the case
+        with zipfile.ZipFile(inner, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(bulk, "w") as archive:
+            for name in outer:
+                archive.writestr(name, inner.getvalue())
+    return bulk.getvalue()
+
+
+def members_in(bulk: bytes) -> list[tuple[str, bytes]]:
+    """The physical members of the archive inside a package, in order, each read by its own entry."""
+    with zipfile.ZipFile(io.BytesIO(bulk)) as outer:
+        with zipfile.ZipFile(io.BytesIO(outer.read(outer.infolist()[0]))) as inner:
+            return [(info.filename, inner.read(info)) for info in inner.infolist()]
 
 
 class Fixture:
@@ -1006,6 +1030,54 @@ class PackageOfTheClosureTests(SourceProofCase):
             self.assertFalse([r for r in doc["records"] if r.get("label") in ("cvelist-bulk", "cvelist-tag")])
             with self.assertRaisesRegex(proof.ProofError, "is not a tag name"):
                 proof.capturar(self.tmp / "cap4", ("nodejs22",), {}, None, "../x")
+
+    def with_package(self, members, outer=("cves.zip",), name="f") -> Fixture:
+        fixture = Fixture(self.tmp / name)
+        bulk = package_of(members, outer)
+        fixture.bodies["cvelist-bulk"] = ("cvelist-bulk", bulk, {})  # the release answer publishes its size and SHA-256
+        fixture.pinned.update(bytes=len(bulk), sha256=sha(bulk))
+        return fixture
+
+    def test_a_package_whose_members_conflict_is_never_read(self):
+        # #217/7385503797 (Codex A): two physical members under one name, and a read by name returns the last one and
+        # hides the first. The package is refused before any record is read: a name held twice whatever its bytes, and
+        # a CVE under two names with different bytes, even when one of them is outside the scope of the scan.
+        plain = members_in(package(RECORDS))
+        path = next(n for n, _ in plain if n.endswith("/CVE-2026-58055.json"))
+        other = json.dumps(record("CVE-2026-58055", vendor="nghttp2", product="nghttp2")).encode()  # the same cveId
+        zlib_path = next(n for n, _ in plain if n.endswith("/CVE-2026-90002.json"))
+        not_zlib = json.dumps(record("CVE-2026-90002")).encode()  # names no zlib: the scan at d744e849 never compared it
+        cases = {
+            "one path, conflicting bytes": (plain + [(path, other)], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "one path, the same bytes": (plain + [(path, dict(plain)[path])], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "the outer archive holds its name twice": (plain, ("cves.zip", "cves.zip"),
+                                                       "the cvelistV5 package holds cves.zip twice"),
+            "two paths, conflicting bytes": (plain + [("b/" + path, other)], ("cves.zip",),
+                                             "CVE-2026-58055 appears twice with different bytes"),
+            "two paths, one outside the scope": (plain + [("b/" + zlib_path, not_zlib)], ("cves.zip",),
+                                                 "CVE-2026-90002 appears twice with different bytes"),
+        }
+        for case, (members, outer, reason) in cases.items():
+            with self.subTest(case=case):
+                slug = case.replace(" ", "-").replace(",", "")
+                fixture = self.with_package(members, outer, slug)
+                proposal = self.cut(fixture, name=slug + "-out")
+                self.assertIs(proposal["cvelist"]["usable"], False)
+                self.assertIn(f"the package cannot be read: {reason}", proposal["cvelist"]["reason"])
+                for unit in proposal["units"].values():  # nothing decided from an unread package
+                    self.assertEqual(unit["zlib"]["state"], "INCONCLUSIVE")
+                self.assertFalse(list((self.tmp / (slug + "-out")).rglob("CVE-*.json")))  # no record cut
+                with self.assertRaisesRegex(proof.ProofError, re.escape(reason)):  # the capture reads it as the cut
+                    proof.scan_package(fixture.root / "capture" / "files" / "cvelist-bulk")
+
+    def test_a_record_under_two_paths_with_the_same_bytes_is_one_record(self):
+        # the rule of the c1 (d41_closure.scan_cvelist), kept: one CVE under two names with the same bytes is that record
+        plain = members_in(package(RECORDS))
+        path, body = next((n, b) for n, b in plain if n.endswith("/CVE-2026-58055.json"))
+        proposal = self.cut(self.with_package(plain + [("b/" + path, body)], name="two"), name="two-out")
+        self.assertIs(proposal["cvelist"]["usable"], True)
+        self.assertEqual(proposal["units"], self.cut(Fixture(self.tmp / "plain"), name="plain-out")["units"])
+        self.assertEqual((self.tmp / "two-out" / "cvelist" / "CVE-2026-58055.json").read_bytes(), body)
 
 
 GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
