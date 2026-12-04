@@ -93,7 +93,8 @@ class FakeReadApi:
         head = r.moves.get('head') if r.pull_reads > 1 and 'head' in r.moves else r.head_sha
         changed = [p for p in r.head if r.base.get(p) != r.head[p]] + [p for p in r.base if p not in r.head]
         base = r.moves.get('base') if r.pull_reads > 1 and 'base' in r.moves else r.base_sha
-        return {**r.pr, 'head_sha': head, 'base_sha': base, 'changed_files': len(changed)}
+        body = {'body': r.moves['body']} if r.pull_reads > 1 and 'body' in r.moves else {}
+        return {**r.pr, 'head_sha': head, 'base_sha': base, 'changed_files': len(changed), **body}
 
     def develop_sha(self):
         return self.repo.moves.get('develop', self.repo.develop) if self.repo.pull_reads > 1 else self.repo.develop

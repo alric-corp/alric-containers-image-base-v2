@@ -915,6 +915,22 @@ class VerifyCollectorTests(Base):
                 load(unit=UNIT, version=VERSION, trusted_sha=BASE, work_dir=self.root / 'x', bound=bound)
             self.assertEqual(caught.exception.code, 'CAPTURE_NOT_THE_PRS')
 
+    def test_the_second_read_of_the_pr_must_still_name_the_capture_that_was_authenticated(self):
+        # P2-2 (a): only the ``Capture:`` line changes between the two reads; head, base, files and checks stay: that is still a PR that moved
+        other = cov.capture_identity(777, 3, IDENT['digest'], BASE)
+        for label, body in (('another capture', f'x\n{cov.binding_line(other)}\n'), ('no capture', 'Refs #218.\n')):
+            with self.subTest(case=label):
+                self.repo.moves = {'body': body}
+                out, _ = self.verify()
+                self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'MOVED_DURING_VERIFICATION' if label == 'another capture' else 'CAPTURE_BINDING_MISSING'), out)
+        self.repo.moves = {}
+
+    def test_the_eligible_decision_itself_names_the_capture(self):
+        # P2-2 (b): not only a hash of the facts: the decision carries the identity the next consumer compares with the PR
+        out, _ = self.verify()
+        self.assertEqual((out['decision'], out['capture']), ('ELIGIBLE', IDENT), out)
+        self.assertEqual(cov.parse_binding(self.repo.pr['body']), out['capture'])
+
     def test_the_decision_facts_name_the_capture_the_files_were_recomputed_from(self):
         out, recalculation = self.verify()
         self.assertEqual(out['decision'], 'ELIGIBLE')

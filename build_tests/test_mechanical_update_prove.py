@@ -67,6 +67,20 @@ class ProveTests(unittest.TestCase):
         self.assertNotEqual(one['capture'], other['capture'])  # ... from two captures: the provenance is not erased
         self.assertNotEqual(json.dumps(one, sort_keys=True), json.dumps(other, sort_keys=True))
 
+    def test_a_refusal_after_the_authentication_names_the_capture_too_and_two_captures_never_give_the_same_refusal(self):
+        bad = {'d46_non_regression.py:verificar': lambda argv: subprocess.CompletedProcess(argv, 0, json.dumps(
+            {'result': 'PASS', 'code': 'reproduced', 'differences': ['x'], 'regressions': []}).encode(), b'')}
+        _, one = self.go(override=bad)
+        data = build_zip({**good_files(), **{p: b for p, b in PROPOSAL_FILES.items()}, 'c3/MANIFEST': b'm3', 'c3/other': b'x'})
+        _, other = self.go(override=bad, data=data)
+        self.assertEqual((one['result'], one['reasons'][0]['code']), ('HOLD', 'D46_NOT_PASSED'))
+        self.assertTrue(one['capture_authenticated'] and other['capture_authenticated'])
+        self.assertNotEqual(one['capture'], other['capture'])
+        self.assertNotEqual(json.dumps(one, sort_keys=True), json.dumps(other, sort_keys=True))
+        # a refusal of the authentication names what was asked, and says it was not authenticated
+        _, refused = self.go(digest='sha256:' + '0' * 64)
+        self.assertEqual((refused['reasons'][0]['code'], refused['capture']['digest'], refused['capture_authenticated']), ('CAPTURE_DIGEST_MISMATCH', 'sha256:' + '0' * 64, False))
+
     def test_no_credential_reaches_a_tool_or_the_tree_of_the_candidate(self):
         seen = {}
 

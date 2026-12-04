@@ -272,6 +272,8 @@ def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, vers
     end = api.pull_details(number)
     if (end['head_sha'], end['base_sha']) != (start['head_sha'], start['base_sha']) or api.develop_sha() != develop:
         raise Hold('MOVED_DURING_VERIFICATION', 'o head, a base ou a develop mudaram durante a verificação')
+    if cov.parse_binding(end.get('body')) != bound:  # the PR still names the capture that was authenticated and recomputed (an edit of the body is a change of the PR)
+        raise Hold('MOVED_DURING_VERIFICATION', 'o PR deixou de nomear a captura que foi autenticada')
     pr = {key: start[key] for key in ('number', 'state', 'draft', 'merged', 'base_ref', 'head_sha', 'base_sha', 'head_repo_id', 'base_repo_id',
                                       'head_ref', 'author_id', 'changed_files', 'commits')}
     pr['develop_sha'] = develop
