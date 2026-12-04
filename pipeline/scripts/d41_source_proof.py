@@ -75,6 +75,13 @@ CVELIST = {"repo": "CVEProject/cvelistV5", "tag": "cve_2026-11-30_2300Z",
 CVELIST_URL = f"https://github.com/{CVELIST['repo']}/releases/download/{CVELIST['tag']}/{CVELIST['asset']}"
 CVELIST_TAG_URL = f"https://api.github.com/repos/{CVELIST['repo']}/git/ref/tags/{CVELIST['tag']}"
 CVELIST_MAX_BYTES = 1536 * 1024 * 1024
+# Since #217/7376027022 the capture takes the release the (c1) closure takes, authenticated the same way (its release
+# answer, the reference of its tag, the published SHA-256 of the package): the newest one, or the one --cvelist-tag
+# names (the producer of the single capture names the c1's). A capture of the pinned package above derives as before.
+CVELIST_LATEST_URL = f"https://api.github.com/repos/{CVELIST['repo']}/releases/latest"
+CVELIST_RELEASE_URL = f"https://api.github.com/repos/{CVELIST['repo']}/releases/tags/{{tag}}"
+CVELIST_REF_URL = f"https://api.github.com/repos/{CVELIST['repo']}/git/ref/tags/{{tag}}"
+_CVELIST_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 NODE_SOURCE_URL = "https://nodejs.org/dist/v{version}/node-v{version}.tar.xz"
 CAPTURE_HOSTS = frozenset({"nodejs.org", "api.github.com", "github.com", "objects.githubusercontent.com",
                            "release-assets.githubusercontent.com", "patch-diff.githubusercontent.com",
@@ -166,6 +173,17 @@ def node_gate():
     if _GATE is None:
         _GATE = _trusted("d41_source_proof_node_gate", "pipeline/scripts/node_gate.py")
     return _GATE
+
+
+_CLOSURE = None
+
+
+def closure():
+    """d41_closure.py of this checkout: the package of the c3 is the c1's, authenticated by its very rule."""
+    global _CLOSURE
+    if _CLOSURE is None:
+        _CLOSURE = _trusted("d41_source_proof_closure", "pipeline/scripts/d41_closure.py")
+    return _CLOSURE
 
 
 def candidate_inventory(unit: str, candidate: dict) -> tuple[str, dict, dict]:
@@ -309,28 +327,59 @@ def is_zlib_advisory(record: dict) -> bool:
     return legacy and cites
 
 
+def _distinct_members(archive: zipfile.ZipFile, what: str) -> list[zipfile.ZipInfo]:
+    """The members of a ZIP, each name once. A ZIP may hold two physical members under one name, and a read by name
+    returns the last one and hides the other (#217/7385503797): such an archive is refused, whatever the bytes."""
+    infos = archive.infolist()
+    seen: set[str] = set()
+    for info in infos:
+        if info.filename in seen:
+            raise ProofError(f"{what} holds {info.filename} twice")
+        seen.add(info.filename)
+    return infos
+
+
+def _refuse_conflicting_records(archive: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> None:
+    """One CVE under two names is one record when the bytes are the same (as the c1 reads it); with different bytes
+    the package is refused, before any record is read."""
+    first: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", info.filename)
+        if not match:
+            continue
+        if match.group(1) not in first:
+            first[match.group(1)] = info
+        elif archive.read(first[match.group(1)]) != archive.read(info):
+            raise ProofError(f"{match.group(1)} appears twice with different bytes")
+
+
 def scan_package(bulk: Path) -> tuple[dict[str, bytes], dict[str, list[str]], int]:
     """The records in scope, read from the cvelistV5 release package as a stream (an archive of the archive of every
-    record): CVE id -> original bytes, component -> sorted CVE ids, records scanned."""
+    record): CVE id -> original bytes, component -> sorted CVE ids, records scanned. Before any record is read, the
+    package is refused when either archive holds a name twice, or when a CVE stands under two names with different
+    bytes (#217/7385503797); each record is then read from its own member, never by name."""
     wanted = {cve: component for component, cves in FINDINGS.items() for cve in cves}
     kept: dict[str, bytes] = {}
     found: dict[str, set[str]] = {c: set() for c in COMPONENTS}
     scanned = 0
     with zipfile.ZipFile(bulk) as outer:
-        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
-        if len(inner_names) != 1:
-            raise ProofError(f"the cvelistV5 package holds {len(inner_names)} archives, not one")
+        inner_infos = [i for i in _distinct_members(outer, "the cvelistV5 package") if i.filename.endswith(".zip")]
+        if len(inner_infos) != 1:
+            raise ProofError(f"the cvelistV5 package holds {len(inner_infos)} archives, not one")
         with tempfile.TemporaryFile() as spool:
-            with outer.open(inner_names[0]) as stream:
+            with outer.open(inner_infos[0]) as stream:
                 shutil.copyfileobj(stream, spool, 1 << 20)
             spool.seek(0)
             with zipfile.ZipFile(spool) as inner:
-                for name in inner.namelist():
+                infos = _distinct_members(inner, "the archive of the cvelistV5 package")
+                _refuse_conflicting_records(inner, infos)
+                for info in infos:
+                    name = info.filename
                     match = re.search(r"(CVE-[0-9]{4}-[0-9]{4,})\.json\Z", name)
                     if not match:
                         continue
                     scanned += 1
-                    cve, data = match.group(1), inner.read(name)
+                    cve, data = match.group(1), inner.read(info)
                     hits = {wanted[cve]} if cve in wanted else set()
                     if b"zlib" in data.lower():
                         try:
@@ -385,13 +434,14 @@ def _stream(fetch, url: str, target: Path, ceiling: int) -> dict:
     return record
 
 
-def _declare_package(fetch, local: Path, target: Path) -> dict:
-    """A copy of the package read earlier, accepted only with the pinned SHA-256 and size (checked before the copy)."""
+def _declare_package(fetch, local: Path, target: Path, url: str, size, published) -> dict:
+    """A copy of the package read earlier, accepted only with the size and the SHA-256 the release publishes for its
+    asset (checked before the copy): the producer of the single capture hands the c1's package to the c3 this way."""
     if local.is_symlink() or not local.is_file():
         raise ProofError(f"{local} is not a regular file")
     digest = _file_sha256(local)
-    if digest != CVELIST["sha256"] or local.stat().st_size != CVELIST["bytes"]:
-        raise ProofError(f"the local package is not the pinned one ({digest})")
+    if f"sha256:{digest}" != published or local.stat().st_size != size:
+        raise ProofError(f"the local package is not the one the release publishes ({digest})")
     try:
         os.link(local, target)
     except OSError:
@@ -399,8 +449,8 @@ def _declare_package(fetch, local: Path, target: Path) -> dict:
     if _file_sha256(target) != digest:
         raise ProofError("the copy of the package differs from its source")
     now = fetch.iso(fetch.utc_now())
-    return {"url": CVELIST_URL, "method": "declared", "outcome": "declared", "obtained_at_declared": now,
-            "registered_at": now, "bytes": CVELIST["bytes"], "sha256": digest}
+    return {"url": url, "method": "declared", "outcome": "declared", "obtained_at_declared": now,
+            "registered_at": now, "bytes": size, "sha256": digest}
 
 
 def _candidate_units(units, candidate):
@@ -411,9 +461,12 @@ def _candidate_units(units, candidate):
     return units
 
 
-def capturar(out: Path, units=UNITS, local: dict[str, str] | None = None, candidate: dict | None = None) -> dict:
+def capturar(out: Path, units=UNITS, local: dict[str, str] | None = None, candidate: dict | None = None,
+             cvelist_tag: str | None = None) -> dict:
     fetch = d46()._trusted_module("tools.wolfi_monitor.fetch")  # #215, from this checkout only
     local = dict(local or {})
+    if cvelist_tag is not None and not _CVELIST_TAG_RE.fullmatch(cvelist_tag):
+        raise ProofError(f"--cvelist-tag {cvelist_tag!r} is not a tag name")
     previous = fetch.ALLOWED_HOSTS
     fetch.ALLOWED_HOSTS = previous | CAPTURE_HOSTS  # this process only; every hop checked
     try:
@@ -426,19 +479,39 @@ def capturar(out: Path, units=UNITS, local: dict[str, str] | None = None, candid
                                        {"unit": unit})
             else:
                 collector.get(label, "node-source", url, {"unit": unit})
-        collector.get("cvelist-tag", "cvelist-tag", CVELIST_TAG_URL)
-        target = Path(out) / "files" / "cvelist-bulk"
-        bulk = (_declare_package(fetch, Path(local.pop("cvelist-bulk")), target) if "cvelist-bulk" in local
-                else _stream(fetch, CVELIST_URL, target, CVELIST_MAX_BYTES))
+        # The package of the (c1) closure: its release (the newest, or the tag named), the reference of the tag and the
+        # asset; the cut authenticates them with the c1's own rule. A package that cannot be read stays missing.
+        local_bulk = local.pop("cvelist-bulk", None)
         if local:
             raise ProofError(f"--local only for the Node sources and the package: {sorted(local)}")
-        bulk.update(label="cvelist-bulk", kind="cvelist-bulk", meta={k: CVELIST[k] for k in ("tag", "commit", "asset")})
-        if bulk.get("outcome") in ("ok", "declared"):
-            bulk["file"] = "files/cvelist-bulk"
-        collector.records.append(bulk)
-        if bulk.get("sha256") == CVELIST["sha256"]:
-            records, _, _ = scan_package(target)
-            _capture_references(collector, records)
+        release_url = CVELIST_RELEASE_URL.format(tag=cvelist_tag) if cvelist_tag else CVELIST_LATEST_URL
+        _, release_body = collector.get("cvelist-release", "cvelist-release", release_url)
+        try:
+            release = json.loads(release_body) if release_body is not None else None
+        except ValueError:
+            release = None
+        tag = release.get("tag_name") if isinstance(release, dict) else None
+        if isinstance(tag, str) and _CVELIST_TAG_RE.fullmatch(tag) and tag == (cvelist_tag or tag):
+            collector.get("cvelist-tag", "cvelist-tag", CVELIST_REF_URL.format(tag=tag))
+            assets = [a for a in release.get("assets") or [] if isinstance(a, dict) and isinstance(a.get("name"), str)
+                      and a["name"].endswith(closure().CVELIST_ASSET_SUFFIX)]
+            if len(assets) == 1 and isinstance(assets[0].get("browser_download_url"), str):
+                asset = assets[0]
+                target = Path(out) / "files" / "cvelist-bulk"
+                bulk = (_declare_package(fetch, Path(local_bulk), target, asset["browser_download_url"], asset.get("size"),
+                                         asset.get("digest")) if local_bulk is not None
+                        else _stream(fetch, asset["browser_download_url"], target, CVELIST_MAX_BYTES))
+                bulk.update(label="cvelist-bulk", kind="cvelist-bulk", meta={
+                    "tag": tag, "asset": asset["name"], "asset_size": asset.get("size"), "asset_digest": asset.get("digest"),
+                    "ceiling": CVELIST_MAX_BYTES})
+                if bulk.get("outcome") in ("ok", "declared"):
+                    bulk["file"] = "files/cvelist-bulk"
+                collector.records.append(bulk)
+                if bulk.get("outcome") in ("ok", "declared") and f"sha256:{bulk.get('sha256')}" == asset.get("digest"):
+                    records, _, _ = scan_package(target)
+                    _capture_references(collector, records)
+        elif local_bulk is not None:
+            raise ProofError("--local cvelist-bulk needs the release of the package, which was not read")
         return collector.save({"units": list(units), "algorithm": ALGORITHM})
     finally:
         fetch.ALLOWED_HOSTS = previous
@@ -736,7 +809,26 @@ def derive_cut(capture: Capture, candidate: dict | None = None) -> dict[str, byt
     bulk = capture.by_label.get("cvelist-bulk")
     tag = capture.body("cvelist-tag")
     problems = []
-    if bulk is None:
+    cut_tag = CVELIST["tag"]
+    if "cvelist-release" in capture.by_label or "cvelist-release" in capture.missing:
+        # The package of the (c1) closure: authenticated by the c1's own rule (package_problems) on the release answer,
+        # the tag reference and the bytes measured, never by fields copied at capture time.
+        release = capture.body("cvelist-release")
+        cvelist.update(tag=None, commit=None, asset=None, bytes=None, sha256=None)
+        if release is None:
+            problems.append("the release of the package was not captured: " + capture.missing.get("cvelist-release", "absent"))
+        elif tag is None:
+            problems.append("the tag of the package was not captured: " + capture.missing.get("cvelist-tag", "absent"))
+        elif bulk is None:
+            problems.append("the package was not captured: " + capture.missing.get("cvelist-bulk", "absent"))
+        else:
+            found, cut_tag, commit, _, asset = closure().package_problems(release, tag, bulk)
+            problems.extend(found)
+            cvelist.update(tag=cut_tag, commit=commit, asset=asset, bytes=bulk["bytes"], sha256=bulk["sha256"])
+            for label in ("cvelist-release", "cvelist-tag"):
+                files[f"cvelist/{label}.json"] = capture.body(label)
+                origins[f"cvelist/{label}.json"] = capture.origin(label, "full response")
+    elif bulk is None:
         problems.append("the package was not captured: " + capture.missing.get("cvelist-bulk", "absent"))
     else:
         if bulk["sha256"] != CVELIST["sha256"] or bulk["bytes"] != CVELIST["bytes"]:
@@ -763,7 +855,7 @@ def derive_cut(capture: Capture, candidate: dict | None = None) -> dict[str, byt
                 files[f"cvelist/{cve}.json"] = data
                 origins[f"cvelist/{cve}.json"] = {"url": bulk["url"], "captured_at": bulk["finished_at"],
                                                   "original_sha256": bulk["sha256"],
-                                                  "cut": f"record of the package (tag {CVELIST['tag']})"}
+                                                  "cut": f"record of the package (tag {cut_tag})"}
     cvelist["reason"] = "; ".join(problems) or None
     scope_files, scope_origins, scope_missing, wanted, advisories = _scope(capture, records, by_component)
     files.update(scope_files)
@@ -1269,6 +1361,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--units", default=",".join(UNITS))
     p.add_argument("--local", action="append", default=[], metavar="LABEL=PATH",
                    help="a copy read earlier of node-<version> or cvelist-bulk, accepted only with its known SHA-256")
+    p.add_argument("--cvelist-tag", default=None,
+                   help="the cvelistV5 release to read (default: the newest, as the c1 does); the producer names the c1's")
     add_candidate_arguments(p)
     p = sub.add_parser("recortar")
     p.add_argument("capture", type=Path)
@@ -1290,7 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
             local = dict(item.split("=", 1) for item in args.local if "=" in item)
             if len(local) != len(args.local):
                 raise ProofError("--local takes LABEL=PATH")
-            doc = capturar(args.out, units, local, candidate_of(args, units))
+            doc = capturar(args.out, units, local, candidate_of(args, units), args.cvelist_tag)
             failed = [r["label"] for r in doc["records"] if r.get("outcome") not in ("ok", "declared")]
             print(f"RESULT PASS captured into {args.out}" + (f" (not captured: {', '.join(failed)})" if failed else ""))
             return 0

@@ -233,7 +233,16 @@ Não há detector, seletor, scanner nem autoridade de merge novos. A evidência 
 
 ### 2.5 O que falta, cada parte com reserva própria
 
-1. **Job de captura só de leitura**, a partir do commit protegido, que gera o recorte e o `non-regression.json` de cada release candidata. Depende da OP 1 (ciclo D58, só `evaluate`) e não toca em AWS. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
+1. **Job de captura só de leitura** (`coverage-capture.yml` e `pipeline/scripts/coverage_capture.py`; #217/7376027022, opção a) de 7372815564).
+   - **Por quê.** Uma recomputação a partir de uma captura nova nunca bate byte a byte com um PR feito de outra captura: cada recorte grava os instantes da própria captura.
+   - **Como.** A captura é feita uma única vez, num job protegido na `develop`, só com `contents: read` e sem token para as ferramentas:
+     - a release assinada (`adquirir` e `montar`);
+     - a medição (`medir`, sem rede);
+     - a c1 da candidata primeiro; depois a D46 e a c3, ambas no pacote exato do cvelistV5 da c1 (`--cvelist-tag` com `--cvelist-bulk` ou `--local cvelist-bulk`, a cópia aceita pelo digest publicado na release). Os registros CVE 5 da D46 saem desse pacote, não do `cveawg`.
+   - **A `proposta/`.** Sem rede, depois das capturas, o mesmo código deriva os arquivos do PR da classe: o recorte e a evidência D46, verificados de novo contra a captura; o fechamento composto duas vezes com os mesmos bytes; e o assessment do `avaliar`.
+   - **O artifact** `coverage-capture-r<run>-a<tentativa>` (90 dias, RD-09) traz `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` (o pacote do cvelistV5, uma vez só) e o `MANIFEST.json`. O manifesto tem o SHA-256 de cada arquivo, o commit de confiança, o pacote e `shared`, que diz onde cada captura tinha o pacote.
+   - **Falha.** Qualquer passo que não passe derruba o job sem artifact.
+   - **Consumo.** O consumidor da classe autentica o run (run, tentativa, commit e digest do artifact) e deriva tudo de novo, offline, dos mesmos bytes. **Os arquivos de release da candidata já têm produtor:** `pipeline/recipe_generator/release_evidence.py` (reserva 7270287992, `produtor-release-node.md`) adquire, monta e verifica o `PINS`, o manifesto e a assinatura, com os registros de aquisição. Falta encadeá-lo à captura D46 no job do ciclo.
 2. **Classe `coverage_evidence`** e o recálculo pelo verificador da #218 (OP 2). Do lado D46, o `verificar --json` e a separação entre código e chave confiáveis e dados da candidata (§2.2) são a interface que o verificador consome. O encadeamento proposto, todo a partir do checkout protegido e com a candidata como dado, é:
    1. o produtor (`release_evidence.py verificar --escopo release --json`) exige `reproduced`;
    2. a D46 (`d46_non_regression.py verificar --json`) exige `reproduced`;
