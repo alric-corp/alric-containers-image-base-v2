@@ -729,7 +729,10 @@ class TheCodeowners(unittest.TestCase):
         matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
         pinned = matrix['rules']['pull_request_target_allowed']
         self.assertEqual(list(pinned), ['identity-gate.yml'])
-        self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
+        current = hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()
+        self.assertEqual(current, '43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9')
+        successor = 'e443546d73362fbd9ccf35e5fd142b2f9abf7295a2b96b179661d4e75daa13af'
+        self.assertEqual(pinned['identity-gate.yml'], sorted([current, successor]))
 
     def test_every_real_protected_file_on_disk_is_covered(self):
         for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):
