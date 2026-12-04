@@ -1606,20 +1606,14 @@ class ScheduleTests(unittest.TestCase):
         state = evaluate(sim)['schedule']
         self.assertEqual((state['last_evaluation']['run_id'], state['failed_since_last_success']), (5, 2))
 
-    def test_the_read_of_recent_evaluations_does_not_reach_the_filtered_api_cap(self):
+    def test_a_capped_recent_history_cannot_clear_the_schedule_gate(self):
         sim = Sim()
-        sim.schedule = [self.row(5, NOW - 3600)]
-        original = sim.get
-        expected = '>=' + stamp(NOW - 30 * 86400)
-
-        def capped_history(path, query):
-            if path.endswith('/cycle-schedule.yml/runs') and query.get('created') != expected:
-                return 200, {'total_count': 1200, 'workflow_runs': []}
-            return original(path, query)
-
-        with unittest.mock.patch.object(sim, 'get', capped_history):
-            state = evaluate(sim)['schedule']
-        self.assertEqual((state['state'], state['last_evaluation']['run_id']), ('OK', 5))
+        sim.answers = [('/workflows/cycle-schedule.yml/runs',
+                        (200, {'total_count': 1200, 'workflow_runs': [self.row(5, NOW - 3600)]}))]
+        record = evaluate(sim)
+        self.assertEqual((record['schedule']['state'], record['schedule']['code']), ('HOLD', 'SCHEDULE_HISTORY_NOT_READ'))
+        self.assertEqual(record['schedule']['history_since'], stamp(NOW - 30 * 86400))
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
 
     def test_a_history_that_cannot_be_read_holds_the_eligible_unit_and_not_the_no_change(self):
         for answer in ((404, None), (500, None), (200, {'total_count': 1, 'workflow_runs': [{'id': 9, 'status': 'completed', 'conclusion': 'success', 'updated_at': 'x'}]}),
