@@ -26,7 +26,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
-| `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
+| `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates; com `CYCLE_HOM_ENABLED == 'true'`, o job `hom` despacha também `approve-policy-hom.yml` e `promote-hom.yml`, hoje desligado: seção 3.12) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (11:17 e 23:17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | não na AWS (job `evaluate` só lê o GitHub e grava o registro de decisão; job `dispatch`, com `CYCLE_DEV_SCHEDULE_ENABLED=true`, despacha o ciclo DEV elegível; ver 3.13) |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
@@ -98,6 +98,7 @@ ver capítulo 8). Para os demais a execução hospedada não é citada aqui por 
 evidência no repositório, com uma exceção: o `hom-d57-readback.yml` tem um run hospedado com PASS (seção 3.21).
 A primeira execução completa do ciclo DEV (`cycle-dev.yml`, seção 3.12) e a prova D54 estão demonstradas pelo run
 `47062837709` (`nodejs24`, D54 de 03/12, todos os estágios em success; #179, comentários 7372105461 e 7372109268).
+O primeiro ciclo DEV saudável iniciado por `schedule` é o run `47326670728` (04/12, `go1-26`, `COMPLETE`; seção 3.12).
 
 **Como diagnosticar qualquer falha** (comandos de `gh`; troque `<id>` pelo número do run):
 
@@ -621,6 +622,27 @@ de `cycle-dev.yml` em `develop`, para o SHA e o `source_sha` que o estado do run
 **Artifact.** `cycle-dev-record-r<run>-a<tentativa>` (90 dias): `cycle-record.json`, só identificadores (ids e endereços
 dos runs, unidades, janela, hash da configuração, a cadeia de SHAs, resultado e, se houve, o `HOLD` com os dados dele). Numa
 retomada, cada estágio traz `origin` (`INHERITED` com a prova, `DISPATCHED`, `CARRIED` ou `OBSERVED` quando parou nele).
+
+**O job `hom`: a continuação automática do ciclo na HOM (#367; implementado e desligado).** Depois do job `cycle`
+(`needs: cycle`), o job `hom` ("Continue the cycle in HOM") roda só se todas estas condições valem: ref protegida,
+tentativa 1, `inputs.decision` não vazio (isto é, o ciclo veio de uma decisão do `cycle-schedule.yml`) e
+`vars.CYCLE_HOM_ENABLED == 'true'`. As permissões são `actions: write` e `contents: read`, sem `id-token`; o job tem
+limite de 200 minutos e `continue-on-error: true`, porque o resultado DEV já está selado e a HOM registra o próprio
+desfecho. Ele instala o núcleo fixado no SHA do run e roda `pipeline/scripts/cycle_hom.py` em três passos: `prepare`
+(autentica o resultado DEV e planeja a aprovação HOM), `approve` (despacha `approve-policy-hom.yml` e verifica) e
+`promote` (despacha `promote-hom.yml` e autentica a leitura independente). Entre os passos persiste três artifacts,
+todos com retenção de 90 dias: a intenção de aprovação (`cycle-hom-approval-intent-r<run>-a<tentativa>`), a intenção de
+promoção com o recibo da aprovação (`cycle-hom-promotion-intent-r<run>-a<tentativa>`) e o resultado
+(`cycle-hom-result-r<run>-a<tentativa>`, também após falha). **Estado:** a variável `CYCLE_HOM_ENABLED` não existe entre as
+10 variáveis do repositório (lido por GET em 04/12), então o job é pulado; nenhum run automático da HOM foi executado.
+A autonomia da HOM não está comprovada.
+
+**Estado do agendamento (lido por GET em 04/12).** O primeiro ciclo DEV saudável iniciado por `schedule` é o run
+`47326670728` do `cycle-dev.yml` (tentativa 1, `success`, sobre a `develop` `dc9bfeea`, unidade `go1-26`, criado em
+04/12 às 11:36Z): ele foi despachado pelo run `47326424705` do `cycle-schedule.yml` (evento `schedule`, `success`), e o
+`cycle-record.json` do artifact `cycle-dev-record-r47326670728-a1` traz `outcome: COMPLETE` e `hold: null`, com os sete
+estágios (build, sign, register, consumer_smoke, approve, promote e independent_read). O ciclo anterior iniciado por
+`schedule` (`47116874152`, 03/12) terminou em `failure`. Não prova HOM: esse run é de `dc9bfeea`, anterior ao #367 (`b31cfa20`), e a lista de jobs dele tem só `Run the DEV cycle`.
 
 **O que não faz.** Não escolhe unidades (isso é o seletor da #216), não segue a `develop` além de um avanço que não prova, não
 reexecuta um estágio falho (3b: a política não autoriza nenhuma causa hoje), não liga `schedule` (3c), não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
@@ -1256,21 +1278,40 @@ e `test_workflow_dependencies.py`). A política de promoção HOM está habilita
 (tentativa 1, sobre a `develop` `94cf467e`, success), com leitura independente `PROMOTED` e aceite no #42 (comentário
 7399010511). É uma promoção, de uma unidade; não prova recorrência nem operação contínua da HOM.
 
-**Propriedades comuns** (lidas nos YAMLs): só `workflow_dispatch`; `permissions: contents: none` no topo e, em cada job,
-`contents: read`, `actions: read` e `id-token: write`; os jobs só rodam no repositório esperado, em `refs/heads/develop`
-protegida; grupo de concorrência `factory-v2-destination-HOM`, sem cancelar em andamento; limite de 55 minutos por job;
+**Propriedades comuns** (lidas nos YAMLs): só `workflow_dispatch`; `permissions: contents: none` no topo e, em cada job
+com OIDC, `contents: read`, `actions: read` e `id-token: write` (o job `admit` não tem `id-token`, veja abaixo); os jobs só rodam no repositório esperado, em `refs/heads/develop`
+protegida; grupo de concorrência `factory-v2-destination-HOM`, sem cancelar em andamento; limite de 55 minutos por job com OIDC (7 no `admit`);
 artifacts com retenção de 90 dias (RD-09). As contas, as roles e os buckets de DEV e de HOM vêm de variáveis do
 repositório, nunca do texto do repositório.
 
 | Workflow | Nome visível | Inputs | O que faz |
 | --- | --- | --- | --- |
-| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `release`, `dev_operations`, `dev_approval_run` e `dev_read_run` | Roda `pipeline/hom/hosted.py approve` para a Release, a partir da operação DEV que promoveu todas as unidades |
-| `promote-hom.yml` | `Factory - promoção HOM controlada` | `release`, `dev_operations`, `dev_approval_run`, `hom_approval_run` e `window` | Job `copy` (`pipeline/hom/hosted.py copy`) e job `read-back` (`hosted.py verify`) |
+| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `release`, `dev_operations`, `dev_approval_run` e `dev_read_run`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC) e job `approve` (`pipeline/hom/hosted.py approve`) para a Release, a partir da operação DEV que promoveu todas as unidades |
+| `promote-hom.yml` | `Factory - promoção HOM controlada` | `release`, `dev_operations`, `dev_approval_run`, `hom_approval_run` e `window`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC), job `copy` (`pipeline/hom/hosted.py copy`) e job `read-back` (`hosted.py verify`) |
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
 exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
-unidade, estes workflows recusam sem promover. Só há despacho manual: o elo automático do resultado DEV para a HOM é da #240.
+unidade, estes workflows recusam sem promover.
+
+**O job `admit` e os três inputs da via automática (#367).** `approve-policy-hom.yml` e `promote-hom.yml` ganharam
+os inputs opcionais `caller_intent` (run, tentativa, id do artifact e digest do ZIP da intenção automática),
+`expected_sha` (a cabeça protegida a que o ciclo DEV está ligado) e `cycle_key` (a chave natural da continuação). O job
+`admit` roda antes dos jobs com OIDC, com `contents: read` e `actions: read` e **sem `id-token`**, limite de 7 minutos. Ele só
+roda quando os três inputs vêm preenchidos, `expected_sha` é o `GITHUB_SHA`, o ator e o ator que disparou são
+`github-actions[bot]`, a tentativa é 1 e a ref é a `develop` protegida; instala o núcleo fixado e roda
+`pipeline/scripts/cycle_hom.py admit-approve` ou `admit-promote`, que confere a intenção contra o run de origem e exige
+`CYCLE_HOM_ENABLED == 'true'`. Os jobs com OIDC só seguem nessa via se `admit` terminou em `success` com `admitted == 'true'`.
+
+**Duas vias de despacho, mutuamente exclusivas** (lidas nas condições `if` dos jobs):
+- **Via controlada (manual):** os três inputs vazios, a variável `CYCLE_HOM_ENABLED` **apagada** (o valor da variável tem de
+  ser vazio: com `false` a via controlada fica **bloqueada**, porque `false` não é vazio), ator humano e `admit` pulado.
+  Remover a variável recupera a via manual.
+- **Via automática:** a descrita acima, só com `CYCLE_HOM_ENABLED == 'true'`.
+
+**Estado do elo.** Implementado e **desligado** (#367, `develop` `b31cfa20`, recibo #240/7413067919): a variável não
+existe hoje entre as 10 variáveis do repositório (lido por GET em 04/12), e nenhum run automático da HOM foi executado.
+Este guia não declara a autonomia da HOM como comprovada.
 
 ## 3.24 `coverage-capture.yml`: a captura única da cobertura D41/D46 (#217, ato 7; opção a) de 7372815564)
 
@@ -1293,7 +1334,7 @@ unidade, estes workflows recusam sem promover. Só há despacho manual: o elo au
 
 **Falha fechada.** Uma captura incompleta da D46, um registro faltando na c1 ou na c3, a c3 noutro pacote, um recorte que não se reproduz, uma composição que muda entre duas execuções, ou um `avaliar` sem proposta: qualquer um termina em `RESULT FAIL <passo>`, sem `MANIFEST.json` e sem artifact.
 
-**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. O consumidor (`mechanical-update.yml`, OP 2) autentica o run e o artifact e deriva tudo de novo, offline. A classe continua desligada (`COVERAGE_CLASS_ENABLED`) até a prova hospedada.
+**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. Os consumidores são o `mechanical-update.yml` (OP 2), que autentica o run e o artifact e deriva tudo de novo, offline, e a prova da seção 3.25 (`coverage-capture-proof.yml`). **Mesmo commit:** captura e prova têm de rodar no mesmo commit da `develop`, porque a verificação do `MANIFEST.json` exige que o `trusted_sha` dele seja o `GITHUB_SHA` da prova (`check_manifest`); uma captura de um commit anterior não serve a uma prova de um commit novo. A classe continua desligada (`COVERAGE_CLASS_ENABLED`) até a prova hospedada.
 
 ## 3.25 `coverage-capture-proof.yml`: a prova de funcionamento do consumidor da cobertura D41/D46 (#218)
 
@@ -1308,4 +1349,6 @@ unidade, estes workflows recusam sem promover. Só há despacho manual: o elo au
 
 **O que não faz.** Segundo o cabeçalho do YAML, não decide nada, não abre PR, não escreve no GitHub e não liga a classe. O resultado é `REPRODUCED` ou um HOLD com o código.
 
-**Estado.** A lista de runs do workflow na API tem total 0 na leitura deste guia. O funcionamento hospedado não está comprovado.
+**Mesmo commit.** A prova só aceita uma captura do mesmo commit da `develop` em que ela roda (veja a seção 3.24): o run e o `MANIFEST.json` da captura têm de carregar o `trusted_sha` da prova.
+
+**Estado.** Em `b31cfa20`, em 04/12, a lista de runs do `coverage-capture-proof.yml` na API tem total 0 (lido por GET). O funcionamento hospedado não está comprovado. A captura, que vem antes, teve uma tentativa: o run `47273296481` (tentativa 1, sobre `dc9bfeea`) terminou em `failure` no passo `medir`, com `exit 125`, porque o runner não tinha a imagem fixada que o `medir` roda; nem a captura nem a prova preparam essa imagem (#218, comentário 7402381068). A prova não foi despachada. O corretivo é o PR #370 (aberto, não integrado na leitura de 04/12): ele acrescentaria aos dois workflows o passo da emulação `arm64` (QEMU) e o `pull` por digest de cada plataforma, conferido com `uname -m`. Esses dois passos **não** estão descritos nas seções 3.24 e 3.25 porque ainda não estão na `develop`; entram aqui quando o #370 for integrado.

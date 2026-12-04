@@ -459,8 +459,10 @@ workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml
 resultado DEV admissível. Esse resultado existe: a release `r47062944127-a1` do ciclo `47062837709` (#179, comentário
 7372105461). A primeira promoção HOM foi executada na janela 2: `promote-hom.yml` `47150577464` (tentativa 1, sobre a `develop`
 `94cf467e`), com aprovação por política `47150157652` e leitura independente `PROMOTED`; o aceite está no #42 (comentário
-7399010511). **Isso é uma promoção, de uma release de uma unidade:** não há elo automático do resultado DEV para a HOM (hoje só
-`workflow_dispatch`, #240), e a recorrência não foi demonstrada.
+7399010511). **Isso é uma promoção, de uma release de uma unidade:** o elo automático do resultado DEV para a HOM está
+implementado (job `hom` do `cycle-dev.yml`, #367, `develop` `b31cfa20`; seção 3.12 do capítulo 3) e **desligado**
+(`CYCLE_HOM_ENABLED` ausente), sem run automático; a promoção aceita foi despachada à mão (`workflow_dispatch`), e a
+recorrência não foi demonstrada.
 
 **Recusas e recuperação aplicáveis.** Cada workflow recusa antes de escrever quando a entrada, a ref ou o SHA não bate
 (seção 8.4). Ao parar, o ciclo registra `HOLD` e não repete nada; a retomada do ciclo parado é

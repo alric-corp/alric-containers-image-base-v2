@@ -58,7 +58,9 @@ Em resumo, na `develop` lida para esta revisão:
   HOM estão instalados em `.github/workflows/` (PR #357) e a política de promoção HOM está habilitada só para
   `nodejs24`. A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
   na leitura independente (aceite no #42, comentário 7399010511). Os workflows de HOM só recebem
-  `workflow_dispatch`: o elo automático do resultado DEV para a HOM não existe (#240).
+  `workflow_dispatch`. O elo automático do resultado DEV para a HOM está implementado (#367, `develop` `b31cfa20`) e
+  **desligado**: a variável `CYCLE_HOM_ENABLED` não existe entre as variáveis do repositório (lido por GET), e nenhum
+  run automático da HOM foi executado (#240).
 - **Ainda não comprovado:** um ciclo agendado que chegue à promoção e à leitura independente.
   Nenhum guia descreve a recorrência ponta a ponta como operacional.
 
