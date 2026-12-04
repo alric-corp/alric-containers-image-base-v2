@@ -635,8 +635,9 @@ coisa o iniciar. É a autoridade de disparo, não uma segunda implementação do
 estágios. O job `evaluate` **só avalia**: lê (GET) e grava um registro de decisão. O job `dispatch` (`cycle_runner.py
 dispatch-scheduled`) despacha o ciclo `ELIGIBLE` quando o evento é `schedule` e `CYCLE_DEV_SCHEDULE_ENABLED` é `true`,
 ou no despacho manual com `execute_selected`; o primeiro despacho agendado real está descrito na seção 3.1. Esta seção
-descreve em detalhe o job `evaluate`; os passos do job `dispatch` não foram relidos linha a linha neste guia. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
-dia, seção "O gatilho agendado" abaixo), sempre só em `evaluate`. O cron não substitui a detecção de mudança: o cron só chama
+descreve em detalhe o job `evaluate`; os passos do job `dispatch` não foram relidos linha a linha neste guia. Desde o corte 3c-2 o workflow também roda no gatilho `schedule` (dois horários por
+dia, seção "O gatilho agendado" abaixo). No `schedule`, o job `evaluate` roda sempre em `evaluate`; o job `dispatch` só roda quando a
+variável `CYCLE_DEV_SCHEDULE_ENABLED` do repositório é `true` (o `if` do job e a guarda `Check dispatch authority` repetem a condição). O cron não substitui a detecção de mudança: o cron só chama
 esta avaliação.
 
 **Gatilho.** `workflow_dispatch` e `schedule`, os dois só em `develop` (ver "O gatilho agendado"). Os inputs abaixo são do despacho manual; o evento `schedule` não tem inputs.
@@ -867,7 +868,7 @@ inferior (360) recusa isso. `UNIT_OPEN_HOLD` continua `HOLD` vermelho: alguém t
 
 **O veredito do run, cinco valores (cortes 3c-1b e 3c-1c).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
 dia em que algo real acontece; por isso o registro e a saída do processo separam as coisas. `ELIGIBLE`: há unidade
-`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `DEFERRED`: nenhuma unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 (job `dispatch`, implementado) age. `DEFERRED`: nenhuma unidade
 `ELIGIBLE`, nada indeterminado e ao menos uma unidade adiada por um run vivo (`deferred`); run verde, e não é `NO_CHANGE` nem
 `ELIGIBLE`. `STRUCTURAL_ONLY`: nenhuma unidade `ELIGIBLE` ou adiada e todo `HOLD` é um **bloqueio estrutural conhecido**: um par
 (unidade, código) da tabela (acima; os códigos são da lista fechada `STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`,
@@ -931,9 +932,14 @@ hasheia, o catálogo no commit da base (os membros de uma unidade são a unidade
 suporte e de ciclo de vida, e um push entre as leituras e a decisão. O leitor real foi exercitado só por leitura contra o serviço
 real; a prova no GitHub Actions é o passo seguinte.
 
-**Para o 3c-3.** O 3c-2 ligou o gatilho `schedule` mantendo `evaluate`. 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
-`cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
-despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
+**O 3c-3, implementado (job `dispatch`).** O 3c-2 ligou o gatilho `schedule` mantendo só `evaluate`. O 3c-3, o caminho mutável, está
+implementado no job `dispatch`, separado do `evaluate` e com `actions: write`: ele relê a decisão gravada pelo `evaluate` (artifact
+com id e sha256 conferidos), grava a intenção, despacha `cycle-dev.yml` para a unidade `ELIGIBLE` e grava o recibo; a chave de
+deduplicação fica no título do ciclo filho e no registro, para que a segunda avaliação a ache (`KEY_ALREADY_STARTED`). **Implementado
+não é o mesmo que ativado:** no `schedule`, o `dispatch` só roda com `CYCLE_DEV_SCHEDULE_ENABLED` igual a `true`; no despacho manual,
+só com `execute_selected`. Fato lido por GET: a variável existe no repositório e o run agendado 47116615496 gerou o ciclo filho
+47116874152 (`go1-26`), que terminou em `HOLD`; o evento agendado seguinte, 47214362618, falhou sem despachar ciclo. A recorrência
+completa do relógio, de ponta a ponta, **não está comprovada**. O ajuste do
 `DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
 
 **O `DESTINATION_UNKNOWN` depois do `promote` (corte 3c-1b, runner).** Fato lido no código e nos dados reais da prova
@@ -995,9 +1001,10 @@ veredito. **Prova de execução sem humano:** o registro diz `schedule`; a evid�
 
 **Limites autorizados (D58) e o que não está autorizado.** Autorizado: avaliação agendada e automática, consultas só de leitura,
 registro de decisões por unidade, detecção de atrasos e de ausência de execução, até 12 avaliações por dia (são 2), 12 unidades (D60 §4, eram 9 na D58),
-400 requisições por avaliação e janela de 24 horas. **Não autorizado e inexistente neste workflow:** disparar ciclos AWS
-mutáveis, integrar PRs, promover releases, alterar IAM, permissões ou infraestrutura. O workflow não ganhou `actions: write`,
-`id-token`, role nem secret, e não despacha nada; um teste de contrato confere cada um. O custo estimado não é bloqueio.
+400 requisições por avaliação e janela de 24 horas. **Não autorizado neste workflow:** integrar PRs, promover releases,
+alterar IAM, permissões ou infraestrutura. O job `evaluate` não tem `actions: write`; o `actions: write` está só no job `dispatch`,
+que despacha `cycle-dev.yml` (cujos estágios mutáveis rodam nele, não neste workflow) e, no `schedule`, `mechanical-update-open.yml`. O workflow não tem
+`id-token`, role nem secret de AWS; um teste de contrato confere as permissões de cada job. O custo estimado não é bloqueio.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
 
