@@ -583,11 +583,12 @@ class ReadApiTests(unittest.TestCase):
 
     def test_the_pull_request_is_mapped_from_the_api_fields_that_decide(self):
         data = {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base': {'ref': 'develop', 'sha': BASE, 'repo': {'id': 7}},
-                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2}
+                'head': {'sha': HEAD, 'ref': 'mechanical/u-1.0.0', 'repo': {'id': 9}}, 'user': {'id': 4242}, 'changed_files': 7, 'commits': 2,
+                'body': 'the body'}
         api, runner = self.api(data)
         self.assertEqual(api.pull_details(301), {'number': 301, 'state': 'open', 'draft': False, 'merged': False, 'base_ref': 'develop',
                                                  'head_sha': HEAD, 'base_sha': BASE, 'head_repo_id': 9, 'base_repo_id': 7, 'head_ref': 'mechanical/u-1.0.0',
-                                                 'author_id': 4242, 'changed_files': 7, 'commits': 2})
+                                                 'author_id': 4242, 'changed_files': 7, 'commits': 2, 'body': 'the body'})
         self.assertEqual(runner.calls[0][0][5:7], ['GET', 'repos/owner/repo/pulls/301'])
         data['draft'], data['head'], data['user'] = True, {'sha': HEAD, 'ref': 'x', 'repo': None}, None
         api, _ = self.api(data)

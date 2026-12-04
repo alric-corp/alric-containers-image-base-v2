@@ -37,7 +37,7 @@ from mechanical_update_eligibility import (VERSION, Hold, apko_paths, load_polic
 from mechanical_update_merge import SHA1, SHA256, TIMEOUT, GitHubApi
 
 PACKAGE_KEYS = {'unit', 'version', 'base_sha', 'files'}
-COVERAGE_KEYS = PACKAGE_KEYS | {'class'}  # a package of the class coverage_evidence names it; the recipe update never does
+COVERAGE_KEYS = PACKAGE_KEYS | {'class', 'capture'}  # a package of the class coverage_evidence names it; the recipe update never does
 FILE_KEYS = {'path', 'sha256', 'content_b64'}
 MAX_BYTES = 256 * 1024
 EXIT = {'OPENED': 0, 'EXISTING': 0, 'NOOP': 0, 'HOLD': 2, 'OPEN_INCOMPLETE': 3}
@@ -65,9 +65,9 @@ def message_of(unit, version, change_class=None):
             'contract of the generator, built by the protected code; the verify job judges this pull request like any other.\n')
 
 
-def body_of(unit, version, base, change_class=None):
+def body_of(unit, version, base, change_class=None, capture=None):
     if change_class == cov.CLASS:
-        return (f'Coverage evidence of `{unit}` `{version}`, on the base `{base}`.\n\nOpened by the mechanical opener from the proposal of the protected capture. '
+        return (f'Coverage evidence of `{unit}` `{version}`, on the base `{base}`.\n\n{cov.binding_line(capture)}\n\nOpened by the mechanical opener from the proposal of the protected capture. '
                 'Nothing in it is trusted: the verify job authenticates the capture and recomputes every file, and the executor merges only an ELIGIBLE decision.\n\n'
                 'Refs #218.\n')
     return (f'Mechanical update of `{unit}` to `{version}`, on the base `{base}`.\n\nOpened by the mechanical opener (#218, D19-R1). '
@@ -234,6 +234,8 @@ def validate_coverage_package(package, policy):
           and isinstance(package['files'], list) and package['files'])
     if not ok:
         raise Hold('PACKAGE_INVALID', 'o pacote da classe não tem o formato exato')
+    if cov.check_identity(package['capture'])['trusted_sha'] != package['base_sha']:
+        raise Hold('PACKAGE_INVALID', 'a captura do pacote é de outro commit protegido que a base')
     unit, version = package['unit'], package['version']
     major = policy['contract']['units'].get(unit)
     if major is None:
@@ -372,7 +374,7 @@ def execute_open(package, policy_raw, api, *, expected_package_sha256, run_conte
             # the first visible write of a resumed run is this POST: the base must still be the develop's, ref or no ref
             if api.develop_sha() != base:
                 raise Hold('BASE_CHANGED', 'a develop avançou antes do PR; a ref existente é preservada e nenhum PR é criado')
-            pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version, change_class), body_of(unit, version, base, change_class)), 'OPENED'
+            pull, result = api.create_pull(branch, policy['base_ref'], title_of(unit, version, change_class), body_of(unit, version, base, change_class, package.get('capture'))), 'OPENED'
             if pull['head_ref'] != branch or pull['head_sha'] != commit or pull['base_ref'] != policy['base_ref'] or pull['draft'] is not False:
                 raise Hold('OPEN_READBACK_DIFFERS', 'o PR aberto não tem o head, o ramo e o estado decididos')
         out['pr'] = pull['number']

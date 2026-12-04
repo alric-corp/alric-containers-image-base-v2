@@ -60,7 +60,7 @@ class ReadApi(GitHubApi):
                 'head_repo_id': (data['head'].get('repo') or {}).get('id'), 'base_repo_id': data['base']['repo']['id'],
                 'head_ref': data['head']['ref'],
                 'author_id': (data.get('user') or {}).get('id'), 'changed_files': data['changed_files'],
-                'commits': data['commits']}
+                'commits': data['commits'], 'body': data.get('body') or ''}
 
     def workflow_run(self, run_id, attempt):
         """The run of the producer of the capture, in the attempt the caller named (read only)."""
@@ -211,12 +211,16 @@ def run_recalculation(**kwargs):
 def capture_loader_for(api, repository, token, run_id, attempt, digest, runner=subprocess.run):
     """The loader of the single capture the dispatch named: authenticated against the run, the attempt, the protected commit and the digest, unpacked and
     linked (``mechanical_update_capture.load``). Any input that is absent or malformed is a Hold when it is called, never a guess."""
-    def load(*, unit, version, trusted_sha, work_dir):
+    def load(*, unit, version, trusted_sha, work_dir, bound=None):
+        """``(root, identity)``: ``bound`` is the identity the PR names; it must be the capture the dispatch named, checked before anything is downloaded."""
         if not all(isinstance(v, str) and v.isascii() and v.isdigit() for v in (run_id, attempt)) or not isinstance(digest, str) or not digest:
             raise Hold('CAPTURE_INPUT_MISSING', 'a classe pede o run, a tentativa e o digest da captura única no despacho')
+        named = cov.capture_identity(int(run_id), int(attempt), digest, trusted_sha) if cap.DIGEST.fullmatch(digest) else None
+        if named is None or bound != named:
+            raise Hold('CAPTURE_NOT_THE_PRS', 'a captura nomeada no despacho não é a que o PR declara (run, tentativa, digest e commit protegido)')
         root, _ = cap.load(api, repository=repository, token=token, run_id=int(run_id), attempt=int(attempt), digest=digest, unit=unit, version=version,
                            trusted_sha=trusted_sha, work_dir=work_dir, runner=runner)
-        return root
+        return root, named
     return load
 
 
@@ -254,11 +258,16 @@ def collect_coverage(api, number, policy, trusted_dir, candidate_dir, unit, vers
             raise Hold('CANDIDATE_TREE_DIFFERS', f'{path}: o arquivo da pasta candidate não é o do head')
         held[path] = data
     old = approved_version(trusted_dir, unit)
-    capture_dir = capture_loader(unit=unit, version=version, trusted_sha=start['base_sha'], work_dir=Path(work_dir))
+    bound = cov.parse_binding(start.get('body'))  # the PR names its capture; a PR that does not is never recalculated
+    if bound['trusted_sha'] != start['base_sha']:
+        raise Hold('CAPTURE_NOT_THE_PRS', 'o commit protegido da captura do PR não é a base do PR')
+    capture_dir, identity = capture_loader(unit=unit, version=version, trusted_sha=start['base_sha'], work_dir=Path(work_dir), bound=bound)
+    if identity != bound:
+        raise Hold('CAPTURE_NOT_THE_PRS', 'a captura autenticada não é a que o PR declara')
     recomputed, chain = recalculation(unit=unit, version=version, trusted_dir=Path(trusted_dir), repo_dir=Path(candidate_dir), work_dir=Path(work_dir),
                                       base_sha=start['base_sha'], capture_dir=capture_dir)
     detail = cov.coverage_facts(unit=unit, version=version, old_version=old, changed=files, pr_files=held, recomputed=recomputed, facts=chain,
-                                approved_closures_dir=Path(trusted_dir) / 'pipeline' / 'release' / unit / 'coverage' / 'd41-closure')
+                                approved_closures_dir=Path(trusted_dir) / 'pipeline' / 'release' / unit / 'coverage' / 'd41-closure', capture=identity)
     commit_details = api.pr_commits(number, start['commits'])
     end = api.pull_details(number)
     if (end['head_sha'], end['base_sha']) != (start['head_sha'], start['base_sha']) or api.develop_sha() != develop:

@@ -35,15 +35,22 @@ def proposal():
     return raw
 
 
+IDENT = cov.capture_identity(777, 2, 'sha256:' + 'a' * 64, BASE)
+
+
 def make_package(raw=None, **over):
     raw = proposal() if raw is None else raw
-    package = {'class': cov.CLASS, 'unit': UNIT, 'version': VERSION, 'base_sha': BASE,
+    package = {'class': cov.CLASS, 'unit': UNIT, 'version': VERSION, 'base_sha': BASE, 'capture': IDENT,
                'files': [{'path': p, 'sha256': hashlib.sha256(d).hexdigest(), 'content_b64': base64.b64encode(d).decode()} for p, d in sorted(raw.items())]}
     package.update(over)
     return package
 
 
 class CoverageApi(FakeApi):
+    def create_pull(self, branch, base_ref, title, body):
+        self.bodies = getattr(self, 'bodies', []) + [body]
+        return super().create_pull(branch, base_ref, title, body)
+
     def __init__(self, versions=('v22.23.5', 'v22.9.9'), cut=OLD_CUT):
         super().__init__(unit=UNIT)
         self.versions, self.cut = list(versions), list(cut)
@@ -140,6 +147,22 @@ class CoverageOpenTests(unittest.TestCase):
         out = opener.execute_open(tampered, POLICY, CoverageApi(), expected_package_sha256='0' * 64, run_context=CTX)
         self.assertEqual(out['reasons'][0]['code'], 'PACKAGE_TAMPERED')
 
+    def test_the_pr_is_opened_naming_the_capture_and_a_package_without_a_valid_one_is_refused(self):
+        # P2-2: the identity travels in the package (part of its digest) to the one line of the PR body that the verify job compares
+        api = CoverageApi()
+        self.assertEqual(self.run_open(api)['result'], 'OPENED')
+        self.assertEqual(cov.parse_binding(api.bodies[0]), IDENT)
+        other = cov.capture_identity(778, 1, 'sha256:' + 'c' * 64, BASE)
+        self.assertNotEqual(package_mod.package_sha256(make_package()), package_mod.package_sha256(make_package(capture=other)))  # two captures, two packages
+        for label, package in (('no capture', {k: v for k, v in make_package().items() if k != 'capture'}), ('an empty identity', make_package(capture={})),
+                               ('a capture of another protected commit', make_package(capture=cov.capture_identity(777, 2, 'sha256:' + 'a' * 64, 'd' * 40))),
+                               ('a digest that is not a sha256', make_package(capture={**IDENT, 'digest': 'a' * 64}))):
+            with self.subTest(case=label):
+                api = CoverageApi()
+                out = self.run_open(api, package)
+                self.assertEqual(out['result'], 'HOLD', out)
+                self.assertEqual(api.writes(), [])
+
     def test_a_release_the_base_has_is_a_noop_an_older_one_is_a_hold_and_a_base_without_release_is_a_hold(self):
         api = CoverageApi(versions=(f'v{VERSION}', 'v22.23.5'))
         out = self.run_open(api)
@@ -174,30 +197,30 @@ class CoveragePackageTests(unittest.TestCase):
         return root
 
     def test_the_package_is_the_proposal_of_the_capture_copied_as_published(self):
-        package = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY)
+        package = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY, IDENT)
         self.assertEqual(package, make_package())
         self.assertEqual({e['path']: base64.b64decode(e['content_b64']) for e in package['files']}, proposal())
 
     def test_a_proposal_that_is_not_of_the_class_or_not_plain_is_refused(self):
         with self.assertRaises(Hold) as caught:
-            package_mod.build_coverage_package(self.capture({**proposal(), '.github/workflows/x.yml': b'x\n'}), UNIT, VERSION, BASE, POLICY)
+            package_mod.build_coverage_package(self.capture({**proposal(), '.github/workflows/x.yml': b'x\n'}), UNIT, VERSION, BASE, POLICY, IDENT)
         self.assertEqual(caught.exception.code, 'PACKAGE_OUTSIDE_POLICY')
         root = self.capture()
         (root / 'proposta' / 'link').symlink_to(root)
         with self.assertRaises(Hold) as caught:
-            package_mod.build_coverage_package(root, UNIT, VERSION, BASE, POLICY)
+            package_mod.build_coverage_package(root, UNIT, VERSION, BASE, POLICY, IDENT)
         self.assertEqual(caught.exception.code, 'FILE_NOT_PLAIN')
         empty = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, empty)
         with self.assertRaises(Hold) as caught:
-            package_mod.build_coverage_package(empty, UNIT, VERSION, BASE, POLICY)
+            package_mod.build_coverage_package(empty, UNIT, VERSION, BASE, POLICY, IDENT)
         self.assertEqual(caught.exception.code, 'CAPTURE_NOT_UNPACKED')
         with self.assertRaises(Hold):
-            package_mod.build_coverage_package(self.capture(), UNIT, VERSION, 'main', POLICY)
+            package_mod.build_coverage_package(self.capture(), UNIT, VERSION, 'main', POLICY, IDENT)
 
     def test_the_package_json_is_stable_so_its_digest_names_the_same_bytes(self):
-        one = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY)
-        two = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY)
+        one = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY, IDENT)
+        two = package_mod.build_coverage_package(self.capture(), UNIT, VERSION, BASE, POLICY, IDENT)
         self.assertEqual(package_mod.package_sha256(one), package_mod.package_sha256(two))
         json.dumps(one)
 

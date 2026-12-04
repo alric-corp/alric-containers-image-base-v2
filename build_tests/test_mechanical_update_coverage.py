@@ -21,6 +21,8 @@ from unittest import mock  # noqa: E402
 UNIT, VERSION = 'nodejs22', '22.99.1'
 PROOF = 'f' * 64
 BASE = 'b' * 40
+IDENT = cov.capture_identity(777, 2, 'sha256:' + 'a' * 64, BASE)  # the capture the dispatch names and the PR declares
+BODY = f'Coverage evidence.\n\n{cov.binding_line(IDENT)}\n\nRefs #218.\n'
 RELEASE = f'pipeline/release/{UNIT}/'
 FRAMEWORKS = ROOT / 'pipeline' / 'frameworks'
 READY = cov.CANDIDATE_READY
@@ -117,7 +119,7 @@ def make_capture(root, *, proposed=None):
     return root
 
 
-def fake_candidate(trusted, git_dir, base_sha, produced, unit, version, target):
+def fake_candidate(trusted, git_dir, base_sha, produced, unit, version, target, env=None):
     target.mkdir(parents=True)
     return target
 
@@ -431,7 +433,7 @@ class CompareTests(Base):
 
     def compare(self, pr=None, recomputed=None, facts=None, approved=None):
         return cov.compare(unit=UNIT, version=VERSION, pr_files=dict(self.recomputed if pr is None else pr), recomputed=self.recomputed if recomputed is None else recomputed,
-                           facts=self.facts if facts is None else facts, approved_closures_dir=approved or self.approved)
+                           facts=self.facts if facts is None else facts, approved_closures_dir=approved or self.approved, capture=IDENT)
 
     def refused(self, code, **kwargs):
         with self.assertRaises(Hold) as caught:
@@ -519,7 +521,7 @@ class DecisionTests(Base):
 
     def facts(self, **over):
         args = dict(unit=UNIT, version=VERSION, old_version='22.23.5', changed=self.changed, pr_files=self.pr, recomputed=self.recomputed, facts=self.chain,
-                    approved_closures_dir=self.approved)
+                    approved_closures_dir=self.approved, capture=IDENT)
         args.update(over)
         return cov.coverage_facts(**args)
 
@@ -697,11 +699,12 @@ class VerifyCollectorTests(Base):
         self.repo.base = {'README.md': b'readme\n'}
         self.repo.head = {**self.repo.base, **self.recomputed, **self.extra}
         self.repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        self.repo.pr['body'] = BODY
 
-    def loader(self, *, unit, version, trusted_sha, work_dir):
+    def loader(self, *, unit, version, trusted_sha, work_dir, bound=None):
         """The double of the authenticated capture: the folder the producer's layout has, asked with the protected base the PR names."""
-        self.loaded = {'unit': unit, 'version': version, 'trusted_sha': trusted_sha}
-        return make_capture(self.root / f'loaded{self.n}')
+        self.loaded = {'unit': unit, 'version': version, 'trusted_sha': trusted_sha, 'bound': bound}
+        return make_capture(self.root / f'loaded{self.n}'), IDENT
 
     def chain(self, **override):
         calls = []
@@ -743,6 +746,7 @@ class VerifyCollectorTests(Base):
             repo = tv.FakeRepo(UNIT)
             repo.base = {'README.md': b'readme\n'}
             repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+            repo.pr['body'] = BODY
             repo.head = {**self.repo.head}
             for path, data in changes.items():
                 key = {'assessment': assessment}.get(path, path)
@@ -767,6 +771,7 @@ class VerifyCollectorTests(Base):
         repo = tv.FakeRepo(UNIT)
         repo.base = {'README.md': b'readme\n', approved_pins: b'approved pins\n'}
         repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        repo.pr['body'] = BODY
         repo.head = {**self.repo.head, approved_pins: b'tampered pins\n'}
         out, _ = self.verify(repo=repo)
         self.assertEqual((out['decision'], out['reasons'][0]['code']), ('HOLD', 'PATH_NOT_OF_THE_CLASS'), out)
@@ -778,6 +783,7 @@ class VerifyCollectorTests(Base):
         repo = tv.FakeRepo(UNIT)
         repo.base = {'README.md': b'readme\n', carried: CARRIED_RAW}
         repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        repo.pr['body'] = BODY
         repo.head = {**self.repo.head}
         out, _ = self.verify(repo=repo)
         self.assertEqual((out['decision'], out['reasons'] if out['decision'] != 'ELIGIBLE' else []), ('ELIGIBLE', []), out)
@@ -801,7 +807,7 @@ class VerifyCollectorTests(Base):
 
     def test_the_capture_is_authenticated_against_the_protected_base_and_every_refusal_ends_before_the_chain(self):
         out, recalculation = self.verify()
-        self.assertEqual(self.loaded, {'unit': UNIT, 'version': VERSION, 'trusted_sha': self.tv.BASE})  # the commit the PR was decided against
+        self.assertEqual(self.loaded, {'unit': UNIT, 'version': VERSION, 'trusted_sha': self.tv.BASE, 'bound': IDENT})  # the commit the PR was decided against
         self.assertEqual(str(recalculation.calls[0]['capture_dir']), str(self.root / f'loaded{self.n}'))
 
         def refusing(code):
@@ -880,6 +886,43 @@ class VerifyCollectorTests(Base):
                     load(unit=UNIT, version=VERSION, trusted_sha=BASE, work_dir=self.root / 'x')
                 self.assertEqual(caught.exception.code, 'CAPTURE_INPUT_MISSING')
 
+    def test_the_pr_must_name_the_capture_the_dispatch_named_and_nothing_runs_otherwise(self):
+        # P2-2: a PR whose body names another capture (run, attempt, digest or protected commit), or none, is never recalculated, even when the capture the
+        # dispatch named authenticates perfectly
+        other_digest = cov.capture_identity(777, 2, 'sha256:' + 'c' * 64, BASE)
+        for label, body, code in (('no capture named', 'Refs #218.\n', 'CAPTURE_BINDING_MISSING'),
+                                  ('another digest', f'x\n{cov.binding_line(other_digest)}\n', 'CAPTURE_NOT_THE_PRS'),
+                                  ('another attempt', f'x\n{cov.binding_line(cov.capture_identity(777, 3, IDENT["digest"], BASE))}\n', 'CAPTURE_NOT_THE_PRS'),
+                                  ('another run', f'x\n{cov.binding_line(cov.capture_identity(778, 2, IDENT["digest"], BASE))}\n', 'CAPTURE_NOT_THE_PRS'),
+                                  ('another protected commit', f'x\n{cov.binding_line(cov.capture_identity(777, 2, IDENT["digest"], "d" * 40))}\n', 'CAPTURE_NOT_THE_PRS')):
+            with self.subTest(case=label):
+                self.repo.pr['body'] = body
+                recalculation = self.chain()
+                out, _ = self.verify(recalculation=recalculation)
+                self.assertEqual((out['decision'], out['reasons'][0]['code'], recalculation.calls), ('HOLD', code, []))
+        self.repo.pr['body'] = BODY
+
+    def test_the_real_loader_refuses_a_capture_the_pr_does_not_declare_before_any_download(self):
+        import mechanical_update_verify as v
+
+        class Boom:
+            def __getattr__(self, name):
+                raise AssertionError('the API was asked: ' + name)
+        load = v.capture_loader_for(Boom(), 'owner/repo', 'T', '777', '2', 'sha256:' + 'a' * 64)
+        other = cov.capture_identity(777, 2, 'sha256:' + 'c' * 64, BASE)
+        for bound in (other, None):
+            with self.assertRaises(Hold) as caught:
+                load(unit=UNIT, version=VERSION, trusted_sha=BASE, work_dir=self.root / 'x', bound=bound)
+            self.assertEqual(caught.exception.code, 'CAPTURE_NOT_THE_PRS')
+
+    def test_the_decision_facts_name_the_capture_the_files_were_recomputed_from(self):
+        out, recalculation = self.verify()
+        self.assertEqual(out['decision'], 'ELIGIBLE')
+        self.n += 1
+        facts = self.tv.verify.collect(self.tv.FakeReadApi(self.repo), 301, elig.load_policy(self.tv.POLICY), self.trusted, '/candidate', self.tv.stub_generator(self.repo),
+                                       *self.tv.readers(self.repo), recalculation, self.root / 'wf', self.loader)
+        self.assertEqual(facts['coverage']['capture'], IDENT)
+
     def test_a_file_of_the_pr_the_chain_did_not_recompute_is_a_hold(self):
         extra = RELEASE + 'coverage/d46-sources/not-derived.json'
         self.repo.head = {**self.repo.head, extra: b'{}\n'}
@@ -921,6 +964,7 @@ class VerifyCollectorTests(Base):
         repo = tv.FakeRepo('nodejs24')
         repo.base, repo.head = {'README.md': b'r\n'}, {'README.md': b'r\n', 'pipeline/release/nodejs24/coverage/assessment.json': b'{}\n'}
         repo.pr['head_ref'] = cov.head_ref('nodejs24', VERSION)
+        repo.pr['body'] = BODY
         recalculation = self.chain()
         (self.trusted / 'pipeline' / 'release' / 'nodejs24' / 'v24.1.0').mkdir(parents=True)
         out, _ = self.verify(recalculation, repo)
@@ -928,6 +972,7 @@ class VerifyCollectorTests(Base):
         repo = tv.FakeRepo('nodejs22')
         repo.base, repo.head = {'README.md': b'r\n'}, {'README.md': b'r\n', RELEASE + 'coverage/assessment.json': b'{}\n'}
         repo.pr['head_ref'] = cov.head_ref(UNIT, VERSION)
+        repo.pr['body'] = BODY
         for old in ('v22.23.2', 'v22.23.5', 'v22.9.9'):
             (self.trusted / 'pipeline' / 'release' / UNIT / old).rmdir()
         out, _ = self.verify(recalculation, repo)
@@ -943,6 +988,7 @@ class VerifyCollectorTests(Base):
                 return super().blob(sha)
         repo = tv.FakeRepo(UNIT)
         repo.base, repo.pr['head_ref'] = {'README.md': b'r\n'}, cov.head_ref(UNIT, VERSION)
+        repo.pr['body'] = BODY
         repo.head = {**repo.base, '.github/workflows/x.yml': b'x\n', RELEASE + 'verify-release.sh': b'y\n'}
         head_reader, file_reader = tv.readers(repo)
         out = tv.verify.verify(Counting(repo), 301, tv.POLICY, self.trusted, '/candidate', tv.HEAD, tv.stub_generator(repo), head_reader, file_reader,
@@ -979,6 +1025,7 @@ class VerifyCollectorTests(Base):
         recalculation = self.chain()
         repo = self.tv.FakeRepo(UNIT)
         repo.base, repo.pr['head_ref'] = {'README.md': b'r\n'}, cov.head_ref(UNIT, VERSION)
+        repo.pr['body'] = BODY
         repo.head = {**repo.base, **{RELEASE + f'coverage/d46-sources/f{i}': b'x\n' for i in range(cov.MAX_FILES + 1)}}
         out, _ = self.verify(recalculation, repo)
         self.assertEqual(out['reasons'][0]['code'], 'FILES_INVALID')
@@ -1017,6 +1064,118 @@ class ToolArgumentsTests(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 2 if not done.stdout.startswith('RESULT') else -1, (tool, mode, done.stdout[-200:]))
                 checked += 1
             self.assertGreaterEqual(checked, 10)
+
+
+class OfflineEnvironmentAndPathsTests(Base):
+    """The three findings of the review of the consumer (#218/7385657709): the real subprocess with the relative directories of the job, the identity of the capture
+    carried to the PR, the decision and the proof, and no credential in the offline processes."""
+
+    def stub_tree(self, root):
+        scripts = root / 'trusted' / 'pipeline' / 'recipe_generator'
+        scripts.mkdir(parents=True)
+        (scripts / 'release_evidence.py').write_text(
+            "import sys\nmode = sys.argv[1]\nprint('RESULT PASS' if mode == 'montar' else '{\"result\": \"PASS\", \"code\": \"reproduced\"}')\n")
+        (root / 'trusted' / 'pipeline' / 'scripts').mkdir(parents=True)
+        (root / 'trusted' / 'pipeline' / 'scripts' / 'node_gate.py').write_text("print('RESULT FAIL the stub stops the chain here')\n")
+        return root / 'trusted'
+
+    def test_the_relative_directories_of_the_verify_job_start_the_first_tools_for_real(self):
+        # P2-1: ``--trusted-dir trusted --candidate-dir candidate`` with the working directory of the job. The tools run with ``cwd=trusted``: a relative path
+        # was resolved a second time from inside it (trusted/trusted/...). The real interpreter must find the first two tools; the third (``medir``, whose stub
+        # answers RESULT FAIL) is where the chain stops with its own code.
+        import os
+        root = self.root
+        self.stub_tree(root)
+        make_capture(root / 'cap')
+        (root / 'candidate').mkdir()
+        here = os.getcwd()
+        os.chdir(root)
+        self.addCleanup(os.chdir, here)
+        with self.assertRaises(Hold) as caught:
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=Path('trusted'), repo_dir=Path('candidate'), work_dir=Path('work'), base_sha=BASE,
+                            capture_dir=Path('cap'), env={'PATH': os.environ['PATH']}, frameworks_dir=FRAMEWORKS, make_candidate=fake_candidate)
+        self.assertEqual(caught.exception.code, 'MEDIR_NOT_PASSED', caught.exception.detail)  # montar and verificar ran; node_gate.py is not in the stub
+
+    def test_the_absolute_directories_give_the_same_stop(self):
+        import os
+        self.stub_tree(self.root)
+        make_capture(self.root / 'cap')
+        (self.root / 'candidate').mkdir()
+        with self.assertRaises(Hold) as caught:
+            cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.root / 'trusted', repo_dir=self.root / 'candidate', work_dir=self.root / 'work', base_sha=BASE,
+                            capture_dir=self.root / 'cap', env={'PATH': os.environ['PATH']}, frameworks_dir=FRAMEWORKS, make_candidate=fake_candidate)
+        self.assertEqual(caught.exception.code, 'MEDIR_NOT_PASSED', caught.exception.detail)
+
+    def test_git_archive_runs_with_no_credential_whatever_the_process_holds(self):
+        # P2-3: the synthetic marker is in the process; the real ``git archive`` of the protected checkout must not receive it.
+        import os
+        repo = self.root / 'protected'
+        repo.mkdir()
+        git = lambda *args: subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', *args], check=True, capture_output=True)  # noqa: E731
+        git('init', '-q')
+        (repo / 'file.txt').write_text('x')
+        git('add', '.')
+        git('commit', '-q', '-m', 'c')
+        sha1 = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        produced = self.root / 'produced'
+        (produced / f'v{VERSION}').mkdir(parents=True)
+        for name, raw in RELEASE_BYTES.items():
+            (produced / f'v{VERSION}' / name).write_bytes(raw)
+        seen = []
+        real = subprocess.run
+
+        def spy(argv, **kwargs):
+            seen.append((argv, kwargs.get('env')))
+            return real(argv, **kwargs)
+        marker = {'GH_TOKEN': 'SYNTHETIC-MARKER', 'GITHUB_TOKEN': 'SYNTHETIC-MARKER', 'GIT_ASKPASS': 'x', 'ACTIONS_RUNTIME_TOKEN': 'SYNTHETIC-MARKER'}
+        with mock.patch.dict(os.environ, marker), mock.patch.object(cov.subprocess, 'run', spy):
+            tree = cov.candidate_tree(repo, None, sha1, produced, UNIT, VERSION, self.root / 'tree', env={'PATH': os.environ['PATH'], 'HOME': '/h', 'GH_TOKEN': 'SYNTHETIC-MARKER'})
+        self.assertTrue((tree / 'file.txt').is_file())
+        self.assertEqual(len(seen), 1)
+        env = seen[0][1]
+        self.assertEqual(set(env), {'PATH', 'HOME'})
+        self.assertFalse(any('SYNTHETIC-MARKER' in str(value) for value in env.values()))
+
+    def test_the_chain_hands_its_clean_environment_to_the_candidate_builder(self):
+        received = {}
+
+        def candidate(trusted, git_dir, base_sha, produced, unit, version, target, env=None):
+            received['env'] = env
+            return fake_candidate(trusted, git_dir, base_sha, produced, unit, version, target, env)
+        clean = {'PATH': '/usr/bin', 'HOME': '/clean'}
+        cov.recalculate(unit=UNIT, version=VERSION, trusted_dir=self.trusted, repo_dir=self.repo, work_dir=self.root / 'w', base_sha=BASE,
+                        capture_dir=make_capture(self.root / 'cap'), runner=Fake(self.root), env=clean, ready=READY, frameworks_dir=FRAMEWORKS, make_candidate=candidate)
+        self.assertEqual(received['env'], clean)
+
+    def test_the_identity_of_the_capture_has_one_closed_form_and_one_line_in_the_pr_body(self):
+        self.assertEqual(cov.parse_binding(BODY), IDENT)
+        for label, body in (('no line', 'Refs #218'), ('two lines', BODY + cov.binding_line(IDENT) + '\n'), ('another digest length', BODY.replace('a' * 64, 'a' * 63)),
+                            ('upper case commit', BODY.replace('b' * 40, 'B' * 40)), ('zero run', BODY.replace('run `777`', 'run `0`')),
+                            ('not a string', None)):
+            with self.subTest(case=label), self.assertRaises(Hold) as caught:
+                cov.parse_binding(body)
+            self.assertEqual(caught.exception.code, 'CAPTURE_BINDING_MISSING')
+        for bad in ({}, {**IDENT, 'extra': 1}, {**IDENT, 'attempt': True}, {**IDENT, 'digest': 'a' * 64}, {**IDENT, 'trusted_sha': 'b' * 39}):
+            with self.assertRaises(Hold):
+                cov.check_identity(bad)
+
+    def test_the_decision_carries_the_capture_and_refuses_facts_without_it(self):
+        (files, chain), _ = self.recalc()
+        changed = [{'path': p, 'status': 'added'} for p in files]
+        approved = self.root / 'ap'
+        approved.mkdir()
+        (approved / f'{CARRIED}.json').write_bytes(CARRIED_RAW)
+        cf = cov.coverage_facts(unit=UNIT, version=VERSION, old_version='22.23.5', changed=changed, pr_files=dict(files), recomputed=files, facts=chain,
+                                approved_closures_dir=approved, capture=IDENT)
+        self.assertEqual(cf['capture'], IDENT)
+        cov.check(UNIT, cf)
+        for bad in (None, {**IDENT, 'run_id': 0}):
+            with self.assertRaises(Hold):
+                cov.check(UNIT, {**cf, 'capture': bad})
+        without = {k: v for k, v in cf.items() if k != 'capture'}
+        with self.assertRaises(Hold) as caught:
+            cov.check(UNIT, without)
+        self.assertEqual(caught.exception.code, 'FACTS_INVALID')
 
 
 if __name__ == '__main__':

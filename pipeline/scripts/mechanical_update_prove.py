@@ -26,12 +26,14 @@ def prove(api, args, environ, *, fetch_runner=None, tool_runner=None, make_candi
         raise Hold('CAPTURE_INPUT_MISSING', 'o run, a tentativa e o digest da captura são obrigatórios')
     fetch = {} if fetch_runner is None else {'runner': fetch_runner}
     tools = {} if tool_runner is None else {'runner': tool_runner}
+    identity = cov.capture_identity(int(args.capture_run), int(args.capture_attempt), args.capture_digest, args.trusted_sha)
     root, _ = cap.load(api, repository=args.repository, token=environ.get('GH_TOKEN'), run_id=int(args.capture_run), attempt=int(args.capture_attempt),
                        digest=args.capture_digest, unit=args.unit, version=args.version, trusted_sha=args.trusted_sha, work_dir=work / 'capture', **fetch)
     clean = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': (work / 'home').as_posix(), 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
     (work / 'home').mkdir(exist_ok=True)
-    return cov.prove(unit=args.unit, version=args.version, trusted_dir=args.trusted_dir, capture_dir=root, work_dir=work / 'proof', base_sha=args.trusted_sha,
+    out = cov.prove(unit=args.unit, version=args.version, trusted_dir=args.trusted_dir, capture_dir=root, work_dir=work / 'proof', base_sha=args.trusted_sha,
                      env=clean, make_candidate=make_candidate, ready=ready, **tools)
+    return dict(out, capture=identity)  # the proof names the capture it is a proof OF: two captures never give the same proof.json
 
 
 def main(argv=None, *, environ=None, api_factory=ReadApi, **hooks):

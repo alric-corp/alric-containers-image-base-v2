@@ -47,7 +47,7 @@ class ProveTests(unittest.TestCase):
                                '--capture-run', str(RUN), '--capture-attempt', str(ATTEMPT), '--capture-digest', digest or 'sha256:' + sha(data),
                                '--work-dir', str(root / 'w'), '--out', str(out)],
                               environ={'GH_TOKEN': 'T'}, api_factory=lambda repository, token: Api(data), fetch_runner=fetch,
-                              tool_runner=Fake(root, override=override), make_candidate=fake_candidate)
+                              tool_runner=Fake(root, override=override), make_candidate=getattr(self, 'make_candidate', fake_candidate))
         return code, json.loads(out.read_text())
 
     def test_the_capture_that_reproduces_the_producers_bytes_is_reproduced_and_never_an_approval(self):
@@ -56,6 +56,31 @@ class ProveTests(unittest.TestCase):
         self.assertEqual(out['chain'], {key: cov.STEP_PASS[key] for key in cov.STEPS_FACTS})
         self.assertTrue(out['gate_preview_passes'])
         self.assertEqual(out['files'], len(proposal()))
+
+    def test_the_proof_names_the_capture_it_is_a_proof_of_and_two_captures_never_give_the_same_proof(self):
+        code, one = self.go()
+        data = build_zip({**good_files(), **{p: b for p, b in PROPOSAL_FILES.items()}, 'c3/MANIFEST': b'm3', 'c3/other': b'x'})
+        _, other = self.go(data=data)
+        self.assertEqual(one['capture'], {'run_id': RUN, 'attempt': ATTEMPT, 'digest': one['capture']['digest'], 'trusted_sha': TRUSTED})
+        self.assertRegex(one['capture']['digest'], '^sha256:[0-9a-f]{64}$')
+        self.assertEqual(one['proposal_sha256'], other['proposal_sha256'])  # the same proposal ...
+        self.assertNotEqual(one['capture'], other['capture'])  # ... from two captures: the provenance is not erased
+        self.assertNotEqual(json.dumps(one, sort_keys=True), json.dumps(other, sort_keys=True))
+
+    def test_no_credential_reaches_a_tool_or_the_tree_of_the_candidate(self):
+        seen = {}
+
+        def candidate(trusted, git_dir, base_sha, produced, unit, version, target, env=None):
+            seen['env'] = env
+            return fake_candidate(trusted, git_dir, base_sha, produced, unit, version, target, env)
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {'GH_TOKEN': 'SYNTHETIC-MARKER', 'GITHUB_TOKEN': 'SYNTHETIC-MARKER'}):
+            self.make_candidate = candidate
+            code, out = self.go()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('GH_TOKEN', seen['env'])
+        self.assertFalse(any('SYNTHETIC-MARKER' in str(value) for value in seen['env'].values()))
 
     def test_a_reject_preview_is_reported_as_it_is_and_the_bytes_are_still_compared(self):
         reject = lambda argv: subprocess.CompletedProcess(argv, 0, b'RESULT PROPOSED nodejs22=22.99.1 amd64=REJECT arm64=REJECT assessment=aaaaaaaaaaaa approval=none', b'')  # noqa: E731

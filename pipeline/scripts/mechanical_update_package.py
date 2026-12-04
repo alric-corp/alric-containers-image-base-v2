@@ -83,7 +83,7 @@ def build_package(contract_raw, produced_dir, policy_raw, base_sha, *, reader=re
     return package
 
 
-def build_coverage_package(capture_dir, unit, version, base_sha, policy_raw):
+def build_coverage_package(capture_dir, unit, version, base_sha, policy_raw, capture):
     """The closed package of the class coverage_evidence: the ``proposta/`` of the AUTHENTICATED capture (``mechanical_update_capture.load``), copied as published.
 
     Nothing is recomputed here: the verify job recomputes every file offline from that same capture and refuses any difference, so this copy adds no trust. The
@@ -100,7 +100,7 @@ def build_coverage_package(capture_dir, unit, version, base_sha, policy_raw):
             raise Hold('FILE_NOT_PLAIN', path.relative_to(root).as_posix())
         if path.is_file():
             files[path.relative_to(root).as_posix()] = path.read_bytes()
-    package = {'class': cov.CLASS, 'unit': unit, 'version': version, 'base_sha': base_sha,
+    package = {'class': cov.CLASS, 'unit': unit, 'version': version, 'base_sha': base_sha, 'capture': cov.check_identity(capture),
                'files': [{'path': p, 'sha256': sha256(d), 'content_b64': base64.b64encode(d).decode('ascii')} for p, d in sorted(files.items())]}
     validate_coverage_package(package, policy)
     return package

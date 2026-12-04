@@ -81,6 +81,41 @@ def allowed_path(unit, version, path):
     return any(re.fullmatch(pattern, rest) for pattern in patterns)
 
 
+IDENTITY_KEYS = {'run_id', 'attempt', 'digest', 'trusted_sha'}
+BINDING = re.compile(r'Capture: run `([1-9][0-9]{0,18})`, attempt `([1-9][0-9]{0,18})`, protected commit `([0-9a-f]{40})`, ZIP `(sha256:[0-9a-f]{64})`\.')
+
+
+def capture_identity(run_id, attempt, digest, trusted_sha):
+    """The identity of the capture the protected producer published, in its closed form: the run, the attempt, the ZIP digest and the protected commit. It is built
+    from the values ``mechanical_update_capture.authenticate`` checked against the API, never from the PR."""
+    ok = (type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0 and isinstance(digest, str) and re.fullmatch('sha256:[0-9a-f]{64}', digest)
+          and isinstance(trusted_sha, str) and re.fullmatch('[0-9a-f]{40}', trusted_sha))
+    if not ok:
+        raise Hold('CAPTURE_IDENTITY_INVALID', 'run, tentativa, digest ou commit protegido fora do contrato')
+    return {'run_id': run_id, 'attempt': attempt, 'digest': digest, 'trusted_sha': trusted_sha}
+
+
+def check_identity(identity):
+    if not isinstance(identity, dict) or set(identity) != IDENTITY_KEYS:
+        raise Hold('CAPTURE_IDENTITY_INVALID', 'a identidade da captura não tem o formato exato')
+    return capture_identity(identity['run_id'], identity['attempt'], identity['digest'], identity['trusted_sha'])
+
+
+def binding_line(identity):
+    """The ONE line the opener writes in the PR body to name the capture the PR was opened from (the verify job compares it with the capture it authenticates)."""
+    i = check_identity(identity)
+    return f"Capture: run `{i['run_id']}`, attempt `{i['attempt']}`, protected commit `{i['trusted_sha']}`, ZIP `{i['digest']}`."
+
+
+def parse_binding(body):
+    """The identity the PR body names: exactly one ``Capture:`` line of the closed form, or a Hold (a PR that does not name its capture is not recalculated)."""
+    lines = [line.rstrip('\r') for line in (body if isinstance(body, str) else '').split('\n') if line.startswith('Capture:')]
+    match = BINDING.fullmatch(lines[0]) if len(lines) == 1 else None
+    if match is None:
+        raise Hold('CAPTURE_BINDING_MISSING', 'o corpo do PR não nomeia a captura em exatamente uma linha no formato fechado')
+    return capture_identity(int(match.group(1)), int(match.group(2)), match.group(4), match.group(3))
+
+
 def whole_line(data):
     lines = [line for line in (data or b'').decode('utf-8', 'replace').splitlines() if line.strip()]
     if not lines or len(lines[-1]) > VERDICT_CEILING:
@@ -119,7 +154,18 @@ def evidence_run(step, mode, args, *, trusted, work_env, runner, trust):
     return run(step, argv, cwd=trusted, env=work_env, runner=runner)
 
 
-def candidate_tree(trusted, git_dir, base_sha, produced, unit, version, target):
+def minimal_env(env=None):
+    """The environment of a subprocess that reads no secret: the PATH to find the program and a HOME; nothing else, whatever the process holds (never GH_TOKEN)."""
+    env = env or {}
+    return {'PATH': env.get('PATH') or os.environ.get('PATH') or '/usr/bin:/bin', 'HOME': env.get('HOME') or '/nonexistent'}
+
+
+def absolute(path):
+    """An absolute path that is NOT resolved through links (a link is checked by its own rules): a relative one is taken from the directory of the caller, once."""
+    return None if path is None else Path(os.path.abspath(os.fspath(path)))
+
+
+def candidate_tree(trusted, git_dir, base_sha, produced, unit, version, target, env=None):
     """The tree the tools read as DATA: the protected checkout at ``base_sha`` (``git archive``: committed files only) with the assembled ``v<version>/`` of the
     unit. It is the very tree the producer's job used (its own HEAD, the same commit), never the pull request's, so the derivation is the producer's byte for byte."""
     import tarfile
@@ -128,9 +174,9 @@ def candidate_tree(trusted, git_dir, base_sha, produced, unit, version, target):
     target.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as scratch:
         archive = Path(scratch) / 'tree.tar'
-        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env = minimal_env(env)  # no credential reaches git: the read token stays with the authentication and the download of the artifact
         try:
-            done = subprocess.run(['git', '--git-dir', str(git_dir or Path(trusted) / '.git'), 'archive', '--format=tar', '-o', str(archive), base_sha],
+            done = subprocess.run(['git', '--git-dir', str(absolute(git_dir) if git_dir else absolute(trusted) / '.git'), 'archive', '--format=tar', '-o', str(archive), base_sha],
                                   capture_output=True, timeout=600, check=False, env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Hold('CANDIDATE_TREE_NOT_BUILT', type(exc).__name__) from exc
@@ -173,8 +219,10 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, cap
     missing = [tool for tool in NEEDS_CANDIDATE if tool not in ready]
     if missing:  # before any step: the chain cannot end in PASS
         raise Hold('TOOL_NOT_FOR_CANDIDATE', f"{', '.join(missing)} avalia só a release da árvore em que roda, não uma candidata")
-    trusted, work, taken = Path(trusted_dir), Path(work_dir), Path(capture_dir)
-    repo_dir = Path(repo_dir)
+    # every path is made absolute BEFORE the tools run with ``cwd=trusted``: a relative ``trusted`` would be resolved a second time from inside itself
+    trusted, work, taken = absolute(trusted_dir), absolute(work_dir), absolute(capture_dir)
+    repo_dir, git_dir = absolute(repo_dir), absolute(git_dir)
+    frameworks_dir = absolute(frameworks_dir)
     official_route(unit, frameworks_dir if frameworks_dir is not None else trusted / 'pipeline' / 'frameworks')  # the first check, before any step
     for part in ('release', 'd46', 'c1', 'c3', 'proposta'):
         if taken.is_symlink() or (taken / part).is_symlink() or not (taken / part).is_dir():
@@ -217,7 +265,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, cap
     facts['medir'] = 'measured'
 
     # 3. the candidate the tools read, as data (inventario is informational: INHERITABLE is never acceptance, so it is not a step)
-    candidate_dir = make_candidate(trusted, git_dir, base_sha, produced, unit, version, work / 'candidate')
+    candidate_dir = make_candidate(trusted, git_dir, base_sha, produced, unit, version, work / 'candidate', env=env)
     candidate = ['--repo', candidate_dir, '--version', version, '--medicao', measurement / 'medicao.json']
 
     # 4. D46 of the same version, cut and verified from the originals of the capture; a regression is a HOLD
@@ -322,10 +370,11 @@ def prove(*, unit, version, trusted_dir, capture_dir, work_dir, base_sha, git_di
     """The functioning proof of the consumer, without a pull request and without a decision: the chain runs on an authenticated capture with the producer's own
     ``proposta/`` laid over the protected tree as the PR tree. It answers whether the capture reproduces the producer's bytes (and, per step, what passed); a
     preview that does not pass is reported, not hidden, and nothing here is ever an eligibility, an approval or a positive proof of an update."""
-    work = Path(work_dir)
+    work, trusted_dir, capture_dir, git_dir = absolute(work_dir), absolute(trusted_dir), absolute(capture_dir), absolute(git_dir)
+    frameworks_dir = absolute(frameworks_dir)
     work.mkdir(parents=True, exist_ok=True)
     tree = work / 'prtree'
-    published = tree_files(Path(capture_dir) / 'proposta')
+    published = tree_files(capture_dir / 'proposta')
     release = {name: published[f'pipeline/release/{unit}/v{version}/{name}'] for name in RELEASE_FILES if f'pipeline/release/{unit}/v{version}/{name}' in published}
     if set(release) != set(RELEASE_FILES):
         raise Hold('PROPOSAL_NOT_THE_PRODUCERS', 'a proposta não traz os arquivos da release')
@@ -333,7 +382,7 @@ def prove(*, unit, version, trusted_dir, capture_dir, work_dir, base_sha, git_di
     (produced / f'v{version}').mkdir(parents=True)
     for name, raw in release.items():
         (produced / f'v{version}' / name).write_bytes(raw)
-    make_candidate(Path(trusted_dir), git_dir, base_sha, produced, unit, version, tree)
+    make_candidate(trusted_dir, git_dir, base_sha, produced, unit, version, tree, env=env)
     for path, raw in published.items():
         (tree / path).parent.mkdir(parents=True, exist_ok=True)
         (tree / path).write_bytes(raw)
@@ -345,7 +394,7 @@ def prove(*, unit, version, trusted_dir, capture_dir, work_dir, base_sha, git_di
             'gate_preview_passes': facts.get('avaliar') == 'PASS', 'approval': 'none'}
 
 
-def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed, facts, approved_closures_dir):
+def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed, facts, approved_closures_dir, capture):
     """The facts of the class as the decision reads them: JSON only (hashes and sizes, never bytes), built from the bytes the collector read.
 
     ``changed`` lists ``{'path', 'status'}`` of every file the PR touches (the API's list); ``pr_files`` maps the added or modified ones to the bytes
@@ -368,7 +417,7 @@ def coverage_facts(*, unit, version, old_version, changed, pr_files, recomputed,
             'recomputed_sha256': {path: sha256(raw) for path, raw in sorted(recomputed.items())},
             'closure_sha256': new, 'carried_closures': carried, 'approved_closure_sha256': approved,
             'source_proof_sha256': facts.get('source_proof_sha256'), 'closure_source_proof_sha256': named,
-            'chain': {key: facts.get(key) for key in STEPS_FACTS}}
+            'chain': {key: facts.get(key) for key in STEPS_FACTS}, 'capture': check_identity(capture)}
 
 
 # the literal every step of the chain leaves in the facts when it passed (the collector writes nothing else): any other value is no pass
@@ -392,8 +441,9 @@ def check(unit, cf):
     every recomputed file is in the PR with the very hash; each closure is named by the SHA-256 of its bytes, and the carried ones are the approved
     ones of the protected checkout; the composed closure names the recomputed source proof; every step of the chain passed."""
     if not isinstance(cf, dict) or set(cf) != {'unit', 'version', 'old_version', 'changed', 'pr_sha256', 'sizes', 'recomputed_sha256', 'closure_sha256',
-                                               'carried_closures', 'approved_closure_sha256', 'source_proof_sha256', 'closure_source_proof_sha256', 'chain'}:
+                                               'carried_closures', 'approved_closure_sha256', 'source_proof_sha256', 'closure_source_proof_sha256', 'chain', 'capture'}:
         raise Hold('FACTS_INVALID', 'fatos da classe fora do contrato')
+    check_identity(cf['capture'])  # the decision carries the capture the files were recomputed from
     if cf['unit'] != unit or not isinstance(cf['version'], str) or not VERSION.fullmatch(cf['version']) or not isinstance(cf['old_version'], str) \
             or not VERSION.fullmatch(cf['old_version']):
         raise Hold('FACTS_INVALID', 'unidade ou versões')
@@ -455,11 +505,11 @@ def check(unit, cf):
     return sorted(paths)
 
 
-def compare(*, unit, pr_files, recomputed, facts, approved_closures_dir, version='99.0.1', old_version='99.0.0'):
+def compare(*, unit, pr_files, recomputed, facts, approved_closures_dir, capture, version='99.0.1', old_version='99.0.0'):
     """The bytes of the PR against the recomputed ones (the facts of the collector, then the decision's check)."""
     changed = [{'path': path, 'status': 'added'} for path in pr_files]
     return check(unit, coverage_facts(unit=unit, version=version, old_version=old_version, changed=changed, pr_files=pr_files, recomputed=recomputed,
-                                      facts=facts, approved_closures_dir=approved_closures_dir))
+                                      facts=facts, approved_closures_dir=approved_closures_dir, capture=capture))
 
 
 def main(argv=None):
