@@ -1146,8 +1146,8 @@ nunca de um input) e `unit` (uma unidade do catálogo da CLI instalada). O input
 O título do run é `consumer smoke DEV <unidade> <release>`.
 
 **Verificação do consumidor (#55).** Com `mode=verify`, o job `verify` assume a role DEV numa sessão de 900 segundos.
-A política da sessão restringe a leitura ao registro da release e aos repositórios da unidade, com o token do registry.
-O cosign fixado verifica, para cada um dos dois membros, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64.
+A política da sessão limita as ações S3 ao bucket de registros e as leituras de imagem aos dois repositórios da unidade.
+A resolução lê o registro da release e obtém o token do registry. O cosign fixado verifica, para cada um dos dois membros, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64.
 A prova também exercita a recusa por identidade ou sujeito divergente. O artifact
 `factory-v2-dev-consumer-verify-r<run>-a<tentativa>` retém `verify-resolution.json` e `consumer-verify.json` por 90 dias.
 O resultado é `VERIFICADO`, `RECUSADO` ou `INDETERMINADO`. [Jornada do consumidor](../engineering/jornada-consumidor-v2.md)
