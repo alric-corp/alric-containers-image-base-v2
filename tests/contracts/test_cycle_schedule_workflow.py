@@ -14,7 +14,11 @@ It decides, for each unit, whether a cycle is needed, and writes one record. The
 - the closed list of steps, no dispatch input interpolated into a shell, no continue-on-error;
 - the title is simple (no expression function);
 - the token is handed to the one step that evaluates, and the evaluator runs isolated;
-- the record is uploaded always, with the declared name and retention.
+- the record is uploaded always, with the declared name and retention;
+- the self-healing job (#215, reservation 7415305859, approval 7421230200) runs after the cycle dispatch, only with
+  SELF_HEALING_SCHEDULE_ENABLED on the schedule or self_healing_step on the manual dispatch, with contents: read and
+  actions: write and no other permission (no issues: read); its intent is uploaded before the one request, the request
+  runs only after that upload, and the receipt follows it; the script runs isolated and the token is in its two steps only.
 
 What it does not cover: what the run does (build_tests/test_cycle_schedule.py) and the real GitHub.
 Standard library only; no network, no AWS, no git.
@@ -64,23 +68,27 @@ def problems(text):
     if doc.get('on', {}).get('schedule') != [{'cron': cron} for cron in CRONS]:
         out.append('the schedule is the twelve daily slots at even hours')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes', 'execute_selected'} \
-            or any(inputs[name].get('type') != 'string' for name in inputs if name != 'execute_selected') \
+    if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes', 'execute_selected', 'self_healing_step'} \
+            or any(inputs[name].get('type') != 'string' for name in inputs if name not in ('execute_selected', 'self_healing_step')) \
+            or inputs['self_healing_step'].get('type') != 'boolean' or inputs['self_healing_step'].get('default') is not False \
+            or inputs['self_healing_step'].get('required') is not False \
             or inputs['execute_selected'].get('type') != 'boolean' or inputs['execute_selected'].get('default') is not False \
             or inputs.get('sha', {}).get('required') is not True \
             or inputs.get('mode', {}).get('required') is not True or inputs.get('mode', {}).get('default') != 'evaluate' \
             or inputs.get('units', {}).get('required') is not False or inputs.get('units', {}).get('default') != '' \
             or inputs.get('expected_interval_minutes', {}).get('required') is not False \
             or inputs.get('expected_interval_minutes', {}).get('default') != '120':
-        out.append('inputs are sha, mode (evaluate by default), units (optional, empty) and expected_interval_minutes (optional)')
+        out.append('inputs are sha, mode (evaluate by default), units (optional, empty), expected_interval_minutes (optional) '
+                   'and the two booleans execute_selected and self_healing_step (false by default)')
     if doc.get('permissions') != {'contents': 'read'}:
         out.append('top-level contents read only')
     if doc.get('concurrency') != {'group': 'factory-v2-cycle-schedule', 'cancel-in-progress': False}:
         out.append('own concurrency group that never cancels in progress')
     jobs = doc.get('jobs', {})
-    if list(jobs) != ['evaluate', 'dispatch']:
-        return out + ['evaluation and governed dispatch jobs required']
+    if list(jobs) != ['evaluate', 'dispatch', 'self-healing']:
+        return out + ['evaluation, governed dispatch and self-healing jobs required']
     out.extend(dispatch_problems(jobs['dispatch']))
+    out.extend(self_healing_problems(jobs['self-healing']))
     job = jobs['evaluate']
     if job.get('permissions') != {'actions': 'read', 'contents': 'read'}:
         out.append('job permissions are actions read and contents read, nothing else')
@@ -132,6 +140,59 @@ def problems(text):
     for token in FORBIDDEN_TEXT:
         if token in re.sub(r'(?m)^\s*#.*$', '', text.partition('\n  dispatch:\n')[0]):
             out.append(f'text {token!r} is not allowed')
+    return out
+
+
+SELF_HEALING_IF = ("!cancelled() && github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && "
+                   "vars.SELF_HEALING_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && "
+                   "inputs.self_healing_step == true))")
+SELF_HEALING_STEPS = ('Check the self-healing authority', 'Check out the scheduled source', 'Set up Python',
+                      'Prepare the self-healing step', 'Record the self-healing intent', 'Dispatch the self-healing step',
+                      'Record the self-healing receipt')
+SELF_HEALING_ENV = {'SELF_HEALING_SCHEDULE_ENABLED': '${{ vars.SELF_HEALING_SCHEDULE_ENABLED }}',
+                    'SELF_HEALING_STEP': '${{ inputs.self_healing_step }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'}
+STEP_KEY = 'self-healing-intent-${{ steps.prepare.outputs.intent_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}'
+STEP_RECEIPT = 'self-healing-dispatch-${{ steps.prepare.outputs.intent_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}'
+
+
+def self_healing_problems(job):
+    """The self-healing job as a closed contract; the empty list is the contract."""
+    out = []
+    if job.get('needs') != 'dispatch' or job.get('if') != SELF_HEALING_IF:
+        out.append('self-healing follows the cycle dispatch and runs only on its own activation')
+    if job.get('permissions') != {'contents': 'read', 'actions': 'write'} or job.get('runs-on') != 'ubuntu-24.04':
+        out.append('self-healing permissions are contents read and actions write, nothing else')
+    if set(job) != {'name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'env', 'steps'} \
+            or job.get('env') != SELF_HEALING_ENV:
+        out.append('unexpected self-healing job capability')
+    steps = job.get('steps', [])
+    if tuple(step.get('name') for step in steps) != SELF_HEALING_STEPS:
+        return out + ['closed self-healing step order']
+    if steps[1].get('with') != {'ref': '${{ github.sha }}', 'persist-credentials': False}:
+        out.append('self-healing checkout must use the scheduled SHA without persisted credentials')
+    for index, step in enumerate(steps):
+        if 'uses' in step:
+            action, _, rev = step['uses'].partition('@')
+            if action not in ALLOWED_ACTIONS or rev != PINS.get(action):
+                out.append('unapproved action in self-healing')
+        if 'continue-on-error' in step or '${{' in step.get('run', ''):
+            out.append('self-healing cannot suppress failures or interpolate expressions into shell')
+        if 'if' in step and index < 4:
+            out.append('a required self-healing step can be skipped')
+    if steps[4].get('if') != "steps.prepare.outputs.action == 'DETECCAO' || steps.prepare.outputs.action == 'RESUMO'" \
+            or steps[5].get('if') != "steps.intent.outcome == 'success'" \
+            or steps[6].get('if') != "!cancelled() && steps.send.outputs.receipt_written == 'true'":
+        out.append('the request needs its uploaded intent, and the receipt follows the request')
+    if steps[4].get('with', {}).get('name') != STEP_KEY or steps[6].get('with', {}).get('name') != STEP_RECEIPT \
+            or steps[5].get('env', {}).get('INTENT_NAME') != STEP_KEY:
+        out.append('the intent and the receipt are named by their literal prefixes, the key, the run and the attempt')
+    holders = [step.get('name') for step in steps if 'github.token' in json.dumps(step)]
+    if holders != ['Prepare the self-healing step', 'Dispatch the self-healing step'] or 'secrets.' in json.dumps(job) \
+            or 'issues' in json.dumps(job.get('permissions')):
+        out.append('the token is in the prepare and send steps only, and no other credential or permission')
+    for index in (3, 5):
+        if not re.search(r'python3 -I -B pipeline/scripts/self_healing_schedule\.py (prepare|send) ', steps[index].get('run', '')):
+            out.append('the self-healing script runs isolated (-I)')
     return out
 
 
@@ -263,6 +324,65 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 status = subprocess.run(['/bin/bash', '-c', guard], env=env | changes).returncode
                 self.assertEqual(status, 0 if accepted else 2)
+
+    def test_the_self_healing_guard_takes_its_own_activation_and_nothing_else(self):
+        job = load(TEXT)['jobs']['self-healing']
+        repo = 'alric-corp/alric-containers-image-base-v2'
+        env = {'GITHUB_REPOSITORY': repo, 'GITHUB_REF': 'refs/heads/develop',
+               'GITHUB_WORKFLOW_REF': repo + '/.github/workflows/cycle-schedule.yml@refs/heads/develop',
+               'SELF_HEALING_SCHEDULE_ENABLED': 'true', 'GITHUB_EVENT_NAME': 'schedule', 'SELF_HEALING_STEP': '',
+               'SCHEDULE_CRON': CRON}
+        tests = [({}, True), ({'SELF_HEALING_SCHEDULE_ENABLED': 'TRUE'}, False), ({'SELF_HEALING_SCHEDULE_ENABLED': ''}, False),
+                 ({'SCHEDULE_CRON': '17 11 * * *'}, False), ({'GITHUB_REF': 'refs/heads/other'}, False),
+                 ({'GITHUB_WORKFLOW_REF': 'another'}, False), ({'GITHUB_EVENT_NAME': 'push'}, False),
+                 ({'GITHUB_REPOSITORY': 'other/repository'}, False),
+                 ({'GITHUB_EVENT_NAME': 'workflow_dispatch', 'SELF_HEALING_STEP': 'false'}, False),
+                 ({'GITHUB_EVENT_NAME': 'workflow_dispatch', 'SELF_HEALING_STEP': 'true', 'SELF_HEALING_SCHEDULE_ENABLED': ''}, True)]
+        guard = job['steps'][0]['run']
+        for changes, accepted in tests:
+            with self.subTest(changes=changes):
+                status = subprocess.run(['/bin/bash', '-c', guard], env=env | changes).returncode
+                self.assertEqual(status, 0 if accepted else 2)
+
+    def test_the_self_healing_intent_precedes_its_request_and_its_receipt_follows(self):
+        steps = load(TEXT)['jobs']['self-healing']['steps']
+        prepare, intent, send, receipt = steps[3:7]
+        self.assertIn('prepare --intent-out "$RUNNER_TEMP/self-healing-step/intent.json"', prepare['run'])
+        self.assertEqual((intent['id'], intent['with']['path']), ('intent', '${{ runner.temp }}/self-healing-step/intent.json'))
+        self.assertEqual(send['env']['INTENT_ID'], '${{ steps.intent.outputs.artifact-id }}')
+        self.assertEqual(send['env']['INTENT_SHA256'], '${{ steps.intent.outputs.artifact-digest }}')
+        for option in ('--intent-name "$INTENT_NAME"', '--intent-artifact-id "$INTENT_ID"',
+                       '--intent-artifact-sha256 "$INTENT_SHA256"', '--receipt-out "$RUNNER_TEMP/self-healing-step/receipt.json"'):
+            self.assertIn(option, send['run'])
+        self.assertEqual(receipt['with']['path'], '${{ runner.temp }}/self-healing-step/receipt.json')
+        for step in (intent, receipt):
+            self.assertEqual((step['with']['if-no-files-found'], step['with']['retention-days']), ('error', 90))
+        # the names the script reads are the names the workflow writes
+        spec = util.spec_from_file_location('self_healing_schedule', ROOT / 'pipeline/scripts/self_healing_schedule.py')
+        script = util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        rendered = STEP_KEY.replace('${{ steps.prepare.outputs.intent_key }}', '20261205-deteccao') \
+            .replace('${{ github.run_id }}', '9').replace('${{ github.run_attempt }}', '1')
+        self.assertEqual(rendered, script.intent_name('20261205', 'deteccao', 9, 1))
+        self.assertEqual(rendered.replace('self-healing-intent-', 'self-healing-dispatch-', 1),
+                         script.receipt_name('20261205', 'deteccao', 9, 1))
+        self.assertEqual(script.SCHEDULE_CRON, CRON)
+
+    def test_the_contract_refuses_a_self_healing_job_that_is_not_this_one(self):
+        mutants = {
+            'issues read': TEXT.replace('      contents: read\n      actions: write\n    env:\n      SELF_HEALING',
+                                        '      contents: read\n      actions: write\n      issues: read\n    env:\n      SELF_HEALING'),
+            'the request without its intent': TEXT.replace("        if: steps.intent.outcome == 'success'\n", ''),
+            'another variable': TEXT.replace("vars.SELF_HEALING_SCHEDULE_ENABLED == 'true') ||", "vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true') ||"),
+            'before the cycle dispatch': TEXT.replace('    needs: dispatch\n    if: "!cancelled()', '    needs: evaluate\n    if: "!cancelled()'),
+            'not isolated': TEXT.replace('python3 -I -B pipeline/scripts/self_healing_schedule.py prepare',
+                                         'python3 pipeline/scripts/self_healing_schedule.py prepare'),
+            'an unnamed intent': TEXT.replace('name: self-healing-intent-${{', 'name: other-${{'),
+        }
+        for name, text in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(text, TEXT)
+                self.assertNotEqual(problems(text), [])
 
     def test_intent_precedes_post_and_child_receipt_follows_post(self):
         steps = load(TEXT)['jobs']['dispatch']['steps']

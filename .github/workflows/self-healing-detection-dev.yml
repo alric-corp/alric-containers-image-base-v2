@@ -1,5 +1,5 @@
 name: Factory - Detecção diária DEV (manual)
-run-name: detecta DEV at ${{ github.sha }}
+run-name: detecta DEV at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}
 
 on:
   workflow_dispatch:
@@ -9,7 +9,12 @@ on:
         required: true
         type: string
       stable_reads:
-        description: Leituras DEV admitidas no formato unidade=r<run>-a<tentativa>, separadas por espaço
+        description: Leituras DEV admitidas no formato unidade=r<run>-a<tentativa>, separadas por espaço, ou auto (a leitura independente mais nova de cada unidade)
+        required: false
+        default: ''
+        type: string
+      intent:
+        description: Opcional. O token de intenção do elo agendado da 215; só nomeia o run, e nada o lê
         required: false
         default: ''
         type: string

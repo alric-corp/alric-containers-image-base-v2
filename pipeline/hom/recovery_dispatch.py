@@ -1,4 +1,4 @@
-"""Run KI-28 inside the protected HOM workflow with a reviewed execution window."""
+"""Plan or run KI-28 inside the protected HOM workflow."""
 import argparse
 from datetime import datetime
 import hashlib
@@ -25,12 +25,20 @@ from distroless_factory.lifecycle.model import Environment, Operation
 
 from approval_runs import _get
 from retention import R3_PROFILE, RetentionLedger
-from runtime import Endpoint, confirmed_recovery, recover, recovery_admission
-from storage import foundation_preflight
+from runtime import Endpoint, confirmed_recovery, plan_recovery, recover, recovery_admission
+from storage import Journal, canonical, foundation_preflight
 
 HOM = Environment.HOM
 WORKFLOW = '.github/workflows/recover-hom.yml'
 REPO = 'alric-corp/alric-containers-image-base-v2'
+PLAN_READS = {
+    'sts': {'AssumeRoleWithWebIdentity', 'GetCallerIdentity'},
+    's3': {'HeadBucket', 'GetBucketVersioning', 'GetBucketLifecycleConfiguration', 'GetObjectLockConfiguration',
+           'GetBucketPolicy', 'GetBucketEncryption', 'GetObject', 'ListObjectVersions',
+           'HeadObject'},  # the R3 diary, once matured, reads each version's head (#318)
+    'ecr': {'DescribeRepositories', 'GetLifecyclePolicy', 'DescribeImages', 'BatchGetImage',
+            'ListImageReferrers', 'GetDownloadUrlForLayer'},
+}
 
 
 def check_window(window, name, op, source, now, env):
@@ -69,14 +77,14 @@ def writer_terminated(previous, window, operation, env, get=_get):
             and run['head_sha'] == proof['revision'])
 
 
-def read_back(endpoint, operation, source, release, root, foundation):
+def read_back(endpoint, operation, source, release, root, foundation, *, quarantined=frozenset()):
     ledger = RetentionLedger.for_endpoint(endpoint)
     snapshot = ledger.load_for(foundation)
     op_id = operation.op_id
     require(str(op_id) in snapshot.recovered_ops and snapshot.recovering[str(op_id)] == str(source),
             'recovery completion absent from the destination journal')
     recovery_admission(snapshot, endpoint, release, source, root,
-                       verify_marks=foundation.get('retention_profile') in ('D59-v1', R3_PROFILE))
+                       verify_marks=foundation.get('retention_profile') in ('D59-v1', R3_PROFILE), quarantined=quarantined)
     endpoint.gates(release, root, op_id)
     receipts = confirmed_recovery(endpoint, operation, release, snapshot.intents[str(op_id)])
     hashes = {str(receipt.unit): hashlib.sha256(encode_receipt(receipt)).hexdigest() for receipt in receipts}
@@ -93,6 +101,20 @@ def check_release_policy(release, policies):
             'HOM recovery release contains a quarantined digest')
 
 
+def plan_read_back(reader, operation, source, release, root, foundation, policies):
+    cfg = reader.config
+    journal = Journal(reader.s3, reader.transport, bucket=cfg.records.bucket, account=cfg.account)
+    ledger = RetentionLedger.for_endpoint(reader)     # the S3 client too: a matured R3 diary reads each version's head
+    before = journal._lock()
+    require(before[0] is None or before[0]['state'] == 'idle', 'HOM destination lock is held')
+    snapshot = ledger.load_for(foundation)
+    plan = plan_recovery(reader, snapshot, operation, release, source, root, foundation, policies)
+    require(ledger.load_for(foundation).sequence == snapshot.sequence and journal._lock() == before,
+            'HOM recovery ledger or lock changed during planning')
+    return {'result': 'VALID', 'operation': str(operation.op_id), 'plan': plan,
+            'plan_sha256': hashlib.sha256(canonical(plan)).hexdigest()}
+
+
 def dispatch(args, env):
     from distroless_factory._build_info import REVISION
     require(env.get('GITHUB_ACTIONS') == 'true' and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
@@ -105,11 +127,13 @@ def dispatch(args, env):
     require(hashlib.sha256(raw).hexdigest() == (ROOT / 'pipeline/hom/foundation.sha256').read_text().strip(),
             'unratified foundation')
     foundation = json.loads(raw)
-    window = foundation['recovery_execution']
+    planning = args.mode == 'plan-recovery'
+    window = None if planning else foundation['recovery_execution']
+    expected_window = foundation['window'] if planning else window['window']
     config, _ = composition.load_configuration(str(args.config))
     hom, = config.environments
     require(hom.environment is HOM and hom.clock == 'system' and not hom.records.base_prefix
-            and hom.authorized_window == args.window == window['window']
+            and hom.authorized_window == args.window == expected_window
             and (hom.account, hom.role_arn, hom.records.bucket) == tuple(env['FACTORY_V2_HOM_' + key]
                  for key in ('ACCOUNT', 'OPERATOR_ROLE_ARN', 'RECORDS_BUCKET')), 'HOM binding differs')
     policies = FilePolicies(PolicyDirectory(ROOT / 'policies'))
@@ -127,34 +151,60 @@ def dispatch(args, env):
     require(release.ref == ref, 'original release identity differs')
     check_release_policy(release, policies)
     op = Operation(OperationId.parse(args.operation), HOM, ref, release.units, args.reason)
+    if planning:
+        require(env.get('GITHUB_RUN_ATTEMPT') == '1' and str(op.op_id.run.run) == env['GITHUB_RUN_ID']
+                and op.op_id.run.attempt == 1, 'recovery plan requires the current first attempt')
+        with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as folder:
+            return plan_read_back(reader, op, source, release, Path(folder), foundation, policies)
+
     def authorized(operation, target):
         return target == release and check_window(window, args.window, operation, source, clock.now(), env)
+
     require(authorized(op, release), 'recovery execution is not authorized')
+    first_run = str(op.op_id.run.run) == env['GITHUB_RUN_ID']
+    plan_sha = window.get('plan_sha256', '')
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as folder:
         root = Path(folder)
         if args.mode == 'recover':
+            def compare_plan(snapshot, layout):
+                require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
+                plan = plan_recovery(reader, snapshot, op, release, source, layout, foundation, policies)
+                require(hashlib.sha256(canonical(plan)).hexdigest() == plan_sha, 'reviewed HOM recovery plan changed')
+                return plan
+
+            if first_run:
+                require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
             writer = Endpoint(hom, reader.artifacts, recovery_authorized=lambda: authorized(op, release))
             recover(writer=writer, reader=reader, operation=op, original_op=source,
                     release=release, clock=clock, foundation=foundation, root=root, authorize=authorized,
                     execution=f'r{env["GITHUB_RUN_ID"]}-a{env["GITHUB_RUN_ATTEMPT"]}',
-                    terminated=lambda previous: writer_terminated(previous, window, op.op_id, env))
+                    terminated=lambda previous: writer_terminated(previous, window, op.op_id, env),
+                    check_plan=compare_plan, quarantined=policies.quarantined())
             return {'result': 'RECORDED', 'operation': str(op.op_id)}
-        return read_back(reader, op, source, release, root, foundation)
+        report = read_back(reader, op, source, release, root, foundation, quarantined=policies.quarantined())
+        if first_run:
+            require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
+            report['authorized_plan_sha256'] = plan_sha
+        return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('recover', 'read-recovery'))
+    parser.add_argument('mode', choices=('plan-recovery', 'recover', 'read-recovery'))
     for name in ('operation', 'source-op', 'reason', 'release', 'window'):
         parser.add_argument('--' + name, required=True)
     for name in ('config', 'foundation'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
+    planning = args.mode == 'plan-recovery'
     try:
+        if planning:
+            from health_collect_guard import install
+            install(PLAN_READS)
         report = dispatch(args, os.environ)
     except Exception as exc:
         detail = str(exc) if isinstance(exc, PromotionHold) else type(exc).__name__
-        print(json.dumps({'result': 'HOLD', 'reason': detail}))
+        print(json.dumps({'result': 'REFUSED' if planning else 'HOLD', 'reason': detail}))
         return 2
     print(json.dumps(report, sort_keys=True))
     return 0

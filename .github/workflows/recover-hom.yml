@@ -3,6 +3,10 @@ name: Factory - recovery HOM controlado
 on:
   workflow_dispatch:
     inputs:
+      plan_only:
+        description: Consulta o plano sem executar o recovery
+        type: boolean
+        default: false
       release:
         required: true
         type: string
@@ -62,14 +66,25 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.15'
+      - id: plan
+        if: ${{ inputs.plan_only }}
+        run: python3 -I pipeline/hom/hosted.py plan-recovery
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.plan.outcome != 'skipped' && inputs.plan_only }}
+        with:
+          name: factory-v2-hom-recovery-plan-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-v2/hom-reports/recovery-plan.json
+          if-no-files-found: error
+          retention-days: 90
       - id: recover
+        if: ${{ !inputs.plan_only }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I pipeline/hom/hosted.py recover
 
   read-back:
     needs: recover
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected && !inputs.plan_only }}
     permissions:
       contents: read
       actions: read
