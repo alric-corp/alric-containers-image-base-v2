@@ -57,8 +57,9 @@ infraestrutura declarada e os testes concordarem sobre os mesmos nomes.
 4. **Política de promoção.** Em `policies/promotion/DEV.json`, acrescentar
    `{"unit": "python3-16", "members": ["python3-16", "python3-16-dev"]}` na mesma ordem.
    Sem isto a unidade fica fora do escopo da política (`BlockReason.OUTSIDE_POLICY_SCOPE`,
-   `lifecycle/rules.py`) e nada a promove. `HOM.json` fica como está
-   (política desabilitada, sem unidades).
+   `lifecycle/rules.py`) e nada a promove. `HOM.json` fica como está: a política está
+   habilitada (`enabled: true`) só para `nodejs24` e `nodejs24-dev`. Uma unidade nova
+   não entra na HOM por este passo; incluí-la na política HOM é decisão à parte.
 5. **Infraestrutura declarada.** Em `infra/catalog/artifacts.json`, acrescentar os dois
    nomes, na ordem do catálogo, com o mesmo formato (lista JSON, indentação de 2, uma
    quebra de linha final). O Terraform de `infra/dev` lê esse arquivo com `jsondecode` e
