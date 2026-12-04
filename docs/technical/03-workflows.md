@@ -1,8 +1,8 @@
 # 3. Catálogo dos workflows
 
-Onze dos doze workflows de `.github/workflows/` foram lidos arquivo por arquivo no commit de base
-deste guia. O décimo segundo, `independent-read-dev.yml` (F-4, #125), entrou depois no `develop`:
-esta versão o lista na tabela 3.1, sem seção própria. Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+Todos os 29 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
+`dc9bfeea` (29 arquivos, 23 com o nome `Factory - `; desde `322a6de9`, o `coverage-capture.yml` e o `coverage-capture-proof.yml` entraram, e o `cycle-schedule.yml` e o `mechanical-update.yml` mudaram). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.25). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
 
@@ -26,24 +26,43 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
 | `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
-| `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates) |
+| `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates; com `CYCLE_HOM_ENABLED == 'true'`, o job `hom` despacha também `approve-policy-hom.yml` e `promote-hom.yml`, hoje desligado: seção 3.12) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (a cada duas horas, no minuto 17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | avaliação por leitura e despacho DEV em job separado, conforme a ativação |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
 | `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
+| `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke` ou `verify`) | leituras sob guarda, com smoke D8 ou verificação do consumidor (seção 3.17) |
+| `cycle-observe-dev.yml` | `Observe DEV cycle (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
+| `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
+| `self-healing-detection-dev.yml` | `Factory - Detecção diária DEV (manual)` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `actions: read`; ver 3.20) |
+| `hom-d57-readback.yml` | `Factory - Read-back D57 da HOM` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `issues: read`; ver 3.21) |
+| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | S3 de HOM (aprovação, pelo código de `hosted.py`); ver 3.23 |
+| `promote-hom.yml` | `Factory - promoção HOM controlada` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (cópia, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
+| `recover-hom.yml` | `Factory - recovery HOM controlado` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (recuperação, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
+| `coverage-capture.yml` | `Factory - Captura única da cobertura D41/D46` | `workflow_dispatch` | `coverage-capture` (próprio) | não | não (`contents: read`, sem `id-token`, role nem segredo; publica um artifact; ver 3.24) |
+| `coverage-capture-proof.yml` | `Factory - Prova de funcionamento do consumidor da cobertura D41/D46` | `workflow_dispatch` | `coverage-capture-proof` (próprio) | não | não (`contents: read` e `actions: read`, sem `id-token`, role nem segredo; publica só o `proof.json`; ver 3.25) |
+| `identity-gate.yml` | `Factory - gate de identidade (base protegida)` | `pull_request_target` em `develop` | nenhum | não | não (`checks: write` só para registrar o check; ver 3.22) |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (manual)` foi integrado para seis
-workflows de DEV e de conformidade da tabela (eram sete até a retirada do `approve-dev.yml`, #219)
-e para o CI (`Factory - CI (automático)`), sem renomear arquivos, jobs ou checks obrigatórios. Os nomes da tabela vêm dos YAMLs do `develop` que
-contém a integração. **Quatro workflows mantêm o nome antigo**, porque a frente dona de cada
-um aplicará o novo nome: `build-scan-publish-dev.yml`, `promote-dev.yml`, `sign-dev.yml` e
-`independent-read-dev.yml`. Ao renomear, atualize
-esta tabela e o mapa do README.
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **23 dos 29** workflows (o sufixo
+varia: `(manual)`, `(automático)`, `(avaliacao)` ou nenhum, conforme o gatilho). Os nomes da tabela vêm dos YAMLs da
+`develop` `dc9bfeea`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
+inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`,
+`cycle-observe-dev.yml`, `independent-read-dev.yml`, `promote-dev.yml` e `sign-dev.yml`. O renome é mudança de
+workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
 
 **Só um workflow tem o gatilho `schedule`: o avaliador `cycle-schedule.yml`** (seção 3.13, corte 3c-2; D58). Ele roda
-duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz `schedule` (o teste
-`tests/contracts/test_cycle_schedule_workflow.py` confere todos). A operação automática que **dispara** ciclos continua
-**planejada** e não autorizada (ver capítulo 9, seção 9.5): é o corte 3c-3.
+duas vezes por dia; nenhum outro `on:` traz `schedule` (o teste `tests/contracts/test_cycle_schedule_workflow.py`
+confere todos). O job `evaluate` só lê e registra; o job `dispatch` despacha o ciclo DEV elegível quando o evento é
+`schedule` e a variável `CYCLE_DEV_SCHEDULE_ENABLED` é `true`. A variável foi ligada em 2026-12-03T08:29:20Z (#179,
+comentário 7372355683). O primeiro evento agendado depois disso, run `47116615496`, despachou um único ciclo
+(`47116874152`, `go1-26`), que parou em `HOLD` antes do registro (`DEVELOP_MOVED_CONSUMED`) porque a `develop` avançou
+durante o ciclo (#179, comentário 7380229789). No mesmo `schedule`, o passo `Dispatch mechanical PINs` do job `dispatch`
+despacha `mechanical-update-open.yml` para os pedidos de pino; e os passos `Record the mechanical merge intent` e `Dispatch mechanical merge`
+(`cycle_runner.py dispatch-pin-merge`) despacham `mechanical-update.yml`, só na tentativa 1 do `schedule` e só com
+`MECHANICAL_UPDATE_ENABLED` igual a `true`. Essa segunda variável **não existe** no repositório (GET da lista de variáveis), então o despacho
+do merge mecânico está implementado e **desativado**. Para desligar os despachos, a variável
+`CYCLE_DEV_SCHEDULE_ENABLED` deixa de valer `true`. Um ciclo agendado que chegue à promoção ainda não está comprovado
+(capítulo 9, seção 9.5).
 
 **Propriedades comuns aos workflows de DEV** (conferidas nos YAMLs e nos testes
 `tests/contracts/test_*_workflow.py`):
@@ -76,7 +95,10 @@ duas vezes por dia, **só avalia** e não dispara nada; nenhum outro `on:` traz 
 de cada um são testados offline em `tests/contracts/`. A execução real no DEV está
 demonstrada para a cadeia de build, assinatura, registro, aprovação e promoção (3.2 a 3.6;
 ver capítulo 8). Para os demais a execução hospedada não é citada aqui por falta de
-evidência no repositório.
+evidência no repositório, com uma exceção: o `hom-d57-readback.yml` tem um run hospedado com PASS (seção 3.21).
+A primeira execução completa do ciclo DEV (`cycle-dev.yml`, seção 3.12) e a prova D54 estão demonstradas pelo run
+`47062837709` (`nodejs24`, D54 de 03/12, todos os estágios em success; #179, comentários 7372105461 e 7372109268).
+O primeiro ciclo DEV saudável iniciado por `schedule` é o run `47326670728` (04/12, `go1-26`, `COMPLETE`; seção 3.12).
 
 **Como diagnosticar qualquer falha** (comandos de `gh`; troque `<id>` pelo número do run):
 
@@ -601,6 +623,27 @@ de `cycle-dev.yml` em `develop`, para o SHA e o `source_sha` que o estado do run
 dos runs, unidades, janela, hash da configuração, a cadeia de SHAs, resultado e, se houve, o `HOLD` com os dados dele). Numa
 retomada, cada estágio traz `origin` (`INHERITED` com a prova, `DISPATCHED`, `CARRIED` ou `OBSERVED` quando parou nele).
 
+**O job `hom`: a continuação automática do ciclo na HOM (#367; implementado e desligado).** Depois do job `cycle`
+(`needs: cycle`), o job `hom` ("Continue the cycle in HOM") roda só se todas estas condições valem: ref protegida,
+tentativa 1, `inputs.decision` não vazio (isto é, o ciclo veio de uma decisão do `cycle-schedule.yml`) e
+`vars.CYCLE_HOM_ENABLED == 'true'`. As permissões são `actions: write` e `contents: read`, sem `id-token`; o job tem
+limite de 200 minutos e `continue-on-error: true`, porque o resultado DEV já está selado e a HOM registra o próprio
+desfecho. Ele instala o núcleo fixado no SHA do run e roda `pipeline/scripts/cycle_hom.py` em três passos: `prepare`
+(autentica o resultado DEV e planeja a aprovação HOM), `approve` (despacha `approve-policy-hom.yml` e verifica) e
+`promote` (despacha `promote-hom.yml` e autentica a leitura independente). Entre os passos persiste três artifacts,
+todos com retenção de 90 dias: a intenção de aprovação (`cycle-hom-approval-intent-r<run>-a<tentativa>`), a intenção de
+promoção com o recibo da aprovação (`cycle-hom-promotion-intent-r<run>-a<tentativa>`) e o resultado
+(`cycle-hom-result-r<run>-a<tentativa>`, também após falha). **Estado:** a variável `CYCLE_HOM_ENABLED` não existe entre as
+19 variáveis do repositório (lidas por GET em 04/12). O job fica pulado. Até essa leitura, nenhum run automático da HOM havia sido executado.
+A autonomia da HOM não está comprovada.
+
+**Estado do agendamento (lido por GET em 04/12).** O primeiro ciclo DEV saudável iniciado por `schedule` é o run
+`47326670728` do `cycle-dev.yml` (tentativa 1, `success`, sobre a `develop` `dc9bfeea`, unidade `go1-26`, criado em
+04/12 às 11:36Z): ele foi despachado pelo run `47326424705` do `cycle-schedule.yml` (evento `schedule`, `success`), e o
+`cycle-record.json` do artifact `cycle-dev-record-r47326670728-a1` traz `outcome: COMPLETE` e `hold: null`, com os sete
+estágios (build, sign, register, consumer_smoke, approve, promote e independent_read). O ciclo anterior iniciado por
+`schedule` (`47116874152`, 03/12) terminou em `failure`. Não prova HOM: esse run é de `dc9bfeea`, anterior ao #367 (`b31cfa20`), e a lista de jobs dele tem só `Run the DEV cycle`.
+
 **O que não faz.** Não escolhe unidades (isso é o seletor da #216), não segue a `develop` além de um avanço que não prova, não
 reexecuta um estágio falho (3b: a política não autoriza nenhuma causa hoje), não liga `schedule` (3c), não lê o destino. O adaptador real foi exercitado só contra respostas simuladas até a primeira
 execução real (a primeira deu `HOLD` na correlação do build, corrigida no corte 2).
@@ -612,13 +655,16 @@ de identidade; é item próprio (o repositório é privado e nada disso vai ao r
 
 **Diagnóstico.** `gh run view <id> --log-failed` mostra o `HOLD`; o registro do ciclo diz o estágio, o código e o run.
 
-## 3.13 `cycle-schedule.yml`: o avaliador de agendamento do ciclo, só avaliação (#179, corte 3c-1; #239)
+## 3.13 `cycle-schedule.yml`: o avaliador de agendamento do ciclo e o despacho do ciclo elegível (#179, corte 3c-1; #239)
 
 **Propósito.** Decide, para cada unidade do catálogo (ou a lista pedida), se um ciclo é necessário, **antes** de qualquer
 coisa o iniciar. É a autoridade de disparo, não uma segunda implementação do ciclo: `cycle-dev.yml` continua dono dos sete
-estágios. Neste corte ele **só avalia**: lê (GET) e grava um registro de decisão; o que ele iniciaria (`ELIGIBLE`) fica
-apenas registrado. Não existe caminho mutável. Desde o corte 3c-2 ele também roda no gatilho `schedule` (dois horários por
-dia, seção "O gatilho agendado" abaixo), sempre só em `evaluate`. O cron não substitui a detecção de mudança: o cron só chama
+estágios. O job `evaluate` **só avalia**: lê (GET) e grava um registro de decisão. O job `dispatch` (`cycle_runner.py
+dispatch-scheduled`) despacha o ciclo `ELIGIBLE` quando o evento é `schedule` e `CYCLE_DEV_SCHEDULE_ENABLED` é `true`,
+ou no despacho manual com `execute_selected`; o primeiro despacho agendado real está descrito na seção 3.1. Esta seção
+descreve em detalhe o job `evaluate`; os passos do job `dispatch` não foram relidos linha a linha neste guia. Desde o corte 3c-2 o workflow também roda no gatilho `schedule` (dois horários por
+dia, seção "O gatilho agendado" abaixo). No `schedule`, o job `evaluate` roda sempre em `evaluate`; o job `dispatch` só roda quando a
+variável `CYCLE_DEV_SCHEDULE_ENABLED` do repositório é `true` (o `if` do job e a guarda `Check dispatch authority` repetem a condição). O cron não substitui a detecção de mudança: o cron só chama
 esta avaliação.
 
 **Gatilho.** `workflow_dispatch` e `schedule`, os dois só em `develop` (ver "O gatilho agendado"). Os inputs abaixo são do despacho manual; o evento `schedule` não tem inputs.
@@ -630,12 +676,13 @@ esta avaliação.
 | `units` | não (vazio) | vazio avalia o catálogo todo; ou até 16 unidades separadas por um espaço; texto fora da forma vira `HOLD` `INPUT_INVALID` no registro |
 | `expected_interval_minutes` | não (`120`) | intervalo esperado para o diagnóstico de atraso da avaliação manual (5 a 10080) |
 
-**Permissões e identidade.** Topo: `contents: read`. Job: `actions: read` e `contents: read`. Sem `actions: write`, sem
+**Permissões e identidade.** Topo: `contents: read`. Job `evaluate`: `actions: read` e `contents: read`. Sem `actions: write`, sem
 `id-token`, sem role, sem AWS, sem variável do repositório (não usa `vars` nem `toJSON(vars)`: o `env:` do passo
 carrega só o `GITHUB_TOKEN`). Com `actions: read` o run lê runs, artifacts e conteúdo e **não pode despachar, escrever nem
 cancelar**. O leitor é o `HttpReader` do adaptador (só `get`) e o download de artifact é o do runner do ciclo (só GET);
 o módulo não nomeia nenhum transporte que escreve (o teste confere). A função `cycle_schedule_evaluation` da matriz de
-identidades não precisa de classe alguma da role. Grupo de concorrência próprio, sem cancelar em andamento.
+identidades não precisa de classe alguma da role. O job `dispatch` é outro: tem `actions: write` e `contents: read`, lê
+`vars.CYCLE_DEV_SCHEDULE_ENABLED` e despacha `cycle-dev.yml` e, no `schedule`, `mechanical-update-open.yml`. Grupo de concorrência próprio, sem cancelar em andamento.
 
 **A fonte de "um ciclo é necessário".** O resolvedor do plano (`execution_plan.plan`) pede os fatos `release`, `scan` e
 `block`, que só o observador lê, do S3 e do ECR: sem AWS ele dá `INSUFFICIENT_INFORMATION`. O que se lê **sem AWS** e já é a
@@ -848,7 +895,7 @@ horas continuam adiando um ciclo em andamento até passar esse limite. O mínimo
 
 **O veredito do run, cinco valores (cortes 3c-1b e 3c-1c).** Um run que fica vermelho todo dia por razões que todos conhecem esconde o
 dia em que algo real acontece; por isso o registro e a saída do processo separam as coisas. `ELIGIBLE`: há unidade
-`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 agirá. `DEFERRED`: nenhuma unidade
+`ELIGIBLE` e nada indeterminado; o registro as lista em `eligible` e é nelas que o 3c-3 (job `dispatch`, implementado) age. `DEFERRED`: nenhuma unidade
 `ELIGIBLE`, nada indeterminado e ao menos uma unidade adiada por um run vivo (`deferred`); run verde, e não é `NO_CHANGE` nem
 `ELIGIBLE`. `STRUCTURAL_ONLY`: nenhuma unidade `ELIGIBLE` ou adiada e todo `HOLD` é um **bloqueio estrutural conhecido**: um par
 (unidade, código) da tabela (acima; os códigos são da lista fechada `STRUCTURAL_CODES`: `NO_BASELINE`, `BASELINE_EXPIRED`,
@@ -912,9 +959,14 @@ hasheia, o catálogo no commit da base (os membros de uma unidade são a unidade
 suporte e de ciclo de vida, e um push entre as leituras e a decisão. O leitor real foi exercitado só por leitura contra o serviço
 real; a prova no GitHub Actions é o passo seguinte.
 
-**Para o 3c-3.** O 3c-2 ligou o gatilho `schedule` mantendo `evaluate`. 3c-3, o caminho mutável: só depois da prova do 3c-2, com decisão do Owner: despachar
-`cycle-dev.yml` (precisa de `actions: write` num job separado, com a mesma avaliação como pré-condição lida de novo antes do
-despacho, e a chave de deduplicação no título ou no registro do ciclo para que a segunda avaliação a ache). O ajuste do
+**O 3c-3, implementado (job `dispatch`).** O 3c-2 ligou o gatilho `schedule` mantendo só `evaluate`. O 3c-3, o caminho mutável, está
+implementado no job `dispatch`, separado do `evaluate` e com `actions: write`: ele relê a decisão gravada pelo `evaluate` (artifact
+com id e sha256 conferidos), grava a intenção, despacha `cycle-dev.yml` para a unidade `ELIGIBLE` e grava o recibo; a chave de
+deduplicação fica no título do ciclo filho e no registro, para que a segunda avaliação a ache (`KEY_ALREADY_STARTED`). **Implementado
+não é o mesmo que ativado:** no `schedule`, o `dispatch` só roda com `CYCLE_DEV_SCHEDULE_ENABLED` igual a `true`; no despacho manual,
+só com `execute_selected`. Fato lido por GET: a variável existe no repositório e o run agendado 47116615496 gerou o ciclo filho
+47116874152 (`go1-26`), que terminou em `HOLD`; o evento agendado seguinte, 47214362618, falhou sem despachar ciclo. A recorrência
+completa do relógio, de ponta a ponta, **não está comprovada**. O ajuste do
 `DESTINATION_UNKNOWN` logo depois do `promote` entrou no corte 3c-1b (próximo parágrafo).
 
 **O `DESTINATION_UNKNOWN` depois do `promote` (corte 3c-1b, runner).** Fato lido no código e nos dados reais da prova
@@ -968,8 +1020,48 @@ A chave natural permanece vinculada à unidade, à versão e à janela de 24 h. 
 da decisão governada continuam em vigor. O job de avaliação só lê. O despacho usa `actions: write` em job separado, com as
 guardas de destino, intenção e deduplicação. A coleta de saúde, o detector e o resumo mantêm suas entradas e grupos de
 concorrência.
+O job `dispatch` usa as permissões de leitura de PR e checks e encaminha as operações aos workflows próprios.
+A via mecânica usa `mechanical-update-open.yml` e `mechanical-update.yml` quando os respectivos gates a admitem.
+O custo estimado continua em modo de relato.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
+
+**O elo do self-healing (#215; reserva 7415305859, aprovação 7421230200).** O job `self-healing` roda depois do job
+`dispatch` e dá, em cada slot, no máximo **um** passo da cadeia diária, com a intenção gravada antes do pedido
+(`pipeline/scripts/self_healing_schedule.py`).
+
+- **Ativação.** Só roda com `SELF_HEALING_SCHEDULE_ENABLED=true` no `schedule`, ou com `self_healing_step=true` no despacho
+  manual, que é a prova manual do passo. A variável nasce desligada. Quem a liga é o executor de operações, com GET antes e
+  depois, depois da integração, da D45 e de uma prova manual.
+- **Os dois passos do dia (UTC).**
+  - **Detecção:** uma por dia, a partir do slot das 08:17Z. Despacha `self-healing-detection-dev.yml@develop` com
+    `stable_reads=auto` (a leitura independente mais nova de cada unidade, autenticada pela própria detecção) e o token da
+    intenção no título.
+  - **Resumo:** num slot seguinte, com a **tentativa 1** da detecção do dia (a autenticada) terminada, pelo estado terminal
+    dela, e nunca pelo de uma tentativa corrente posterior. Despacha `resumo-diario.yml@develop` com o `detection_run`, que é o
+    filho que a intenção nomeou e a tentativa 1 autenticou; com `detection_attempt=1`; com o `detection_digest` do artifact
+    `self-healing-detection-r<run>-a1`, vazio se a tentativa não deixou artifact; e com `first_run=false`. O resumo consome essa
+    tentativa e esse artifact (revisão 7423688078). O fim da cadeia é o comentário do resumo na #214.
+  - **Fonte que mudou:** se a tentativa ou o artifact admitidos mudam entre o preparo e o POST, o passo é HOLD
+    (`SELF_HEALING_INTENT_DIVERGED`), com recibo `NAO_ENVIADO` e sem pedido.
+- **Um passo por dia.**
+  - Uma intenção do mesmo dia e passo toma o passo quando tem recibo `ENVIADO`, ou quando pode ter chegado ao serviço
+    (`INCERTO`, ou sem recibo); nesse caso o filho é procurado pelo título.
+  - Só um recibo `NAO_ENVIADO` libera o passo.
+  - Um pedido anterior que não se resolve em exatamente um filho é HOLD (`SELF_HEALING_PRIOR_UNKNOWN`). Nunca há segundo pedido.
+- **Exclusão mútua, só pela API de Actions, sem `issues: read`.** Antes da intenção, e de novo imediatamente antes do POST, o
+  passo fica `DEFERRED` (verde; o próximo slot decide) em três casos:
+  - algum run do repositório está `in_progress`, `queued`, `waiting`, `requested` ou `pending`, fora da CI, do gate de identidade
+    e do próprio agendador. Um ciclo que este run despachou conta;
+  - a `develop` saiu do SHA do run;
+  - uma dessas leituras falhou.
+- **Artifacts (90 dias).**
+  - `self-healing-intent-<dia>-<passo>-r<run>-a<tentativa>/intent.json`: o pedido inteiro.
+  - `self-healing-dispatch-<dia>-<passo>-r<run>-a<tentativa>/receipt.json`: `ENVIADO` com o filho, `NAO_ENVIADO` com o motivo
+    (também num HOLD antes do POST), ou `INCERTO`. O pedido só sai depois do upload da intenção.
+- **Permissões.** `contents: read` e `actions: write`, com o token só nos passos de preparo e de envio, e o script isolado (`-I`).
+- **Monitor do #30.** A detecção ainda não tem relatório do monitor hospedado. A disponibilidade diz isso explicitamente
+  (`monitor` `INDISPONIVEL`, `codigo_monitor` `MONITOR_SEM_PRODUTOR`).
 
 ## 3.14 `resumo-diario.yml`: o resumo diário do self-healing na #214 (#220; D49)
 
@@ -978,14 +1070,20 @@ correção em lugar nenhum e os avisos ao Owner (falha, leitura que falhou, acha
 dias, o texto diz que não há aviso. A regra, o estado durável e as entradas estão em
 `docs/engineering/resumo-diario-self-healing.md`; aqui só o workflow.
 
-**Gatilho.** Só `workflow_dispatch` (D49, P3 a), na `develop`; o agendamento é do #179 e o cron não está ligado (o documento diz o
-que mudar para ligá-lo). O primeiro passo recusa qualquer outro evento.
+**Gatilho.** Só `workflow_dispatch` (D49, P3 a), na `develop`. O agendamento é do #179: o job `self-healing` do
+`cycle-schedule.yml` (seção 3.13) o despacha uma vez por dia, depois da detecção. Este workflow não tem `schedule`. O primeiro
+passo recusa qualquer outro evento.
 
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
 | `sha` | sim | 40 hex minúsculos, igual ao `GITHUB_SHA` do run |
 | `first_run` | não (`false`) | `true` só para o primeiro resumo, quando não existe marcador de resumo anterior na #214; qualquer outro run recusa começar sem estado válido |
 | `detection_run` | não (vazio) | o id de um run do workflow produtor da detecção, no lugar do mais novo com sucesso |
+| `intent` | não (vazio) | o token da intenção do elo do #215; só entra no título do run, e nada o lê |
+| `detection_attempt` | não (vazio) | só com `detection_run`: a tentativa a consumir no lugar da corrente, a que o elo autenticou (a 1). Uma tentativa corrente posterior, manual, não muda o que é lido |
+| `detection_digest` | não (vazio) | só com `detection_attempt`: o digest do artifact dessa tentativa que o elo admitiu. Um artifact ausente ou outro recusa o build (saída 2, nada publicado) |
+
+Com os três inputs do elo vazios, o workflow é o de antes, byte a byte, e o caminho manual lê a tentativa corrente como antes.
 
 **Permissões e identidade.** Topo `contents: read`. Job: `actions: read`, `contents: read` e `issues: write`. Sem `id-token`,
 sem role, sem AWS, sem segredo e sem variável do repositório. O token vai só aos passos `build` (só GET) e `publish` (relê os
@@ -996,19 +1094,19 @@ matriz de identidades não precisa de classe alguma da role. Grupo de concorrên
 O estado da contagem **não** está no artifact: está no marcador do comentário publicado.
 
 **Saídas do script e diagnóstico.** 0 feito (inclui "nada novo"), 2 entrada ou guarda recusados, 3 leitura dos comentários
-falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. Hoje o produtor
-da detecção não existe no repositório: o resumo do dia sai como `DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de
-leitura.
+falhou, 4 nenhum estado válido e não é a primeira execução, 5 existe estado mais novo, 6 a leitura de volta difere. O produtor da
+detecção é o `self-healing-detection-dev.yml` (seção 3.20), manual: sem um run dele, o resumo do dia sai como
+`DETECCAO_INDISPONIVEL`, com a contagem retida e um aviso de leitura.
 
 ## 3.15 `mechanical-update.yml`: atualização mecânica de uma receita da rota A (#218, D19-R1, D19-R2; corte 2)
 
 **Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
-receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o orquestrador (#179) é o chamador
-futuro. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o chamador automático é o job `dispatch` do `cycle-schedule.yml` (seção 3.13), no `schedule`, só com `MECHANICAL_UPDATE_ENABLED`
+igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
 
 **Dois jobs, duas credenciais.**
 
-- `verify` (`contents`, `pull-requests` e `checks` em leitura; nenhum segredo): lê o SHA da `develop` pela API, faz o
+- `verify` (`contents`, `pull-requests`, `checks` e `actions` em leitura, esta última para a captura da classe `coverage_evidence`; nenhum segredo): lê o SHA da `develop` pela API, faz o
   checkout dele em `trusted/` (o código do gerador, a política e o verificador) e a árvore do PR em `candidate/`, só como
   dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
   token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
@@ -1043,12 +1141,11 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 **Head esperado (#218).** O `workflow_dispatch` exige `expected_head_sha`, um SHA completo (40 hex minúsculos), em todo despacho, inclusive o manual. O primeiro passo que lê o PR (`head`) encerra o run com HOLD se o head lido for outro, antes de qualquer checkout ou decisão; o `verify` recusa de novo (`EXPECTED_HEAD_DIVERGED`) em vez de produzir decisão elegível, e o executor mantém o PUT condicional ao `sha`, de modo que um head que mude entre a leitura e a escrita não entra. Campo ausente ou fora do formato é `EXPECTED_HEAD_INVALID`. A decisão e o recibo (`schema_version` 2) registram `expected_head_sha` e `observed_head_sha`; o `head_sha` decidido é sempre o esperado, e é `null` na recusa. A base fica apenas registrada.
 
-**Classe `coverage_evidence` (#218, ato 7/8, em construção).** Um PR da classe traz a evidência de cobertura D41/D46 de uma release nova do binário oficial do Node e só é elegível se cada arquivo for, byte a byte, o que o código protegido recalcula (`pipeline/scripts/mechanical_update_coverage.py`); nada aceita, e a aceitação automática depende da decisão do Owner. A decisão usa fatos próprios e fechados (`pr`, `commit_details`, `checks`, `proposal` com `change_class` `coverage_evidence`, `coverage`), os mesmos controles da atualização de receita (autor, commits, checks, base atual) e a branch `mechanical/<unidade>-coverage-<versão>`. Escopo: só a rota do binário oficial (`nodejs22`; a `nodejs24` usa o Wolfi e não tem sujeito). Caminhos: conjunto fechado sob `pipeline/release/<unidade>/` (`coverage/assessment.json`, `coverage/non-regression.json`, `coverage/d46-sources/`, `coverage/d41-closure/<sha256>.json` com até 8, `v<versão>/{PINS,SHASUMS256.txt,.sig}`), com limites próprios da classe (400 arquivos, 8 MiB por arquivo, 32 MiB no total; valores para ratificação do Owner). A cadeia de recálculo tem nove passos, cada um com a sua condição; o fechamento (c1) e a prova de fonte (c3) avaliam a candidata pelo contrato do #348 (`--repo` com a árvore do PR como dado, `--version` e `--medicao` com a medição do passo 2, os mesmos três nos dois), e a cadeia recusa com `TOOL_NOT_FOR_CANDIDATE`, antes de qualquer passo de rede, se uma das três ferramentas (D46, c1, c3) não puder avaliar uma candidata. O job confere `gpg` e `gpgv` antes da cadeia. No job `verify` de `mechanical-update.yml` a coleta é `collect_coverage` (`mechanical_update_verify.py`): a branch do abridor escolhe a classe; os arquivos do PR vêm dos objetos git do head (só caminhos do conjunto fechado, com os limites acima, e a pasta `candidate` igual a eles); o job **não captura nada**: o despacho nomeia a captura única que o produtor protegido publicou (`coverage-capture.yml`: `capture_run`, `capture_attempt` e `capture_digest`; o job `verify` tem `actions: read` e só isso a mais), e `mechanical_update_capture.py` a autentica (run deste repositório, `workflow_dispatch` da `develop` no commit de confiança da base do PR, concluído com sucesso, o único artifact `coverage-capture-r<run>-a<tentativa>`, com o digest nomeado e o SHA-256 do zip baixado), a extrai com segurança (sem link, sem nome fora do layout `release/`, `d46/`, `c1/`, `c3/`, `bulk/`, `proposta/` e `MANIFEST.json`) e confere o manifesto (unidade, versão, commit, SHA-256 de cada arquivo, o pacote do cvelistV5 uma só vez em `bulk/` e `shared` ligando-o aos três lugares onde as ferramentas o leem, e os três `coleta.json` apontando para o mesmo pacote, a D46 completa). Daí a cadeia roda **sem rede**: monta a release da captura (`montar`), reproduz o `v<versão>` do PR a partir dela (`verificar`), mede os tarballs da captura, recorta e verifica D46, c1 e c3 dos mesmos bytes, sobre a árvore candidata do produtor (o checkout protegido no commit base mais o `v<versão>` montado, nunca a do PR), e o resultado tem de ser, byte a byte, o `proposta/` publicado e os arquivos do PR (um byte diferente é HOLD; não há equivalência semântica). O PR nomeia a captura em uma só linha do corpo (`Capture: run`, tentativa, commit protegido e digest do ZIP; o abridor a escreve a partir da identidade autenticada, que viaja no pacote); o `verify` a cota com o trio do despacho antes de baixar qualquer coisa (`CAPTURE_NOT_THE_PRS`, ou `CAPTURE_BINDING_MISSING` se o PR não nomeia), e a identidade autenticada entra nos fatos da decisão e no `proof.json`. Todos os caminhos são tornados absolutos antes de mudar o diretório de execução das ferramentas, e o `git archive` do checkout protegido roda com ambiente mínimo (`PATH` e `HOME`), sem credencial. A captura e o PR têm de estar no mesmo commit da `develop`; se ela andou, o `verify` recusa e a captura se refaz. A prova de funcionamento hospedada, sem ligar a classe, é o `coverage-capture-proof.yml` (despacho só da `develop` protegida, `contents: read` e `actions: read`, sem segredo nem identidade): autentica a captura nomeada (`capture_run`, `capture_attempt`, `capture_digest`), roda `mechanical_update_prove.py` e publica só o `proof.json` (`REPRODUCED` com a prévia do gate como ela é, ou um HOLD com o código; sempre `approval` `none`), 90 dias (RD-09). O abridor (`mechanical_update_open.py`, pacote de `mechanical_update_package.build_coverage_package`) copia o `proposta/` autenticado sem recalcular, para a branch `mechanical/<unidade>-coverage-<versão>`, e retira os arquivos do recorte antigo da D46; com a classe desligada ele não abre nada. As ferramentas rodam com ambiente limpo (sem token), numa pasta nova (`--work-dir`, fora da pasta da decisão) e o job tem 90 minutos. Os arquivos de `v<versão>` são só os da versão reproduzida (os de outra versão da unidade recusam com `PATH_NOT_OF_THE_CLASS`); um fechamento herdado que o checkout protegido já tem com os mesmos bytes não precisa estar no PR. A classe nasce **desligada** no código (`COVERAGE_CLASS_ENABLED = False` em `mechanical_update_eligibility.py`, `HOLD CLASS_NOT_ENABLED`): só o ato 7 registrado do Owner a liga, e o interruptor `MECHANICAL_UPDATE_ENABLED` não a leva junto. O caminho da atualização de receita não muda.
+**Classe `coverage_evidence` (#218, ato 7/8).** Um PR da classe traz a evidência de cobertura D41/D46 de uma release nova do binário oficial do Node e só é elegível se cada arquivo for, byte a byte, o que o código protegido recalcula (`pipeline/scripts/mechanical_update_coverage.py`); nada aceita, e a aceitação automática depende da decisão do Owner. A decisão usa fatos próprios e fechados (`pr`, `commit_details`, `checks`, `proposal` com `change_class` `coverage_evidence`, `coverage`), os mesmos controles da atualização de receita (autor, commits, checks, base atual) e a branch `mechanical/<unidade>-coverage-<versão>`. Escopo: só a rota do binário oficial (`nodejs22`; a `nodejs24` usa o Wolfi e não tem sujeito). Caminhos: conjunto fechado sob `pipeline/release/<unidade>/` (`coverage/assessment.json`, `coverage/non-regression.json`, `coverage/d46-sources/`, `coverage/d41-closure/<sha256>.json` com até 8, `v<versão>/{PINS,SHASUMS256.txt,.sig}`), com limites próprios da classe (400 arquivos, 8 MiB por arquivo, 32 MiB no total; valores para ratificação do Owner). A cadeia de recálculo tem nove passos, cada um com a sua condição; o fechamento (c1) e a prova de fonte (c3) avaliam a candidata pelo contrato do #348 (`--repo` com a árvore do PR como dado, `--version` e `--medicao` com a medição do passo 2, os mesmos três nos dois), e a cadeia recusa com `TOOL_NOT_FOR_CANDIDATE`, antes de qualquer passo de rede, se uma das três ferramentas (D46, c1, c3) não puder avaliar uma candidata. O job confere `gpg` e `gpgv` antes da cadeia. No job `verify` de `mechanical-update.yml` a coleta é `collect_coverage` (`mechanical_update_verify.py`): a branch do abridor escolhe a classe; os arquivos do PR vêm dos objetos git do head (só caminhos do conjunto fechado, com os limites acima, e a pasta `candidate` igual a eles); o job **não captura nada**: o despacho nomeia a captura única que o produtor protegido publicou (`coverage-capture.yml`: `capture_run`, `capture_attempt` e `capture_digest`; o job `verify` tem `actions: read` e só isso a mais), e `mechanical_update_capture.py` a autentica (run deste repositório, `workflow_dispatch` da `develop` no commit de confiança da base do PR, concluído com sucesso, o único artifact `coverage-capture-r<run>-a<tentativa>`, com o digest nomeado e o SHA-256 do zip baixado), a extrai com segurança (sem link, sem nome fora do layout `release/`, `d46/`, `c1/`, `c3/`, `bulk/`, `proposta/` e `MANIFEST.json`) e confere o manifesto (unidade, versão, commit, SHA-256 de cada arquivo, o pacote do cvelistV5 uma só vez em `bulk/` e `shared` ligando-o aos três lugares onde as ferramentas o leem, e os três `coleta.json` apontando para o mesmo pacote, a D46 completa). Daí a cadeia roda **sem rede**: monta a release da captura (`montar`), reproduz o `v<versão>` do PR a partir dela (`verificar`), mede os tarballs da captura, recorta e verifica D46, c1 e c3 dos mesmos bytes, sobre a árvore candidata do produtor (o checkout protegido no commit base mais o `v<versão>` montado, nunca a do PR), e o resultado tem de ser, byte a byte, o `proposta/` publicado e os arquivos do PR (um byte diferente é HOLD; não há equivalência semântica). O PR nomeia a captura em uma só linha do corpo (`Capture: run`, tentativa, commit protegido e digest do ZIP; o abridor a escreve a partir da identidade autenticada, que viaja no pacote); o `verify` a cota com o trio do despacho antes de baixar qualquer coisa (`CAPTURE_NOT_THE_PRS`, ou `CAPTURE_BINDING_MISSING` se o PR não nomeia), e a identidade autenticada entra nos fatos da decisão e no `proof.json`. Todos os caminhos são tornados absolutos antes de mudar o diretório de execução das ferramentas, e o `git archive` do checkout protegido roda com ambiente mínimo (`PATH` e `HOME`), sem credencial. A captura e o PR têm de estar no mesmo commit da `develop`; se ela andou, o `verify` recusa e a captura se refaz. A prova de funcionamento hospedada, sem ligar a classe, é o `coverage-capture-proof.yml` (despacho só da `develop` protegida, `contents: read` e `actions: read`, sem segredo nem identidade): autentica a captura nomeada (`capture_run`, `capture_attempt`, `capture_digest`), roda `mechanical_update_prove.py` e publica só o `proof.json` (`REPRODUCED` com a prévia do gate como ela é, ou um HOLD com o código; sempre `approval` `none`), 90 dias (RD-09). O abridor (`mechanical_update_open.py`, pacote de `mechanical_update_package.build_coverage_package`) copia o `proposta/` autenticado sem recalcular, para a branch `mechanical/<unidade>-coverage-<versão>`, e retira os arquivos do recorte antigo da D46; com a classe desligada ele não abre nada. As ferramentas rodam com ambiente limpo (sem token), numa pasta nova (`--work-dir`, fora da pasta da decisão) e o job tem 90 minutos. Os arquivos de `v<versão>` são só os da versão reproduzida (os de outra versão da unidade recusam com `PATH_NOT_OF_THE_CLASS`); um fechamento herdado que o checkout protegido já tem com os mesmos bytes não precisa estar no PR. A classe nasceu desligada e o ato 7 registrado do Owner (#36/7371873320) a ligou (`COVERAGE_CLASS_ENABLED = True` em `mechanical_update_eligibility.py`; com `False` toda decisão da classe termina em `HOLD CLASS_NOT_ENABLED`). Ela é só o interruptor próprio da classe: o `verify`, o abridor e o executor consultam a constante, e nada é aberto nem mesclado sem `MECHANICAL_UPDATE_ENABLED=true`, que segue desligado até o bootstrap e os gates próprios (#241). A prova hospedada (captura `47364374402/a1` e prova `47366253678/a1`, no mesmo SHA protegido `802d8496`, #218/7416332983) cobre a captura autenticada por run, tentativa, SHA e digest, a reprodução byte a byte (`differences=0`) e a recusa fundamentada da candidata de controle (`nodejs22` `22.23.5`, `HOLD D46_NOT_PASSED` por 14 regressões; o `proof.json` nomeia as 10 primeiras, pelo limite de nomes, e a saída completa do `verificar` nomeia as 14). Ela não é prova positiva: `approval` é `none`, a cadeia para na D46 por desenho, e o caminho positivo (c1, c3, decidir, avaliar) só foi percorrido como diagnóstico offline, com uma cópia descartável sem a trava de regressão e sem aprovar nada. Esse caminho ainda vai ser observado, hospedado, no primeiro candidato real sem regressão. O caminho da atualização de receita não muda.
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O chamador saudável é o `cycle-schedule.yml` (o avaliador que publicou o
-artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflow); a recuperação é o mesmo despacho por uma pessoa. Não usa
+Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
@@ -1078,25 +1175,228 @@ artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflo
 `base_sha`, `package_sha256`, run, tentativa e as identidades dos dois ZIPs). A ligação chave → PR é `key` + `pr` + `branch`; o PR é julgado depois por
 `mechanical-update.yml` com o número do recibo.
 
-## 3.17 `coverage-capture.yml`: a captura única da cobertura D41/D46 (#217, ato 7; opção a) de 7372815564)
+## 3.17 `consumer-smoke-dev.yml`: consumer smoke por digest (DEV; #210)
+
+**Propósito.** Para **uma** unidade de uma Release já registrada, cada runner nativo (`linux/amd64` em
+`ubuntu-24.04` e `linux/arm64` em `ubuntu-24.04-arm`) lê os digests dos membros no registro de criação única da
+Release, baixa as duas bases pelo digest do índice, constrói o smoke que a unidade declara em `tools/smoke` e o
+executa sem rede, com sistema de arquivos raiz somente leitura, usuário `10000:10000` e sem capabilities. É o
+passo 6 da [cadeia DEV](08-cadeia-dev.md), e o resumo que ele produz é lido pela aprovação por política (3.5).
+
+**Gatilho e inputs.** Só `workflow_dispatch`. Cinco inputs de texto, todos obrigatórios: `sha` (cabeça de `develop`
+despachada), `window`, `config_sha256`, `release` (`r<run>-a<tentativa>`; os digests vêm do registro da Release,
+nunca de um input) e `unit` (uma unidade do catálogo da CLI instalada). O input opcional `mode` fica vazio no smoke D8.
+O título do run é `consumer smoke DEV <unidade> <release>`.
+
+**Verificação do consumidor (#55).** Com `mode=verify`, o job `verify` assume a role DEV numa sessão de 900 segundos.
+A política da sessão limita as ações S3 ao bucket de registros e as leituras de imagem aos dois repositórios da unidade.
+A resolução lê o registro da release e obtém o token do registry. O cosign fixado verifica, para cada um dos dois membros, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64.
+A prova também exercita a recusa por identidade ou sujeito divergente. O artifact
+`factory-v2-dev-consumer-verify-r<run>-a<tentativa>` retém `verify-resolution.json` e `consumer-verify.json` por 90 dias.
+O resultado é `VERIFICADO`, `RECUSADO` ou `INDETERMINADO`. [Jornada do consumidor](../engineering/jornada-consumidor-v2.md)
+
+**Permissões e identidade.** `contents: read` no topo. O job `smoke` (matriz de duas plataformas, 160 min) pede
+`id-token: write` para a identidade OIDC; o job `summary` (50 min) roda sem OIDC e só junta os relatórios. A role da
+pipeline **pode escrever**: o workflow não é somente leitura por IAM. O cabeçalho do YAML descreve um guard de
+operações AWS (`health_collect_guard`), instalado antes dos clientes AWS, que nega por padrão e só admite a
+identidade (STS), a leitura de objeto no S3 e as chamadas de leitura de imagem e de token do ECR. O guard **não**
+cobre processos filhos, outros SDKs, HTTP direto à AWS nem a remoção deliberada dos hooks. O daemon do Docker baixa
+as imagens com a senha do registro, fora do guard. Nenhum passo faz push, tag ou remoção de imagem; o teste de
+contrato lê todos os comandos.
+
+**Concorrência.** Grupo próprio `factory-v2-consumer-smoke-DEV`, com `cancel-in-progress: false` e `queue: max`,
+fora do grupo do destino: ele só lê o registro de criação única e digests imutáveis.
+
+**Artifacts** (90 dias, RD-09): `factory-v2-dev-consumer-smoke-platform-<arq>-r<run>-a<tentativa>` (relatório
+sanitizado de cada plataforma) e `factory-v2-dev-consumer-smoke-summary-r<run>-a<tentativa>`.
+
+**Limite conhecido.** As variáveis de configuração do ambiente não são mascaradas pelo GitHub nos dois passos que as
+usam; o cabeçalho do YAML registra essa exposição.
+
+**Como verificar.** O resumo termina com `consumer smoke: PASSED`. Resumo diferente de `PASSED`, ou relatório de uma
+plataforma ausente, impede a aprovação (gate `CONSUMER_SMOKE`, capítulo 8).
+
+## 3.18 `cycle-observe-dev.yml`: observação de um ciclo DEV (#186)
+
+**Propósito.** Observar um ciclo DEV já autorizado **sem escrever registros operacionais**. Uma coleta completa e
+coerente **não** significa que o ciclo nem uma promoção terminaram.
+
+**Gatilho e inputs.** Só `workflow_dispatch`. Seis inputs de texto, todos obrigatórios: `sha` (o SHA do observador,
+cabeça de `develop` despachada), `window`, `config_sha256`, `release` (identidade do build de origem,
+`r<run>-a<tentativa>`), `source_sha` (SHA do build de origem, **distinto** do SHA do observador) e `units` (nomes de
+unidades separados por espaço: a seleção exata e completa do ciclo).
+
+**Permissões e identidade.** `contents: read`, `actions: read` (metadados de runs, tentativas, jobs e artifacts) e
+`id-token: write`. Como em 3.17, a role pode escrever: o workflow **não é somente leitura por IAM**; um guard de
+operações AWS é instalado antes dos clientes e a fachada expõe só leituras, com os mesmos limites do guard. O grupo de
+concorrência é `factory-v2-destination-DEV`, que serializa jobs gerenciados (CL-09) e **não** é lock da AWS nem
+snapshot atômico. Limite do job: 110 minutos.
+
+**Artifact** (90 dias, RD-09): `factory-v2-dev-cycle-observe-reports-r<run>-a<tentativa>`, com lista fechada
+(`cycle-observation.json`, saída e código de saída do observador, `observer.check` e `manifest.json`); nunca
+identidade, configuração nem relatórios brutos.
+
+**Quando usar.** Depois de um ciclo DEV (seção 3.12), para registrar o que o ciclo deixou observável.
+**Estado:** workflow integrado com contrato testado; este guia não leu run hospedado dele.
+
+## 3.19 `cycle-facts.yml`: fatos de checkout de um ciclo
+
+**Propósito.** Coletar **fatos do checkout** de um commit de `develop` para um ciclo. O produtor versionado define o
+esquema e o significado dos fatos. Uma coleta bem-sucedida **não** é elegibilidade, aprovação, build nem release.
+
+**Gatilho e inputs.** Só `workflow_dispatch`, em `develop`: `sha` (SHA completo do commit realmente despachado) e
+`unit` (padrão `python3-13`, a unidade piloto adotada). O passo de guarda recusa repositório inesperado, ref diferente
+de `develop`, referência de workflow inesperada, SHA diferente do executado e **qualquer unidade que não seja
+`python3-13`**.
+
+**Permissões.** `contents: read`; sem OIDC, sem AWS, sem concorrência declarada. Limite: 10 minutos. Saídas do job:
+`commit_sha`, `unit` e `facts_sha256`; o último passo relê as saídas e recusa se divergirem dos fatos validados.
+
+**Artifact** (90 dias): `cycle-facts-r<run>-a<tentativa>` com `cycle-facts.json`, `cycle-facts-origin.json` e
+`SHA256SUMS`.
+
+**Limite.** A restrição a `python3-13` é do piloto; ampliar a outras unidades exige alterar o guarda e o contrato.
+
+## 3.20 `self-healing-detection-dev.yml`: detecção diária DEV (#215)
+
+**Propósito.** Ler a evidência `stable` admitida de unidades em DEV e emitir a detecção do self-healing. O resumo
+diário (seção 3.14) lê o artifact deste workflow (`self-healing-detection-r`); sem ele, o resumo sai como
+`DETECCAO_INDISPONIVEL`.
+
+**Gatilho e inputs.** Só `workflow_dispatch`, na `develop` protegida: `sha` (obrigatório, igual ao SHA executado) e
+`stable_reads` (opcional; leituras DEV admitidas no formato `unidade=r<run>-a<tentativa>`, separadas por espaço). O
+nome diz "diária", mas **nenhum agendamento o dispara**: o gatilho é manual.
+
+**Permissões.** `contents: read` e `actions: read`. Sem OIDC nem escrita em AWS. Limite: 45 minutos. O primeiro passo
+recusa repositório, ref, ref protegida ou referência de workflow inesperados. Um passo autentica os relatórios `stable`
+e o SPDX com `pipeline/scripts/self_healing_detection_inputs.py collect` antes de gerar a detecção com Trivy; se a
+detecção falha, outro passo grava o recibo de evidência indisponível (`unavailable`).
+
+**Artifact** (90 dias): `self-healing-detection-r<run>-a<tentativa>` com `deteccao.json`.
+
+## 3.21 `hom-d57-readback.yml`: read-back do recibo D57 da HOM
+
+**Propósito.** Reler e vincular o recibo D57 depois que o recibo da leitura independente de IAM e a sua autorização
+estão na base protegida. Roda `pipeline/scripts/identity_d57_receipt.py` com o SHA da base e imprime o resultado no
+resumo do job.
+
+**Gatilho e condição.** `workflow_dispatch` sem inputs. O job só roda no repositório esperado e em
+`refs/heads/develop` protegida. O resultado é `HOLD` com motivo quando o SHA executado não é a cabeça viva de
+`develop` (`DISPATCH_BASE_MISMATCH`), quando `develop` muda durante a leitura (`DEVELOP_CHANGED_DURING_READBACK`) ou
+quando o leitor não devolve resultado (`READER_NO_RESULT`).
+
+**Permissões.** `contents: read` e `issues: read`. Sem OIDC, sem AWS. Limite: 10 minutos. Sem artifact: o resultado
+fica no resumo do job.
+
+**Estado.** Houve execução hospedada com PASS: run 47057470873, tentativa 1, sobre a `develop` `47d1eb63`, registrada
+no #41 (comentário 7370954461). O PASS é a releitura do recibo de identidade da HOM contra o pin integrado. Ele **não**
+é uma promoção HOM nem prova a operação de HOM; a promoção HOM aconteceu depois, no run `promote-hom.yml` `47150577464` (seção 3.23).
+
+## 3.22 `identity-gate.yml`: gate de identidade com base protegida
+
+**Propósito.** Julgar um PR para `develop` sem executar nada que venha dele. O contrato é
+[`gate-protegido-identidade-d60.md`](../engineering/gate-protegido-identidade-d60.md).
+
+**Gatilho.** `pull_request_target` em `develop`, tipos `opened`, `reopened`, `synchronize` e `ready_for_review`. A
+definição do workflow vem do branch padrão, então o PR não pode editá-la nem removê-la. O código executado é o
+checkout da **base**; o PR nunca sofre checkout. `pipeline/scripts/identity_gate.py` lê a árvore do PR como dado
+(`git fetch` da referência do PR para um repositório bare vazio, `git ls-tree`, `git cat-file`) e roda só o
+verificador da base.
+
+**Permissões.** `contents: read`, `pull-requests: read` e `checks: write`. O `checks: write` existe apenas para gravar
+o resultado como check `identity-gate` no SHA da cabeça do PR. Sem segredo, cache nem token de nuvem. O veredito é o
+check, não o código de saída do job. Limite: 10 minutos.
+
+**Diferença para os demais.** É o único workflow de entrada automática por evento de PR além do `ci.yml`. Isso o
+coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem de não executar código do PR.
+
+## 3.23 `approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`: workflows de HOM (#357)
+
+**Estado.** Os três foram instalados em `.github/workflows/` pelo PR #357, a partir dos moldes de `pipeline/hom/`, e têm
+contrato testado offline (`tests/contracts/test_identity_matrix_workflow_binding.py`, `test_artifact_retention.py`
+e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada só para `nodejs24`
+(`policies/promotion/HOM.json`: `enabled: true`). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
+(tentativa 1, sobre a `develop` `94cf467e`, success), com leitura independente `PROMOTED` e aceite no #42 (comentário
+7399010511). É uma promoção, de uma unidade; não prova recorrência nem operação contínua da HOM.
+
+**Propriedades comuns** (lidas nos YAMLs): só `workflow_dispatch`; `permissions: contents: none` no topo e, em cada job
+com OIDC, `contents: read`, `actions: read` e `id-token: write` (o job `admit` não tem `id-token`, veja abaixo); os jobs só rodam no repositório esperado, em `refs/heads/develop`
+protegida; grupo de concorrência `factory-v2-destination-HOM`, sem cancelar em andamento; limite de 55 minutos por job com OIDC (7 no `admit`);
+artifacts com retenção de 90 dias (RD-09). As contas, as roles e os buckets de DEV e de HOM vêm de variáveis do
+repositório, nunca do texto do repositório.
+
+| Workflow | Nome visível | Inputs | O que faz |
+| --- | --- | --- | --- |
+| `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `release`, `dev_operations`, `dev_approval_run` e `dev_read_run`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC) e job `approve` (`pipeline/hom/hosted.py approve`) para a Release, a partir da operação DEV que promoveu todas as unidades |
+| `promote-hom.yml` | `Factory - promoção HOM controlada` | `release`, `dev_operations`, `dev_approval_run`, `hom_approval_run` e `window`; opcionais `caller_intent`, `expected_sha` e `cycle_key` | Job `admit` (sem OIDC), job `copy` (`pipeline/hom/hosted.py copy`) e job `read-back` (`hosted.py verify`) |
+| `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
+
+**O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
+exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
+unidade, estes workflows recusam sem promover.
+
+**O job `admit` e os três inputs da via automática (#367).** `approve-policy-hom.yml` e `promote-hom.yml` ganharam
+os inputs opcionais `caller_intent` (run, tentativa, id do artifact e digest do ZIP da intenção automática),
+`expected_sha` (a cabeça protegida a que o ciclo DEV está ligado) e `cycle_key` (a chave natural da continuação). O job
+`admit` roda antes dos jobs com OIDC, com `contents: read` e `actions: read` e **sem `id-token`**, limite de 7 minutos. Ele só
+roda quando os três inputs vêm preenchidos, `expected_sha` é o `GITHUB_SHA`, o ator e o ator que disparou são
+`github-actions[bot]`, a tentativa é 1 e a ref é a `develop` protegida; instala o núcleo fixado e roda
+`pipeline/scripts/cycle_hom.py admit-approve` ou `admit-promote`, que confere a intenção contra o run de origem e exige
+`CYCLE_HOM_ENABLED == 'true'`. Os jobs com OIDC só seguem nessa via se `admit` terminou em `success` com `admitted == 'true'`.
+
+**Duas vias de despacho, mutuamente exclusivas** (lidas nas condições `if` dos jobs):
+- **Via controlada (manual):** os três inputs vazios, a variável `CYCLE_HOM_ENABLED` **apagada** (o valor da variável tem de
+  ser vazio: com `false` a via controlada fica **bloqueada**, porque `false` não é vazio), ator humano e `admit` pulado.
+  Remover a variável recupera a via manual.
+- **Via automática:** a descrita acima, só com `CYCLE_HOM_ENABLED == 'true'`.
+
+**Estado do elo.** Implementado e **desligado** (#367, `develop` `b31cfa20`, recibo #240/7413067919): a variável não
+existe hoje entre as 19 variáveis do repositório (lidas por GET em 04/12), e nenhum run automático da HOM foi executado.
+Este guia não declara a autonomia da HOM como comprovada.
+
+## 3.24 `coverage-capture.yml`: a captura única da cobertura D41/D46 (#217, ato 7; opção a) de 7372815564)
 
 **Gatilho e guarda.** Só `workflow_dispatch(unit, version)` na `develop` protegida (`github.ref_protected`), no repositório oficial. As permissões são só `contents: read`: sem `id-token`, sem segredo, sem Environment e sem AWS. O checkout é o do SHA despachado, com `persist-credentials: false`.
 
 **Passos:**
 1. Confere `gpg`, `gpgv`, `docker` e `git` pelo nome.
-2. Valida `unit` (`nodejs22` ou `nodejs24`) e `version` (`x.y.z` canônico), e confere que o `HEAD` do checkout é o `GITHUB_SHA`.
-3. Roda `pipeline/scripts/coverage_capture.py capturar` com `env -i`: só `PATH`, `HOME`, `LC_ALL` e `PYTHONDONTWRITEBYTECODE`, sem token.
-4. O script, com o código e as chaves do próprio commit (o commit de confiança é o `HEAD`), executa nesta ordem:
+2. Prepara a emulação `arm64` com o `docker/setup-qemu-action` (o mesmo pino do build, com a imagem binfmt fixada pelo digest do índice, sem tag e sem cache), porque o `medir` roda o `bin/node` oficial de `arm64` na imagem de execução e o runner é x64.
+3. Baixa a imagem de execução por digest, uma plataforma por vez (o manifesto de `linux/amd64` e o de `linux/arm64`, cada um pelo digest próprio, conforme `node_gate.RAW_RUNTIME_PLATFORMS`) e prova cada uma com `uname -m` dentro dela. Um runner novo não tem a imagem, e foi a falta dela que fechou a tentativa 1 (#218/7402381068; seção 3.25). O `medir` liga de novo cada digest ao índice fixado antes de usá-lo e lê o registry no máximo duas vezes (#370).
+4. Valida `unit` (`nodejs22` ou `nodejs24`) e `version` (`x.y.z` canônico), e confere que o `HEAD` do checkout é o `GITHUB_SHA`.
+5. Roda `pipeline/scripts/coverage_capture.py capturar` com `env -i`: só `PATH`, `HOME`, `LC_ALL` e `PYTHONDONTWRITEBYTECODE`, sem token.
+6. O script, com o código e as chaves do próprio commit (o commit de confiança é o `HEAD`), executa nesta ordem:
    - `adquirir` e `montar` da release assinada;
    - `medir`;
    - a árvore candidata como dado;
    - a c1 primeiro; depois a D46 e a c3, ambas no pacote do cvelistV5 da c1 (os registros CVE 5 da D46 saem desse pacote, não do `cveawg`), uma vez cada;
    - e, sem rede, a `proposta/`: o conjunto fechado da classe `coverage_evidence`.
-5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>`, só se a captura passou.
+7. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>`, só se a captura passou.
    - A retenção é de 90 dias, como evidência (RD-09, em `.github/artifact-retention.json`).
    - O conteúdo: `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` e `MANIFEST.json`.
    - O pacote do cvelistV5 vai uma vez só, em `bulk/cvelist-bulk`. O `MANIFEST.json` (`shared`) diz onde cada captura o tinha, e o consumidor o põe de volta nesses caminhos.
 
 **Falha fechada.** Uma captura incompleta da D46, um registro faltando na c1 ou na c3, a c3 noutro pacote, um recorte que não se reproduz, uma composição que muda entre duas execuções, ou um `avaliar` sem proposta: qualquer um termina em `RESULT FAIL <passo>`, sem `MANIFEST.json` e sem artifact.
 
-**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. O consumidor (`mechanical-update.yml`, OP 2) autentica o run e o artifact e deriva tudo de novo, offline. A classe continua desligada (`COVERAGE_CLASS_ENABLED`) até a prova hospedada.
+**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. Os consumidores são o `mechanical-update.yml` (OP 2), que autentica o run e o artifact e deriva tudo de novo, offline, e a prova da seção 3.25 (`coverage-capture-proof.yml`). **Mesmo commit:** captura e prova têm de rodar no mesmo commit da `develop`, porque a verificação do `MANIFEST.json` exige que o `trusted_sha` dele seja o `GITHUB_SHA` da prova (`check_manifest`); uma captura de um commit anterior não serve a uma prova de um commit novo. A captura e a prova hospedadas ocorreram com `COVERAGE_CLASS_ENABLED=False` (seção 3.25). O ato 7 ativou a classe com a integração do [PR #379](https://github.com/alric-corp/alric-containers-image-base-v2/pull/379).
+
+## 3.25 `coverage-capture-proof.yml`: a prova de funcionamento do consumidor da cobertura D41/D46 (#218)
+
+**Gatilho e guarda.** Só `workflow_dispatch` na `develop` protegida (`github.ref_protected`), no repositório oficial, com cinco inputs obrigatórios: `unit`, `version`, `capture_run`, `capture_attempt` e `capture_digest`. As permissões do job são `contents: read` e `actions: read`: sem `id-token`, sem segredo, sem Environment e sem AWS. Grupo de concorrência `coverage-capture-proof`, sem cancelar em andamento; limite de 90 minutos no job e de 80 no passo da prova.
+
+**Passos.**
+1. Checkout do SHA despachado, sem credenciais persistidas, e Python 3.15.
+2. Confere `gpg`, `gpgv`, `docker` e `git` pelo nome.
+3. Prepara a emulação `arm64` (`docker/setup-qemu-action`, pino do build, binfmt por digest) e baixa a imagem de execução por digest de cada plataforma, provada com `uname -m`, como na seção 3.24: o consumidor roda o mesmo `medir` (#370).
+4. Valida os inputs (`unit` `nodejs22` ou `nodejs24`, `version` `x.y.z`, run e tentativa numéricos, digest `sha256:<64 hex>`) e que o `HEAD` é o `GITHUB_SHA`.
+5. Roda `pipeline/scripts/mechanical_update_prove.py` com o código do próprio commit. O script autentica a captura nomeada, a extrai e deriva tudo de novo, offline (a seção 3.15 descreve a cadeia).
+6. Publica só o `proof.json`, também depois de um HOLD, como `coverage-capture-proof-r<run>-a<tentativa>`, retenção de 90 dias (RD-09, em `.github/artifact-retention.json`). Nunca a captura nem a pasta de trabalho.
+
+**O que não faz.** Segundo o cabeçalho do YAML, não decide nada, não abre PR, não escreve no GitHub e não liga a classe. O resultado é `REPRODUCED` ou um HOLD com o código.
+
+**Mesmo commit.** A prova só aceita uma captura do mesmo commit da `develop` em que ela roda (veja a seção 3.24): o run e o `MANIFEST.json` da captura têm de carregar o `trusted_sha` da prova.
+
+**Prova hospedada de 04/12.** A primeira captura, `47273296481/a1` sobre `dc9bfeea`, falhou em `medir` com saída 125 porque o runner ainda não tinha a imagem de execução fixada. O #370 preparou a emulação `arm64` e a imagem por digest das duas plataformas nos dois workflows, como descrito nas seções 3.24 e 3.25. [Recibo da primeira tentativa](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7402381068)
+
+Na `develop` protegida `802d8496`, a captura `47364374402/a1` publicou seu ZIP e a prova `47366253678/a1` o autenticou. O percurso hospedado chegou até a D46: `montar`, `verificar` (zero diferenças), `medir` e recalcular a D46 com os mesmos bytes. A prova terminou com saída 2. O `proof.json` registrou `HOLD D46_NOT_PASSED` e `approval: none`. As 14 regressões justificam a recusa da candidata de controle `nodejs22` `22.23.5`. [Resultado hospedado](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7416332983) · [Leitura independente](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7421074646)
+
+O percurso posterior à D46 (c1, c3, `decidir` e `avaliar`) foi observado somente no diagnóstico offline. A prova positiva hospedada depende de uma candidata real que passe pela D46.
