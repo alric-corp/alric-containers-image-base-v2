@@ -533,9 +533,11 @@ class WorkflowTests(unittest.TestCase):
             effect = "approve" if filename.startswith("approve") else "copy"
             guard = writer[effect]["if"]
             self.assertIn("needs.admit.result == 'skipped'", guard)
+            self.assertIn("vars.CYCLE_HOM_ENABLED == ''", guard)
             self.assertIn("needs.admit.outputs.admitted == 'true'", guard)
             if effect == "copy":
                 self.assertEqual(writer["read-back"]["needs"], "copy")
+                self.assertIn("vars.CYCLE_HOM_ENABLED == ''", writer["read-back"]["if"])
                 self.assertIn("needs.copy.outputs.admitted == 'true'", writer["read-back"]["if"])
             for setting in ("inputs.expected_sha == github.sha", "CYCLE_HOM_ENABLED: ${{ vars.CYCLE_HOM_ENABLED }}",
                             "github.triggering_actor == 'github-actions[bot]'", "inputs.cycle_key == ''",

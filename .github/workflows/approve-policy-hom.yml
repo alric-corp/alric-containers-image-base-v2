@@ -81,6 +81,8 @@ jobs:
           DISTROLESS_FACTORY_REVISION: ${{ github.sha }}
         run: |
           set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          export PYTHONSAFEPATH=1
           python3 -I -m venv "$RUNNER_TEMP/hom-admission"
           "$RUNNER_TEMP/hom-admission/bin/python" -I -m pip install --no-deps "$GITHUB_WORKSPACE"
       - id: intent
@@ -95,7 +97,7 @@ jobs:
 
   approve:
     needs: admit
-    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected && ((inputs.cycle_key == '' && inputs.expected_sha == '' && inputs.caller_intent == '' && github.actor != 'github-actions[bot]' && github.triggering_actor != 'github-actions[bot]' && needs.admit.result == 'skipped') || (needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && inputs.cycle_key != '' && inputs.expected_sha == github.sha && inputs.caller_intent != '' && github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]' && github.run_attempt == 1)) }}
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected && ((inputs.cycle_key == '' && inputs.expected_sha == '' && inputs.caller_intent == '' && vars.CYCLE_HOM_ENABLED == '' && github.actor != 'github-actions[bot]' && github.triggering_actor != 'github-actions[bot]' && needs.admit.result == 'skipped') || (needs.admit.result == 'success' && needs.admit.outputs.admitted == 'true' && inputs.cycle_key != '' && inputs.expected_sha == github.sha && inputs.caller_intent != '' && github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]' && github.run_attempt == 1)) }}
     permissions:
       contents: read
       actions: read
