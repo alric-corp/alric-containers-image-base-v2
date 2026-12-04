@@ -94,7 +94,7 @@ O apply em si é do owner, com o perfil nomeado (operações 8-10 da matriz do C
 
 As duas identidades de escrita são **distintas por construção**, e isso é requisito contratado:
 
-| | conformance (`distroless-v2-dev-conformance`) | operator externa (`itau-github-repo-factory-distroless-v2`) |
+| | conformance (`distroless-v2-dev-conformance`) | operator externa (`factory-distroless-pipeline-role`) |
 | --- | --- | --- |
 | Origem | recurso da IaC em `infra/dev` (CL-10 §3.3 l.120+; §4.8 l.548-624) | fora da IaC, preparada por chamado/CLI do owner (CL-10 §3.3 "Operator externa"; §5.2.1 l.682-691) |
 | Trust | `sts:AssumeRole` de principais IAM nomeados, com `sts:RoleSessionName` `kiro-*` (CL-10 §4.6 l.413-431) | `sts:AssumeRoleWithWebIdentity` pelo provedor OIDC do GitHub, `sub` com os IDs do repositório e `refs/heads/*` (CL-10 §4.6 l.471-491) |

@@ -11,8 +11,10 @@ Anything else is a refusal that reports every issue found, never only the first 
 
 * an observed resource of another type, a name outside ``image-base-<catalog artifact>``, a repeated entry, or a
   lifecycle policy without its repository;
-* in ``check_plan_changes``, any action other than ``create`` of an address of the increment (``update``, ``delete``,
-  ``replace``, ``forget``, ``read``), a moved address, a creation outside the increment, a change outside the two
+* in ``check_plan_changes``, an Increment that ``compute_increment`` would not produce (``INVALID_INCREMENT``), an
+  address listed twice (``DUPLICATE_CHANGE``), any action other than ``create`` of an address of the increment (``update``, ``delete``,
+  ``replace``, ``forget``, ``read``: a data source read is refused here, which only sees managed changes; the raw plan verifier applies the
+  rule of infra/tools/verify_plan.py, where only the caller identity may be read), a moved address, a creation outside the increment, a change outside the two
   admitted types, or an address of the increment that the plan does not create.
 
 The addresses use the layouts of the D17 verifier (``verify_plan_increment.py``, which this module reads and does
@@ -169,6 +171,27 @@ def _classify(address, layout):
     return None
 
 
+def _check_increment(increment):
+    """Refuse an Increment that compute_increment would not have produced (a hand-built one is not trusted)."""
+    if not (isinstance(increment, Increment) and increment.layout in LAYOUTS
+            and isinstance(increment.creations, tuple)):
+        raise IncrementRefused([Issue('INVALID_INCREMENT', 'increment', 'The increment is not an Increment of a known layout.')])
+    issues, seen, catalog = [], set(), frozenset(catalog_artifacts())
+    for creation in increment.creations:
+        valid = (isinstance(creation, Creation) and creation.artifact in catalog
+                 and creation.resource_type in ADMITTED_TYPES
+                 and creation.address == _address(creation.artifact, creation.resource_type, increment.layout))
+        if not valid or creation.address in seen:
+            issues.append(Issue('INVALID_INCREMENT', repr(creation), f'Creation {creation!r} is not a catalog creation, or is repeated.'))
+        elif isinstance(creation, Creation):
+            seen.add(creation.address)
+    outside = sorted(seen - set(d17.increment_contract(sorted(seen)))) if seen else []
+    issues += [Issue('INVALID_INCREMENT', address, f'{address} is not in infra/dev/tests/expected/plan-addresses.txt.')
+               for address in outside]
+    if issues:
+        raise IncrementRefused(issues)
+
+
 def check_plan_changes(increment, changes):
     """Refuse a plan whose changes are not exactly the create of the increment; ``changes`` is the resource_changes list.
 
@@ -177,7 +200,8 @@ def check_plan_changes(increment, changes):
     """
     if not isinstance(changes, (list, tuple)):
         raise TypeError('The changes must be a list or tuple.')
-    issues, created = [], set()
+    _check_increment(increment)
+    issues, created, listed = [], set(), set()
     expected = set(increment.addresses)
     for change in changes:
         address = change.get('address') if isinstance(change, dict) else None
@@ -186,6 +210,10 @@ def check_plan_changes(increment, changes):
                 and actions and all(isinstance(action, str) for action in actions)):
             issues.append(Issue('INVALID_CHANGE', repr(address), f'Change {change!r} needs an address and a list of actions.'))
             continue
+        if address in listed:
+            issues.append(Issue('DUPLICATE_CHANGE', address, f'{address} appears more than once in the plan.'))
+            continue
+        listed.add(address)
         if change.get('previous_address') is not None:
             issues.append(Issue('MOVE', address, f'{address} is moved from another address.'))
         known = _classify(address, increment.layout)

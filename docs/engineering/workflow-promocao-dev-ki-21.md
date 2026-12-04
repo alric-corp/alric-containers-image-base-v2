@@ -28,7 +28,7 @@ Valem aqui os critérios 1, 2 e 5 do #36, conferidos estaticamente, e, do crité
 
 ### 2.2 Objetos Git citados
 
-Lidos por `git show`, sem merge nem cópia para a branch. O SHA-256 é o dos bytes do blob.
+Lidos por `git show`, sem merge nem cópia para a branch. O SHA-256 é o dos bytes do blob histórico citado na coluna Objeto. Os blobs da KI-30 e da KI-31 foram depois sanitizados nesta árvore: as cópias sanitizadas de `docs/engineering/protocolo-g1-operacional-ki-30.md` e de `docs/engineering/matriz-identidades-janelas-ki-31.md` têm outros bytes, com SHA-256 `fa45b8edd50678c8c730f460f5df5e1b5b92953daf8d520761537bc40a521d57` e `564033a874209a3db3ad75841c0ee5dff41b1a08198b726e21d8ad17834a28e0`. Esses dois não identificam o blob da tabela.
 
 | Alias | Objeto | Blob | SHA-256 |
 | --- | --- | --- | --- |
