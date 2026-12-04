@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -28,8 +30,8 @@ from distroless_factory.adapters.health_classification import (
     ActionsReading, Invocation, Listing, Page, Read, ReadClass,
 )
 from distroless_factory.adapters.health_collection import ActionsSources, collect
-from distroless_factory.lifecycle.identity import OperationId, UnitId
-from distroless_factory.lifecycle.model import Environment, StableObservation
+from distroless_factory.lifecycle.identity import OperationId, ReleaseId, ReleaseRef, UnitId
+from distroless_factory.lifecycle.model import Approval, Environment, StableObservation
 from distroless_factory.lifecycle.ports import AccessDenied, Indeterminate, RecordConflict, RecordIntegrityError
 from tests.contracts.test_health_collect_guard import (
     ACCOUNT, BUCKET, DEV, OP, PY, RELEASE, ROLE, SCRIPTS, UNITS, Offline, client, first_promotion, interrupted,
@@ -143,6 +145,14 @@ class ReadingClassTests(unittest.TestCase):
         self.assertEqual((reads.approval(), reads.policy()), (Read.of(None), Read.of(None)))
         self.assertEqual([call[:2] for call in ports.calls], [('releases', 'approval'), ('policies', 'promotion')])
         self.assertEqual(ports.calls[0][2], (RELEASE.ref, DEV))
+
+    def test_continuity_read_keeps_target_approval_errors_as_errors(self):
+        sources = load('health_collect_sources')
+        ports = Ports(lambda name, args: (RELEASE.ref.producer,) if name == 'policies' else AccessDenied('denied'))
+        with self.assertRaises(AccessDenied):
+            sources.continuity_hold_read(ports, DEV)
+        expected = ReleaseRef(RELEASE.ref.producer, ReleaseId.parse(sources.CONTINUITY_RELEASE))
+        self.assertEqual(ports.calls[-1], ('releases', 'approval', (expected, DEV)))
 
     def test_the_winner_is_read_from_an_executable_plan_only(self):
         sources = load('health_collect_sources')
@@ -353,6 +363,68 @@ class StepTests(Offline):
 
     def collection_record(self, out):
         return json.loads((out / 'collection.json').read_text(encoding='ascii'))
+
+    def test_normal_health_keeps_its_plan_bytes_and_catalog_contract(self):
+        codes, verdict, out = self.collection(first_promotion())
+        self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+        plan_bytes = (out / 'plan.json').read_bytes()
+        self.assertIn(ACCOUNT.encode(), plan_bytes)
+        catalog = self.record(out, 'catalog')['catalog']
+        self.assertEqual(set(catalog), {'units', 'states', 'stable', 'histories', 'approval', 'policy',
+                                        'writes', 'plan_report_sha256'})
+        digest = hashlib.sha256(plan_bytes).hexdigest()
+        self.assertEqual(catalog['plan_report_sha256'], digest)
+        self.assertEqual(self.record(out, 'plan')['plan']['report_sha256'], digest)
+
+    def test_continuity_read_binds_the_uploaded_plan_and_checks_approval_without_a_winner(self):
+        from distroless_factory.adapters.release_codec import encode_approval
+        from tests.contracts.test_health_collect_dev_workflow import SanitizeTests
+
+        sources = load('health_collect_sources')
+        producer = RELEASE.ref.producer
+        target = ReleaseRef(producer, ReleaseId.parse(sources.CONTINUITY_RELEASE))
+        key = f'v2/DEV/approvals/{producer.repository_id}-{producer.owner_id}/{target.release_id}.json'
+        role_arn = f'arn:aws:iam::{ACCOUNT}:role/{ROLE}'
+        self.config.write_text(self.config.read_text(encoding='utf-8').replace(WINDOW, sources.CONTINUITY_WINDOW),
+                               encoding='utf-8')
+        public = self.tmp / 'public'
+        public.mkdir()
+        for expected in ('ABSENT', 'PRESENT'):
+            with self.subTest(approval=expected):
+                world = first_promotion()
+                world.objects = {name: versions for name, versions in world.objects.items() if '/releases/' in name}
+                if expected == 'PRESENT':
+                    body = encode_approval(Approval(target, DEV, datetime(2026, 10, 24, tzinfo=timezone.utc)), 'factory-owner:101')
+                    world.objects[key] = [('v0001', body)]
+                with mock.patch(f'{__name__}.WINDOW', sources.CONTINUITY_WINDOW):
+                    codes, verdict, out = self.collection(world)
+                self.assertEqual((codes, verdict), ([0, 0, 0], 0))
+                catalog = self.record(out, 'catalog')['catalog']
+                self.assertIsNone(catalog['approval'])
+                incident = catalog['continuity_hold']
+                self.assertEqual(incident['approval']['state'], expected)
+                self.assertEqual(incident['approval']['release']['release_id'], str(target.release_id))
+                inventory = incident['release_inventory']
+                self.assertTrue(inventory['complete'])
+                self.assertEqual(inventory['prefix'], 'v2/DEV/releases/')
+                self.assertEqual(len(inventory['records']), 1)
+                item, = inventory['records']
+                self.assertEqual(item['release']['release_id'], str(RELEASE.ref.release_id))
+                self.assertEqual(item['members'], {image.artifact: image.digest for image in RELEASE.images})
+
+                saved = (out / 'plan.json').read_bytes()
+                self.assertNotIn(ACCOUNT.encode(), saved)
+                proc = subprocess.run(
+                    [sys.executable, '-I', '-c', SanitizeTests.CODE, str(out), str(public)],
+                    env={'PATH': '/usr/bin:/bin', 'FACTORY_V2_DEV_ACCOUNT': ACCOUNT,
+                         'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': role_arn, 'FACTORY_V2_DEV_RECORDS_BUCKET': BUCKET},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((public / 'plan.json').read_bytes(), saved)
+                digest = hashlib.sha256(saved).hexdigest()
+                self.assertEqual(self.record(public, 'plan')['plan']['report_sha256'], digest)
+                self.assertEqual(self.record(public, 'catalog')['catalog']['plan_report_sha256'], digest)
 
     def catalog_error(self, out, name, error, key=None):
         sources = load('health_collect_sources')

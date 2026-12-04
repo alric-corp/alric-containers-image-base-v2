@@ -115,6 +115,8 @@ Os arquivos:
 - `wolfi/secdb-closure.json`: os `secfixes` das origens do fechamento (`packages.wolfi.dev/os/security.json`). O ICU e o `openssl-provider-legacy-allowed` não têm entrada no secdb, então não trazem correções à baseline.
 - `cna/CVE-*.json`: o registro CVE 5 **inteiro** (`cveawg.mitre.org`). Um registro publicado ou atualizado depois da própria captura é recusado.
 - `osv/` e `ghsa/`: o registro inteiro de cada identificador sem CVE (OSV, ou o aviso do GitHub). Quando a API pública do GitHub limita a taxa, o capturador grava uma cópia autenticada, só de leitura, como cópia declarada. Um identificador só vira CVE quando os registros apontam exatamente uma.
+  - Isso descreve esta evidência, anterior ao corretivo #217/7371342752.
+  - Uma captura nova não usa a API REST do GitHub nem cópia autenticada. O registro vem do `advisory-database`, num commit fixado, para `advisory-database/`, e uma captura incompleta termina em `RESULT FAIL incomplete` (`evidencia-d41-d46-automatica.md` §2.2).
 - `nodejs/security-wg-core.json`: as entradas do índice `vuln/core` que nomeiam um CVE do fechamento.
 - `node-v24.22.3/...`: `zlib.h`, `zlib.gyp`, `BUILD.gn`, `gzwrite.c` e `crc32.c` das duas cópias do zlib, o `v8.gyp` e o `GN-scraper.py` da tag.
 - `zlib/df84af25….patch`: o commit da correção upstream.
