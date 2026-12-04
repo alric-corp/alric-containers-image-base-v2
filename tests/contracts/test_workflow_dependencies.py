@@ -501,8 +501,8 @@ class PythonVersionTests(unittest.TestCase):
     # One setup-python per job that needs Python. The build workflow has two since #123: its build
     # job installs the pinned CLI to read the catalog, and its publish job already had one.
     # consumer-smoke-dev (#210) has two too: the job of each platform and the job of the summary.
-    SETUPS = {'build-scan-publish-dev.yml': 2, 'consumer-smoke-dev.yml': 2, 'cycle-schedule.yml': 2,
-              'promote-hom.yml': 2, 'recover-hom.yml': 2}
+    SETUPS = {'approve-policy-hom.yml': 2, 'build-scan-publish-dev.yml': 2, 'consumer-smoke-dev.yml': 2,
+              'cycle-dev.yml': 2, 'cycle-schedule.yml': 2, 'promote-hom.yml': 3, 'recover-hom.yml': 2}
 
     def test_each_operational_workflow_sets_up_python_3_15(self):
         texts = dict(_all_workflows())
