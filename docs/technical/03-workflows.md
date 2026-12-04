@@ -1088,3 +1088,26 @@ artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` despacha este workflo
 `factory-v2-mechanical-update-open-receipt-r<run>-a<tentativa>` (`open-receipt.json`: resultado, `unit`, `key`, `version`, `pr`, `branch`, `head_sha`,
 `base_sha`, `package_sha256`, run, tentativa e as identidades dos dois ZIPs). A ligação chave → PR é `key` + `pr` + `branch`; o PR é julgado depois por
 `mechanical-update.yml` com o número do recibo.
+
+## 3.17 `coverage-capture.yml`: a captura única da cobertura D41/D46 (#217, ato 7; opção a) de 7372815564)
+
+**Gatilho e guarda.** Só `workflow_dispatch(unit, version)` na `develop` protegida (`github.ref_protected`), no repositório oficial. As permissões são só `contents: read`: sem `id-token`, sem segredo, sem Environment e sem AWS. O checkout é o do SHA despachado, com `persist-credentials: false`.
+
+**Passos:**
+1. Confere `gpg`, `gpgv`, `docker` e `git` pelo nome.
+2. Valida `unit` (`nodejs22` ou `nodejs24`) e `version` (`x.y.z` canônico), e confere que o `HEAD` do checkout é o `GITHUB_SHA`.
+3. Roda `pipeline/scripts/coverage_capture.py capturar` com `env -i`: só `PATH`, `HOME`, `LC_ALL` e `PYTHONDONTWRITEBYTECODE`, sem token.
+4. O script, com o código e as chaves do próprio commit (o commit de confiança é o `HEAD`), executa nesta ordem:
+   - `adquirir` e `montar` da release assinada;
+   - `medir`;
+   - a árvore candidata como dado;
+   - a c1 primeiro; depois a D46 e a c3, ambas no pacote do cvelistV5 da c1 (os registros CVE 5 da D46 saem desse pacote, não do `cveawg`), uma vez cada;
+   - e, sem rede, a `proposta/`: o conjunto fechado da classe `coverage_evidence`.
+5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>`, só se a captura passou.
+   - A retenção é de 90 dias, como evidência (RD-09, em `.github/artifact-retention.json`).
+   - O conteúdo: `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` e `MANIFEST.json`.
+   - O pacote do cvelistV5 vai uma vez só, em `bulk/cvelist-bulk`. O `MANIFEST.json` (`shared`) diz onde cada captura o tinha, e o consumidor o põe de volta nesses caminhos.
+
+**Falha fechada.** Uma captura incompleta da D46, um registro faltando na c1 ou na c3, a c3 noutro pacote, um recorte que não se reproduz, uma composição que muda entre duas execuções, ou um `avaliar` sem proposta: qualquer um termina em `RESULT FAIL <passo>`, sem `MANIFEST.json` e sem artifact.
+
+**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. O consumidor (`mechanical-update.yml`, OP 2) autentica o run e o artifact e deriva tudo de novo, offline. A classe continua desligada (`COVERAGE_CLASS_ENABLED`) até a prova hospedada.

@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
@@ -183,6 +184,29 @@ def package(records: dict[str, dict]) -> bytes:
     with zipfile.ZipFile(outer, "w") as archive:
         archive.writestr("cves.zip", inner.getvalue())
     return outer.getvalue()
+
+
+def package_of(members, outer=("cves.zip",)) -> bytes:
+    """A package with ``members`` (name, bytes) written in order. A name may come twice: zipfile warns and writes a
+    second physical member under the same name."""
+    import warnings
+    inner, bulk = io.BytesIO(), io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # "Duplicate name": the second physical member is the case
+        with zipfile.ZipFile(inner, "w") as archive:
+            for name, data in members:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(bulk, "w") as archive:
+            for name in outer:
+                archive.writestr(name, inner.getvalue())
+    return bulk.getvalue()
+
+
+def members_in(bulk: bytes) -> list[tuple[str, bytes]]:
+    """The physical members of the archive inside a package, in order, each read by its own entry."""
+    with zipfile.ZipFile(io.BytesIO(bulk)) as outer:
+        with zipfile.ZipFile(io.BytesIO(outer.read(outer.infolist()[0]))) as inner:
+            return [(info.filename, inner.read(info)) for info in inner.infolist()]
 
 
 class Fixture:
@@ -581,14 +605,19 @@ class SourceTests(SourceProofCase):
             def iso(_):
                 return "2026-12-01T00:00:00Z"
 
+        # Since #217/7376027022 the digest is the one the release publishes for its asset (the producer hands the c1's
+        # package to the c3), no longer a constant of this file: another digest or another size is refused before the copy.
         local = self.tmp / "bulk"
         local.write_bytes(b"not the package")
-        with self.assertRaisesRegex(proof.ProofError, "not the pinned one"):
-            proof._declare_package(Clock, local, self.tmp / "target")
+        url = "https://github.com/CVEProject/cvelistV5/releases/download/t/a_all_CVEs_at_midnight.zip.zip"
+        for published, size in ((f"sha256:{'0' * 64}", len(b"not the package")), (f"sha256:{sha(b'not the package')}", 1),
+                                (sha(b"not the package"), len(b"not the package")), (None, len(b"not the package"))):
+            with self.subTest(published=published, size=size), \
+                    self.assertRaisesRegex(proof.ProofError, "not the one the release publishes"):
+                proof._declare_package(Clock, local, self.tmp / "target", url, size, published)
         self.assertFalse((self.tmp / "target").exists())
-        proof.CVELIST = {**proof.CVELIST, "sha256": sha(b"not the package"), "bytes": len(b"not the package")}
-        doc = proof._declare_package(Clock, local, self.tmp / "target")
-        self.assertEqual((doc["outcome"], (self.tmp / "target").read_bytes()), ("declared", b"not the package"))
+        doc = proof._declare_package(Clock, local, self.tmp / "target", url, len(b"not the package"), f"sha256:{sha(b'not the package')}")
+        self.assertEqual((doc["outcome"], doc["url"], (self.tmp / "target").read_bytes()), ("declared", url, b"not the package"))
 
 
 class ParserTests(unittest.TestCase):
@@ -851,6 +880,204 @@ class CandidateProofTests(SourceProofCase):
         self.assertEqual(drop(one)["units"], drop(other)["units"])  # all else equal: only the binding tells them apart
         approved = self.cut(Fixture(self.tmp / "approved"), "approved-out")
         self.assertTrue(all("candidate" not in entry for entry in approved["units"].values()))
+
+
+ASSET = "2026-12-01_all_CVEs_at_midnight.zip.zip"
+ASSET_URL = f"https://github.com/CVEProject/cvelistV5/releases/download/{TAG}/{ASSET}"
+
+
+def release_capture(fixture: Fixture, change=None) -> Path:
+    """The capture of the fixture in the form of #217/7376027022: the release answer of the package, the reference of its
+    tag and the package downloaded from the asset of that release (the (c1) closure's form). ``change`` edits the
+    release answer, the reference and the record of the package before they are written."""
+    cap = fixture.write_capture()
+    doc = json.loads((cap / "coleta.json").read_text())
+    bulk = next(r for r in doc["records"] if r["label"] == "cvelist-bulk")
+    release = {"tag_name": TAG, "assets": [{"name": ASSET, "browser_download_url": ASSET_URL, "size": bulk["bytes"],
+                                            "digest": f"sha256:{bulk['sha256']}"}]}
+    ref = {"ref": f"refs/tags/{TAG}", "object": {"sha": PACKAGE_COMMIT, "type": "commit"}}
+    bulk.update(url=ASSET_URL)
+    if change:
+        change(release, ref, bulk)
+    for label, body in (("cvelist-release", json.dumps(release).encode()), ("cvelist-tag", json.dumps(ref).encode())):
+        (cap / "files" / label).write_bytes(body)
+        record = next((r for r in doc["records"] if r["label"] == label), None)
+        if record is None:
+            record = {"label": label, "kind": label, "method": "GET", "meta": None, "started_at": "2026-12-01T00:00:00Z",
+                      "finished_at": "2026-12-01T00:00:01Z", "outcome": "ok", "status": 200, "file": f"files/{label}"}
+            doc["records"].append(record)
+        record.update(url=f"https://api.github.com/repos/CVEProject/cvelistV5/{label}", bytes=len(body), sha256=sha(body))
+    (cap / "coleta.json").write_text(json.dumps(doc))
+    return cap
+
+
+class PackageOfTheClosureTests(SourceProofCase):
+    """#217/7376027022 (option a of 7372815564): the c3 reads the cvelistV5 release the (c1) closure reads, authenticated
+    by the c1's own rule (release answer, tag reference, published SHA-256 and size of the very asset downloaded), so
+    the composition of the two sees one package; a package the release does not publish is unusable, never read."""
+
+    def cut(self, fixture: Fixture, change=None, name="fontes") -> dict:
+        proof.unit_release = fixture.release
+        proof.CVELIST = {**fixture.pinned, "sha256": "0" * 64}  # the pinned constant plays no part in this form
+        cap = release_capture(fixture, change)
+        out = self.tmp / name
+        proof.recortar(cap, out)
+        return proof.decidir(proof.Sources(out))
+
+    def test_the_package_is_the_release_of_the_closure_authenticated_by_its_rule(self):
+        fixture = Fixture(self.tmp / "f")
+        proposal = self.cut(fixture)
+        cvelist = proposal["cvelist"]
+        self.assertEqual((cvelist["usable"], cvelist["tag"], cvelist["commit"], cvelist["asset"], cvelist["sha256"]),
+                         (True, TAG, PACKAGE_COMMIT, ASSET, fixture.pinned["sha256"]))
+        self.assertTrue(all((self.tmp / "fontes" / "cvelist" / f"{label}.json").is_file() for label in ("cvelist-release", "cvelist-tag")))
+        # the very fields the composition compares with the c1's (tag, SHA-256, commit) and the same decisions
+        _, _, pinned = self.run_fixture(Fixture(self.tmp / "p"), "pinned")
+        self.assertEqual(proposal["units"], pinned["units"])
+        closure = proof.closure()
+        c1 = {"tag": TAG, "sha256": fixture.pinned["sha256"], "ref_object": PACKAGE_COMMIT, "usable": True}
+        self.assertEqual((c1["tag"], c1["sha256"], c1["ref_object"]), (cvelist["tag"], cvelist["sha256"], cvelist["commit"]))
+        self.assertTrue(callable(closure.package_problems))
+
+    def test_a_package_the_release_does_not_publish_is_never_read(self):
+        other = f"sha256:{'0' * 64}"
+        cases = {
+            "another published digest": (lambda rel, ref, bulk: rel["assets"][0].update(digest=other), "is not the published"),
+            "no published digest": (lambda rel, ref, bulk: rel["assets"][0].pop("digest"), "publishes no SHA-256"),
+            "another size": (lambda rel, ref, bulk: rel["assets"][0].update(size=1), "truncated or other"),
+            "two packages": (lambda rel, ref, bulk: rel["assets"].append(dict(rel["assets"][0], name="x" + ASSET)), "lists 2 packages"),
+            "downloaded elsewhere": (lambda rel, ref, bulk: bulk.update(url="https://github.com/other/x.zip.zip"), "not downloaded from the asset"),
+            "the tag of another release": (lambda rel, ref, bulk: ref.update(ref="refs/tags/other"), "not the tag of the release"),
+            "a tag that is not a commit": (lambda rel, ref, bulk: ref["object"].update(type="tag"), "does not resolve to a commit"),
+        }
+        for case, (change, reason) in cases.items():
+            with self.subTest(case=case):
+                proposal = self.cut(Fixture(self.tmp / case.replace(" ", "-")), change, name=case.replace(" ", "-") + "-out")
+                self.assertIs(proposal["cvelist"]["usable"], False)
+                self.assertIn(reason, proposal["cvelist"]["reason"])
+                for unit in proposal["units"].values():  # nothing decided from an unread package
+                    self.assertEqual(unit["zlib"]["state"], "INCONCLUSIVE")
+        fixture = Fixture(self.tmp / "no-release")
+        proof.unit_release = fixture.release
+        cap = release_capture(fixture)
+        doc = json.loads((cap / "coleta.json").read_text())
+        next(r for r in doc["records"] if r["label"] == "cvelist-release").update(outcome="http_403", status=403)
+        (cap / "coleta.json").write_text(json.dumps(doc))
+        proof.recortar(cap, self.tmp / "no-release-out")
+        proposal = proof.decidir(proof.Sources(self.tmp / "no-release-out"))
+        self.assertIn("the release of the package was not captured", proposal["cvelist"]["reason"])
+
+    def test_the_capture_takes_the_tag_named_and_the_local_package_only_with_the_published_digest(self):
+        fixture = Fixture(self.tmp / "f")
+        proof.unit_release = fixture.release
+        bulk_bytes = fixture.bodies["cvelist-bulk"][1]
+        local = self.tmp / "c1-bulk"
+        local.write_bytes(bulk_bytes)
+        release = {"tag_name": TAG, "assets": [{"name": ASSET, "browser_download_url": ASSET_URL, "size": len(bulk_bytes),
+                                                "digest": f"sha256:{sha(bulk_bytes)}"}]}
+        ref = {"ref": f"refs/tags/{TAG}", "object": {"sha": PACKAGE_COMMIT, "type": "commit"}}
+        calls = []
+
+        class Collector:
+            def __init__(self, out):
+                self.out, self.records = Path(out), []
+                (self.out / "files").mkdir(parents=True, exist_ok=True)
+
+            def get(self, label, kind, url, meta=None):
+                calls.append(url)
+                body = {proof.CVELIST_RELEASE_URL.format(tag=TAG): json.dumps(release).encode(),
+                        proof.CVELIST_REF_URL.format(tag=TAG): json.dumps(ref).encode()}.get(url)
+                record = {"label": label, "kind": kind, "url": url, "started_at": "2026-12-01T00:00:00Z",
+                          "finished_at": "2026-12-01T00:00:01Z", "outcome": "ok" if body else "http_404"}
+                if body:
+                    (self.out / "files" / label).write_bytes(body)
+                    record.update(status=200, bytes=len(body), sha256=sha(body), file=f"files/{label}")
+                self.records.append(record)
+                return record, body
+
+            def add_declared(self, *args):
+                self.records.append({"label": args[0], "outcome": "declared"})
+
+            def save(self, extra=None):
+                doc = {"schema": 1, "records": self.records, **(extra or {})}
+                (self.out / "coleta.json").write_text(json.dumps(doc))
+                return doc
+
+        import types
+        fake = types.SimpleNamespace(ALLOWED_HOSTS=frozenset(), Collector=Collector, iso=lambda _: "2026-12-01T00:00:00Z",
+                                     utc_now=lambda: None)
+        tool = proof.d46()
+        with patch.object(tool, "_trusted_module", side_effect=lambda name: fake):
+            doc = proof.capturar(self.tmp / "cap", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            self.assertIn(proof.CVELIST_RELEASE_URL.format(tag=TAG), calls)
+            self.assertNotIn(proof.CVELIST_LATEST_URL, calls)
+            self.assertNotIn(ASSET_URL, calls)  # the c1's package, not downloaded again
+            bulk = next(r for r in doc["records"] if r.get("label") == "cvelist-bulk")
+            self.assertEqual((bulk["outcome"], bulk["url"], bulk["sha256"], bulk["meta"]["tag"]),
+                             ("declared", ASSET_URL, sha(bulk_bytes), TAG))
+            local.write_bytes(bulk_bytes + b" ")
+            with self.assertRaisesRegex(proof.ProofError, "not the one the release publishes"):
+                proof.capturar(self.tmp / "cap2", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            calls.clear()
+            proof.capturar(self.tmp / "cap3", ("nodejs22",), {}, None, None)  # no tag named: the newest, as the c1
+            self.assertIn(proof.CVELIST_LATEST_URL, calls)
+            # the answer for the tag named is the release of another tag: no package is taken from it
+            release["tag_name"] = "cve_other"
+            local.write_bytes(bulk_bytes)
+            with self.assertRaisesRegex(proof.ProofError, "needs the release of the package"):
+                proof.capturar(self.tmp / "cap5", ("nodejs22",), {"cvelist-bulk": str(local)}, None, TAG)
+            doc = proof.capturar(self.tmp / "cap6", ("nodejs22",), {}, None, TAG)
+            self.assertFalse([r for r in doc["records"] if r.get("label") in ("cvelist-bulk", "cvelist-tag")])
+            with self.assertRaisesRegex(proof.ProofError, "is not a tag name"):
+                proof.capturar(self.tmp / "cap4", ("nodejs22",), {}, None, "../x")
+
+    def with_package(self, members, outer=("cves.zip",), name="f") -> Fixture:
+        fixture = Fixture(self.tmp / name)
+        bulk = package_of(members, outer)
+        fixture.bodies["cvelist-bulk"] = ("cvelist-bulk", bulk, {})  # the release answer publishes its size and SHA-256
+        fixture.pinned.update(bytes=len(bulk), sha256=sha(bulk))
+        return fixture
+
+    def test_a_package_whose_members_conflict_is_never_read(self):
+        # #217/7385503797 (Codex A): two physical members under one name, and a read by name returns the last one and
+        # hides the first. The package is refused before any record is read: a name held twice whatever its bytes, and
+        # a CVE under two names with different bytes, even when one of them is outside the scope of the scan.
+        plain = members_in(package(RECORDS))
+        path = next(n for n, _ in plain if n.endswith("/CVE-2026-58055.json"))
+        other = json.dumps(record("CVE-2026-58055", vendor="nghttp2", product="nghttp2")).encode()  # the same cveId
+        zlib_path = next(n for n, _ in plain if n.endswith("/CVE-2026-90002.json"))
+        not_zlib = json.dumps(record("CVE-2026-90002")).encode()  # names no zlib: the scan at d744e849 never compared it
+        cases = {
+            "one path, conflicting bytes": (plain + [(path, other)], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "one path, the same bytes": (plain + [(path, dict(plain)[path])], ("cves.zip",), f"the archive of the cvelistV5 package holds {path} twice"),
+            "the outer archive holds its name twice": (plain, ("cves.zip", "cves.zip"),
+                                                       "the cvelistV5 package holds cves.zip twice"),
+            "two paths, conflicting bytes": (plain + [("b/" + path, other)], ("cves.zip",),
+                                             "CVE-2026-58055 appears twice with different bytes"),
+            "two paths, one outside the scope": (plain + [("b/" + zlib_path, not_zlib)], ("cves.zip",),
+                                                 "CVE-2026-90002 appears twice with different bytes"),
+        }
+        for case, (members, outer, reason) in cases.items():
+            with self.subTest(case=case):
+                slug = case.replace(" ", "-").replace(",", "")
+                fixture = self.with_package(members, outer, slug)
+                proposal = self.cut(fixture, name=slug + "-out")
+                self.assertIs(proposal["cvelist"]["usable"], False)
+                self.assertIn(f"the package cannot be read: {reason}", proposal["cvelist"]["reason"])
+                for unit in proposal["units"].values():  # nothing decided from an unread package
+                    self.assertEqual(unit["zlib"]["state"], "INCONCLUSIVE")
+                self.assertFalse(list((self.tmp / (slug + "-out")).rglob("CVE-*.json")))  # no record cut
+                with self.assertRaisesRegex(proof.ProofError, re.escape(reason)):  # the capture reads it as the cut
+                    proof.scan_package(fixture.root / "capture" / "files" / "cvelist-bulk")
+
+    def test_a_record_under_two_paths_with_the_same_bytes_is_one_record(self):
+        # the rule of the c1 (d41_closure.scan_cvelist), kept: one CVE under two names with the same bytes is that record
+        plain = members_in(package(RECORDS))
+        path, body = next((n, b) for n, b in plain if n.endswith("/CVE-2026-58055.json"))
+        proposal = self.cut(self.with_package(plain + [("b/" + path, body)], name="two"), name="two-out")
+        self.assertIs(proposal["cvelist"]["usable"], True)
+        self.assertEqual(proposal["units"], self.cut(Fixture(self.tmp / "plain"), name="plain-out")["units"])
+        self.assertEqual((self.tmp / "two-out" / "cvelist" / "CVE-2026-58055.json").read_bytes(), body)
 
 
 GNUPG_TOOLS = ("bash", "gpg", "gpgv", "sha256sum")
