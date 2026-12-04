@@ -1052,24 +1052,27 @@ class RawMeasurementTests(unittest.TestCase):
         manifests.append({'digest': 'sha256:' + 'e' * 64, 'platform': {'os': 'unknown', 'architecture': 'unknown'}})
         return json.dumps({'schemaVersion': 2, 'manifests': manifests}).encode()
 
-    def fake_run(self, versions=None, machines=None, failing=None, index=None, **change):
+    def fake_run(self, versions=None, machines=None, failing=None, index=None, transient=(), **change):
         """The docker of a host: ``manifest inspect`` answers the index, ``pull`` nothing, ``uname -m`` the machine of
-        the platform (or ``machines``), the measurement the process; ``failing`` names the call that exits non-zero."""
+        the platform (or ``machines``), the measurement the process; ``failing`` names the call that always exits
+        non-zero, ``transient`` the calls whose first try exits non-zero."""
+        tried = set()
+        def fails(kind, name):
+            if failing == kind or (kind in transient and kind not in tried):
+                tried.add(kind)
+                raise ValueError(f'{name}: exit 1; veja stdout/stderr')
         def run(argv, out, name, env=None, timeout=600):
             argv = [str(a) for a in argv]
             self.calls.append(argv)
             if argv[1] == 'manifest':
-                if failing == 'index':
-                    raise ValueError(f'{name}: exit 1; veja stdout/stderr')
+                fails('index', name)
                 return self.index() if index is None else index
             arch = argv[argv.index('--platform') + 1].split('/')[1]
             if argv[1] == 'pull':
-                if failing == 'pull':
-                    raise ValueError(f'{name}: exit 1; veja stdout/stderr')
+                fails('pull', name)
                 return b''
             if argv[argv.index('--entrypoint') + 1] == '/usr/bin/uname':
-                if failing == 'platform':
-                    raise ValueError(f'{name}: exit 125; veja stdout/stderr')
+                fails('platform', name)
                 return ((machines or {}).get(arch, gate.ARCHES[arch]) + '\n').encode()
             mount = argv[argv.index('-v') + 1].split(':')[0]
             node = Path(mount) / 'node'
@@ -1181,12 +1184,26 @@ class RawMeasurementTests(unittest.TestCase):
             self.medir()
         self.assertEqual([a[a.index('--platform') + 1] for a in self.measurements()], ['linux/amd64'])
         self.assertFalse((self.dir / 'out' / 'arm64' / 'bin').exists())
-        for failing in ('index', 'pull', 'platform'):
+        # a read of the registry is tried twice, then refused; the container that proves the platform, once
+        for failing, verb, tries in (('index', 'manifest', 2), ('pull', 'pull', 2), ('platform', 'run', 1)):
             self.calls.clear()
             with self.subTest(failing=failing), self.fake_run(failing=failing), \
-                    self.assertRaisesRegex(ValueError, 'runtime-' + failing + ': exit'):
+                    self.assertRaisesRegex(ValueError, 'runtime-' + failing + ('-retry' if tries == 2 else '') + ': exit'):
                 self.medir('out-' + failing)
             self.assertEqual(self.measurements(), [])
+            self.assertEqual(len([a for a in self.calls if a[1] == verb]), tries)
+
+    def test_a_transient_failure_of_a_registry_read_is_tried_once_more_and_never_a_container(self):
+        for kind, verb in (('index', 'manifest'), ('pull', 'pull')):
+            self.calls.clear()
+            with self.subTest(kind=kind), self.fake_run(transient={kind}):
+                doc = self.medir('out-transient-' + kind)
+            self.assertEqual(len(doc['subjects']), 2)
+            self.assertEqual(len([a for a in self.calls if a[1] == verb]), 3)  # one retry, then one call for arm64
+        self.calls.clear()
+        with self.fake_run(transient={'platform'}), self.assertRaisesRegex(ValueError, 'runtime-platform: exit'):
+            self.medir('out-transient-platform')
+        self.assertEqual(len([a for a in self.calls if '/usr/bin/uname' in a]), 1)
 
     def test_a_runtime_named_by_tag_is_refused_before_any_container(self):
         cases = [('RAW_RUNTIME', 'docker.io/library/python:3.15-trixie'), ('RAW_RUNTIME', 'python@sha256:' + 'a' * 64),

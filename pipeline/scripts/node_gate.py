@@ -989,6 +989,16 @@ def elf_of(binary):
     return struct.unpack_from('<H', binary, 18)[0]
 
 
+def registry_read(args, dest, name):
+    """A read of the registry by digest (the index, the manifest and layers of one platform), tried at most twice: the
+    bytes are content-addressed, so a second try after a transient failure reads the same thing. The first failure is
+    kept as ``<name>.*``, the second try as ``<name>-retry.*``. Never used for a container that runs."""
+    try:
+        return run(args, dest, name)
+    except ValueError:
+        return run(args, dest, name + '-retry')
+
+
 def raw_runtime(arch, dest):
     """The runtime image of one platform, present and proven right before its own measurement; returns its reference
     (#218/7402381068: a fresh runner has no copy, and ``--pull=never`` alone ended the hosted capture with exit 125).
@@ -1000,7 +1010,7 @@ def raw_runtime(arch, dest):
         RAW_RUNTIME_PLATFORMS.get(arch, ''))
     if index is None or reference is None:
         raise ValueError('a imagem de execução não está fixada por digest')
-    listed = run(['docker', 'manifest', 'inspect', RAW_RUNTIME], dest, 'runtime-index')
+    listed = registry_read(['docker', 'manifest', 'inspect', RAW_RUNTIME], dest, 'runtime-index')
     try:
         entries = [m['digest'] for m in json.loads(listed)['manifests']
                    if m['platform']['os'] == 'linux' and m['platform']['architecture'] == arch]
@@ -1008,7 +1018,7 @@ def raw_runtime(arch, dest):
         raise ValueError('o índice da imagem de execução não é legível') from None
     if entries != [reference.group(1)]:
         raise ValueError(f'{arch}: o digest da plataforma não é a entrada linux/{arch} do índice fixado')
-    run(['docker', 'pull', '--platform', 'linux/' + arch, reference.group(0)], dest, 'runtime-pull')
+    registry_read(['docker', 'pull', '--platform', 'linux/' + arch, reference.group(0)], dest, 'runtime-pull')
     machine = run(['docker', 'run', '--rm', '--pull=never', '--platform', 'linux/' + arch, '--network', 'none',
                    '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                    '--entrypoint', '/usr/bin/uname', reference.group(0), '-m'], dest, 'runtime-platform')
