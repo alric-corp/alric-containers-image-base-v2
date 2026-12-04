@@ -4,13 +4,9 @@ name: Factory - Agendamento do ciclo DEV (avaliacao)
 run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
 
 on:
-  # Two daily slots, in UTC; the same two expressions are in SCHEDULE_CRONS of the evaluator (a test reads both).
-  #   17 11 * * *  =  11:17 UTC  =  08:17 in Sao Paulo (UTC-3, no daylight time)
-  #   17 23 * * *  =  23:17 UTC  =  20:17 in Sao Paulo (the later safe window of the same day)
-  # Minute 17, off the start of the hour (the high-load time GitHub names). Two a day, inside the 12 a day authorized.
+  # Twelve daily slots at minute 17 of the even UTC hours. The evaluator declares the same expression.
   schedule:
-    - cron: '17 11 * * *'
-    - cron: '17 23 * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       sha:
@@ -35,7 +31,7 @@ on:
       expected_interval_minutes:
         description: The interval between two evaluations the schedule is expected to keep, in minutes; the record says how late this one is
         required: false
-        default: '1440'
+        default: '120'
         type: string
 
 permissions:
@@ -62,11 +58,11 @@ jobs:
       contents: read
     env:
       # A scheduled run has no inputs: the commit is the one it runs, the mode is fixed, the whole catalog is evaluated
-      # and the interval is the 720 minutes between the two slots (a mode input is never read on the schedule).
+      # and the interval is the 120 minutes between slots.
       DISPATCH_SHA: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}
       DISPATCH_MODE: ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}
       DISPATCH_UNITS: ${{ github.event_name == 'schedule' && '' || inputs.units }}
-      DISPATCH_INTERVAL: ${{ github.event_name == 'schedule' && '720' || inputs.expected_interval_minutes }}
+      DISPATCH_INTERVAL: ${{ github.event_name == 'schedule' && '120' || inputs.expected_interval_minutes }}
     steps:
       - name: Check dispatch origin
         timeout-minutes: 2
@@ -79,9 +75,9 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) ;;
             schedule)
-              [ "$SCHEDULE_CRON" = '17 11 * * *' ] || [ "$SCHEDULE_CRON" = '17 23 * * *' ] || fail "unexpected schedule expression"
+              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || fail "unexpected schedule expression"
               [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"
-              [ "$DISPATCH_INTERVAL" = 720 ] || fail "a scheduled run keeps the 720 minute interval" ;;
+              [ "$DISPATCH_INTERVAL" = 120 ] || fail "a scheduled run keeps the 120 minute interval" ;;
             *) fail "manual dispatch or the declared schedule required" ;;
           esac
           [ "$GITHUB_REPOSITORY" = alric-corp/alric-containers-image-base-v2 ] || fail "unexpected repository"
