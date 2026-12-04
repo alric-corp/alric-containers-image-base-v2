@@ -2,12 +2,12 @@
 
 | Informação | Valor |
 | --- | --- |
-| Data | 2026-11-02 |
+| Data | 2026-11-02; atualizado em 2026-12-04 (reserva 5, [#36/7416186407](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7416186407), item 3) |
 | Tarefa | KI-38, [Issue #53](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53): M4-06 e R6 do roadmap; origem `LOCAL:ENTRADA-DEFINICAO`; entrada da [KI-39](https://github.com/alric-corp/alric-containers-image-base-v2/issues/54) |
 | Pedido | [`IMPLEMENTATION_REQUEST`](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6591100064) reemitido pelo Kiro Conductor em 2026-11-02T23:26:42Z; SHA-256 do corpo `3e6409eaddddbf7e9130495ac82e77afdbb1fcb1bc02fecf155b597a9e4f9d74`, igual ao do [registro da retomada](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6591100523) |
-| Estado | **PROPOSTA documental e offline.** Nada aqui foi executado, habilitado, aplicado ou ensaiado. Este documento não registra GO, não aponta consumidores, não habilita workflow nem cron e não escolhe nenhuma opção pelo owner |
-| Base | `573cbfe588f3a16cdc9bbd563435f93f7e711c37`, o `develop` local e remoto desde 2026-11-02 |
-| Autor | Claude Code, sessão E. Revisão independente: Codex, sessão B. Aceite: owner, depois do PASS |
+| Estado | **PROPOSTA documental e offline.** Nada aqui foi executado, habilitado, aplicado ou ensaiado. Este documento não registra GO, não aponta consumidores, não habilita workflow nem cron e não escolhe nenhuma opção pelo owner. A atualização de 2026-12-04 só troca fatos e fontes por leituras GET novas (§0.3, L-13 a L-26) e separa quatro estados por critério (§0.1, §3.0). Nenhum gate passa a CUMPRIDO, porque nenhum aceite do owner é citado |
+| Base | texto de 2026-11-02 em `573cbfe588f3a16cdc9bbd563435f93f7e711c37`; atualização de 2026-12-04 sobre o `develop` `707d3a6b77786184d555f191675090b1dd5bb85e`. Os aliases do §0.2 seguem apontando para os objetos de 2026-11-02, e cada fato novo cita a leitura L-nn |
+| Autor | texto de 2026-11-02: Claude Code, sessão E (PASS [6731375326](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6731375326) e aceite [6732202542](https://github.com/alric-corp/alric-containers-image-base-v2/issues/53#issuecomment-6732202542), ponta `58cabfff`). Atualização de 2026-12-04: Kiro Worker. Revisão independente da atualização: Codex A, sem autoria. Aceite: owner, depois do PASS |
 | Arquivo | só este, novo |
 
 ## 0. Como ler
@@ -25,6 +25,17 @@ Cada afirmação normativa leva uma marca:
 Uma afirmação que vem de uma entrega sem aceite do owner (§0.2, estado "proposta") é sempre dita como "a proposta da KI-nn". Ela nunca vira [REQ] aqui, e um gate que dependa dela fica como lacuna.
 
 **Estados de um gate.** **CUMPRIDO** exige a evidência citada e aceita. **LACUNA** é tudo o que não tem essa evidência, inclusive o que tem só uma parte dela. Nenhum gate está CUMPRIDO nesta data. Nenhuma contagem de cartões, Issues ou cenários substitui a evidência de R1 a R7 {RM:14}.
+
+**Quatro estados por critério (acrescentado em 2026-12-04).** Cada critério R1 a R7 é lido em quatro estados separados. Um estado não implica o seguinte:
+
+| Estado | O que afirma | O que não afirma |
+| --- | --- | --- |
+| **I. Capacidade integrada** | o código, o workflow ou o documento está na `develop`, com PR mergeado e CI verde | que esteja ligado ou que tenha rodado |
+| **H. Capacidade habilitada** | a variável, a política ou o ato do owner que a liga existe, lido por GET | que tenha produzido um resultado |
+| **P. Prova operacional** | uma execução hospedada real, com run, ZIP e leitura independente citados | que o owner aceitou, ou que cubra todo o texto do critério |
+| **A. Aceite (owner)** | decisão do owner que cita o critério e a evidência | nada além do escopo que ela nomeia |
+
+**CUMPRIDO** exige o estado A citado para o critério inteiro. Sem esse aceite, o critério fica em LACUNA, ainda que I, H e P estejam preenchidos. O GO ou NO_GO do owner continua sendo uma decisão separada (F8); este documento não declara GO.
 
 ### 0.2 Fontes
 
@@ -87,6 +98,25 @@ Na base, os mesmos documentos estão aqui: [roadmap](roadmap-v2.md), [decisões 
 | L-11 | `GET /repos/{repo}/issues?state=all` | 23:28:30Z | estado de cada Issue citado nos §3, §9 e §10 |
 | L-12 | `GET` dos comentários de aceite e de decisão citados no §0.2 e do #12 | 23:28:45Z | os registros citados, com o SHA aceito no marcador de cada um |
 
+**Leituras de 2026-12-04 (atualização da reserva 5).** Só GET, sem AWS, sem despacho. Instantes em UTC, de 20:30Z a 20:57Z, sobre o `develop` `707d3a6b77786184d555f191675090b1dd5bb85e`. Cada uma vale para aquele instante. Valores de variáveis não são copiados, só a existência ou o estado já registrado em comentário.
+
+| ID | Leitura | Resultado |
+| --- | --- | --- |
+| L-13 | `GET /repos/{repo}` e `/branches/develop` | repositório público; branch padrão `develop`, `protected: true`, ponta `707d3a6b` |
+| L-14 | `GET /branches/develop/protection` | checks obrigatórios `Suite and architecture tests (Python 3.15)` e `identity-gate`, com `strict: true`; `allow_force_pushes` e `allow_deletions` falsos; `required_signatures`, `enforce_admins` e `required_linear_history` falsos; a resposta não traz regra de revisão obrigatória de PR |
+| L-15 | `GET /rulesets` e `/rules/branches/develop` | listas vazias |
+| L-16 | `GET /git/matching-refs/heads/main` e `/tags`; `GET /branches/main` | nenhuma ref `main` e nenhuma tag. O endpoint `/branches/main` respondeu com a branch `develop` (nome `develop`), e este plano não interpreta o motivo |
+| L-17 | `GET /environments` | 1 Environment, `copilot`; nenhum Environment da V2 |
+| L-18 | `GET /actions/variables` (nomes) | existem `CYCLE_DEV_SCHEDULE_ENABLED` (valor `true`) e as variáveis DEV de conta, role operacional, bucket de registros e ECR; `CYCLE_HOM_ENABLED` responde 404 (ausente) |
+| L-19 | `GET /commits/707d3a6b…/check-runs` | os dez checks de CI em `success` (os dois obrigatórios entre eles); `Run the DEV cycle` sem conclusão |
+| L-20 | `GET /pulls/{n}` | #367, #368, #369, #370, #371, #372, #373, #376, #377 e #318 mergeados; #374 (PlanRecovery), #379 (ato 7) e #363 (documentação) abertos |
+| L-21 | `GET` de [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) e [#36/7416186407](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7416186407) | as decisões do owner de 04/12 e as perguntas que seguem abertas (§8.2) |
+| L-22 | `GET` dos comentários recentes de #179, #240, #44, #50, #52, #55 e #218 | ciclo `schedule`, elo DEV→HOM, PlanRecovery, runbooks, matriz de paridade, jornada do consumidor e ato 7 (citados onde usados) |
+| L-23 | `GET /actions/artifacts/{id}/zip` dos ZIPs `scan-evidence-1` (15837631125), `publish-evidence-1` (15837606555), `sbom-and-build-inputs-1` (15836999033) e `signing-evidence-1` (15838015344) do run `47326771153/a1`; o SHA-256 dos três primeiros confere com o `digest` da API, e o da assinatura não tem `digest` na API | conteúdo aberto e lido (§3.5) |
+| L-24 | `GET` do ZIP 15837860608 do run `47327407522/a1` (registro) | `register.json`, `record.json` e preflight S3 lidos (§3.5) |
+| L-25 | `GET` de [#20/6731211911](https://github.com/alric-corp/alric-containers-image-base-v2/issues/20#issuecomment-6731211911) e do estado de #20, #65, #41 e #42 | read-back de 2026-11-09 da role única; #20 aberta, #65, #41 e #42 fechadas (§3.7) |
+| L-26 | `GET` de #53 e #54 | #53 aberta, com PASS e aceite de 2026-11-09 da ponta `58cabfff`; #54 aberta e sem comentários |
+
 ## 1. Objetivo e limites
 
 O objetivo é dar ao owner a sequência, os gates, as evidências e os critérios GO/NO_GO para começar a operar a V2 e apontar consumidores ao ECR dela, com rollback só por recovery da própria V2 (#53 §2). A M4-06 pede três coisas: consumidores no ECR da V2, contrato de verificação do consumidor republicado e rollback por recovery da própria V2 {RM:120}. R6 exige um runbook executado e um checklist de entrada em operação assinado pelo owner {RM:23}.
@@ -104,6 +134,32 @@ Fora deste documento, pelo pedido e pelo §5 do #53:
 
 ## 2. Estado de partida
 
+### 2.0 Estado em 2026-12-04
+
+Esta tabela substitui, para os fatos, a de 2026-11-02 do §2.1. Cada linha cita a leitura do §0.3. "Lido" quer dizer lido por GET naquele instante, e não aceito pelo owner.
+
+| Item | Estado em 2026-12-04 | Fonte |
+| --- | --- | --- |
+| Código e `develop` | ponta `707d3a6b`, publicada; repositório público; CI de push da ponta com os dez checks em `success` | L-13, L-19 |
+| Proteção | `develop` protegida: dois checks obrigatórios com `strict`, sem force-push nem deleção; sem rulesets; sem exigência de revisão de PR na resposta | L-14, L-15 |
+| `main`, tags | nenhuma ref `main` e nenhuma tag; a branch padrão é `develop` | L-16 |
+| Workflows da V2 na `develop` | 29 arquivos de workflow, entre eles ciclo (`cycle-dev`, `cycle-schedule`, `cycle-observe-dev`, `cycle-facts`), `build-scan-publish-dev`, `sign-dev`, `release-register-dev`, `approve-policy-dev`, `promote-dev`, `independent-read-dev`, `inspect-dev`, `consumer-smoke-dev`, `health-collect-dev`, `approve-policy-hom`, `promote-hom`, `recover-hom`, `hom-d57-readback` e o ato 7 (`coverage-capture`, `coverage-capture-proof`) | árvore de `707d3a6b` |
+| Ciclo `schedule` em DEV | o primeiro ciclo iniciado por `schedule` chegou à leitura independente `47328429528/a1` (`go1-26` `PROMOTED`, `complete=true`, `coherent=true`), sobre `dc9bfeea` ([#179/7412426753](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7412426753), via [#240/7415449579](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7415449579)). A cadência passou a duas horas (#377). **O slot das 20:17Z de 04/12 foi `CRON_AUSENTE`**, e o de 04/12 11:17Z também ([#179/7423823399](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7423823399), [#179/7423853825](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7423853825)) | L-18, L-22 |
+| DEV completa (R2, R5) | cadeia `go1-26`: build/scan/publicação `47326771153/a1`, assinatura `47327128769/a1`, registro `47327407522/a1`, smoke, política, promoção `47327997285/a1` e leitura independente `47328429528/a1`. D54: `promote` `47064466464/a1` | L-22, L-23, L-24 |
+| HOM | IaC HOM aplicada e conferida por agente distinto do escritor, com D57 hospedada (#41 fechada, [#41/7380834406](https://github.com/alric-corp/alric-containers-image-base-v2/issues/41#issuecomment-7380834406)); primeira promoção HOM `47150577464/a1` aceita em [#42/7399010511](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42#issuecomment-7399010511) (#42 fechada); retenção HOM preparada no #318, mergeado | L-20, L-25 |
+| Elo DEV→HOM | integrado no #367 (merge `b31cfa20`), **desligado**: `CYCLE_HOM_ENABLED` ausente até o ato 3a, autorizado sob condição em [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) (§2). As condições "unidade naturalmente elegível" e "pré-registro" não estavam cumpridas na leitura de [#240/7423826368](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7423826368) | L-18, L-21 |
+| Recovery | `recover-hom.yml` instalado; **zero execuções de recovery** (#44/7401659301 e leituras seguintes). O `PlanRecovery` somente leitura está no PR #374 (aberto, `f07da62d`), com PASS de identidade [#44/7419715270](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44#issuecomment-7419715270) e PASS do delta de testes [#44/7421910682](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44#issuecomment-7421910682), e recomposição pedida sobre a `develop` em [#44/7419198385](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44#issuecomment-7419198385). O ensaio R4 está autorizado sob condição (PlanRecovery revisado, runbook, alvo histórico V2 válido, janela admitida) em [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) (§3) | L-20, L-21, L-22 |
+| Runbooks | `resume` e `reconcile` na `develop`; `recover-hom` integrado no #368 (merge `c04c4879`), com a atualização para o `PlanRecovery` pendente do #374 (§14) | L-20, L-22 |
+| Ato 7 (cobertura) | captura `47364374402/a1` e prova `47366253678/a1` com recusa `HOLD D46_NOT_PASSED`, lida por agente sem autoria da prova ([#218/7421074646](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7421074646)); o PR de ativação #379 está aberto (PASS [#218/7421281608](https://github.com/alric-corp/alric-containers-image-base-v2/issues/218#issuecomment-7421281608)), sem integração na leitura | L-20, L-22 |
+| Matriz de paridade (R1, M4-05) | PR #369 mergeado (merge `8f972d3a`): `matriz-paridade-ki-37-provas-existentes.md`, com `CR` 4, `CR parcial` 15, `TC` 36, `TC parcial` 5 e `ND` 17 sobre os 77 cenários | árvore de `707d3a6b`; L-20 |
+| Consumidores | a jornada verificável está em [jornada-consumidor-v2.md](jornada-consumidor-v2.md) e o ensaio offline em [ensaio-jornada-consumidor-r47062944127.md](ensaio-jornada-consumidor-r47062944127.md) (#371). O modo opt-in de verificação no `consumer-smoke-dev.yml` entrou no #376 (merge `707d3a6b`). **Nenhum consumidor foi apontado**, e a execução hospedada do modo `verify` é uma faixa ainda a registrar ([#55/7423963696](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7423963696)). Destino da jornada: o próprio repositório, por decisão de [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) (§4) | L-20, L-21, L-22 |
+| Saúde (#49) | o coletor `health-collect-dev` só coleta; nenhum workflow classifica ou entrega relatório de saúde. A #49 foi retomada pela OP 1 em [#49/7416189170](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49#issuecomment-7416189170); o cron de saúde é do owner | L-22 |
+| Role operacional | uma role única por ambiente (D53); read-back de 2026-11-09 da role de DEV com as inline e trust lidas; a emenda CL-10 aguarda o aceite depois dos dois PASS ([#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §1) | L-21, L-25 |
+
+### 2.1 Estado em 2026-11-02 (histórico, mantido)
+
+Os fatos abaixo são os do texto original. Não valem como estado atual e ficam só como registro do que mudou.
+
 | Item | Estado em 2026-11-02 | Fonte |
 | --- | --- | --- |
 | Código e contratos | `develop` local e remoto em `573cbfe`; a CO-06 (Terraform e driver S3) está integrada | L-02; [#12](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12) |
@@ -120,12 +176,26 @@ Fora deste documento, pelo pedido e pelo §5 do #53:
 
 Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o responsável, o ponto de parada, a janela e o resultado esperado do ensaio da KI-39. **Os sete estão em LACUNA.**
 
+### 3.0 Quatro estados por critério (leitura de 2026-12-04)
+
+Texto literal de R1 a R7: [roadmap-v2.md](roadmap-v2.md) §1, preservado sem alteração. As colunas são as do §0.1. A coluna A está vazia em todos os critérios: nenhum aceite do owner cita R1 a R7 por inteiro. Os aceites que existem cobrem entregas parciais (por exemplo [#42/7399010511](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42#issuecomment-7399010511), a primeira promoção HOM) e não substituem o aceite do critério.
+
+| Critério | I. Capacidade integrada | H. Capacidade habilitada | P. Prova operacional | A. Aceite (owner) | Situação |
+| --- | --- | --- | --- | --- | --- |
+| **R1**, paridade (77 cenários, offline) | matriz KI-36 e relatório de provas hospedadas existentes (#369, merge `8f972d3a`); suíte de 4.187 testes da matriz D45 do #367 em Python 3.15 ([#240/7404031039](https://github.com/alric-corp/alric-containers-image-base-v2/issues/240#issuecomment-7404031039), lida em 2026-12-04; a matriz do #374, de 4.190 testes, vale só para a árvore dela, [#44/7417438954](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44#issuecomment-7417438954)) | não se aplica: R1 é offline | `CR` 4, `CR parcial` 15, `TC` 36, `TC parcial` 5, `ND` 17. A coluna `CR` é prova hospedada e não substitui a rastreabilidade offline | nenhum | LACUNA |
+| **R2**, promoção DEV | `promote-dev.yml`, `independent-read-dev.yml`, `cycle-schedule.yml` e o resto da cadeia na `develop` | `CYCLE_DEV_SCHEDULE_ENABLED=true`. O ciclo `schedule` perdeu os slots de 04/12 11:17Z e 20:17Z | uma unidade (`go1-26`) promovida, com leitura independente `47328429528/a1`; promoção DEV D54 `47064466464/a1` (`workflow_dispatch`, `success`, lida em L-22). **Não há** execução hospedada com várias unidades nem com falha isolada da unidade Python | nenhum | LACUNA |
+| **R3**, HOM | IaC HOM aplicada (#41 fechada), `promote-hom.yml`, `approve-policy-hom.yml`, elo DEV→HOM (#367) | elo desligado (`CYCLE_HOM_ENABLED` ausente); ato 3a autorizado sob condição, com duas condições ainda abertas na leitura de 20:48Z | uma promoção HOM manual `47150577464/a1` (ZIP 15749992745), lida por agente independente. O elo automático nunca rodou. Cenários HOM negativos `LC-14`, `LC-25`, `LC-36` em `ND` | nenhum para o critério. Existe só o aceite parcial da primeira promoção HOM (#42/7399010511). A D8 segue aberta | LACUNA |
+| **R4**, recovery | `recover-hom.yml`, `recovery_dispatch.py` e o runbook (#368) na `develop`. `PlanRecovery` no PR #374, **não integrado** | `recovery_execution` e a janela não existem; ensaio autorizado só sob as condições de [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) (§3) | **nenhuma execução** de recovery, nenhum alvo histórico V2 distinto já confirmado | nenhum | LACUNA |
+| **R5**, build e gates por unidade | `build-scan-publish-dev.yml`, `sign-dev.yml`, `release-register-dev.yml` e o verificador (CL-14, incremento 1) | os workflows rodam por dispatch ou pelo ciclo; a identidade de assinatura depende da DEC-35, sem registro lido | run `47326771153/a1` e cadeia seguinte, lidos nos ZIPs (§3.5): scan sem achados, SPDX 2.3, provenance SLSA v0.2 do workflow, assinaturas e registro `CREATED` com leitura de volta | nenhum | LACUNA |
+| **R6**, operação | workflows de dispatch e cron, trava por destino, kill switches por política, runbooks `resume`, `reconcile` e `recover-hom`, jornada do consumidor | cron DEV ligado; cron HOM e cron de saúde fora, por decisão do owner; nenhum consumidor apontado | ciclo `schedule` até a leitura independente (uma vez); coleta de saúde manual só de leitura; `recover` sem ensaio; o runbook de entrada só existe no ensaio da KI-39 (#54, sem comentários) | nenhum | LACUNA |
+| **R7**, governança | ADR-0001 e `CONTRIBUTING.md` na `develop`; IaC e IAM versionados; `develop` protegida (§3.7) | proteção ativa com dois checks obrigatórios; sem ruleset; **nenhuma ref `main`** | PRs mergeados com CI de push verde (por exemplo #376, #369); read-back de 2026-11-09 da role única na #20, que segue aberta | nenhum. A pergunta sobre `main` está aberta (§8.2) | LACUNA |
+
 ### GR-1 — R1, paridade de comportamento
 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** suíte verde com a rastreabilidade completa dos 77 cenários do catálogo, offline {RM:18} |
-| Estado atual | a CL-05A está PARCIAL {CL05:11}. A proposta da KI-36 conta 22 cenários sem prova offline e 5 só com a regra, e conclui que R1 não está cumprido {K36:282} |
+| Estado atual | **2026-12-04:** ver §3.0. O #369 integrou o relatório de provas hospedadas existentes sobre os 77 cenários (`CR` 4, `CR parcial` 15, `TC` 36, `TC parcial` 5, `ND` 17). Esse relatório não dá PASS de cenário e não substitui a rastreabilidade offline que R1 exige. A contagem de 22 cenários sem prova offline (2026-11-02) não foi relida nesta atualização e continua **não verificada**. **2026-11-02:** a CL-05A está PARCIAL {CL05:11}. A proposta da KI-36 conta 22 cenários sem prova offline e 5 só com a regra, e conclui que R1 não está cumprido {K36:282} |
 | Situação | **LACUNA** |
 | Responsável | Conductor despacha as provas que faltam; Codex revisa; owner aceita. Definição: [KI-36](https://github.com/alric-corp/alric-containers-image-base-v2/issues/51), proposta em revisão |
 | Ponto de parada | um cenário sem prova offline impede o GO {RM:14}. R1 não depende de AWS |
@@ -137,7 +207,7 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** relatório da execução pela CLI e leitura AWS independente {RM:19}, com GO/NO_GO antes da primeira escrita e `inspect` e leitura independente depois do `promote` {CL09:856-862} |
-| Estado atual | nenhuma execução. A cadeia AWS-1 e AWS-2 do roadmap {RM:131-152} depende da CO-05, da CO-07, da CO-08, da KI-08, da KI-09, da KI-10, da KI-20 à KI-24 e da [KI-21](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36), todas com o Issue aberto (L-11) e nenhuma entre as entregas aceitas. O protocolo G1 está aceito {K30:9}. As identidades da KI-31 e a evidência da KI-32 são propostas {K31:54} {K32:6} |
+| Estado atual | **2026-12-04:** há execuções hospedadas reais em DEV (§2.0, §3.0): promoção D54 `47064466464/a1` e o ciclo `schedule` com `go1-26` promovido e lido por leitura independente `47328429528/a1`. Cada uma cobre uma unidade. A cadência de duas horas perdeu os slots de 11:17Z e 20:17Z de 04/12 (L-22). Falta evidência de uma release com várias unidades e da falha local isolada da unidade Python. Se o ciclo automático basta para a redação de R2 é pergunta do owner (§8.2). **2026-11-02:** nenhuma execução. A cadeia AWS-1 e AWS-2 do roadmap {RM:131-152} dependia da CO-05, da CO-07, da CO-08, da KI-08, da KI-09, da KI-10, da KI-20 à KI-24 e da [KI-21](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36), todas com o Issue aberto (L-11) e nenhuma entre as entregas aceitas. O protocolo G1 está aceito {K30:9}. As identidades da KI-31 e a evidência da KI-32 são propostas {K31:54} {K32:6} |
 | Situação | **LACUNA** |
 | Responsável | owner autoriza a janela e aplica a fundação (DEC-12 {LEV:63-68}); operador da janela; Kiro faz a leitura independente {CL09:862}; Codex revisa |
 | Ponto de parada | o NO_GO da CL-09 {CL09:860} e as interrupções do protocolo G1 {K30:266} |
@@ -149,7 +219,7 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** execução controlada em HOM e evidência: ambiente HOM pela IaC da V2, `PlanPromotion` e `ExecutePromotion` HOM com cópia por digest, barreira por fase, registro HOM e revisor humano pela D8 {RM:20} |
-| Estado atual | a interface G4/G6 está definida e aceita {K25:8-9}. A fase de execução, que junta o apply HOM e a promoção HOM, é adiada e depende do owner {K25:272-273}. O ambiente HOM não existe {CL10:42}. A política HOM está desligada {PHOM:5} |
+| Estado atual | **2026-12-04:** o ambiente HOM existe: a IaC foi aplicada e conferida por agente distinto do escritor, e a D57 hospedada passou ([#41/7380834406](https://github.com/alric-corp/alric-containers-image-base-v2/issues/41#issuecomment-7380834406), #41 fechada). Há uma promoção HOM real, manual, com cópia por digest: `47150577464/a1`, ZIP 15749992745, aceita em [#42/7399010511](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42#issuecomment-7399010511) (#42 fechada). O elo automático DEV→HOM está integrado (#367) e desligado (`CYCLE_HOM_ENABLED` ausente, L-18); o ato 3a está autorizado sob condição e a seleção natural de `nodejs24` ainda não ocorreu. Os cenários HOM negativos `LC-14`, `LC-25` e `LC-36` seguem `ND`. A D8 e a barreira por fase com execução negativa seguem sem prova hospedada lida. **2026-11-02:** a interface G4/G6 está definida e aceita {K25:8-9}. A fase de execução, que junta o apply HOM e a promoção HOM, era adiada e dependia do owner {K25:272-273}. O ambiente HOM não existia {CL10:42}. A política HOM estava desligada {PHOM:5} |
 | Situação | **LACUNA** |
 | Responsável | [KI-26](https://github.com/alric-corp/alric-containers-image-base-v2/issues/41) (IaC HOM) e [KI-27](https://github.com/alric-corp/alric-containers-image-base-v2/issues/42) (execução HOM), sem entrega aceita; owner decide a D8 {DP:62} (DEC-16 {LEV:123-124}) e as decisões abertas da KI-25 {K25:303-308} |
 | Ponto de parada | **[REQ]** HOM é global, sem promoção parcial {CL05:28}; imagem ausente em HOM recusa tudo {CL05:247} |
@@ -161,7 +231,7 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** `PlanRecovery` e execução, com re-scan e trust válidos, motivo registrado e hold pós-recovery, e P1 a P3 decididas; execução controlada e evidência {RM:21} |
-| Estado atual | `PlanRecovery` [A] {CL05:66}; a CLI recusa `recover` {CL09:555}; recovery fora da CL-09 {CL09:1031}. A definição da KI-28 é proposta sem revisão {K28:26-29}. A [KI-29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44), de execução, tem o Issue aberto (L-11) e nenhuma entrega aceita |
+| Estado atual | **2026-12-04:** `recover-hom.yml`, `recovery_dispatch.py` e o runbook `recover-hom.md` (#368) estão na `develop`. **Nenhuma execução de recovery.** O `PlanRecovery` somente leitura está no PR #374, aberto e não integrado, com os PASS de identidade e de testes citados no §2.0 e recomposição sobre a `develop` pedida em [#44/7419198385](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44#issuecomment-7419198385). O ensaio R4 está autorizado sob condição (PlanRecovery revisado, runbook, alvo histórico V2 válido e janela admitida), sem V1 como fallback ([#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §3). O alvo histórico candidato é a promoção HOM `47150577464/a1`, e só serve depois de uma promoção posterior distinta; essa condição **não foi lida como cumprida**. DEC-17 e P1 a P3 seguem sem registro lido. **2026-11-02:** `PlanRecovery` [A] {CL05:66}; a CLI recusava `recover` {CL09:555}; recovery fora da CL-09 {CL09:1031}. A definição da KI-28 é proposta sem revisão {K28:26-29}. A [KI-29](https://github.com/alric-corp/alric-containers-image-base-v2/issues/44), de execução, tem o Issue aberto (L-11) e nenhuma entrega aceita |
 | Situação | **LACUNA**. O §6 trata do rollback |
 | Responsável | KI-28 (definição) e KI-29 (execução); owner decide a DEC-17 {LEV:126-127} |
 | Ponto de parada | os oráculos do catálogo: LC-15, LC-37, LC-38, LC-39 e LC-40 {CAT:54} {CAT:76-79} |
@@ -173,19 +243,35 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** run verde e registro de release lido pela V2: release construída por unidade, assinada com a identidade do workflow da V2, atestada, escaneada e publicada no ECR da V2, com registro create-once {RM:22} |
-| Estado atual | só o incremento 1 da CL-14 está aceito, e os incrementos 2 e 3 estão pendentes {C14:5}. A identidade de assinatura aceita depende da DEC-35 {C14:32}. CL-12 e CL-15 não têm contrato aceito, e a KI-20, a KI-22, a KI-23 e a KI-24 têm o Issue aberto (L-11) e nenhuma entrega aceita |
+| Estado atual | **2026-12-04:** a cadeia hospedada existe e foi lida nos ZIPs (§3.5): build e scan sem achados, SPDX 2.3, provenance SLSA v0.2 do workflow de build, assinatura e atestações, e registro de release `CREATED` com leitura de volta. É a release `r47326771153-a1` (`go1-26` e `go1-26-dev`), de uma unidade. Seguem sem leitura: a identidade do certificado de assinatura contra o contrato da CL-14 e a DEC-35. Os Issues #23 (CL-15), #24 (CL-12), #25 (CL-14), #35 (KI-20) e #39 (KI-24) estavam abertos em 2026-12-04 (L-26). Se isso é atraso de reconciliação ou escopo ainda aberto é **não verificado**. **2026-11-02:** só o incremento 1 da CL-14 está aceito, e os incrementos 2 e 3 estão pendentes {C14:5}. A identidade de assinatura aceita depende da DEC-35 {C14:32}. CL-12 e CL-15 não têm contrato aceito, e a KI-20, a KI-22, a KI-23 e a KI-24 têm o Issue aberto (L-11) e nenhuma entrega aceita |
 | Situação | **LACUNA** |
 | Responsável | contratos CL-12, CL-14 e CL-15; implementação KI-20 a KI-24; owner decide a DEC-35 {LEV:159-163}, a DEC-23 {LEV:89-94} e a DEC-15 {LEV:82-87} |
 | Ponto de parada | uma verificação que não conclui nunca é `PASSED` {C14:15} |
 | Janela | **[ND]** a identidade e a janela de build e publicação: o workflow de publicação tem permissões ainda não concedidas {RM:115} |
 | Resultado esperado do ensaio | o run e o registro de release aceitos e citados, por digest |
 
+#### 3.5 Leitura documental de R5 (ZIPs do run `47326771153/a1`)
+
+Leitura de L-23 e L-24, só GET, sem AWS. Release `r47326771153-a1`, SHA de origem `dc9bfeea98f148b0b3f1987178663c5ec7ec5223`, workflow `build-scan-publish-dev.yml`, `workflow_dispatch`, tentativa 1, `success`. Nenhum valor abaixo é aceite do owner.
+
+| Evidência exigida por R5 | O que o ZIP mostra | Lacuna |
+| --- | --- | --- |
+| Build por unidade | `sbom-and-build-inputs-1` traz, por membro (`go1-26`, `go1-26-dev`), o `validated-index.json` e os SBOM por arquitetura e do índice. `units/go1-26.json` do ZIP de assinatura lista o run de build, o SHA e os três artefatos de origem | o conteúdo de `oci-layouts-1` não foi aberto (120 MB) |
+| Scan por digest | `scan-evidence-1` traz `evidence-amd64.json` e `evidence-arm64.json` para os dois membros. Os quatro têm `exit_code` 0 e contagem 0 de `CRITICAL`, `HIGH`, `MEDIUM`, `LOW` e `UNKNOWN`. Cada evidência cita o layout, o digest do índice e o digest do manifesto da arquitetura | o relatório Trivy completo foi aberto só por chaves (`Results` presente); as regras de política do scan não foram relidas |
+| SPDX | o SBOM do índice é SPDX 2.3, com 3 pacotes. O `read-back-spdx-index.json` do ZIP de assinatura é uma atestação `https://spdx.dev/Document` com o digest `090e9ffc…` como sujeito | a contagem de 3 pacotes é a lida, e este plano não a interpreta |
+| Provenance | `read-back-provenance.json` é uma atestação `https://slsa.dev/provenance/v0.2` cujo `builder.id` aponta para o `build-scan-publish-dev.yml` da V2 no run `47326771153`, e o `configSource` traz o SHA `dc9bfeea…` | o `buildType` termina em `@v1`; não foi conferido contra o contrato da CL-14 |
+| Assinatura | `signature.bundle.json` tem `verificationMaterial` com certificado e entrada de log de transparência. `read-back-signature.json` lista as assinaturas por tipo de atestação para o digest do índice. `referrers.txt` mostra os referrers SPDX e SLSA | **a identidade do certificado (assunto e emissor) não foi decodificada nem comparada com a identidade esperada**. A DEC-35 segue sem registro lido |
+| Publicação por digest | `publish-evidence-1/go1-26.json`: `expected_index_digest`, `published_digest` e `read_back_digest` iguais a `sha256:090e9ffc…` e `read_back_matches: true` | a leitura é do próprio run, não independente |
+| Registro de release create-once | ZIP do run `47327407522/a1`: `register.json` com `outcome: DONE` e `write.outcome: CREATED`, "registered … and read back", `record.json` com os dois digests, e `s3-records-preflight.json` com `decision: PASS` e cinco checks `PASS` | o create-once foi lido como `CREATED` no primeiro registro. **Não há leitura de uma segunda tentativa recusada** neste ZIP |
+
+**Leitura de R5 por estado (§0.1):** I e H preenchidos para a cadeia de uma unidade; P preenchida para essa unidade; A vazio. Os cinco ZIPs lidos tinham `expired: false` e `expires_at` de 2027-03-04, segundo a API.
+
 ### GR-6 — R6, operação
 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** runbook executado e checklist de entrada em operação assinado pelo owner. Componentes: workflows com dispatch e cron, identidade OIDC, trava por destino, kill switches, saúde e alertas com dono e prazo, runbooks `resume`, `recover` e `reconcile`, consumidores no ECR da V2 e rollback por recovery {RM:23} |
-| Estado atual | pré-condições do §4, todas em LACUNA. Nenhum workflow da V2 (L-06); trava só organizacional, com lease e fencing OPEN {K30:9}; saúde só proposta {K33:10}; runbooks sem entrega ([KI-35](https://github.com/alric-corp/alric-containers-image-base-v2/issues/50)); consumidores sem jornada ([KI-40](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55)) |
+| Estado atual | **2026-12-04:** ver §2.0 e §3.0. Workflows de dispatch e cron na `develop`, com o cron DEV ligado e a cadência a perder slots (L-18, L-22). Trava por destino por grupo de concurrency. Kill switch por política e `CYCLE_HOM_ENABLED` ausente. Saúde: a coleta manual só lê, e nenhum workflow classifica ou entrega relatório de saúde; a #49 foi retomada e o cron de saúde é do owner (L-22). Runbooks `resume` e `reconcile` na `develop`, e o `recover-hom` integrado no #368 com a atualização para o `PlanRecovery` pendente (§14). Jornada do consumidor na `develop`, modo `verify` integrado (#376) e sem execução hospedada; nenhum consumidor apontado. Checklist do §8.5 não preenchido, como deve estar. **2026-11-02:** pré-condições do §4, todas em LACUNA. Nenhum workflow da V2 (L-06); trava só organizacional, com lease e fencing OPEN {K30:9}; saúde só proposta {K33:10}; runbooks sem entrega ([KI-35](https://github.com/alric-corp/alric-containers-image-base-v2/issues/50)); consumidores sem jornada ([KI-40](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55)) |
 | Situação | **LACUNA** |
 | Responsável | KI-21, KI-24, KI-27, KI-29 e [KI-34](https://github.com/alric-corp/alric-containers-image-base-v2/issues/49) (workflows); KI-34 (saúde); KI-35 (runbooks); KI-40 (consumidores); owner assina o checklist do §8.5 |
 | Ponto de parada | qualquer pré-condição do §4 em LACUNA impede o GO |
@@ -197,24 +283,39 @@ Cada gate diz a evidência exigida, o estado atual com a fonte, a situação, o 
 | Campo | Conteúdo |
 | --- | --- |
 | Evidência exigida | **[REQ]** PR mergeado em `main` com CI verde, cobrindo ADR-0001, `CONTRIBUTING.md`, proteção de branch, IaC e IAM versionados, operator com read-back independente e histórico publicado {RM:24} |
-| Estado atual | a IN-17 lista R7-01 a R7-08 e registrou, na data dela, nenhum item cumprido {I17:870}. Depois dela, a IaC entrou no `develop` e o `develop` foi publicado (L-02). Seguem ausentes a `main` e o PR (L-08, L-09), a proteção (L-03) e o CI, que não dispara na `main` {I17:86} |
+| Estado atual | **2026-12-04:** ver §3.7. A `develop` está publicada e protegida, com dois checks obrigatórios, e o CI de push roda verde nas integrações. **Segue sem ref `main`** (L-16), e o R7 literal pede "PR mergeado em `main`": a pergunta ao owner está aberta (§8.2). A IN-17 (#57) e a IN-14 (#29) estão fechadas, e a #20 (KI-09) está aberta. **2026-11-02:** a IN-17 lista R7-01 a R7-08 e registrou, na data dela, nenhum item cumprido {I17:870}. Depois dela, a IaC entrou no `develop` e o `develop` foi publicado (L-02). Seguiam ausentes a `main` e o PR (L-08, L-09), a proteção (L-03) e o CI, que não dispara na `main` {I17:86} |
 | Situação | **LACUNA** |
 | Responsável | IN-17 (plano), IN-13 (CI), [IN-14](https://github.com/alric-corp/alric-containers-image-base-v2/issues/29) (ADR-0001 e `CONTRIBUTING.md`), KI-09 (read-back da operator) {I17:874-881}; a DEC-19 e a DEC-20 estão decididas (§8.2); owner decide a D-IN17-1 |
 | Ponto de parada | cada passo que escreve no remoto precisa de autorização própria ou da regra da DEC-08 {I17:710} |
 | Janela | nenhuma janela AWS; as autorizações do GitHub são as do plano da IN-17 |
 | Resultado esperado do ensaio | o PR de R7 mergeado e os `check-runs` verdes, lidos pelo Codex. Este plano não define nem antecipa os passos da IN-17 |
 
+#### 3.7 Leitura documental de R7 (proteção, checks obrigatórios, read-back da #20)
+
+Só GET, instantes de L-13 a L-16, L-19 e L-25. Tudo vale para aquele instante.
+
+| Item de R7 {RM:24} | Lido | Não lido ou aberto |
+| --- | --- | --- |
+| ADR-0001 e `CONTRIBUTING.md` | `docs/adr/0001-v2-adota-adr-0010-e-adr-0011-da-v1.md` e `CONTRIBUTING.md` existem na `develop`; #29 (IN-14) fechada | o conteúdo não foi relido nesta atualização |
+| Proteção de branch | `develop` com `protected: true`; checks obrigatórios `Suite and architecture tests (Python 3.15)` e `identity-gate`, com `strict`; sem force-push nem deleção; `required_signatures`, `enforce_admins` e `required_linear_history` falsos; sem ruleset; a resposta não traz exigência de revisão de PR | se a proteção cobre o que a IN-17 e a DEC-31 preveem não foi comparado. A [IN-17 (#57)](https://github.com/alric-corp/alric-containers-image-base-v2/issues/57) está fechada, e o plano dela não foi relido |
+| CI verde nos PRs mergeados | a ponta `707d3a6b` tem os dez check-runs de CI em `success`; os dois obrigatórios entre eles | não foi relido o histórico de checks de cada PR |
+| `main` | nenhuma ref `main` e nenhuma tag (L-16) | o R7 literal exige "PR mergeado em `main`". Pergunta do owner aberta (§8.2) |
+| IaC e IAM versionados | `infra/` e `policies/` existem na `develop`; a emenda CL-10 sobre a role única aguarda o aceite depois dos dois PASS ([#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §1) | o conteúdo da IaC e da inline não foi relido |
+| Operator com uma inline e read-back independente | read-back de 2026-11-09 na #20 ([#20/6731211911](https://github.com/alric-corp/alric-containers-image-base-v2/issues/20#issuecomment-6731211911)): quatro operações IAM de leitura com a identidade do owner, uma inline, trust igual ao estado D-G1 por SHA-256 canônico, sem política gerenciada anexada. O comentário cita o horário de cada leitura | **o read-back é de 2026-11-09 e não foi repetido.** A #20 está aberta. Se a inline mudou depois (o IAM da DEV foi atualizado e a role HOM foi provisionada depois) não foi lido, e não vale como estado de hoje |
+| Histórico publicado | repositório público, `develop` publicada | a limpeza do histórico (sanitização) é outra frente e não foi lida aqui |
+| Itens R7-01 a R7-08 da IN-17 | — | **não verificado**: não foram relidos item a item |
+
 ### 3.8 Resumo
 
 | Gate | Critério | Situação | Bloqueio principal | Tarefas |
 | --- | --- | --- | --- | --- |
-| GR-1 | R1 | **LACUNA** | provas offline faltantes | KI-36 (proposta); depois as tarefas de cada falta |
-| GR-2 | R2 | **LACUNA** | fundação não aplicada; CLI, ECR, build e workflow DEV sem entrega | KI-09, KI-08, CO-05, CO-07, CO-08, KI-10, KI-20 a KI-24, KI-21 |
-| GR-3 | R3 | **LACUNA** | ambiente e execução HOM inexistentes; D8 | KI-26, KI-27 |
-| GR-4 | R4 | **LACUNA** | recovery sem contrato operacional nem execução | KI-28 (proposta), KI-29 |
-| GR-5 | R5 | **LACUNA** | contratos CL-12 e CL-15, CL-14 incompleta | KI-20 a KI-24 |
-| GR-6 | R6 | **LACUNA** | pré-condições do §4 | KI-34, KI-35, KI-40 e os workflows |
-| GR-7 | R7 | **LACUNA** | `main`, PR, proteção e CI na `main` | IN-17, IN-13, IN-14, KI-09 |
+| GR-1 | R1 | **LACUNA** | rastreabilidade offline dos 77 cenários; 17 `ND` na matriz hospedada; sem aceite | KI-36, KI-37 (#52) |
+| GR-2 | R2 | **LACUNA** | uma unidade por execução; sem release de várias unidades nem falha isolada provadas; slots perdidos; sem aceite | #179, #240, #235 |
+| GR-3 | R3 | **LACUNA** | elo DEV→HOM nunca rodou; ato 3a pendente; D8; negativos HOM; sem aceite do critério | #42 (fechada), #240, ato 3a |
+| GR-4 | R4 | **LACUNA** | zero execuções; `PlanRecovery` não integrado (#374); alvo histórico e janela; DEC-17 | #44, #374, #368 |
+| GR-5 | R5 | **LACUNA** | identidade de assinatura (DEC-35) não comparada; create-once só lido no primeiro registro; sem aceite | #179, #215, CL-14 |
+| GR-6 | R6 | **LACUNA** | saúde sem relatório hospedado; cron HOM e de saúde do owner; consumidores não apontados; runbook de entrada só no ensaio | #49, #50, #55, #54 |
+| GR-7 | R7 | **LACUNA** | `main` inexistente (pergunta do owner); read-back da role de 2026-11-09 não repetido; R7-01 a R7-08 não relidos | #20, #57 (fechada), #29 (fechada) |
 
 ## 4. Pré-condições consolidadas
 
@@ -320,10 +421,12 @@ Cada fase só começa depois de a anterior ter a evidência de saída aceita, sa
 | caso de uso e comando `recover` | `PlanRecovery` [A] {CL05:66}; CLI recusa {CL09:555} | KI-29 |
 | políticas de `FAILED` | P1 a P3 pendentes, e bloqueiam o recovery {RM:179}; o baseline vigente veta a unidade depois de um `FAILED` {CL05:262} | owner, DEC-17 {LEV:126-127} |
 | identidade, role, janela e executor | pendência nominal na proposta da KI-28 {K28:76-79}; `RECOVER` indisponível na proposta da KI-31 {K31:57} | KI-29, com a KI-31 como entrada; sem tarefa própria para a identidade |
-| runbook `recover` ensaiado | KI-35 sem entrega | KI-35 |
-| recovery HOM | depende de HOM (GR-3) | KI-27, KI-29 |
+| runbook `recover` ensaiado | **2026-12-04:** o runbook está integrado (#368) e ainda descreve a instalação sem `PlanRecovery` (§14); nenhum ensaio | KI-35 |
+| recovery HOM | **2026-12-04:** o ambiente HOM existe (GR-3); nenhuma execução de recovery | KI-27 (fechada), KI-29 |
 
-**Este plano não descreve um procedimento de recovery como existente.** O passo de rollback do ensaio (§9) só pode ser executado depois da KI-29 aceita.
+**Atualização de 2026-12-04 sobre este §6.2.** `recover-hom.yml` e o runbook estão na `develop`, e o `PlanRecovery` somente leitura espera integração no #374 (§2.0). Isso muda a coluna "estado" das linhas acima, mas não cria uma execução: nenhum recovery rodou.
+
+**Este plano não descreve um procedimento de recovery como existente.** O passo de rollback do ensaio (§9) só pode ser executado depois da KI-29 aceita, do `PlanRecovery` integrado, de um alvo histórico V2 válido e da janela admitida pelo owner ([#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §3).
 
 ### 6.3 Ausência, indeterminação e vínculo de ambiente
 
@@ -432,6 +535,23 @@ São passos planejados. **Nada é habilitado por este documento.** Cada passo di
 | D-IN17-1 | identidade dos agentes no GitHub {I17:817} | aberta | GR-7 |
 | D-KI33-1 a D-KI33-8 | saúde, na proposta da KI-33 {K33:446-453} | propostas, sem aceite | PC-02 |
 
+**Decisões registradas depois de 2026-11-02 e lidas em 2026-12-04.** Só entram as que foram lidas no comentário citado.
+
+| Decisão | Texto lido | Fonte | Gate |
+| --- | --- | --- | --- |
+| Destino da documentação e da jornada do consumidor | o próprio repositório da Factory; a identidade segue sendo a role operacional da pipeline | [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §4 | PC-01, A-2 |
+| Emenda CL-10 do #236 (uma role operacional por ambiente, com segregação por contexto autenticado) | a emenda é aceita depois dos dois pareceres previstos, sem nova consulta; o primeiro apply real segue condicionado ao plano salvo, ao escopo mínimo e ao hash admitido. **Os dois PASS não foram lidos como publicados nesta atualização, e o aceite não foi lido como registrado** | [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §1 | GR-7, PC-03 |
+| Ato 3a (elo DEV→HOM) | autorizado sob condição: chamador integrado (cumprida, #367), política aplicável `nodejs24` e `nodejs24-dev`, unidade naturalmente elegível (não cumprida na leitura), pré-registro na #240. A ativação recorrente (3b) depende da prova positiva e do ato 3b | [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §2 | GR-3 |
+| Ensaio R4 | autorizado sob condição (PlanRecovery revisado, runbook, alvo histórico V2 válido, janela admitida); sem V1 como fallback | [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §3 | GR-4 |
+| Retenção HOM (#318) | lifecycle em `NONE` até as condições reais de maturidade e os atos administrativos específicos; nenhum timestamp alterado | [#36/7415138151](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151), §5 | PC-05 |
+
+**Perguntas que seguem abertas** (lidas em [#36/7416186407](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7416186407), item 5, e levadas ao owner pela OP 1). Este plano não as responde:
+
+1. **R7 e `main`.** A branch padrão e protegida é `develop` e não existe ref `main` (L-16). R7 diz "PR mergeado em `main`". Aceitar `develop` como a branch de R7, ou criar `main`? As consequências sobre CI e triggers de workflow não foram analisadas.
+2. **D8, revisor humano em HOM.** O repositório agora é público, e o plano de 2026-11-02 registrava que a regra de Environment com revisor não existia no plano privado do GitHub {I17:79}. A premissa mudou? Lido em L-17: existe 1 Environment (`copilot`) e nenhum da V2. Pergunta, sem conclusão.
+3. **R2.** O ciclo `schedule` de uma unidade por avaliação basta para "release com várias unidades, falha local da unidade Python isolada", ou o owner quer outra evidência?
+4. **Cron de saúde.** Continua do owner (D-KI33-6), como o cron HOM (ato 3a).
+
 ### 8.3 Itens opcionais e D12
 
 **Nenhuma exclusão é aprovada aqui** (critério 3). **[REQ]** O roadmap põe fora da definição de pronto, "por decisão separada", o paralelismo físico por unidade, o SBOM Analytics e o HGC-04, e o site {RM:26}. A IN-18 lê a exclusão do analytics como condicionada à D12, ainda pendente {I18:152}.
@@ -489,6 +609,23 @@ Este checklist **não está preenchido**. Quem preenche é a KI-39, no ensaio, e
 | CK-15 | Decisões do §8.2 a §8.4 que o GO exige, registradas | §8 | registros do owner | Conductor | owner |
 | CK-16 | Consumidores, ordem e referência decididos | D-KI38-2 | registro do owner | owner | Conductor |
 
+#### 8.5.1 Provas já lidas por item (2026-12-04)
+
+Esta tabela **não preenche** o checklist. Ela lista, para cada item, o que já existe por estado do §0.1 (I, H, P) e o que falta. A coluna "sim, não ou não se aplica" continua em branco até o ensaio, e o estado A (aceite do owner) não foi lido para nenhum item.
+
+| # | I. Integrado | H. Habilitado | P. Prova lida | Falta |
+| --- | --- | --- | --- | --- |
+| CK-01 | matriz KI-36 e relatório do #369 | não se aplica | `CR` 4, `CR parcial` 15, `TC` 36, `TC parcial` 5, `ND` 17; suíte da matriz D45 do #367 (4.187 testes, Python 3.15) | rastreabilidade offline dos 77; aceite da matriz |
+| CK-02 | cadeia DEV na `develop` | `CYCLE_DEV_SCHEDULE_ENABLED=true` | `go1-26` por `schedule` até a leitura independente `47328429528/a1`; D54 `47064466464/a1` | várias unidades e falha isolada; slots perdidos de 04/12; aceite |
+| CK-03 | #367, `promote-hom.yml`, IaC HOM (#41) | elo desligado; ato 3a sob condição | promoção HOM manual `47150577464/a1` | elo automático; D8; negativos HOM |
+| CK-04 | `recover-hom.yml`, runbook (#368); `PlanRecovery` **não** (#374 aberto) | não | nenhuma | tudo: alvo, janela, recusa e sucesso, leitura por outro agente |
+| CK-05 | workflows de build, assinatura e registro | por dispatch e pelo ciclo | run `47326771153/a1` e ZIPs lidos (§3.5) | identidade do certificado; segundo registro recusado; DEC-35 |
+| CK-06 | runbooks `resume`, `reconcile`, `recover-hom` | não se aplica | nenhuma (o runbook de entrada só existe no ensaio) | execução no ensaio da KI-39 |
+| CK-07 | proteção da `develop`, checks obrigatórios (§3.7) | ativa | CI de push verde na ponta `707d3a6b` | `main` (pergunta do owner); read-back da role repetido |
+| CK-08 | jornada e modo `verify` (#371, #376) | opt-in | nenhuma execução hospedada do modo `verify` | faixa única registrada e releitura independente do ZIP |
+| CK-09 | coletor de saúde (só leitura) | manual | coleta manual de leitura | classificação, relatório hospedado e entrega (#49) |
+| CK-13 | política de promoção por ambiente | DEV ligado, HOM por `CYCLE_HOM_ENABLED` ausente | leitura de políticas e variáveis (L-18) | conferência no SHA do GO |
+
 ## 9. Brief proposto ENTRADA-ENSAIO (KI-39)
 
 **[PROP]** Este brief não despacha o ensaio. Ele diz o que falta para que a KI-39 possa ser despachada.
@@ -534,6 +671,39 @@ Além da lista, a admissão do ensaio é a do §5.2:
 
 **Aceite:** revisão do Codex no SHA exato; GO ou NO_GO só do owner, sem declaração automática de pronto (KI-39 §7). R6 continua exigido por inteiro na conclusão (§5.2).
 
+**Estado das dependências em 2026-12-04** (a coluna "Estado em 2026-11-02" acima é histórica):
+
+| Dependência | Estado lido em 2026-12-04 |
+| --- | --- |
+| KI-38 | este documento, em atualização e sem parecer da atualização; o texto de 2026-11-02 tem PASS e aceite (§0, cabeçalho) |
+| KI-35 (#50) | `resume` e `reconcile` na `develop`; `recover-hom` integrado (#368); atualização para o `PlanRecovery` pendente (§14); Issue aberta |
+| KI-34 (#49) | retomada pela OP 1; coleta de saúde só de leitura; sem relatório hospedado; Issue aberta |
+| KI-40 (#55) | jornada, ensaio offline (#371) e modo `verify` (#376) integrados; execução hospedada do modo `verify` a registrar; Issue aberta |
+| KI-37 (#52) | relatório de provas hospedadas existentes integrado (#369); lacunas `ND` e `CR parcial` abertas; Issue aberta |
+| IN-17 (#57) | Issue fechada; proteção da `develop` lida (§3.7) |
+| KI-41 (#56) | Issue fechada; retenção HOM preparada no #318 (mergeado), lifecycle em `NONE` até maturidade |
+| KI-29 (#44) | `PlanRecovery` no #374, aberto; nenhuma execução; ensaio autorizado sob condição |
+
+### 9.1 Roteiro do ensaio de entrada (sem despacho)
+
+**Este roteiro não despacha nada e não autoriza nada.** Ele organiza o que a KI-39 precisará para ser despachada. Cada passo com efeito real exige janela própria registrada pelo owner {CL09:834} e o pré-registro no item, e nenhum passo se sobrepõe a um ciclo agendado nem a outra operação (trava da OP 1).
+
+| # | Passo | Pré-requisitos | Janela | Executor | Identidade | Resultado esperado |
+| --- | --- | --- | --- | --- | --- | --- |
+| E-0 | Admissão (§5.2) | GR-1 a GR-5 e GR-7 com aceite do owner citado; componentes de GR-6 "antes do ensaio"; D-KI38-1 a D-KI38-5 registradas; autorização do owner para o ensaio | nenhuma (leitura) | Conductor confere; Codex A revisa | nenhuma | tabela de admissão com cada gate, o aceite citado e o SHA |
+| E-1 | Conferência do checklist (§8.5) contra as provas aceitas | E-0 | nenhuma (leitura) | KI-39 | nenhuma | CK-01 a CK-16 com "sim", "não" ou "não se aplica" e evidência por link, SHA ou SHA-256 |
+| E-2 | Leitura de estado antes da janela: `develop`, proteção, variáveis, políticas, catálogo | E-0 | imediatamente antes da janela | Kiro Worker (GET) | token do repositório, só leitura | recibo com o SHA protegido, `config_sha256` e o instante |
+| E-3 | Promoção DEV de uma unidade pelo ciclo ou por dispatch único, com G1 | janela do owner registrada com o anexo G1 {K30:389}; sem run operacional ativo | janela do owner, uma por execução (O-1 {CL09:1012}) | operador designado pela OP 1 | role operacional DEV da pipeline (D53), sem identidade nova | relatório da CLI e leitura independente por outro agente (modelo de `47328429528/a1`) |
+| E-4 | Verificação pelo consumidor: faixa única de `consumer-smoke-dev.yml` em `mode=verify`, `unit=nodejs24`, `release=r47062944127-a1` | #381 integrado e faixa registrada pela OP 1 com SHA protegido, `window` e `config_sha256` ([#55/7423963696](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7423963696)) | faixa única | executor indicado na jornada; releitura por outro agente | sessão OIDC DEV de leitura restrita, sem role nem trust novos | ZIP `factory-v2-dev-consumer-verify-r<run>-a<tentativa>` ligando `verify-resolution.json` a `consumer-verify.json`, lido por outro agente |
+| E-5 | Recovery R4: `PlanRecovery` (`VALID` ou `REFUSED`), depois recusa e sucesso | #374 integrado; runbook atualizado (§14); alvo histórico V2 válido e distinto; DEC-17; janela admitida pelo owner | janela própria do owner, uma por rollback (D-KI38-5) | Codex C (plano), operador designado | role operacional HOM existente, sem identidade nova | `plan_sha256` admitido, recibo `RECOVERED`, `recovery.json`, hold pós-recovery e leitura independente HOM; um caso de recusa por alvo ausente (§6.6) |
+| E-6 | Elo DEV→HOM (ato 3a), se o owner o incluir no ensaio | `CYCLE_HOM_ENABLED` ligado pelo ato do owner; seleção natural de `nodejs24`; pré-registro na #240 | janela já registrada pela OP 1 | Codex B | role HOM da fundação | prova positiva e prova negativa com o chamador ativo, citadas por run e ZIP |
+| E-7 | Pontos de parada (§5.1): ao menos NO_GO, interrupção e alvo ausente | E-3, E-5 | dentro das janelas acima | operador | a mesma | cada ponto registrado com o gatilho, o instante e a leitura posterior |
+| E-8 | Fechamento: checklist preenchido para o owner | E-1 a E-7 | nenhuma | KI-39 | nenhuma | checklist entregue; **GO ou NO_GO é só do owner (F8)** |
+
+- **Resultado esperado do conjunto:** o checklist do §8.5 preenchido e as evidências citadas por SHA, run e ZIP. Não é GO.
+- **Fora do roteiro:** habilitar cron, apontar consumidor sem decisão do owner, tocar IAM ou Terraform, qualquer operação AWS fora das janelas, e usar a V1 como fallback.
+- **E-6 é opcional** e só entra se o owner decidir incluí-lo, porque o ato 3a é dele.
+
 ## 10. Lacunas de validação abertas
 
 | ID | Lacuna | Gate | Tarefa |
@@ -557,6 +727,21 @@ Além da lista, a admissão do ensaio é a do §5.2:
 | LV-17 | D5 registrada no roadmap | GR-2 | IN-12, recorte da D5 |
 | LV-18 | kill switch em invocação em curso | PC-06 | **[PREM]**: CO-05 |
 | LV-19 | V2 indisponível sem fallback | §6.5 | sem tarefa: limite declarado |
+
+**Atualização de 2026-12-04.** As linhas acima descrevem 2026-11-02. O que mudou, por linha, sem fechar nenhuma:
+
+| Linha | Mudança lida |
+| --- | --- |
+| LV-02 | a KI-37 (#52) integrou o relatório de provas hospedadas existentes (#369); a execução das lacunas segue aberta |
+| LV-03, LV-04 | a fundação DEV e a cadeia de uma unidade existem e foram lidas (§2.0, §3.5); falta a cobertura de várias unidades |
+| LV-05 | o HOM existe e há uma promoção HOM real; falta o elo automático e os negativos |
+| LV-06, LV-07 | `recover-hom.yml` e o runbook estão na `develop`; o `PlanRecovery` está no #374, aberto; nenhuma execução |
+| LV-08 | só a coleta de saúde existe como workflow; sem relatório hospedado |
+| LV-09 | `resume`, `reconcile` e `recover-hom` estão integrados e sem ensaio (§14) |
+| LV-10 | a jornada e o modo `verify` estão integrados; destino decidido (§8.2); falta a execução hospedada |
+| LV-11 | a retenção HOM está preparada no #318 e o lifecycle fica em `NONE` |
+| LV-15, LV-16 | a proteção da `develop` está lida (§3.7); `main` segue como pergunta do owner |
+| LV-20 (nova) | cadência `schedule` com slots perdidos em 04/12 (11:17Z e 20:17Z); análise pedida ao Codex B em [#179/7423853825](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7423853825) |
 
 ## 11. Lições do owner
 
@@ -588,4 +773,18 @@ Além da lista, a admissão do ensaio é a do §5.2:
 - que alguma proposta sem aceite (KI-28, KI-31, KI-32, KI-33, KI-36) valha como requisito;
 - que a V1 sirva de fallback: ela não existe mais;
 - que um cron esteja autorizado ou que o checklist esteja preenchido;
-- que alguma exclusão de escopo esteja aprovada.
+- que alguma exclusão de escopo esteja aprovada;
+- que algum critério de R1 a R7 esteja CUMPRIDO: a coluna A (aceite do owner) do §3.0 está vazia;
+- que as perguntas abertas do §8.2 (R7 e `main`, D8, R2, cron de saúde) tenham resposta.
+
+## 14. Seção pendente: runbooks da KI-35 (#50)
+
+**Estado desta seção: PENDENTE.** Ela só se completa quando o runbook `recover-hom` for atualizado depois do merge do #374 e quando os runbooks forem ensaiados. Nada abaixo é prova de ensaio.
+
+| Runbook | Estado lido em 2026-12-04 | O que falta |
+| --- | --- | --- |
+| `resume` ([runbook-resume-ki-35.md](runbook-resume-ki-35.md)) | na `develop`; aceito em 2026-11-04 segundo a leitura da preparação da r113, que não foi repetida aqui | ensaio hospedado (R6, M4-04) |
+| `reconcile` ([runbook-reconcile-ki-35.md](runbook-reconcile-ki-35.md)) | na `develop`, mesma ressalva | ensaio hospedado |
+| `recover-hom` (`docs/runbooks/recover-hom.md`) | integrado no #368 (merge `c04c4879`), com o corretivo `502af750` e releitura PASS [#50/7416380893](https://github.com/alric-corp/alric-containers-image-base-v2/issues/50#issuecomment-7416380893). Descreve a instalação sem `PlanRecovery` e registra a lacuna como pendente | atualização focal depois do merge do #374: `plan_only=true`, identificação do ZIP `factory-v2-hom-recovery-plan-r<run>-a<tentativa>`, resultado `VALID` ou `REFUSED` e uso do `plan_sha256` admitido em `recovery_execution`, conforme [#50/7416585959](https://github.com/alric-corp/alric-containers-image-base-v2/issues/50#issuecomment-7416585959) |
+
+Dependências: #374 integrado (§2.0), alvo V2 histórico distinto, DEC-17 e janela do owner. O arquivo de runbook não faz parte da allowlist desta atualização, e esta seção não o altera.
