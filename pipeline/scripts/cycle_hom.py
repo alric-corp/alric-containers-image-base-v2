@@ -95,8 +95,8 @@ def expected_run(reader, run, attempt, workflow, sha, *, title=None, event="work
     require(facts is not None and all(facts[k] == v for k, v in expected(title, workflow, sha, event).items()
                                       if v is not None)
             and (facts["id"], facts["run_attempt"]) == (run, attempt), "HOM_RUN_IDENTITY")
-    require(((facts["status"], facts["conclusion"]) == ("completed", "success")) or
-            (child and facts["status"] == "in_progress" and facts["conclusion"] is None), "HOM_RUN_NOT_SUCCESS")
+    required = ("in_progress", None) if child else ("completed", "success")
+    require((facts["status"], facts["conclusion"]) == required, "HOM_RUN_NOT_SUCCESS")
     repository = body.get("repository") or {}
     repository_id, owner = repository.get("id"), (repository.get("owner") or {}).get("id")
     require(runner._whole(repository_id) and runner._whole(owner)
@@ -293,7 +293,8 @@ class Continuation:
 
     def read_context(self):
         runner.read_context(self.env, self.sha)
-        require(self.env.get("GITHUB_REF_PROTECTED") == "true" and self.env.get("CYCLE_HOM_ENABLED") == "true"
+        require(self.env.get("GITHUB_JOB") == "hom" and self.env.get("GITHUB_REF_PROTECTED") == "true"
+                and self.env.get("CYCLE_HOM_ENABLED") == "true"
                 and self.env.get("GITHUB_RUN_ATTEMPT") == "1"
                 and runner._full(runner.DECISION_TOKEN, self.token) and runner._full(actions.NAME, self.unit),
                 "HOM_ORIGIN_REFUSED")
@@ -354,6 +355,9 @@ class Continuation:
         state, branch = actions._get(self.reader, f"/repos/{REPO}/branches/develop")
         require(state == "OK" and branch.get("protected") is True
                 and (branch.get("commit") or {}).get("sha") == self.sha, "HOM_DEVELOP_MOVED_OR_UNREADABLE")
+        caller = [job for job in jobs_of(self.reader, self.record["child"]) if job.get("name") == JOB]
+        require(len(caller) == 1 and (caller[0].get("status"), caller[0].get("conclusion")) == ("in_progress", None),
+                "HOM_CALLER_NOT_ACTIVE")
         workflows = set(actions.Workflows(self.root / ".github/workflows").sharing(DESTINATION))
         require(set(f".github/workflows/{workflow}" for workflow in (*WORKFLOWS.values(), "recover-hom.yml")) <= workflows,
                 "HOM_DESTINATION_NOT_READ")

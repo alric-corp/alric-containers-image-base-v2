@@ -82,7 +82,8 @@ class GitHub(FakeGitHub):
     def jobs(self, run):
         base = dict(self.job(run), run_id=run["id"], status="completed", conclusion="success")
         names = self.named_jobs.get(run["id"], {"job": []})
-        return [dict(base, id=run["id"] * 10 + index, name=name, steps=items)
+        return [dict(base, id=run["id"] * 10 + index, name=name, steps=items,
+                     **({"status": run["status"], "conclusion": run["conclusion"]} if name == hom.JOB else {}))
                 for index, (name, items) in enumerate(names.items())]
 
     def run(self, identifier, workflow, title=None, *, offset=0, span=1, **options):
@@ -192,7 +193,7 @@ class ContinuationTests(unittest.TestCase):
         github.upload(PARENT, schedule.intent_name(KEY), {"intent.json": schedule.intent(selected)})
         github.run(CHILD, runner.WORKFLOW_FILE, f"cycle DEV {unit} at {SHA} decision {token}", offset=2, span=15,
                    status="in_progress")
-        github.named_jobs[CHILD] = {"Run the DEV cycle": steps(("Upload the cycle record", "success"))}
+        github.named_jobs[CHILD] = {"Run the DEV cycle": steps(("Upload the cycle record", "success")), hom.JOB: []}
         entries = []
         for step, stage in enumerate(STAGES, 1):
             identifier = 200 + step
@@ -242,7 +243,7 @@ class ContinuationTests(unittest.TestCase):
                "dev_result": result, "schedule_decision": schedule.intent(selected)}
         github.dev_document = doc
         github.dev_record = github.upload(CHILD, f"cycle-dev-record-r{CHILD}-a1", raw=record_zip(doc))
-        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": R, "GITHUB_SHA": SHA,
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": R, "GITHUB_JOB": "hom", "GITHUB_SHA": SHA,
                "GITHUB_REF": "refs/heads/develop", "GITHUB_REF_PROTECTED": "true", "CYCLE_HOM_ENABLED": "true",
                "GITHUB_WORKFLOW_REF": f"{R}/.github/workflows/cycle-dev.yml@refs/heads/develop",
                "DISPATCH_SHA": SHA, "DISPATCH_UNITS": unit, "DISPATCH_DECISION": token, "HOM_WINDOW": FOUNDATION_WINDOW,
@@ -299,7 +300,7 @@ class ContinuationTests(unittest.TestCase):
 
     def test_variable_and_rerun_are_refused_in_the_runtime_context(self):
         for key, value in (("CYCLE_HOM_ENABLED", ""), ("GITHUB_RUN_ATTEMPT", "2"),
-                           ("GITHUB_REF_PROTECTED", "false")):
+                           ("GITHUB_REF_PROTECTED", "false"), ("GITHUB_JOB", "cycle")):
             github, caller = self.world()
             caller.env[key] = value
             with self.assertRaisesRegex(hom.Hold, "HOM_ORIGIN_REFUSED"):
@@ -343,6 +344,7 @@ class ContinuationTests(unittest.TestCase):
     def test_first_effect_requires_immutable_intent_and_free_destination(self):
         for mode, reason in (("missing", "HOLD_PROOF_ARTIFACT"), ("changed", "HOM_INTENT_ORIGIN"),
                              ("incongruent", "HOM_INTENT_DIVERGENT"), ("unreadable", "HOM_DESTINATION_UNKNOWN"),
+                             ("no caller", "HOM_CALLER_NOT_ACTIVE"),
                              ("busy", "HOM_DESTINATION_BUSY"), ("base", "HOM_DEVELOP_MOVED_OR_UNREADABLE"),
                              ("prior", "HOM_OPERATION_ALREADY_SUBMITTED")):
             github, caller = self.world()
@@ -360,6 +362,8 @@ class ContinuationTests(unittest.TestCase):
             elif mode == "unreadable":
                 real = github.get
                 github.get = lambda path, query: (503, {}) if path.endswith("/actions/runs") else real(path, query)
+            elif mode == "no caller":
+                github.named_jobs[CHILD].pop(hom.JOB)
             elif mode == "busy":
                 github.run(353, "recover-hom.yml", status="in_progress")
             elif mode == "base":
