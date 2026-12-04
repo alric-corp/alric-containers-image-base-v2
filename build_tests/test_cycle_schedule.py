@@ -128,7 +128,7 @@ NOT_EVALUATED = [{'unit': unit, 'code': code} for unit, code in REAL_PAIRS if un
 # The units the repository baselines by evidence (pipeline/cycle-baselines.json): their NO_BASELINE pair left the table in the same change. The tests
 # above (REAL_STATE, REAL_PAIRS) are the evaluator with the evidence file empty (``real_reader``), the table as it was before: what the repository
 # carries now is told by RepositoryBaselineTests.
-EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'nodejs24', 'python3-13', 'python3-14')
+EVIDENCE_UNITS = ('dotnet10', 'go1-25', 'go1-26', 'java21', 'java25', 'nodejs24', 'python3-13', 'python3-14')
 # The table of the repository: the NO_BASELINE pairs of the units with no evidence, and for each unit with evidence the standing pair of the day its
 # entry expires (BASELINE_EXPIRED), so that the expiry is a green structural block and never the red STRUCTURAL_PAIR_UNKNOWN.
 REPOSITORY_PAIRS = tuple(sorted([pair for pair in REAL_PAIRS if pair[0] not in EVIDENCE_UNITS] +
@@ -3006,7 +3006,7 @@ class StructuralTableTests(unittest.TestCase):
     """The structural list is a table of pairs (unit, code): closed, versioned, reviewable (#239 cut 3c-1c, item 2)."""
 
     FILE = ROOT / 'pipeline/cycle-schedule-structural.json'
-    HASH = '9e8bfe1ce660475c416da1f728f0c33dc9674fc6b67b7ed87c69da737f43fc44'
+    HASH = 'a0d333c5c9669a2bd5d57ccac63f95d3d90419454d162f40635d43342557de56'
 
     def run_main(self, folder, sim, units, local_table=None):
         return VerdictTests.run_main(self, folder, sim, units)
@@ -4699,15 +4699,16 @@ REAL_DIR = Path(__file__).resolve().parent / 'baseline_real'
 
 
 class RepositoryBaselineTests(unittest.TestCase):
-    """What the repository carries in pipeline/cycle-baselines.json: seven real entries (including the COMPLETE Python 3.13 release), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
+    """What the repository carries in pipeline/cycle-baselines.json: eight real entries (including the COMPLETE Python 3.13 release and the Java 25 of the chain of 04/12), proven from their artifacts, used by the evaluator over the real tree, and each with the standing pair of its expiry in the structural
     table (the other tests read the file empty, ``real_reader``)."""
 
     RELEASES = {'dotnet10': ('r45119998752-a1', 45119998752), 'go1-25': ('r43077803316-a1', 43077803316), 'go1-26': ('r44981190456-a1', 44981190456),
-                'java21': ('r43074218085-a1', 43074218085), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-13': ('r45294038230-a1', 45294038230), 'python3-14': ('r43079769916-a1', 43079769916)}
+                'java21': ('r43074218085-a1', 43074218085), 'java25': ('r47377672413-a1', 47377672413), 'nodejs24': ('r44453233335-a1', 44453233335), 'python3-13': ('r45294038230-a1', 45294038230), 'python3-14': ('r43079769916-a1', 43079769916)}
     SBOMS = {'dotnet10': 'c14cdbe3177104ca4e84484af3fbb41a5abaadb3c46ece1fe44d7deec54c85f7',
              'go1-25': '41878c2442574d9bdadbe8884a0be4ed3211d44f27461d9048b61d7547bc19bd',
              'go1-26': '1541cd8933ba4520719ed73842726fa1d93447bccbb4e89f53fd658c7f87a198',
              'java21': 'f1d4e65a311a4e91fbc5f8f5af09859ba2cef1a5e9094003bff3d8cef92256a8',
+             'java25': '3f9a7af4e3fb6eb53dd6731068632e7bfda8f9ee0b8283632dc070edfb967a17',
              'nodejs24': 'd35dfc786a4c84cca74d76c5e1920f4642f387681a9b4e09dd0c5142972f4b58',
              'python3-13': '8bfa42c8307d892d4dd7a693e80e86cdb86709ffd28eb4c405b2a7324e5e75b7',
              'python3-14': '33bc33ba9f1c6304242e793d137350e3b8419565d9c635e693a2e70648e2496b'}          # the digests the listings gave
@@ -4729,7 +4730,7 @@ class RepositoryBaselineTests(unittest.TestCase):
                 return signed.signed_index([signed.record(name, version, arch, self.built) for (name, a), version in sorted(packages.items()) if a == arch])
         return Index(built=None if now is None else now - 3600)
 
-    def test_the_file_has_exactly_the_seven_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
+    def test_the_file_has_exactly_the_eight_real_entries_in_order_and_each_unit_has_the_standing_pair_of_its_expiry(self):
         loaded = self.entries()
         self.assertEqual((list(loaded['entries']), loaded['max_age_days']), (list(EVIDENCE_UNITS), 80))
         self.assertEqual({unit: (entry['release'], entry['build_run']) for unit, entry in loaded['entries'].items()}, self.RELEASES)
