@@ -2490,14 +2490,25 @@ def _guarded_health_read(report, required):
             and required <= set(seen) <= {f'{service} {op}' for service, operations in allowed.items() for op in operations})
 
 
-def _moved_release_inventory(plan, receipt, catalog, run, operation):
-    """The read-only plan lists every release of every accepted producer, even a refused one."""
+def _moved_release_ref(ref):
+    ref = adapter._object(ref)
+    producer = adapter._object(ref.get('producer'))
+    name, repo, owner, release = (producer.get('repository'), producer.get('repository_id'),
+                                  producer.get('owner_id'), ref.get('release_id'))
+    if not _full(r'[^/\s]+/[^/\s]+', name) or not _whole(repo) or not _whole(owner) \
+            or not _full(r'r[1-9][0-9]*-a[1-9][0-9]*', release):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the destination report has an ambiguous release identity')
+    return name, repo, owner, release
+
+
+def _moved_release_inventory(plan, plan_sha256, receipt, catalog, run, operation):
+    """Bind accepted-producer decisions and the complete DEV record space to the targeted approval."""
     read = adapter._object(receipt.get('plan'))
     preflight = adapter._object(plan.get('preflight'))
     provenance = adapter._object(plan.get('provenance'))
     result = adapter._object(plan.get('plan'))
-    if (read.get('read') != 'CONCLUDED' or not _full(adapter.SHA256, read.get('report_sha256'))
-            or read['report_sha256'] != catalog.get('plan_report_sha256')
+    if (read.get('read') != 'CONCLUDED'
+            or plan_sha256 != read.get('report_sha256') or plan_sha256 != catalog.get('plan_report_sha256')
             or not _guarded_health_read(receipt, {'sts AssumeRoleWithWebIdentity', 's3 ListObjectVersions', 's3 GetObject'})
             or (plan.get('record'), plan.get('schema_version'), plan.get('command'), plan.get('environment'),
                 plan.get('op_id'), plan.get('window'), preflight.get('result'), plan.get('error')) != (
@@ -2508,25 +2519,42 @@ def _moved_release_inventory(plan, receipt, catalog, run, operation):
             or (result.get('environment'), result.get('op_id')) != ('DEV', operation) or result.get('resume') is not False
             or 'requested' not in result or result['requested'] is not None or not isinstance(result.get('decisions'), list)):
         raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded plan did not complete the protected release inventory')
-    identities = set()
-    for decision in result['decisions']:
-        ref = adapter._object(adapter._object(decision).get('release'))
-        producer = adapter._object(ref.get('producer'))
-        name, repo, owner, release = producer.get('repository'), producer.get('repository_id'), producer.get('owner_id'), ref.get('release_id')
-        identity = (name, repo, owner, release)
-        if (not isinstance(name, str) or not _whole(repo) or not _whole(owner)
-                or not _full(r'r[1-9][0-9]*-a[1-9][0-9]*', release) or identity in identities):
-            raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded plan has an ambiguous release identity')
-        identities.add(identity)
+    planned = {_moved_release_ref(adapter._object(decision).get('release')) for decision in result['decisions']}
     producer = (REPOSITORY, run['repository_id'], run['owner_id'])
-    releases = {release for name, repo, owner, release in identities if (name, repo, owner) == producer}
-    approval = catalog.get('approval')
-    if MOVED_HOLD_RELEASE in releases or adapter._object(approval).get('release') == MOVED_HOLD_RELEASE:
+    previous = (*producer, MOVED_HOLD_STABLE_RELEASE)
+    held = (*producer, MOVED_HOLD_RELEASE)
+    if held in planned or adapter._object(catalog.get('approval')).get('release') == MOVED_HOLD_RELEASE:
         raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'the destination already references the held release')
-    if (MOVED_HOLD_STABLE_RELEASE not in releases or 'approval' not in catalog or
-            (approval is not None and adapter._object(approval).get('read') != 'CONCLUDED')):
-        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the plan omits the expected producer and previous registered release')
-    return {'producer_releases_read': len(releases), 'held_release_registered': False}
+    if len(planned) != len(result['decisions']) or previous not in planned:
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the plan does not identify the prior release unambiguously')
+
+    incident = adapter._object(catalog.get('continuity_hold'))
+    approval = adapter._object(incident.get('approval'))
+    inventory = adapter._object(incident.get('release_inventory'))
+    records = inventory.get('records')
+    if (incident.get('record') != 'dev-continuity-hold-destination-read' or type(incident.get('schema_version')) is not int
+            or incident['schema_version'] != 1 or inventory.get('prefix') != 'v2/DEV/releases/'
+            or inventory.get('complete') is not True or not isinstance(records, list)
+            or approval.get('read') != 'CONCLUDED' or _moved_release_ref(approval.get('release')) != held
+            or approval.get('state') not in ('ABSENT', 'PRESENT')):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the complete inventory or targeted approval read is absent or incongruent')
+    if approval['state'] == 'PRESENT':
+        raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'the targeted approval is present')
+    registered = {}
+    retained_digests = set(MOVED_HOLD_DIGESTS.values())
+    for item in records:
+        record = adapter._object(item)
+        identity = _moved_release_ref(record.get('release'))
+        members = adapter._object(record.get('members'))
+        if (identity in registered or not members
+                or not all(_full(adapter.NAME, member) and _full(DIGEST, digest) for member, digest in members.items())):
+            raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the release inventory has an invalid record or repeats an identity')
+        if identity == held or retained_digests.intersection(members.values()):
+            raise Hold('HOLD_PROOF_RELEASE_PRESENT', 'a registered release already names the held release or its digests')
+        registered[identity] = members
+    if not planned <= registered.keys() or registered.get(previous) != MOVED_HOLD_STABLE:
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the inventory disagrees with the plan or the prior registered release')
+    return {'release_records_read': len(records), 'held_release_registered': False, 'held_approval': 'ABSENT'}
 
 
 def _moved_stable(reader, fetcher, child, head, now):
@@ -2564,28 +2592,50 @@ def _moved_stable(reader, fetcher, child, head, now):
             raise Hold('HOLD_PROOF_STABLE_ORIGIN', 'a reading does not bind to the completed health attempt')
     report = reports['catalog.record.json']
     catalog = adapter._object(report.get('catalog'))
-    inventory = _moved_release_inventory(reports['plan.json'], reports['plan.record.json'], catalog, run, operation)
+    if not _guarded_health_read(report, {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages',
+                                         's3 ListObjectVersions', 's3 GetObject'}):
+        raise Hold('HOLD_PROOF_RELEASE_INVENTORY', 'the guarded catalog did not prove its destination reads')
+    inventory = _moved_release_inventory(reports['plan.json'], hashes['plan.json'],
+                                         reports['plan.record.json'], catalog, run, operation)
     stable = adapter._object(catalog.get('stable'))
-    if (catalog.get('writes') != {} or not _guarded_health_read(report, {'sts AssumeRoleWithWebIdentity', 'ecr DescribeImages'}) or
-            any(stable.get(member) != {'read': 'CONCLUDED', 'digest': digest} for member, digest in MOVED_HOLD_STABLE.items())):
+    from distroless_factory.catalog.units import canonical_units
+    catalog_members = {member for unit in canonical_units() for member in unit.members}
+    if (catalog.get('writes') != {} or set(stable) != catalog_members
+            or any(not isinstance(entry, dict) or entry.get('read') != 'CONCLUDED' or 'digest' not in entry
+                   or (entry['digest'] is not None and not _full(DIGEST, entry['digest']))
+                   or entry['digest'] in MOVED_HOLD_DIGESTS.values() for entry in stable.values())
+            or any(stable[member]['digest'] != digest for member, digest in MOVED_HOLD_STABLE.items())):
         raise Hold('HOLD_PROOF_STABLE_DIVERGENT', 'the guarded stable reading does not prove the prior digests')
     return dict(artifact, member_sha256=hashes[artifact['member']], members=hashes, release_inventory=inventory,
                 check='stable', result='PASSED', release=MOVED_HOLD_STABLE_RELEASE, digests=MOVED_HOLD_STABLE)
 
 
 def _moved_no_other_cycle(service, child):
-    history = service.cycles_since(MOVED_HOLD_WINDOW)
+    history = service.cycles_since(None)
     original = [run for run, _, _ in history if run['id'] == child['id']]
     if len(original) != 1 or any(original[0][key] != child[key] for key in (
             'run_attempt', 'head_sha', 'status', 'conclusion', 'display_title', 'created_at')):
         raise Hold('HOLD_PROOF_OTHER_CYCLE', 'the original attempt has changed or the listing no longer proves it')
+    prior_reads = None
     for run, title, created in history:
-        if run['id'] != child['id'] and (
-                (title[3] or '').split('-a', 1)[0] == str(child['id']) or
-                (title[4] or '').endswith('.' + MOVED_HOLD_KEY) or
-                (adapter._epoch(child['created_at']) <= created and MOVED_HOLD_UNIT in title[1].split())):
-            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle may affect the held attempt or unit')
-    return {'checked_since': MOVED_HOLD_WINDOW, 'original_attempt': 1, 'other_attempts': 0}
+        if run['id'] == child['id']:
+            continue
+        if (title[3] or '').split('-a', 1)[0] == str(child['id']) or (title[4] or '').endswith('.' + MOVED_HOLD_KEY):
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle names the held attempt or key')
+        units = title[1].split()
+        if MOVED_HOLD_UNIT not in units:
+            continue
+        if run['status'] != 'completed' or adapter._epoch(child['created_at']) <= created:
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', 'another cycle of the held unit is open, unknown or later')
+        if prior_reads is None:
+            prior_reads = service.cycle_history(MOVED_HOLD_UNIT)
+        try:
+            kind, _ = prior_reads.record_of(dict(run, created=created, units=units, resume=title[3]))
+        except service.schedule.Stop as error:
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', f'the earlier cycle {run["id"]} is not proven ({error.code})') from error
+        if kind not in ('COMPLETE', 'REFUSAL'):
+            raise Hold('HOLD_PROOF_OTHER_CYCLE', f'the earlier cycle {run["id"]} still has a HOLD')
+    return {'history': 'complete', 'original_attempt': 1, 'other_open_attempts': 0}
 
 
 def moved_hold_status(reader, fetcher, row, head, now):
@@ -2706,8 +2756,10 @@ class ScheduledDispatch:
                             'body': {'ref': 'develop', 'inputs': {'sha': self.sha, 'units': unit, 'decision': token}}}}
 
     def cycles_since(self, since):
-        rows = self.listing(f'workflows/{WORKFLOW_FILE}/runs',
-                            {'branch': 'develop', 'event': 'workflow_dispatch', 'created': '>=' + since}, 'workflow_runs')
+        query = {'branch': 'develop', 'event': 'workflow_dispatch'}
+        if since is not None:
+            query['created'] = '>=' + since
+        rows = self.listing(f'workflows/{WORKFLOW_FILE}/runs', query, 'workflow_runs')
         found = []
         for row in rows:
             run, reason = adapter._run_facts(row, REPOSITORY)
@@ -2716,7 +2768,7 @@ class ScheduledDispatch:
             if not title or created is None or not _whole(run['id']) or not _whole(run['run_attempt']) or run['path'].split('@', 1)[0] != CYCLE_WORKFLOW_PATH \
                     or run['head_branch'] != 'develop' or run['event'] != 'workflow_dispatch':
                 raise _schedule_hold('SCHEDULE_CHILD_HISTORY_NOT_READ', reason or 'a cycle run had a different identity')
-            if created >= adapter._epoch(since):
+            if since is None or created >= adapter._epoch(since):
                 run['updated_at'] = row.get('updated_at')
                 found.append((run, title, created))
         return found

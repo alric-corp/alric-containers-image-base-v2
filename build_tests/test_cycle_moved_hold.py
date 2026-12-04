@@ -113,23 +113,31 @@ class Evidence:
             'complete': True,
             'guard': {'allowed': {service: sorted(operations) for service, operations in
                                   runner._sibling('health_collect_guard').READ_OPERATIONS.items()},
-                      'seen': ['ecr DescribeImages', 'sts AssumeRoleWithWebIdentity'], 'refused': []},
+                      'seen': ['ecr DescribeImages', 's3 GetObject', 's3 ListObjectVersions', 'sts AssumeRoleWithWebIdentity'],
+                      'refused': []},
             'catalog': {'writes': {}, 'plan_report_sha256': 'a' * 64, 'approval': None,
-                        'stable': {member: {'read': 'CONCLUDED', 'digest': digest}
-                                   for member, digest in runner.MOVED_HOLD_STABLE.items()}},
+                        'stable': {member: {'read': 'CONCLUDED', 'digest': runner.MOVED_HOLD_STABLE.get(member)}
+                                   for _, members in CATALOG for member in members}},
         }
         self.plan_record = {key: deepcopy(value) for key, value in self.stable.items() if key != 'catalog'}
         self.plan_record['reading'] = 'plan'
-        self.plan_record['guard']['seen'] += ['s3 GetObject', 's3 ListObjectVersions']
         self.plan_record['plan'] = {'read': 'CONCLUDED', 'report_sha256': 'a' * 64}
+        producer = {'repository': runner.REPOSITORY, 'repository_id': 1234, 'owner_id': 3456}
+        previous = {'release_id': runner.MOVED_HOLD_STABLE_RELEASE, 'producer': producer}
         self.plan = {'record': 'operation-report', 'schema_version': 2, 'command': 'plan', 'environment': 'DEV',
                      'op_id': self.stable['op_id'], 'window': self.stable['window'], 'error': None,
                      'preflight': {'result': 'MATCH'}, 'provenance': {'executor': {'revision': HEAD}, 'config_sha256': 'b' * 64},
                      'plan': {'status': 'BLOCKED', 'environment': 'DEV', 'op_id': self.stable['op_id'],
-                              'resume': False, 'requested': None, 'decisions': [
-                                  {'release': {'release_id': runner.MOVED_HOLD_STABLE_RELEASE, 'producer': {
-                                      'repository': runner.REPOSITORY, 'repository_id': 1234, 'owner_id': 3456}}},
-                              ]}}
+                              'resume': False, 'requested': None, 'decisions': [{'release': deepcopy(previous)}]}}
+        self.destination = {
+            'record': 'dev-continuity-hold-destination-read', 'schema_version': 1,
+            'approval': {'read': 'CONCLUDED', 'state': 'ABSENT',
+                         'release': {'producer': dict(producer), 'release_id': runner.MOVED_HOLD_RELEASE}},
+            'release_inventory': {'prefix': 'v2/DEV/releases/', 'complete': True, 'records': [
+                {'release': deepcopy(previous), 'members': dict(runner.MOVED_HOLD_STABLE)},
+            ]},
+        }
+        self.stable['catalog']['continuity_hold'] = self.destination
         self.runs[READBACK] = self.run(READBACK, 'health-collect-dev.yml',
                                       f'health collection DEV window {runner.MOVED_HOLD_READBACK_WINDOW}',
                                       '16:00:00', '16:06:00', sha=HEAD)
@@ -177,7 +185,11 @@ class Evidence:
     def seal_cycle(self):
         self.seal('cycle', CHILD, f'cycle-dev-record-r{CHILD}-a1', {runner.RECORD_FILE: self.document})
 
-    def seal_stable(self):
+    def seal_stable(self, *, bind_plan=True):
+        if bind_plan:
+            digest = sha256(json.dumps(self.plan, sort_keys=True).encode()).hexdigest()
+            self.plan_record['plan']['report_sha256'] = digest
+            self.stable['catalog']['plan_report_sha256'] = digest
         self.seal('readback', READBACK, f'factory-v2-dev-health-collect-reports-r{READBACK}-a1',
                   {'catalog.record.json': self.stable, 'collection.json': {'complete': True},
                    'plan.record.json': self.plan_record, 'plan.json': self.plan})
@@ -239,7 +251,7 @@ class MovedHoldTests(unittest.TestCase):
         self.assertEqual(closed['effects']['unregistered_digests'], runner.MOVED_HOLD_DIGESTS)
         self.assertEqual(closed['readback']['digests'], runner.MOVED_HOLD_STABLE)
         self.assertEqual(closed['readback']['release_inventory'], {
-            'producer_releases_read': 1, 'held_release_registered': False})
+            'release_records_read': 1, 'held_release_registered': False, 'held_approval': 'ABSENT'})
         self.assertTrue(all(item['matching_dispatches'] == 0 for item in closed['downstream']['workflows'].values()))
         self.assertEqual(counted.made, len(self.evidence.reads) + 2 * len(self.evidence.downloads))
         self.assertEqual((records, zips), (self.evidence.runs, self.evidence.zips))
@@ -340,9 +352,7 @@ class MovedHoldTests(unittest.TestCase):
         self.assert_open('HOLD_PROOF_STABLE_DIVERGENT')
 
     def test_refused_operations_or_an_incongruent_allowlist_keep_hold(self):
-        readings = ((self.evidence.plan_record, 'HOLD_PROOF_RELEASE_INVENTORY'),
-                    (self.evidence.stable, 'HOLD_PROOF_STABLE_DIVERGENT'))
-        for reading, code in readings:
+        for reading in (self.evidence.plan_record, self.evidence.stable):
             guard = deepcopy(reading['guard'])
             altered = [
                 dict(guard, refused=['s3 PutObject']),
@@ -352,7 +362,7 @@ class MovedHoldTests(unittest.TestCase):
                 with self.subTest(reading=reading['reading'], refused=replacement['refused']):
                     reading['guard'] = replacement
                     self.evidence.seal_stable()
-                    self.assert_open(code)
+                    self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
             reading['guard'] = guard
 
     def test_readback_never_closes_a_release_the_plan_or_catalog_references(self):
@@ -370,13 +380,49 @@ class MovedHoldTests(unittest.TestCase):
     def test_unlinked_plan_or_wrong_producer_keeps_the_hold(self):
         read = self.evidence.plan_record['plan']
         read['report_sha256'] = 'b' * 64
-        self.evidence.seal_stable()
+        self.evidence.seal_stable(bind_plan=False)
         self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
-        read['report_sha256'] = 'a' * 64
         release = self.evidence.plan['plan']['decisions'][0]['release']
         release['producer']['repository_id'] += 1
         self.evidence.seal_stable()
         self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+
+    def test_the_plan_member_must_hash_to_both_receipts_even_when_they_agree(self):
+        self.evidence.plan['plan']['status'] = 'NOTHING_TO_DO'
+        self.evidence.seal_stable(bind_plan=False)
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+
+    def test_waived_or_unread_targeted_approval_and_incomplete_inventory_keep_hold(self):
+        catalog = self.evidence.stable['catalog']
+        catalog.pop('continuity_hold')
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+        catalog['continuity_hold'] = self.evidence.destination
+        approval = self.evidence.destination['approval']
+        approval['read'] = 'INDETERMINATE'
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+        approval.update(read='CONCLUDED', state='PRESENT')
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_PRESENT')
+        approval['state'] = 'ABSENT'
+        self.evidence.destination['release_inventory']['complete'] = False
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_INVENTORY')
+
+    def test_a_retained_digest_referenced_under_another_producer_or_stable_is_refused(self):
+        records = self.evidence.destination['release_inventory']['records']
+        records.append({
+            'release': {'producer': {'repository': 'example/other', 'repository_id': 4321, 'owner_id': 6543},
+                        'release_id': 'r123-a1'},
+            'members': {'go1-25': runner.MOVED_HOLD_DIGESTS[UNIT]},
+        })
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_RELEASE_PRESENT')
+        records.pop()
+        self.evidence.stable['catalog']['stable']['go1-25']['digest'] = runner.MOVED_HOLD_DIGESTS[UNIT]
+        self.evidence.seal_stable()
+        self.assert_open('HOLD_PROOF_STABLE_DIVERGENT')
 
     def test_wrong_dispatch_receipt_origin_and_zip_hash(self):
         identifier = self.evidence.pins['receipt'][0]
@@ -400,6 +446,27 @@ class MovedHoldTests(unittest.TestCase):
         del self.evidence.runs[resume['id']]
         self.evidence.listings[runner.WORKFLOW_FILE] = {'total_count': 1, 'workflow_runs': [dict(old, run_attempt=2)]}
         self.assert_open('HOLD_PROOF_OTHER_CYCLE')
+
+    def test_an_older_open_cycle_with_an_independent_key_preserves_hold(self):
+        identifier = CHILD - 1
+        earlier = self.evidence.run(identifier, runner.WORKFLOW_FILE, f'cycle DEV {UNIT} at {SOURCE}',
+                                    '12:00:00', '12:05:00', conclusion=None)
+        earlier['status'] = 'in_progress'
+        self.evidence.runs[identifier] = earlier
+        self.assert_open('HOLD_PROOF_OTHER_CYCLE')
+        for field in ('created_at', 'run_started_at', 'updated_at'):
+            earlier[field] = earlier[field].replace('2026-12-03', '2026-12-02')
+        self.assert_open('HOLD_PROOF_OTHER_CYCLE')
+
+    def test_ignoring_a_completed_earlier_cycle_requires_terminal_proof(self):
+        identifier = CHILD - 1
+        self.evidence.runs[identifier] = self.evidence.run(
+            identifier, runner.WORKFLOW_FILE, f'cycle DEV {UNIT} at {SOURCE}', '12:00:00', '12:05:00')
+        with patch.object(runner.ScheduledDispatch, 'cycle_history') as history:
+            history.return_value.record_of.return_value = ('HOLD', {})
+            self.assert_open('HOLD_PROOF_OTHER_CYCLE')
+            history.return_value.record_of.return_value = ('COMPLETE', {})
+            self.assertEqual(self.evidence.classify()['state'], runner.MOVED_CLOSED)
 
     def test_incomplete_check_at_read_limit_cannot_close(self):
         counted = schedule.CountingReader(self.evidence, 400)
