@@ -46,6 +46,8 @@ class Retention:
         self.completed = {}
         self.windows = {}
         self.retired = {}
+        self.retirement_sequences = {}
+        self.matured = {}
         self.failed = {}
         self.recovering = {}
         self.intents = {}
@@ -153,6 +155,25 @@ class Retention:
     def retire(self, signal):
         require(self.signal(signal['operation']) == signal, 'HOM retirement signal does not match the window')
         self.retired[signal['release']] = signal
+        self.retirement_sequences[signal['release']] = self.sequence + 1
+
+    def mature(self, body):
+        release = body['release']
+        require(set(body) == {'release', 'retirement'} and release in self.retired
+                and release not in self.matured and release not in self.failed and not self.pending(),
+                'invalid or duplicate HOM record maturity')
+        reference = body['retirement']
+        key = LEDGER_PREFIX + f'{self.retirement_sequences[release]:016d}.json'
+        require(isinstance(reference, list) and len(reference) == 3 and reference[0] == key
+                and isinstance(reference[1], str) and reference[1] not in ('', 'null')
+                and isinstance(reference[2], str) and _HASH.fullmatch(reference[2]),
+                'invalid retirement event version or digest')
+        self.matured[release] = reference
+
+    def history_bindings(self, prefix):
+        mature = {key: binding for release in self.matured for key, binding in self.retired[release]['records'].items()
+                  if key.startswith(prefix)}
+        return self.sealed(prefix), mature
 
     def apply(self, event):
         kind, body = event['kind'], event['body']
@@ -181,6 +202,8 @@ class Retention:
             self.recovered(body['operation'], body['records'])
         elif kind == 'retire':
             self.retire(body)
+        elif kind == 'records_mature':
+            self.mature(body)
         else:
             require(False, 'unknown HOM retention event')
         self.sequence += 1

@@ -82,7 +82,8 @@ def run_of(number, *, conclusion='success', branch='develop', event='workflow_di
             'run_attempt': attempt, 'repository': repo, 'head_repository': repo, 'path': f'.github/workflows/{workflow}'}
 
 
-def scheduled(number=601, *, at='2026-11-24T11:18:00Z', cron='17 11 * * *', holds=()):
+def scheduled(number=601, *, at='2026-11-24T10:18:00Z', cron='17 */2 * * *',
+              crons=pub.schedule.SCHEDULE_CRONS, holds=()):
     tick = rd._instant(at, 'fixture instant')
     result = 'HOLD' if holds else 'NO_CHANGE'
     row = run_of(number, event='schedule', workflow=pub.SCHEDULE_WORKFLOW, created=at,
@@ -90,7 +91,7 @@ def scheduled(number=601, *, at='2026-11-24T11:18:00Z', cron='17 11 * * *', hold
     document = {'record': pub.schedule.RECORD, 'schema_version': pub.schedule.SCHEMA, 'mode': pub.schedule.MODE,
                 'repository': pub.schedule.REPOSITORY,
                 'evaluation': {'run_id': str(number), 'attempt': '1', 'sha': row['head_sha'], 'evaluated_at': at},
-                'trigger': pub.schedule.trigger_of({'event': row['event'], 'cron': cron}, tick.timestamp()),
+                'trigger': pub.schedule.trigger_of({'event': row['event'], 'cron': cron}, tick.timestamp(), crons=crons),
                 'verdict': {'decision': result, 'indeterminate': list(holds)}}
     return row, document
 
@@ -659,8 +660,8 @@ class BuildTests(unittest.TestCase):
         body = (out / 'body.md').read_text()
         self.assertFalse(plan['avisar'])
         self.assertIn('Detecção **DISPONIVEL** · `r500-a1` · ZIP `artifact#9000`', body)
-        self.assertIn('**OBSERVADO** · slot `2026-11-24T11:17:00Z`', body)
-        self.assertIn('| `r601-a1` | 2026-11-24T11:17:00Z | NO_CHANGE |', body)
+        self.assertIn('**OBSERVADO** · slot `2026-11-24T10:17:00Z`', body)
+        self.assertIn('| `r601-a1` | 2026-11-24T10:17:00Z | NO_CHANGE |', body)
         posted = pub.publish(github, out)
         self.assertEqual((posted, github.posted), (2001, [body]))
 
@@ -735,21 +736,22 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn('SEM_PENDENCIA', body)
 
     def test_missing_slot_and_late_hold_are_separate_observations(self):
-        hold = scheduled(at='2026-11-24T09:05:19Z', holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
+        hold = scheduled(at='2026-11-24T09:05:19Z', cron='17 11 * * *', crons=pub.schedule.LEGACY_SCHEDULE_CRONS,
+                         holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
         github = world(schedule_cases=[hold])
         plan, out = self.build(github)
         record = json.loads((out / 'record.json').read_text())
         body = (out / 'body.md').read_text()
         self.assertTrue(plan['avisar'])
         self.assertEqual(record['agendamento']['estado'], 'CRON_AUSENTE')
-        self.assertEqual(record['agendamento']['slot_devido'], '2026-11-24T11:17:00Z')
+        self.assertEqual(record['agendamento']['slot_devido'], '2026-11-24T10:17:00Z')
         self.assertIn('leitura falhou: AGENDAMENTO, CRON_AUSENTE', body)
         self.assertIn('| `r601-a1` | 2026-11-23T11:17:00Z | HOLD | 78499 s |', body)
         self.assertIn('nodejs24: GATE_REPROVADO em `avaliação do cron DEV`', body)
         self.assertNotIn('CADEIA_PARADA', body)
 
     def test_a_late_hold_of_the_due_slot_does_not_count_as_a_missing_cron(self):
-        hold = scheduled(at='2026-11-24T11:58:00Z', holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
+        hold = scheduled(at='2026-11-24T10:58:00Z', holds=[{'unit': 'nodejs24', 'code': 'UNIT_OPEN_HOLD'}])
         plan, out = self.build(world(schedule_cases=[hold]))
         body = (out / 'body.md').read_text()
         self.assertTrue(plan['avisar'])
@@ -769,10 +771,10 @@ class BuildTests(unittest.TestCase):
                 self.assertNotIn('CRON_AUSENTE', body)
 
     def test_a_slot_only_becomes_due_after_the_evaluators_late_start_limit(self):
-        early = rd._instant('2026-11-24T11:46:59Z', 'before deadline')
+        early = rd._instant('2026-11-24T10:46:59Z', 'before deadline')
         boundary = early + timedelta(seconds=1)
-        self.assertEqual(pub.latest_slot(early), '2026-11-23T23:17:00Z')
-        self.assertEqual(pub.latest_slot(boundary), '2026-11-24T11:17:00Z')
+        self.assertEqual(pub.latest_slot(early), '2026-11-24T08:17:00Z')
+        self.assertEqual(pub.latest_slot(boundary), '2026-11-24T10:17:00Z')
 
     def test_the_origin_of_each_unit_comes_from_the_selector_into_the_summary(self):
         github = world(previous_units=[unit('go1-25')], today_units=[unit('go1-25'), unit('python3-13')])

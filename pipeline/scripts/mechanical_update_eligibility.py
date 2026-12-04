@@ -361,9 +361,10 @@ def check_pr(policy, pr):
         raise Hold('FACTS_INVALID', 'contagem de arquivos ou de commits fora do contrato')
 
 
-# The class coverage_evidence is OFF: only the Owner's registered act 7 turns it on (the merge switch MECHANICAL_UPDATE_ENABLED is the recipe update's
-# and must not carry the class with it). Until then the decision of the class ends in HOLD CLASS_NOT_ENABLED, whatever the facts.
-COVERAGE_CLASS_ENABLED = False
+# The class coverage_evidence is ON since the Owner's registered act 7 (#36/7371873320), after the corrective, the reviews, the integration and the proof of
+# functioning on the hosted runner. This is the class's own switch: the merge switch MECHANICAL_UPDATE_ENABLED is the recipe update's, stays off until its own
+# bootstrap and gates (#241), and nothing is opened or merged while it is off. Turning this back to False ends every decision of the class in HOLD CLASS_NOT_ENABLED.
+COVERAGE_CLASS_ENABLED = True
 
 
 def decide_coverage(policy, facts, pr):

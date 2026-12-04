@@ -1,9 +1,11 @@
 # Provisionamento de ECR por política: fase 1, incremento determinístico
 
-Fonte: #236 (D52 seção 3). A fase 1 entrega o cálculo do incremento; a fase 2, o verificador do plano bruto (seção
-"Fase 2" abaixo) e a proposta de emenda da CL-10 (`emenda-cl-10-provisionamento-ecr.md`, ainda sem aceite do Owner).
-Nada aqui executa Terraform, apply, IAM nem chamada AWS. O apply por identidade própria e o read-back dependem do
-aceite da emenda e do bootstrap do Owner, e não estão implementados.
+A #236 (D52 seção 3) entrega o cálculo do incremento na fase 1 e o verificador do plano bruto na fase 2.
+A opção 1a(a) usa a role DEV existente. A emenda 1b separa o Apply por subject OIDC protegido e conserva
+a autoridade vigente da publicação. O ato 1c cobre o delta IAM e o primeiro apply por hash. A conclusão
+exige read-back independente.
+[Decisão 1a(a)](https://github.com/alric-corp/alric-containers-image-base-v2/issues/36#issuecomment-7415138151) ·
+[Emenda da CL-10](emenda-cl-10-provisionamento-ecr.md).
 
 ## Política
 

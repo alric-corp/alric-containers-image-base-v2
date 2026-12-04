@@ -15,13 +15,31 @@ import unittest
 import urllib.error
 import urllib.request
 
-from tools.wolfi_monitor import captura, detecta_diaria as dd, fetch
+from tools.wolfi_monitor import alias_ghsa, captura, detecta_diaria as dd, fetch
 from tools.wolfi_monitor.tests import fixture, read_fixture
 from tools.wolfi_monitor.tests.test_detecta_diaria import (CATALOGO, CVE5, DIGEST, FEED, REAIS, SBOMS, Tabela,
                                                            carregar_teste, principal)
 
 AGORA = datetime.datetime(2026, 11, 19, 15, 0, tzinfo=datetime.timezone.utc)
 CHAVE = fixture('chave-teste-sub.rsa.pub')
+# The advisory database of GitHub as the capture reads it (#215, alias_ghsa): the head of ``main`` the Atom feed named on
+# 2026-12-04 (the counter-proof of the join) and, at that commit, the files of the two GHSA ids of the dotnet-10 secdb
+# entry 10.0.115-r0 of the fixtures. The records are reduced to the fields the join reads, with the real values
+# (github-reviewed/2026/11: GHSA-vmv3-wvjp-wqpj names CVE-2026-118747, GHSA-x33c-w48q-qrgc names CVE-2026-114149).
+ADB_COMMIT = '551888396f7c76249573f4635a0db2dec1ce17c6'
+ATOM = ('<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">\n  <entry>\n'
+        f'    <id>tag:github.com,2008:Grit::Commit/{ADB_COMMIT}</id>\n  </entry>\n</feed>\n').encode()
+GHSA_DOTNET = {'GHSA-vmv3-wvjp-wqpj': ('CVE-2026-118747', '2026-11-10T23:20:27Z'),
+               'GHSA-x33c-w48q-qrgc': ('CVE-2026-114149', '2026-11-10T23:06:32Z')}
+
+
+def registro_ghsa(ghsa, aliases, publicado='2026-11-10T23:00:00Z', **extra):
+    return json.dumps({'schema_version': '1.4.0', 'id': ghsa, 'modified': publicado, 'published': publicado,
+                       'aliases': aliases, **extra}).encode()
+
+
+def adb(ghsa, pasta='github-reviewed', mes='2026-11', commit=ADB_COMMIT):
+    return alias_ghsa.url_do_arquivo(commit, pasta, mes, ghsa)
 
 
 class Relogio:
@@ -43,6 +61,9 @@ def corpos():
         saida[captura.URL_INDICE.format(arq=arq)] = read_fixture(f'APKINDEX-subpacotes-{arq}.tar.gz')
     for identificador, entrada in CVE5.items():
         saida[captura.URL_CVE.format(id=identificador)] = json.dumps(entrada['documento']).encode()
+    saida[alias_ghsa.URL_CABECA] = ATOM
+    for ghsa, (cve, publicado) in GHSA_DOTNET.items():
+        saida[adb(ghsa)] = registro_ghsa(ghsa, [cve], publicado)
     for familia, linhas in (('dotnet', ['10.0']), ('go', ['1.25'])):
         for linha in linhas:
             for chave, _, url, texto in captura.fornecedor_fontes(familia, linha):
@@ -125,7 +146,12 @@ class HappyPathTest(CapturaBase):
         captura_json, manifesto = self.registros(), self.manifesto()
         self.assertEqual(captura_json['resumo']['falhas_de_fornecedor'], [])
         self.assertEqual(captura_json['resumo']['falhas_de_cve'], [])
+        # the two GHSA files are in github-reviewed: the one probe of each in unreviewed answers 404 (the only ones)
+        sondas = [r['url'] for r in captura_json['registros'] if r['outcome'] == 'http_404']
+        self.assertEqual(sondas, [adb(g, 'unreviewed') for g in sorted(GHSA_DOTNET)])
         for registro in captura_json['registros']:                  # url, instants, outcome, size and hash of each body
+            if registro['url'] in sondas:
+                continue
             self.assertEqual((registro['method'], registro['outcome'], registro['status']), ('GET', 'ok', 200))
             self.assertLess(registro['started_at'], registro['finished_at'])
             with open(os.path.join(self.saida, registro['file']), 'rb') as handle:
@@ -142,13 +168,16 @@ class HappyPathTest(CapturaBase):
             codigo_det = principal(['--entrada', os.path.join(self.saida, 'manifesto.json'),
                                   '--agora', agora.strftime('%Y-%m-%dT%H:%M:%SZ'), '--saida', saida_det],
                                  classificador=Tabela(REAIS), catalogo=CATALOGO)
-        self.assertEqual(codigo_det, 11)       # dotnet10 keeps GHSA advisories without a CVE Record: undetermined inside
+        # dotnet10 keeps the GHSA of its NuGet packages, which no CVE of the same key locates: undetermined inside
+        self.assertEqual(codigo_det, 11)
         with open(os.path.join(saida_det, 'deteccao.json'), encoding='utf-8') as handle:
             resultado = json.load(handle)
         self.assertEqual((resultado['resumo']['dotnet10'], resultado['resumo']['go1-25']),
                          (dd.ROTA_ALTERNATIVA, dd.SAIDA))
         self.assertEqual(resultado['fontes']['secdb']['sha256'], manifesto['secdb']['sha256'])
         self.assertEqual(resultado['fontes']['registros_cve']['falhas_de_captura'], 0)
+        self.assertEqual(resultado['fontes']['registros_ghsa'], {'declarados': 3, 'falhas_de_captura': 0,
+                                                                 'commit': ADB_COMMIT, 'resolvidos': 2})
 
     def test_the_pinned_key_is_the_trust_anchor_and_the_served_one_is_only_compared(self):
         self.capturar()
@@ -189,7 +218,11 @@ class HappyPathTest(CapturaBase):
     def test_only_the_families_of_the_units_are_read(self):
         _, rede = self.capturar()
         hosts = {u.split('/')[2] for u in rede.pedidos}
-        self.assertEqual(hosts, {'packages.wolfi.dev', 'cveawg.mitre.org', 'builds.dotnet.microsoft.com', 'go.dev'})
+        # github.com and raw.githubusercontent.com only for the GHSA ids of dotnet10 (the Atom feed and their files)
+        self.assertEqual(hosts, {'packages.wolfi.dev', 'cveawg.mitre.org', 'builds.dotnet.microsoft.com', 'go.dev',
+                                 'github.com', 'raw.githubusercontent.com'})
+        self.assertEqual({u for u in rede.pedidos if u.split('/')[2] in ('github.com', 'raw.githubusercontent.com')},
+                         {alias_ghsa.URL_CABECA} | {adb(g, p) for g in GHSA_DOTNET for p in alias_ghsa.PASTAS})
         self.assertEqual(sorted(self.manifesto()['fornecedores']), ['dotnet', 'go'])
         self.assertEqual(sorted(self.manifesto()['fornecedores']['dotnet']), ['indice', 'releases:10.0'])
         self.assertEqual(self.manifesto()['fornecedores']['go']['historico']['formato'], 'texto')
@@ -365,13 +398,19 @@ class NetworkRulesTest(CapturaBase):
     def test_hosts_are_exactly_the_official_ones(self):
         self.assertEqual(captura.HOSTS, frozenset({
             'packages.wolfi.dev', 'cveawg.mitre.org', 'nodejs.org', 'raw.githubusercontent.com', 'go.dev',
-            'builds.dotnet.microsoft.com', 'www.python.org', 'peps.python.org', 'api.adoptium.net'}))
+            'builds.dotnet.microsoft.com', 'www.python.org', 'peps.python.org', 'api.adoptium.net', 'github.com'}))
+        # github.com serves one document here, the Atom feed of the advisory database; never the REST API
+        self.assertEqual(captura.SO_ESTES_CAMINHOS, {'github.com': frozenset({'/github/advisory-database/commits/main.atom'})})
+        self.assertNotIn('api.github.com', captura.HOSTS)
 
     def test_only_https_on_a_listed_host_without_credentials_or_odd_port(self):
         for url in ('http://packages.wolfi.dev/os/security.json', 'https://example.com/x',
                     'https://user:pw@packages.wolfi.dev/x', 'https://packages.wolfi.dev:8443/x',
                     'https://packages.wolfi.dev.evil.com/x', 'https://evil.com/packages.wolfi.dev', 'file:///etc/passwd',
-                    'ftp://go.dev/x', 'https://github.com/x'):
+                    'ftp://go.dev/x', 'https://github.com/x', 'https://github.com/advisories/GHSA-vmv3-wvjp-wqpj',
+                    'https://github.com/github/advisory-database/commits/main.atom?page=2',
+                    'https://github.com/github/advisory-database/commits/main.atom/../x',
+                    'https://api.github.com/advisories/GHSA-vmv3-wvjp-wqpj'):
             with self.subTest(url):
                 with self.assertRaises(fetch.HostNotAllowed):
                     captura.conferir_url(url)
@@ -379,6 +418,8 @@ class NetworkRulesTest(CapturaBase):
                     captura.obter_pela_rede(url)                    # refused before any socket
         captura.conferir_url('https://packages.wolfi.dev/os/security.json')
         captura.conferir_url('https://cveawg.mitre.org:443/api/cve/CVE-2026-1000')
+        captura.conferir_url(alias_ghsa.URL_CABECA)
+        captura.conferir_url(adb('GHSA-vmv3-wvjp-wqpj'))
 
     def test_a_url_off_the_list_is_a_recorded_refusal_and_never_requested(self):
         rede = Rede()
