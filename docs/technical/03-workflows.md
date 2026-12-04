@@ -31,7 +31,7 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
 | `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
 | `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
-| `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke`) | não pelo código (leituras sob guarda; ver 3.17) |
+| `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke` ou `verify`) | leituras sob guarda, com smoke D8 ou verificação do consumidor (seção 3.17) |
 | `cycle-observe-dev.yml` | `Observe DEV cycle (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
 | `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
 | `self-healing-detection-dev.yml` | `Factory - Detecção diária DEV (manual)` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `actions: read`; ver 3.20) |
@@ -1142,8 +1142,15 @@ passo 6 da [cadeia DEV](08-cadeia-dev.md), e o resumo que ele produz é lido pel
 
 **Gatilho e inputs.** Só `workflow_dispatch`. Cinco inputs de texto, todos obrigatórios: `sha` (cabeça de `develop`
 despachada), `window`, `config_sha256`, `release` (`r<run>-a<tentativa>`; os digests vêm do registro da Release,
-nunca de um input) e `unit` (uma unidade do catálogo da CLI instalada). O título do run é
-`consumer smoke DEV <unidade> <release>`.
+nunca de um input) e `unit` (uma unidade do catálogo da CLI instalada). O input opcional `mode` fica vazio no smoke D8.
+O título do run é `consumer smoke DEV <unidade> <release>`.
+
+**Verificação do consumidor (#55).** Com `mode=verify`, o job `verify` assume a role DEV numa sessão de 900 segundos.
+A política da sessão restringe a leitura ao registro da release e aos repositórios da unidade, com o token do registry.
+O cosign fixado verifica, para cada um dos dois membros, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64.
+A prova também exercita a recusa por identidade ou sujeito divergente. O artifact
+`factory-v2-dev-consumer-verify-r<run>-a<tentativa>` retém `verify-resolution.json` e `consumer-verify.json` por 90 dias.
+O resultado é `VERIFICADO`, `RECUSADO` ou `INDETERMINADO`. [Jornada do consumidor](../engineering/jornada-consumidor-v2.md)
 
 **Permissões e identidade.** `contents: read` no topo. O job `smoke` (matriz de duas plataformas, 160 min) pede
 `id-token: write` para a identidade OIDC; o job `summary` (50 min) roda sem OIDC e só junta os relatórios. A role da
