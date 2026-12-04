@@ -1,8 +1,8 @@
 # 3. Catálogo dos workflows
 
-Todos os 27 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
-`188b02c9` (27 arquivos, 21 com o nome `Factory - `; só o `cycle-schedule.yml` e o `mechanical-update.yml` mudaram desde `322a6de9`). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
-`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.23). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
+Todos os 28 workflows de `.github/workflows/` têm linha na tabela 3.1, conferida contra a `develop` no commit
+`8c4cb776` (28 arquivos, 22 com o nome `Factory - `; desde `322a6de9`, o `coverage-capture.yml` entrou, e o `cycle-schedule.yml` e o `mechanical-update.yml` mudaram). Dois só têm a linha, sem seção própria: `independent-read-dev.yml` (F-4, #125) e
+`aws-readonly-proof.yml`. Os demais têm seção (3.2 a 3.24). Para cada um: nome visível no GitHub, arquivo, propósito, gatilho, inputs,
 permissões, uso de OIDC, concorrência, artifacts, o que lê e o que escreve, e como
 diagnosticar uma falha.
 
@@ -39,11 +39,12 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `approve-policy-hom.yml` | `Factory - aprovação HOM por política` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | S3 de HOM (aprovação, pelo código de `hosted.py`); ver 3.23 |
 | `promote-hom.yml` | `Factory - promoção HOM controlada` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (cópia, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `workflow_dispatch` | `factory-v2-destination-HOM` | sim | HOM (recuperação, pelo código de `hosted.py`; recursos exatos não relidos); ver 3.23 |
+| `coverage-capture.yml` | `Factory - Captura única da cobertura D41/D46` | `workflow_dispatch` | `coverage-capture` (próprio) | não | não (`contents: read`, sem `id-token`, role nem segredo; publica um artifact; ver 3.24) |
 | `identity-gate.yml` | `Factory - gate de identidade (base protegida)` | `pull_request_target` em `develop` | nenhum | não | não (`checks: write` só para registrar o check; ver 3.22) |
 
-**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **21 dos 27** workflows (o sufixo
+**Nomes visíveis.** O padrão `Factory - <ação e ambiente> (...)` está em **22 dos 28** workflows (o sufixo
 varia: `(manual)`, `(automático)`, `(avaliacao)` ou nenhum, conforme o gatilho). Os nomes da tabela vêm dos YAMLs da
-`develop` `322a6de9`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
+`develop` `8c4cb776`, sem renomear arquivos, jobs ou checks obrigatórios. **Seis workflows mantêm o nome antigo em
 inglês**, porque a frente dona do renome ainda não o aplicou: `build-scan-publish-dev.yml`, `consumer-smoke-dev.yml`,
 `cycle-observe-dev.yml`, `independent-read-dev.yml`, `promote-dev.yml` e `sign-dev.yml`. O renome é mudança de
 workflow e não é feito por este texto. Ao renomear, atualize esta tabela e o mapa do README técnico.
@@ -1083,7 +1084,8 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 **Head esperado (#218).** O `workflow_dispatch` exige `expected_head_sha`, um SHA completo (40 hex minúsculos), em todo despacho, inclusive o manual. O primeiro passo que lê o PR (`head`) encerra o run com HOLD se o head lido for outro, antes de qualquer checkout ou decisão; o `verify` recusa de novo (`EXPECTED_HEAD_DIVERGED`) em vez de produzir decisão elegível, e o executor mantém o PUT condicional ao `sha`, de modo que um head que mude entre a leitura e a escrita não entra. Campo ausente ou fora do formato é `EXPECTED_HEAD_INVALID`. A decisão e o recibo (`schema_version` 2) registram `expected_head_sha` e `observed_head_sha`; o `head_sha` decidido é sempre o esperado, e é `null` na recusa. A base fica apenas registrada.
 
-**Classe `coverage_evidence` (#218, ato 7/8, em construção).** Um PR da classe traz a evidência de cobertura D41/D46 de uma release nova do binário oficial do Node e só é elegível se cada arquivo for, byte a byte, o que o código protegido recalcula (`pipeline/scripts/mechanical_update_coverage.py`); nada aceita, e a aceitação automática depende da decisão do Owner. A decisão usa fatos próprios e fechados (`pr`, `commit_details`, `checks`, `proposal` com `change_class` `coverage_evidence`, `coverage`), os mesmos controles da atualização de receita (autor, commits, checks, base atual) e a branch `mechanical/<unidade>-coverage-<versão>`. Escopo: só a rota do binário oficial (`nodejs22`; a `nodejs24` usa o Wolfi e não tem sujeito). Caminhos: conjunto fechado sob `pipeline/release/<unidade>/` (`coverage/assessment.json`, `coverage/non-regression.json`, `coverage/d46-sources/`, `coverage/d41-closure/<sha256>.json` com até 8, `v<versão>/{PINS,SHASUMS256.txt,.sig}`), com limites próprios da classe (400 arquivos, 8 MiB por arquivo, 32 MiB no total; valores para ratificação do Owner). A cadeia de recálculo tem nove passos, cada um com a sua condição; enquanto o fechamento (c1) e a prova de fonte (c3) só avaliarem a release aprovada, a cadeia recusa com `TOOL_NOT_FOR_CANDIDATE` antes de qualquer passo de rede. No job `verify` de `mechanical-update.yml` a coleta é `collect_coverage` (`mechanical_update_verify.py`): a branch do abridor escolhe a classe; os arquivos do PR vêm dos objetos git do head (só caminhos do conjunto fechado, com os limites acima, e a pasta `candidate` igual a eles); o job adquire e monta ele mesmo a release assinada (`release_evidence.py adquirir` e `montar`, com o commit de confiança e o `.git` do checkout protegido), reproduz o `v<versão>` do PR a partir dela (`verificar`) e mede os tarballs da captura do próprio job, nunca os do PR. As ferramentas rodam com ambiente limpo (sem token), numa pasta nova (`--work-dir`, fora da pasta da decisão) e o job tem 90 minutos. Os arquivos de `v<versão>` são só os da versão reproduzida (os de outra versão da unidade recusam com `PATH_NOT_OF_THE_CLASS`); um fechamento herdado que o checkout protegido já tem com os mesmos bytes não precisa estar no PR. A classe nasce **desligada** no código (`COVERAGE_CLASS_ENABLED = False` em `mechanical_update_eligibility.py`, `HOLD CLASS_NOT_ENABLED`): só o ato 7 registrado do Owner a liga, e o interruptor `MECHANICAL_UPDATE_ENABLED` não a leva junto. O caminho da atualização de receita não muda.
+**Classe `coverage_evidence` (#218, ato 7/8, em construção).** Um PR da classe traz a evidência de cobertura D41/D46 de uma release nova do binário oficial do Node e só é elegível se cada arquivo for, byte a byte, o que o código protegido recalcula (`pipeline/scripts/mechanical_update_coverage.py`); nada aceita, e a aceitação automática depende da decisão do Owner. A decisão usa fatos próprios e fechados (`pr`, `commit_details`, `checks`, `proposal` com `change_class` `coverage_evidence`, `coverage`), os mesmos controles da atualização de receita (autor, commits, checks, base atual) e a branch `mechanical/<unidade>-coverage-<versão>`. Escopo: só a rota do binário oficial (`nodejs22`; a `nodejs24` usa o Wolfi e não tem sujeito). Caminhos: conjunto fechado sob `pipeline/release/<unidade>/` (`coverage/assessment.json`, `coverage/non-regression.json`, `coverage/d46-sources/`, `coverage/d41-closure/<sha256>.json` com até 8, `v<versão>/{PINS,SHASUMS256.txt,.sig}`), com limites próprios da classe (400 arquivos, 8 MiB por arquivo, 32 MiB no total; valores para ratificação do Owner). A cadeia de recálculo tem nove passos, cada um com a sua condição; enquanto o fechamento (c1) e a prova de fonte (c3) só avaliarem a release aprovada, a cadeia recusa com `TOOL_NOT_FOR_CANDIDATE` antes de qualquer passo de rede. No job `verify` de `mechanical-update.yml` a coleta é `collect_coverage` (`mechanical_update_verify.py`): a branch do abridor escolhe a classe; os arquivos do PR vêm dos objetos git do head (só caminhos do conjunto fechado, com os limites acima, e a pasta `candidate` igual a eles); o job adquire e monta ele mesmo a release assinada (`release_evidence.py adquirir` e `montar`, com o commit de confiança e o `.git` do checkout protegido), reproduz o `v<versão>` do PR a partir dela (`verificar`) e mede os tarballs da captura do próprio job, nunca os do PR. As ferramentas rodam com ambiente limpo (sem token), numa pasta nova (`--work-dir`, fora da pasta da decisão) e o job tem 90 minutos. Os arquivos de `v<versão>` são só os da versão reproduzida (os de outra versão da unidade recusam com `PATH_NOT_OF_THE_CLASS`); um fechamento herdado que o checkout protegido já tem com os mesmos bytes não precisa estar no PR. A classe nasce **desligada** no código (`COVERAGE_CLASS_ENABLED = False` em `mechanical_update_eligibility.py`, `HOLD CLASS_NOT_ENABLED`): só o ato 7 registrado do Owner a liga, e o interruptor `MECHANICAL_UPDATE_ENABLED` não a leva junto. **Limitações lidas na `develop` `8c4cb776`:** o interruptor `COVERAGE_CLASS_ENABLED` continua `False`; o produtor da evidência, `coverage-capture.yml` (seção 3.24, #362), está integrado, mas a lista de runs dele na API tem total 0, então nenhuma captura hospedada foi lida; a classe só vale para `nodejs22`. Este guia não leu nenhum PR da classe julgado por este caminho. A classe **não está operacional**.
+O caminho da atualização de receita não muda.
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
@@ -1269,3 +1271,26 @@ repositório, nunca do texto do repositório.
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
 exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
 unidade, estes workflows recusam sem promover. Só há despacho manual: o elo automático do resultado DEV para a HOM é da #240.
+
+## 3.24 `coverage-capture.yml`: a captura única da cobertura D41/D46 (#217, ato 7; opção a) de 7372815564)
+
+**Gatilho e guarda.** Só `workflow_dispatch(unit, version)` na `develop` protegida (`github.ref_protected`), no repositório oficial. As permissões são só `contents: read`: sem `id-token`, sem segredo, sem Environment e sem AWS. O checkout é o do SHA despachado, com `persist-credentials: false`.
+
+**Passos:**
+1. Confere `gpg`, `gpgv`, `docker` e `git` pelo nome.
+2. Valida `unit` (`nodejs22` ou `nodejs24`) e `version` (`x.y.z` canônico), e confere que o `HEAD` do checkout é o `GITHUB_SHA`.
+3. Roda `pipeline/scripts/coverage_capture.py capturar` com `env -i`: só `PATH`, `HOME`, `LC_ALL` e `PYTHONDONTWRITEBYTECODE`, sem token.
+4. O script, com o código e as chaves do próprio commit (o commit de confiança é o `HEAD`), executa nesta ordem:
+   - `adquirir` e `montar` da release assinada;
+   - `medir`;
+   - a árvore candidata como dado;
+   - a c1 primeiro; depois a D46 e a c3, ambas no pacote do cvelistV5 da c1 (os registros CVE 5 da D46 saem desse pacote, não do `cveawg`), uma vez cada;
+   - e, sem rede, a `proposta/`: o conjunto fechado da classe `coverage_evidence`.
+5. Publica um único artifact, `coverage-capture-r<run>-a<tentativa>`, só se a captura passou.
+   - A retenção é de 90 dias, como evidência (RD-09, em `.github/artifact-retention.json`).
+   - O conteúdo: `release/`, `d46/`, `c1/`, `c3/`, `proposta/`, `bulk/` e `MANIFEST.json`.
+   - O pacote do cvelistV5 vai uma vez só, em `bulk/cvelist-bulk`. O `MANIFEST.json` (`shared`) diz onde cada captura o tinha, e o consumidor o põe de volta nesses caminhos.
+
+**Falha fechada.** Uma captura incompleta da D46, um registro faltando na c1 ou na c3, a c3 noutro pacote, um recorte que não se reproduz, uma composição que muda entre duas execuções, ou um `avaliar` sem proposta: qualquer um termina em `RESULT FAIL <passo>`, sem `MANIFEST.json` e sem artifact.
+
+**Matriz de identidades:** função `planning`, `workflow_dispatch`, sem `id-token` e sem role. O consumidor (`mechanical-update.yml`, OP 2) autentica o run e o artifact e deriva tudo de novo, offline. A classe continua desligada (`COVERAGE_CLASS_ENABLED`) até a prova hospedada.

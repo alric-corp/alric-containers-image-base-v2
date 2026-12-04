@@ -21,7 +21,7 @@ GitHub Actions, a infraestrutura como código dos ambientes e a documentação.
 | --- | --- |
 | Catálogo de doze unidades (runtime e `-dev`, 24 artefatos) e seleção atômica | [Guia técnico, capítulo 1](docs/technical/01-arquitetura.md) |
 | Cadeia DEV: build, scan, publicação por digest, assinatura, registro, consumer smoke, aprovação por política e promoção | [Guia técnico, capítulo 8](docs/technical/08-cadeia-dev.md) |
-| Catálogo dos 27 workflows de `.github/workflows/` | [Guia técnico, capítulo 3](docs/technical/03-workflows.md) |
+| Catálogo dos 28 workflows de `.github/workflows/` | [Guia técnico, capítulo 3](docs/technical/03-workflows.md) |
 | Detecção, decisão de ciclo e atualização mecânica | [capítulo 3](docs/technical/03-workflows.md), seções do ciclo (`cycle-*`), do avaliador agendado e da atualização mecânica; [capítulo 6](docs/technical/06-atualizar-componentes.md) |
 | Consumo seguro de uma imagem pelo digest | [Guia de produto](docs/product/README.md) e [`docs/engineering/jornada-consumidor-v2.md`](docs/engineering/jornada-consumidor-v2.md) |
 | Adicionar ou atualizar uma unidade e os componentes da Factory | capítulos [5](docs/technical/05-adicionar-e-atualizar-unidade.md) e [6](docs/technical/06-atualizar-componentes.md) |

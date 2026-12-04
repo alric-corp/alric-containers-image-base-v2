@@ -1,0 +1,84 @@
+# The single capture of the D41/D46 coverage of one candidate release (#217/7376027022, option a of 7372815564).
+# Dispatched on the protected develop: the sources are captured once, with the code and the keys of this commit and no
+# token, published raw with the proposal derived from them; the consumer of the class coverage_evidence authenticates
+# this run (run, attempt, commit, digest of the artifact) and derives everything again, offline, from the same bytes.
+name: Factory - Captura única da cobertura D41/D46
+
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: 'unit of the official binary route (nodejs22)'
+        required: true
+        type: string
+      version:
+        description: 'candidate Node release, x.y.z'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-capture
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: ${{ github.repository == 'alric-corp/alric-containers-image-base-v2' && github.ref == 'refs/heads/develop' && github.ref_protected }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the protected develop
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Check the tools of the capture
+        # the signatures (release, Node sources) need gpg and gpgv, the measurement docker, the trust commit git
+        run: |
+          set -eu
+          for tool in gpg gpgv docker git; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is not available on the runner"; exit 2; }
+          done
+
+      - name: Capture once and derive the proposal
+        timeout-minutes: 80
+        env:
+          UNIT: ${{ inputs.unit }}
+          VERSION: ${{ inputs.version }}
+          CAPTURE_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$UNIT" =~ ^nodejs(22|24)$ || ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::unit or version out of the contract"
+            exit 2
+          fi
+          if [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::the checkout is not the dispatched commit"
+            exit 2
+          fi
+          base="$RUNNER_TEMP/coverage-capture"
+          mkdir -p "$base/home"
+          # no token reaches the tools: a clean environment, the PATH of the runner only
+          env -i PATH="$PATH" HOME="$base/home" LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+            "$CAPTURE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/coverage_capture.py" capturar \
+            --unit "$UNIT" --version "$VERSION" --out "$base/artifact" --work "$base/work" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the capture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-capture-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage-capture/artifact
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
