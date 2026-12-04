@@ -15,6 +15,7 @@ NAMES = [step['name'] for step in STEPS]
 CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
 UPLOAD = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+QEMU = 'docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a'  # its contract: test_coverage_measurement_runtime
 
 
 def step(name):
@@ -45,10 +46,11 @@ class CoverageCaptureProofWorkflowTests(unittest.TestCase):
         self.assertEqual(step('Prove the consumer on the capture')['env']['GH_TOKEN'], '${{ github.token }}')
 
     def test_the_steps_in_order_and_the_pinned_actions(self):
-        self.assertEqual(NAMES, ['Check out the protected develop', 'Set up Python', 'Check the tools of the proof', 'Prove the consumer on the capture',
-                                 'Publish the proof'])
+        self.assertEqual(NAMES, ['Check out the protected develop', 'Set up Python', 'Check the tools of the proof',
+                                 'Set up QEMU for the arm64 measurement', 'Pull the measurement runtime by digest',
+                                 'Prove the consumer on the capture', 'Publish the proof'])
         self.assertEqual(step('Check out the protected develop')['with'], {'ref': '${{ github.sha }}', 'persist-credentials': False})
-        self.assertEqual(sorted({s['uses'] for s in STEPS if 'uses' in s}), sorted([CHECKOUT, SETUP_PYTHON, UPLOAD]))
+        self.assertEqual(sorted({s['uses'] for s in STEPS if 'uses' in s}), sorted([CHECKOUT, SETUP_PYTHON, QEMU, UPLOAD]))
         self.assertEqual(str(step('Set up Python')['with']['python-version']), '3.15')
         self.assertIn('for tool in gpg gpgv docker git; do', step('Check the tools of the proof')['run'])
         self.assertLessEqual(JOB['timeout-minutes'], 90)
