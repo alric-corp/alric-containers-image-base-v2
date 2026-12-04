@@ -939,6 +939,22 @@ class VerifyCollectorTests(Base):
                                        *self.tv.readers(self.repo), recalculation, self.root / 'wf', self.loader)
         self.assertEqual(facts['coverage']['capture'], IDENT)
 
+    def test_a_d46_refusal_names_the_regressions_so_it_is_a_reasoned_one(self):
+        rows = [{'cve': f'CVE-2026-{n}', 'package': 'x'} for n in range(14)]
+        bad = {'d46_non_regression.py:verificar': lambda argv: subprocess.CompletedProcess(argv, 0, json.dumps(
+            {'result': 'PASS', 'code': 'reproduced', 'differences': [], 'regressions': rows}).encode(), b'')}
+        with self.assertRaises(Hold) as caught:
+            self.recalc(Fake(self.root, override=bad), repo_dir=self.root / 'prtree')
+        self.assertEqual(caught.exception.code, 'D46_NOT_PASSED')
+        detail = caught.exception.detail
+        self.assertIn('regressions=14', detail)
+        self.assertIn('CVE-2026-0', detail)
+        self.assertIn('CVE-2026-9', detail)
+        self.assertNotIn('CVE-2026-10', detail)  # bounded: the first ten, then the count
+        self.assertIn('differences=0', detail)
+        self.assertIn('...', detail)
+        self.assertEqual(cov.d46_refusal(None), 'unreadable, regressões e diferenças têm de ser vazias')
+
     def test_a_file_of_the_pr_the_chain_did_not_recompute_is_a_hold(self):
         extra = RELEASE + 'coverage/d46-sources/not-derived.json'
         self.repo.head = {**self.repo.head, extra: b'{}\n'}

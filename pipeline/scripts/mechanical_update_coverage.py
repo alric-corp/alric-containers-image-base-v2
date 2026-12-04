@@ -123,6 +123,19 @@ def whole_line(data):
     return lines[-1]
 
 
+def d46_refusal(d46):
+    """The detail of a D46 refusal: the code, how many differences and regressions, and the first regressions BY NAME (bounded), so a refusal is a reasoned one."""
+    if not isinstance(d46, dict):
+        return 'unreadable, regressões e diferenças têm de ser vazias'
+    named = []
+    for key in ('differences', 'regressions'):
+        rows = d46.get(key)
+        rows = rows if isinstance(rows, list) else ['?']
+        listed = ', '.join(json.dumps(row, sort_keys=True, ensure_ascii=True)[:80] for row in rows[:10])
+        named.append(f"{key}={len(rows)}" + (f" [{listed}{', ...' if len(rows) > 10 else ''}]" if rows else ''))
+    return f"{d46.get('code')}, regressões e diferenças têm de ser vazias: " + '; '.join(named)
+
+
 def run(step, argv, *, cwd, env, runner):
     try:
         proc = runner([str(part) for part in argv], cwd=str(cwd), capture_output=True, timeout=STEP_TIMEOUT, check=False, env=env)
@@ -288,7 +301,7 @@ def recalculate(*, unit, version, trusted_dir, repo_dir, work_dir, base_sha, cap
         raise Hold('D46_NOT_PASSED', 'a saída não é uma linha JSON') from exc
     if (proc.returncode != 0 or not isinstance(d46, dict) or d46.get('result') != 'PASS' or d46.get('code') != 'reproduced'
             or d46.get('differences') != [] or d46.get('regressions') != []):
-        raise Hold('D46_NOT_PASSED', f"{d46.get('code') if isinstance(d46, dict) else 'unreadable'}, regressões e diferenças têm de ser vazias")
+        raise Hold('D46_NOT_PASSED', d46_refusal(d46))
     facts['d46'] = 'reproduced'
 
     # 5. the closure (c1) and 6. the source proof (c3): each cut offline from the capture and verified against it (never captured here)
