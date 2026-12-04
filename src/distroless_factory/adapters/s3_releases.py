@@ -162,16 +162,17 @@ class S3ReleaseRecords:
         prefix = _producer_prefix(self._environment, 'releases', producer)
         call = _Call('release_ids', self._transport)
         ids = []
-        for version in self._inspect(call, prefix):
-            ids.append(ReleaseId.parse(version.key.split('/')[4][:-5]))
+        for key in self._inspect(call, prefix):
+            self._validate_bound(call, key)
+            ids.append(ReleaseId.parse(key.split('/')[4][:-5]))
         return tuple(ids)
 
     def release_inventory(self) -> tuple[Release, ...]:
         """Read every canonical release in this environment, at its listed version."""
         call = _Call('release_inventory', self._transport)
         releases = []
-        for version in self._inspect(call, _space_prefix(self._environment, 'releases')):
-            _, record = self._read_version(call, decode_release, version)
+        for version in self._inspect_versions(call, _space_prefix(self._environment, 'releases')):
+            record = decode_release(self._read_version(call, decode_release, version))
             if _record_key(self._environment, 'releases', record.release.ref) != version.key:
                 call.fail(RecordIntegrityError, 'get_version', version.key, 'the stored release binds another key')
             releases.append(record.release)
@@ -231,6 +232,9 @@ class S3ReleaseRecords:
     # --- transport helpers ------------------------------------------------------------------
 
     def _inspect(self, call, prefix):
+        return [version.key for version in self._inspect_versions(call, prefix)]
+
+    def _inspect_versions(self, call, prefix):
         """Every canonical, single non-null object version under ``prefix``, sorted by key."""
         grouped = {}
         for version in self._enumerate(call, prefix):
@@ -313,11 +317,11 @@ class S3ReleaseRecords:
         if not isinstance(body, bytes):
             call.fail(Indeterminate, 'get_version', version.key, 'body is not bytes')
         try:
-            document = decode(body)
+            decode(body)
         except RecordIntegrityError as error:
             call.fail(RecordIntegrityError, 'get_version', version.key,
                       f'invalid persisted document: {error}', error)
-        return body, document
+        return body
 
     def _create(self, call, key, body, decode):
         before = self._enumerate_single(call, key)
@@ -345,7 +349,7 @@ class S3ReleaseRecords:
         after = self._enumerate_single(call, key)
         if after is None:
             call.fail(RecordIntegrityError, 'list_versions', key, 'accepted write missing from enumeration')
-        persisted, _ = self._read_version(call, decode, after)
+        persisted = self._read_version(call, decode, after)
         if version_id in (None, 'null') or version_id != after.version_id or persisted != body:
             call.fail(RecordIntegrityError, 'get_version', key,
                       'accepted write version or bytes differ from the verified object')
@@ -369,7 +373,7 @@ class S3ReleaseRecords:
         return found
 
     def _compare(self, call, key, body, decode, version):
-        existing, _ = self._read_version(call, decode, version)
+        existing = self._read_version(call, decode, version)
         if existing != body:
             call.fail(RecordConflict, 'get_version', key, 'existing valid document has different content')
         return CreateOutcome.ALREADY_PRESENT
