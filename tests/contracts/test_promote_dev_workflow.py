@@ -28,6 +28,23 @@ WORKFLOW = ROOT / '.github' / 'workflows' / 'promote-dev.yml'
 DOCUMENT = ROOT / 'docs' / 'engineering' / 'workflow-promocao-dev-ki-21.md'
 
 GROUP = 'factory-v2-destination-DEV'
+
+# The legacy corporate role name may not be written in the public tree, so the guard compares
+# SHA-256 digests of the folded token with every window of the folded text.
+# shortcut: exact-length windows over lowercase text, enough for names; use a token index if the list grows.
+LEGACY_NAME_DIGESTS = (
+    (5, 'bf5a35ba6c611a151e1fb85ed3e71908d9ce303d83848b662228dcad8e4c46f6'),
+)
+
+
+def legacy_name_in(text, digests=LEGACY_NAME_DIGESTS):
+    folded = text.lower()
+    return any(
+        hashlib.sha256(folded[start:start + length].encode('utf-8')).hexdigest() == digest
+        for length, digest in digests
+        for start in range(len(folded) - length + 1)
+    )
+
 PINS = {
     'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
     'actions/setup-python': '6d4fd22b20465ccc0f7354476588e8df7c9ca0e0',
@@ -243,7 +260,13 @@ class PermissionTests(unittest.TestCase):
         for text in (TEXT, DOCUMENT.read_text(encoding='utf-8')):
             self.assertNotRegex(text, r'\b[0-9]{12}\b')
             self.assertNotRegex(text, r'arn:aws[a-z-]*:[a-z0-9-]*:[a-z0-9-]*:[0-9]')
-            self.assertNotRegex(text, r'(?i)itau-|records-dev|distroless-v2-records')
+            self.assertNotRegex(text, r'(?i)records-dev|distroless-v2-records')
+            self.assertFalse(legacy_name_in(text))
+
+    def test_the_legacy_name_guard_detects_a_token_by_digest(self):
+        digests = ((18, hashlib.sha256(b'sample-legacy-role').hexdigest()),)
+        self.assertTrue(legacy_name_in('x: Sample-Legacy-Role-1', digests))
+        self.assertFalse(legacy_name_in('x: sample-legacy-rol', digests))
 
     def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
         # The three config variables enter only the configuration step. The option-B pre-fetch step
