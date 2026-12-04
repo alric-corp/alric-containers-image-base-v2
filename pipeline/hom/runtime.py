@@ -246,11 +246,13 @@ def observe_stable(reader, names):
     return result
 
 
-def recovery_admission(snapshot, reader, release, original_op, root, *, verify_marks=True):
+def recovery_admission(snapshot, reader, release, original_op, root, *, verify_marks=True, quarantined=frozenset()):
     """Verify the original promotion and all retained bytes for the whole release."""
     target = snapshot.target(str(original_op))
     require(target.release == release_identity(release.ref) and target.indexes ==
             {image.artifact: image.digest for image in release.images}, 'HOM recovery release binding differs')
+    require(quarantined.isdisjoint(digest for manifests in target.manifests.values() for digest in manifests),
+            'HOM recovery closure contains a quarantined digest')
     records = RetentionLedger(reader.transport)
     plan = Journal(reader.s3, reader.transport, bucket=reader.config.records.bucket,
                    account=reader.config.account).plan(original_op)
@@ -315,9 +317,8 @@ def plan_recovery(reader, snapshot, operation, release, original_op, root, found
                         for receipt in reader.view.receipts.history(HOM, unit)), 'HOM target has a FAILED veto')
     baseline = recovery_destination(snapshot, reader, release)
     target, receipts = recovery_admission(snapshot, reader, release, original_op, root,
-                                          verify_marks=foundation.get('retention_profile') is not None)
-    require(policies.quarantined().isdisjoint(digest for manifests in target.manifests.values() for digest in manifests),
-            'HOM recovery closure contains a quarantined digest')
+                                          verify_marks=foundation.get('retention_profile') is not None,
+                                          quarantined=policies.quarantined())
     original = reader.records.original(release.ref)
     require(original is not None and decode_release(original.body).release == release,
             'HOM recovery requires the original release')
@@ -411,7 +412,7 @@ def confirmed_recovery(reader, operation, release, intent):
 
 
 def recover(*, writer, reader, operation, release, original_op, clock, foundation, root, authorize,
-            execution, terminated=None, check_plan=None):
+            execution, terminated=None, check_plan=None, quarantined=frozenset()):
     """KI-28 boundary for a future authorized dispatcher; no hosted entrypoint."""
     require(operation.environment is HOM and operation.action is OperationAction.RECOVER
             and operation.release == release.ref and operation.units == release.units,
@@ -463,7 +464,8 @@ def recover(*, writer, reader, operation, release, original_op, clock, foundatio
             require(all(not obs.held for obs in observations), 'HOM recovery requires a reconciled destination')
             baseline = {state.artifact: state for obs in observations for state in obs.states}
         if reviewed is None:
-            recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active)
+            recovery_admission(snapshot, reader, release, original_op, root, verify_marks=profiles_active,
+                               quarantined=quarantined)
             reader.gates(release, root, operation.op_id)
         else:
             snapshot.target(str(original_op))

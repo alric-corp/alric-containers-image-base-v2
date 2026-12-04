@@ -99,6 +99,11 @@ class ReadBackTests(unittest.TestCase):
             report = read_back(endpoint, op, source, target, root / 'read', {})
             self.assertEqual(report['images'], {image.artifact: image.digest for image in target.images})
             self.assertEqual(set(report['receipts']), {str(unit) for unit in target.units})
+            historical = RetentionLedger(endpoint.transport).load().target(str(source))
+            member, manifests = next(iter(historical.manifests.items()))
+            non_index = next(digest for digest in manifests if digest != historical.indexes[member])
+            with self.assertRaisesRegex(PromotionHold, 'closure contains a quarantined digest'):
+                read_back(endpoint, op, source, target, root / 'quarantine', {}, quarantined=frozenset({non_index}))
             wrong = Operation(op.op_id, op.environment, op.release, op.units, 'different reason')
             with self.assertRaisesRegex(PromotionHold, 'reason or baseline differs'):
                 read_back(endpoint, wrong, source, target, root / 'again', {})

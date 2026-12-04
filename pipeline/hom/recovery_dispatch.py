@@ -76,14 +76,14 @@ def writer_terminated(previous, window, operation, env, get=_get):
             and run['head_sha'] == proof['revision'])
 
 
-def read_back(endpoint, operation, source, release, root, foundation):
+def read_back(endpoint, operation, source, release, root, foundation, *, quarantined=frozenset()):
     ledger = RetentionLedger(endpoint.transport)
     snapshot = ledger.load()
     op_id = operation.op_id
     require(str(op_id) in snapshot.recovered_ops and snapshot.recovering[str(op_id)] == str(source),
             'recovery completion absent from the destination journal')
     recovery_admission(snapshot, endpoint, release, source, root,
-                       verify_marks=foundation.get('retention_profile') == 'D59-v1')
+                       verify_marks=foundation.get('retention_profile') == 'D59-v1', quarantined=quarantined)
     endpoint.gates(release, root, op_id)
     receipts = confirmed_recovery(endpoint, operation, release, snapshot.intents[str(op_id)])
     hashes = {str(receipt.unit): hashlib.sha256(encode_receipt(receipt)).hexdigest() for receipt in receipts}
@@ -160,27 +160,31 @@ def dispatch(args, env):
         return target == release and check_window(window, args.window, operation, source, clock.now(), env)
 
     require(authorized(op, release), 'recovery execution is not authorized')
+    first_run = str(op.op_id.run.run) == env['GITHUB_RUN_ID']
+    plan_sha = window.get('plan_sha256', '')
     with tempfile.TemporaryDirectory(dir=composition.VERIFIER_LAYOUT_DIRECTORY) as folder:
         root = Path(folder)
         if args.mode == 'recover':
-            plan_sha = window.get('plan_sha256', '')
-
             def compare_plan(snapshot, layout):
                 require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
                 plan = plan_recovery(reader, snapshot, op, release, source, layout, foundation, policies)
                 require(hashlib.sha256(canonical(plan)).hexdigest() == plan_sha, 'reviewed HOM recovery plan changed')
                 return plan
 
-            if str(op.op_id.run.run) == env['GITHUB_RUN_ID']:
+            if first_run:
                 require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
             writer = Endpoint(hom, reader.artifacts, recovery_authorized=lambda: authorized(op, release))
             recover(writer=writer, reader=reader, operation=op, original_op=source,
                     release=release, clock=clock, foundation=foundation, root=root, authorize=authorized,
                     execution=f'r{env["GITHUB_RUN_ID"]}-a{env["GITHUB_RUN_ATTEMPT"]}',
                     terminated=lambda previous: writer_terminated(previous, window, op.op_id, env),
-                    check_plan=compare_plan)
+                    check_plan=compare_plan, quarantined=policies.quarantined())
             return {'result': 'RECORDED', 'operation': str(op.op_id)}
-        return read_back(reader, op, source, release, root, foundation)
+        report = read_back(reader, op, source, release, root, foundation, quarantined=policies.quarantined())
+        if first_run:
+            require(re.fullmatch('[0-9a-f]{64}', plan_sha), 'reviewed HOM recovery plan is required')
+            report['authorized_plan_sha256'] = plan_sha
+        return report
 
 
 def main():
