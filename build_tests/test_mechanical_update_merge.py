@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 sys.path.insert(0, str(ROOT / 'build_tests'))
 import mechanical_update_eligibility as elig  # noqa: E402
 import mechanical_update_merge as merge  # noqa: E402
+import mechanical_update_coverage as cov  # noqa: E402
 from test_mechanical_update_eligibility import APP, BASE, CHECK, HEAD, POLICY, update  # noqa: E402
 
 MERGED = 'e' * 40
@@ -887,6 +888,121 @@ class MainTests(unittest.TestCase):
         self.args[3] = '0' * 64
         code, out, _ = self.run_main({'FACTORY_MECHANICAL_UPDATE_PAT': TOKEN})
         self.assertEqual((code, out['result'], out['reasons'][0]['code']), (2, 'HOLD', 'DECISION_TAMPERED'))
+
+
+class CoverageExecutorTests(unittest.TestCase):
+    """The executor and the class coverage_evidence (#218): the decision names the capture; the PR must still name it, at the decided head, when it merges."""
+
+    IDENT = {'run_id': 777, 'attempt': 2, 'digest': 'sha256:' + 'a' * 64, 'trusted_sha': BASE}
+
+    def setUp(self):
+        from unittest import mock
+        patcher = mock.patch.object(elig, 'COVERAGE_CLASS_ENABLED', True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def coverage_decision(self, **over):
+        dec = decision()
+        unit, new = dec['unit'], dec['new_version']
+        base = f'pipeline/release/{unit}/'
+        files = sorted([base + 'coverage/assessment.json', base + 'coverage/non-regression.json', base + 'coverage/d46-sources/MANIFEST.json',
+                        *(base + f'v{new}/{name}' for name in cov.RELEASE_FILES)])
+        return {**dec, 'files': files, 'capture': dict(self.IDENT), **over}
+
+    def api(self, **over):
+        dec = self.coverage_decision()
+        api = FakeApi()
+        api.binding = {'head_sha': HEAD, 'head_ref': cov.head_ref(dec['unit'], dec['new_version']),
+                       'body': f'Coverage evidence.\n\n{cov.binding_line(self.IDENT)}\n', **over}
+
+        def pull_binding(number):
+            api.calls.append(('binding', number))
+            return dict(api.binding)
+        api.pull_binding = pull_binding
+        return api
+
+    def held(self, api, code, dec=None):
+        out = run(api, self.coverage_decision() if dec is None else dec)
+        self.assertEqual((out['result'], [r['code'] for r in out['reasons']]), ('HOLD', [code]), out)
+        self.assertEqual(api.merges(), [])
+
+    def test_a_coverage_decision_naming_the_capture_the_pr_names_is_merged(self):
+        api = self.api()
+        out = run(api, self.coverage_decision())
+        self.assertEqual((out['result'], out['reasons']), ('MERGED', []), out)
+        self.assertEqual(api.merges(), [('merge', 301, HEAD)])
+        self.assertIn(('binding', 301), api.calls)
+
+    def test_the_line_of_the_pr_that_is_not_the_decisions_never_reaches_the_put(self):
+        # the line swapped between the decision and the execution, the line removed, the line doubled, another head or branch
+        other = {**self.IDENT, 'attempt': 3}
+        for label, body in (('another capture', f'x\n{cov.binding_line(other)}\n'), ('no line', 'Refs #218\n'),
+                            ('two lines', f'{cov.binding_line(self.IDENT)}\n{cov.binding_line(other)}\n')):
+            with self.subTest(case=label):
+                self.held(self.api(body=body), 'CAPTURE_BINDING_MISSING' if label != 'another capture' else 'CAPTURE_NOT_THE_PRS')
+        self.held(self.api(head_sha='c' * 40), 'HEAD_CHANGED')
+        self.held(self.api(head_ref='mechanical/nodejs24-22.9.9'), 'HEAD_REF_NOT_THE_OPENER')
+
+    def test_the_key_is_accepted_only_with_its_exact_form_and_the_class_on(self):
+        for label, dec, code in (('empty identity', self.coverage_decision(capture={}), 'CAPTURE_IDENTITY_INVALID'),
+                                 ('extra field', self.coverage_decision(capture={**self.IDENT, 'x': 1}), 'CAPTURE_IDENTITY_INVALID'),
+                                 ('capture of another protected commit', self.coverage_decision(capture={**self.IDENT, 'trusted_sha': 'c' * 40}), 'DECISION_INVALID')):
+            with self.subTest(case=label):
+                out = run(self.api(), dec)
+                self.assertEqual((out['result'], out['reasons'][0]['code']), ('HOLD', code), out)
+        # a recipe file in a decision of the class is not of the class
+        dec = self.coverage_decision()
+        dec['files'] = sorted(dec['files'] + ['pipeline/melange/image-base-nodejs-24.yaml'])
+        self.held(self.api(), 'DECISION_OUTSIDE_POLICY', dec)
+        from unittest import mock
+        with mock.patch.object(elig, 'COVERAGE_CLASS_ENABLED', False):
+            self.held(self.api(), 'CLASS_NOT_ENABLED')
+
+    def test_the_rules_the_executor_carries_are_the_ones_of_the_module_of_the_class(self):
+        # the executor job fetches no other module of the class, so it carries copies; they must never drift from ``mechanical_update_coverage.py``
+        self.assertEqual(merge.COVERAGE_RELEASE_FILES, cov.RELEASE_FILES)
+        self.assertEqual(merge.COVERAGE_MAX_FILES, cov.MAX_FILES)
+        self.assertEqual(merge.COVERAGE_IDENTITY_KEYS, cov.IDENTITY_KEYS)
+        self.assertEqual(merge.COVERAGE_BINDING.pattern, cov.BINDING.pattern)
+        self.assertEqual(merge.COVERAGE_UNIT.pattern, cov.UNIT.pattern)
+        self.assertEqual(merge.coverage_head_ref('nodejs22', '22.1.2'), cov.head_ref('nodejs22', '22.1.2'))
+        base = 'pipeline/release/nodejs22/'
+        paths = [base + 'coverage/assessment.json', base + 'coverage/non-regression.json', base + 'coverage/d41-closure/' + 'a' * 64 + '.json', base + 'coverage/d41-closure/x.json',
+                 base + 'coverage/d46-sources/cna/CVE-1.json', base + 'coverage/d46-sources/../x', base + 'v22.1.2/PINS', base + 'v22.1.2/SHASUMS256.txt.sig', base + 'v22.1.3/PINS',
+                 base + 'v22.1.2/other', 'pipeline/release/nodejs24x/v22.1.2/PINS', '.github/workflows/x.yml', base + ' coverage/assessment.json', 'pipeline/melange/x.yaml']
+        for unit in ('nodejs22', 'nodejs24x', 'go1-26'):
+            for path in paths:
+                self.assertEqual(merge.coverage_allowed_path(unit, '22.1.2', path), cov.allowed_path(unit, '22.1.2', path), (unit, path))
+        body = cov.binding_line(self.IDENT)
+        for text in (body, 'x', body + '\n' + body, body.replace('777', '0'), body.replace('a' * 64, 'a' * 63), None):
+            try:
+                expected = cov.parse_binding(text)
+            except Exception as exc:
+                expected = exc.code
+            try:
+                got = merge.coverage_binding(text)
+            except Exception as exc:
+                got = exc.code
+            self.assertEqual(got, expected, text)
+        for identity in (self.IDENT, {}, {**self.IDENT, 'attempt': True}, {**self.IDENT, 'digest': 'a' * 64}):
+            try:
+                cov.check_identity(identity)
+                expected = 'ok'
+            except Exception as exc:
+                expected = exc.code
+            try:
+                merge.coverage_identity(identity)
+                got = 'ok'
+            except Exception as exc:
+                got = exc.code
+            self.assertEqual(got, expected, identity)
+
+    def test_the_other_classes_are_unchanged_and_never_read_the_body(self):
+        api = FakeApi()  # no pull_binding at all: the recipe update never asks for it
+        self.assertEqual(run(api)['result'], 'MERGED')
+        dec = {**decision(), 'capture': dict(self.IDENT)}  # a recipe decision (recipe files) that carries the key is not accepted
+        self.held(self.api(), 'DECISION_OUTSIDE_POLICY', dec)
+        self.held(FakeApi(), 'DECISION_INVALID', {k: v for k, v in decision().items() if k != 'trust_binding'})
 
 
 if __name__ == '__main__':

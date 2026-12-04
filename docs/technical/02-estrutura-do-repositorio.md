@@ -28,7 +28,7 @@ runtime* (não entra na wheel).
 | `tools/` | Ferramentas do mantenedor que não são o pacote (inventário AWS do owner, monitor Wolfi, suporte do catálogo, sincronização do Project) | edita, fora do runtime |
 | `docs/` | `product/` (guia de produto), `technical/` (este guia), `engineering/` (contratos, roteiros, decisões), `adr/` | edita |
 | `handoff/` | Evidências de entrega por tarefa, citadas por SHA completo. Não é fonte de status | evidência |
-| `.github/workflows/` | Todos os workflows do repositório (28 arquivos na leitura da `develop` `8c4cb776`); ver capítulo 3 | edita |
+| `.github/workflows/` | Todos os workflows do repositório (29 arquivos na leitura da `develop` `dc9bfeea`); ver capítulo 3 | edita |
 | `.github/CODEOWNERS` | Responsáveis por caminho | edita |
 | `.github/artifact-retention.json` | Política declarada de retenção dos artifacts (90 dias, 1 dia para os layouts de passagem) | edita |
 
