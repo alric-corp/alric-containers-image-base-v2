@@ -139,9 +139,9 @@ O ajuste de DEV foi aplicado. As demais frentes seguem com o estado indicado aba
 
 **O que a trust exige hoje** (CL-10 §4.6, T-R1 a T-R6): só `sts:AssumeRoleWithWebIdentity`; um provedor federado; audience exata; `sub` com os IDs imutáveis do owner e do repositório e um único `*`, depois de `refs/heads/`; nenhuma condição de nome de sessão, `job_workflow_ref`, environment ou outra claim.
 
-**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 16 arquivos presentes com o `mechanical-update.yml` do #218; eram 15 até o `approve-policy-dev.yml` da #219, 16 com ele, e voltaram a 15 com a retirada do `approve-dev.yml` na fatia 1b-2 da #219):
+**O que o verificador lê dos workflows da base** (V-5 e V-6, sobre os 29 arquivos de `.github/workflows` no SHA 11b603ab, os mesmos 29 da lista `workflows` da matriz JSON; a contagem muda quando PRs que criam ou removem workflows integrarem):
 
-- Os 13 workflows que assumem a role têm só o gatilho `workflow_dispatch`. Nenhum declara `environment`, o que manteria o subject do token como a trust espera.
+- Os 17 workflows que assumem a role (`assumes_role: true` na matriz JSON; todos com `id-token: write`) têm só o gatilho `workflow_dispatch`. Nenhum declara `environment`, o que manteria o subject do token como a trust espera.
 - O único workflow com gatilho de `pull_request` ou `push` é o `ci`, e ele não tem `id-token` nem assume a role. Nenhum usa `pull_request_target`.
 - Por isso, um PR comum não obtém credencial AWS: o código do merge automático (testes da CI) roda sem credencial privilegiada. Isso vale para o que a leitura por linha enxerga nos workflows; a razão de fundo é que o `sub` de um PR (`pull_request`) não casa `refs/heads/*`, o que depende da trust viva (G-5), não lida pelo verificador. O verificador reprova o contrário (V-6) e reprova a ampliação das regras pela própria mudança (V-10).
 
