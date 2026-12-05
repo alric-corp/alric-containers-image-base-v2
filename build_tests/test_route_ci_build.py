@@ -377,6 +377,10 @@ def docker_archive(path, tag, config, files, contents=None):
         for name in files:
             data = (contents or {}).get(name, b'')
             info = tarfile.TarInfo(name)
+            if isinstance(data, tuple):  # ('symlink', target)
+                info.type, info.linkname = tarfile.SYMTYPE, data[1]
+                archive.addfile(info)
+                continue
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
     blob = gzip.compress(layer.getvalue())
@@ -461,9 +465,9 @@ class SettingsParityTests(TreeCase):
                            'm', 'a', env={})
         self.leg.stage_route()
 
-    def images(self, route_env=GO_ENV, route_files=GO_FILES):
-        current = docker_archive(self.root / 'c.tar', 'localhost/route-ci/go1-26-dev:current-amd64', GO_CONFIG, GO_FILES,
-                                 {'usr/lib/go/go.env': GO_ENV})
+    def images(self, route_env=GO_ENV, route_files=GO_FILES, current_env=GO_ENV, current_files=GO_FILES):
+        current = docker_archive(self.root / 'c.tar', 'localhost/route-ci/go1-26-dev:current-amd64', GO_CONFIG, current_files,
+                                 {'usr/lib/go/go.env': current_env})
         route = docker_archive(self.root / 'r.tar', 'localhost/route-ci/go1-26-dev:route-amd64', GO_CONFIG, route_files,
                                {'usr/lib/go/go.env': route_env})
         self.leg.images = {'go1-26-dev': {'replaced': ['go-1.26'],
@@ -483,6 +487,51 @@ class SettingsParityTests(TreeCase):
         self.assertFailure(rcb.CONTRACT, '/usr/lib/go/go.env differs', self.leg.stage_parity)
         self.images(route_files=GO_FILES[:2])
         self.assertFailure(rcb.CONTRACT, '/usr/lib/go/go.env differs', self.leg.stage_parity)
+
+    def test_an_unreadable_or_missing_file_on_the_wolfi_side_is_contract_not_skipped(self):
+        # Codex B, #217/7443847769: absent, another type or over the limit on the current side must not read as parity.
+        auto = GO_ENV.replace(b'GOTOOLCHAIN=local', b'GOTOOLCHAIN=auto')
+        cases = {
+            "differs: absent / ['GOPROXY": dict(current_files=GO_FILES[:2], route_env=auto),
+            'differs: unreadable: not a regular file': dict(current_env=('symlink', '../../../etc/go.env'), route_env=auto),
+            f'unreadable: {rcb.SETTINGS_LIMIT + 1} bytes, over {rcb.SETTINGS_LIMIT}': dict(
+                current_env=b'#' * rcb.SETTINGS_LIMIT + b'\n', route_env=auto),
+            '/ unreadable: not a regular file': dict(route_env=('symlink', 'elsewhere')),
+        }
+        for fragment, change in cases.items():
+            with self.subTest(fragment):
+                self.images(**change)
+                self.assertFailure(rcb.CONTRACT, fragment, self.leg.stage_parity)
+
+    def test_a_later_layer_that_replaces_the_file_by_a_link_is_unreadable(self):
+        image = self.root / 'two-layers.tar'
+        layers = []
+        for entry in (('file', GO_ENV), ('symlink', 'elsewhere')):
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode='w') as archive:
+                info = tarfile.TarInfo('usr/lib/go/go.env')
+                if entry[0] == 'symlink':
+                    info.type, info.linkname = tarfile.SYMTYPE, entry[1]
+                    archive.addfile(info)
+                else:
+                    info.size = len(entry[1])
+                    archive.addfile(info, io.BytesIO(entry[1]))
+            layers.append(gzip.compress(raw.getvalue()))
+        config = json.dumps({'config': GO_CONFIG}).encode()
+        with tarfile.open(image, 'w') as archive:
+            manifest = [{'Config': 'c.json', 'RepoTags': ['localhost/x:y'], 'Layers': ['l0.tar.gz', 'l1.tar.gz']}]
+            for name, data in (('l0.tar.gz', layers[0]), ('l1.tar.gz', layers[1]), ('c.json', config),
+                               ('manifest.json', json.dumps(manifest).encode())):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        read = rcb.read_image(image, ('usr/lib/go/go.env',))
+        self.assertEqual(rcb.settings_state(read, 'usr/lib/go/go.env'), 'unreadable: not a regular file')
+
+    def test_a_member_without_the_file_on_both_sides_passes(self):
+        self.images(current_files=GO_FILES[:2], route_files=GO_FILES[:2])
+        self.leg.stage_parity()
+        self.assertEqual(self.leg.facts['parity']['go1-26-dev']['settings'], {'usr/lib/go/go.env': 'absent'})
 
 
 class StageTests(TreeCase):
@@ -618,10 +667,34 @@ class SummaryTests(unittest.TestCase):
 
     def test_a_report_of_another_run_or_a_pass_with_a_stage_not_passed_fails(self):
         self.report('x86_64', run_attempt='1')
-        self.report('aarch64', stages=[])
+        self.report('aarch64', stages=[{'name': name, 'result': 'SKIPPED' if name == 'smoke' else 'PASS', 'class': None,
+                                         'detail': None} for name in rcb.STAGES])
         rows = {row['arch']: row for row in self.judge()[0]['legs']}
         self.assertIn('not of this commit, run and attempt', rows['x86_64']['detail'])
         self.assertIn('whose stages did not all pass', rows['aarch64']['detail'])
+
+    def test_a_report_without_a_stage_by_name_fails_even_with_eight_passes(self):
+        # Codex B, #217/7443847769: eight positions PASS are not the eight stages.
+        stages = [{'name': name, 'result': 'PASS', 'class': None, 'detail': 'ok'} for name in rcb.STAGES]
+        repeated = [dict(stage, name='parity') if stage['name'] == 'smoke' else stage for stage in stages]
+        for label, value in (('smoke replaced by parity', repeated), ('smoke missing', stages[:-1]),
+                             ('out of order', stages[1:] + stages[:1]), ('not a list', 'PASS')):
+            with self.subTest(label):
+                self.report('x86_64', stages=value)
+                self.report('aarch64')
+                summary = self.judge()[0]
+                rows = {row['arch']: row for row in summary['legs']}
+                self.assertEqual((summary['result'], rows['x86_64']['result'], rows['x86_64']['class']), ('FAIL', 'FAIL', 'INFRA'))
+                self.assertIn('by name, in order', rows['x86_64']['detail'])
+
+    def test_passing_reports_with_a_failed_build_job_fail(self):
+        # Codex B, #217/7443847769: the matrix and the reports must agree; a step after the leg may have failed.
+        self.report('x86_64')
+        self.report('aarch64')
+        summary = self.judge(build='failure')[0]
+        self.assertEqual(summary['result'], 'FAIL')
+        self.assertEqual(summary['problems'], ['the build job is failure, not success'])
+        self.assertTrue(all(row['result'] == 'PASS' for row in summary['legs']))
 
     def test_the_build_job_must_have_run_its_legs(self):
         self.report('x86_64')

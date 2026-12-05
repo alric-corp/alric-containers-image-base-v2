@@ -575,10 +575,14 @@ class Leg:
                 if entry['route']['packages'].get(package) != release:
                     problems.append(f'{member}: the route image holds {package} {entry["route"]["packages"].get(package)}, '
                                     f'not {release}')
+            facts['settings'] = {}
             for path in settings:
-                if path in current['contents'] and current['contents'][path] != route['contents'].get(path):
-                    problems.append(f'{member}: /{path} differs: {current["contents"][path]} / {route["contents"].get(path)}')
-            facts['settings'] = {path: current['contents'].get(path) for path in settings}
+                before, after = settings_state(current, path), settings_state(route, path)
+                facts['settings'][path] = before
+                if before == after == ABSENT:
+                    continue  # neither image holds the file: a member without the toolchain
+                if isinstance(before, str) or isinstance(after, str) or before != after:
+                    problems.append(f'{member}: /{path} differs: {before} / {after}')
             dirs = executable_dirs(current['config'])
             missing = sorted(path for path in current['paths'] if PurePosixPath(path).parent.as_posix() in dirs
                              and path not in route['paths'])
@@ -656,6 +660,19 @@ class Leg:
         return self.facts
 
 
+ABSENT = 'absent'
+
+
+def settings_state(image, path):
+    """What an image holds at a settings path: ``ABSENT``, ``'unreadable: <why>'`` (a link, another type or a file over
+    the limit: the parity cannot be proved from it), or the lines that set something."""
+    if path in image['contents']:
+        return image['contents'][path]
+    if path in image['unreadable']:
+        return f'unreadable: {image["unreadable"][path]}'
+    return ABSENT if path not in image['paths'] else 'unreadable: not read'
+
+
 def settings_lines(data):
     """The lines of a settings file that set something: no comment, no blank line."""
     return [line.strip() for line in data.decode('utf-8', errors='replace').splitlines()
@@ -670,16 +687,26 @@ def read_image(tar, settings=()):
         if len(manifest) != 1 or len(manifest[0].get('RepoTags') or []) != 1:
             raise Failure(CONTRACT, f'{tar.name}: not one image with one tag')
         config = json.load(archive.extractfile(manifest[0]['Config']))
-        paths, contents = set(), {}
+        paths, contents, unreadable = set(), {}, {}
         for layer in manifest[0]['Layers']:
             with tarfile.open(fileobj=archive.extractfile(layer), mode='r|*') as inner:
                 for member in inner:
                     name = member.name.removeprefix('./').strip('/')
                     if name:
                         paths.add(name)
-                    if name in settings and member.isfile() and member.size <= SETTINGS_LIMIT:
+                    if name not in settings:
+                        continue
+                    if not member.isfile():
+                        unreadable[name] = 'not a regular file'
+                        contents.pop(name, None)
+                    elif member.size > SETTINGS_LIMIT:
+                        unreadable[name] = f'{member.size} bytes, over {SETTINGS_LIMIT}'
+                        contents.pop(name, None)
+                    else:
                         contents[name] = settings_lines(inner.extractfile(member).read())
-    return {'tag': manifest[0]['RepoTags'][0], 'config': config.get('config') or {}, 'paths': paths, 'contents': contents}
+                        unreadable.pop(name, None)
+    return {'tag': manifest[0]['RepoTags'][0], 'config': config.get('config') or {}, 'paths': paths, 'contents': contents,
+            'unreadable': unreadable}
 
 
 def executable_dirs(config):
@@ -693,6 +720,12 @@ def executable_dirs(config):
 
 # --- the summary --------------------------------------------------------------------------------------------
 
+def stages_of(data):
+    stages = data.get('stages')
+    return [stage for stage in stages if isinstance(stage, dict)] if isinstance(stages, list) and all(
+        isinstance(stage, dict) for stage in stages) else []
+
+
 def summarize(legs, plan_error, needs, reports, env):
     """Judges the legs of this run against the plan the summary recomputed from the same commit and event (``legs``,
     or ``plan_error`` when it failed). Returns (summary, markdown); summary['result'] is PASS only when the plan
@@ -705,8 +738,9 @@ def summarize(legs, plan_error, needs, reports, env):
     if not legs:
         if plan_error is None and build_job.get('result') != 'skipped':
             problems.append(f'no leg was planned, but the build job is {build_job.get("result")}')
-    elif build_job.get('result') not in ('success', 'failure'):
-        problems.append(f'the build job is {build_job.get("result")}, so its legs did not all run')
+    elif build_job.get('result') != 'success':
+        # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
+        problems.append(f'the build job is {build_job.get("result")}, not success')
     found = {}
     for path in sorted(reports.rglob('route-ci-*.json')) if reports.is_dir() else []:
         try:
@@ -729,12 +763,15 @@ def summarize(legs, plan_error, needs, reports, env):
                 env.get('GITHUB_SHA'), env.get('GITHUB_RUN_ID'), env.get('GITHUB_RUN_ATTEMPT')):
             row.update(result='FAIL', **{'class': INFRA, 'stage': None,
                                          'detail': 'the report is not of this commit, run and attempt'})
+        elif [stage.get('name') for stage in stages_of(data)] != list(STAGES):
+            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                         'detail': f'the report does not list the stages {list(STAGES)} by name, in order'})
         else:
             failed = data.get('failed_stage')
-            detail = next((stage['detail'] for stage in data.get('stages', []) if stage['name'] == failed), None)
+            detail = next((stage['detail'] for stage in data['stages'] if stage['name'] == failed), None)
             row.update(result=data.get('result'), **{'class': data.get('class'), 'stage': failed, 'detail': detail})
             if data.get('result') == 'PASS' and (data.get('class') or failed or
-                                                 [s['result'] for s in data.get('stages', [])] != ['PASS'] * len(STAGES)):
+                                                 [stage.get('result') for stage in data['stages']] != ['PASS'] * len(STAGES)):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'a PASS report whose stages did not all pass'})
         rows.append(row)
     for key in found:

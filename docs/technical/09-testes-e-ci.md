@@ -291,7 +291,7 @@ Os estágios, nesta ordem. A primeira falha para o par e recebe uma classe:
 | `provenance` | Java: `verify-release.sh` (GnuPG, chave da Adoptium); Node: `verify-release.sh` e `derive-binary-hash.sh`; Python: o cosign do `TOOL` e `verify-release.sh` (Sigstore); Go: o `PINS` do go.dev, que não publica assinatura | CONTRACT; ferramenta ausente ou TUF fora do ar: INFRA |
 | `packages` | melange com chave efêmera: o pacote de CA e a receita, na arquitetura do par | RECIPE; Wolfi fora do ar ou sinal de rede no log: INFRA |
 | `images` | apko `lock` e `build` da imagem atual e da variante de rota de `<unidade>` e `<unidade>-dev`, com o pacote do Wolfi trocado pelo da rota (`go-1.N`, `openjdk-N[-jre]`, `nodejs-N`, `python-3.N`) | CONTRACT; Wolfi fora do ar: INFRA |
-| `parity` | `Env`, `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`) | CONTRACT |
+| `parity` | `Env`, `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`); ausente dos dois lados só vale num membro sem o toolchain, e um lado ilegível (link, outro tipo, acima de 64 KiB) ou ausente de um lado só é diferença | CONTRACT |
 | `smoke` | o `tools/smoke/<dir>` da unidade, construído com as imagens de rota locais e rodado sem rede, com raiz só de leitura, `10000:10000` e sem capabilities | só na rota: CONTRACT; também nas imagens atuais: INFRA |
 
 **Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e
@@ -299,8 +299,8 @@ saída do smoke) e os logs de cada comando. O artifact é `factory-v2-route-ci-l
 
 **O resumo.**
 - Recalcula o plano pelo mesmo commit e evento.
-- Falha se o plano falhar, se o job de build não tiver rodado os pares, ou se algum par não deixou um relatório
-  aprovado deste commit, run e tentativa.
+- Falha se o plano falhar, se o job de build não terminar em `success`, ou se algum par não deixou um relatório
+  aprovado deste commit, run e tentativa, com os oito estágios pelo nome e na ordem.
 - Publica a tabela por família no resumo do run e no artifact `factory-v2-route-ci-summary-r<run>-a<tentativa>`.
 - Retenção: RD-09, 90 dias.
 
