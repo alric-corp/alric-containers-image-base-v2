@@ -370,13 +370,15 @@ class CommandTests(TreeCase):
         self.assertFailure(rcb.INFRA, 'the runner has no no-such-tool-here', self.leg.tools, 'sh', 'no-such-tool-here')
 
 
-def docker_archive(path, tag, config, files):
+def docker_archive(path, tag, config, files, contents=None):
     """A docker-save archive of one image, as apko writes it: manifest.json, the config blob and gzipped layers."""
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode='w') as archive:
         for name in files:
+            data = (contents or {}).get(name, b'')
             info = tarfile.TarInfo(name)
-            archive.addfile(info, io.BytesIO(b''))
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
     blob = gzip.compress(layer.getvalue())
     config_raw = json.dumps({'config': config}).encode()
     with tarfile.open(path, 'w') as archive:
@@ -443,6 +445,44 @@ class ParityTests(TreeCase):
         self.assertIn('    - image-base-java-21\n', text)
         self.assertIn('    - openjdk-21-jre-base\n', text)
         self.assertNotIn('image-base-java-21-jre', text)
+
+
+GO_FILES = ['usr/bin/go', 'usr/lib/go/bin/go', 'usr/lib/go/go.env']
+GO_ENV = b'# defaults\nGOPROXY=https://proxy.golang.org,direct\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=local\n'
+GO_CONFIG = {'Env': ['PATH=/usr/bin:/bin'], 'Entrypoint': None, 'Cmd': None, 'WorkingDir': '/app', 'User': '10000'}
+
+
+class SettingsParityTests(TreeCase):
+    """The settings file a toolchain reads by itself (Go's go.env) must keep its lines on the route."""
+
+    def setUp(self):
+        super().setUp()
+        self.leg = rcb.Leg(self.root, 'go1-26', 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report',
+                           'm', 'a', env={})
+        self.leg.stage_route()
+
+    def images(self, route_env=GO_ENV, route_files=GO_FILES):
+        current = docker_archive(self.root / 'c.tar', 'localhost/route-ci/go1-26-dev:current-amd64', GO_CONFIG, GO_FILES,
+                                 {'usr/lib/go/go.env': GO_ENV})
+        route = docker_archive(self.root / 'r.tar', 'localhost/route-ci/go1-26-dev:route-amd64', GO_CONFIG, route_files,
+                               {'usr/lib/go/go.env': route_env})
+        self.leg.images = {'go1-26-dev': {'replaced': ['go-1.26'],
+                                          'current': {'tar': current, 'packages': {'go-1.26': '1.26.11-r0'}},
+                                          'route': {'tar': route, 'packages': {'image-base-go-1-26': '1.26.11-r0'}}}}
+
+    def test_the_same_settings_pass_and_a_comment_does_not_count(self):
+        self.images(route_env=b'GOPROXY=https://proxy.golang.org,direct\n\n# other comment\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=local\n')
+        self.leg.stage_parity()
+        self.assertEqual(self.leg.facts['parity']['go1-26-dev']['settings'], {'usr/lib/go/go.env': [
+            'GOPROXY=https://proxy.golang.org,direct', 'GOSUMDB=sum.golang.org', 'GOTOOLCHAIN=local']})
+
+    def test_another_toolchain_setting_or_a_missing_file_is_contract(self):
+        self.images(route_env=GO_ENV.replace(b'GOTOOLCHAIN=local', b'GOTOOLCHAIN=auto'))
+        self.assertFailure(rcb.CONTRACT, '/usr/lib/go/go.env differs', self.leg.stage_parity)
+        self.images(route_env=GO_ENV + b'GOAMD64=v1\n')
+        self.assertFailure(rcb.CONTRACT, '/usr/lib/go/go.env differs', self.leg.stage_parity)
+        self.images(route_files=GO_FILES[:2])
+        self.assertFailure(rcb.CONTRACT, '/usr/lib/go/go.env differs', self.leg.stage_parity)
 
 
 class StageTests(TreeCase):

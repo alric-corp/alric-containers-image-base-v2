@@ -291,7 +291,7 @@ Os estágios, nesta ordem. A primeira falha para o par e recebe uma classe:
 | `provenance` | Java: `verify-release.sh` (GnuPG, chave da Adoptium); Node: `verify-release.sh` e `derive-binary-hash.sh`; Python: o cosign do `TOOL` e `verify-release.sh` (Sigstore); Go: o `PINS` do go.dev, que não publica assinatura | CONTRACT; ferramenta ausente ou TUF fora do ar: INFRA |
 | `packages` | melange com chave efêmera: o pacote de CA e a receita, na arquitetura do par | RECIPE; Wolfi fora do ar ou sinal de rede no log: INFRA |
 | `images` | apko `lock` e `build` da imagem atual e da variante de rota de `<unidade>` e `<unidade>-dev`, com o pacote do Wolfi trocado pelo da rota (`go-1.N`, `openjdk-N[-jre]`, `nodejs-N`, `python-3.N`) | CONTRACT; Wolfi fora do ar: INFRA |
-| `parity` | `Env`, `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta | CONTRACT |
+| `parity` | `Env`, `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`) | CONTRACT |
 | `smoke` | o `tools/smoke/<dir>` da unidade, construído com as imagens de rota locais e rodado sem rede, com raiz só de leitura, `10000:10000` e sem capabilities | só na rota: CONTRACT; também nas imagens atuais: INFRA |
 
 **Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e

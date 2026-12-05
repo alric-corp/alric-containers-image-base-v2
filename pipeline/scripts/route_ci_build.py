@@ -72,6 +72,10 @@ DOWNLOAD_LIMIT = 1024 * 1024 * 1024
 DOWNLOAD_TRIES = (0, 5, 15)
 USER_AGENT = 'factory-v2-route-ci'
 CONFIG_KEYS = ('Env', 'Entrypoint', 'Cmd', 'WorkingDir', 'User')
+# The settings file a toolchain reads by itself, whose lines the route must keep: the variables of the image do not
+# show them (Go reads GOTOOLCHAIN, GOAMD64 and GOARM64 from go.env when the environment does not set them).
+SETTINGS_FILES = {'go': ('usr/lib/go/go.env',)}
+SETTINGS_LIMIT = 64 * 1024
 OUTPUT_LIMIT = 4096
 
 
@@ -555,7 +559,9 @@ class Leg:
         release = f'{self.recipe["version"]}-r{self.recipe["epoch"]}'
         problems = []
         for member, entry in self.images.items():
-            current, route = read_image(entry['current']['tar']), read_image(entry['route']['tar'])
+            settings = SETTINGS_FILES.get(self.route['family'], ())
+            current = read_image(entry['current']['tar'], settings)
+            route = read_image(entry['route']['tar'], settings)
             facts = {'config': {key: current['config'].get(key) for key in CONFIG_KEYS}}
             for key in CONFIG_KEYS:
                 if current['config'].get(key) != route['config'].get(key):
@@ -569,6 +575,10 @@ class Leg:
                 if entry['route']['packages'].get(package) != release:
                     problems.append(f'{member}: the route image holds {package} {entry["route"]["packages"].get(package)}, '
                                     f'not {release}')
+            for path in settings:
+                if path in current['contents'] and current['contents'][path] != route['contents'].get(path):
+                    problems.append(f'{member}: /{path} differs: {current["contents"][path]} / {route["contents"].get(path)}')
+            facts['settings'] = {path: current['contents'].get(path) for path in settings}
             dirs = executable_dirs(current['config'])
             missing = sorted(path for path in current['paths'] if PurePosixPath(path).parent.as_posix() in dirs
                              and path not in route['paths'])
@@ -580,7 +590,7 @@ class Leg:
             self.facts['parity'][member] = facts
         if problems:
             raise Failure(CONTRACT, '; '.join(problems))
-        return 'config, packages and executables of the current image kept by the route image'
+        return 'config, packages, executables and toolchain settings of the current image kept by the route image'
 
     def smoke(self, variant):
         refs = {}
@@ -646,21 +656,30 @@ class Leg:
         return self.facts
 
 
-def read_image(tar):
-    """Config, tag and paths of a single-image docker archive written by apko, read without docker."""
+def settings_lines(data):
+    """The lines of a settings file that set something: no comment, no blank line."""
+    return [line.strip() for line in data.decode('utf-8', errors='replace').splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+
+def read_image(tar, settings=()):
+    """Config, tag and paths of a single-image docker archive written by apko, read without docker, and the lines of
+    the ``settings`` files it holds (``contents``)."""
     with tarfile.open(tar) as archive:
         manifest = json.load(archive.extractfile('manifest.json'))
         if len(manifest) != 1 or len(manifest[0].get('RepoTags') or []) != 1:
             raise Failure(CONTRACT, f'{tar.name}: not one image with one tag')
         config = json.load(archive.extractfile(manifest[0]['Config']))
-        paths = set()
+        paths, contents = set(), {}
         for layer in manifest[0]['Layers']:
             with tarfile.open(fileobj=archive.extractfile(layer), mode='r|*') as inner:
                 for member in inner:
                     name = member.name.removeprefix('./').strip('/')
                     if name:
                         paths.add(name)
-    return {'tag': manifest[0]['RepoTags'][0], 'config': config.get('config') or {}, 'paths': paths}
+                    if name in settings and member.isfile() and member.size <= SETTINGS_LIMIT:
+                        contents[name] = settings_lines(inner.extractfile(member).read())
+    return {'tag': manifest[0]['RepoTags'][0], 'config': config.get('config') or {}, 'paths': paths, 'contents': contents}
 
 
 def executable_dirs(config):
