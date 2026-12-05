@@ -99,7 +99,7 @@ digest_ref "$REPO@$ARM64_DIGEST"
 "$COSIGN" verify-attestation --type spdxjson --certificate-identity "$COSIGN_IDENTITY" --certificate-oidc-issuer "$COSIGN_ISSUER" "$REPO@$ARM64_DIGEST" > spdx-arm64.json
 ```
 
-**Uma saída diferente de 0, em qualquer das cinco chamadas, é recusa:** a imagem não é adotada (§4). O modo `verify` do `consumer-smoke-dev.yml` (#55) roda estas cinco chamadas e a leitura da §3.3 como consumidor, sobre os digests do registro, com o cosign fixado e uma sessão de leitura restrita, e certifica a recusa no mesmo run trocando só a identidade e o sujeito esperados; o recibo é o artifact `factory-v2-dev-consumer-verify-r<run>-a<tentativa>`. Este é o mesmo conjunto que o `TrustCheck` exige e que o `sign-dev.yml` relê depois de assinar: a assinatura, o SBOM do índice, a provenance e os dois SBOM de arquitetura.
+**Uma saída diferente de 0, em qualquer das cinco chamadas, interrompe a adoção:** a imagem não é adotada (§4). O recibo do modo `verify` distingue `RECUSADO` de `INDETERMINADO`, inclusive para falha de transporte e ferramenta ausente (§4). O modo `verify` do `consumer-smoke-dev.yml` (#55) roda estas cinco chamadas e a leitura da §3.3 como consumidor, sobre os digests do registro, com o cosign fixado e uma sessão de leitura restrita, e certifica a recusa no mesmo run trocando só a identidade e o sujeito esperados; o recibo é o artifact `factory-v2-dev-consumer-verify-r<run>-a<tentativa>`. Este é o mesmo conjunto que o `TrustCheck` exige e que o `sign-dev.yml` relê depois de assinar: a assinatura, o SBOM do índice, a provenance e os dois SBOM de arquitetura.
 
 ### 3.3 Ler o que foi verificado
 
@@ -167,10 +167,10 @@ A evidência de consumo daquele roteiro é só arm64. **A amd64 não foi executa
 
 ## 7. O que esta jornada não afirma (aceite da #55)
 
-| Critério da #55 | Situação em 01/12/2026 |
+| Critério da #55 | Situação (linhas 1 e 3 em 01/12/2026; linha 2 atualizada em 05/12/2026) |
 | --- | --- |
 | 1. Pré-condições, referência e passos de verificação conforme o contrato aceito | **O texto está aqui.** O "contrato aceito" depende do fechamento de aceite da #25 (CL-14) e da #35 (KI-20), que o pacote do Owner leva (#36). |
-| 2. Exemplos no SHA registrado, com comportamento esperado e recusa | **Não executados nesta entrega.** A prova numa execução DEV real é do Codex B. O [ensaio](ensaio-jornada-consumidor-r47062944127.md) registra o que já tem evidência hospedada indireta (read-back do assinador, smoke D8) e o que está só em teste ou não demonstrado. |
+| 2. Exemplos no SHA registrado, com comportamento esperado e recusa | **Não executados na entrega do texto (#376). Executados depois, numa execução DEV hospedada.** O modo `verify` do `consumer-smoke-dev.yml` rodou em `47428691583/a1` (`develop` `0d4e1dc0d0a2409dc7507e2b2d8f91e0dab806a6`, `success` às 21:27:26 UTC) sobre `r47062944127-a1`, unidade `nodejs24`, e terminou `VERIFICADO`: 12 verificações positivas (leitura dos índices, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64, em cada um dos dois membros) e 4 recusas esperadas, por identidade e por sujeito divergentes em cada membro, todas `RECUSADO`. A sessão de leitura foi a OIDC de 900 s da role operacional, e o campo `confined=false` registra que as ferramentas de registry rodam fora do guard do SDK. Registro: pré-registro [#55/7424674774](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424674774), resultado do executor [#55/7424726430](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424726430) e leitura independente [#55/7424740375](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424740375). **Limites:** uma unidade e uma release; a prova não cobre as demais recusas do §4 (por exemplo tag, outra ref, outro emissor e attestation ausente), a adoção por consumidores reais nem o bloco do §1 (instalação do cosign) como escrito. O [ensaio](ensaio-jornada-consumidor-r47062944127.md) detalha o que tem evidência hospedada e o que continua só em teste ou não demonstrado. |
 | 3. Republicação no destino aprovado; o runbook de entrada aponta para a jornada | **O destino é decisão do Owner.** O plano de entrada ([KI-38](plano-entrada-operacao-ki-38.md) §7, A-2 e A-4) já aponta para este texto. |
 
 **Também pendentes:**
