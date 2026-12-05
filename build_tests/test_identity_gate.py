@@ -50,6 +50,7 @@ def _load():
 gate = _load()
 SCRIPT_TEXT = (ROOT / 'pipeline' / 'scripts' / 'identity_gate.py').read_text(encoding='utf-8')
 NUMBER = 7
+RUN_ID = '1234567'
 AUTHOR = 'author-login'
 TOKEN = 'token-value-0123456789'
 TOOLS = ('pipeline/scripts/identity_policy_check.py', 'pipeline/scripts/identity_gate.py',
@@ -70,11 +71,13 @@ class FakeApi:
     def __init__(self, world):
         self.world = world
         self.created, self.calls, self.compared = [], [], []
+        self.statuses = []
         self.state, self.base_ref = 'open', 'develop'
         self.head_sequence = None       # a list of head SHAs the PR reports, one per call (a moving head)
         self.behind = 0
         self.files_override = None
         self.fail_create = False
+        self.fail_status = False
 
     def pull(self, number):
         self.calls.append('pull')
@@ -110,6 +113,11 @@ class FakeApi:
         if self.fail_create:
             raise gate.GateError('API POST /check-runs failed: URLError')
         self.created.append({'head_sha': head_sha, 'conclusion': conclusion, 'title': title, 'summary': summary})
+
+    def create_verdict_status(self, head_sha, state, run_id):
+        if self.fail_status:
+            raise gate.GateError('API POST /statuses failed: URLError')
+        self.statuses.append((head_sha, state, run_id))
 
 
 _BASE = {}
@@ -189,7 +197,7 @@ class World:
 
     def run(self, **override):
         environ = {'GITHUB_EVENT_PATH': str(self.event(**override)), 'GATE_TOKEN': TOKEN,
-                   'GATE_PYTHON': self.python, 'GITHUB_WORKSPACE': str(self.base_dir)}
+                   'GATE_PYTHON': self.python, 'GITHUB_WORKSPACE': str(self.base_dir), 'GITHUB_RUN_ID': RUN_ID}
         return gate.main(environ, self.api, remote=f'file://{self.server}')
 
     def pr_with_a_malformed_commit(self):
@@ -237,6 +245,16 @@ class TheVerdictIsTheCheckOnTheHeadSha(unittest.TestCase):
         world.api.fail_create = True
         self.assertEqual(world.run(), 3)
         self.assertEqual(world.api.created, [])
+        self.assertEqual(world.api.statuses, [(world.head, 'success', RUN_ID)])
+
+    def test_when_the_status_cannot_be_written_the_required_check_is_still_reported(self):
+        world = World(self)
+        world.pr({'docs/readme.md': 'x\n'})
+        world.api.behind = 1
+        world.api.fail_status = True
+        self.assertEqual(world.run(), 3)
+        self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertEqual(world.api.statuses, [])
 
 
 class ThePullRequestIsData(unittest.TestCase):
@@ -616,6 +634,7 @@ class TheEvaluationIsIdempotent(unittest.TestCase):
         self.assertEqual(self.evaluate_every_event(world), ['success'] * 5)
         self.assertEqual({item['head_sha'] for item in world.api.created}, {world.head})
         self.assertEqual(world.api.calls.count('create'), 5)
+        self.assertEqual(world.api.statuses, [(world.head, 'success', RUN_ID)] * 5)
         self.assertNotIn('check_runs', world.api.calls)
 
     def test_a_protected_pr_gives_the_same_verdict_every_time_not_a_failure_after_the_first(self):
@@ -627,6 +646,7 @@ class TheEvaluationIsIdempotent(unittest.TestCase):
         world = World(self)
         world.pr(symlinks={'policies/x': '/etc/passwd'})
         self.assertEqual(self.evaluate_every_event(world), ['failure'] * 5)
+        self.assertEqual(world.api.statuses, [(world.head, 'failure', RUN_ID)] * 5)
         self.assertEqual(len({item['summary'] for item in world.api.created}), 1)
 
     def test_the_verdict_is_a_function_of_the_sha_not_of_the_checks_already_there(self):
@@ -660,6 +680,7 @@ class TheStateOfThePullRequest(unittest.TestCase):
                         self.assertEqual(world.run(), 0)
                     self.assertEqual(pull.call_count, len(reads))
                     self.assertEqual(world.verdicts(), [])
+                    self.assertEqual(world.api.statuses, [])
 
     def test_invalid_or_missing_state_at_either_read_fails_closed(self):
         for invalid in ({'state': 'unexpected'}, {}):
@@ -701,7 +722,8 @@ class TheStateOfThePullRequest(unittest.TestCase):
             self.assertEqual(code, 0, action)
             self.assertEqual(world.api.created, [], action)                            # nothing written, of any conclusion
             self.assertNotIn('create', world.api.calls)
-            self.assertIn('identity-gate: not judged (the pull request is not open); no check written', out.getvalue())
+            self.assertIn('identity-gate: not judged (the pull request is not open); no verdict published', out.getvalue())
+            self.assertEqual(world.api.statuses, [], action)
             self.assertNotIn('files', world.api.calls)                                  # no list of files was read, no path was looked at
         # the case of the defect: two pull requests with the SAME head. The open one is blocked; the closed one writes nothing,
         # so the failure of the open one is the only check on the SHA
@@ -752,6 +774,7 @@ class TheStateOfThePullRequest(unittest.TestCase):
             self.assertNotIn(sequence[-1], ('success', 'neutral'), order)               # the last conclusion on the SHA
             self.assertEqual({item['head_sha'] for item in world.api.created}, {world.head}, order)
             self.assertEqual(len(world.api.created), events.count('open'), order)       # the closed pull request wrote nothing at all
+            self.assertEqual(world.api.statuses, [(world.head, 'failure', RUN_ID)] * events.count('open'), order)
             self.assertIn('V-5', world.api.created[-1]['summary'], order)
 
     def test_a_closed_pull_request_and_a_base_that_is_not_the_protected_branch(self):
@@ -779,6 +802,7 @@ class TheStateOfThePullRequest(unittest.TestCase):
         world.api.pull_files = broken
         world.run()
         self.assertEqual(world.verdicts(), [(world.head, 'failure')])
+        self.assertEqual(world.api.statuses, [(world.head, 'failure', RUN_ID)])
 
     def test_an_unexpected_exception_is_a_failure_without_its_text(self):
         world = World(self)
@@ -853,6 +877,18 @@ class TheApiClient(unittest.TestCase):
         method, path, body = calls[0]
         self.assertEqual((method, path), ('POST', '/check-runs'))
         self.assertEqual((body['name'], body['head_sha'], body['conclusion'], body['status']), ('identity-gate', 'a' * 40, 'success', 'completed'))
+
+    def test_the_client_posts_a_separate_status_on_the_head_sha_with_the_run_url(self):
+        api = gate.HttpApi('https://api.github.com', 'org/repo', 'tok')
+        with mock.patch.object(api, '_call') as request:
+            api.create_verdict_status('a' * 40, 'failure', RUN_ID)
+            request.assert_called_once_with('POST', '/statuses/' + 'a' * 40, {
+                'context': 'identity-gate/verdict', 'state': 'failure',
+                'description': 'Protected identity gate verdict', 'target_url': f'https://github.com/org/repo/actions/runs/{RUN_ID}',
+            })
+            request.reset_mock()
+            api.create_verdict_status('a' * 40, 'success', 'https://other.example/run')
+            self.assertNotIn('target_url', request.call_args.args[2])
 
     def test_the_authorization_header_is_not_resent_on_a_redirect(self):
         # P3 of the reviews of 290: urllib copies the headers when it follows a redirect, so the token would go to wherever the
@@ -1130,6 +1166,9 @@ class TheHostsAndTheBranchAreConstants(unittest.TestCase):
 
             def create_check(self, *args):
                 seen['created'] = args
+
+            def create_verdict_status(self, *args):
+                seen['status'] = args
         environ = {'GITHUB_EVENT_PATH': str(world.event()), 'GATE_TOKEN': TOKEN, 'GATE_PYTHON': sys.executable,
                    'GITHUB_WORKSPACE': str(world.base_dir), 'GITHUB_API_URL': 'https://evil.example', 'GATE_REMOTE': 'https://evil.example/x.git',
                    'GITHUB_SERVER_URL': 'https://evil.example', 'GITHUB_REF_NAME': 'feature'}
@@ -1137,6 +1176,7 @@ class TheHostsAndTheBranchAreConstants(unittest.TestCase):
             gate.main(environ)
         self.assertEqual(seen['api'], 'https://api.github.com')
         self.assertEqual(seen['created'][1], 'failure')
+        self.assertEqual(seen['status'], (world.head, 'failure', ''))
         fetch.assert_not_called()
         # and the remote the fetch would use, when it gets that far
         world.api.created.clear()

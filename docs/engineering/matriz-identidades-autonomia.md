@@ -167,7 +167,7 @@ Ordem recomendada pelo custo e pelo ganho: C-2 e C-5 reduzem quem alcança a rol
 
 ## 8. O que o verificador prova e o que não prova
 
-A primeira etapa da #234 admite o SHA-256 `e443546d73362fbd9ccf35e5fd142b2f9abf7295a2b96b179661d4e75daa13af` do workflow sucessor. O workflow ativo conserva `43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9`. A revisão dos bytes e dos dois hashes antecede a troca do workflow, que publica o veredito em paralelo. [Reserva da rotação](https://github.com/alric-corp/alric-containers-image-base-v2/issues/234#issuecomment-7415298360).
+O gate D60 usa o token do run de base protegida. Com `checks: write`, publica `identity-gate` no SHA validado do PR. Com `statuses: write`, publica o mesmo veredito como `identity-gate/verdict` no mesmo SHA, independente da associação a check suites. A1 ainda exige o check existente. A eventual substituição depende de prova nativa e decisão do Owner. [Contrato do gate](gate-protegido-identidade-d60.md#4-desenho-do-gate).
 
 | Regra | Prova | Não prova |
 | --- | --- | --- |

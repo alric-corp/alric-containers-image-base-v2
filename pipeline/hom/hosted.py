@@ -39,9 +39,9 @@ def step(text, name):
 
 def main(mode):
     env = os.environ
-    recovery = mode in ('recover', 'read-recovery')
+    recovery = mode in ('plan-recovery', 'recover', 'read-recovery')
     workflow = 'recover-hom' if recovery else 'approve-policy-hom' if mode == 'approve' else 'promote-hom'
-    require(mode in ('approve', 'copy', 'verify', 'recover', 'read-recovery') and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    require((recovery or mode in ('approve', 'copy', 'verify')) and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and env.get('GITHUB_REF') == 'refs/heads/develop' and env.get('GITHUB_REF_PROTECTED') == 'true'
             and env.get('GITHUB_WORKFLOW_REF') ==
                 f'alric-corp/alric-containers-image-base-v2/.github/workflows/{workflow}.yml@refs/heads/develop',
@@ -55,7 +55,7 @@ def main(mode):
             'HOLD: HOM policy disabled')
     require(pin.is_file() and hashlib.sha256(raw).hexdigest() == pin.read_text().strip(), 'HOLD: #41 inventory')
     foundation = json.loads(raw)
-    expected_window = foundation['recovery_execution']['window'] if recovery else foundation['window']
+    expected_window = foundation['recovery_execution']['window'] if mode in ('recover', 'read-recovery') else foundation['window']
     window = expected_window if mode == 'approve' else env['DISPATCH_WINDOW']
     require(re.fullmatch('[a-z0-9][a-z0-9-]{2,62}', window) and window == expected_window, 'invalid window')
     # No token or installation until the protected gate and inputs have been checked.
@@ -65,6 +65,9 @@ def main(mode):
     ops = [env['SOURCE_OP']] if recovery else env['DEV_OPERATIONS'].split()
     require(len(ops) == 1 and re.fullmatch('op-promote-r[1-9][0-9]*-a[1-9][0-9]*', ops[0]),
             'invalid source operation')
+    if mode == 'plan-recovery':
+        require(not env.get('RECOVERY_OPERATION') and env['GITHUB_RUN_ATTEMPT'] == '1',
+                'a recovery plan requires a fresh attempt and cannot resume an operation')
     text = (ROOT / '.github/workflows/promote-dev.yml').read_text()
     with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as folder:
         area = Path(folder)
@@ -83,7 +86,9 @@ def main(mode):
         python = Path(env['RUNNER_TEMP']) / 'factory-v2/venv/bin/python'
         # Retry attempts of the same hosted run keep one operation binding across fresh sessions.
         run = 'r' + env['GITHUB_RUN_ID'] + '-a' + env['GITHUB_RUN_ATTEMPT']
-        if recovery:
+        if mode == 'plan-recovery':
+            op = 'op-recover-' + run
+        elif recovery:
             op = env.get('RECOVERY_OPERATION') or 'op-recover-r' + env['GITHUB_RUN_ID'] + '-a1'
         elif mode == 'copy':
             op = 'op-promote-r' + env['GITHUB_RUN_ID'] + '-a1'
@@ -141,10 +146,20 @@ def main(mode):
                 result = subprocess.run(cmd, env=active, stdout=subprocess.PIPE, check=False, text=True)
                 report = json.loads(result.stdout)
                 print(json.dumps(report, sort_keys=True), flush=True)
-                require(result.returncode == 0, 'HOLD: see sanitized promotion outcome')
+                refusal = command == 'plan-recovery' and result.returncode == 2 and report.get('result') == 'REFUSED'
+                require(result.returncode == 0 or refusal, 'HOLD: see sanitized promotion outcome')
                 return report
 
-        if mode == 'recover':
+        if mode == 'plan-recovery':
+            report = invoke(mode)
+            require(report.get('result') in ('VALID', 'REFUSED'), 'invalid recovery plan outcome')
+            report.update(record='hom-recovery-plan', schema_version=1, revision=actual, run=run,
+                          operation=op, release=env['RELEASE'], source_op=ops[0], window=window,
+                          foundation_sha256=hashlib.sha256(raw).hexdigest())
+            public.mkdir()
+            (public / 'recovery-plan.json').write_text(json.dumps(report, sort_keys=True) + '\n')
+            require(report['result'] == 'VALID', 'HOM recovery plan refused; see receipt')
+        elif mode == 'recover':
             invoke(mode)
             with open(env['GITHUB_OUTPUT'], 'a') as output:
                 output.write(f'operation={op}\n')

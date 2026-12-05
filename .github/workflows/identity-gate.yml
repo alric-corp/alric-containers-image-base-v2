@@ -4,9 +4,9 @@
 # edit or delete it, and the code that runs is the checkout of the BASE. The pull request is never checked out
 # and nothing that comes from it is executed: pipeline/scripts/identity_gate.py reads its tree as data
 # (git fetch of the PR ref into an empty bare repository, git ls-tree, git cat-file) and runs only the
-# verifier of the base on it. No secret, no cache, no cloud token. checks: write exists only to record the
-# result as the check "identity-gate" on the HEAD SHA of the pull request, because the job of this event is
-# recorded on the commit of the default branch. The verdict is that check, not the exit of the job.
+# verifier of the base on it. No secret, no cache, no cloud token. checks: write keeps the required check
+# "identity-gate". statuses: write reports the same verdict as "identity-gate/verdict" independently of check
+# suites. Both publications use the HEAD SHA of the pull request.
 name: Factory - gate de identidade (base protegida)
 
 on:
@@ -18,6 +18,7 @@ permissions:
   contents: read
   pull-requests: read
   checks: write
+  statuses: write
 
 defaults:
   run:

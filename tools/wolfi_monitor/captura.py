@@ -20,6 +20,10 @@ What it reads, and from whom:
   by the ``datePublished`` month of the CVEs of the same finding key (and the month after), in ``unreviewed`` and then
   ``github-reviewed``; a GHSA whose file is not found stays in the manifest as not located, and one whose request failed as
   a failed capture: its finding is then kept as it is, never joined by a guess;
+- **owner APKs** of the npm components embedded in an APK, from ``packages.wolfi.dev``: for a language finding whose
+  fix neither the secdb nor identity gives, the installed owner APK and the newest one of the signed index
+  (``embutidos``, the request is ``detecta_diaria.pedidos_de_apk``). The detector binds each to the signed index; a
+  failed one is a non-essential failure;
 - **vendor release data**, from the vendor's own host: Node.js (``nodejs.org``, ``raw.githubusercontent.com`` for the
   release schedule of the ``nodejs/Release`` project), Go (``go.dev``), .NET (``builds.dotnet.microsoft.com``), Python
   (``www.python.org``, ``peps.python.org``) and Eclipse Temurin (``api.adoptium.net``). None of these documents is
@@ -54,7 +58,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__, alias_ghsa, apkindex, detecta_diaria, fetch, severidade
+from . import __version__, alias_ghsa, apkindex, detecta_diaria, embutidos, fetch, severidade
 
 HOSTS = frozenset({
     'packages.wolfi.dev',            # security.json, APKINDEX and the channel's public key
@@ -331,7 +335,7 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
         manifesto['historico_receitas'] = _historico(historico)
     # the CVE Records of the findings the detection will read
     manifesto['registros_cve'] = {}
-    ids, ghsas = _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave)
+    ids, ghsas, pedidos_apk = _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave)
     falhas_cve, corpos_cve = [], {}
     for identificador in ids:
         registro, corpo = cap.get(f'cve-{identificador.lower()}.json', 'cve_record', URL_CVE.format(id=identificador),
@@ -345,18 +349,21 @@ def _capturar(cap, entrada, unidades, saida, agora_fn, dados_chave, texto_chave,
             manifesto['registros_cve'][identificador] = _entrada(registro)
     # the GHSA advisories of the findings, only for the CVE each one names (``alias_ghsa``)
     falhas_ghsa, nao_localizados = _registros_ghsa(cap, manifesto, ghsas, corpos_cve, agora_fn)
+    # the owner APKs of the npm components whose fix neither the secdb nor identity gives (``embutidos``)
+    falhas_apk, apks_pedidos = _apks_dono(cap, manifesto, pedidos_apk)
     captura = {'esquema': 1, 'ferramenta': 'tools/wolfi_monitor/captura', 'versao': __version__,
                'hosts_permitidos': sorted(HOSTS), 'iniciada_em': iniciada, 'concluida_em': _instante(agora_fn),
                'chave_fixada': {'caminho': CHAVE_FIXADA, 'sha256': sha_chave, 'chave_servida': chave_servida},
                'assinaturas': assinaturas, 'registros': cap.registros,
                'resumo': {'registros': len(cap.registros), 'falhas_de_fornecedor': falhas_fornecedor,
                           'falhas_de_cve': falhas_cve, 'cves_pedidos': len(ids), 'ghsa_pedidos': len(ghsas),
-                          'falhas_de_ghsa': falhas_ghsa, 'ghsa_nao_localizados': nao_localizados}}
+                          'falhas_de_ghsa': falhas_ghsa, 'ghsa_nao_localizados': nao_localizados,
+                          'apks_pedidos': apks_pedidos, 'falhas_de_apk': falhas_apk}}
     fetch.write_file(os.path.join(saida, 'captura.json'),
                      (json.dumps(captura, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
     fetch.write_file(os.path.join(saida, 'manifesto.json'),
                      (json.dumps(manifesto, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
-    return COM_FALHAS if falhas_fornecedor or falhas_cve or falhas_ghsa else 0
+    return COM_FALHAS if falhas_fornecedor or falhas_cve or falhas_ghsa or falhas_apk else 0
 
 
 def _registro_cve(corpo):
@@ -415,6 +422,30 @@ def _registros_ghsa(cap, manifesto, ghsas, corpos_cve, agora_fn):
     return falhas, nao_localizados
 
 
+def _apks_dono(cap, manifesto, pedidos):
+    """Read each owner APK of ``pedidos`` (``{arch: [(name, version)]}``, ``detecta_diaria.pedidos_de_apk``) from the
+    channel into ``manifesto['apks_dono']`` (``{arch: {name: {version: entry}}}``); ``(failed, asked)``, the failed ones
+    as ``"arch name version"``. The file is named by a digest of the name and version (a Wolfi version may hold
+    characters a label cannot). An APK is bound to the signed index by the detector, never trusted here."""
+    manifesto['apks_dono'], falhas, total = {}, [], 0
+    for arq, pares in pedidos.items():
+        for nome, versao in pares:
+            if not embutidos.url_valida(nome, versao):
+                raise CapturaInvalida(f'APK dono {arq} {nome} {versao}: nome ou versão fora do formato')
+            total += 1
+            resumo = hashlib.sha256(f'{nome}={versao}'.encode()).hexdigest()[:24]
+            registro, corpo = cap.get(f'apk-{arq}-{resumo}.apk', 'wolfi_apk', f'{BASE_WOLFI}/{arq}/{nome}-{versao}.apk',
+                                      meta={'arch': arq, 'pacote': nome, 'versao': versao})
+            destino = manifesto['apks_dono'].setdefault(arq, {}).setdefault(nome, {})
+            if corpo is None:
+                falhas.append(f'{arq} {nome} {versao}')
+                destino[versao] = {'falha': registro['outcome'], 'url': registro['url'],
+                                   'obtido_em': registro['finished_at']}
+            else:
+                destino[versao] = _entrada(registro)
+    return falhas, total
+
+
 def _essencial(registro, corpo):
     if corpo is None:
         raise CapturaInvalida(f'fonte essencial não lida: {registro["label"]} ({registro["outcome"]})')
@@ -459,11 +490,12 @@ def _historico(caminho):
 
 
 def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
-    """``(cves, ghsas)``: the CVE ids whose record the detector will read, every finding of the very platforms the
+    """``(cves, ghsas, owner APKs)``: the CVE ids whose record the detector will read, every finding of the very platforms the
     detector builds (the feed's and the subpackages' derived ones), so the two never disagree; and each GHSA id of those
     findings with the CVE ids of the same finding key (member, architecture, package, installed and fixed versions,
     scanner class), which only locate its advisory file. The feed's severity does not choose: only the official record
-    can say that a finding the feed rates LOW is CRITICAL."""
+    can say that a finding the feed rates LOW is CRITICAL. The owner APKs are the ones the embedded reading of those
+    findings needs (``detecta_diaria.pedidos_de_apk``), from the same entries."""
     caminho = os.path.join(saida, '.manifesto-parcial.json')
     fetch.write_file(caminho, (json.dumps({**manifesto, 'registros_cve': {}}) + '\n').encode('utf-8'))
     try:
@@ -475,6 +507,7 @@ def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
     finally:
         os.unlink(caminho)
     ids, ghsas = set(), {}
+    pedidos_apk = detecta_diaria.pedidos_de_apk(entradas)
     for _, plataformas in entradas['unidades'].values():
         for plataforma in plataformas:
             ids |= {a['id'] for a in plataforma.achados if severidade.eh_cve(a['id'])}
@@ -485,7 +518,7 @@ def _ids_da_deteccao(manifesto, saida, agora_fn, caminho_chave):
                 if alias_ghsa.eh_ghsa(a['id']):
                     ghsas.setdefault(a['id'], set()).update(i for i in por_chave[_chave_local(a)]
                                                             if severidade.eh_cve(i))
-    return sorted(ids), {g: sorted(c) for g, c in sorted(ghsas.items())}
+    return sorted(ids), {g: sorted(c) for g, c in sorted(ghsas.items())}, pedidos_apk
 
 
 def _chave_local(achado):
