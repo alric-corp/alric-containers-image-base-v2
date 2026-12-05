@@ -75,6 +75,7 @@ REQUEST_TIMEOUT = 30
 # The wall-clock deadline of the Actions readings, in seconds, below the 5 minutes of the step: a slow API ends in
 # INCONCLUSIVE (code 2) and never in a step killed by its timeout (P2-1 of #49/7431046815).
 DEADLINE = 240
+CHUNK = 65536
 _PATH = re.compile(r'/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/[A-Za-z0-9/_?&=%.:-]*')
 _OP = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
 _WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
@@ -104,11 +105,43 @@ class Deadline:
         return remaining
 
 
+def _tighten(answer, seconds):
+    """Best effort: bound the next blocking socket operation of an open response to ``seconds``. ``urlopen``
+    fixes its timeout at connection; the deadline moves on while the body is read, so each chunk is bound to what
+    is left. When the socket is not reachable (a fake, another opener) the chunk check below still holds.
+    shortcut: reaches into ``fp.raw._sock`` (private); upgrade when urllib exposes a per-read timeout."""
+    try:
+        answer.fp.raw._sock.settimeout(seconds)
+    except AttributeError:
+        pass
+
+
+def _read_body(answer, deadline):
+    """The whole body of ``answer`` in chunks. Before each chunk the deadline is read and the socket bound to what
+    is left; after the last chunk it is read once more, so a body that ends past the deadline is a reading that did
+    not conclude (``TimeoutError``), never a late answer handed to the classifier."""
+    chunks = []
+    while True:
+        if deadline is not None:
+            left = deadline.left()
+            if left <= 0:
+                raise TimeoutError('the deadline of the Actions readings is spent while reading the body')
+            _tighten(answer, left)
+        chunk = answer.read(CHUNK)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    if deadline is not None and deadline.left() <= 0:
+        raise TimeoutError('the deadline of the Actions readings is spent while reading the body')
+    return b''.join(chunks)
+
+
 def github_transport(token, opener=None, deadline=None):
     """GET only, ``api.github.com`` only, never a redirect. The token is in the header of the request and
     nowhere else. A status that is not 2xx comes back as a ``Response``; only a failed connection raises.
     Past the ``deadline`` no request is sent: the reading raises, and the reader takes it as a reading that did
-    not conclude. A request never waits longer than what is left of the deadline."""
+    not conclude. A request never waits longer than what is left of the deadline: not to connect, not to read the
+    body in chunks, and not on the HTTP error path (a body that ends past the deadline raises)."""
     if not (isinstance(token, str) and token):
         raise ValueError('a token is required')
     opener = opener or urllib.request.build_opener(_NoRedirect)
@@ -127,9 +160,10 @@ def github_transport(token, opener=None, deadline=None):
         try:
             with opener.open(request, timeout=allowed) as answer:
                 return Response(answer.status, {name.lower(): value for name, value in answer.headers.items()},
-                                answer.read())
+                                _read_body(answer, deadline))
         except urllib.error.HTTPError as error:
-            return Response(error.code, {name.lower(): value for name, value in error.headers.items()}, error.read())
+            return Response(error.code, {name.lower(): value for name, value in error.headers.items()},
+                            _read_body(error, deadline))
     return get
 
 

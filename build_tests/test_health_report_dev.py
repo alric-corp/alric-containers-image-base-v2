@@ -280,7 +280,7 @@ class Api:
         answer = mock.MagicMock()
         answer.status = 200
         answer.headers = {}
-        answer.read.return_value = json.dumps(document).encode()
+        answer.read.side_effect = io.BytesIO(json.dumps(document).encode()).read
         answer.__enter__.return_value = answer
         return answer
 
@@ -345,12 +345,13 @@ class ActionsTests(unittest.TestCase):
         get = report.github_transport('t', api.opener, deadline)
         get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
         self.assertFalse(deadline.exceeded)
-        get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')   # sent at 150 s with 90 s left: bounded
+        with self.assertRaises(TimeoutError):   # sent at 150 s with 90 s left, its answer ends at 300 s: past the deadline
+            get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
         self.assertEqual(api.timeouts, [30, 30])
         self.assertEqual(len(api.requests), 2)
+        self.assertTrue(deadline.exceeded)
         with self.assertRaises(TimeoutError):   # at 300 s: nothing is sent
             get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
-        self.assertTrue(deadline.exceeded)
         self.assertEqual(len(api.requests), 2)
 
     def test_a_request_never_waits_longer_than_what_is_left_of_the_deadline(self):
@@ -374,6 +375,138 @@ class ActionsTests(unittest.TestCase):
         for token in (None, ''):
             with self.assertRaises(ValueError):
                 report.github_transport(token)
+
+
+class LateBody(io.BytesIO):
+    """A body whose read moves the injected clock: the bytes arrive only at ``until``."""
+
+    def __init__(self, data, ticks, until):
+        super().__init__(data)
+        self.ticks, self.until = ticks, until
+
+    def read(self, size=-1):
+        self.ticks[0] = max(self.ticks[0], self.until)
+        return super().read(size)
+
+
+class LastGetTests(unittest.TestCase):
+    """The deadline ends inside the last GET: the open gets timeout=5 at t=235 and the body is read until t=305."""
+
+    def late(self, ticks, error):
+        class Late(Api):
+            timeouts = []
+
+            def open(self, request, timeout=None):
+                if '/artifacts?' not in request.full_url:
+                    answer = super().open(request, timeout)
+                    ticks[0] = 235.0   # the runs listing ends at t=235: the last GET is opened with 5 s left
+                    return answer
+                self.timeouts.append(timeout)
+                self.requests.append(request)
+                body = b'{"total_count": 0, "artifacts": []}'
+                if error:
+                    raise urllib.error.HTTPError(request.full_url, 500, 'x', {}, LateBody(body, ticks, 305.0))
+                answer = mock.MagicMock()
+                answer.status, answer.headers = 200, {}
+                answer.fp = LateBody(b'', ticks, 0.0)
+                answer.read.side_effect = LateBody(body, ticks, 305.0).read
+                answer.__enter__.return_value = answer
+                return answer
+        return Late()
+
+    def test_the_body_that_ends_past_the_deadline_is_inconclusive_with_the_reason(self):
+        for error in (False, True):
+            with self.subTest(http_error=error):
+                obs = observation('H-2')
+                ticks = [0.0]
+                api = self.late(ticks, error)
+                with tempfile.TemporaryDirectory() as directory:
+                    op_id = write_reports(directory, obs)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        code = report.main(MainTests.arguments(self, directory, **{
+                            '--op-id': str(op_id), '--config-sha256': obs.config_sha256}),
+                            token='t', opener=api.opener, clock=lambda: ticks[0])
+                summary = json.loads(out.getvalue())
+                self.assertEqual(api.timeouts, [5.0])
+                self.assertEqual((code, summary['state'], summary['actions_deadline_exceeded']),
+                                 (2, 'INCONCLUSIVE', True))
+
+    def test_the_transport_raises_when_the_body_ends_past_the_deadline(self):
+        for error in (False, True):
+            with self.subTest(http_error=error):
+                ticks = [0.0]
+                api = self.late(ticks, error)
+                deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+                get = report.github_transport('t', api.opener, deadline)
+                with self.assertRaises(TimeoutError):
+                    get(f'/repos/{REPOSITORY}/actions/runs/200/artifacts?per_page=100')
+                self.assertTrue(deadline.exceeded)
+
+    def test_a_trickling_body_is_cut_at_the_chunk_where_the_deadline_passes(self):
+        ticks = [0.0]
+        reads = []
+
+        class Trickle:
+            fp = None
+            status, headers = 200, {}
+
+            def read(self, size=-1):
+                reads.append(size)
+                ticks[0] += 100.0
+                return b'x'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return Trickle()
+
+        deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+        with self.assertRaises(TimeoutError):
+            report.github_transport('t', Opener(), deadline)(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+        self.assertEqual(len(reads), 3)   # t=0, 100, 200 start a chunk; at t=300 nothing more is read
+
+    def test_the_end_of_the_body_read_past_the_deadline_is_refused(self):
+        for at in (305.0, report.DEADLINE):   # past the deadline, and exactly on it
+            with self.subTest(at=at):
+                ticks = [0.0]
+                answer = mock.MagicMock()
+                answer.status, answer.headers = 200, {}
+                chunks = [b'{}']
+
+                def read(size=-1):
+                    if chunks:
+                        return chunks.pop()
+                    ticks[0] = at   # only the empty read that ends the body crosses the deadline
+                    return b''
+                answer.read.side_effect = read
+                answer.__enter__.return_value = answer
+                opener = mock.MagicMock()
+                opener.open.return_value = answer
+                deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+                with self.assertRaises(TimeoutError):
+                    report.github_transport('t', opener, deadline)(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+
+    def test_each_chunk_binds_the_socket_to_what_is_left(self):
+        ticks = [0.0]
+        sock = mock.MagicMock()
+        answer = mock.MagicMock()
+        answer.status, answer.headers = 200, {}
+        answer.fp.raw._sock = sock
+        answer.read.side_effect = io.BytesIO(b'{}').read
+        answer.__enter__.return_value = answer
+        opener = mock.MagicMock()
+        opener.open.return_value = answer
+        deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+        ticks[0] = 230.0
+        report.github_transport('t', opener, deadline)(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+        self.assertEqual(opener.open.call_args.kwargs['timeout'], 10.0)
+        self.assertEqual([c.args for c in sock.settimeout.call_args_list], [(10.0,), (10.0,)])
 
 
 class MainTests(unittest.TestCase):
