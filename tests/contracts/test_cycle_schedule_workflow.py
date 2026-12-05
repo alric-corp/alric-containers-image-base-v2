@@ -546,6 +546,11 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         job = load(TEXT)['jobs']['evaluate']
         self.assertEqual((script.EVALUATE_JOB, script.EVALUATE_STEP, script.ADMISSION_STEP), (job['name'], NAMES[8], NAMES[6]))
         self.assertEqual((job['steps'][8]['name'], job['steps'][6]['name']), (script.EVALUATE_STEP, script.ADMISSION_STEP))
+        # every step of this version, in order, and those of the version before the second opportunity (b4fa317f, #377)
+        self.assertEqual(script.EVALUATION_STEPS, tuple(step['name'] for step in job['steps']))
+        self.assertEqual(script.EVALUATION_STEPS_BEFORE, ('Check dispatch origin', 'Check out the requested commit',
+                                                          'Confirm checked-out commit', 'Set up Python', 'Install the pinned core package',
+                                                          'Evaluate the schedule', 'Upload the decision record'))
 
     def test_the_guard_binds_the_run_to_develop_and_to_the_sha(self):
         doc = load(TEXT)

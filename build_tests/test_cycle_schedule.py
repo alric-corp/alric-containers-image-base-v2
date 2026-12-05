@@ -5874,13 +5874,17 @@ class SlotAdmissionTests(unittest.TestCase):
 
     # -- the reconciliation with the history of the slot (#179/7432045159)
 
-    def jobs(self, sim, conclusion, run=777, attempt=1, step='Evaluate the schedule', recorded='skipped'):
-        """The jobs of one attempt of a run of the slot: the evaluation job, whose evaluation step ended with ``conclusion`` and whose
-        step that records the admission ended with ``recorded`` (None: the workflow of the run has no such step)."""
-        steps = [{'name': 'Admit the run to its slot', 'status': 'completed', 'conclusion': 'success'}]
-        if recorded is not None:
-            steps.append({'name': 'Record the slot admission', 'status': 'completed', 'conclusion': recorded})
-        steps.append({'name': step, 'status': 'completed', 'conclusion': conclusion})
+    def jobs(self, sim, conclusion, run=777, attempt=1, step='Evaluate the schedule', recorded='skipped', drop=()):
+        """The jobs of one attempt of a run of the slot: the evaluation job as the service lists it (the runner's own steps around
+        the steps of the workflow), its evaluation step ended with ``conclusion`` and its step that records the admission with
+        ``recorded`` (None: the run is of the version of the workflow before the admission). ``drop`` leaves steps out."""
+        names = schedule.EVALUATION_STEPS if recorded is not None else schedule.EVALUATION_STEPS_BEFORE
+        ends = {'Evaluate the schedule': conclusion, 'Record the slot admission': recorded, 'Record the duplicate of the slot': 'skipped'}
+        steps = [{'name': 'Set up job', 'status': 'completed', 'conclusion': 'success'}]
+        steps += [{'name': step if name == 'Evaluate the schedule' else name, 'status': 'completed', 'conclusion': ends.get(name, 'success')}
+                  for name in names if name not in drop]
+        steps += [{'name': 'Post Set up Python', 'status': 'completed', 'conclusion': 'success'},
+                  {'name': 'Complete job', 'status': 'completed', 'conclusion': 'success'}]
         job = {'id': 990000 + attempt, 'name': 'Evaluate the cycle schedule', 'status': 'completed', 'conclusion': 'failure',
                'steps': steps}
         sim.answers.append((f'/actions/runs/{run}/attempts/{attempt}/jobs', (200, {'total_count': 1, 'jobs': [job]})))
@@ -5934,6 +5938,13 @@ class SlotAdmissionTests(unittest.TestCase):
             'the evaluation step is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', step='Other')),
             'the admission may have been recorded': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', recorded='failure')),
             'the workflow of before had no step for the admission': ('ADMITTED', lambda sim: self.jobs(sim, 'skipped', recorded=None)),
+            'the workflow with the admission lists no step for it (7432870979)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Record the slot admission',))),
+            'a step of the workflow is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Upload the decision record',))),
+            'the steps of the two versions are mixed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', recorded=None, drop=()) or sim.answers[-1][1][1]['jobs'][0]['steps'].insert(
+                6, {'name': 'Admit the run to its slot', 'status': 'completed', 'conclusion': 'success'})),
             'the run was admitted to another slot': ('ADMITTED', lambda sim: sim.artifacts.update(
                 {777: [self.held(name='cycle-schedule-admission-20261124T0817Z')]})),
             'the run recorded a duplicate of this slot and no admission is read': ('SCHEDULE_ADMISSION_AMBIGUOUS', lambda sim: sim.artifacts.update(
