@@ -808,6 +808,144 @@
       }
     },
     {
+      "unit": "go1-27",
+      "release": "r47405288572-a1",
+      "build_run": 47405288572,
+      "build_sha": "48ee71a8c8f7ad32b824b4a0ceef8c57442b1017",
+      "release_record": {
+        "object_sha256": "eef01da26d845ac833954464708e765c2dc6dfc3c983d56a07768161ad602c79"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47407458546-a1",
+        "completed_at": "2026-12-04T19:22:09Z",
+        "members": {
+          "go1-27": "sha256:2f825d61c1fe86a599fa5ee7ec7d05c751292490823b196bbe6b88be6b199fb6",
+          "go1-27-dev": "sha256:166ceb050223451d40f9a8c2807a9a4a2ce2d40421050d5b8a906d76dfa7b4f2"
+        },
+        "stable": {
+          "go1-27": "sha256:2f825d61c1fe86a599fa5ee7ec7d05c751292490823b196bbe6b88be6b199fb6",
+          "go1-27-dev": "sha256:166ceb050223451d40f9a8c2807a9a4a2ce2d40421050d5b8a906d76dfa7b4f2"
+        }
+      },
+      "sbom": {
+        "sha256": "eaa19362e32ac9e4f0bfcb794a921458a1eeef7ac1ee6053cc14490c9de63633",
+        "packages_sha256": "d2e2c98ff231893d087c2b61201128f9eda0bceb1ade2f814dc9a28131e4a8ed",
+        "packages": [
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "go-1.27",
+            "arch": "aarch64",
+            "version": "1.27.4-r0"
+          },
+          {
+            "package": "go-1.27",
+            "arch": "x86_64",
+            "version": "1.27.4-r0"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          }
+        ]
+      }
+    },
+    {
       "unit": "java21",
       "release": "r43074218085-a1",
       "build_run": 43074218085,
@@ -1346,6 +1484,484 @@
       }
     },
     {
+      "unit": "java25",
+      "release": "r47377672413-a1",
+      "build_run": 47377672413,
+      "build_sha": "c04c487998749c8260d08bfa2052441015fd0f41",
+      "release_record": {
+        "object_sha256": "525de091f590a37839a5c098f321d2a23324ce8f4f85117d552f28b9954b0b93"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47381521677-a1",
+        "completed_at": "2026-12-04T16:56:55Z",
+        "members": {
+          "java25": "sha256:ad741355cc4927df99fe2dbe620f74efb3996a1d624bac87194ce6467207daa3",
+          "java25-dev": "sha256:a7278267e87bb040f94c663b79b6f11c8015412fa145155eb6f850edeea2ffb7"
+        },
+        "stable": {
+          "java25": "sha256:ad741355cc4927df99fe2dbe620f74efb3996a1d624bac87194ce6467207daa3",
+          "java25-dev": "sha256:a7278267e87bb040f94c663b79b6f11c8015412fa145155eb6f850edeea2ffb7"
+        }
+      },
+      "sbom": {
+        "sha256": "3f9a7af4e3fb6eb53dd6731068632e7bfda8f9ee0b8283632dc070edfb967a17",
+        "packages_sha256": "675eff240bac71897df48b1beccda6bfb903a5eba55c8556dca3e58f77b441b5",
+        "packages": [
+          {
+            "package": "alsa-lib",
+            "arch": "aarch64",
+            "version": "1.2.16.1-r6"
+          },
+          {
+            "package": "alsa-lib",
+            "arch": "x86_64",
+            "version": "1.2.16.1-r6"
+          },
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "ca-certificates",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "fontconfig-config",
+            "arch": "aarch64",
+            "version": "2.18.4-r0"
+          },
+          {
+            "package": "fontconfig-config",
+            "arch": "x86_64",
+            "version": "2.18.4-r0"
+          },
+          {
+            "package": "freetype",
+            "arch": "aarch64",
+            "version": "2.15.0-r0"
+          },
+          {
+            "package": "freetype",
+            "arch": "x86_64",
+            "version": "2.15.0-r0"
+          },
+          {
+            "package": "giflib",
+            "arch": "aarch64",
+            "version": "6.1.3-r5"
+          },
+          {
+            "package": "giflib",
+            "arch": "x86_64",
+            "version": "6.1.3-r5"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "java-cacerts",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "java-cacerts",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbz2-1",
+            "arch": "aarch64",
+            "version": "1.0.8-r31"
+          },
+          {
+            "package": "libbz2-1",
+            "arch": "x86_64",
+            "version": "1.0.8-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libexpat1",
+            "arch": "aarch64",
+            "version": "2.11.0-r0"
+          },
+          {
+            "package": "libexpat1",
+            "arch": "x86_64",
+            "version": "2.11.0-r0"
+          },
+          {
+            "package": "libffi",
+            "arch": "aarch64",
+            "version": "3.8.3-r0"
+          },
+          {
+            "package": "libffi",
+            "arch": "x86_64",
+            "version": "3.8.3-r0"
+          },
+          {
+            "package": "libfontconfig1",
+            "arch": "aarch64",
+            "version": "2.18.4-r0"
+          },
+          {
+            "package": "libfontconfig1",
+            "arch": "x86_64",
+            "version": "2.18.4-r0"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libjpeg-turbo",
+            "arch": "aarch64",
+            "version": "3.2.1-r1"
+          },
+          {
+            "package": "libjpeg-turbo",
+            "arch": "x86_64",
+            "version": "3.2.1-r1"
+          },
+          {
+            "package": "liblcms2-2",
+            "arch": "aarch64",
+            "version": "2.20-r2"
+          },
+          {
+            "package": "liblcms2-2",
+            "arch": "x86_64",
+            "version": "2.20-r2"
+          },
+          {
+            "package": "libpng16-16",
+            "arch": "aarch64",
+            "version": "1.6.59-r3"
+          },
+          {
+            "package": "libpng16-16",
+            "arch": "x86_64",
+            "version": "1.6.59-r3"
+          },
+          {
+            "package": "libtasn1",
+            "arch": "aarch64",
+            "version": "4.21.0-r10"
+          },
+          {
+            "package": "libtasn1",
+            "arch": "x86_64",
+            "version": "4.21.0-r10"
+          },
+          {
+            "package": "libx11-6",
+            "arch": "aarch64",
+            "version": "1.8.14-r5"
+          },
+          {
+            "package": "libx11-6",
+            "arch": "x86_64",
+            "version": "1.8.14-r5"
+          },
+          {
+            "package": "libx11-data",
+            "arch": "aarch64",
+            "version": "1.8.14-r5"
+          },
+          {
+            "package": "libx11-data",
+            "arch": "x86_64",
+            "version": "1.8.14-r5"
+          },
+          {
+            "package": "libxau",
+            "arch": "aarch64",
+            "version": "1.0.12-r12"
+          },
+          {
+            "package": "libxau",
+            "arch": "x86_64",
+            "version": "1.0.12-r12"
+          },
+          {
+            "package": "libxcb",
+            "arch": "aarch64",
+            "version": "1.17.0-r20"
+          },
+          {
+            "package": "libxcb",
+            "arch": "x86_64",
+            "version": "1.17.0-r20"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxdmcp",
+            "arch": "aarch64",
+            "version": "1.1.5-r15"
+          },
+          {
+            "package": "libxdmcp",
+            "arch": "x86_64",
+            "version": "1.1.5-r15"
+          },
+          {
+            "package": "libxext6",
+            "arch": "aarch64",
+            "version": "1.3.7-r6"
+          },
+          {
+            "package": "libxext6",
+            "arch": "x86_64",
+            "version": "1.3.7-r6"
+          },
+          {
+            "package": "libxi6",
+            "arch": "aarch64",
+            "version": "1.8.4-r2"
+          },
+          {
+            "package": "libxi6",
+            "arch": "x86_64",
+            "version": "1.8.4-r2"
+          },
+          {
+            "package": "libxrender1",
+            "arch": "aarch64",
+            "version": "0.9.13-r2"
+          },
+          {
+            "package": "libxrender1",
+            "arch": "x86_64",
+            "version": "0.9.13-r2"
+          },
+          {
+            "package": "libxtst6",
+            "arch": "aarch64",
+            "version": "1.2.6-r2"
+          },
+          {
+            "package": "libxtst6",
+            "arch": "x86_64",
+            "version": "1.2.6-r2"
+          },
+          {
+            "package": "openjdk-25",
+            "arch": "aarch64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openjdk-25",
+            "arch": "x86_64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openjdk-25-jre",
+            "arch": "aarch64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openjdk-25-jre",
+            "arch": "x86_64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openjdk-25-jre-headless",
+            "arch": "aarch64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openjdk-25-jre-headless",
+            "arch": "x86_64",
+            "version": "25.0.5.1-r3"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "aarch64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "x86_64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "p11-kit",
+            "arch": "aarch64",
+            "version": "0.26.6-r0"
+          },
+          {
+            "package": "p11-kit",
+            "arch": "x86_64",
+            "version": "0.26.6-r0"
+          },
+          {
+            "package": "p11-kit-trust",
+            "arch": "aarch64",
+            "version": "0.26.6-r0"
+          },
+          {
+            "package": "p11-kit-trust",
+            "arch": "x86_64",
+            "version": "0.26.6-r0"
+          },
+          {
+            "package": "ttf-dejavu",
+            "arch": "aarch64",
+            "version": "2.37-r11"
+          },
+          {
+            "package": "ttf-dejavu",
+            "arch": "x86_64",
+            "version": "2.37-r11"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "zlib",
+            "arch": "aarch64",
+            "version": "1.4-r0"
+          },
+          {
+            "package": "zlib",
+            "arch": "x86_64",
+            "version": "1.4-r0"
+          }
+        ]
+      }
+    },
+    {
       "unit": "nodejs24",
       "release": "r44453233335-a1",
       "build_run": 44453233335,
@@ -1599,6 +2215,294 @@
             "package": "openssl-provider-legacy-allowed",
             "arch": "x86_64",
             "version": "4.1.0-r0"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "zlib",
+            "arch": "aarch64",
+            "version": "1.4-r0"
+          },
+          {
+            "package": "zlib",
+            "arch": "x86_64",
+            "version": "1.4-r0"
+          }
+        ]
+      }
+    },
+    {
+      "unit": "nodejs26",
+      "release": "r47422968380-a1",
+      "build_run": 47422968380,
+      "build_sha": "707d3a6b77786184d555f191675090b1dd5bb85e",
+      "release_record": {
+        "object_sha256": "e6dfffecaf6e2fbb20a12fb605ec211e70ebaae76a2dcd0a640933d17ef74046"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47424921116-a1",
+        "completed_at": "2026-12-04T21:04:41Z",
+        "members": {
+          "nodejs26": "sha256:f475ec0534b0f92e1157cbc0f5c15d7bb4cb8a2ec3cfd342becc4a49fe782a7a",
+          "nodejs26-dev": "sha256:83fa2aa5353cafda3b76a16fab60d89a2701c3e1bde6bf75f94e8b9e959716df"
+        },
+        "stable": {
+          "nodejs26": "sha256:f475ec0534b0f92e1157cbc0f5c15d7bb4cb8a2ec3cfd342becc4a49fe782a7a",
+          "nodejs26-dev": "sha256:83fa2aa5353cafda3b76a16fab60d89a2701c3e1bde6bf75f94e8b9e959716df"
+        }
+      },
+      "sbom": {
+        "sha256": "3348c2a139c8bc09f3a34eafb4277868b2f6af6ee68719bf98bda51ea337575a",
+        "packages_sha256": "20a2c4095f53329123b486f7ba89a6dc0351b701ce2ac0a99352023ff7ff161b",
+        "packages": [
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "c-ares",
+            "arch": "aarch64",
+            "version": "1.34.9-r1"
+          },
+          {
+            "package": "c-ares",
+            "arch": "x86_64",
+            "version": "1.34.9-r1"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "icu79-data-full",
+            "arch": "aarch64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "icu79-data-full",
+            "arch": "x86_64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libicu79",
+            "arch": "aarch64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "libicu79",
+            "arch": "x86_64",
+            "version": "79.1-r2"
+          },
+          {
+            "package": "libnghttp2-14",
+            "arch": "aarch64",
+            "version": "1.71.0-r2"
+          },
+          {
+            "package": "libnghttp2-14",
+            "arch": "x86_64",
+            "version": "1.71.0-r2"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libuv",
+            "arch": "aarch64",
+            "version": "1.53.0-r1"
+          },
+          {
+            "package": "libuv",
+            "arch": "x86_64",
+            "version": "1.53.0-r1"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "node-gyp",
+            "arch": "aarch64",
+            "version": "13.1.0-r2"
+          },
+          {
+            "package": "node-gyp",
+            "arch": "x86_64",
+            "version": "13.1.0-r2"
+          },
+          {
+            "package": "nodejs-26",
+            "arch": "aarch64",
+            "version": "26.14.0-r0"
+          },
+          {
+            "package": "nodejs-26",
+            "arch": "x86_64",
+            "version": "26.14.0-r0"
+          },
+          {
+            "package": "npm-12",
+            "arch": "aarch64",
+            "version": "12.2.3-r2"
+          },
+          {
+            "package": "npm-12",
+            "arch": "x86_64",
+            "version": "12.2.3-r2"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "aarch64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "x86_64",
+            "version": "4.1.1-r0"
           },
           {
             "package": "tzdata",

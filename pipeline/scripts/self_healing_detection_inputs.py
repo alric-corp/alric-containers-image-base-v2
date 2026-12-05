@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Assemble the hosted #215 detector inputs from official DEV artifacts."""
+"""Assemble the hosted #215 detector inputs from official DEV artifacts.
+
+The stable reads are named (``unidade=r<run>-a<tentativa>``) or chosen automatically (``auto``, the scheduled
+link of #215): every successful ``independent-read-dev.yml`` run of ``develop`` created inside the window is
+authenticated, its report names its one unit, and the newest of each unit is chosen. A candidate that cannot be read
+makes the whole automatic selection unavailable, so a superseded stable is never scanned in place of a newer one.
+
+The monitor report of #30 is not produced on a hosted runner yet: the availability says so explicitly
+(``monitor`` ``INDISPONIVEL``, ``codigo_monitor`` ``MONITOR_SEM_PRODUTOR``), never by omission.
+"""
 
 import argparse
 from dataclasses import asdict
@@ -43,6 +52,10 @@ READ_WORKFLOW = 'independent-read-dev.yml'
 READ_ARTIFACT = 'factory-v2-dev-independent-read-reports'
 PROMOTION_ARTIFACT = 'factory-v2-dev-promote-reports'
 MAX_AGE = timedelta(hours=24)
+AUTO = 'auto'
+AUTO_LOOKBACK = MAX_AGE + timedelta(hours=1)    # a read created a little before the window may have completed inside it
+AUTO_MAX_CANDIDATES = 60
+MONITOR_CODE = 'MONITOR_SEM_PRODUTOR'
 MAX_SPAN = re.compile(r'r[1-9][0-9]{0,17}-a[1-9][0-9]{0,2}')
 PLATFORMS = ('x86_64', 'aarch64')
 STAGED = 'stable.json'
@@ -284,11 +297,45 @@ def collect_unit(github, unit, run, out, now):
             }}
 
 
+def auto_selection(github, units, now):
+    """``{unit: RunAttempt}``: the newest authenticated independent read of each unit inside the window, and the
+    candidates read (run, unit, chosen). Any candidate that cannot be read makes the selection unavailable."""
+    query = {'branch': 'develop', 'event': 'workflow_dispatch', 'status': 'success',
+             'created': '>=' + stamp(now - AUTO_LOOKBACK)}
+    state, rows = actions._listing(github.listing, f'{REPO_API}/workflows/{READ_WORKFLOW}/runs', query, 'workflow_runs')
+    require(state == 'OK', 'SELECAO_AUTOMATICA_ILEGIVEL')
+    require(len(rows) <= AUTO_MAX_CANDIDATES, 'SELECAO_AUTOMATICA_EXCEDIDA')
+    chosen, seen = {}, []
+    try:
+        ordered = sorted(rows, key=lambda row: (instant(row['created_at']), row['id']), reverse=True)
+        for row in ordered:
+            run = ReleaseId.parse(f"r{row['id']}-a{row['run_attempt']}").build
+            attempt = github.attempt(run, READ_WORKFLOW)
+            raw, _ = github.artifact(attempt, f'{READ_ARTIFACT}-{run}', baseline.REPORT_LIMIT)
+            report = strict_document(zip_members(raw, ('independent-read.json',), baseline.REPORT_LIMIT)['independent-read.json'])
+            named = report.get('units')
+            require(isinstance(named, list) and len(named) == 1 and isinstance(named[0], str), 'SELECAO_AUTOMATICA_ILEGIVEL')
+            unit = named[0]
+            use = unit in units and unit not in chosen and inside_window(report.get('completed_at'), now)
+            if use:
+                chosen[unit] = run
+            seen.append({'run': str(run), 'unidade': unit, 'escolhida': use})
+    except Unavailable:
+        raise Unavailable('SELECAO_AUTOMATICA_INCOMPLETA') from None
+    except (actions.ClientError, reader.GitHubReadError, reader.IncompleteRead, OSError, HTTPException,
+            ValueError, KeyError, TypeError, AttributeError):
+        raise Unavailable('SELECAO_AUTOMATICA_INCOMPLETA') from None
+    return chosen, seen
+
+
 def collect(github, raw_selection, out, units, now):
     out.mkdir()
-    result = {'unidades': [], 'indisponiveis': {}}
+    result = {'unidades': [], 'indisponiveis': {}, 'selecao': 'AUTOMATICA' if raw_selection == AUTO else 'NOMEADA'}
     try:
-        selected = selection(raw_selection, units)
+        if raw_selection == AUTO:
+            selected, result['candidatas'] = auto_selection(github, units, now)
+        else:
+            selected = selection(raw_selection, units)
     except Unavailable as error:
         result['codigo'] = str(error)
         return result
@@ -363,33 +410,39 @@ def availability(state, **details):
             'source_sha': os.environ.get('GITHUB_SHA'), **details}
 
 
-def unavailable(out, code, failed=None):
+def unavailable(out, code, failed=None, selection_mode=None):
     # No unit array: even a consumer that ignores availability must refuse the document.
     out.mkdir(exist_ok=True)
     if not (out / REPORT).exists():
         write_json(out / REPORT, {'esquema': 1, 'ferramenta': TOOL,
                                   'agora': stamp(now_utc()),
-                                  'disponibilidade': availability('INDISPONIVEL', codigo=code, unidades=failed or {})})
+                                  'disponibilidade': availability('INDISPONIVEL', codigo=code, unidades=failed or {},
+                                                                  monitor='INDISPONIVEL', codigo_monitor=MONITOR_CODE,
+                                                                  **({'selecao': selection_mode} if selection_mode else {}))})
 
 
-def apply_availability(report, evidence, missing, database):
+def apply_availability(report, evidence, missing, database, selection_mode=None):
     for row in report['unidades']:
         code = missing.get(row['unidade'])
         if code is not None:
             row.update(acao='INDETERMINADO', acoes={'INDETERMINADO': 1}, motivo=code, achados=[], gatilhos_seletor=[])
     report['resumo'] = {row['unidade']: row['acao'] for row in report['unidades']}
+    monitor = bool(report.get('fontes', {}).get('monitor'))
     report['disponibilidade'] = availability(
-        'PARCIAL' if missing or not report.get('fontes', {}).get('monitor') else 'DISPONIVEL',
+        'PARCIAL' if missing or not monitor else 'DISPONIVEL',
         unidades=missing, evidencias=evidence, banco_trivy=database,
-        monitor='DISPONIVEL' if report.get('fontes', {}).get('monitor') else 'INDISPONIVEL',
+        monitor='DISPONIVEL' if monitor else 'INDISPONIVEL',
+        **({} if monitor else {'codigo_monitor': MONITOR_CODE}),
+        **({'selecao': selection_mode} if selection_mode else {}),
     )
 
 
 def detect(inputs, trivy, cache, out):
     staged = strict_document(read_file(inputs / STAGED, baseline.REPORT_LIMIT))
     missing = staged['indisponiveis']
+    mode = staged.get('selecao')
     if not staged['unidades']:
-        unavailable(out, staged.get('codigo', 'SEM_EVIDENCIA_STABLE_AUTENTICADA'), missing)
+        unavailable(out, staged.get('codigo', 'SEM_EVIDENCIA_STABLE_AUTENTICADA'), missing, mode)
         return
     work = out.parent / 'self-healing-capture'
     work.mkdir()
@@ -409,7 +462,7 @@ def detect(inputs, trivy, cache, out):
         units.append(unit)
         evidence.append(proof)
     if not units:
-        unavailable(out, 'SEM_SCAN_SPDX_AUTENTICADO', missing)
+        unavailable(out, 'SEM_SCAN_SPDX_AUTENTICADO', missing, mode)
         return
     require(scanner_database(trivy, cache, work, now_utc()) == database, 'BANCO_TRIVY_MUDOU_NO_SCAN')
     capture = work / 'fontes'
@@ -427,7 +480,7 @@ def detect(inputs, trivy, cache, out):
                                 '--saida', str(result), '--chave-fixada', str(ROOT / captura.CHAVE_FIXADA)])
     require(status in (0, 11), 'DETECCAO_RECUSADA')
     document = strict_document(read_file(result / REPORT))
-    apply_availability(document, evidence, missing, database)
+    apply_availability(document, evidence, missing, database, mode)
     out.mkdir()
     write_json(out / REPORT, document)
 

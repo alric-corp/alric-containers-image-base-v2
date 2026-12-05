@@ -65,11 +65,30 @@ O secdb do Wolfi lista uma correção sob cada id da falha (`2.44-r30: [CVE-2026
 
 `--monitor` é o `relatorio.json` do monitor do #30 (menos de 24 horas) e `--historico` um JSON `{origem: instante UTC do commit que removeu a receita}`: são entradas do trabalho do monitor, não são capturadas aqui. Sem o relatório do monitor o estado das receitas da unidade é `INDETERMINADO`.
 
+### 1.2 Componentes npm embutidos num APK (`embutidos.py`, #215, recorte (a))
+
+Um achado de linguagem (`lang-pkgs`) com dono pelo SBOM (`PELO_SBOM`) recebe a versão do APK que corrige pelo secdb ou pela identidade de versão (`correcoes_do_dono`). Quando nenhum dos dois se aplica, o achado ficava `SEM_PROVA` e a ação `INDETERMINADO`, mesmo quando o próprio canal já respondia. Para um componente npm (`pkg:npm/...`) com **um** APK dono, a captura lê os dois APKs que respondem:
+
+- o APK **instalado** (nome e versão do SBOM), que localiza o componente: cada `package.json` logo abaixo de `node_modules/<nome>/` (ou `node_modules/@escopo/<nome>/`) cujo `name` e `version` são o pacote e a versão instalada do achado. Esses caminhos são o componente; uma cópia do mesmo nome em outra versão é outro componente;
+- o APK **mais novo** do mesmo nome no `APKINDEX` assinado da arquitetura (ordem de versões do APK, #111), que dá a versão em cada um desses caminhos. Quando o instalado já é o mais novo, só ele é lido.
+
+O pedido é `detecta_diaria.pedidos_de_apk`, sobre as mesmas entradas do detector, então captura e detecção nunca divergem. O arquivo vai para `files/apk-<arq>-<resumo>.apk`, nomeado por um resumo do nome e da versão (uma versão do Wolfi pode ter caracteres que o rótulo não aceita). Uma falha de GET fica no manifesto como falha (código 11), e o achado continua `SEM_PROVA`.
+
+O detector vincula cada APK ao índice assinado **antes** de ler qualquer coisa dele: o SHA-1 do membro gzip de controle é o `C` (`Q1`) do registro daquele nome e versão; o `.PKGINFO` do controle declara esse `pkgname` e esse `pkgver`; e o SHA-256 do membro de dados é o `datahash` desse `.PKGINFO`. Um APK que falha em qualquer elo não é lido.
+
+Decisão (fechada), com a lista `FixedVersion` do scanner e só versões `X.Y.Z`:
+
+- `INSTALAVEL`: em todos os caminhos, o mais novo tem versão igual ou acima de uma corrigida da mesma linha major. O alvo é o APK mais novo, e a ação segue a de um achado instalável (`RELEASE_NOVA` com severidade grave);
+- `NAO_INSTALAVEL`: nenhum caminho fica indeterminado, e em algum o mais novo ainda tem a versão instalada, ou uma versão da linha dela igual ou acima dela e abaixo de toda corrigida dessa linha. O scanner marcou a instalada e nomeia a primeira corrigida; as versões entre as duas contam como afetadas. Com dono fora do runtime, a ação é `REGISTRAR`; com dono no runtime, o fornecedor de um componente embutido não é lido aqui, e a ação fica `INDETERMINADO`;
+- `SEM_PROVA` em todo outro caso, com o motivo: componente não localizado no instalado, caminho ausente no mais novo, versão fora de `X.Y.Z`, versão numa linha que a lista não nomeia, mais de um APK dono, APK não capturado ou que não se vincula ao índice.
+
+Um componente nunca é casado só pelo nome, e uma correção nunca é presumida de uma versão que o scanner não lista.
+
 ### Saídas e código de saída
 
-`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s: o timeout de socket de cada GET é o menor entre o que resta do prazo e o limite de 60 s por operação, e depois do prazo cada GET é recusado e registrado como `prazo_total`; o prazo não corta uma resposta que chega a conta-gotas dentro do timeout do socket) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`, `ghsa_pedidos`, `falhas_de_ghsa`, `ghsa_nao_localizados`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
+`<saida>/captura.json` (esquema 1; `--prazo-total`, padrão 900 s: o timeout de socket de cada GET é o menor entre o que resta do prazo e o limite de 60 s por operação, e depois do prazo cada GET é recusado e registrado como `prazo_total`; o prazo não corta uma resposta que chega a conta-gotas dentro do timeout do socket) lista cada GET (`label`, `kind`, `url`, `started_at`, `finished_at`, `outcome`, `status`, `bytes`, `sha256`, `file`), as assinaturas verificadas, o estado da chave servida e o resumo (`falhas_de_fornecedor`, `falhas_de_cve`, `cves_pedidos`, `ghsa_pedidos`, `falhas_de_ghsa`, `ghsa_nao_localizados`, `apks_pedidos`, `falhas_de_apk`). `<saida>/files/` guarda os corpos como vieram. `<saida>/manifesto.json` é o manifesto do detector (seção 2).
 
-Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE, o feed ou um arquivo de aviso GHSA: o detector mostra cada uma como indeterminada, e o GHSA fica como está); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
+Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não essencial falhou (um documento de fornecedor, um registro CVE, o feed, um arquivo de aviso GHSA ou um APK dono: o detector mostra cada uma como indeterminada, e o GHSA e o achado embutido ficam como estão); `3` entrada errada ou fonte essencial (secdb, índice, assinatura) não lida: sem manifesto, e `captura.json` fica com o erro e o que foi lido.
 
 ## 2. Manifesto do detector (`manifesto.json`, esquema 1)
 
@@ -84,15 +103,16 @@ Código de saída: `0` tudo lido; `11` manifesto gravado, mas alguma fonte não 
 | `registros_cve` | por id CVE: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante é obrigatório e tem de estar na janela de 24 horas |
 | `advisory_database` | `{arquivo, sha256, url, obtido_em, commit}` do feed Atom, ou `{falha, url, obtido_em}`; o feed capturado tem de nomear `commit`, senão o manifesto é recusado. O commit só fixa os arquivos quando `url` é exatamente a URL Atom contratada; com outra URL nenhum aviso é lido, e cada GHSA fica `INVALIDO` e preservado |
 | `registros_ghsa` | por id GHSA: `{arquivo, sha256, url, obtido_em, commit}` ou `{falha, url, obtido_em, tentativas?, localizadores?}` (`falha` `nao_localizado`, `advisory_database_head` ou o resultado do GET); um arquivo de outro commit ou de outra URL que não a do aviso é lido como `INVALIDO`. Ausente num manifesto anterior à junção: nada é unido |
+| `apks_dono` | por arquitetura, nome e versão: `{arquivo, sha256, url, obtido_em}` ou `{falha, url, obtido_em}`; o instante tem de estar na janela de 24 horas. Nome e versão fora do formato do canal recusam o manifesto. Um APK que não se vincula ao índice assinado fica como motivo, e o achado continua `SEM_PROVA`. Ausente num manifesto anterior: nenhum componente embutido é lido |
 | `monitor`, `historico_receitas` | opcionais, como acima |
 
 Um arquivo cujo SHA-256 diverge, uma captura fora da janela ou um campo ausente recusa o manifesto inteiro (`erro de entrada`, saída 3).
 
 ## 3. Saída da detecção (`deteccao.json`)
 
-`esquema` continua **1** e `ferramenta` continua `tools/wolfi_monitor/detecta_diaria`, para o consumidor atual (`resumo_diario.py`) seguir aceitando. A D21-R1 só **acrescentou campos** (`formato_dados` 2), e a junção dos GHSA também (`formato_dados` **3**: `fontes.registros_ghsa`, `unidos_por_alias` e `alias_cve`). Os campos antigos mantêm o significado, com uma exceção: `severidade` de um achado é a do feed (Trivy), **informativa**, e a política lê `severidade_politica`.
+`esquema` continua **1** e `ferramenta` continua `tools/wolfi_monitor/detecta_diaria`, para o consumidor atual (`resumo_diario.py`) seguir aceitando. A D21-R1 só **acrescentou campos** (`formato_dados` 2), a junção dos GHSA também (`formato_dados` 3: `fontes.registros_ghsa`, `unidos_por_alias` e `alias_cve`), e a leitura dos componentes embutidos também (`formato_dados` **4**: `fontes.apks_dono` e `embutido`; `wolfi` de um achado de linguagem pode passar de `SEM_PROVA` a `INSTALAVEL` ou `NAO_INSTALAVEL`). Os campos antigos mantêm o significado, com uma exceção: `severidade` de um achado é a do feed (Trivy), **informativa**, e a política lê `severidade_politica`.
 
-Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que foi lido: `secdb`, `chave`, `apkindex` por arquitetura com `assinatura`, `registros_cve` com `declarados` e `falhas_de_captura`, `registros_ghsa` com `declarados`, `falhas_de_captura`, `commit` e `resolvidos`, `fornecedores`, `monitor`), `unidades`, `resumo` (unidade para ação).
+Topo: `esquema`, `formato_dados`, `ferramenta`, `agora`, `nota`, `fontes` (o que foi lido: `secdb`, `chave`, `apkindex` por arquitetura com `assinatura`, `registros_cve` com `declarados` e `falhas_de_captura`, `registros_ghsa` com `declarados`, `falhas_de_captura`, `commit` e `resolvidos`, `apks_dono` por arquitetura com o `estado` de cada APK, `fornecedores`, `monitor`), `unidades`, `resumo` (unidade para ação).
 
 ### Unidade
 
@@ -116,7 +136,8 @@ Novos:
 | `via`, `origem_oficial`, `ambigua`, `versoes_do_secdb` | só nos achados que um subpacote recebeu do secdb da origem (`via` `subpacote-origem-secdb`); `ambigua` é a correção em mais de uma linha, com uma já instalada: nunca recebe ação |
 | `fornecedor.instante` | `{estado, publicada, fonte, base}`: `PROVADO` (a data de publicação da release do fornecedor que traz a correção, com `fonte` `{documento, url, sha256, obtido_em}`) ou `SEM_PROVA` (a fonte não data a release) |
 | `alias_cve` | só nos achados GHSA que **ficaram** (formato 3): `{estado, cve, cves, motivo, fonte}`. `estado` `SEM_CVE` (o registro não nomeia CVE), `CONFLITANTE` (nomeia duas ou mais), `RETIRADO`, `INVALIDO` (outro id, outro commit, outra URL), `NAO_LOCALIZADO`, `FALHA_DE_CAPTURA`, `NAO_CAPTURADO`, `SEM_GEMEO` (a CVE nomeada não é achado da mesma chave) ou `GEMEOS_REPETIDOS` (é mais de um). **Informativo**: o achado mantém severidade, classe e ação de antes |
-| `correcao_wolfi` | só quando a correção é instalável: `{pacote, versao, construido_em, fonte}`, o carimbo `t` do registro do pacote corrigido no APKINDEX; `NAO_ENCONTRADA` se nenhum o oferece; `None` sem os índices |
+| `correcao_wolfi` | só quando a correção é instalável: `{pacote, versao, construido_em, fonte}`, o carimbo `t` do registro do pacote corrigido no APKINDEX; `NAO_ENCONTRADA` se nenhum o oferece; `None` sem os índices. Num componente embutido, é o APK mais novo, o único lido: um APK intermediário pode já ter trazido a correção, então `construido_em` é um limite superior |
+| `embutido` | só nos achados npm de linguagem com dono pelo SBOM e sem versão pelo secdb ou pela identidade (formato 4, seção 1.2): `{componente, dono, instalado, mais_novo, estado, motivo, caminhos?, alvo?}`. `estado` `INSTALAVEL`, `NAO_INSTALAVEL` ou `SEM_PROVA`; `caminhos` é `[[caminho, versão no mais novo]]`; `alvo` é `[nome, versão]` do APK mais novo, só quando `INSTALAVEL` |
 
 Todo achado do relatório é avaliado (a severidade do feed não escolhe: um achado que o feed dá como LOW e o registro dá como CRITICAL, sem correção, registra a pendência). Ação por achado: com severidade `GRAVE`, a regra de sempre (`RELEASE_NOVA`, `ROTA_ALTERNATIVA`, `REGISTRAR`, `INDETERMINADO`); `LEVE`, `ROTA_ALTERNATIVA` (com a janela), `REGISTRAR` (sem correção em nenhuma origem: "continuar monitorando e registrar a pendência", D21-R1) ou `INDETERMINADO`, nunca pedido de release (o ciclo normal a leva); `INDETERMINADA`: **nunca `NENHUMA`** e nunca `ROTA_ALTERNATIVA`; `RELEASE_NOVA` ou `REGISTRAR` só se o feed disser CRITICAL ou HIGH, e em todo outro caso `INDETERMINADO`. Um registro CVE ilegível ou uma captura que falhou nunca deixa a unidade "sem pendência".
 
@@ -140,5 +161,6 @@ Antigos: `tipo` (`CORRECAO_SO_NO_FORNECEDOR` ou `RECEITA_REMOVIDA`), `achado`, `
 - Um id que não é CVE (GHSA) não tem registro CVE: severidade `INDETERMINADA`. Do banco de avisos do GitHub só se lê o `aliases` de cada aviso, para unir o GHSA à CVE da mesma chave (seção 1.1); a severidade continua vindo só do registro CVE. Um GHSA sem CVE da mesma chave não é localizado, e um aviso publicado fora do mês da CVE e do seguinte fica `NAO_LOCALIZADO`: nos dois casos ele fica como está.
 - Uma CNA sem métrica CVSS (por exemplo a do Go) deixa a severidade ao container do CISA-ADP, rotulado `ADP`; sem ele, `INDETERMINADA`.
 - Só gerenciador APK; nada afirma cobertura de outro.
+- A leitura de componentes embutidos cobre só npm (`package.json`). Um componente de outro ecossistema dentro de um APK (Go, PyPI, Maven) continua `SEM_PROVA` quando o secdb e a identidade não dão versão.
 - Os SBOMs e o Trivy das releases stable vêm do build da release; ler os attestations das imagens em ECR exige a role e é uma etapa à parte. O relatório do monitor do #30 e o histórico de remoção de receitas também são entradas, não capturas.
 - A cadência diária é do despachante governado (corte 3c-3); esta ferramenta não tem agendamento.

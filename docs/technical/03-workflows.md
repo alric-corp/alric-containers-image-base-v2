@@ -1026,6 +1026,43 @@ O custo estimado continua em modo de relato.
 
 **Diagnóstico.** O resumo do run lista cada unidade com a decisão e o código; `cycle-schedule-decision.json` traz os dados.
 
+**O elo do self-healing (#215; reserva 7415305859, aprovação 7421230200).** O job `self-healing` roda depois do job
+`dispatch` e dá, em cada slot, no máximo **um** passo da cadeia diária, com a intenção gravada antes do pedido
+(`pipeline/scripts/self_healing_schedule.py`).
+
+- **Ativação.** Só roda com `SELF_HEALING_SCHEDULE_ENABLED=true` no `schedule`, ou com `self_healing_step=true` no despacho
+  manual, que é a prova manual do passo. A variável nasce desligada. Quem a liga é o executor de operações, com GET antes e
+  depois, depois da integração, da D45 e de uma prova manual.
+- **Os dois passos do dia (UTC).**
+  - **Detecção:** uma por dia, a partir do slot das 08:17Z. Despacha `self-healing-detection-dev.yml@develop` com
+    `stable_reads=auto` (a leitura independente mais nova de cada unidade, autenticada pela própria detecção) e o token da
+    intenção no título.
+  - **Resumo:** num slot seguinte, com a **tentativa 1** da detecção do dia (a autenticada) terminada, pelo estado terminal
+    dela, e nunca pelo de uma tentativa corrente posterior. Despacha `resumo-diario.yml@develop` com o `detection_run`, que é o
+    filho que a intenção nomeou e a tentativa 1 autenticou; com `detection_attempt=1`; com o `detection_digest` do artifact
+    `self-healing-detection-r<run>-a1`, vazio se a tentativa não deixou artifact; e com `first_run=false`. O resumo consome essa
+    tentativa e esse artifact (revisão 7423688078). O fim da cadeia é o comentário do resumo na #214.
+  - **Fonte que mudou:** se a tentativa ou o artifact admitidos mudam entre o preparo e o POST, o passo é HOLD
+    (`SELF_HEALING_INTENT_DIVERGED`), com recibo `NAO_ENVIADO` e sem pedido.
+- **Um passo por dia.**
+  - Uma intenção do mesmo dia e passo toma o passo quando tem recibo `ENVIADO`, ou quando pode ter chegado ao serviço
+    (`INCERTO`, ou sem recibo); nesse caso o filho é procurado pelo título.
+  - Só um recibo `NAO_ENVIADO` libera o passo.
+  - Um pedido anterior que não se resolve em exatamente um filho é HOLD (`SELF_HEALING_PRIOR_UNKNOWN`). Nunca há segundo pedido.
+- **Exclusão mútua, só pela API de Actions, sem `issues: read`.** Antes da intenção, e de novo imediatamente antes do POST, o
+  passo fica `DEFERRED` (verde; o próximo slot decide) em três casos:
+  - algum run do repositório está `in_progress`, `queued`, `waiting`, `requested` ou `pending`, fora da CI, do gate de identidade
+    e do próprio agendador. Um ciclo que este run despachou conta;
+  - a `develop` saiu do SHA do run;
+  - uma dessas leituras falhou.
+- **Artifacts (90 dias).**
+  - `self-healing-intent-<dia>-<passo>-r<run>-a<tentativa>/intent.json`: o pedido inteiro.
+  - `self-healing-dispatch-<dia>-<passo>-r<run>-a<tentativa>/receipt.json`: `ENVIADO` com o filho, `NAO_ENVIADO` com o motivo
+    (também num HOLD antes do POST), ou `INCERTO`. O pedido só sai depois do upload da intenção.
+- **Permissões.** `contents: read` e `actions: write`, com o token só nos passos de preparo e de envio, e o script isolado (`-I`).
+- **Monitor do #30.** A detecção ainda não tem relatório do monitor hospedado. A disponibilidade diz isso explicitamente
+  (`monitor` `INDISPONIVEL`, `codigo_monitor` `MONITOR_SEM_PRODUTOR`).
+
 ## 3.14 `resumo-diario.yml`: o resumo diário do self-healing na #214 (#220; D49)
 
 **Propósito.** Publica um comentário por dia na #214 com a tabela das unidades, a contagem dos 30 dias de cada achado sem
@@ -1033,14 +1070,20 @@ correção em lugar nenhum e os avisos ao Owner (falha, leitura que falhou, acha
 dias, o texto diz que não há aviso. A regra, o estado durável e as entradas estão em
 `docs/engineering/resumo-diario-self-healing.md`; aqui só o workflow.
 
-**Gatilho.** Só `workflow_dispatch` (D49, P3 a), na `develop`; o agendamento é do #179 e o cron não está ligado (o documento diz o
-que mudar para ligá-lo). O primeiro passo recusa qualquer outro evento.
+**Gatilho.** Só `workflow_dispatch` (D49, P3 a), na `develop`. O agendamento é do #179: o job `self-healing` do
+`cycle-schedule.yml` (seção 3.13) o despacha uma vez por dia, depois da detecção. Este workflow não tem `schedule`. O primeiro
+passo recusa qualquer outro evento.
 
 | Input | Obrigatório | Regra |
 | --- | --- | --- |
 | `sha` | sim | 40 hex minúsculos, igual ao `GITHUB_SHA` do run |
 | `first_run` | não (`false`) | `true` só para o primeiro resumo, quando não existe marcador de resumo anterior na #214; qualquer outro run recusa começar sem estado válido |
 | `detection_run` | não (vazio) | o id de um run do workflow produtor da detecção, no lugar do mais novo com sucesso |
+| `intent` | não (vazio) | o token da intenção do elo do #215; só entra no título do run, e nada o lê |
+| `detection_attempt` | não (vazio) | só com `detection_run`: a tentativa a consumir no lugar da corrente, a que o elo autenticou (a 1). Uma tentativa corrente posterior, manual, não muda o que é lido |
+| `detection_digest` | não (vazio) | só com `detection_attempt`: o digest do artifact dessa tentativa que o elo admitiu. Um artifact ausente ou outro recusa o build (saída 2, nada publicado) |
+
+Com os três inputs do elo vazios, o workflow é o de antes, byte a byte, e o caminho manual lê a tentativa corrente como antes.
 
 **Permissões e identidade.** Topo `contents: read`. Job: `actions: read`, `contents: read` e `issues: write`. Sem `id-token`,
 sem role, sem AWS, sem segredo e sem variável do repositório. O token vai só aos passos `build` (só GET) e `publish` (relê os
