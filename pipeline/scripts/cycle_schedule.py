@@ -162,6 +162,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+from http.client import HTTPException
 from importlib import util
 import json
 import os
@@ -170,6 +171,7 @@ import re
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 
 
 def _sibling(name):
@@ -294,6 +296,7 @@ NO_REEVALUATION_YET = json.dumps({'policy': 'reevaluation', 'schema_version': 1,
 EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
+RECEIPT_PROVEN_REFUSALS = ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
 # ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
 # ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
@@ -1456,7 +1459,7 @@ class Evaluation:
             out.append(dict(read, units=match[1].split(), resume=match[3], created=created))
         return sorted(out, key=lambda row: row['id'], reverse=True)
 
-    def record_of(self, row):
+    def record_of(self, row, *, fetcher=None):
         """The cycle record of a concluded run, classified: ('REFUSAL'|'COMPLETE'|'HOLD', facts); Stop when unread."""
         # The D17 incident and its consumed key come from a1. The separate closure proof
         # gets the unmodified listing and authenticates the intervening attempts.
@@ -1466,7 +1469,7 @@ class Evaluation:
             outcome = self._records[row['id']]
         else:
             try:
-                outcome = self._classify(row)
+                outcome = self._classify(row, fetcher=fetcher)
             except Stop as stop:
                 outcome = stop
             self._records[row['id']] = outcome
@@ -1474,7 +1477,7 @@ class Evaluation:
             raise outcome
         return outcome
 
-    def _governed_preflight_refusal(self, document, row, read):
+    def _governed_preflight_refusal(self, document, row, read, *, fetcher=None):
         hold = read['hold'] or {}
         title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
         cycle = read['cycle']
@@ -1503,13 +1506,14 @@ class Evaluation:
                     or document.get('destination_waits', []) != []
                     or 'measurement' not in finops or 'alert' not in finops or finops['alert'] is not None):
                 return False
-        if cause in ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE'):
-            return runner.confirm_late_schedule_receipt(self.reader, self.fetcher, token=title[4], sha=cycle['source_sha'],
-                                                        unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
+        if cause in RECEIPT_PROVEN_REFUSALS:
+            return runner.confirm_late_schedule_receipt(
+                self.reader, self.fetcher if fetcher is None else fetcher, token=title[4], sha=cycle['source_sha'],
+                unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
         return cause in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
                          'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
 
-    def _classify(self, row):
+    def _classify(self, row, *, fetcher=None):
         run, attempt = row['id'], row['run_attempt']
 
         def unread(code, reason):
@@ -1529,11 +1533,11 @@ class Evaluation:
                        reason=f'the artifact {name} is not listed and the run is {self._age_days(row["created"])} days old')
         if len(listed) != 1 or listed[0].get('expired'):
             raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
-        if run == runner.D17_HOLD_RUN and isinstance(self.reader, CountingReader):
+        if fetcher is None and run == runner.D17_HOLD_RUN and isinstance(self.reader, CountingReader):
             self.reader.charge(2)
         try:
-            document = runner.read_record(self.fetcher.artifact_zip(self.repository, listed[0]['id']),
-                                          listed[0].get('digest'))
+            source = self.fetcher if fetcher is None else fetcher
+            document = runner.read_record(source.artifact_zip(self.repository, listed[0]['id']), listed[0].get('digest'))
         except runner.Hold as hold:
             raise unread('CYCLE_RECORD_NOT_READ', hold.code) from hold
         hold = document.get('hold')
@@ -1547,8 +1551,11 @@ class Evaluation:
         if cycle['run_id'] != str(run) or cycle['attempt'] != str(attempt) or sorted(cycle['units']) != sorted(row['units']):
             raise unread('CYCLE_RECORD_INVALID', 'the record is not of the run, attempt and units of its listing')
         read.update(run_id=run, window=cycle['window'])
-        if self._governed_preflight_refusal(document, row, read):
-            return ('REFUSAL', {'run_id': run, 'code': read['hold']['code']})
+        if self._governed_preflight_refusal(document, row, read, fetcher=fetcher):
+            refusal = {'run_id': run, 'code': hold['code']}
+            if hold.get('cause') in RECEIPT_PROVEN_REFUSALS:
+                refusal['confirmed_decision'] = hold['decision']
+            return ('REFUSAL', refusal)
         if read['outcome'] == 'COMPLETE':
             expected = [(stage, units) for stage, units in runner.planned(cycle['units'])]
             seen = [(entry['stage'], entry['units']) for entry in read['entries']]
@@ -2107,6 +2114,43 @@ class Evaluation:
     def _names(self):
         return list(self.requested if self.requested else [name for name, _ in self.catalog])
 
+    def _consumed_cycle(self, unit):
+        """Prove the existing child before withholding a slot from its natural key."""
+        key = unit['dedup_key']
+        matches = []
+        for row in self.cycle_rows():
+            if row['created'] < self.window_start:
+                continue
+            title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
+            if title[4] and title[4].endswith('.' + key):
+                matches.append((row, title[4]))
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', unit=unit['unit'], reason='ambiguous children for the cycle key')
+        row, token = matches[0]
+        run = row['id']
+        if (row['status'], row['run_attempt'], row['resume'], row['units']) != ('completed', 1, None, [unit['unit']]) \
+                or row['conclusion'] not in ('success', 'failure') or row['created'] > self.now:
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child is not a terminal first attempt')
+
+        def artifact_zip(repository, artifact):
+            if isinstance(self.reader, CountingReader):
+                self.reader.charge(2)
+            return self.fetcher.artifact_zip(repository, artifact)
+
+        fetcher = SimpleNamespace(artifact_zip=artifact_zip)
+        kind, facts = self.record_of(row, fetcher=fetcher)
+        if kind not in ('COMPLETE', 'REFUSAL') or (kind == 'REFUSAL' and facts['code'] != 'GOVERNED_ADMISSION_REFUSED'):
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child has no admitted terminal disposition')
+        if facts.get('confirmed_decision') != token:
+            try:
+                runner.historical_schedule_intent(self.reader, fetcher, token, row['head_sha'], row['units'], run, 1,
+                                                  conclusion=row['conclusion'])
+            except (runner.Hold, runner.Refused, OSError, ValueError, HTTPException, KeyError, TypeError) as error:
+                raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child and parent receipt did not authenticate') from error
+        return {'run': run, 'attempt': 1, 'key': key, 'window': unit['window']}
+
     def _evaluate(self, record, holds):
         if self.input_error:
             raise Stop('INPUT_INVALID', reason=self.input_error)
@@ -2175,7 +2219,17 @@ class Evaluation:
                             data={'limit': self.params['max_active_units'], 'would_be_eligible_for': list(unit['reasons']),
                                   'waiting_since': unit.get('waiting_since')})
             else:
-                selected += 1
+                try:
+                    consumption = self._consumed_cycle(unit)
+                except (Stop, BudgetExceeded) as error:
+                    if isinstance(error, BudgetExceeded) or getattr(self.reader, 'exceeded', False):
+                        raise Stop('BUDGET_REQUESTS') from error
+                    raise
+                if consumption is None:
+                    selected += 1
+                else:
+                    unit.update(decision='DEFERRED', code='KEY_CONSUMED_TODAY', reasons=[], dedup_key=None,
+                                data={'consumed': consumption, 'would_be_eligible_for': list(unit['reasons'])})
         if getattr(self.reader, 'exceeded', False):
             holds.append({'unit': None, 'code': 'BUDGET_REQUESTS'})
             for unit in units:
@@ -2190,7 +2244,7 @@ class Evaluation:
 
         * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
           (``eligible_not_actionable``): the mutable path of 3c-3 acts only when the verdict's decision is ELIGIBLE;
-        * ``deferred``: the units that wait for a run in flight (nothing is started for them now, the run is green);
+        * ``deferred``: the units with a known reason to wait, including a consumed cycle key;
         * ``structural``: the HOLDs whose code is in ``STRUCTURAL_CODES`` (known, closed, informative only);
         * ``indeterminate``: every other HOLD, of a unit or of the evaluation (an unread answer, an ambiguous history, a
           moved ``develop``, a CI that is not green, a budget that ran out, ...).
@@ -2415,9 +2469,13 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         return 3
     waiting = [item for item in verdict['deferred'] if item['code'] == 'BUDGET_ACTIVE_UNITS']
     support = [item['unit'] for item in verdict['deferred'] if item['code'] == 'SUPPORT_DECISION_PENDING']
-    running = [item for item in verdict['deferred'] if item['code'] not in ('BUDGET_ACTIVE_UNITS', 'SUPPORT_DECISION_PENDING')]
+    consumed = [item['unit'] for item in verdict['deferred'] if item['code'] == 'KEY_CONSUMED_TODAY']
+    running = [item for item in verdict['deferred'] if item['code'] not in (
+        'BUDGET_ACTIVE_UNITS', 'SUPPORT_DECISION_PENDING', 'KEY_CONSUMED_TODAY')]
     if support:
         print('::notice::automatic action awaits the Owner support decision: ' + ', '.join(sorted(support)), flush=True)
+    if consumed:
+        print('::notice::deferred, the cycle key was already consumed today: ' + ', '.join(sorted(consumed)), flush=True)
     if running:
         print('::notice::deferred, a run is in flight: ' + ', '.join(
             sorted(f"{item['unit']} {item['code']}" for item in running)), flush=True)
