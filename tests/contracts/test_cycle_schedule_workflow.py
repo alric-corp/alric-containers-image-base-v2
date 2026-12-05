@@ -36,9 +36,24 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/cycle-schedule.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
 CRON = '17 */2 * * *'
-CRONS = (CRON,)
+SECOND = '32 */2 * * *'          # the second opportunity of each logical slot (Owner decision #179/7429412689)
+CRONS = (CRON, SECOND)
 NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
-         'Install the pinned core package', 'Evaluate the schedule', 'Upload the decision record')
+         'Install the pinned core package', 'Admit the run to its slot', 'Record the slot admission',
+         'Record the duplicate of the slot', 'Evaluate the schedule', 'Upload the decision record')
+# The admission of a scheduled run to its slot comes before anything of the catalog is read: only the admitted run evaluates,
+# a duplicate leaves its receipt and no decision, and the token is in the two steps that read the service.
+STEP_IFS = [None] * 5 + ["github.event_name == 'schedule'", "steps.admission.outputs.state == 'ADMITTED'",
+                         "steps.admission.outputs.state == 'DUPLICATE'",
+                         "github.event_name == 'workflow_dispatch' || steps.admission_record.outcome == 'success'",
+                         "always() && steps.admission.outputs.state != 'DUPLICATE'"]
+TOKEN_STEPS = ['Admit the run to its slot', 'Evaluate the schedule']
+ADMISSION_NAME = 'cycle-schedule-admission-${{ steps.admission.outputs.slot_key }}'
+DUPLICATE_NAME = 'cycle-schedule-duplicate-${{ steps.admission.outputs.slot_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}'
+EVALUATE_ENV = {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}',
+                'ADMISSION_ID': '${{ steps.admission_record.outputs.artifact-id }}',
+                'ADMISSION_SHA256': '${{ steps.admission_record.outputs.artifact-digest }}',
+                'ADMISSION_READS': '${{ steps.admission.outputs.reads }}'}
 ENV = {'DISPATCH_SHA': "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}",
        'DISPATCH_MODE': "${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }}",
        'DISPATCH_UNITS': "${{ github.event_name == 'schedule' && '' || inputs.units }}",
@@ -66,7 +81,7 @@ def problems(text):
     if sorted(doc.get('on', {})) != ['schedule', 'workflow_dispatch']:
         out.append('the triggers are the manual dispatch and the schedule only')
     if doc.get('on', {}).get('schedule') != [{'cron': cron} for cron in CRONS]:
-        out.append('the schedule is the twelve daily slots at even hours')
+        out.append('the schedule is the twelve daily slots at even hours and their second opportunity')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
     if set(inputs) != {'sha', 'mode', 'units', 'expected_interval_minutes', 'execute_selected', 'self_healing_step'} \
             or any(inputs[name].get('type') != 'string' for name in inputs if name not in ('execute_selected', 'self_healing_step')) \
@@ -109,20 +124,34 @@ def problems(text):
                 out.append('action outside the pinned list')
         if re.search(r'\$\{\{\s*inputs\.', step.get('run', '')):
             out.append('dispatch input interpolated into a shell')
-    if [step.get('if') for step in steps] != [None] * 6 + ['always()']:
-        out.append('every step runs after success, and only the upload runs always')
+    if [step.get('if') for step in steps] != STEP_IFS:
+        out.append('the admission comes first on the schedule, only an admitted run or a dispatch evaluates, and only the '
+                   'upload of a decision runs always (a duplicate has none)')
+    admit = next((step for step in steps if step.get('name') == NAMES[5]), {})
+    if admit.get('id') != 'admission' or admit.get('env') != {'GITHUB_TOKEN': '${{ github.token }}',
+                                                              'SCHEDULE_CRON': '${{ github.event.schedule }}'} \
+            or not re.search(r'"\$RUNNER_TEMP/cycle-schedule-venv/bin/python" -I -B "\$GITHUB_WORKSPACE/pipeline/scripts/'
+                             r'cycle_schedule\.py" admit', admit.get('run', '')):
+        out.append('the admission runs the isolated evaluator with the token and the cron, nothing else')
+    receipts = [step for step in steps if step.get('name') in NAMES[6:8]]
+    if [(step.get('id'), step.get('with', {}).get('name'), step.get('with', {}).get('if-no-files-found'),
+         step.get('with', {}).get('retention-days')) for step in receipts] != [
+            ('admission_record', ADMISSION_NAME, 'error', 90), (None, DUPLICATE_NAME, 'error', 90)]:
+        out.append('the admission is named by its slot alone and the duplicate by its slot, run and attempt')
     checkout = next((step for step in steps if step.get('name') == NAMES[1]), {})
     if checkout.get('with', {}).get('ref') != "${{ github.event_name == 'schedule' && github.sha || inputs.sha }}":
         out.append('the checkout is of the sha the run executes: its own on the schedule, the input on the dispatch')
     evaluate = next((step for step in steps if step.get('name') == 'Evaluate the schedule'), {})
-    if evaluate.get('env') != {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'}:
-        out.append('the evaluate step has the token and the cron that fired the run, nothing else')
+    if evaluate.get('env') != EVALUATE_ENV:
+        out.append('the evaluate step has the token, the cron that fired the run and the admission it verifies, nothing else')
     if job.get('env') != ENV:
         out.append('a scheduled run takes no input: its sha, the fixed mode, no units and 120 minutes')
+    if job.get('outputs', {}).get('admission') != '${{ steps.admission.outputs.state }}':
+        out.append('the evaluation tells the dispatch whether the run was admitted to its slot')
     guard = next((step.get('run', '') for step in steps if step.get('name') == NAMES[0]), '')
     for line in ('[ "$DISPATCH_MODE" = evaluate ]', '[[ "$DISPATCH_INTERVAL" =~ ^[1-9][0-9]{0,4}$ ]]',
                  'case "$GITHUB_EVENT_NAME" in', 'workflow_dispatch) ;;',
-                 "[ \"$SCHEDULE_CRON\" = '17 */2 * * *' ]",
+                 "[ \"$SCHEDULE_CRON\" = '17 */2 * * *' ]", "[ \"$SCHEDULE_CRON\" = '32 */2 * * *' ]",
                  "[ \"$DISPATCH_UNITS\" = '' ]", '[ "$DISPATCH_INTERVAL" = 120 ]',
                  '*) fail "manual dispatch or the declared schedule required" ;;', '[ "$GITHUB_REF" = refs/heads/develop ]',
                  '[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]', '[[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]',
@@ -131,12 +160,12 @@ def problems(text):
             out.append(f'the guard does not check {line}')
     for name in ('GITHUB_TOKEN', 'GH_TOKEN', 'github.token'):
         holders = [step.get('name') for step in steps if name in json.dumps(step)]
-        if holders not in ([], ['Evaluate the schedule']) or name in json.dumps(job.get('env', {})) or name in json.dumps(doc.get('env', {})):
-            out.append('the token is handed to the evaluate step only')
+        if holders not in ([], TOKEN_STEPS) or name in json.dumps(job.get('env', {})) or name in json.dumps(doc.get('env', {})):
+            out.append('the token is handed to the admission and evaluate steps only')
     if not any(re.search(r'"\$python" -I -B ', step.get('run', '')) for step in steps if step.get('name') == 'Evaluate the schedule'):
         out.append('the evaluator runs isolated (-I)')
-    if tuple(actions) != ALLOWED_ACTIONS:
-        out.append('checkout, Python and artifact actions only, in that order')
+    if tuple(actions) != ALLOWED_ACTIONS + ('actions/upload-artifact',) * 2:
+        out.append('checkout, Python and artifact actions only, in that order (the admission, the duplicate and the decision)')
     for token in FORBIDDEN_TEXT:
         if token in re.sub(r'(?m)^\s*#.*$', '', text.partition('\n  dispatch:\n')[0]):
             out.append(f'text {token!r} is not allowed')
@@ -197,7 +226,8 @@ def self_healing_problems(job):
 
 
 DISPATCH_IF = ("github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && "
-               "vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && "
+               "vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && needs.evaluate.outputs.admission == 'ADMITTED') || "
+               "(github.event_name == 'workflow_dispatch' && "
                "inputs.execute_selected == true))")
 
 
@@ -300,6 +330,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual(job['outputs'], {
             'decision_artifact_id': '${{ steps.decision_record.outputs.artifact-id }}',
             'decision_artifact_sha256': '${{ steps.decision_record.outputs.artifact-digest }}',
+            'admission': '${{ steps.admission.outputs.state }}',
         })
 
     def test_the_workflow_is_the_closed_contract(self):
@@ -333,7 +364,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
                'SELF_HEALING_SCHEDULE_ENABLED': 'true', 'GITHUB_EVENT_NAME': 'schedule', 'SELF_HEALING_STEP': '',
                'SCHEDULE_CRON': CRON}
         tests = [({}, True), ({'SELF_HEALING_SCHEDULE_ENABLED': 'TRUE'}, False), ({'SELF_HEALING_SCHEDULE_ENABLED': ''}, False),
-                 ({'SCHEDULE_CRON': '17 11 * * *'}, False), ({'GITHUB_REF': 'refs/heads/other'}, False),
+                 ({'SCHEDULE_CRON': SECOND}, True), ({'SCHEDULE_CRON': '17 11 * * *'}, False), ({'SCHEDULE_CRON': '32 */3 * * *'}, False),
+                 ({'SCHEDULE_CRON': ''}, False), ({'GITHUB_REF': 'refs/heads/other'}, False),
                  ({'GITHUB_WORKFLOW_REF': 'another'}, False), ({'GITHUB_EVENT_NAME': 'push'}, False),
                  ({'GITHUB_REPOSITORY': 'other/repository'}, False),
                  ({'GITHUB_EVENT_NAME': 'workflow_dispatch', 'SELF_HEALING_STEP': 'false'}, False),
@@ -366,7 +398,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual(rendered, script.intent_name('20261205', 'deteccao', 9, 1))
         self.assertEqual(rendered.replace('self-healing-intent-', 'self-healing-dispatch-', 1),
                          script.receipt_name('20261205', 'deteccao', 9, 1))
-        self.assertEqual(script.SCHEDULE_CRON, CRON)
+        self.assertEqual(script.SCHEDULE_CRONS, CRONS)
+        self.assertEqual(script.ADMISSION_PREFIX + '${{ steps.admission.outputs.slot_key }}', ADMISSION_NAME)
 
     def test_the_contract_refuses_a_self_healing_job_that_is_not_this_one(self):
         mutants = {
@@ -413,7 +446,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_the_evaluate_step_hands_the_token_and_nothing_else_and_names_no_variable(self):
         step = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Evaluate the schedule')
-        self.assertEqual(step['env'], {'GITHUB_TOKEN': '${{ github.token }}', 'SCHEDULE_CRON': '${{ github.event.schedule }}'})
+        self.assertEqual(step['env'], EVALUATE_ENV)
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_schedule\.py"? evaluate', code)), 1)
@@ -427,10 +460,16 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_the_evaluate_step_passes_no_limit_so_a_scheduled_run_takes_the_declared_defaults(self):
         run = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Evaluate the schedule')['run']
-        options = sorted(re.findall(r'(--[a-z-]+)', run))
+        options = sorted(re.findall(r'(--[a-z0-9-]+)', run))
         # --origins is the one declaration of the commit (D42, #239): the evaluator refuses a scheduled run that reads another
-        self.assertEqual(options, ['--cli', '--deadline-seconds', '--expected-interval-minutes', '--mode', '--origins', '--out-dir', '--root',
+        self.assertEqual(options, ['--admission-artifact-id', '--admission-artifact-sha256', '--admission-reads', '--cli',
+                                   '--deadline-seconds', '--expected-interval-minutes', '--mode', '--origins', '--out-dir', '--root',
                                    '--sha', '--units', '--workflows'])
+        # the admission is passed on the schedule only, from the step that uploaded it (a dispatch has no slot)
+        self.assertIn('if [ "$GITHUB_EVENT_NAME" = schedule ]; then', run)
+        for pair in ('--admission-artifact-id "$ADMISSION_ID"', '--admission-artifact-sha256 "$ADMISSION_SHA256"',
+                     '--admission-reads "$ADMISSION_READS"', '"${admission[@]}"'):
+            self.assertIn(pair, run)
         for limit in ('--max-units', '--max-requests', '--max-cycle-runs-per-day', '--window-hours', '--max-in-flight-minutes',
                       '--max-baseline-age-days', '--max-active-units'):
             self.assertNotIn(limit, run)
@@ -444,7 +483,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         for name, step in ((s['name'], s) for s in job['steps']):
             carries = 'GITHUB_TOKEN' in str(step.get('env', {})) or 'GH_TOKEN' in str(step.get('env', {})) \
                 or 'github.token' in str(step) or 'GITHUB_TOKEN' in step.get('run', '') or 'GH_TOKEN' in step.get('run', '')
-            self.assertEqual(carries, name == 'Evaluate the schedule', name)
+            self.assertEqual(carries, name in TOKEN_STEPS, name)
         self.assertEqual(set(job['env']), {'DISPATCH_SHA', 'DISPATCH_MODE', 'DISPATCH_UNITS', 'DISPATCH_INTERVAL'})
         install = next(s for s in job['steps'] if s['name'] == 'Install the pinned core package')
         self.assertNotIn('token', json.dumps(install).lower())
@@ -494,12 +533,15 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
 
     def test_the_decision_record_is_uploaded_always_with_the_declared_retention(self):
         step = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == 'Upload the decision record')
-        self.assertEqual(step['if'], 'always()')
+        self.assertEqual(step['if'], "always() && steps.admission.outputs.state != 'DUPLICATE'")
         self.assertEqual(step['with']['name'], 'cycle-schedule-decision-r${{ github.run_id }}-a${{ github.run_attempt }}')
         self.assertEqual(step['with']['retention-days'], 90)
         policy = json.loads((ROOT / '.github/artifact-retention.json').read_text(encoding='utf-8'))
-        self.assertIn({'workflow': 'cycle-schedule.yml', 'name_prefix': 'cycle-schedule-decision-r', 'retention_days': 90,
-                       'basis': 'RD-09'}, policy['artifacts'])
+        for prefix in ('cycle-schedule-decision-r', 'cycle-schedule-admission-', 'cycle-schedule-duplicate-'):
+            self.assertIn({'workflow': 'cycle-schedule.yml', 'name_prefix': prefix, 'retention_days': 90, 'basis': 'RD-09'},
+                          policy['artifacts'])
+        script = _script()
+        self.assertEqual((script.ADMISSION_PREFIX, script.DUPLICATE_PREFIX), ('cycle-schedule-admission-', 'cycle-schedule-duplicate-'))
 
     def test_the_guard_binds_the_run_to_develop_and_to_the_sha(self):
         doc = load(TEXT)
@@ -532,9 +574,13 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         script = _script()
         self.assertEqual(tuple(item['cron'] for item in load(TEXT)['on']['schedule']), script.SCHEDULE_CRONS)
         self.assertEqual(script.SCHEDULE_CRONS, CRONS)
+        self.assertEqual(script.SLOT_CRONS, (CRON,))
         self.assertEqual(script.SCHEDULE_INTERVAL_MINUTES, 120)
-        self.assertEqual(script.slots_between(0, 86400), 12)
+        self.assertEqual(script.slots_between(0, 86400), 12)          # twelve logical slots: the second opportunity is not a slot
         self.assertEqual(script.previous_slot(CRON, 11 * 3600), 10 * 3600 + 17 * 60)
+        self.assertEqual(script.previous_slot(SECOND, 11 * 3600), 10 * 3600 + 32 * 60)
+        for cron in CRONS:     # both opportunities answer the HH:17 slot of their even hour
+            self.assertEqual(script.slot_of({'event': 'schedule', 'cron': cron}, 11 * 3600), 10 * 3600 + 17 * 60)
 
     def test_the_guard_accepts_exactly_the_dispatch_and_the_declared_schedule_on_develop(self):
         guard = next(s for s in load(TEXT)['jobs']['evaluate']['steps'] if s['name'] == NAMES[0])['run']
@@ -551,7 +597,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         refs = ('refs/heads/develop', 'refs/heads/main', 'refs/tags/v1', 'refs/pull/1/merge', '')
         events = ('schedule', 'workflow_dispatch', 'push', 'pull_request', 'pull_request_target', 'workflow_run',
                   'repository_dispatch', 'workflow_call', 'issue_comment', '')
-        inputs = ((CRON, '120', ''), (CRON, '720', ''), (CRON, '120', 'go1-26'),
+        inputs = ((CRON, '120', ''), (SECOND, '120', ''), (SECOND, '720', ''), (CRON, '720', ''), (CRON, '120', 'go1-26'),
+                  ('32 */3 * * *', '120', ''),
                   ('', '120', ''), ('', '1440', 'go1-26'), ('17 11 * * *', '120', ''),
                   ('17 23 * * *', '720', ''), ('17 */3 * * *', '120', ''))
         accepted = 0
@@ -559,13 +606,13 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
             for ref in refs:
                 for cron, interval, units in inputs:
                     expected = ref == 'refs/heads/develop' and (
-                        (event == 'schedule' and cron == CRON and interval == '120' and units == '')
+                        (event == 'schedule' and cron in CRONS and interval == '120' and units == '')
                         or event == 'workflow_dispatch')
                     got = status(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, SCHEDULE_CRON=cron, DISPATCH_INTERVAL=interval,
                                  DISPATCH_UNITS=units)
                     self.assertEqual(got, 0 if expected else 2, (event, ref, cron, interval, units))
                     accepted += got == 0
-        self.assertEqual(accepted, 1 + len(inputs))
+        self.assertEqual(accepted, 2 + len(inputs))
         schedule = dict(GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=CRON, DISPATCH_INTERVAL='120')
         self.assertEqual(status(**schedule), 0)
         self.assertEqual(status(GITHUB_EVENT_NAME='workflow_dispatch'), 0)
@@ -610,7 +657,22 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
             'interval 1440 on the schedule': self.broken("&& '120' ||", "&& '1440' ||"),
             'units from the input on the schedule': self.broken("${{ github.event_name == 'schedule' && '' || inputs.units }}", '${{ inputs.units }}'),
             'checkout of the input only': self.broken("ref: ${{ github.event_name == 'schedule' && github.sha || inputs.sha }}", 'ref: ${{ inputs.sha }}'),
-            'any cron accepted': self.broken("""              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || fail "unexpected schedule expression"\n""", ''),
+            'any cron accepted': self.broken("""              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || [ "$SCHEDULE_CRON" = '32 */2 * * *' ] || fail "unexpected schedule expression"\n""", ''),
+            'second opportunity removed': self.broken(f"    - cron: '{SECOND}'\n", ''),
+            'second opportunity moved': self.broken(f"    - cron: '{SECOND}'\n", "    - cron: '47 */2 * * *'\n"),
+            'the evaluation without its admission': self.broken(
+                "        if: github.event_name == 'workflow_dispatch' || steps.admission_record.outcome == 'success'\n", ''),
+            'a duplicate evaluates': self.broken("|| steps.admission_record.outcome == 'success'", "|| steps.admission.outcome == 'success'"),
+            'admission only on a dispatch': self.broken("        id: admission\n        if: github.event_name == 'schedule'\n",
+                                                         "        id: admission\n        if: github.event_name == 'workflow_dispatch'\n"),
+            'admission not isolated': self.broken('/bin/python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_schedule.py" admit',
+                                                  '/bin/python" -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_schedule.py" admit'),
+            'admission named by the run': self.broken('name: cycle-schedule-admission-${{ steps.admission.outputs.slot_key }}\n',
+                                                      'name: cycle-schedule-admission-${{ steps.admission.outputs.slot_key }}-r${{ github.run_id }}\n'),
+            'a duplicate uploads a decision': self.broken("if: always() && steps.admission.outputs.state != 'DUPLICATE'", 'if: always()'),
+            'dispatch without admission': self.broken(" && needs.evaluate.outputs.admission == 'ADMITTED'", ''),
+            'admission not passed on': self.broken('          ADMISSION_READS: ${{ steps.admission.outputs.reads }}\n', ''),
+            'admission output removed': self.broken('      admission: ${{ steps.admission.outputs.state }}\n', ''),
             'units not guarded on the schedule': self.broken("""              [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"\n""", ''),
             'interval not guarded on the schedule': self.broken("""              [ "$DISPATCH_INTERVAL" = 120 ] || fail "a scheduled run keeps the 120 minute interval" ;;""", '              true ;;'),
             'any event accepted': self.broken('*) fail "manual dispatch or the declared schedule required" ;;', '*) ;;'),
@@ -649,12 +711,14 @@ class CycleScheduleWorkflowMutantTests(unittest.TestCase):
                 '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),
             'token at the job': self.broken('      DISPATCH_UNITS:', '      GH_TOKEN: ${{ github.token }}\n      DISPATCH_UNITS:'),
             'evaluator not isolated': self.broken('"$python" -I -B ', '"$python" -B '),
-            'gh in the evaluate step': self.broken('          mkdir "$RUNNER_TEMP/cycle-schedule-record"\n',
-                                                   '          mkdir "$RUNNER_TEMP/cycle-schedule-record"\n          gh workflow run cycle-dev.yml\n'),
+            'gh in the evaluate step': self.broken('          mkdir -p "$RUNNER_TEMP/cycle-schedule-record"\n',
+                                                   '          mkdir -p "$RUNNER_TEMP/cycle-schedule-record"\n          gh workflow run cycle-dev.yml\n'),
+            'token in the duplicate upload': self.broken('      - name: Record the duplicate of the slot\n',
+                                                         '      - name: Record the duplicate of the slot\n        env:\n          GH_TOKEN: ${{ github.token }}\n'),
             'a function in the title': self.broken('run-name: cycle schedule ${{ github.event_name }}',
                                                    "run-name: cycle schedule ${{ format('{0}', github.event_name) }}"),
             'step removed': self.broken('      - name: Confirm checked-out commit', '      - name: Another'),
-            'upload not always': self.broken('        if: always()\n', ''),
+            'upload not always': self.broken("        if: always() && steps.admission.outputs.state != 'DUPLICATE'\n", ''),
         }
         for label, text in cases.items():
             with self.subTest(label=label):

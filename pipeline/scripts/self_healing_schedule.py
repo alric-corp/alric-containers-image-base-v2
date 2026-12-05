@@ -2,7 +2,9 @@
 """The scheduled link of the daily self-healing (#215, reservation 7415305859; INICIO 7421206364, approval 7421230200).
 
 It runs in the job ``self-healing`` of ``.github/workflows/cycle-schedule.yml`` and takes, in each slot of the 2-hour
-cadence, at most **one** step of the daily chain, with its intent recorded before the request:
+cadence, at most **one** step of the daily chain, with its intent recorded before the request. A slot has two opportunities
+of the ``schedule`` (``17 */2`` and ``32 */2``, #179/7429412689); only the run that holds the admission of the slot takes a step
+(``NOTHING_DUE`` ``SLOT_NAO_ADMITIDO`` otherwise), so the other opportunity of a consumed slot never advances the chain again:
 
 * ``DETECCAO``: once per UTC day, from the slot of 08:17Z (``START``; a manual proof has no start):
   ``self-healing-detection-dev.yml`` with ``stable_reads=auto`` (the newest authenticated independent read of each unit)
@@ -62,7 +64,12 @@ adapter = runner.adapter
 REPOSITORY = adapter.REPOSITORY
 SCHEDULE_FILE = 'cycle-schedule.yml'
 SCHEDULE_PATH = f'.github/workflows/{SCHEDULE_FILE}'
-SCHEDULE_CRON = '17 */2 * * *'
+# The two opportunities of each logical slot (Owner decision #179/7429412689): the expressions of cycle_schedule.SCHEDULE_CRONS,
+# each with its offset after the slot (cycle_schedule.SECOND_OPPORTUNITY). A test keeps the two modules equal. Only the run that
+# holds the admission of the slot (the artifact ``cycle-schedule-admission-<slot>``, uploaded by its evaluate job) takes a step.
+SCHEDULE_CRONS = ('17 */2 * * *', '32 */2 * * *')
+SLOT_OFFSETS = {'17 */2 * * *': 0, '32 */2 * * *': 15 * 60}
+ADMISSION_PREFIX, ADMISSION_MEMBER = 'cycle-schedule-admission-', 'admission.json'
 DETECTION = 'self-healing-detection-dev.yml'
 SUMMARY = 'resumo-diario.yml'
 QUIET = frozenset({'.github/workflows/ci.yml', '.github/workflows/identity-gate.yml', SCHEDULE_PATH})
@@ -105,6 +112,19 @@ def _stamp(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def slot_of(cron, at):
+    """The logical slot (epoch) of a run of ``cron`` seen at ``at``: the latest even-hour instant of its minute not after
+    ``at``, less the offset of the second opportunity (``cycle_schedule.slot_of`` for these two expressions)."""
+    minute, offset = int(cron.split(' ', 1)[0]), SLOT_OFFSETS[cron]
+    day = int(at // 86400) * 86400
+    instants = [day + hour * 3600 + minute * 60 for hour in range(-2, 24, 2)]
+    return max(instant for instant in instants if instant <= at) - offset
+
+
+def admission_name(slot):
+    return ADMISSION_PREFIX + datetime.fromtimestamp(slot, timezone.utc).strftime('%Y%m%dT%H%MZ')
+
+
 def token(run, attempt, day, step):
     return f'r{run}-a{attempt}.{day}.{step}'
 
@@ -132,7 +152,7 @@ class Link:
             raise Hold('SELF_HEALING_NOT_AUTHORIZED', 'not the scheduler of develop of this repository')
         self.event = env.get('GITHUB_EVENT_NAME')
         if not ((self.event == 'schedule' and env.get('SELF_HEALING_SCHEDULE_ENABLED') == 'true'
-                 and env.get('SCHEDULE_CRON') == SCHEDULE_CRON)
+                 and env.get('SCHEDULE_CRON') in SCHEDULE_CRONS)
                 or (self.event == 'workflow_dispatch' and env.get('SELF_HEALING_STEP') == 'true')):
             raise Hold('SELF_HEALING_NOT_AUTHORIZED', 'this attempt was not enabled for the self-healing step')
         self.sha = env.get('GITHUB_SHA', '')
@@ -305,6 +325,26 @@ class Link:
         if head != self.sha:
             raise Deferred('DEVELOP_MOVEU', [head])
 
+    def admitted(self, now):
+        """Whether this scheduled attempt holds the admission of its logical slot (#179/7429412689): the one artifact named by
+        the slot is of this run and commit, and its document names this attempt. Another run's admission (this run is a
+        duplicate), an earlier attempt's (a re-run is a duplicate too), none (its admission was a HOLD, or the clock is past its
+        slot) is never a step; a listing not read defers, and two admissions of one slot hold."""
+        name = admission_name(slot_of(self.env['SCHEDULE_CRON'], now))
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/artifacts', {'name': name}, 'artifacts')
+        if state != 'OK':
+            raise Deferred('LEITURA_DA_ADMISSAO_FALHOU', [name])
+        if len(rows) > 1:
+            raise Hold('SELF_HEALING_SLOT_AMBIGUOUS', f'the slot has {len(rows)} admissions ({name})')
+        mine = [row for row in rows if row.get('name') == name and row.get('expired') is False
+                and (adapter._object(row.get('workflow_run')).get('id'), adapter._object(row.get('workflow_run')).get('head_sha'))
+                == (self.run, self.sha)]
+        if not mine:
+            return False
+        document = self.document(mine[0], ADMISSION_MEMBER)
+        return (document.get('record'), document.get('state'), document.get('name'), document.get('run_id'), document.get('attempt'),
+                document.get('sha')) == ('cycle-schedule-admission', 'ADMITTED', name, self.run, self.attempt, self.sha)
+
     # ---- the step --------------------------------------------------------------------------------------------------
     def due(self, now, *, completing=False):
         """``(step, inputs)`` of the step this slot takes; raises ``Deferred`` or returns ``(None, reason)``."""
@@ -332,6 +372,8 @@ class Link:
 
     def prepare(self, intent_out):
         now = int(self.clock())
+        if self.event == 'schedule' and not self.admitted(now):
+            return {'action': 'NOTHING_DUE', 'motivo': 'SLOT_NAO_ADMITIDO', 'intent_key': ''}
         day, step, extra = self.due(now)
         if step is None:
             return {'action': 'NOTHING_DUE', 'motivo': extra, 'intent_key': ''}

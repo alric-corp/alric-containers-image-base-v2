@@ -985,14 +985,15 @@ guarda os dois cabeçalhos `x-ratelimit-*` sem mudar nada do adaptador); livre d
 o registro traz `destination_waits`. Se a ocorrência seguinte mostrar um run vivo legítimo, ele aparece nessa evidência e o
 `HOLD` continua.
 
-**O gatilho agendado (corte 3c-2, D58).**
+**O gatilho agendado (corte 3c-2, D58; segunda oportunidade pela decisão do Owner #179/7429412689).**
 
 | | |
 | --- | --- |
-| Expressão | `17 */2 * * *`, declarada no workflow e em `SCHEDULE_CRONS` |
-| Horário em UTC | Minuto 17 das horas pares, de 00:17 a 22:17 |
-| Horário em São Paulo | Minuto 17 das horas ímpares, de 01:17 a 23:17 (UTC−3) |
-| Quantas por dia | 12 avaliações com intervalo nominal de 120 minutos |
+| Expressões | `17 */2 * * *` e `32 */2 * * *`, declaradas no workflow e em `SCHEDULE_CRONS` |
+| Slot lógico | Minuto 17 das horas pares (`SLOT_CRONS`). O `:32` é a segunda oportunidade do slot da mesma hora |
+| Horário em UTC | Slots de 00:17 a 22:17, segundas oportunidades de 00:32 a 22:32 |
+| Horário em São Paulo | Slots de 01:17 a 23:17, nas horas ímpares (UTC−3) |
+| Quantas por dia | 24 oportunidades de gatilho para 12 slots, com no máximo uma avaliação admitida por slot e intervalo nominal de 120 minutos |
 
 O GitHub agenda o workflow na branch padrão a partir do commit mais recente. O evento pode atrasar ou deixar de ser entregue
 sob carga, especialmente no início da hora. Em repositórios públicos, o GitHub desativa o cron após 60 dias sem atividade.
@@ -1001,14 +1002,47 @@ anterior mais próxima da expressão. Quando a entrega ultrapassa outra ocorrên
 gatilho agendado e o recebimento. A expressão sozinha é insuficiente para identificar a ocorrência original.
 [Documentação do evento schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
-**O guarda de origem por evento.** São aceitos o despacho manual e o evento `schedule` da expressão vigente na `develop`.
+**A admissão do slot (#179/7429412689).** Um run agendado é admitido ao seu slot lógico antes de qualquer leitura do catálogo.
+O slot é a ocorrência mais recente da própria expressão até o relógio; no `:32`, menos 15 minutos. O passo
+`Admit the run to its slot` (`cycle_schedule.py admit`) lê o próprio run (identidade e `created_at`), os artifacts do
+repositório com o nome exato do slot, `cycle-schedule-admission-<AAAAMMDDTHHMMZ>`, com a contagem conferida, e o run dono de cada
+admissão encontrada. São três resultados:
+
+- **`ADMITTED`:** o slot está livre. O recibo de admissão sobe com o nome do slot antes da avaliação. O passo da avaliação
+  relê esse nome e exige exatamente o próprio artifact, com id e digest iguais. Só então lê o catálogo. Se dois runs lerem o
+  slot como livre ao mesmo tempo, cada um vê as duas admissões e os dois param em `HOLD`.
+- **`DUPLICATE`:** o slot já foi admitido por outro run concluído ou por uma tentativa anterior do mesmo run. Fica só o recibo
+  `cycle-schedule-duplicate-<slot>-r<run>-a<tentativa>`, sem decisão, despacho ou passo de self-healing, e o run fica verde.
+- **`HOLD`:** `SCHEDULE_ADMISSION_NOT_READ` (uma leitura não provada, como uma contagem maior que as linhas) ou
+  `SCHEDULE_ADMISSION_AMBIGUOUS` (mais de uma admissão, um dono que não é run agendado deste workflow na `develop` ou ainda está
+  ativo, um run criado em outro slot que o do relógio). O registro da decisão é um `HOLD` sem catálogo, e o run fica vermelho.
+  Nada do slot fica gravado, então a outra oportunidade do mesmo slot ainda pode ser admitida.
+
+Na transição (#179/7431504955), um `:17` avaliado pelo workflow anterior deixa decisão e nenhuma admissão. Por isso, sem
+admissão listada, a admissão lê os runs `schedule` criados desde o slot. Uma decisão do perfil anterior (`declared_crons` só com
+`17 */2 * * *`) que nomeia o mesmo slot consome o slot, e o `:32` vira `DUPLICATE`. Um run do slot ainda ativo, ou uma decisão
+ilegível, é `HOLD`.
+
+A admissão consome o slot, qualquer que seja o resultado da avaliação: a segunda oportunidade não é retentativa. As leituras da
+admissão entram no limite de 400 requisições. O despacho só aceita a decisão admitida do slot (`admission` no registro), e o
+despacho manual continua sem slot e sem admissão.
+
+**Limite da inferência do slot.** O `created_at` de um run agendado é o momento da entrega do evento. Uma entrega atrasada mais
+de 2 h não se distingue da ocorrência seguinte da mesma expressão: o slot antigo se perde, e o seguinte recebe uma única
+avaliação. Um run criado num slot e executado em outro, por ter esperado na fila do grupo de concorrência, é
+`SCHEDULE_ADMISSION_AMBIGUOUS`.
+
+**O guarda de origem por evento.** São aceitos o despacho manual e o evento `schedule` das duas expressões vigentes na `develop`.
 O evento agendado usa o SHA do gatilho, o modo `evaluate`, todo o catálogo e `expected_interval_minutes=120`. O avaliador
 confere esses parâmetros, a declaração de origem e os limites de 12 unidades, 400 requisições, 12 ciclos na janela móvel e
 janela natural de 24 h UTC. Se a `develop` avançar antes da leitura, a avaliação registra `HOLD`.
 
 **O registro do gatilho.** `trigger` informa `event`, `cron`, `started_at`, `started_at_source`, `scheduled_slot`,
-`start_delay_seconds`, `late_start`, `late_start_limit_seconds` e `declared_crons`. O resumo valida os recibos anteriores
-pelas expressões originais de 11:17 e 23:17 UTC e conserva o slot e o atraso registrados. A observação de ausência usa o
+`start_delay_seconds`, `late_start`, `late_start_limit_seconds` e `declared_crons`. Na segunda oportunidade, `cron` é o
+`32 */2 * * *`, `scheduled_slot` é o slot lógico `HH:17` e o atraso conta a partir dele. O resumo valida os recibos anteriores
+pelas expressões originais: as de 11:17 e 23:17 UTC, e a `17 */2 * * *` sozinha, de antes da segunda oportunidade, que não tem
+admissão. Ele conserva o slot e o atraso registrados e lista à parte os runs duplicados (`duplicatas`), que não contam como
+leitura falha. A observação de ausência usa o
 último slot vigente após a tolerância de 30 minutos. O despacho manual tem campos de slot nulos. `missed_slots` conta os
 slots depois do fim da última avaliação concluída e antes do slot do run agendado. Na avaliação manual, a contagem vai até
 o instante da avaliação. O diagnóstico consulta 30 dias, explicitados em `history_since`, para manter a leitura abaixo do
@@ -1030,8 +1064,11 @@ O custo estimado continua em modo de relato.
 `dispatch` e dá, em cada slot, no máximo **um** passo da cadeia diária, com a intenção gravada antes do pedido
 (`pipeline/scripts/self_healing_schedule.py`).
 
-- **Ativação.** Só roda com `SELF_HEALING_SCHEDULE_ENABLED=true` no `schedule`, ou com `self_healing_step=true` no despacho
-  manual, que é a prova manual do passo. A variável nasce desligada. Quem a liga é o executor de operações, com GET antes e
+- **Ativação.** Só roda com `SELF_HEALING_SCHEDULE_ENABLED=true` no `schedule` de qualquer das duas expressões, ou com
+  `self_healing_step=true` no despacho manual, que é a prova manual do passo. No `schedule`, o passo só é dado pela tentativa que
+  detém a admissão do slot: o elo lê o artifact com o nome do slot e exige que seja deste run, deste commit e, pelo documento,
+  desta tentativa. Um run duplicado, uma tentativa repetida ou uma admissão em `HOLD` dá `NOTHING_DUE` `SLOT_NAO_ADMITIDO`, sem
+  ler a cadeia. Assim, a outra oportunidade de um slot consumido nunca avança de novo um passo do dia. A variável nasce desligada. Quem a liga é o executor de operações, com GET antes e
   depois, depois da integração, da D45 e de uma prova manual.
 - **Os dois passos do dia (UTC).**
   - **Detecção:** uma por dia, a partir do slot das 08:17Z. Despacha `self-healing-detection-dev.yml@develop` com
