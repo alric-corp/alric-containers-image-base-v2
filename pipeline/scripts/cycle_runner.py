@@ -258,6 +258,10 @@ SETTLE_SECONDS = 10
 # adapter reads the group again and sends only if it is free.
 DESTINATION_NOT_FREE = ('DESTINATION_UNKNOWN', 'DESTINATION_BUSY')
 DESTINATION_WAITS = 3
+# #179 (the slot of 05/12 02:17Z): the listing of a status said ``total_count`` 1 and gave 0 rows, twice in a row one second apart, and the
+# guard held a cycle that was free. A count that is larger than the rows of its only page is a lag of the listing, not a writer: the guard
+# reads the destination again, completely, after each of these waits (seconds, at most 50 in all), and holds when the gap persists.
+DESTINATION_GAP_WAITS = (5, 15, 30)
 DESTINATION_WAIT_SECONDS = SETTLE_SECONDS
 UNREAD_LIMIT = 10          # consecutive reads of a run that do not answer before the cycle holds
 DEADLINE_MINUTES = 340
@@ -434,6 +438,7 @@ class ListingNotes:
         self._status_rows = 0
         self.changed_total = False
         self.excess_rows = False
+        self.count_gap = False       # a page 1 that gave fewer rows than its total, the total being of one page (#179)
         self.page_problem = None
 
     def get(self, path, query):
@@ -486,6 +491,8 @@ class ListingNotes:
         # The adapter counts distinct IDs. A complete filter must also contain exactly
         # total raw rows across its pages. The same run may appear again under a different status.
         self._status_rows = (0 if page == 1 else self._status_rows) + len(rows)
+        if page == 1 and type(total) is int and len(rows) < total <= adapter.PAGE_SIZE:
+            self.count_gap = True
         if type(total) is int and self._status_rows > total:
             self.excess_rows = True
         if len(rows) > adapter.PAGE_SIZE:
@@ -518,14 +525,23 @@ class ListingNotes:
         return taken
 
 
-def read_active_destination(reader, repository, paths, *, clock=None, before_reread=None, except_child=None):
-    """Read the whole destination. Only a short/inconsistent listing may receive a second complete scan."""
+def read_active_destination(reader, repository, paths, *, clock=None, before_reread=None, except_child=None,
+                            gap_waits=(), sleep=None, before_wait=None):
+    """Read the whole destination. Only a short/inconsistent listing may receive a second complete scan.
+
+    ``gap_waits`` (seconds, empty by default: the readers that do not give it keep the single immediate reread) adds, after the second
+    scan, one more complete scan after each wait, but only while every reason to doubt is a count larger than the rows of its only page
+    (#179): no writer seen, no page problem, no changed total, no excess of rows and a rate limit that is not spent. A gap that is
+    still there after the last wait is the same UNKNOWN, with every reading in the evidence. ``before_wait`` runs before each wait (the
+    caller's revalidation) and may raise; ``sleep`` is injected, ``time.sleep`` by default."""
     paths = set(paths)
     readings = []
     short_listing = 'the listing was not read to its end'
     changed_total = 'the reported total changed between pages'
     excess_rows = 'one status returned more rows than its reported total'
-    for attempt in range(2):
+    waits = list(gap_waits)
+    attempt = 0
+    while True:
         notes = ListingNotes(reader, repository, clock, paths, except_child)
         state = adapter.destination_state(notes, repository, {'workflows': paths})
         # destination_state discards prior and partial pages when one listing fails.
@@ -552,11 +568,21 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
         elif state['reason'] != short_listing:
             state['reason'] = 'the active listing could not be read'
         readings.append({'state': state['state'], 'reason': state['reason'], 'active_ids': sorted(notes.active_ids), 'listings': notes.take()})
-        if (attempt or state['state'] != 'UNKNOWN' or state['reason'] not in (short_listing, changed_total, excess_rows)
-                or notes.page_problem or not notes.can_reread or seen):
+        doubtful = (state['state'] == 'UNKNOWN' and state['reason'] in (short_listing, changed_total, excess_rows)
+                    and not notes.page_problem and notes.can_reread and not seen)
+        if not doubtful:
             break
-        if before_reread is not None and before_reread() is False:
-            break
+        if attempt == 0:
+            if before_reread is not None and before_reread() is False:
+                break
+        else:
+            gap_only = state['reason'] == short_listing and notes.count_gap and not notes.changed_total and not notes.excess_rows
+            if not (waits and gap_only):
+                break
+            if before_wait is not None:
+                before_wait()
+            (time.sleep if sleep is None else sleep)(waits.pop(0))
+        attempt += 1
     return {**state, 'readings': readings}
 
 
@@ -2683,6 +2709,8 @@ class ScheduledDispatch:
         self.token_prefix = f'{self.prefix}.{self.artifact}.{self.digest}.'
         self.destination_reread = False
 
+    gap_sleep = None   # the wait of the rereads of a count gap (#179): ``time.sleep`` when None; a test puts its own
+
     def listing(self, path, query, field):
         state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/{path}', query, field)
         if state != 'OK':
@@ -2799,12 +2827,13 @@ class ScheduledDispatch:
         if CYCLE_WORKFLOW_PATH not in paths:
             raise _schedule_hold('SCHEDULE_WORKFLOWS_NOT_READ', 'the cycle workflow no longer declares its managed group')
         busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock,
-                                       before_reread=self.before_destination_reread, except_child=except_child)
+                                       before_reread=self.before_destination_reread, except_child=except_child,
+                                       gap_waits=DESTINATION_GAP_WAITS, sleep=self.gap_sleep, before_wait=self.revalidate)
         if busy['state'] != 'FREE':
             detail = 'the managed destination is busy' if busy['state'] == 'BUSY' else 'the managed destination is unreadable'
             raise Hold('SCHEDULE_DESTINATION_NOT_FREE', detail, 'schedule',
                        evidence={'state': busy['state'], 'reason': busy['reason'], 'readings': busy['readings']})
-        if len(busy['readings']) == 2:
+        if len(busy['readings']) > 1:
             self.revalidate()
             print('::notice::managed destination reread ' + json.dumps(busy['readings'], separators=(',', ':')), flush=True)
         # Evaluation counts every cycle-dev workflow_dispatch on develop created in the last rolling 24 hours.
@@ -4015,7 +4044,8 @@ class ScheduledPinMerge(ScheduledPins):
         workflows = adapter.Workflows(Path(__file__).resolve().parents[2] / '.github/workflows')
         paths = set(workflows.sharing(OWN_GROUP)) | set(workflows.sharing(adapter.DESTINATION_GROUP.format(destination='DEV')))
         paths.update((dispatch['workflow_path'], '.github/workflows/' + PIN_WORKFLOW))
-        busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock, before_reread=self.before_destination_reread)
+        busy = read_active_destination(self.reader, REPOSITORY, paths, clock=self.clock, before_reread=self.before_destination_reread,
+                                       gap_waits=DESTINATION_GAP_WAITS, sleep=self.gap_sleep, before_wait=self.revalidate)
         if busy['state'] != 'FREE':
             raise Hold('PIN_MERGE_DESTINATION_NOT_FREE', 'the slot is no longer confirmed free', 'schedule',
                        evidence={key: busy[key] for key in ('state', 'reason', 'readings')})
