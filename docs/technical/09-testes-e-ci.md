@@ -291,8 +291,26 @@ Os estágios, nesta ordem. A primeira falha para o par e recebe uma classe:
 | `provenance` | Java: `verify-release.sh` (GnuPG, chave da Adoptium); Node: `verify-release.sh` e `derive-binary-hash.sh`; Python: o cosign do `TOOL` e `verify-release.sh` (Sigstore); Go: o `PINS` do go.dev, que não publica assinatura | CONTRACT; ferramenta ausente ou TUF fora do ar: INFRA |
 | `packages` | melange com chave efêmera: o pacote de CA e a receita, na arquitetura do par | RECIPE; Wolfi fora do ar ou sinal de rede no log: INFRA |
 | `images` | apko `lock` e `build` da imagem atual e da variante de rota de `<unidade>` e `<unidade>-dev`, com o pacote do Wolfi trocado pelo da rota (`go-1.N`, `openjdk-N[-jre]`, `nodejs-N`, `python-3.N`) | CONTRACT; Wolfi fora do ar: INFRA |
-| `parity` | `Env`, `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`); ausente dos dois lados só vale num membro sem o toolchain, e um lado ilegível (link, outro tipo, acima de 64 KiB) ou ausente de um lado só é diferença | CONTRACT |
+| `parity` | `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; o `Env` da rota é o da imagem atual mais exatamente as variáveis do `IMAGE_ENV` (uma variável que a imagem atual já define é diferença); a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`); ausente dos dois lados só vale num membro sem o toolchain, e um lado ilegível (link, outro tipo, acima de 64 KiB) ou ausente de um lado só é diferença | CONTRACT |
+| `trust` | Node e Python: handshake com um servidor local cujo certificado uma CA descartável, gerada no runner, assinou, em cada cenário (o bundle da imagem com a CA acrescentada; só o store do OpenSSL; no Node, só `NODE_EXTRA_CA_CERTS`); Java: as impressões SHA-256 de todo o `cacerts`, pelo `keytool`; Go: não se aplica (o toolchain não traz store). O vetor da rota tem de ser igual ao da imagem atual | CONTRACT; a sonda não roda na imagem atual: INFRA |
+| `api` | a API pública da imagem atual existe na rota com o mesmo valor: Python, os nomes de `ssl`, `hashlib` e `socket` com o valor dos `bool` e `int`, e `hashlib.algorithms_available`; Node, `builtinModules`, `getHashes`, `getCiphers` e `getCurves`; Java, `--list-modules` e os provedores de segurança; Go, `go list std`. O que só a rota tem fica registrado. Cada falta ou mudança tem de estar no `API_DIFF`, e cada linha do `API_DIFF` tem de ser observada | CONTRACT; a sonda não roda na imagem atual: INFRA |
 | `smoke` | o `tools/smoke/<dir>` da unidade, construído com as imagens de rota locais e rodado sem rede, com raiz só de leitura, `10000:10000` e sem capabilities | só na rota: CONTRACT; também nas imagens atuais: INFRA |
+
+**Declarações da titular das rotas** (`pipeline/release/<unidade>/`, #217/7442635758 e 7442864199), lidas de forma fechada:
+- `IMAGE_ENV`, uma linha `NOME valor` por variável: as variáveis de imagem que a troca exige. A variante de rota as recebe no `environment`;
+- `API_DIFF`, uma linha `atributo rota wolfi`: a API medida que a rota não tem ou muda (`absent`/`present` para nome ausente).
+
+Um link, outro tipo, uma linha fora do formato ou um nome repetido é CONTRACT.
+
+**Prontidão.** Cada par publica também `route-ci-readiness-<unidade>-<arch>.json`, determinístico (sem tempos), e o SHA-256 dele vai no relatório. Ele diz:
+- `build` (`packages`, `images`), `provenance` (`pins`, `sources`, `provenance`) e `compatibility` (`parity`, `trust`, `api`, `smoke`): cada um `PASS`, `FAIL` ou `NOT_RUN`;
+- `known_differences`, as diferenças de API declaradas e observadas, e `image_env`, as variáveis aplicadas;
+- o veredito:
+  - `VALIDATED`: tudo passou e não há diferença conhecida. É a rota pronta para uso, sujeita aos gates da promoção;
+  - `DELIVERED_NOT_VALIDATED`: tudo passou, mas há diferença de API declarada. A rota foi entregue e não é validada;
+  - `FAILED`: com a classe da primeira falha.
+
+O resumo dá o veredito por unidade e por família, que é o do par menos pronto, e recusa um relatório cujo veredito não decorre dos estágios.
 
 **Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e
 saída do smoke) e os logs de cada comando. O artifact é `factory-v2-route-ci-leg-…-r<run>-a<tentativa>`.

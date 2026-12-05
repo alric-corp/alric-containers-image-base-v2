@@ -21,8 +21,14 @@ leg      one unit on one architecture, on a native runner, in stages. The first 
            RECIPE    melange did not build the recipe (or the reviewed CA package);
            CONTRACT  the route does not keep its contract: the pins, the provenance of the vendor files, a source
                      hash, a source the vendor no longer serves, an image that does not resolve with the route
-                     package in place of the Wolfi one, the parity of config and executables with the current
-                     image, or the consumer smoke.
+                     package in place of the Wolfi one, the parity of config, executables and toolchain settings
+                     with the current image, the TLS trust (a handshake, or cacerts), the public API (a lack or a
+                     change not declared in API_DIFF, or a declaration not observed), a declaration that cannot be
+                     read, or the consumer smoke.
+         The route variant carries the image variables of IMAGE_ENV. Besides the report, the leg writes its
+         readiness, deterministic: build, provenance and compatibility, the known differences and the verdict
+         VALIDATED (ready for use, subject to the gates of the promotion), DELIVERED_NOT_VALIDATED (a declared
+         difference of API) or FAILED.
          Writes one JSON report and the logs of every command.
 summary  reads the needs of the job, the plan and the reports, prints a table per family and fails unless every
          planned leg left a passing report of this run and commit.
@@ -49,14 +55,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SCHEMA = 'route-ci-leg-v1'
-SUMMARY_SCHEMA = 'route-ci-summary-v1'
+SCHEMA = 'route-ci-leg-v2'
+SUMMARY_SCHEMA = 'route-ci-summary-v2'
+READINESS_SCHEMA = 'route-ci-readiness-v1'
 FAMILIES = ('go', 'java', 'nodejs', 'python')
 RECIPE_NAME = re.compile(r'^image-base-(go|java|nodejs|python)-([0-9]+(?:-[0-9]+)*)\.yaml$')
 ARCHES = {'x86_64': {'runner': 'ubuntu-24.04', 'platform': 'linux/amd64'},
           'aarch64': {'runner': 'ubuntu-24.04-arm', 'platform': 'linux/arm64'}}
 INFRA, RECIPE, CONTRACT = 'INFRA', 'RECIPE', 'CONTRACT'
-STAGES = ('route', 'pins', 'sources', 'provenance', 'packages', 'images', 'parity', 'smoke')
+STAGES = ('route', 'pins', 'sources', 'provenance', 'packages', 'images', 'parity', 'trust', 'api', 'smoke')
+# What each part of the readiness says (cut 2 of D36): the stages behind it must all pass.
+GROUPS = (('build', ('packages', 'images')), ('provenance', ('pins', 'sources', 'provenance')),
+          ('compatibility', ('parity', 'trust', 'api', 'smoke')))
+VALIDATED, NOT_VALIDATED, FAILED = 'VALIDATED', 'DELIVERED_NOT_VALIDATED', 'FAILED'
 # A change to one of these touches every route: the job, its script and the CA package every image holds. The apko
 # includes of a unit's frameworks touch the units that include them (``framework_files``).
 SHARED = ('.github/workflows/ci.yml', 'pipeline/scripts/route_ci_build.py',
@@ -76,7 +87,72 @@ CONFIG_KEYS = ('Env', 'Entrypoint', 'Cmd', 'WorkingDir', 'User')
 # show them (Go reads GOTOOLCHAIN, GOAMD64 and GOARM64 from go.env when the environment does not set them).
 SETTINGS_FILES = {'go': ('usr/lib/go/go.env',)}
 SETTINGS_LIMIT = 64 * 1024
+# The declarations of the owner of the routes in pipeline/release/<unit>/ (#217/7442635758, #217/7442864199):
+# IMAGE_ENV, one "NAME value" per line, the image variables a switch needs; API_DIFF, one "attribute route wolfi"
+# per line, the measured public API the route lacks or changes. Comments and blank lines are not read.
+IMAGE_ENV, API_DIFF = 'IMAGE_ENV', 'API_DIFF'
+ENV_NAME = re.compile(r'[A-Z_][A-Z0-9_]*')
+ENV_VALUE = re.compile(r'[!#-\[\]-~]+(?: [!#-\[\]-~]+)*')  # printable, no quote, no backslash
+API_ATTRIBUTE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.:/+@-]*')
+API_TOKEN = re.compile(r'-?[A-Za-z0-9_.+]+')
+DECLARATION_LIMIT = 64 * 1024
+BUNDLE = 'etc/ssl/certs/ca-certificates.crt'
+BUNDLE_LIMIT = 4 * 1024 * 1024
+SAMPLE = 20
 OUTPUT_LIMIT = 4096
+
+
+# The probes run inside the images, without network, read-only, as 10000:10000. A probe prints one line that starts
+# with PROBE; anything else in its output is ignored.
+NODE_TRUST_PROBE = """const https = require('https'), fs = require('fs');
+const srv = https.createServer({key: fs.readFileSync('/t/leaf.key'), cert: fs.readFileSync('/t/leaf.crt')}, (q, s) => s.end('ok'));
+srv.listen(0, '127.0.0.1', () => {
+  https.get({host: '127.0.0.1', port: srv.address().port, servername: 'localhost', path: '/'},
+            r => { r.resume(); r.on('end', () => { console.log('PROBE TRUSTED'); srv.close(); }); })
+    .on('error', e => { console.log('PROBE REFUSED ' + (e.code || 'ERROR')); srv.close(); });
+});
+"""
+PYTHON_TRUST_PROBE = """import socket, ssl, threading
+server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+server.load_cert_chain('/t/leaf.crt', '/t/leaf.key')
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+def serve():
+    try:
+        connection, _ = listener.accept()
+        with server.wrap_socket(connection, server_side=True) as tls:
+            tls.recv(1)
+    except (OSError, ssl.SSLError):
+        pass
+threading.Thread(target=serve, daemon=True).start()
+try:
+    with socket.create_connection(listener.getsockname(), timeout=20) as raw:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname='localhost'):
+            print('PROBE TRUSTED')
+except ssl.SSLCertVerificationError as error:
+    print('PROBE REFUSED', str(error.verify_code))
+"""
+PYTHON_API_PROBE = """import json, ssl, hashlib, socket
+found = {}
+for module in (ssl, hashlib, socket):
+    for name in dir(module):
+        if name.startswith('_'):
+            continue
+        value = getattr(module, name)
+        found[module.__name__ + '.' + name] = (str(value) if isinstance(value, bool) else
+                                               str(int(value)) if isinstance(value, int) else 'present')
+for algorithm in hashlib.algorithms_available:
+    found['hashlib.algorithms_available:' + algorithm] = 'present'
+print('PROBE ' + json.dumps(found, sort_keys=True))
+"""
+NODE_API_PROBE = ("const c = require('crypto'), m = require('module'), found = {};"
+                  "for (const n of m.builtinModules) found['module.builtinModules:' + n] = 'present';"
+                  "for (const n of c.getHashes()) found['crypto.getHashes:' + n] = 'present';"
+                  "for (const n of c.getCiphers()) found['crypto.getCiphers:' + n] = 'present';"
+                  "for (const n of c.getCurves()) found['crypto.getCurves:' + n] = 'present';"
+                  "console.log('PROBE ' + JSON.stringify(found));")
+GO_ENV = {'GOTOOLCHAIN': 'local', 'GOCACHE': '/tmp/go-cache', 'GOPATH': '/tmp/go', 'HOME': '/tmp', 'GOFLAGS': '-mod=mod'}
 
 
 class Failure(Exception):
@@ -166,6 +242,56 @@ def recipe_facts(path):
         raise Failure(CONTRACT, f'{name}: the recipe fetches nothing')
     return {'name': name, 'version': version, 'epoch': epoch, 'subpackages': subpackages, 'fetches': fetches,
             'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+
+
+def declaration_lines(path):
+    """The lines of a declaration file that say something, or [] when there is no file. A link, another type or a
+    file over the limit is CONTRACT: the declaration cannot be read as written."""
+    if not path.exists() and not path.is_symlink():
+        return []
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > DECLARATION_LIMIT:
+        raise Failure(CONTRACT, f'{path.name} is not a regular file under {DECLARATION_LIMIT} bytes')
+    return [line.strip() for line in path.read_text(encoding='utf-8').splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+
+def read_image_env(path):
+    """``{NAME: value}`` of IMAGE_ENV. A line that is not one ``NAME value``, or a name twice, is CONTRACT."""
+    found = {}
+    for line in declaration_lines(path):
+        name, _, value = line.partition(' ')
+        if not ENV_NAME.fullmatch(name) or not ENV_VALUE.fullmatch(value) or name in found:
+            raise Failure(CONTRACT, f'{path.name}: a line is not one "NAME value": {line!r}')
+        found[name] = value
+    return found
+
+
+def read_api_diff(path):
+    """``{attribute: (route, wolfi)}`` of API_DIFF. A line that is not three plain fields, an attribute twice or two
+    equal values is CONTRACT."""
+    found = {}
+    for line in declaration_lines(path):
+        fields = line.split()
+        if (len(fields) != 3 or not API_ATTRIBUTE.fullmatch(fields[0]) or fields[0] in found or fields[1] == fields[2]
+                or not all(API_TOKEN.fullmatch(field) for field in fields[1:])):
+            raise Failure(CONTRACT, f'{path.name}: a line is not one "attribute route wolfi": {line!r}')
+        found[fields[0]] = (fields[1], fields[2])
+    return found
+
+
+def api_differences(current, route):
+    """What the route lacks or changes against the current image, ``{attribute: (route, wolfi)}``, and what only the
+    route has. A name absent on one side reads ``absent``/``present`` whatever its value, as API_DIFF writes it."""
+    differences = {key: ('absent', 'present') if key not in route else (route[key], value)
+                   for key, value in current.items() if route.get(key) != value}
+    return differences, sorted(set(route) - set(current))
+
+
+def probe_line(text, where):
+    lines = [line[len('PROBE '):] for line in text.splitlines() if line.startswith('PROBE ')]
+    if len(lines) != 1:
+        raise ValueError(f'{where}: {len(lines)} probe lines')
+    return lines[0].strip()
 
 
 def swaps_of(family, numbers):
@@ -403,7 +529,12 @@ class Leg:
         self.facts['release'] = str(release.relative_to(self.root))
         self.facts['smoke_dir'] = f'tools/smoke/{self.route["smoke"]}'
         self.facts['swaps'] = self.route['swaps']
-        return f'{self.route["recipe"]}, release {self.facts["release"]}, smoke {self.facts["smoke_dir"]}'
+        self.image_env = read_image_env(anchors / IMAGE_ENV)
+        self.api_diff = read_api_diff(anchors / API_DIFF)
+        self.facts['declared'] = {'image_env': self.image_env,
+                                  'api_diff': {key: list(value) for key, value in sorted(self.api_diff.items())}}
+        return (f'{self.route["recipe"]}, release {self.facts["release"]}, smoke {self.facts["smoke_dir"]}, '
+                f'{len(self.image_env)} image variable(s), {len(self.api_diff)} declared API difference(s)')
 
     def stage_pins(self):
         self.tools('bash', 'awk', 'grep', 'sed')
@@ -504,13 +635,22 @@ class Leg:
         return f'{len(self.facts["apks"])} APKs for {self.arch}'
 
     def route_config(self, member):
-        """The framework of ``member`` with each Wolfi package of the family replaced by the route package.
-        Returns (text, replaced) where replaced lists the Wolfi packages that left."""
+        """The framework of ``member`` with each Wolfi package of the family replaced by the route package and, when
+        it replaced one, the variables of IMAGE_ENV in its ``environment``. Returns (text, replaced) where replaced
+        lists the Wolfi packages that left."""
         text = (self.root / 'pipeline/frameworks' / f'{member}.yaml').read_text(encoding='utf-8')
         replaced = []
         for wolfi, route in self.route['swaps'].items():
             text, count = re.subn(rf'^(\s+- ){re.escape(wolfi)}(\s*)$', rf'\g<1>{route}\g<2>', text, flags=re.MULTILINE)
             replaced += [wolfi] * count
+        image_env = getattr(self, 'image_env', {})
+        if replaced and image_env:
+            lines = ''.join(f'  {name}: {json.dumps(value)}\n' for name, value in sorted(image_env.items()))
+            if re.search(r'^environment:[ \t]*$', text, re.MULTILINE):
+                text = re.sub(r'^environment:[ \t]*\n', lambda found: found.group(0) + lines, text, count=1,
+                              flags=re.MULTILINE)
+            else:
+                text = text.rstrip('\n') + '\n\nenvironment:\n' + lines
         return text, replaced
 
     def image(self, member, variant, config):
@@ -564,8 +704,16 @@ class Leg:
             route = read_image(entry['route']['tar'], settings)
             facts = {'config': {key: current['config'].get(key) for key in CONFIG_KEYS}}
             for key in CONFIG_KEYS:
-                if current['config'].get(key) != route['config'].get(key):
+                if key != 'Env' and current['config'].get(key) != route['config'].get(key):
                     problems.append(f'{member}: {key} differs: {current["config"].get(key)} / {route["config"].get(key)}')
+            added = self.image_env if entry['replaced'] else {}
+            before, after = env_map(current['config']), env_map(route['config'])
+            if set(added) & set(before):
+                problems.append(f'{member}: IMAGE_ENV sets {sorted(set(added) & set(before))}, which the current image '
+                                f'already sets')
+            if after != {**before, **added}:
+                problems.append(f'{member}: Env differs beyond IMAGE_ENV: {sorted(before.items())} / {sorted(after.items())}')
+            facts['image_env'] = added
             for wolfi in entry['replaced']:
                 package = self.route['swaps'][wolfi]
                 if wolfi not in entry['current']['packages']:
@@ -600,12 +748,189 @@ class Leg:
             raise Failure(CONTRACT, '; '.join(problems))
         return 'config, packages, executables and toolchain settings of the current image kept by the route image'
 
-    def smoke(self, variant):
-        refs = {}
-        for member, entry in self.images.items():
-            tar = entry[variant]['tar']
+    def loaded(self, member, variant):
+        """The tag of the image, loaded into docker once."""
+        cache = self.__dict__.setdefault('_loaded', {})
+        tar = self.images[member][variant]['tar']
+        if tar not in cache:
             self.run(f'docker-load-{member}-{variant}', ['docker', 'load', '-i', tar], INFRA, 600)
-            refs[member] = read_image(tar)['tag']
+            cache[tar] = read_image(tar)['tag']
+        return cache[tar]
+
+    def container(self, label, member, variant, entrypoint, args, mounts=(), env=None, tmpfs=False, timeout=300):
+        """Runs ``entrypoint`` in the image without network, read-only, as 10000:10000, without capabilities. A
+        failure is INFRA on the current image (the control) and CONTRACT on the route image."""
+        kind = INFRA if variant == 'current' else CONTRACT
+        command = ['docker', 'run', '--rm', '--pull=never', '--platform', ARCHES[self.arch]['platform'], '--network',
+                   'none', '--read-only', '--user', '10000:10000', '--cap-drop', 'ALL', '--security-opt',
+                   'no-new-privileges:true']
+        for source, target in mounts:
+            command += ['--mount', f'type=bind,source={source},target={target},readonly']
+        for name, value in sorted((env or {}).items()):
+            command += ['--env', f'{name}={value}']
+        if tmpfs:
+            command += ['--tmpfs', '/tmp:rw,exec,size=512m']
+        command += ['--entrypoint', entrypoint, self.loaded(member, variant), *args]
+        log = self.run(f'{label}-{member}-{variant}', command, kind, timeout)
+        return log.read_text(encoding='utf-8', errors='replace'), kind
+
+    def material(self):
+        """The throwaway CA, the leaf for localhost signed by it, an empty bundle and the probe programs, made once
+        in the runner and mounted read-only. Nothing of it reaches an image."""
+        tls = self.work / 'tls'
+        if (tls / 'leaf.crt').is_file():
+            return tls
+        self.tools('openssl')
+        tls.mkdir(parents=True, exist_ok=True)
+        (tls / 'leaf.ext').write_text('subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n'
+                                      'keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n',
+                                      encoding='utf-8')
+        self.run('tls-ca', ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj',
+                            '/CN=route-ci probe CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext',
+                            'keyUsage=critical,keyCertSign,cRLSign', '-keyout', tls / 'ca.key', '-out', tls / 'ca.crt'],
+                 INFRA, 120)
+        self.run('tls-csr', ['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
+                             '-keyout', tls / 'leaf.key', '-out', tls / 'leaf.csr'], INFRA, 120)
+        self.run('tls-leaf', ['openssl', 'x509', '-req', '-in', tls / 'leaf.csr', '-CA', tls / 'ca.crt', '-CAkey',
+                              tls / 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', tls / 'leaf.ext', '-out',
+                              tls / 'leaf.crt'], INFRA, 120)
+        for name, text in (('empty.pem', ''), ('probe.js', NODE_TRUST_PROBE), ('probe.py', PYTHON_TRUST_PROBE),
+                           ('api.py', PYTHON_API_PROBE)):
+            (tls / name).write_text(text, encoding='utf-8')
+        for path in tls.iterdir():
+            path.chmod(0o644)
+        tls.chmod(0o755)
+        return tls
+
+    def interpreter(self, member, variant):
+        family = self.route['family']
+        if family == 'python':
+            return f'/usr/bin/python{".".join(self.route["numbers"])}'
+        if family == 'nodejs':
+            return '/usr/bin/node'
+        if family == 'go':
+            return '/usr/bin/go'
+        home = env_map(read_image(self.images[member][variant]['tar'])['config']).get('JAVA_HOME', '')
+        if not home.startswith('/'):
+            raise Failure(CONTRACT, f'{member}: the {variant} image sets no JAVA_HOME')
+        return home + '/bin/java'
+
+    def swapped(self):
+        return [member for member, entry in self.images.items() if entry['replaced']]
+
+    def trust_vector(self, member, variant, tls):
+        """How the image decides TLS trust. Node and Python: a handshake with a local server whose certificate the
+        throwaway CA signed, in each scenario; Java: the SHA-256 of every entry of cacerts."""
+        family = self.route['family']
+        if family == 'java':
+            keytool = self.interpreter(member, variant)[:-len('java')] + 'keytool'
+            text, kind = self.container('trust-cacerts', member, variant, keytool,
+                                        ['-list', '-cacerts', '-storepass', 'changeit'])
+            prints = sorted(re.findall(r'\(SHA-256\): ([0-9A-F:]{95})', text))
+            if not prints:
+                raise Failure(kind, f'{member}: keytool listed no certificate in the {variant} image')
+            return {'cacerts_entries': len(prints), 'cacerts_sha256': hashlib.sha256('\n'.join(prints).encode()).hexdigest()}
+        bundle = read_image_file(self.images[member][variant]['tar'], BUNDLE, BUNDLE_LIMIT)
+        if bundle is None:
+            raise Failure(INFRA if variant == 'current' else CONTRACT, f'{member}: the {variant} image has no readable /{BUNDLE}')
+        with_ca = tls / f'bundle-{member}-{variant}.pem'
+        with_ca.write_bytes(bundle.rstrip(b'\n') + b'\n' + (tls / 'ca.crt').read_bytes())
+        with_ca.chmod(0o644)
+        material = [(tls / name, f'/t/{name}') for name in ('ca.crt', 'leaf.crt', 'leaf.key', 'empty.pem', 'probe.js', 'probe.py')]
+        if family == 'nodejs':
+            program, scenarios = ['/t/probe.js'], {
+                'image-bundle': ([(with_ca, '/' + BUNDLE)], {}),
+                'openssl-store': ([], {'SSL_CERT_FILE': '/t/ca.crt', 'NODE_EXTRA_CA_CERTS': '/t/empty.pem'}),
+                'extra-only': ([], {'SSL_CERT_FILE': '/t/empty.pem', 'NODE_EXTRA_CA_CERTS': '/t/ca.crt'})}
+        else:
+            program, scenarios = ['/t/probe.py'], {
+                'image-bundle': ([(with_ca, '/' + BUNDLE)], {}),
+                'openssl-store': ([], {'SSL_CERT_FILE': '/t/ca.crt'})}
+        vector = {}
+        for scenario, (mounts, env) in scenarios.items():
+            text, kind = self.container(f'trust-{scenario}', member, variant, self.interpreter(member, variant), program,
+                                        mounts=material + mounts, env=env, timeout=120)
+            try:
+                vector[scenario] = probe_line(text, f'{member} {variant} {scenario}')
+            except ValueError as exc:
+                raise Failure(kind, str(exc)) from exc
+        return vector
+
+    def stage_trust(self):
+        if self.route['family'] == 'go':
+            self.facts['trust'] = {'applicable': False}
+            return ('not applicable: the Go toolchain ships no trust store; a Go program reads the store of the image, '
+                    'which the route does not change')
+        tls = self.material() if self.route['family'] != 'java' else None
+        found, problems = {}, []
+        for member in self.swapped():
+            current, route = self.trust_vector(member, 'current', tls), self.trust_vector(member, 'route', tls)
+            found[member] = {'current': current, 'route': route}
+            if current != route:
+                problems.append(f'{member}: TLS trust differs: {current} / {route}')
+        self.facts['trust'] = {'applicable': True, 'members': found}
+        if problems:
+            raise Failure(CONTRACT, '; '.join(problems))
+        return f'TLS trust of the current image kept by the route ({", ".join(sorted(found))})'
+
+    def api_map(self, member, variant):
+        family = self.route['family']
+        if family == 'python':
+            tls = self.material()
+            text, kind = self.container('api', member, variant, self.interpreter(member, variant), ['/t/api.py'],
+                                        mounts=[(tls / 'api.py', '/t/api.py')])
+        elif family == 'nodejs':
+            text, kind = self.container('api', member, variant, '/usr/bin/node', ['-e', NODE_API_PROBE])
+        elif family == 'java':
+            java = self.interpreter(member, variant)
+            modules, kind = self.container('api-modules', member, variant, java, ['--list-modules'])
+            providers, _ = self.container('api-providers', member, variant, java,
+                                          ['-XshowSettings:security:providers', '-version'])
+            found = {f'java.modules:{name}': 'present' for name in re.findall(r'^([a-z][a-z0-9.]*)@\S+\s*$', modules, re.MULTILINE)}
+            found.update({f'java.security.providers:{name}': 'present'
+                          for name in re.findall(r'^\s*Provider name: (\S+)\s*$', providers, re.MULTILINE)})
+            if not any(key.startswith('java.modules:') for key in found):
+                raise Failure(kind, f'{member}: no module listed by the {variant} image')
+            return found
+        else:
+            text, kind = self.container('api', member, variant, '/usr/bin/go', ['list', 'std'], env=GO_ENV, tmpfs=True)
+            found = {f'go.std:{name}': 'present' for name in re.findall(r'^([a-z][A-Za-z0-9_./-]*)\s*$', text, re.MULTILINE)}
+            if 'go.std:fmt' not in found:
+                raise Failure(kind, f'{member}: go list std did not list the standard library in the {variant} image')
+            return found
+        try:
+            found = strict_json(probe_line(text, f'{member} {variant} api'), 'api probe')
+        except ValueError as exc:
+            raise Failure(kind, str(exc)) from exc
+        if not isinstance(found, dict) or not found:
+            raise Failure(kind, f'{member}: the api probe of the {variant} image found nothing')
+        return found
+
+    def stage_api(self):
+        observed, members = {}, {}
+        for member in self.swapped():
+            differences, added = api_differences(self.api_map(member, 'current'), self.api_map(member, 'route'))
+            observed.update(differences)
+            members[member] = {'differences': {key: list(value) for key, value in sorted(differences.items())},
+                               'added': len(added), 'added_sample': added[:SAMPLE]}
+        unexpected = sorted(key for key in observed if self.api_diff.get(key) != observed[key])
+        stale = sorted(key for key in self.api_diff if key not in observed)
+        self.known = {key: list(observed[key]) for key in sorted(observed) if key not in unexpected}
+        self.facts['api'] = {'members': members, 'unexpected': {key: list(observed[key]) for key in unexpected},
+                             'stale': stale, 'known': self.known}
+        problems = []
+        if unexpected:
+            problems.append(f'differences not declared in {API_DIFF}: '
+                            + ', '.join(f'{key} {observed[key][0]} {observed[key][1]}' for key in unexpected[:SAMPLE]))
+        if stale:
+            problems.append(f'{API_DIFF} declares what is not observed: {stale[:SAMPLE]}')
+        if problems:
+            raise Failure(CONTRACT, '; '.join(problems))
+        return (f'public API of the current image kept by the route; {len(self.known)} declared difference(s)'
+                if self.known else 'public API of the current image kept by the route')
+
+    def smoke(self, variant):
+        refs = {member: self.loaded(member, variant) for member in self.images}
         iid = self.work / f'smoke-{variant}.iid'
         platform = ARCHES[self.arch]['platform']
         self.run(f'smoke-build-{variant}', [
@@ -659,9 +984,32 @@ class Leg:
         self.facts['result'] = 'FAIL' if failed else 'PASS'
         self.facts['class'] = failed['class'] if failed else None
         self.facts['failed_stage'] = failed['name'] if failed else None
+        self.facts['readiness'] = readiness(self.facts, getattr(self, 'known', {}), getattr(self, 'image_env', {}))
+        deterministic = {'schema': READINESS_SCHEMA, 'unit': self.unit, 'arch': self.arch,
+                         'revision': self.facts['revision'], 'recipe': self.facts.get('recipe'),
+                         'apks': self.facts['apks'], 'readiness': self.facts['readiness']}
+        raw = (json.dumps(deterministic, indent=2, sort_keys=True) + '\n').encode('utf-8')
+        (self.out / f'route-ci-readiness-{self.unit}-{self.arch}.json').write_bytes(raw)
+        self.facts['readiness_sha256'] = hashlib.sha256(raw).hexdigest()
         report = self.out / f'route-ci-{self.unit}-{self.arch}.json'
         report.write_text(json.dumps(self.facts, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         return self.facts
+
+
+def readiness(facts, known, image_env):
+    """What the leg proves, part by part, and the verdict: VALIDATED (every stage passed and no known difference:
+    ready for use, subject to the gates of the promotion), DELIVERED_NOT_VALIDATED (every stage passed, and the route
+    has a declared difference of API), or FAILED (with the class of the first failure)."""
+    results = {stage['name']: stage['result'] for stage in facts['stages']}
+    parts = {name: ('PASS' if all(results.get(stage) == 'PASS' for stage in stages) else
+                    'FAIL' if any(results.get(stage) == 'FAIL' for stage in stages) else 'NOT_RUN')
+             for name, stages in GROUPS}
+    if facts['result'] != 'PASS':
+        verdict = FAILED
+    else:
+        verdict = NOT_VALIDATED if known else VALIDATED
+    return {**parts, 'known_differences': known, 'image_env': image_env, 'verdict': verdict,
+            'class': facts['class']}
 
 
 ABSENT = 'absent'
@@ -681,6 +1029,21 @@ def settings_lines(data):
     """The lines of a settings file that set something: no comment, no blank line."""
     return [line.strip() for line in data.decode('utf-8', errors='replace').splitlines()
             if line.strip() and not line.lstrip().startswith('#')]
+
+
+def read_image_file(tar, path, limit):
+    """The bytes of a regular file of the image (the last layer that has it wins), or None: absent, a link, another
+    type or over ``limit``."""
+    found = None
+    with tarfile.open(tar) as archive:
+        manifest = json.load(archive.extractfile('manifest.json'))
+        for layer in manifest[0]['Layers']:
+            with tarfile.open(fileobj=archive.extractfile(layer), mode='r|*') as inner:
+                for member in inner:
+                    if member.name.removeprefix('./').strip('/') != path:
+                        continue
+                    found = inner.extractfile(member).read() if member.isfile() and member.size <= limit else None
+    return found
 
 
 def read_image(tar, settings=()):
@@ -713,6 +1076,10 @@ def read_image(tar, settings=()):
             'unreadable': unreadable}
 
 
+def env_map(config):
+    return dict(item.split('=', 1) for item in config.get('Env') or [] if '=' in item)
+
+
 def executable_dirs(config):
     """The directories PATH names in the image, and JAVA_HOME/bin when the image sets JAVA_HOME."""
     env = dict(item.split('=', 1) for item in config.get('Env') or [] if '=' in item)
@@ -723,6 +1090,21 @@ def executable_dirs(config):
 
 
 # --- the summary --------------------------------------------------------------------------------------------
+
+VERDICT_ORDER = (FAILED, NOT_VALIDATED, VALIDATED)  # the worst first: a family or unit is as ready as its least ready leg
+
+
+def readiness_holds(data):
+    """The readiness of a PASS report follows from its stages: every part passed, and the verdict is VALIDATED
+    exactly when no known difference is declared."""
+    found = data.get('readiness')
+    if not isinstance(found, dict) or any(found.get(name) != 'PASS' for name, _ in GROUPS):
+        return False
+    known = found.get('known_differences')
+    if not isinstance(known, dict) or not isinstance(data.get('readiness_sha256'), str):
+        return False
+    return found.get('verdict') == (NOT_VALIDATED if known else VALIDATED)
+
 
 def stages_of(data):
     stages = data.get('stages')
@@ -777,6 +1159,11 @@ def summarize(legs, plan_error, needs, reports, env):
             if data.get('result') == 'PASS' and (data.get('class') or failed or
                                                  [stage.get('result') for stage in data['stages']] != ['PASS'] * len(STAGES)):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'a PASS report whose stages did not all pass'})
+            elif data.get('result') == 'PASS' and not readiness_holds(data):
+                row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness does not follow from the stages'})
+        row['readiness'] = (data or {}).get('readiness', {}).get('verdict') if row['result'] == 'PASS' else FAILED
+        row['known_differences'] = len((data or {}).get('readiness', {}).get('known_differences') or {})
+        row['readiness_sha256'] = (data or {}).get('readiness_sha256')
         rows.append(row)
     for key in found:
         problems.append(f'a report for {key}, which the plan did not ask for')
@@ -784,22 +1171,32 @@ def summarize(legs, plan_error, needs, reports, env):
     families = {}
     for row in rows:
         families.setdefault(row['family'], []).append(row)
+    readiness_of = {family: min((row['readiness'] for row in members), key=VERDICT_ORDER.index)
+                    for family, members in sorted(families.items())}
+    units = {}
+    for row in rows:
+        units.setdefault(row['unit'], []).append(row['readiness'])
+    readiness_of_units = {unit: min(verdicts, key=VERDICT_ORDER.index) for unit, verdicts in sorted(units.items())}
     lines = ['## Alternative routes (D36, #217)', '',
              f'Result: **{result}**; {len(rows)} leg(s) planned.', '']
+    if rows:
+        lines += [f'Readiness by unit: ' + ', '.join(f'`{unit}` {verdict}' for unit, verdict in readiness_of_units.items()), '']
     if problems:
         lines += [f'- {problem}' for problem in problems] + ['']
     if rows:
-        lines += ['| Family | Unit | Architecture | Result | Class | Stage | Detail |', '| --- | --- | --- | --- | --- | --- | --- |']
+        lines += ['| Family | Unit | Architecture | Result | Readiness | Known differences | Class | Stage | Detail |',
+                  '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
         for family in sorted(families):
             for row in families[family]:
                 detail = (row['detail'] or '').replace('|', '/').replace('\n', ' ')[:300]
-                lines.append(f'| {family} | {row["unit"]} | {row["arch"]} | {row["result"]} | {row["class"] or ""} | '
-                             f'{row["stage"] or ""} | {detail} |')
+                lines.append(f'| {family} | {row["unit"]} | {row["arch"]} | {row["result"]} | {row["readiness"]} | '
+                             f'{row["known_differences"]} | {row["class"] or ""} | {row["stage"] or ""} | {detail} |')
     else:
         lines.append('No route was affected by this change.')
     summary = {'schema': SUMMARY_SCHEMA, 'result': result, 'problems': problems, 'legs': rows,
                'families': {family: ('PASS' if all(r['result'] == 'PASS' for r in rows) else 'FAIL')
                             for family, rows in sorted(families.items())},
+               'readiness': {'families': readiness_of, 'units': readiness_of_units},
                'revision': env.get('GITHUB_SHA'), 'run_id': env.get('GITHUB_RUN_ID'),
                'run_attempt': env.get('GITHUB_RUN_ATTEMPT')}
     return summary, '\n'.join(lines) + '\n'
