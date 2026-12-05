@@ -20,9 +20,9 @@
   caller chooses not to read the catalog (alternative (c) of D-KI33-5), never because of a failure.
 - ``writes`` is an empty map: the collection runs no ``promote`` and no ``repair``.
 
-Nothing here calls ``collect``, ``read_health``, ``classify`` or ``decode_capture``, and nothing
-declares ``coherent``: that is the assertion of the step that composes the sources with the
-collector, later (OS-2a-2 and after), which the collector does not check either.
+Nothing here calls ``read_health``, ``classify`` or ``decode_capture``, and nothing declares
+``coherent``: that is the assertion of ``health_report_dev.py``, which composes the sources with the
+collector. Only ``catalog_capture`` calls ``collect``, to encode the catalog read without loss.
 
 ``main`` runs the steps of ``health-collect-dev.yml``. ``plan``, ``inspect`` and ``catalog`` are one
 reading each, in its own process, with its own AWS profile and its own fresh OIDC token (the token of
@@ -49,8 +49,9 @@ import sys
 import tomllib
 
 from distroless_factory.adapters.health_classification import Invocation, Read, ReadClass
-from distroless_factory.adapters.health_collection import CatalogSources, CliSources
+from distroless_factory.adapters.health_collection import ActionsSources, CatalogSources, CliSources, collect
 from distroless_factory.lifecycle.identity import OperationId, ProducerIdentity, ReleaseId, ReleaseRef, UnitId
+from distroless_factory.lifecycle.model import Environment
 from distroless_factory.lifecycle.ports import PortError
 
 ENVIRONMENT = 'DEV'
@@ -286,6 +287,25 @@ def catalog_entry(values):
             'approval': _approval(values['approval']), 'policy': _policy(values['policy'])}
 
 
+def catalog_capture(values, op_id):
+    """The bytes of an HC-1 capture whose only real section is the catalog, lossless (#49, #36/7429750151).
+
+    The record of the catalog reading keeps digests only, which the classifier cannot read. This is the
+    catalog the process just read, encoded by the collector of #151 (which reads it back before it returns).
+    Every other section is a reading that did not conclude (INDETERMINATE), and ``coherent`` is false, so
+    the file alone never classifies as anything but INCONCLUSIVE: ``health_report_dev.py`` takes only the
+    ``catalog`` of it, decoded by ``decode_capture``."""
+    def unread(*_):
+        return Read.indeterminate()
+    cli = CliSources(lambda: Invocation(1, op_id, 0, Read.indeterminate()), unread, dict)
+    catalog = CatalogSources(values['units'], lambda: values['states'], lambda: values['stable'],
+                             lambda: values['histories'], lambda: values['approval'], lambda: values['policy'])
+    actions = ActionsSources(unread, dict, dict, unread, 'operation-report')
+    return collect(environment=Environment.DEV, config_sha256='0' * 64, coherent=False,
+                   moment=lambda: datetime.now(timezone.utc), cli=cli, catalog=catalog, actions=actions,
+                   scenario='catalog-reading-only', story='the catalog section only; the others are unread').capture
+
+
 def _release_ref(ref):
     producer = ref.producer
     return {'release_id': str(ref.release_id),
@@ -474,6 +494,13 @@ def main(argv=None, *, guard=None):
                 raise RuntimeError('the collection runs no write')
             body = plan_report['body']
             entry = dict(catalog_entry(values), writes={}, plan_report_sha256=_sha256(body) if body else None)
+            # shortcut: a catalog that cannot be encoded leaves no file and does not fail the reading (the
+            # B1 window runs share this step); the report then reads the catalog as not read. Upgrade when
+            # the report step is required to run on every window.
+            try:
+                (out / 'catalog.capture.json').write_bytes(catalog_capture(values, op_id))
+            except Exception:   # noqa: BLE001
+                (out / 'catalog.capture.json').unlink(missing_ok=True)
             if args.window == CONTINUITY_WINDOW:
                 entry['continuity_hold'] = continuity_hold_read(ports(), Environment.DEV)
     except Exception as error:   # noqa: BLE001 -- recorded by its class only; the step fails

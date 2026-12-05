@@ -45,6 +45,7 @@ PLAN_OR_REGISTRY = ("${{ inputs.mode == 'registry-readback' && 'Read the DEV reg
                     "'Read 1 of 3 - plan (the CLI in-process, under the guard)' }}")
 TOKEN = 'aaa.bbb.ccc'
 
+REPORT = 'Report the health of DEV (hosted)'
 READS = {'plan': PLAN_OR_REGISTRY,
          'inspect': 'Read 2 of 3 - reconcile --mode inspect (the CLI in-process, under the guard)',
          'catalog': 'Read 3 of 3 - the catalog through the ports (under the guard)'}
@@ -55,7 +56,7 @@ STEP_NAMES = (
     'Install the pinned CLI (shared with promote-dev)', 'Read back the CLI identity (shared with promote-dev)',
     'Install the pinned AWS SDK (shared with promote-dev)',
     'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
-    *READS.values(), 'Verdict', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
+    *READS.values(), 'Verdict', REPORT, 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 INPUTS = ('sha', 'window', 'config_sha256')
 TRIGGERS = ('schedule', 'push', 'pull_request', 'workflow_run')
 
@@ -99,10 +100,13 @@ def group_problems(text):
         problems.append(f'concurrency {job.get("concurrency")}')
     if document.get('permissions') != {'contents': 'read'}:
         problems.append(f'workflow permissions {document.get("permissions")}')
-    if job.get('permissions') != {'contents': 'read', 'id-token': 'write'}:
+    # #49 (#36/7429750151): the one change of permission is actions: read, for the report step.
+    if job.get('permissions') != {'contents': 'read', 'id-token': 'write', 'actions': 'read'}:
         problems.append(f'job permissions {job.get("permissions")}')
-    if re.search(r'(?m)^\s*actions:\s*(read|write)\b', text):
+    if re.findall(r'(?m)^\s*actions:\s*(\w+)', text) != ['read']:
         problems.append('actions permission in the text')
+    if re.search(r'(?m)^\s*(issues|pull-requests|checks|statuses|deployments|packages|security-events):', text):
+        problems.append('a write-capable permission in the text')
     return problems
 
 
@@ -141,7 +145,7 @@ class StructureTests(unittest.TestCase):
             self.assertEqual(_step(name)['if'], "inputs.mode != 'registry-readback'")
         self.assertIn("format('DEV registry readback {0}', inputs.window)", DOC['run-name'])
 
-    def test_the_group_of_the_writers_never_cancelled_and_no_actions_permission(self):
+    def test_the_group_of_the_writers_never_cancelled_and_only_the_actions_read_permission(self):
         self.assertEqual(group_problems(TEXT), [])
         self.assertEqual(list(DOC['jobs']), ['health-collect-dev'])
         promote = load((ROOT / '.github' / 'workflows' / 'promote-dev.yml').read_text(encoding='utf-8'))
@@ -150,7 +154,9 @@ class StructureTests(unittest.TestCase):
         for name, (old, new) in {
                 'group': ('      group: factory-v2-destination-DEV\n', '      group: factory-v2-health\n'),
                 'cancel': ('      cancel-in-progress: false\n', '      cancel-in-progress: true\n'),
-                'actions': ('      id-token: write\n', '      id-token: write\n      actions: read\n')}.items():
+                'actions write': ('      actions: read\n', '      actions: write\n'),
+                'issues': ('      actions: read\n', '      actions: read\n      issues: write\n'),
+                'no actions read': ('      actions: read\n', '')}.items():
             with self.subTest(change=name):
                 self.assertEqual(TEXT.count(old), 1)
                 self.assertNotEqual(group_problems(TEXT.replace(old, new)), [])
@@ -319,7 +325,7 @@ class SharedStepsTests(unittest.TestCase):
 
     def test_the_guard_and_the_sources_are_installed_side_by_side(self):
         prepare = _step('Prepare the configuration, the profiles and the helpers (shared with promote-dev)')['run']
-        for name in ('health_collect_guard.py', 'health_collect_sources.py'):
+        for name in ('health_collect_guard.py', 'health_collect_sources.py', 'health_report_dev.py'):
             self.assertIn(f'install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/{name}" "$base/bin/{name}"', prepare)
 
 
@@ -463,6 +469,98 @@ class StepsRunTests(unittest.TestCase):
         self.assertNotIn('oidc_token.py', _step('Verdict')['run'])
         (self.root / 'answers' / 'verdict.exit').write_text('1', encoding='ascii')
         self.assertNotEqual(self.run_step('Verdict').returncode, 0)
+
+
+STAND_IN_REPORT = '''import json, os, sys
+root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
+with open(os.path.join(root, 'report-calls'), 'a', encoding='utf-8') as calls:
+    calls.write(json.dumps({'argv': sys.argv[1:], 'env': sorted(os.environ), 'stdin': sys.stdin.read()}) + '\\n')
+answer = os.path.join(root, 'answers', 'report.exit')
+print('{"state": "STAND-IN"}')
+sys.exit(int(open(answer).read()) if os.path.exists(answer) else 0)
+'''
+
+
+class ReportStepTests(unittest.TestCase):
+    """#49: the step that composes the files of the readings into the health report, under bash, with a stand-in
+    of the script. What the script does with the files is covered by build_tests/test_health_report_dev.py."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.base = self.root / 'runner' / 'factory-v2'
+        for path in ('bin', 'run', 'venv/bin', 'reports'):
+            (self.base / path).mkdir(parents=True)
+        (self.root / 'answers').mkdir()
+        (self.base / 'bin' / 'health_report_dev.py').write_text(STAND_IN_REPORT, encoding='utf-8')
+        wrapper = self.base / 'venv' / 'bin' / 'python'
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
+        wrapper.chmod(0o755)
+
+    def run_step(self, **extra):
+        environ = {'PATH': '/usr/bin:/bin', 'RUNNER_TEMP': str(self.root / 'runner'), 'GITHUB_RUN_ID': RUN_ID,
+                   'GITHUB_RUN_ATTEMPT': ATTEMPT, 'GITHUB_WORKSPACE': str(ROOT), 'GH_TOKEN': 'github-token-value',
+                   'GITHUB_REPOSITORY': 'alric-corp/alric-containers-image-base-v2',
+                   'GITHUB_STEP_SUMMARY': str(self.root / 'summary'), 'DISPATCH_WINDOW': WINDOW,
+                   'DISPATCH_CONFIG_SHA256': CONFIG_SHA256, 'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'request-credential',
+                   'AWS_CONFIG_FILE': '/nowhere'}
+        environ.update(extra)
+        script = self.root / 'step.sh'
+        script.write_text(_step(REPORT)['run'], encoding='utf-8')
+        return subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', str(script)], env=environ,
+                              capture_output=True, text=True)
+
+    def calls(self):
+        path = self.root / 'report-calls'
+        return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+
+    def test_the_step_follows_the_verdict_and_never_runs_for_the_registry_readback_or_a_cancelled_job(self):
+        names = [step['name'] for step in STEPS]
+        self.assertEqual(names.index(REPORT), names.index('Verdict') + 1)
+        self.assertEqual(names.index('Sanitize the reports'), names.index(REPORT) + 1)
+        self.assertEqual(_step(REPORT)['if'], "${{ !cancelled() && inputs.mode != 'registry-readback' }}")
+        self.assertNotIn('always()', _step(REPORT)['if'])
+
+    def test_the_only_credential_of_the_step_is_the_github_token_and_it_goes_by_stdin(self):
+        step = _step(REPORT)
+        self.assertEqual(step['env'], {'GH_TOKEN': '${{ github.token }}'})
+        self.assertEqual(step['run'].count('$GH_TOKEN'), 1)
+        self.assertIn('printf \'%s\' "$GH_TOKEN" | env -i PATH=/usr/bin:/bin', step['run'])
+        self.assertNotRegex(step['run'], r'oidc|aws-config|AWS_|--token|secrets\.')
+        # No other step receives the token.
+        self.assertEqual([other['name'] for other in STEPS if 'github.token' in str(other.get('env', ''))], [REPORT])
+
+    def test_the_script_gets_the_arguments_of_the_window_and_only_the_token_on_its_standard_input(self):
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        (call,) = self.calls()
+        self.assertEqual(call['argv'], [
+            '--reports', f'{self.base}/reports', '--contract-source', 'reference', '--op-id', OP_ID, '--window', WINDOW, '--config-sha256', CONFIG_SHA256,
+            '--repository', 'alric-corp/alric-containers-image-base-v2'])
+        self.assertEqual(call['stdin'], 'github-token-value')
+        self.assertFalse([name for name in call['env'] if name.startswith(('ACTIONS_', 'GITHUB_', 'GH_', 'AWS_'))])
+        self.assertFalse([argument for argument in call['argv'] if 'github-token-value' in argument])
+        self.assertNotIn('tests/', _step(REPORT)['run'])   # a privileged workflow reads protected paths only
+
+    def test_a_state_is_a_result_of_the_step_and_never_fails_the_job_but_a_refusal_does(self):
+        for code, ends in (('0', 0), ('1', 0), ('2', 0), ('3', 1), ('70', 1)):
+            with self.subTest(code=code):
+                (self.root / 'answers' / 'report.exit').write_text(code, encoding='ascii')
+                done = self.run_step()
+                self.assertEqual(done.returncode, ends, done.stdout + done.stderr)
+                summary = (self.root / 'summary').read_text(encoding='utf-8')
+                self.assertIn(f'health report step exit code {code} ', summary)
+
+    def test_an_unprepared_job_is_not_a_second_failure(self):
+        (self.base / 'bin' / 'health_report_dev.py').unlink()
+        done = self.run_step()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_step_keeps_the_job_free_of_quiet_failures(self):
+        self.assertNotRegex(_step(REPORT)['run'], r'continue-on-error|\|\|\s*true\b|set \+e')
+        self.assertNotIn('continue-on-error', _step(REPORT))
 
 
 class InputsStepTests(unittest.TestCase):
