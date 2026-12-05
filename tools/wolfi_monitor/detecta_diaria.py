@@ -78,7 +78,7 @@ import os
 import re
 import sys
 
-from . import alias_ghsa, apkindex, dado_seletor, fetch, sbom_dono, severidade, subpacotes
+from . import alias_ghsa, apkindex, dado_seletor, embutidos, fetch, sbom_dono, severidade, subpacotes
 
 RELEASE_NOVA, ROTA_ALTERNATIVA, REGISTRAR, SAIDA = 'RELEASE_NOVA', 'ROTA_ALTERNATIVA', 'REGISTRAR', 'SAIDA'
 NENHUMA, INDETERMINADO, SEM_RELEASE_STABLE = 'NENHUMA', 'INDETERMINADO', 'SEM_RELEASE_STABLE'
@@ -90,8 +90,8 @@ IDADE_MAXIMA = timedelta(hours=24)          # the age node_freshness accepts for
 CORRIGIDO, SEM_CORRECAO, SO_EM_OUTRA_LINHA = 'CORRIGIDO', 'SEM_CORRECAO', 'SO_EM_OUTRA_LINHA'
 # the document of each vendor source that dates the releases (the start of the window, D21-R1)
 FONTE_DA_DATA = {'node': 'index', 'go': 'historico', 'dotnet': 'releases', 'python': 'releases', 'java': 'latest'}
-FORMATO_DADOS = 3     # 1: e942f520; 2: official severity, window state and sources; 3: GHSA joined by alias (additive,
-                      # ``esquema`` stays 1)
+FORMATO_DADOS = 4     # 1: e942f520; 2: official severity, window state and sources; 3: GHSA joined by alias; 4: npm
+                      # components read from the owner APKs (``embutido``); all additive, ``esquema`` stays 1
 GRAVE, LEVE = 'GRAVE', 'LEVE'          # the policy class of a finding by its official severity; else INDETERMINADA
 # Wolfi side of one finding, from the class of the #111 classifier (CL-14 §9.2)
 INSTALAVEL, NAO_INSTALAVEL, SEM_PROVA, NAO_AFETADO = 'INSTALAVEL', 'NAO_INSTALAVEL', 'SEM_PROVA', 'NAO_AFETADO'
@@ -666,10 +666,14 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
             necessaria = min(_numeros(c.corrigida) for c in aplicaveis)
             alvos_wolfi = [(c.pacote, c.corrigida) for c in aplicaveis]
         else:
-            sem_versao = derivadas[0] if derivadas else None
-            motivo = sem_versao.motivo if sem_versao else ''
-            wolfi = NAO_AFETADO if motivo.startswith(sbom_dono.NAO_AFETADO) else \
-                SO_EM_OUTRA_LINHA if motivo.startswith(sbom_dono.SO_EM_OUTRA_LINHA) else SEM_PROVA
+            sem_versao, wolfi = _sem_versao_do_dono(derivadas)
+            embutido = _embutido(dono, achado, wolfi_arq) if wolfi == SEM_PROVA else None
+            if embutido is not None:         # an npm component: the owner APKs themselves answer (``embutidos``)
+                item['embutido'] = embutido
+                if embutido['estado'] in (INSTALAVEL, NAO_INSTALAVEL):
+                    wolfi = embutido['estado']
+                if embutido['estado'] == INSTALAVEL:
+                    alvos_wolfi = [tuple(embutido['alvo'])]
     else:
         wolfi = _DO_CL14.get(classe, SEM_PROVA)
         necessaria = _numeros(achado['corrigida']) if achado['corrigida'] else None
@@ -692,6 +696,75 @@ def _avaliar_achado(p, achado, classe, lacuna, classificador, secdb, linha_lida,
             acao = INDETERMINADO
     item['acao'] = acao
     return item
+
+
+def _sem_versao_do_dono(derivadas):
+    """``(the first derived fix, Wolfi state)`` when no owner fix carries a version: declared not affected, fixed only
+    on another line, or ``SEM_PROVA``."""
+    sem_versao = derivadas[0] if derivadas else None
+    motivo = sem_versao.motivo if sem_versao else ''
+    return sem_versao, (NAO_AFETADO if motivo.startswith(sbom_dono.NAO_AFETADO) else
+                        SO_EM_OUTRA_LINHA if motivo.startswith(sbom_dono.SO_EM_OUTRA_LINHA) else SEM_PROVA)
+
+
+def dono_do_embutido(dono, achado):
+    """For an npm language finding the SBOM gives an owner: ``(owner APK, component, None)`` when exactly one APK owns
+    it, ``(None, component, reason)`` otherwise; None for any other finding (``embutidos`` does not apply)."""
+    if achado['classe_trivy'] == sbom_dono.OS_PKGS or dono.classe != sbom_dono.PELO_SBOM:
+        return None
+    componente = embutidos.componente_npm(achado['purl'])
+    if componente is None:
+        return None
+    if len(dono.apks) != 1:
+        return None, componente[0], f'{len(dono.apks)} APKs donos no SBOM'
+    if componente[1] != achado['instalada']:
+        return None, componente[0], 'a versão do PURL difere da instalada do achado'
+    return dono.apks[0], componente[0], None
+
+
+def apks_do_embutido(dono, achado, secdb, wolfi_arq):
+    """The ``(name, version)`` of the owner APKs the embedded reading of one finding needs: the installed one and the
+    newest of the signed index (one pair when they are the same); empty when it does not apply. The capture asks
+    exactly these, so the two sides never disagree."""
+    if achado['classe_trivy'] == sbom_dono.OS_PKGS or dono.classe != sbom_dono.PELO_SBOM:
+        return ()
+    derivadas = sbom_dono.correcoes_do_dono(dono, achado['id'], achado['instalada'], achado['corrigida'], secdb)
+    if any(c.corrigida is not None for c in derivadas) or _sem_versao_do_dono(derivadas)[1] != SEM_PROVA:
+        return ()
+    aplicavel = dono_do_embutido(dono, achado)
+    if aplicavel is None or aplicavel[0] is None:
+        return ()
+    apk = aplicavel[0]
+    compare, valid = wolfi_arq['comparador']
+    novo = embutidos.mais_novo(wolfi_arq['indice'], apk.nome, compare, valid)
+    return tuple((apk.nome, versao) for versao in dict.fromkeys((apk.versao, novo) if novo else (apk.versao,)))
+
+
+def _embutido(dono, achado, wolfi_arq):
+    """The ``embutido`` of one finding (``embutidos.decidir`` over the captured owner APKs), or None when it does not
+    apply or the loader did not read owner APKs (a caller without them keeps the earlier result)."""
+    if not wolfi_arq or 'apks' not in wolfi_arq:
+        return None
+    aplicavel = dono_do_embutido(dono, achado)
+    if aplicavel is None:
+        return None
+    apk, componente, motivo = aplicavel
+    if apk is None:
+        return {'estado': SEM_PROVA, 'componente': componente, 'motivo': motivo}
+    compare, valid = wolfi_arq['comparador']
+    novo = embutidos.mais_novo(wolfi_arq['indice'], apk.nome, compare, valid)
+    base = {'componente': componente, 'dono': apk.nome, 'instalado': apk.versao, 'mais_novo': novo}
+    if novo is None:
+        return {**base, 'estado': SEM_PROVA, 'motivo': f'{apk.nome} ausente do índice assinado'}
+    lidos = {}
+    for versao in dict.fromkeys((apk.versao, novo)):
+        lido = wolfi_arq['apks'].get((apk.nome, versao))
+        if not isinstance(lido, embutidos.ApkLido):
+            return {**base, 'estado': SEM_PROVA, 'motivo': f'{apk.nome} {versao}: {lido or "APK não capturado"}'}
+        lidos[versao] = lido
+    decisao = embutidos.decidir(componente, achado['instalada'], achado['corrigida'], lidos[apk.versao], lidos[novo])
+    return {**base, 'estado': decisao.estado, 'motivo': decisao.motivo,
+            'caminhos': [list(c) for c in decisao.caminhos], **({'alvo': list(decisao.alvo)} if decisao.alvo else {})}
 
 
 def _receitas(runtime, monitor, historico, agora, gatilhos):
@@ -901,7 +974,8 @@ def _carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
         fontes['apkindex'][arq] = {'url': entrada.get('url') or f'{fonte_indice}/{arq}/APKINDEX.tar.gz',
                                    'sha256': entrada['sha256'], 'obtido_em': entrada['obtido_em'],
                                    'assinatura': 'verificada com a chave fixada'}
-        wolfi[arq] = {'indice': objetos[arq], 'comparador': comparador, 'fonte': fontes['apkindex'][arq]}
+        wolfi[arq] = {'indice': objetos[arq], 'comparador': comparador, 'fonte': fontes['apkindex'][arq],
+                      'apks': _apks_dono(base, m, arq, objetos[arq], agora, fontes)}
     severidades, falhas = {}, 0
     for identificador, entrada in (m.get('registros_cve') or {}).items():
         fonte = _fonte(entrada, f'registro {identificador}', agora)
@@ -966,6 +1040,45 @@ def _carregar(caminho_manifesto, agora, catalogo, chave_fixada=None):
     return {'unidades': unidades, 'secdb': secdb, 'indices': indices, 'fornecedores': fornecedores,
             'monitor': monitor, 'historico': m.get('historico_receitas') or {}, 'fonte_indice': fonte_indice,
             'severidades': severidades, 'wolfi': wolfi, 'fontes': fontes, 'aliases': aliases}
+
+
+def _apks_dono(base, m, arq, indice, agora, fontes):
+    """The owner APKs the capture read for ``arq`` (``embutidos``): ``{(name, version): ApkLido or the reason}``.
+
+    Each file is checked against its SHA-256 and capture instant like every input, and then bound to the verified
+    index of the architecture; an APK that does not bind stays as the reason, and nothing of it is read."""
+    lidos, registro = {}, {}
+    for nome, versoes in ((m.get('apks_dono') or {}).get(arq) or {}).items():
+        for versao, entrada in (versoes or {}).items():
+            rotulo = f'APK dono {arq} {nome} {versao}'
+            if not embutidos.url_valida(nome, versao) or not isinstance(entrada, dict):
+                raise EntradaInvalida(f'{rotulo}: nome, versão ou entrada fora do formato')
+            if entrada.get('falha'):
+                lido = f'a captura falhou: {entrada["falha"]}'
+                fonte = {k: entrada.get(k) for k in ('url', 'obtido_em', 'falha')}
+            else:
+                fonte = _fonte(entrada, rotulo, agora)
+                try:
+                    lido = embutidos.ler_apk(_ler(base, entrada, rotulo), nome, versao, indice.exact(nome, versao))
+                except embutidos.ApkInvalido as exc:
+                    lido = f'não se vincula ao índice assinado: {exc}'
+            lidos[(nome, versao)] = lido
+            registro[f'{nome} {versao}'] = {**fonte, 'estado': 'LIDO' if isinstance(lido, embutidos.ApkLido) else lido}
+    fontes.setdefault('apks_dono', {})[arq] = registro
+    return lidos
+
+
+def pedidos_de_apk(entradas):
+    """``{arch: [(name, version), ...]}``: the owner APKs the embedded reading of every finding of ``entradas`` (the
+    answer of ``carregar``) needs, in a stable order (``apks_do_embutido``)."""
+    pedidos = {arq: {} for arq in ARQUITETURAS}
+    for _, plataformas in entradas['unidades'].values():
+        for p in plataformas:
+            for achado in p.achados:
+                dono = p.sbom.dono(achado['classe_trivy'], achado['purl'])
+                for par in apks_do_embutido(dono, achado, entradas['secdb'], entradas['wolfi'][p.arquitetura]):
+                    pedidos[p.arquitetura][par] = None
+    return {arq: list(pares) for arq, pares in pedidos.items()}
 
 
 def _aliases(base, m, agora, fontes):

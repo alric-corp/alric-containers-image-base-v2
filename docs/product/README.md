@@ -2,8 +2,8 @@
 
 Este guia explica o que a Factory Distroless V2 entrega, como consumir as imagens e o que
 já foi provado. Ele serve a três públicos: quem consome as imagens, quem acompanha o projeto
-(liderança) e quem está entrando no time. A documentação técnica de manutenção é outra
-entrega e não está aqui.
+(liderança) e quem está entrando no time. Quem mantém e opera a Factory lê o
+[guia técnico](../technical/README.md); o [README do repositório](../../README.md) aponta para os dois.
 
 **Como ler o estado.** Cada afirmação sobre o que existe aparece em uma de quatro classes
 separadas (seção 7): implementado e integrado, validado offline, demonstrado no DEV, e planejado
@@ -33,6 +33,24 @@ Benefícios concretos:
 - **Promoção explícita.** Nada vira `stable` sem a aprovação registrada de uma release e sem os
   verificadores aprovarem o digest.
 - **Duas arquiteturas.** O build produz `linux/amd64` e `linux/arm64` no mesmo índice.
+
+### 1.1 Visão geral
+
+```mermaid
+flowchart LR
+    CAT["Catálogo<br/>12 unidades, runtime e dev"] --> BLD["Construir e verificar<br/>apko, SBOM, scan"]
+    BLD --> PUB["Publicar por digest<br/>registro privado DEV"]
+    PUB --> SIG["Assinar<br/>Cosign keyless, SBOM, proveniência"]
+    SIG --> REL["Registrar a release e aprovar por política<br/>consumer smoke e gates"]
+    REL --> PRO["Promover<br/>tag stable e recibo"]
+    PRO --> APP["Aplicação consome<br/>pelo digest e verifica"]
+    REL -.-> HLT["Leitura independente e saúde<br/>só leitura"]
+```
+
+*Legenda:* as caixas contínuas são a cadeia, uma etapa por workflow. A linha tracejada só lê.
+*Explicação:* a imagem só chega a quem consome depois de passar por todas as etapas, e cada etapa recusa em vez de
+seguir quando a evidência anterior não existe. A figura mostra o desenho, não o que já foi demonstrado: a seção 7 diz
+o que foi.
 
 A V2 é uma reescrita, não uma migração da V1. A V1 foi aposentada na AWS pelo Owner em 2026-10-23
 e este guia não herda comportamento dela: cada capacidade descrita aqui tem prova na V2.
@@ -147,6 +165,10 @@ conferência dos resultados, está em
 - **Atualizar:** o consumidor troca o digest de forma deliberada, depois de a release nova ser
   promovida. Não há atualização automática do seu `FROM`.
 
+Para verificar a assinatura, o SBOM e a proveniência de um digest antes de usá-lo, e para saber como a leitura do
+registro é concedida, siga a [jornada do consumidor](../engineering/jornada-consumidor-v2.md). Esse documento é a
+fonte desses passos; este guia não os repete.
+
 ## 4. Garantias e o que cada uma significa
 
 | Garantia | O que significa | O que **não** significa |
@@ -207,6 +229,15 @@ Os arquivos dos workflows ficam em `.github/workflows/`: `build-scan-publish-dev
 `inspect-dev.yml` e `health-collect-dev.yml` só leem. Os demais (`ci.yml` e os de conformidade
 S3 e ECR) validam a plataforma.
 
+**Detecção e decisão de ciclo.** Em volta da cadeia há workflows de apoio. `cycle-dev.yml` despacha as etapas em
+ordem e para na primeira falha; `cycle-schedule.yml` decide, duas vezes por dia, se um ciclo é necessário, registra a
+decisão e, com a variável `CYCLE_DEV_SCHEDULE_ENABLED` ligada, despacha o ciclo elegível; `cycle-observe-dev.yml`,
+`cycle-facts.yml` e `self-healing-detection-dev.yml` observam e coletam evidência sem promover nada. Todos são manuais,
+exceto o avaliador agendado. A primeira execução completa de um ciclo DEV está comprovada pelo run `47062837709`
+(`nodejs24`, despacho manual); um ciclo agendado que chegue à promoção **ainda não está comprovado** (seção 7.4). O
+catálogo de todos os workflows, com gatilho e
+permissões, está no [capítulo 3 do guia técnico](../technical/03-workflows.md).
+
 ## 6. Quando algo falha
 
 | Situação | Comportamento | Onde está provado |
@@ -219,6 +250,26 @@ S3 e ECR) validam a plataforma.
 
 Uma falha de build antes da promoção **não** é um estado terminal gravado como `FAILED`: ela é um
 resultado de run, sem registro de release.
+
+### 6.1 Decisão de atualização e de falha
+
+```mermaid
+flowchart TD
+    S["Novo pacote ou CVE publicado upstream"] --> Q{"Existe versão corrigida<br/>instalável?"}
+    Q -->|sim| R["Atualizar a definição da unidade<br/>por PR revisado"]
+    R --> B["Nova release: construir, verificar,<br/>assinar, registrar, aprovar, promover"]
+    B --> OK["Aplicação atualiza o digest fixado"]
+    Q -->|não| BLK["Unidade bloqueada<br/>sem exceção automática"]
+    BLK --> W["Aguardar o upstream<br/>ou usar outra unidade"]
+    B -->|falha em qualquer etapa| STP["Para na etapa<br/>stable não se move"]
+    STP --> INS["Ler o estado<br/>e corrigir a causa"]
+```
+
+*Legenda:* o losango é uma decisão; "Para" é um ponto de parada seguro. *Explicação:* uma atualização é sempre uma
+**nova release** com um novo digest, e o digest antigo continua válido para quem o fixou. Uma falha antes da promoção é
+resultado de run, sem recibo de release. O caso hoje bloqueado por versão corrigida ainda não publicada é o da
+`nodejs22` (seção 7.3). Para pinos da receita da rota A do Node existe um caminho mecânico, manual e desligado por
+padrão, descrito no [capítulo 6 do guia técnico](../technical/06-atualizar-componentes.md).
 
 ## 7. Estado do projeto, em quatro classes
 
@@ -240,7 +291,7 @@ Está no ramo `develop` (testado por CI):
 - O registro de release e a aprovação para **várias unidades** (Issue #117, F-1), sobre o modelo
   de registros, com revisão independente PASS (comentário 6888396471).
 - Política de promoção DEV (`policies/promotion/DEV.json`) com as doze unidades. A política HOM
-  existe, desabilitada.
+  existe e está habilitada só para `nodejs24`.
 - Roteiros e contratos em `docs/engineering/` e decisões em `docs/adr/`.
 
 ### 7.2 Validado offline
@@ -284,6 +335,12 @@ Executado de verdade no ambiente DEV, com evidência publicada:
   imagem `python3-14` em `linux/arm64` nativo ([#177, comentário 6898105363](https://github.com/alric-corp/alric-containers-image-base-v2/issues/177#issuecomment-6898105363)).
   Limites: o run usou um ramo candidato que **não está integrado** em `develop`; esse lote não foi
   assinado, registrado, aprovado nem promovido.
+- **Primeira execução completa do ciclo DEV e prova D54** (`nodejs24`, D54 de 03/12): o run
+  [47062837709](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47062837709), por despacho
+  manual autenticado, rodou build, assinatura, registro, smoke, aprovação, promoção para `stable` e leitura
+  independente, todos em success, com a release `r47062944127-a1`
+  ([#179, comentário 7372105461](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372105461);
+  conferência da OP 1 no [comentário 7372109268](https://github.com/alric-corp/alric-containers-image-base-v2/issues/179#issuecomment-7372109268)).
 
 ### 7.4 Planejado ou pendente
 
@@ -296,9 +353,18 @@ Não use como pronto:
 - **F-4 (#125):** workflow só de leitura para a leitura independente do estado.
 - **12/12 unidades em `stable`**: depende da `nodejs22` e da primeira cadeia de `go1-27`, `nodejs26` e
   `python3-15`, depois do apply dos seis repositórios (D17).
-- **HOM** (ambiente de homologação): política desabilitada, sem operação.
-- **Automação programada:** hoje todos os workflows da cadeia são disparados manualmente. Não há
-  agendamento de rebuild nem de detecção de versões novas em funcionamento.
+- **HOM** (ambiente de homologação): a fundação está provisionada e o read-back D57 hospedado terminou em PASS (run
+  47057470873). Os três workflows de HOM estão instalados (PR #357) e a política de promoção HOM está habilitada só para
+  `nodejs24`. A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
+  na leitura independente (aceite no #42, comentário 7399010511). Isso vale para essa unidade e essa release; não use
+  HOM como ambiente de consumo.
+- **Automação programada:** o avaliador agendado (`cycle-schedule.yml`) decide, registra e, com a variável
+  `CYCLE_DEV_SCHEDULE_ENABLED` ligada (desde 2026-12-03T08:29:20Z, #179, comentário 7372355683), despacha o ciclo
+  elegível. O primeiro evento agendado, run `47116615496`, despachou um ciclo de `go1-26` que parou em `HOLD` antes do
+  registro porque a `develop` avançou durante o ciclo (#179, comentário 7380229789); esse `HOLD` foi encerrado de forma
+  governada (`CLOSED_AFTER_DEVELOP_MOVED`, run `47257725340`, #235, comentário 7399897036). Um ciclo agendado que chegue à
+  promoção **ainda não está comprovado**. Rebuild periódico e detecção automática de versões novas não estão em
+  operação.
 
 ## 8. Limites e riscos conhecidos
 
@@ -310,8 +376,8 @@ Não use como pronto:
 - **Plataformas.** Consumo comprovado só em `linux/arm64` nativo e `linux/amd64` emulado, e só nas
   imagens citadas.
 - **Evidência situada no tempo.** Leituras do registro valem para o momento em que foram feitas.
-- **Ambiente.** Só existe o ambiente DEV. O registro é privado e o acesso é concedido
-  individualmente.
+- **Ambiente.** O único ambiente com imagens promovidas é o DEV. A HOM tem fundação provisionada, sem
+  promoção. O registro é privado e o acesso é concedido individualmente.
 - **Scan.** Um digest aprovado hoje pode ter CVE publicada amanhã. A atualização é uma nova release.
 - **Recuperação.** A leitura (`reconcile --mode inspect`), o reparo (`reconcile --mode repair`) e
   a retomada (`promote --resume`) valem no alcance descrito nos contratos de `docs/engineering/`,
@@ -346,4 +412,4 @@ a revisão, a CI e a decisão do Owner registrada no #124; o candidato local nã
 | **Attestation** | Declaração assinada anexada a um digest (SBOM, proveniência) |
 | **Keyless** | Assinatura sem chave de longa duração, com identidade do workflow |
 | **Distroless** | Imagem sem shell nem gerenciador de pacotes |
-| **DEV / HOM** | Ambiente de desenvolvimento (ativo) / homologação (planejado) |
+| **DEV / HOM** | Ambiente de desenvolvimento (ativo) / homologação (fundação provisionada, sem promoção) |

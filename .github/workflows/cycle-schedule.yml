@@ -1,5 +1,7 @@
 # The evaluate job reads the catalog and records the decision. The separate dispatch job can hand
 # one eligible unit to cycle-dev.yml. Cron dispatch is enabled by the repository activation variable.
+# The self-healing job takes at most one step of the daily chain of #215 per slot (the detection, then the summary on
+# #214), with its intent recorded before the request; it is enabled by its own variable, SELF_HEALING_SCHEDULE_ENABLED.
 name: Factory - Agendamento do ciclo DEV (avaliacao)
 run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
 
@@ -33,6 +35,11 @@ on:
         required: false
         default: '120'
         type: string
+      self_healing_step:
+        description: Take one step of the daily self-healing chain (the detection, then the summary) as a manual proof
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -386,3 +393,78 @@ jobs:
             --history-artifact-id "$PIN_HISTORY_ID" --history-artifact-sha256 "$PIN_HISTORY_SHA256" \
             --merge-operation "$MERGE_OPERATION" --merge-reads "$MERGE_READS" \
             --merge-intent-id "$MERGE_INTENT_ID" --merge-intent-sha256 "$MERGE_INTENT_SHA256"
+
+  self-healing:
+    name: Advance the daily self-healing chain
+    # after the cycle dispatch (which waits for the evaluation): a cycle it dispatched is an active run here
+    needs: dispatch
+    if: "!cancelled() && github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && vars.SELF_HEALING_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.self_healing_step == true))"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    env:
+      SELF_HEALING_SCHEDULE_ENABLED: ${{ vars.SELF_HEALING_SCHEDULE_ENABLED }}
+      SELF_HEALING_STEP: ${{ inputs.self_healing_step }}
+      SCHEDULE_CRON: ${{ github.event.schedule }}
+    steps:
+      - name: Check the self-healing authority
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == alric-corp/alric-containers-image-base-v2 ]] || exit 2
+          [[ "$GITHUB_REF" == refs/heads/develop ]] || exit 2
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/cycle-schedule.yml@$GITHUB_REF" ]] || exit 2
+          case "$GITHUB_EVENT_NAME" in
+            schedule) [[ "$SELF_HEALING_SCHEDULE_ENABLED" == true && "$SCHEDULE_CRON" == '17 */2 * * *' ]] || exit 2 ;;
+            workflow_dispatch) [[ "$SELF_HEALING_STEP" == true ]] || exit 2 ;;
+            *) exit 2 ;;
+          esac
+      - name: Check out the scheduled source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Prepare the self-healing step
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 2
+          mkdir "$RUNNER_TEMP/self-healing-step"
+          python3 -I -B pipeline/scripts/self_healing_schedule.py prepare --intent-out "$RUNNER_TEMP/self-healing-step/intent.json"
+      - name: Record the self-healing intent
+        id: intent
+        if: steps.prepare.outputs.action == 'DETECCAO' || steps.prepare.outputs.action == 'RESUMO'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-healing-intent-${{ steps.prepare.outputs.intent_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/self-healing-step/intent.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Dispatch the self-healing step
+        id: send
+        if: steps.intent.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INTENT_NAME: self-healing-intent-${{ steps.prepare.outputs.intent_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          INTENT_ID: ${{ steps.intent.outputs.artifact-id }}
+          INTENT_SHA256: ${{ steps.intent.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          python3 -I -B pipeline/scripts/self_healing_schedule.py send --intent-name "$INTENT_NAME" \
+            --intent-artifact-id "$INTENT_ID" --intent-artifact-sha256 "$INTENT_SHA256" \
+            --receipt-out "$RUNNER_TEMP/self-healing-step/receipt.json"
+      - name: Record the self-healing receipt
+        if: "!cancelled() && steps.send.outputs.receipt_written == 'true'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-healing-dispatch-${{ steps.prepare.outputs.intent_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/self-healing-step/receipt.json
+          if-no-files-found: error
+          retention-days: 90

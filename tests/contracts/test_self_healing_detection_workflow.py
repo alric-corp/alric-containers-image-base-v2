@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = 'self-healing-detection-dev.yml'
 ORIGIN = 'alric-corp/alric-containers-image-base-v2'
 PREFIX = 'self-healing-detection-r'
+# the intent of the scheduled link of #215 only names the run; empty, the title is the one of before
+TITLE = "run-name: detecta DEV at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}"
 
 
 class DetectorWorkflowTest(unittest.TestCase):
@@ -24,7 +26,7 @@ class DetectorWorkflowTest(unittest.TestCase):
 
     def test_manual_protected_develop_and_exact_sha(self):
         self.assertEqual(set(self.workflow['on']), {'workflow_dispatch'})
-        self.assertEqual(set(self.workflow['on']['workflow_dispatch']['inputs']), {'sha', 'stable_reads'})
+        self.assertEqual(set(self.workflow['on']['workflow_dispatch']['inputs']), {'sha', 'stable_reads', 'intent'})
         origin = self.steps['Verify the protected dispatch']['run']
         sha = '1' * 40
         environment = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': ORIGIN,
@@ -39,6 +41,17 @@ class DetectorWorkflowTest(unittest.TestCase):
         check = self.steps['Check out the authorized commit']['with']
         self.assertEqual(check['ref'], '${{ inputs.sha }}')
         self.assertIs(check['persist-credentials'], False)
+
+    def test_the_intent_only_names_the_run(self):
+        text = (ROOT / '.github/workflows' / WORKFLOW).read_text()
+        self.assertEqual(next(line for line in text.splitlines() if line.startswith('run-name:')), TITLE)
+        intent = self.workflow['on']['workflow_dispatch']['inputs']['intent']
+        self.assertEqual((intent['type'], intent['required'], intent['default']), ('string', False, ''))
+        self.assertNotIn('intent', json.dumps(self.workflow['jobs']))
+        self.assertEqual(text.count('inputs.intent'), 2)
+        # the scheduled link passes stable_reads=auto; the reads are still authenticated by the collect step
+        self.assertIn('ou auto', self.workflow['on']['workflow_dispatch']['inputs']['stable_reads']['description'])
+        self.assertIn('--read-runs "$STABLE_READS"', self.steps['Authenticate the stable reports and SPDX']['run'])
 
     def test_github_read_token_is_confined_to_fetching_bounded_evidence(self):
         self.assertEqual(self.workflow['permissions'], {'contents': 'read'})

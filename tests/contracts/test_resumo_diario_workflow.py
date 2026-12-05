@@ -12,13 +12,18 @@ It reads the detection, the chain and the origins and posts one comment. The con
 - the closed list of steps, no dispatch input interpolated into a shell, no continue-on-error;
 - the token is handed to the two steps that call GitHub (build and publish) and to no other, and both run the script
   isolated; the publish step runs only when the build says there is something to publish;
-- the record is uploaded always, with the declared name and the 90 days of the policy.
+- the record is uploaded always, with the declared name and the 90 days of the policy;
+- the optional input ``intent`` (the scheduled link of #215) only names the run: it is in the title and nowhere else;
+- the optional inputs ``detection_attempt`` and ``detection_digest`` (the same link, review 7423688078) pin the attempt the
+  link authenticated and the digest of its artifact; the guard takes them only with a named ``detection_run``;
+- without the three, the workflow is, byte for byte, the one of before (``BEFORE_SHA256``): the manual path is today's.
 
 What it does not cover: what the run does (build_tests/test_resumo_diario*.py) and the real GitHub.
 Standard library only; no network, no AWS, no git.
 """
 from importlib import util
 from pathlib import Path
+import hashlib
 import json
 import re
 import subprocess
@@ -32,8 +37,31 @@ TEXT = WORKFLOW.read_text(encoding='utf-8')
 NAMES = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
          'Build the summary', 'Publish the summary on the parent item', 'Upload the record of the run')
 ENV = {'DISPATCH_SHA': '${{ inputs.sha }}', 'FIRST_RUN': '${{ inputs.first_run }}',
-       'DETECTION_RUN': '${{ inputs.detection_run }}'}
+       'DETECTION_RUN': '${{ inputs.detection_run }}', 'DETECTION_ATTEMPT': '${{ inputs.detection_attempt }}',
+       'DETECTION_DIGEST': '${{ inputs.detection_digest }}'}
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-artifact')
+# the title with the intent of the scheduled link (#215), the one of before, and the input that carries it
+TITLE = "run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}"
+TITLE_BEFORE = 'run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}'
+INTENT_INPUT = ("      intent:\n"
+                "        description: Optional. The intent token of the cadence link of the daily detection; it only names the run and nothing reads it\n"
+                "        required: false\n        default: ''\n        type: string\n")
+BEFORE_SHA256 = '5721287b67838f6ba6f55b409c359dcf653580715836e894a5735db6b4e24c71'   # the file at 48ee71a8, before the input
+# the text the pinned attempt added (review 7423688078), each piece exactly once
+PINNED = (
+    ("      detection_attempt:\n"
+     "        description: Optional, with detection_run. The attempt to consume instead of the current one, the one the cadence link authenticated\n"
+     "        required: false\n        default: ''\n        type: string\n"
+     "      detection_digest:\n"
+     "        description: Optional, with detection_attempt. The digest of the artifact of that attempt the link admitted; another one refuses\n"
+     "        required: false\n        default: ''\n        type: string\n", ''),
+    ("      DETECTION_ATTEMPT: ${{ inputs.detection_attempt }}\n      DETECTION_DIGEST: ${{ inputs.detection_digest }}\n", ''),
+    ('          [[ "$DETECTION_ATTEMPT" =~ ^([1-9][0-9]{0,2})?$ ]] || fail "detection_attempt is empty or an attempt number"\n'
+     '          [[ "$DETECTION_DIGEST" =~ ^(sha256:[0-9a-f]{64})?$ ]] || fail "detection_digest is empty or a SHA-256 digest"\n'
+     '          [ -z "$DETECTION_ATTEMPT$DETECTION_DIGEST" ] || [ -n "$DETECTION_RUN" -a -n "$DETECTION_ATTEMPT" ] || fail "an attempt is of a named detection_run"\n', ''),
+    (' --detection-run "$DETECTION_RUN" \\\n            --detection-attempt "$DETECTION_ATTEMPT" --detection-digest "$DETECTION_DIGEST"\n',
+     ' --detection-run "$DETECTION_RUN"\n'),
+)
 TOKEN_STEPS = ('Build the summary', 'Publish the summary on the parent item')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
                   'workflow_call', 'environment:', 'secrets.', 'vars.', 'toJSON', 'pull_request', 'push:',
@@ -52,6 +80,11 @@ def _code(text):
     return re.sub(r'(?m)^\s*#.*$', '', text)
 
 
+def _without_title(text):
+    """The text with the one pinned title line left out: ``format(`` is allowed there and nowhere else."""
+    return text.replace(TITLE + '\n', '', 1)
+
+
 def problems(text):
     """The reasons a text is not the closed contract; the empty list is the contract."""
     out = []
@@ -62,7 +95,16 @@ def problems(text):
     if sorted(doc.get('on', {})) != ['workflow_dispatch']:
         out.append('the only trigger is the manual dispatch')
     inputs = doc.get('on', {}).get('workflow_dispatch', {}).get('inputs', {})
-    if set(inputs) != {'sha', 'first_run', 'detection_run'} \
+    intent = inputs.get('intent', {})
+    if not any(line == TITLE for line in text.splitlines()) or text.count('inputs.intent') != 2 \
+            or set(intent) != {'description', 'required', 'default', 'type'} or intent.get('type') != 'string' \
+            or intent.get('required') is not False or intent.get('default') != '':
+        out.append('the optional intent (string, empty by default) is in the pinned title and read nowhere else')
+    for name in ('detection_attempt', 'detection_digest'):
+        item = inputs.get(name, {})
+        if (item.get('type'), item.get('required'), item.get('default')) != ('string', False, ''):
+            out.append(f'{name} is an optional string, empty by default')
+    if set(inputs) != {'sha', 'first_run', 'detection_run', 'intent', 'detection_attempt', 'detection_digest'} \
             or inputs.get('sha', {}).get('type') != 'string' or inputs.get('sha', {}).get('required') is not True \
             or inputs.get('first_run', {}).get('type') != 'boolean' or inputs.get('first_run', {}).get('default') is not False \
             or inputs.get('first_run', {}).get('required') is not False \
@@ -102,12 +144,14 @@ def problems(text):
     if checkout.get('with', {}).get('ref') != '${{ inputs.sha }}' or checkout.get('with', {}).get('persist-credentials') is not False:
         out.append('the checkout is of the sha input and keeps no credential')
     if job.get('env') != ENV:
-        out.append('the job env is the three dispatch inputs')
+        out.append('the job env is the five dispatch inputs the job reads')
     guard = next((step.get('run', '') for step in steps if step.get('name') == NAMES[0]), '')
     for line in ('case "$GITHUB_EVENT_NAME" in', 'workflow_dispatch) ;;', '*) fail "manual dispatch required" ;;',
                  '[ "$GITHUB_REF" = refs/heads/develop ]', '[ "$DISPATCH_SHA" = "$GITHUB_SHA" ]',
                  '[[ "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ]]', '[[ "$FIRST_RUN" =~ ^(true|false)$ ]]',
-                 '[[ "$DETECTION_RUN" =~ ^([1-9][0-9]{0,18})?$ ]]', '.github/workflows/resumo-diario.yml@$GITHUB_REF'):
+                 '[[ "$DETECTION_RUN" =~ ^([1-9][0-9]{0,18})?$ ]]', '.github/workflows/resumo-diario.yml@$GITHUB_REF',
+                 '[[ "$DETECTION_ATTEMPT" =~ ^([1-9][0-9]{0,2})?$ ]]', '[[ "$DETECTION_DIGEST" =~ ^(sha256:[0-9a-f]{64})?$ ]]',
+                 '[ -z "$DETECTION_ATTEMPT$DETECTION_DIGEST" ] || [ -n "$DETECTION_RUN" -a -n "$DETECTION_ATTEMPT" ]'):
         if line not in guard:
             out.append(f'the guard does not check {line}')
     for name in ('GITHUB_TOKEN', 'GH_TOKEN', 'github.token'):
@@ -124,7 +168,7 @@ def problems(text):
     if tuple(actions) != ALLOWED_ACTIONS:
         out.append('checkout, Python and artifact actions only, in that order')
     for token in FORBIDDEN_TEXT:
-        if token in _code(text):
+        if token in _code(_without_title(text)):
             out.append(f'text {token!r} is not allowed')
     return out
 
@@ -139,9 +183,23 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
         self.assertNotRegex(_code(TEXT), r'(?m)^\s*(schedule|push|pull_request\w*|workflow_run|workflow_call|repository_dispatch):')
         self.assertNotIn('cron', _code(TEXT))
 
-    def test_the_title_is_a_plain_text_with_no_input_and_no_function(self):
+    def test_the_title_is_the_one_of_before_plus_only_the_optional_intent(self):
         name = next(line for line in TEXT.splitlines() if line.startswith('run-name:'))
-        self.assertEqual(name, 'run-name: resumo diario ${{ github.event_name }} at ${{ github.sha }}')
+        self.assertEqual(name, TITLE)
+        # with an empty intent the expression is '' and the title is the one of before
+        self.assertTrue(TITLE.startswith(TITLE_BEFORE + '${{ inputs.intent && '))
+
+    def test_without_the_link_inputs_the_workflow_is_the_one_of_before_byte_for_byte(self):
+        # #215/7421290241: the intent changes nothing the summary reads, publishes or decides; the pinned attempt (review
+        # 7423688078) is the only other text, so the manual path, with the three inputs empty, is the one of before
+        self.assertEqual(TEXT.count(INTENT_INPUT), 1)
+        before = TEXT.replace(TITLE, TITLE_BEFORE, 1).replace(INTENT_INPUT, '', 1)
+        for added, original in PINNED:
+            self.assertEqual(before.count(added), 1, added[:60])
+            before = before.replace(added, original, 1)
+        self.assertEqual(hashlib.sha256(before.encode('utf-8')).hexdigest(), BEFORE_SHA256)
+        doc = load(TEXT)
+        self.assertNotIn('intent', json.dumps(doc['jobs']))
 
     def test_the_two_token_steps_run_the_build_and_the_publish_once_each_and_in_that_order(self):
         steps = load(TEXT)['jobs']['summary']['steps']
@@ -191,6 +249,22 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
             script = 'fail() { exit 2; }\n' + lines[1] + '\nexit 0\n'
             self.assertEqual(subprocess.run(['bash', '-c', script], env={'DETECTION_RUN': value, 'PATH': '/usr/bin:/bin'}).returncode,
                              2, repr(value))
+
+    def test_the_pinned_attempt_guard_takes_an_attempt_of_a_named_run_or_nothing(self):
+        guard = next(s for s in load(TEXT)['jobs']['summary']['steps'] if s['name'] == NAMES[0])['run']
+        lines = [line.strip() for line in guard.splitlines()
+                 if line.strip().startswith(('[[ "$DETECTION_ATTEMPT"', '[[ "$DETECTION_DIGEST"', '[ -z "$DETECTION_ATTEMPT'))]
+        self.assertEqual(len(lines), 3)
+        script = 'fail() { exit 2; }\n' + '\n'.join(lines) + '\nexit 0\n'
+        digest = 'sha256:' + 'd' * 64
+        for run, attempt, value, status in (('', '', '', 0),                   # the manual path: nothing pinned
+                                            ('500', '', '', 0), ('500', '1', '', 0), ('500', '1', digest, 0),
+                                            ('', '1', '', 2), ('', '', digest, 2), ('500', '', digest, 2),
+                                            ('500', '0', '', 2), ('500', '1000', '', 2), ('500', 'a1', '', 2),
+                                            ('500', '1', 'sha256:' + 'd' * 63, 2), ('500', '1', 'd' * 64, 2), ('500', '1', digest + ' ', 2)):
+            with self.subTest(run=run, attempt=attempt, digest=value):
+                env = {'DETECTION_RUN': run, 'DETECTION_ATTEMPT': attempt, 'DETECTION_DIGEST': value, 'PATH': '/usr/bin:/bin'}
+                self.assertEqual(subprocess.run(['bash', '-c', script], env=env).returncode, status)
 
     def test_the_event_guard_takes_the_manual_dispatch_and_nothing_else(self):
         guard = next(s for s in load(TEXT)['jobs']['summary']['steps'] if s['name'] == NAMES[0])['run']
@@ -256,6 +330,12 @@ class ResumoDiarioWorkflowContractTests(unittest.TestCase):
             'a role': TEXT.replace('      issues: write\n', '      issues: write\n    environment: dev\n'),
             'a secret': TEXT.replace('GITHUB_TOKEN: ${{ github.token }}', 'GITHUB_TOKEN: ${{ secrets.PAT }}', 1),
             'a step the list does not know': TEXT.replace('      - name: Set up Python', '      - name: Extra\n        run: echo\n      - name: Set up Python'),
+            'the intent read by the job': TEXT.replace('      DETECTION_RUN: ${{ inputs.detection_run }}\n',
+                                                       '      DETECTION_RUN: ${{ inputs.detection_run }}\n      INTENT: ${{ inputs.intent }}\n'),
+            'the intent required': TEXT.replace(INTENT_INPUT, INTENT_INPUT.replace('required: false', 'required: true')),
+            'another function in the title': TEXT.replace(TITLE, TITLE.replace("format(' intent {0}', inputs.intent)", 'toJSON(inputs)')),
+            'the function outside the title': TEXT.replace('name: Factory - Resumo diario do self-healing (manual)',
+                                                           "name: ${{ format('x{0}', 'y') }}"),
         }
         for name, text in mutants.items():
             with self.subTest(mutant=name):
