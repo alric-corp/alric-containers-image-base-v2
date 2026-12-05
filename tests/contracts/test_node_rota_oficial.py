@@ -436,7 +436,8 @@ class SignedManifestTests(unittest.TestCase):
         for unit in UNITS:
             with self.subTest(unit=unit):
                 found = sorted(p.name for p in (RELEASE / unit).iterdir())
-                self.assertEqual(found, sorted(['README.md', 'coverage', 'keys', *SCRIPTS] + [p.name for p in releases(unit)]))
+                declared = ['API_DIFF', 'IMAGE_ENV'] if unit == 'nodejs24' else []      # the image variables the unit needs when it switches (#217/7443734811)
+                self.assertEqual(found, sorted(['README.md', 'coverage', 'keys', *SCRIPTS, *declared] + [p.name for p in releases(unit)]))
 
     def test_each_release_holds_its_pins_and_the_signed_manifest_only(self):
         for unit in UNITS:
@@ -752,6 +753,39 @@ class AnchorTests(unittest.TestCase):
                     self.assertEqual(text.count(heading + '\n'), 1, heading)
                 self.assertIn('Não são reproduzidos', text)
                 self.assertIn('NODE_OPTIONS=--use-openssl-ca', text)
+
+
+class Nodejs24ImageEnvTests(unittest.TestCase):
+    """The image variables the nodejs24 route needs when the unit switches are data in the release folder, not only prose (#217/7443734811)."""
+
+    def test_the_declaration_has_the_variable_the_official_binary_needs_and_the_readme_points_at_it(self):
+        rows = [line.split(' ', 1) for line in (RELEASE / 'nodejs24' / 'IMAGE_ENV').read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.startswith('#')]
+        self.assertEqual(rows, [['NODE_OPTIONS', '--use-openssl-ca']])
+        readme = (RELEASE / 'nodejs24' / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`IMAGE_ENV`', readme)
+        self.assertIn('NODE_OPTIONS=--use-openssl-ca', readme)
+
+    HASHES = ('RSA-MD4', 'cshake-128', 'cshake-256', 'cshake-keccak-128', 'cshake-keccak-256', 'cshake128', 'cshake256', 'md4', 'md4WithRSAEncryption')
+
+    def test_the_api_diff_is_the_nine_hashes_wolfi_has_and_the_route_has_not_and_the_readme_points_at_it(self):
+        rows = [line.split() for line in (RELEASE / 'nodejs24' / 'API_DIFF').read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.startswith('#')]
+        self.assertEqual(rows, [[f'crypto.getHashes:{name}', 'absent', 'present'] for name in self.HASHES])
+        self.assertEqual(len(rows), 9)
+        readme = (RELEASE / 'nodejs24' / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`API_DIFF`', readme)
+        for name in ('md4', 'RSA-MD4', 'cshake'):
+            self.assertIn(name, readme)
+
+    def test_the_api_diff_holds_only_while_the_official_binary_embeds_openssl_3(self):
+        import json
+        inventory = json.loads((RELEASE / 'nodejs24' / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))['subjects'][0]['inventory']
+        self.assertRegex(inventory['openssl'], r'\A3\.')       # another OpenSSL line in the binary is a new measurement, not a silent pass
+
+    def test_no_framework_applies_the_declaration_yet(self):
+        for name in ('nodejs24.yaml', 'nodejs24-dev.yaml'):
+            self.assertNotIn('NODE_OPTIONS', (PIPELINE / 'frameworks' / name).read_text(encoding='utf-8'))
 
 
 class UnitNotSwitchedTests(unittest.TestCase):
