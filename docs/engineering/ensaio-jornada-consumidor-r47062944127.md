@@ -2,12 +2,12 @@
 
 | Campo | Valor |
 | --- | --- |
-| Estado | Ensaio **offline**, 04/12/2026. Mapeia cada passo e cada recusa de [jornada-consumidor-v2.md](jornada-consumidor-v2.md) (§3 e §4) para a evidência que existe. **Nenhuma execução hospedada foi feita nem despachada para escrevê-lo.** |
+| Estado | Ensaio **offline**, 04/12/2026. Mapeia cada passo e cada recusa de [jornada-consumidor-v2.md](jornada-consumidor-v2.md) (§3 e §4) para a evidência que existe. **Nenhuma execução hospedada foi feita nem despachada para escrevê-lo.** As §§1 a 8 preservam essa leitura de 04/12. A §9 (05/12/2026) registra a prova hospedada feita depois, no modo `verify`. |
 | Base | `develop` em `8c4cb77613cbd95f36dd30655d523ca8a9675ccf` (lida por GET em 04/12/2026, 04:38Z). |
 | Release | `r47062944127-a1`, `source_sha` `47d1eb6302772059f8d6717ac933dfcf24e4a39b`, unidade `nodejs24` (membros `nodejs24` e `nodejs24-dev`). |
 | Identidade da validação | A role operacional da pipeline (D-KI38-2, [#55/7369767325](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7369767325)). Sem identidade IAM nova e sem ampliar a trust. |
 | Como as fontes foram lidas | Metadados de runs, jobs e artifacts por GET da API do GitHub. Os ZIPs dos artifacts citados foram baixados e seus JSON lidos (SHA-256 abaixo). **Os logs dos runs não foram lidos.** Sem AWS, sem registry, sem despacho. |
-| O que não afirma | Que a #55 esteja atendida. O critério 2 (exemplos com comportamento esperado e recusa, em execução real) continua aberto: ver §5. |
+| O que não afirma | Que a #55 esteja aceita. O aceite é do Owner. O critério 2 (exemplos com comportamento esperado e recusa, em execução real) estava aberto nesta leitura de 04/12 (§5); a §9 registra a execução hospedada que veio depois e os limites dela. |
 
 ## 1. Escala de estados
 
@@ -103,7 +103,7 @@ Restrições do item: a role operacional da pipeline (D-KI38-2), sem identidade 
 - **P-5, P-6, P-7 e P-9 como consumidor:** `cosign verify` e `verify-attestation` por um ator que não seja o assinador. O único workflow instalado que os roda é o `sign-dev.yml`, que também **assina**: repeti-lo escreveria novas assinaturas e attestations no registry, o que não é ensaio de leitura. O `promote-dev.yml` e o `promote-hom.yml` rodam o `TrustCheck`, mas **promovem**: não são leitura.
 - **R-1 a R-11 como contraprova real:** exigem um comando que passe de propósito uma tag, outra identidade, outra ref, outro emissor, um tipo errado ou um índice adulterado, e registre a recusa. Nenhum workflow instalado faz isso.
 
-Para cobrir isso, a jornada precisaria de um workflow novo de verificação do consumidor, somente leitura, rodando com a mesma role operacional. A reserva #36/7416186407 escolheu outro caminho: um modo opt-in `verify` no próprio `consumer-smoke-dev.yml` (#55), que só vale como prova depois do despacho real. **Isso está fora do item** (só workflows já instalados, D45 e a matriz de identidades exigem decisão própria) e fica como decisão da OP1 e do Owner. Sem esse workflow, P-5 a P-9 permanecem **CR-i** e R-1 a R-11 permanecem **CT** ou **ND**, e a #55 não pode declarar o critério 2 comprovado.
+Para cobrir isso, a jornada precisaria de um workflow novo de verificação do consumidor, somente leitura, rodando com a mesma role operacional. **Leitura de 04/12/2026, anterior à prova da §9.** A reserva #36/7416186407 escolheu outro caminho: um modo opt-in `verify` no próprio `consumer-smoke-dev.yml` (#55), integrado pelo #376 (`707d3a6b`) e admitido pela OP1 como janela (#55/7424489973). Nesta leitura de 04/12 o modo ainda não tinha sido despachado. **Ele foi despachado depois e a execução está na §9.** Sem essa execução, P-5 a P-9 permaneceriam **CR-i** e R-1 a R-11 permaneceriam **CT** ou **ND**.
 
 ## 7. Proposta de pré-registro do ensaio hospedado (para a OP1; não despachada)
 
@@ -118,9 +118,9 @@ Para cobrir isso, a jornada precisaria de um workflow novo de verificação do c
 | O que o resultado prova | Que a release continua puxável por digest e executável nos dois runners nativos com a role operacional, hoje. **Não prova** verificação de assinatura, SBOM nem provenance pelo consumidor, nem nenhuma recusa (§6.2). O relatório da #55 não pode promovê-lo a prova do critério 2. |
 | Trava da OP1 | Reserva em torno do despacho: o GET da `develop`, o pré-registro com a faixa, o despacho feito pela OP1, nenhuma sobreposição com outro run DEV nem com o ciclo agendado, e o resultado lido por quem não despachou. Sem a trava da OP1, sem despacho. |
 | Consumo | O repositório está público e o orçamento de Actions da organização, lido por GET em 04/12/2026 às 04:38Z, é US$ 60 com `prevent_further_usage=true`. Não conferi se runners padrão de repositório público contam contra esse orçamento. O limite de consumo por operação é decisão do Owner. |
-| Alternativa que fecha mais | Um workflow novo de verificação do consumidor (§6.2). Fora do item; decisão da OP1 e do Owner. |
+| Alternativa que fecha mais | Um workflow novo de verificação do consumidor (§6.2). Proposta de 04/12/2026. A OP1 escolheu o modo `verify` do mesmo workflow, e o resultado está na §9. |
 
-## 8. Não verificado
+## 8. Não verificado (leitura de 04/12/2026)
 
 - Os logs de todos os runs citados.
 - O ZIP do HOM (15749992745) e o conteúdo dos artifacts de aprovação e de promoção.
@@ -128,3 +128,39 @@ Para cobrir isso, a jornada precisaria de um workflow novo de verificação do c
 - Os bytes reais do índice por digest (não estão nos artifacts lidos).
 - O registry, o IAM e qualquer estado AWS: este ensaio não chamou AWS.
 - Se um despacho real do smoke continua passando no head atual: é o que a §7 propõe verificar.
+
+## 9. Atualização de 05/12/2026: prova hospedada do modo `verify`
+
+Esta seção registra o que as fontes abaixo afirmam. **Não foi relida nenhuma execução, nenhum log e nenhum ZIP para escrevê-la.** As leituras de 04/12 das §§1 a 8 não foram alteradas, e o que mudou está só aqui.
+
+### 9.1 Fontes
+
+| Elemento | Referência |
+| --- | --- |
+| Pré-registro | [#55/7424674774](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424674774): um despacho de `consumer-smoke-dev.yml` com `mode=verify`, `unit=nodejs24`, `release=r47062944127-a1`, na `develop` `0d4e1dc0d0a2409dc7507e2b2d8f91e0dab806a6`. Executor Codex C, leitor independente Codex B. |
+| Run | [47428691583/a1](https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47428691583), `success` às 21:27:26 UTC. ZIP `15893090134`, SHA-256 `e71a5c6ab6396132cbf31430bd0015bd0dc153f43d925db98649fa0df2866460`. Membros `verify-resolution.json` `256b4920e1df439751ac4ae967911edc27de28d96eb102e938a932090f95a40a` e `consumer-verify.json` `06ac386fcd9fe2578554563e6e890ebee48e54bb8d2559cb15dff0bcf5be049e`. |
+| Resultado do executor | [#55/7424726430](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424726430) (SHA-256 do corpo `a8bac8ca883ef7a14591ce6dc4c8944a392531ad8a1bbd62bb87255f324c2c4e`). |
+| Leitura independente | [#55/7424740375](https://github.com/alric-corp/alric-containers-image-base-v2/issues/55#issuecomment-7424740375), Codex B (SHA-256 do corpo `5567efc57b998743f89a83037d3321b51aa727a3eb93db26b1dd584885c3fa57`). |
+
+### 9.2 O que as fontes registram
+
+- **Resultado.** O job `verify` produziu `VERIFICADO` para `r47062944127-a1`, unidade `nodejs24`. Os jobs D8 do mesmo workflow ficaram pulados.
+- **Sessão.** OIDC DEV de 900 s com a política da unidade, seis permissões de leitura de S3 e ECR, zero recusas do guard. O job removeu o login do registry. O campo `confined=false` registra que as ferramentas de registry rodam fora do guard do SDK.
+- **Positivas.** 12 verificações: leitura dos índices, assinatura, SPDX do índice, provenance e SPDX de amd64 e arm64, em cada um dos dois membros (`nodejs24` e `nodejs24-dev`). Os índices coincidem com o pré-registro (`sha256:7ced9760…25e3` e `sha256:5f598613…0a6f`). A identidade de assinatura lida foi a de `sign-dev.yml`.
+- **Recusas.** 4 recusas esperadas, duas por membro: identidade divergente no cosign e sujeito de arquitetura divergente. Todas saíram `RECUSADO`. Nenhum digest estava em quarentena.
+
+### 9.3 Efeito sobre as linhas das §§3 e 4
+
+| Linhas | Estado depois da §9 | Limite |
+| --- | --- | --- |
+| P-5, P-6, P-7 e P-9 | Executadas num run hospedado **como verificação do consumidor**, pelo modo `verify` (somente leitura), e não só como read-back do assinador. | É o código do modo `verify`, com as cinco chamadas do §3 do documento. **Não é o bloco de comandos do documento executado como está escrito**, e não é um consumidor externo. Uma unidade e uma release. |
+| P-8 | O leitor de índice do modo `verify` rodou sobre os índices reais e os dois digests coincidem com o pré-registro. | Mesmo limite acima. O script do §3.2 do documento, como escrito, não foi executado. |
+| P-1, P-2 e P-4 | **Sem mudança.** | A resolução da sessão e do registry foi do modo `verify`, não do §1 do documento. A instalação do cosign por SHA-256 e o `DOCKER_CONFIG` compartilhado com o cosign continuam sem execução como escritos. |
+| Recusas R-1 a R-11 | **Duas famílias de recusa tiveram contraprova real** (identidade divergente e sujeito de arquitetura divergente). | Não atribuí essas 4 recusas a linhas R-n específicas: o ZIP não foi aberto para este texto. Tag, outra ref, outro emissor, tipo de attestation ausente ou errado, índice adulterado, quarentena e as falhas de transporte continuam **CT** ou **ND**, como na §4. |
+
+### 9.4 O que a §9 não afirma
+
+- Aceite da #55 pelo Owner. A leitura independente confirma o resultado do consumidor sob KI-40.
+- Adoção por consumidores reais, mais de uma unidade ou release, ou HOM. A identidade aceita continua a de DEV (§6 do documento).
+- Que o critério 3 da #55 (o runbook de entrada apontar para a jornada) esteja cumprido. Ele depende do #386.
+- Qualquer leitura de logs, de ZIPs ou do registry feita por este texto.
