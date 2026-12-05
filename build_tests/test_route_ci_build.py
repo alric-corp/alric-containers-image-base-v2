@@ -465,14 +465,18 @@ class SettingsParityTests(TreeCase):
                            'm', 'a', env={})
         self.leg.stage_route()
 
-    def images(self, route_env=GO_ENV, route_files=GO_FILES, current_env=GO_ENV, current_files=GO_FILES):
-        current = docker_archive(self.root / 'c.tar', 'localhost/route-ci/go1-26-dev:current-amd64', GO_CONFIG, current_files,
+    def images(self, route_env=GO_ENV, route_files=GO_FILES, current_env=GO_ENV, current_files=GO_FILES, member='go1-26-dev'):
+        current = docker_archive(self.root / 'c.tar', f'localhost/route-ci/{member}:current-amd64', GO_CONFIG, current_files,
                                  {'usr/lib/go/go.env': current_env})
-        route = docker_archive(self.root / 'r.tar', 'localhost/route-ci/go1-26-dev:route-amd64', GO_CONFIG, route_files,
+        route = docker_archive(self.root / 'r.tar', f'localhost/route-ci/{member}:route-amd64', GO_CONFIG, route_files,
                                {'usr/lib/go/go.env': route_env})
-        self.leg.images = {'go1-26-dev': {'replaced': ['go-1.26'],
-                                          'current': {'tar': current, 'packages': {'go-1.26': '1.26.11-r0'}},
-                                          'route': {'tar': route, 'packages': {'image-base-go-1-26': '1.26.11-r0'}}}}
+        if member.endswith('-dev'):
+            self.leg.images = {member: {'replaced': ['go-1.26'],
+                                        'current': {'tar': current, 'packages': {'go-1.26': '1.26.11-r0'}},
+                                        'route': {'tar': route, 'packages': {'image-base-go-1-26': '1.26.11-r0'}}}}
+        else:  # the runtime image of Go: no package of the family, the route variant is the current image
+            entry = {'tar': current, 'packages': {}}
+            self.leg.images = {member: {'replaced': [], 'current': entry, 'route': entry}}
 
     def test_the_same_settings_pass_and_a_comment_does_not_count(self):
         self.images(route_env=b'GOPROXY=https://proxy.golang.org,direct\n\n# other comment\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=local\n')
@@ -528,10 +532,15 @@ class SettingsParityTests(TreeCase):
         read = rcb.read_image(image, ('usr/lib/go/go.env',))
         self.assertEqual(rcb.settings_state(read, 'usr/lib/go/go.env'), 'unreadable: not a regular file')
 
-    def test_a_member_without_the_file_on_both_sides_passes(self):
-        self.images(current_files=GO_FILES[:2], route_files=GO_FILES[:2])
+    def test_the_runtime_member_without_the_toolchain_passes_without_the_file(self):
+        self.images(current_files=['usr/bin/true'], member='go1-26')
         self.leg.stage_parity()
-        self.assertEqual(self.leg.facts['parity']['go1-26-dev']['settings'], {'usr/lib/go/go.env': 'absent'})
+        self.assertEqual(self.leg.facts['parity']['go1-26']['settings'], {'usr/lib/go/go.env': 'absent'})
+
+    def test_a_member_that_swaps_go_without_the_file_on_both_sides_is_contract(self):
+        # Codex B, #217/7444001714: absence on both sides proves nothing in the member that swaps the toolchain.
+        self.images(current_files=GO_FILES[:2], route_files=GO_FILES[:2])
+        self.assertFailure(rcb.CONTRACT, "swaps ['go-1.26'] and neither image holds /usr/lib/go/go.env", self.leg.stage_parity)
 
 
 class StageTests(TreeCase):

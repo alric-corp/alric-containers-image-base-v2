@@ -579,8 +579,12 @@ class Leg:
             for path in settings:
                 before, after = settings_state(current, path), settings_state(route, path)
                 facts['settings'][path] = before
+                if before == after == ABSENT and not entry['replaced']:
+                    continue  # a member that swaps no package of the family (the runtime image of Go has no toolchain)
                 if before == after == ABSENT:
-                    continue  # neither image holds the file: a member without the toolchain
+                    problems.append(f'{member}: swaps {entry["replaced"]} and neither image holds /{path}: '
+                                    f'the parity of the toolchain settings cannot be proved')
+                    continue
                 if isinstance(before, str) or isinstance(after, str) or before != after:
                     problems.append(f'{member}: /{path} differs: {before} / {after}')
             dirs = executable_dirs(current['config'])
