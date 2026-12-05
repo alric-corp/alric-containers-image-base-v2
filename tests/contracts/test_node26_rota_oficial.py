@@ -62,6 +62,23 @@ class LineTests(unittest.TestCase):
                          {path.name for path in (ROOT / 'pipeline' / 'release' / 'nodejs24' / 'keys').glob('*.asc')})
 
 
+class ImageEnvTests(unittest.TestCase):
+    """The image variables a unit needs when it switches to the route are data in the release folder, not only prose."""
+
+    def test_the_declaration_has_the_variable_the_official_binary_needs_and_the_readme_points_at_it(self):
+        rows = [line.split(' ', 1) for line in (RELEASE / 'IMAGE_ENV').read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.startswith('#')]
+        self.assertEqual(rows, [['NODE_OPTIONS', '--use-openssl-ca']])
+        readme = (RELEASE / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`IMAGE_ENV`', readme)
+        self.assertIn('NODE_OPTIONS=--use-openssl-ca', readme)
+
+    def test_nothing_applies_the_declaration_yet(self):
+        for name in ('nodejs26.yaml', 'nodejs26-dev.yaml'):
+            text = (ROOT / 'pipeline' / 'frameworks' / name).read_text(encoding='utf-8')
+            self.assertNotIn('NODE_OPTIONS', text)
+
+
 class CoverageTests(unittest.TestCase):
     def test_the_inventory_is_the_measured_one_and_no_component_is_declared_clean(self):
         document = json.loads((RELEASE / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))

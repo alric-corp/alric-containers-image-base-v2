@@ -121,6 +121,9 @@ acrescentando `NODE_OPTIONS=--use-openssl-ca`, como na nodejs22 e na nodejs24 (a
   - `ripemd160` passa a existir;
   - há 165 cifras, e não 79.
 
+As variáveis de imagem que a troca exige estão declaradas em `IMAGE_ENV` (hoje, só `NODE_OPTIONS=--use-openssl-ca`); a troca de
+unidade as aplica e o job da D36 as exercita, e até lá a rota com variável de imagem não é declarada validada.
+
 Esta medição é local, de uma plataforma de cada vez, e não prova a rota "operacionalmente validada" no CI. A prova de
 que a imagem mantém caminhos e variáveis é o consumer smoke hospedado antes do promote (#210), quando a unidade
 trocar, e a construção da receita no CI é o job da D36. Ele precisa conferir também o conjunto de CAs e o que a
