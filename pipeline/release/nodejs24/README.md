@@ -120,6 +120,9 @@ acrescentando `NODE_OPTIONS=--use-openssl-ca`, como na nodejs22:
   - há 165 cifras, e não 79;
   - a maiúscula de U+1DF95 deixa de ser "SS".
 
+A API pública que a rota não tem e o Wolfi tem (nove nomes de `crypto.getHashes()`: `md4`, `RSA-MD4`, `md4WithRSAEncryption` e a família `cshake`) está
+declarada em `API_DIFF`.
+
 As variáveis de imagem que a troca exige estão declaradas em `IMAGE_ENV` (hoje, só `NODE_OPTIONS=--use-openssl-ca`); a troca de
 unidade as aplica e o job da D36 as exercita, e até lá a rota com variável de imagem não é declarada validada.
 
