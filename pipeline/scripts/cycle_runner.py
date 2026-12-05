@@ -344,7 +344,7 @@ PRE_PIN_SCHEDULE_SHA256 = '3306fb5c80cc793934ad74a9317643aa03d2ac1a81e6dabaefdac
 # #237, PR #312: reviewed first publish workflow and both implementations it extracts from GITHUB_SHA.
 # A cherry-pick with identical bytes is sufficient. Changing the gate requires reviewing its new content.
 PREFLIGHT_FILES = {
-    '.github/workflows/build-scan-publish-dev.yml': 'ec61d3768288fbf90219cff4ada56a791d361206965db4599d2d2c51aab09961',
+    '.github/workflows/build-scan-publish-dev.yml': 'b9c3a68a171586b8d832277e2b93c39280c4b5e6f8a72ac88146fe044582da97',  # #384 (the lock of apko)
     'pipeline/scripts/s3_records_preflight.py': '1a9175d32944bd3df1aabdbc497ca26aff3b4dd13a245197f724931b2a238b4c',
     'pipeline/scripts/s3_records_publish_preflight.py': 'e49b846977343bbe91b70c33bbc9919baa175c4cf2da15a819330f06252c3001',
 }

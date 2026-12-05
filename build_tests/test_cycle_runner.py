@@ -5071,6 +5071,25 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.assertNotIn('COBRANCA_REAL', err + out + summary)
         self.assertEqual(self.github.dispatches, [])
 
+    def test_every_reviewed_preflight_pin_is_the_sha256_of_its_file_in_this_repository(self):
+        """#179 (05/12, 12:17Z): the lock of apko (#384) changed build-scan-publish-dev.yml and not its pin, and every scheduled cycle held at
+        GOVERNED_PREFLIGHT_NOT_INTEGRATED. A pin that is not the file of the commit is a red CI, not a held slot."""
+        pins = dict(runner.PREFLIGHT_FILES)
+        for writer, expected in runner.RECOVERY_PREFLIGHT.items():
+            pins[f'.github/workflows/{runner.STAGE_WORKFLOW[writer]}'] = expected
+        self.assertEqual(len(pins), len(runner.PREFLIGHT_FILES) + len(runner.RECOVERY_PREFLIGHT))      # six different files, none shared
+        for name, expected in pins.items():
+            with self.subTest(name):
+                self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected,
+                                 f'{name} changed: review it and move its pin in cycle_runner.py')
+        for writer in ('build', *runner.RECOVERY_PREFLIGHT):                                             # the rollout of the real checkout
+            with self.subTest(rollout=writer):
+                try:
+                    self.service.rollout(ROOT, writer=writer)
+                except runner.Hold as hold:                  # a later check (the foundation, by the clock) may hold; not the binding
+                    self.assertNotEqual(hold.evidence and hold.evidence.get('cause') or hold.code, 'GOVERNED_PREFLIGHT_NOT_INTEGRATED')
+                    self.assertNotIn('first-writer binding', str(hold))
+
     def test_unknown_rollout_blocks_and_manual_event_needs_explicit_opt_in(self):
         with self.assertRaisesRegex(runner.Hold, 'first-writer binding'):
             self.service.rollout(self.folder)
