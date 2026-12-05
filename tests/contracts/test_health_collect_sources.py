@@ -373,6 +373,22 @@ class StepTests(Offline):
         self.assertEqual(sorted(path.name for path in out.iterdir()), ['registry-readback.json'])
         return code, json.loads((out / 'registry-readback.json').read_bytes()), simulator
 
+    def test_a_catalog_that_cannot_be_encoded_leaves_no_capture_and_does_not_fail_the_reading(self):
+        # P2-2 of #49/7431046815: the encoding of catalog.capture.json is outside the reading. Refused (a credential
+        # shape in the catalog), the three readings still end 0, the verdict is 0, the record of the catalog is
+        # there and the capture file is not (a stale one is removed too).
+        sources = load('health_collect_sources')
+        out = self.tmp / 'reports'
+        out.mkdir()
+        (out / 'catalog.capture.json').write_bytes(b'stale')
+        refusal = health_collection.CollectionRefused(health_collection.Refusal.SECRET_SHAPE, 'x')
+        with mock.patch.object(sources, 'collect', side_effect=refusal):
+            codes = [self.step(reading, out, first_promotion(), source_module=sources)[0]
+                     for reading in ('plan', 'inspect', 'catalog')]
+        self.assertEqual((codes, self.verdict(out)), ([0, 0, 0], 0))
+        self.assertFalse((out / 'catalog.capture.json').exists())
+        self.assertTrue((out / 'catalog.record.json').exists())
+
     def test_registry_readback_uses_the_real_cl13_gate_without_an_approved_release(self):
         for availability, code, result in (('all', 0, 'PASSED'), ('missing', 1, 'FAILED')):
             with self.subTest(availability=availability):

@@ -30,6 +30,8 @@ O registro de digests das leituras (`*.record.json`) não muda de forma. Ele nã
 | 2 | INCONCLUSIVO | sucesso | nenhum |
 | 3 | relatório não produzido: contrato recusado, coleta recusada ou relatório que não se relê igual | falha | o job falha |
 
+As leituras do Actions têm um prazo total de relógio de 240 s (relógio monotônico), menor que os 5 minutos do passo. Esgotado o prazo, nenhuma requisição sai, cada leitura restante é uma leitura que não concluiu, o relatório sai INCONCLUSIVO (código 2) e o `health-report.meta.json` traz `actions_deadline_exceeded: true`. Uma API lenta não derruba o job cuja coleta passou.
+
 O estado sai no relatório, no resumo do job e no artifact sanitizado. Ele não muda a conclusão do job: o modo `health` também serve às coletas de janela das unidades, e o modo `registry-readback` não executa o passo.
 
 ## 3. Nunca SAUDÁVEL por falta de dado

@@ -16,6 +16,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -328,6 +329,47 @@ class ActionsTests(unittest.TestCase):
         handler = report._NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, 'Found', {}, 'https://evil.example/'))
 
+    def test_a_slow_api_spends_the_deadline_and_the_remaining_readings_are_not_sent(self):
+        ticks = [0.0]
+
+        class Slow(Api):
+            timeouts = []
+
+            def open(self, request, timeout=None):
+                self.timeouts.append(timeout)
+                ticks[0] += 150.0   # each GET takes 150 s on the injected clock
+                return super().open(request, timeout)
+
+        api = Slow()
+        deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+        get = report.github_transport('t', api.opener, deadline)
+        get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+        self.assertFalse(deadline.exceeded)
+        get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')   # sent at 150 s with 90 s left: bounded
+        self.assertEqual(api.timeouts, [30, 30])
+        self.assertEqual(len(api.requests), 2)
+        with self.assertRaises(TimeoutError):   # at 300 s: nothing is sent
+            get(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+        self.assertTrue(deadline.exceeded)
+        self.assertEqual(len(api.requests), 2)
+
+    def test_a_request_never_waits_longer_than_what_is_left_of_the_deadline(self):
+        ticks = [0.0]
+        api = Api()
+        deadline = report.Deadline(report.DEADLINE, lambda: ticks[0])
+        ticks[0] = report.DEADLINE - 10
+        seen = []
+        original = api.open
+        api.open = lambda request, timeout=None: (seen.append(timeout), original(request, timeout))[1]
+        report.github_transport('t', api, deadline)(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
+        self.assertEqual(seen, [10])
+
+    def test_the_deadline_is_below_the_timeout_of_the_step(self):
+        text = (ROOT / '.github/workflows/health-collect-dev.yml').read_text(encoding='utf-8')
+        step = text.split('name: Report the health of DEV (hosted)', 1)[1]
+        minutes = int(re.search(r'timeout-minutes: (\d+)', step).group(1))
+        self.assertLess(report.DEADLINE + report.REQUEST_TIMEOUT, minutes * 60)
+
     def test_a_token_is_required(self):
         for token in (None, ''):
             with self.assertRaises(ValueError):
@@ -375,6 +417,37 @@ class MainTests(unittest.TestCase):
             self.assertNotIn('secret-token', out.getvalue())
             self.assertEqual(json.loads(out.getvalue())['contract_source'], 'reference')
             self.assertTrue((Path(directory) / 'health-report.json').exists())
+
+    def test_a_slow_api_ends_in_inconclusive_with_its_reason_and_exit_2(self):
+        obs = observation('H-2')
+        ticks = [0.0]
+
+        class Slow(Api):
+            def open(self, request, timeout=None):
+                ticks[0] += 150.0
+                return super().open(request, timeout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = report.main(self.arguments(directory, **{'--op-id': str(op_id), '--config-sha256':
+                                                                obs.config_sha256}), token='t',
+                                   opener=Slow().opener, clock=lambda: ticks[0])
+            summary = json.loads(out.getvalue())
+            written = json.loads((Path(directory) / 'health-report.json').read_bytes())
+        self.assertEqual((code, summary['state'], summary['actions_deadline_exceeded']), (2, 'INCONCLUSIVE', True))
+        self.assertEqual(written['result'], 'INCONCLUSIVE')
+
+    def test_a_fast_api_does_not_spend_the_deadline(self):
+        obs = observation('H-2')
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report.main(self.arguments(directory, **{'--op-id': str(op_id), '--config-sha256':
+                                                         obs.config_sha256}), token='t', opener=Api().opener)
+        self.assertIs(json.loads(out.getvalue())['actions_deadline_exceeded'], False)
 
 
 if __name__ == '__main__':

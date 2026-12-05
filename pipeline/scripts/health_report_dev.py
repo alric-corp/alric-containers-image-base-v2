@@ -11,6 +11,10 @@ Exit code: 0 HEALTHY, 1 FAILURE, 2 INCONCLUSIVE, 3 refused. The workflow step re
 3 (a refused contract, a refused collection or a report that was not read back identical): a state does not change
 the conclusion of the job (#49, #36/7429750151).
 
+The readings of the Actions have a wall-clock deadline (``DEADLINE``, 240 s, monotonic clock, injectable), below the
+5 minutes of the step. Spent, no further request is sent, each remaining source is a reading that did not conclude
+(INDETERMINATE), the state is INCONCLUSIVE (exit 2) and ``health-report.meta.json`` says ``actions_deadline_exceeded``.
+
 Never HEALTHY by lack of data:
 
 - a reading file that is missing or does not parse is a reading that did not conclude (INDETERMINATE);
@@ -44,6 +48,7 @@ import json
 import pathlib
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -66,6 +71,10 @@ REPORT_ARTIFACT = 'operation-report'
 PROMOTE_ARTIFACT = 'factory-v2-dev-promote-reports-r{run}-a{attempt}'
 LOOKBACK = timedelta(hours=24)
 BUDGET = 60
+REQUEST_TIMEOUT = 30
+# The wall-clock deadline of the Actions readings, in seconds, below the 5 minutes of the step: a slow API ends in
+# INCONCLUSIVE (code 2) and never in a step killed by its timeout (P2-1 of #49/7431046815).
+DEADLINE = 240
 _PATH = re.compile(r'/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/[A-Za-z0-9/_?&=%.:-]*')
 _OP = re.compile(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*')
 _WINDOW = re.compile(r'[a-z0-9][a-z0-9-]{2,62}')
@@ -82,9 +91,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None   # a redirect is a status the reader classifies, never followed to another host
 
 
-def github_transport(token, opener=None):
+class Deadline:
+    """A total wall-clock budget on a monotonic clock (injectable). Once it is spent, ``exceeded`` stays true."""
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.clock, self.end, self.exceeded = clock, clock() + seconds, False
+
+    def left(self):
+        remaining = self.end - self.clock()
+        if remaining <= 0:
+            self.exceeded = True
+        return remaining
+
+
+def github_transport(token, opener=None, deadline=None):
     """GET only, ``api.github.com`` only, never a redirect. The token is in the header of the request and
-    nowhere else. A status that is not 2xx comes back as a ``Response``; only a failed connection raises."""
+    nowhere else. A status that is not 2xx comes back as a ``Response``; only a failed connection raises.
+    Past the ``deadline`` no request is sent: the reading raises, and the reader takes it as a reading that did
+    not conclude. A request never waits longer than what is left of the deadline."""
     if not (isinstance(token, str) and token):
         raise ValueError('a token is required')
     opener = opener or urllib.request.build_opener(_NoRedirect)
@@ -92,11 +116,16 @@ def github_transport(token, opener=None):
     def get(path):
         if not isinstance(path, str) or _PATH.fullmatch(path) is None or '..' in path:
             raise ValueError('the path is not a GET of the Actions API of a repository')
+        allowed = REQUEST_TIMEOUT
+        if deadline is not None:
+            allowed = min(REQUEST_TIMEOUT, deadline.left())
+            if allowed <= 0:
+                raise TimeoutError('the deadline of the Actions readings is spent')
         request = urllib.request.Request(API + path, method='GET', headers={
             'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'factory-v2-health-report'})
         try:
-            with opener.open(request, timeout=30) as answer:
+            with opener.open(request, timeout=allowed) as answer:
                 return Response(answer.status, {name.lower(): value for name, value in answer.headers.items()},
                                 answer.read())
         except urllib.error.HTTPError as error:
@@ -212,7 +241,8 @@ def observe(reports, contract_body, *, op_id, window, config_sha256, actions, mo
         raise Refused(type(error).__name__) from error
 
 
-def produce(reports, contract_body, *, op_id, window, config_sha256, actions, moment, contract_source):
+def produce(reports, contract_body, *, op_id, window, config_sha256, actions, moment, contract_source,
+            deadline=None):
     """Write ``health-report.json`` and ``health-report.meta.json`` in ``reports``; returns (exit code, summary)."""
     health, collection, complete = observe(reports, contract_body, op_id=op_id, window=window,
                                            config_sha256=config_sha256, actions=actions, moment=moment)
@@ -229,7 +259,8 @@ def produce(reports, contract_body, *, op_id, window, config_sha256, actions, mo
                'collection_complete': complete, 'contract_source': contract_source,
                'contract_sha256': hashlib.sha256(contract_body).hexdigest(),
                'report_sha256': confirmation.report_sha256,
-               'capture_sha256': hashlib.sha256(collection.capture).hexdigest()}
+               'capture_sha256': hashlib.sha256(collection.capture).hexdigest(),
+               'actions_deadline_exceeded': bool(deadline and deadline.exceeded)}
     (reports / 'health-report.meta.json').write_text(json.dumps(summary, sort_keys=True, indent=2) + '\n',
                                                      encoding='ascii')
     return STATE_EXIT[health.result], summary
@@ -618,17 +649,19 @@ def _arguments(argv):
     return args
 
 
-def main(argv=None, *, token=None, opener=None):
+def main(argv=None, *, token=None, opener=None, clock=time.monotonic):
     """``token`` is the GitHub token of the step, read from the standard input by ``__main__``: never from argv."""
     args = _arguments(argv)
     reports = pathlib.Path(args.reports)
     try:
         contract_body = REFERENCE_CONTRACT
         now = datetime.now(timezone.utc)
-        actions = github_actions(github_transport(token, opener), repository=args.repository, now=now)
+        deadline = Deadline(DEADLINE, clock)
+        actions = github_actions(github_transport(token, opener, deadline), repository=args.repository, now=now)
         code, summary = produce(reports, contract_body, op_id=OperationId.parse(args.op_id), window=args.window,
                                 config_sha256=args.config_sha256, actions=actions,
-                                moment=lambda: datetime.now(timezone.utc), contract_source=args.contract_source)
+                                moment=lambda: datetime.now(timezone.utc), contract_source=args.contract_source,
+                                deadline=deadline)
     except (Refused, OSError, ValueError) as error:
         print(json.dumps({'refused': type(error).__name__ if not isinstance(error, Refused) else str(error)},
                          sort_keys=True))
