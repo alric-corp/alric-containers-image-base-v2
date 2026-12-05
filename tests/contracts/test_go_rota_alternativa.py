@@ -28,7 +28,7 @@ MELANGE = PIPELINE / 'melange'
 RELEASE = PIPELINE / 'release'
 # The unit, the Wolfi package its -dev image uses today and the runtime dependencies that package declares
 # (.PKGINFO of go-1.25 1.25.12-r1 and go-1.26 1.26.11-r0, read on 2026-11-19).
-UNITS = {'go1-25': ('go-1.25', ['bash', 'build-base']), 'go1-26': ('go-1.26', [])}
+UNITS = {'go1-25': ('go-1.25', ['bash', 'build-base']), 'go1-26': ('go-1.26', []), 'go1-27': ('go-1.27', [])}
 ANCHORS = ('https://go.dev/dl/?mode=json&include=all', 'https://dl.google.com/go/<arquivo>.sha256',
            'https://dl.google.com/go/<arquivo>')
 # The files Wolfi's go-1.NN removes from src, in its order.
@@ -457,6 +457,29 @@ class VulndbEvaluatorTests(unittest.TestCase):
         done = self.run_on('go1.26.0')
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, '')
+
+
+class Go127Tests(unittest.TestCase):
+    """What is specific to go1-27 (#217): Wolfi's go-1.27 differs from the go-1.26 one in its go.env, its FIPS snapshots and its build
+    settings (wolfi-dev/os/go-1.27.yaml, read on 2026-12-05). The generic tables above check its recipe, pins and anchor."""
+
+    def test_the_fips140_snapshots_are_removed_as_the_wolfi_package_removes_them(self):
+        text = recipe('go1-27')
+        self.assertIn('rm -f "${root}"/lib/fips140/*.zip "${root}"/lib/fips140/*.txt\n', text)
+        self.assertNotIn('fips140', recipe('go1-26'))
+
+    def test_the_go_env_stays_the_upstream_one_and_the_readme_says_what_the_unit_must_set_when_it_switches(self):
+        text = recipe('go1-27')
+        self.assertIn('cp -p go.env "${root}/go.env"', text)          # the file of the tarball, not Wolfi's go.env.chainguard
+        self.assertNotIn('chainguard', text.replace("Wolfi's go-1.27 ships its own", ''))
+        readme = (RELEASE / 'go1-27' / 'README.md').read_text(encoding='utf-8')
+        for fact in ('`GOTOOLCHAIN=local`', '`GOAMD64=v2`', '`GOARM64=v8.0`', 'go: downloading go1.990.0', '**não é resolvida**',
+                     'não prova a rota "operacionalmente validada"'):
+            self.assertIn(fact, readme)
+
+    def test_the_version_is_the_one_of_the_line_and_names_are_of_the_unit(self):
+        self.assertRegex(pins('go1-27')['version'][0], r'\A1\.27\.[0-9]+\Z')
+        self.assertNotIn('1.26', recipe('go1-27').replace('Go 1.26', ''))
 
 
 if __name__ == '__main__':
