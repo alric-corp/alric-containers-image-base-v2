@@ -78,7 +78,11 @@ SIGSTORE_TUF = 'https://tuf-repo-cdn.sigstore.dev/timestamp.json'
 # A failed melange or apko whose log carries one of these failed on the network, not on the recipe or the route.
 NETWORK_SIGNS = ('i/o timeout', 'connection reset by peer', 'tls handshake timeout', 'no such host',
                  'context deadline exceeded', '502 bad gateway', '503 service unavailable', '504 gateway timeout',
-                 'connection refused', 'temporary failure in name resolution', 'network is unreachable')
+                 'connection refused', 'temporary failure in name resolution', 'network is unreachable',
+                 # melange and apko when the index of a repository does not arrive whole (seen in a leg on 05/12:
+                 # "error getting repository indexes: ... fetching .../APKINDEX.tar.gz: unable to write to cache file:
+                 # unexpected EOF"); a recipe does not fail like this, the network does.
+                 'error getting repository indexes', 'unable to write to cache file')
 DOWNLOAD_LIMIT = 1024 * 1024 * 1024
 DOWNLOAD_TRIES = (0, 5, 15)
 USER_AGENT = 'factory-v2-route-ci'

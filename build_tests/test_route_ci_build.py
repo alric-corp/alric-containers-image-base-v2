@@ -359,6 +359,13 @@ class CommandTests(TreeCase):
         self.assertFailure(rcb.RECIPE, 'exit 3', self.leg.run, 'bad', ['sh', '-c', 'echo compile error; exit 3'], rcb.RECIPE, 30)
         self.assertFailure(rcb.INFRA, 'exit 1', self.leg.run, 'net', ['sh', '-c', 'echo "dial tcp: i/o timeout"; exit 1'],
                            rcb.RECIPE, 30, None, True)
+        # The line of a real leg (05/12): the index of Wolfi arrived cut. Infrastructure, not the recipe.
+        index = ('ERRO failed to build package: unable to build guest: unable to lock image configuration: resolving apk '
+                 'packages: for arch "arm64": error getting repository indexes: reading index '
+                 'https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz: fetching '
+                 'https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz: unable to write to cache file: unexpected EOF')
+        self.assertFailure(rcb.INFRA, 'exit 1', self.leg.run, 'index', ['sh', '-c', f"echo '{index}'; exit 1"],
+                           rcb.RECIPE, 30, None, True)
         # Without network_signs the same log keeps the class of the stage.
         self.assertFailure(rcb.CONTRACT, 'exit 1', self.leg.run, 'net2', ['sh', '-c', 'echo "i/o timeout"; exit 1'],
                            rcb.CONTRACT, 30)
