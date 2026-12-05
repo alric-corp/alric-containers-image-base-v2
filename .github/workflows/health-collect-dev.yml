@@ -14,9 +14,11 @@
 #   3. the catalog through the ports of the composition: states, stable, receipt histories and, only
 #      with the winner of the plan, its approval and the promotion policy, under the guard
 # Each reading is a typed source of the collector of #151 (pipeline/scripts/health_collect_sources.py).
-# Nothing here calls the collector, classifies, judges health or declares coherence: the verdict
-# judges the collection only (each reading completed and no guard refused an operation). The exit
-# code of the CLI is a value of the collection, recorded, never the result of a step.
+# The three readings and the verdict judge the collection only (each reading completed and no guard
+# refused an operation). The exit code of the CLI is a value of the collection, recorded, never the
+# result of a step. After the verdict, the step "Report the health of DEV (hosted)" (#49) composes the
+# files of the readings with the existing classifier (pipeline/scripts/health_report_dev.py) and writes
+# the health report: HEALTHY, FAILURE or INCONCLUSIVE. That state is a result of the step, not of the job.
 #
 # Nothing is copied from promote-dev.yml: the step "Extract the shared steps" takes, from the
 # promote-dev.yml of the same authorized commit, the installation of the pinned CLI, its read-back,
@@ -65,10 +67,13 @@ jobs:
     name: Health collection DEV
     runs-on: ubuntu-24.04
     # Not less than the sum of the step limits below.
-    timeout-minutes: 220
+    timeout-minutes: 225
     permissions:
       contents: read
       id-token: write
+      # #49: the report step reads the runs and artifacts of this repository by GET (A-6 to A-9). The
+      # permission is the job's, so every step has it; only that step is given the token.
+      actions: read
     # The literal group of the DEV destination (KI-30 §8.6), the one of promote-dev.yml: this job
     # never runs while a write to DEV runs or waits, and no write starts while it runs.
     concurrency:
@@ -234,6 +239,7 @@ jobs:
           # by its path (python -I puts no script directory on sys.path).
           install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_guard.py" "$base/bin/health_collect_guard.py"
           install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/health_collect_sources.py" "$base/bin/health_collect_sources.py"
+          install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/health_report_dev.py" "$base/bin/health_report_dev.py"
           echo "configuration, profiles and helpers ready"
 
       - name: ${{ inputs.mode == 'registry-readback' && 'Read the DEV registry gate under OIDC' || 'Read 1 of 3 - plan (the CLI in-process, under the guard)' }}
@@ -318,6 +324,40 @@ jobs:
           env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 "$base/venv/bin/python" -I \
             "$base/bin/health_collect_sources.py" verdict --op-id "$op_id" --window "$DISPATCH_WINDOW" \
             --out "$base/reports" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report the health of DEV (hosted)
+        # Not always(): a cancelled job writes no report. Any other end, a failed reading included, is
+        # reported (INCONCLUSIVE, never HEALTHY). The registry readback runs none of this.
+        if: ${{ !cancelled() && inputs.mode != 'registry-readback' }}
+        timeout-minutes: 5
+        env:
+          # The only step with a GitHub token. It reaches the script by the standard input, never by argv,
+          # and no AWS profile, OIDC token or request credential reaches the script (env -i).
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The three states of the health report (#49, KI-34): 0 HEALTHY, 1 FAILURE, 2 INCONCLUSIVE, 3 the
+          # report could not be produced (a refused contract or collection, a report not read back identical).
+          # A state is a result of this step and never the conclusion of the job (#36/7429750151): only a 3
+          # fails it. The contract is the reference one, kept in the script, until the Owner publishes the
+          # official one (D-KI33-1).
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          if [ ! -f "$base/bin/health_report_dev.py" ]; then
+            echo "::notice::the report helper was not prepared; an earlier step failed the job"
+            exit 0
+          fi
+          op_id="op-promote-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          code=0
+          out="$(printf '%s' "$GH_TOKEN" | env -i PATH=/usr/bin:/bin HOME="$base/run" LANG=C.UTF-8 \
+            "$base/venv/bin/python" -I "$base/bin/health_report_dev.py" --reports "$base/reports" \
+            --contract-source reference \
+            --op-id "$op_id" --window "$DISPATCH_WINDOW" --config-sha256 "$DISPATCH_CONFIG_SHA256" \
+            --repository "$GITHUB_REPOSITORY")" || code=$?
+          {
+            echo "health report: ${out}"
+            echo "health report step exit code ${code} (0 healthy, 1 failure, 2 inconclusive, 3 refused)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$code" -le 2 ] || exit 1
 
       - name: Sanitize the reports
         # always(): a failed read keeps its evidence; only the sanitized copy is uploaded.
