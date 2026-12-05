@@ -28,7 +28,7 @@ MELANGE = PIPELINE / 'melange'
 RELEASE = PIPELINE / 'release'
 # The unit, the Wolfi package its -dev image uses today and the runtime dependencies that package declares
 # (.PKGINFO of go-1.25 1.25.12-r1 and go-1.26 1.26.11-r0, read on 2026-11-19).
-UNITS = {'go1-25': ('go-1.25', ['bash', 'build-base']), 'go1-26': ('go-1.26', [])}
+UNITS = {'go1-25': ('go-1.25', ['bash', 'build-base']), 'go1-26': ('go-1.26', []), 'go1-27': ('go-1.27', [])}
 ANCHORS = ('https://go.dev/dl/?mode=json&include=all', 'https://dl.google.com/go/<arquivo>.sha256',
            'https://dl.google.com/go/<arquivo>')
 # The files Wolfi's go-1.NN removes from src, in its order.
@@ -254,13 +254,17 @@ class RecipeTests(unittest.TestCase):
                     '      for tool in go gofmt; do',
                     '        install -m 0755 "bin/${tool}" "${root}/bin/${tool}"',
                     '        ln -s "/usr/lib/go/bin/${tool}" "${{targets.destdir}}/usr/bin/${tool}"',
-                    '      cp -a pkg lib src "${root}/"',
-                    '      cp -p go.env "${root}/go.env"')
+                    '      cp -a pkg lib src "${root}/"')
         for unit in UNITS:
             with self.subTest(unit=unit):
                 lines = recipe(unit).splitlines()
                 for line in expected:
                     self.assertEqual(lines.count(line), 1, line)
+                if unit == 'go1-27':     # Wolfi's go-1.27 has its own go.env (Go127Tests says which, byte for byte)
+                    self.assertIn('      cat > "${root}/go.env" <<\'GOENV\'', lines)
+                    self.assertNotIn('      cp -p go.env "${root}/go.env"', lines)
+                else:
+                    self.assertEqual(lines.count('      cp -p go.env "${root}/go.env"'), 1)
 
     def test_the_license_and_the_patent_grant_are_installed(self):
         for unit in UNITS:
@@ -457,6 +461,39 @@ class VulndbEvaluatorTests(unittest.TestCase):
         done = self.run_on('go1.26.0')
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, '')
+
+
+class Go127Tests(unittest.TestCase):
+    """What is specific to go1-27 (#217): Wolfi's go-1.27 differs from the go-1.26 one in its go.env, its FIPS snapshots and its build
+    settings (wolfi-dev/os/go-1.27.yaml, read on 2026-12-05). The generic tables above check its recipe, pins and anchor."""
+
+    def test_the_fips140_snapshots_are_removed_as_the_wolfi_package_removes_them(self):
+        text = recipe('go1-27')
+        self.assertIn('rm -f "${root}"/lib/fips140/*.zip "${root}"/lib/fips140/*.txt\n', text)
+        self.assertNotIn('fips140', recipe('go1-26'))
+
+    WOLFI_GO_ENV = '815d9b513d5fdcd642882a1680c4e5e1c8ba5f913793ea059beb15f71528b13c'     # /usr/lib/go/go.env of Wolfi's go-1.27, 2026-12-05
+
+    def test_the_go_env_is_the_one_of_the_wolfi_package_byte_for_byte_and_checked_at_build(self):
+        import hashlib
+        text = recipe('go1-27')
+        match = re.search(r"cat > \"\$\{root\}/go\.env\" <<'GOENV'\n(.*?)\n      GOENV\n", text, re.S)
+        self.assertIsNotNone(match)
+        body = '\n'.join(line[6:] if line.startswith('      ') else line for line in match.group(1).split('\n')) + '\n'
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), self.WOLFI_GO_ENV)
+        for line in ('GOTOOLCHAIN=local', 'GOAMD64=v2', 'GOARM64=v8.0'):
+            self.assertIn(line + '\n', body)
+        self.assertNotIn('GOTOOLCHAIN=auto', body)
+        self.assertIn(f'= {self.WOLFI_GO_ENV} ] ||', text)                     # the build checks the file it wrote
+        self.assertNotIn('cp -p go.env', text)
+        readme = (RELEASE / 'go1-27' / 'README.md').read_text(encoding='utf-8')
+        for fact in ('`GOTOOLCHAIN=local`', '`GOAMD64=v2`', '`GOARM64=v8.0`', 'go: downloading go1.990.0', '**não é resolvida**',
+                     'Nenhuma variável\nde imagem é necessária', 'não prova a rota "operacionalmente validada"'):
+            self.assertIn(fact, readme)
+
+    def test_the_version_is_the_one_of_the_line_and_names_are_of_the_unit(self):
+        self.assertRegex(pins('go1-27')['version'][0], r'\A1\.27\.[0-9]+\Z')
+        self.assertNotIn('1.26', recipe('go1-27').replace('Go 1.26', ''))
 
 
 if __name__ == '__main__':

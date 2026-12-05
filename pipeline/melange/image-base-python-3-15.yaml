@@ -1,0 +1,158 @@
+# Python route (#217, D35): CPython 3.15 compiled from the official python.org source release.
+#
+# This is not a Wolfi package. The source is the release tarball of python.org, pinned by
+# SHA-256 in release/python3-15/v3.15.2/PINS. release/python3-15/verify-release.sh checks that
+# hash against the official Sigstore bundle, with the identity and issuer of the 3.15 release
+# manager pinned in release/python3-15/SIGNER, and release/python3-15/check-recipe-pins.sh fails
+# when this recipe and PINS disagree.
+#
+# Configure options, build packages and install layout follow the default (GIL) variant of
+# Wolfi's python-3.15 recipe at wolfi-dev/os a96a2bce6b02939c15e79f1ed5487221cd60db60, the recipe
+# version of the current image. Only CPython is compiled here: OpenSSL, libffi, SQLite, zlib,
+# zstd, expat, mpdecimal and the other libraries come from Wolfi packages. None of Wolfi's patches is
+# applied: the official 3.15.2 already supports OpenSSL 4 (Modules/_ssl_data_40.h), and the one Wolfi still
+# carries for it (0007) does not apply to this tarball;
+# release/python3-15/README.md lists the others and the free-threading and JIT variants left out.
+package:
+  name: image-base-python-3-15
+  version: "3.15.2"
+  epoch: 0
+  description: CPython 3.15 compiled by the Factory from the official python.org source release, with the configure options of Wolfi's python-3.15. Not a Wolfi package.
+  url: https://www.python.org/ftp/python/3.15.2/
+  copyright:
+    - license: PSF-2.0
+  # The CPE of CPython in the NVD dictionary; melange adds the version of this package.
+  cpe:
+    vendor: python
+    product: python
+  dependencies:
+    provides:
+      # Wolfi's py3.15-pip-base and py3.15-setuptools depend on python-3.15-base by name. The
+      # versioned provides also make this package exclusive with Wolfi's python-3.15,
+      # python-3.15-runtime and python-3.15-base, which carry the same names and commands.
+      - python-3.15-base=${{package.full-version}}
+      - python-3.15-runtime=${{package.full-version}}
+      - python3=0
+      - python-3=0
+    runtime:
+      # As in Wolfi's python-3.15-base: venv and ensurepip take the pip wheel from
+      # /usr/share/python-wheels (--with-wheel-pkg-dir below).
+      - py3-pip-wheel
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - keys/wolfi-signing.rsa.pub
+    # The build packages of Wolfi's recipe, without clang-19, llvm-19 and python-3.13, which
+    # only its experimental JIT variant uses.
+    packages:
+      - build-base
+      - busybox
+      - bzip2-dev
+      - ca-certificates-bundle
+      - expat-dev
+      - gdbm-dev
+      - glibc-2.44-dev
+      - libcap-utils
+      - libffi-dev
+      - libx11-dev
+      - linux-headers
+      - mpdecimal-dev
+      - ncurses-dev
+      - openssl-hardened-4.0-dev
+      - readline-dev
+      - sqlite-dev
+      - tcl-dev
+      - tk-dev
+      - xz-dev
+      - zlib-dev
+      - zstd-dev
+
+pipeline:
+  - uses: fetch
+    with:
+      uri: https://www.python.org/ftp/python/${{package.version}}/Python-${{package.version}}.tar.xz
+      expected-sha256: 8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de
+      purl-name: python
+      purl-version: ${{package.version}}
+
+  - name: Force use of system libraries
+    runs: |
+      rm -rf Modules/expat \
+        Modules/_ctypes/darwin* \
+        Modules/_ctypes/libffi*
+
+  # The configure options of the default variant of Wolfi's recipe (config-opts-gil and
+  # config-opts-common), unchanged.
+  - uses: autoconf/configure
+    with:
+      opts: |
+        --enable-optimizations \
+        --host=${{host.triplet.gnu}} \
+        --build=${{host.triplet.gnu}} \
+        --target=${{host.triplet.gnu}} \
+        --prefix=/usr \
+        --enable-ipv6 \
+        --enable-loadable-sqlite-extensions \
+        --enable-shared \
+        --with-lto \
+        --with-computed-gotos \
+        --with-dbmliborder=gdbm:ndbm \
+        --with-system-expat \
+        --with-system-libmpdec \
+        --without-ensurepip \
+        --with-builtin-hashlib-hashes=blake2 \
+        --with-wheel-pkg-dir=/usr/share/python-wheels
+
+  - uses: autoconf/make
+
+  - uses: autoconf/make-install
+
+  - name: Clean up the install as Wolfi's recipe does
+    runs: |
+      find ${{targets.destdir}}/usr/lib -type f -name 'libpython*.a' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'test' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'tests' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type d -name 'idle_test' -exec rm -rf '{}' +
+
+      cd ${{targets.destdir}}/usr/bin
+      rm -f idle3* 2to3*
+      rm ${{targets.destdir}}/usr/lib/libpython3.so
+
+      # add dubious python -> python3 link
+      ln -s python3 ${{targets.destdir}}/usr/bin/python
+
+      # Drop site-packages README.txt to avoid SCA dep on python3~3.M
+      cd ${{targets.destdir}}/usr/lib/python3.15
+      rm site-packages/README.txt
+      rmdir site-packages
+
+      rm -R "${{targets.destdir}}/usr/lib/python3.15/idlelib"
+      rm -R ${{targets.destdir}}/usr/lib/python3.15/ensurepip/_bundled/
+
+  - name: Keep only what the image installs, python-3.15-runtime and python-3.15-base
+    runs: |
+      # Wolfi moves these to python-3.15-tk, -doc, -dev and -base-dev, which the image does not install.
+      d="${{targets.destdir}}"
+      rm -f "$d"/usr/lib/python3.15/lib-dynload/_tkinter.*.so
+      rm -R "$d"/usr/lib/python3.15/tkinter
+      rm -R "$d"/usr/share/man
+      rmdir "$d"/usr/share
+      rm -f "$d"/usr/bin/python3-config "$d"/usr/bin/python3.15-config
+      rm -R "$d"/usr/lib/pkgconfig
+      rm -R "$d"/usr/lib/python3.15/config-3.15-*
+      rm -f "$d"/usr/lib/libpython3.15.so
+      find "$d"/usr/include/python3.15 -mindepth 1 -maxdepth 1 ! -name pyconfig.h -exec rm -rf '{}' +
+
+  - name: Compile the bytecode as Wolfi's recipe does
+    runs: |
+      find ${{targets.destdir}}/usr/lib -type f -name '*.pyc' -exec rm -rf '{}' +
+      find ${{targets.destdir}}/usr/lib -type f -name '*.pyo' -exec rm -rf '{}' +
+
+      export LD_LIBRARY_PATH="${{targets.destdir}}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      ${{targets.destdir}}/usr/bin/python3.15 -B -m compileall -f --invalidation-mode=unchecked-hash \
+          -r100 ${{targets.destdir}}/usr/lib/
+
+  - uses: strip
