@@ -10,9 +10,8 @@
 #
 # Paths: the same as Wolfi's go-1.27 (/usr/lib/go with bin, pkg, lib, src and go.env, and the links
 # /usr/bin/go and /usr/bin/gofmt), with the same files removed from lib/fips140 and src. No patch, no strip: the
-# executables stay identical to the files go.dev published. go.env is the upstream one: Wolfi's go-1.27 ships its own
-# (GOTOOLCHAIN=local, GOAMD64=v2, GOARM64=v8.0), which a unit that switches route sets as image variables
-# (release/go1-27/README.md says what was measured).
+# executables stay identical to the files go.dev published. go.env is the one of Wolfi's go-1.27 (GOTOOLCHAIN=local, GOAMD64=v2,
+# GOARM64=v8.0), not the upstream one (release/go1-27/README.md says what was measured).
 package:
   name: image-base-go-1-27
   version: "1.27.4"
@@ -81,7 +80,32 @@ pipeline:
         ln -s "/usr/lib/go/bin/${tool}" "${{targets.destdir}}/usr/bin/${tool}"
       done
       cp -a pkg lib src "${root}/"
-      cp -p go.env "${root}/go.env"
+      # go.env is the one of Wolfi's go-1.27 (its go.env.chainguard: GOTOOLCHAIN=local, GOAMD64=v2, GOARM64=v8.0), byte for byte, because the
+      # image has no other place to say them (the upstream one has GOTOOLCHAIN=auto, which downloads toolchains). The sha256 is checked.
+      cat > "${root}/go.env" <<'GOENV'
+      # This file contains the initial defaults for go command configuration.
+      # Values set by 'go env -w' and written to the user's go/env file override these.
+      # The environment overrides everything else.
+
+      # Use the Go module mirror and checksum database by default.
+      # See https://proxy.golang.org for details.
+      GOPROXY=https://proxy.golang.org,direct
+      GOSUMDB=sum.golang.org
+
+      # Do not automatically download newer toolchains as directed by go.mod files.
+      # See https://go.dev/doc/toolchain for details.
+      # Chainguard go toolchain is patched to disable telemetry by default
+      GOTOOLCHAIN=local
+
+      # Set default architecture level x86-64-v2
+      # See https://go.dev/wiki/MinimumRequirements#amd64
+      GOAMD64=v2
+
+      # Set default architecture level to v8
+      # See https://go.dev/wiki/MinimumRequirements#arm64
+      GOARM64=v8.0
+      GOENV
+      [ "$(sha256sum "${root}/go.env" | awk '{print $1}')" = 815d9b513d5fdcd642882a1680c4e5e1c8ba5f913793ea059beb15f71528b13c ] || { echo "go.env is not the one of Wolfi" >&2; exit 1; }
 
       # The files Wolfi's go-1.27 removes: the FIPS 140 module snapshots of lib/fips140 (Wolfi's reason: the validated
       # mode allows non-approved cryptography by default) and, from src, the ones below; so the image keeps the paths

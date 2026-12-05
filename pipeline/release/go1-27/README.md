@@ -60,16 +60,18 @@ Ficam iguais (arm64, nas duas imagens):
   rota em amd64, sob emulação;
 - as dependências: nenhuma em runtime, e `provides: go`.
 
-**Diferem, e o que a troca de unidade precisa fazer:**
-- `go.env`. O da rota é o do go.dev (`GOTOOLCHAIN=auto`, sem `GOAMD64` e `GOARM64`); o do Wolfi traz `GOTOOLCHAIN=local`,
-  `GOAMD64=v2` e `GOARM64=v8.0`. Efeitos medidos: com `go.mod` que exige uma versão maior, a rota tenta **baixar** o
-  toolchain (`go: downloading go1.990.0`), e o Wolfi para com `go.mod requires go >= 1.990.0 (running go 1.27.4; GOTOOLCHAIN=local)`;
-  um binário compilado na imagem amd64 sai com `GOAMD64=v1` na rota e `GOAMD64=v2` no Wolfi. Com as três variáveis como
-  variáveis da imagem (`GOTOOLCHAIN=local`, `GOAMD64=v2`, `GOARM64=v8.0`), medido na rota: `go env` e o build info passam a ser
-  os do Wolfi. **A unidade que trocar de rota precisa declará-las na imagem**; esta entrega não o faz.
-- A telemetria: a rota usa o padrão do go.dev, `local` (coletada e guardada na máquina, sem envio); o Wolfi usa `off`
-  (patch `change-default-telemetry-from-local-to-off`). `GOTELEMETRY` não se muda por variável de ambiente (medido): fica
-  `go telemetry off` por usuário, e esta diferença **não é resolvida** pela troca.
+**`go.env`: o do Wolfi, byte a byte.** O `go.env` do go.dev tem `GOTOOLCHAIN=auto` e nada de `GOAMD64` e `GOARM64`; o do Wolfi 1.27
+(`go.env.chainguard`) traz `GOTOOLCHAIN=local`, `GOAMD64=v2` e `GOARM64=v8.0`. Medido com o `go.env` do go.dev: com `go.mod` que exige uma versão
+maior, a rota tenta **baixar** o toolchain (`go: downloading go1.990.0`) e o Wolfi para com `go.mod requires go >= 1.990.0 (running go 1.27.4;
+GOTOOLCHAIN=local)`; e um binário compilado em amd64 sai com `GOAMD64=v1` na rota e `v2` no Wolfi. Por isso a receita instala o `go.env` do Wolfi
+(o conteúdo literal está nela, com o SHA-256 `815d9b51…` conferido no build). Medido depois: o arquivo da imagem da rota é idêntico ao da imagem do Wolfi
+(aarch64 e x86_64), `go env` dá `local`, `v2` e `v8.0`, o mesmo `go.mod` para com a mensagem do Wolfi e o binário amd64 sai com `GOAMD64=v2`. **Nenhuma variável
+de imagem é necessária para a troca por causa disto.** O `go.env` deixa de ser o do go.dev: muda só por PR revisado, com o SHA-256.
+
+**Diferem:**
+- A telemetria: a rota usa o padrão do go.dev, `local` (coletada e guardada na máquina, sem envio); o Wolfi usa `off` (patch
+  `change-default-telemetry-from-local-to-off`). `GOTELEMETRY` não se muda por variável de ambiente (medido): fica `go telemetry off` por usuário, e esta
+  diferença **não é resolvida** pela troca.
 
 Não são reproduzidos:
 - o patch `cmd-go-always-emit-ldflags-version-information`. O efeito no build info dos binários do consumidor

@@ -254,13 +254,17 @@ class RecipeTests(unittest.TestCase):
                     '      for tool in go gofmt; do',
                     '        install -m 0755 "bin/${tool}" "${root}/bin/${tool}"',
                     '        ln -s "/usr/lib/go/bin/${tool}" "${{targets.destdir}}/usr/bin/${tool}"',
-                    '      cp -a pkg lib src "${root}/"',
-                    '      cp -p go.env "${root}/go.env"')
+                    '      cp -a pkg lib src "${root}/"')
         for unit in UNITS:
             with self.subTest(unit=unit):
                 lines = recipe(unit).splitlines()
                 for line in expected:
                     self.assertEqual(lines.count(line), 1, line)
+                if unit == 'go1-27':     # Wolfi's go-1.27 has its own go.env (Go127Tests says which, byte for byte)
+                    self.assertIn('      cat > "${root}/go.env" <<\'GOENV\'', lines)
+                    self.assertNotIn('      cp -p go.env "${root}/go.env"', lines)
+                else:
+                    self.assertEqual(lines.count('      cp -p go.env "${root}/go.env"'), 1)
 
     def test_the_license_and_the_patent_grant_are_installed(self):
         for unit in UNITS:
@@ -468,13 +472,23 @@ class Go127Tests(unittest.TestCase):
         self.assertIn('rm -f "${root}"/lib/fips140/*.zip "${root}"/lib/fips140/*.txt\n', text)
         self.assertNotIn('fips140', recipe('go1-26'))
 
-    def test_the_go_env_stays_the_upstream_one_and_the_readme_says_what_the_unit_must_set_when_it_switches(self):
+    WOLFI_GO_ENV = '815d9b513d5fdcd642882a1680c4e5e1c8ba5f913793ea059beb15f71528b13c'     # /usr/lib/go/go.env of Wolfi's go-1.27, 2026-12-05
+
+    def test_the_go_env_is_the_one_of_the_wolfi_package_byte_for_byte_and_checked_at_build(self):
+        import hashlib
         text = recipe('go1-27')
-        self.assertIn('cp -p go.env "${root}/go.env"', text)          # the file of the tarball, not Wolfi's go.env.chainguard
-        self.assertNotIn('chainguard', text.replace("Wolfi's go-1.27 ships its own", ''))
+        match = re.search(r"cat > \"\$\{root\}/go\.env\" <<'GOENV'\n(.*?)\n      GOENV\n", text, re.S)
+        self.assertIsNotNone(match)
+        body = '\n'.join(line[6:] if line.startswith('      ') else line for line in match.group(1).split('\n')) + '\n'
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), self.WOLFI_GO_ENV)
+        for line in ('GOTOOLCHAIN=local', 'GOAMD64=v2', 'GOARM64=v8.0'):
+            self.assertIn(line + '\n', body)
+        self.assertNotIn('GOTOOLCHAIN=auto', body)
+        self.assertIn(f'= {self.WOLFI_GO_ENV} ] ||', text)                     # the build checks the file it wrote
+        self.assertNotIn('cp -p go.env', text)
         readme = (RELEASE / 'go1-27' / 'README.md').read_text(encoding='utf-8')
         for fact in ('`GOTOOLCHAIN=local`', '`GOAMD64=v2`', '`GOARM64=v8.0`', 'go: downloading go1.990.0', '**não é resolvida**',
-                     'não prova a rota "operacionalmente validada"'):
+                     'Nenhuma variável\nde imagem é necessária', 'não prova a rota "operacionalmente validada"'):
             self.assertIn(fact, readme)
 
     def test_the_version_is_the_one_of_the_line_and_names_are_of_the_unit(self):
