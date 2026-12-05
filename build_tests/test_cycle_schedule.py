@@ -103,6 +103,15 @@ REAL_ORIGIN_PACKAGES = {unit: packages for unit, (_, packages) in REAL_ORIGINS.i
 ENVIRON = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': R, 'GITHUB_REF': 'refs/heads/develop',
            'GITHUB_WORKFLOW_REF': CONTEXT['workflow_ref'], 'GITHUB_SHA': HEAD, 'GITHUB_RUN_ID': RUN,
            'GITHUB_RUN_ATTEMPT': '1'}
+# The admission of the slot of a scheduled run (#179/7429412689): what the step admit leaves to the evaluation, and the artifact the
+# simulation lists by the name of the slot unless a test gives its own rows (``Sim.admissions``).
+ADMISSION = {'artifact_id': 7001, 'artifact_sha256': 'ad' * 32, 'reads': 3}
+ADMISSION_ARGS = ('--admission-artifact-id', '7001', '--admission-artifact-sha256', 'ad' * 32, '--admission-reads', '3')
+
+
+def admission_row(name, artifact_id=7001, run=None, sha=HEAD, digest='ad' * 32, expired=False, branch='develop'):
+    return {'id': artifact_id, 'name': name, 'digest': 'sha256:' + digest, 'expired': expired, 'created_at': '2026-11-24T00:00:00Z',
+            'size_in_bytes': 400, 'workflow_run': {'id': int(RUN) if run is None else run, 'head_sha': sha, 'head_branch': branch}}
 # What the real service says of each unit (the cycles of cycle-dev.yml are all of python3-13, checked by GET on 2026-11-24): the unit
 # with a baseline, and every other unit without a cycle (the two route units are declared, so the route gate no longer refuses them). A unit
 # of the catalog that is not named here has no cycle: NO_BASELINE.
@@ -164,6 +173,14 @@ def make_ask(catalog):
 
 
 ask = make_ask(CATALOG)
+
+
+def adapter_epoch(text):
+    return schedule.adapter._epoch(text)
+
+
+def adapter_canonical(document):
+    return schedule.adapter.canonical(document)
 
 
 def stamp(epoch):
@@ -280,6 +297,8 @@ class Sim:
         self.zips = {}                   # artifact id -> bytes
         self.lock_files = True           # the ZIP of the build SBOM carries, per member, the apko lock and its binding (the staging of #384)
         self.refuse_fetch = None
+        self.admissions = None           # rows of the artifacts of the repository; None lists the admission of this run for the slot asked
+        self.runs = {}                   # run id -> the body of GET /actions/runs/{id}, before the active and cycle runs
 
     # -- the reader
     def get(self, path, query):
@@ -302,7 +321,13 @@ class Sim:
             return self.listing(self.schedule, query, 'workflow_runs')
         if rest == '/actions/runs':
             return self.listing(self.active.get(query.get('status'), []), query, 'workflow_runs')
+        if rest == '/actions/artifacts':   # the artifacts of the repository by exact name: the admissions of a slot
+            rows = self.admissions if self.admissions is not None else [admission_row(query.get('name'))]
+            return self.listing([row for row in rows if row['name'] == query.get('name')], query, 'artifacts')
         found = re.fullmatch(r'/actions/runs/([0-9]+)', rest)
+        if found and int(found[1]) in self.runs:
+            answer = self.runs[int(found[1])]
+            return answer if isinstance(answer, tuple) else (200, answer)
         if found:   # one run by id: an active run of a test has the creation time the test gives it, or ten minutes before NOW
             rows = [row for rows in self.active.values() for row in rows] + list(self.cycle)
             row = next((row for row in rows if row['id'] == int(found[1])), None)
@@ -1638,6 +1663,7 @@ class ScheduleTriggerTests(unittest.TestCase):
     """The twelve even-hour UTC slots and their evaluation receipts."""
 
     CRON = '17 */2 * * *'
+    SECOND = '32 */2 * * *'
 
     @staticmethod
     def at(hour, minute=0, second=0, day=0):
@@ -1649,6 +1675,7 @@ class ScheduleTriggerTests(unittest.TestCase):
     def run_schedule(self, sim, now, cron=CRON):
         ev = evaluation(sim, UNITS, now=now, params={'expected_interval_seconds': 7200, 'max_requests': 400, 'max_active_units': 1})
         ev.context = self.scheduled(cron)
+        ev.admission = dict(ADMISSION)
         return ev.run()
 
     def row(self, run_id, ended, conclusion='success'):
@@ -1656,7 +1683,9 @@ class ScheduleTriggerTests(unittest.TestCase):
 
     # -- the declaration
     def test_the_slots_are_at_even_hours_in_utc_and_odd_hours_in_sao_paulo(self):
-        self.assertEqual(schedule.SCHEDULE_CRONS, (self.CRON,))
+        self.assertEqual(schedule.SCHEDULE_CRONS, (self.CRON, self.SECOND))
+        self.assertEqual(schedule.SLOT_CRONS, (self.CRON,))
+        self.assertEqual(schedule.SECOND_OPPORTUNITY, {self.SECOND: 15 * 60})
         self.assertEqual(schedule.SCHEDULE_INTERVAL_MINUTES, 120)
         slots = schedule._daily_slots(self.CRON)
         self.assertEqual(tuple((seconds // 3600 + 21) % 24 for seconds in slots), (21, 23, *range(1, 21, 2)))
@@ -1704,14 +1733,14 @@ class ScheduleTriggerTests(unittest.TestCase):
         for event in ('workflow_dispatch', 'schedule', 'push', 'pull_request', 'pull_request_target', 'workflow_run', 'repository_dispatch',
                       'workflow_call', 'issue_comment', None):
             for ref in ('refs/heads/develop', 'refs/heads/main', 'refs/tags/v1', 'refs/pull/1/merge', None):
-                for cron in (None, '', self.CRON, '17 11 * * *', '17 23 * * *', '17 12 * * *', '17 */3 * * *', '* * * * *'):
+                for cron in (None, '', self.CRON, self.SECOND, '32 */3 * * *', '17 11 * * *', '17 23 * * *', '17 12 * * *', '17 */3 * * *', '* * * * *'):
                     environ = dict(ENVIRON, GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
                     environ.pop('GITHUB_EVENT_NAME') if event is None else None
                     environ.pop('GITHUB_REF') if ref is None else None
                     if cron is not None:
                         environ['SCHEDULE_CRON'] = cron
                     environ['GITHUB_WORKFLOW_REF'] = f"{R}/.github/workflows/cycle-schedule.yml@{ref}"
-                    expected = ref == 'refs/heads/develop' and (event == 'workflow_dispatch' or (event == 'schedule' and cron == self.CRON))
+                    expected = ref == 'refs/heads/develop' and (event == 'workflow_dispatch' or (event == 'schedule' and cron in (self.CRON, self.SECOND)))
                     with self.subTest(event=event, ref=ref, cron=cron):
                         try:
                             context = schedule.read_context(environ, HEAD)
@@ -1720,9 +1749,9 @@ class ScheduleTriggerTests(unittest.TestCase):
                         else:
                             self.assertTrue(expected)
                             accepted.append((context['event'], context['cron']))
-        self.assertEqual(sorted(accepted, key=repr), sorted([('schedule', self.CRON)]
+        self.assertEqual(sorted(accepted, key=repr), sorted([('schedule', self.CRON), ('schedule', self.SECOND)]
                                                            + [('workflow_dispatch', cron or None)
-                                                              for cron in (None, '', self.CRON, '17 11 * * *', '17 23 * * *', '17 12 * * *', '17 */3 * * *', '* * * * *')], key=repr))
+                                                              for cron in (None, '', self.CRON, self.SECOND, '32 */3 * * *', '17 11 * * *', '17 23 * * *', '17 12 * * *', '17 */3 * * *', '* * * * *')], key=repr))
 
     def test_a_schedule_with_the_sha_workflow_or_run_of_another_is_refused(self):
         base = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=self.CRON)
@@ -1737,7 +1766,7 @@ class ScheduleTriggerTests(unittest.TestCase):
         environ = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=self.CRON)
         arguments = lambda folder, *extra, units='': ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', units, '--cli', 'unused',
                                                       '--workflows', str(WORKFLOWS), '--root', str(ROOT), '--out-dir', str(folder),
-                                                      '--expected-interval-minutes', '120', *ORIGINS_ARG, *extra]
+                                                      '--expected-interval-minutes', '120', *ORIGINS_ARG, *ADMISSION_ARGS, *extra]
         runs = CommandLineTests.run_main
         with tempfile.TemporaryDirectory() as folder:
             code, out, err, sim = runs(self, arguments(folder), environ=environ, now=self.at(10, 19))
@@ -1796,7 +1825,7 @@ class ScheduleTriggerTests(unittest.TestCase):
     def scheduled_argv(self, folder, *extra):
         return ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
                 '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '120', '--deadline-seconds', '600',
-                *ORIGINS_ARG, *extra]
+                *ORIGINS_ARG, *ADMISSION_ARGS, *extra]
 
     def test_a_scheduled_run_gets_the_declared_defaults_of_the_3c_1c_parameters_and_refuses_any_other_value(self):
         default_age, default_flight = schedule.DEFAULT_MAX_BASELINE_AGE_DAYS, schedule.DEFAULT_MAX_IN_FLIGHT_MINUTES
@@ -1872,7 +1901,7 @@ class ScheduleTriggerTests(unittest.TestCase):
         self.assertEqual(record['trigger'], {
             'event': 'workflow_dispatch', 'cron': None, 'started_at': '2026-11-24T00:40:00Z', 'started_at_source': 'evaluator clock',
             'scheduled_slot': None, 'start_delay_seconds': None, 'late_start': None, 'late_start_limit_seconds': 1800,
-            'declared_crons': [self.CRON]})
+            'declared_crons': [self.CRON, self.SECOND]})
 
     def test_a_scheduled_run_records_its_cron_slot_delay_and_whether_it_started_late(self):
         for now, hour, delay, late in (
@@ -1994,7 +2023,8 @@ class ScheduleTriggerTests(unittest.TestCase):
         sim.schedule = [self.row(5, self.at(4, 21))]
         environ = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=self.CRON)
         argv = lambda folder: ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
-                               '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '120', *ORIGINS_ARG]
+                               '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '120', *ORIGINS_ARG,
+                               *ADMISSION_ARGS]
         with tempfile.TemporaryDirectory() as folder:
             code, out, err, _ = CommandLineTests.run_main(self, argv(folder), environ=environ, sim=sim, now=self.at(12, 48))
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
@@ -2117,7 +2147,7 @@ class FloatClockTests(unittest.TestCase):
         argv = ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
                 '--root', str(ROOT), *ORIGINS_ARG]
         if env['GITHUB_EVENT_NAME'] == 'schedule':
-            argv += ['--expected-interval-minutes', '120']
+            argv += ['--expected-interval-minutes', '120', *ADMISSION_ARGS]
         seen, original = [], schedule.Evaluation
 
         class Spy(original):
@@ -2966,7 +2996,8 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record['record'], 'cycle-schedule-decision')
         self.assertEqual(record['schema_version'], 1)
         self.assertEqual(set(record), {'record', 'schema_version', 'repository', 'mode', 'evaluation', 'parameters',
-                                       'structural_table', 'origins', 'baselines', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger'})
+                                       'structural_table', 'origins', 'baselines', 'gates', 'schedule', 'budget', 'units', 'verdict', 'writes', 'not_verified', 'trigger',
+                                   'admission'})
         self.assertEqual(record['evaluation'], {'run_id': RUN, 'attempt': '1', 'sha': NEW, 'evaluated_at': '2026-11-24T00:40:00Z',
                                                 'window': {'id': '2026-11-24T00:00:00Z', 'seconds': 86400}})
 
@@ -3996,7 +4027,7 @@ class ApprovedOriginsTests(unittest.TestCase):
         environ = dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=ScheduleTriggerTests.CRON)
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             argv = ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
-                    '--root', str(ROOT), '--out-dir', folder, '--expected-interval-minutes', '120', *ORIGINS_ARG]
+                    '--root', str(ROOT), '--out-dir', folder, '--expected-interval-minutes', '120', *ORIGINS_ARG, *ADMISSION_ARGS]
             code = main_with_source(argv, environ=environ, reader=sim, fetcher=sim, ask=ask, clock=lambda: float(NOW) + 0.5)
             record = json.loads((Path(folder) / 'cycle-schedule-decision.json').read_text(encoding='utf-8'))
         self.assertEqual((code, record['trigger']['event'], record['verdict']['decision']), (0, 'schedule', 'STRUCTURAL_ONLY'))
@@ -5479,6 +5510,591 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         self.assertEqual((cut['verdict']['decision'], cut['gates']['stop']['code']), ('HOLD', 'BUDGET_REQUESTS'))
         self.assertLessEqual(cut['budget']['requests']['made'], limit)
         self.assertEqual(sim.calls.count(('GET', f'/artifacts/{artifact}/zip', {})), reads)
+
+
+# The workflow at the commit of a run of the version before the second opportunity: its evaluation job has no admission step.
+BEFORE_WORKFLOW = b"jobs:\n  evaluate:\n    name: Evaluate the cycle schedule\n    steps:\n      - name: Evaluate the schedule\n"
+
+
+def schedule_run(run_id, created, attempt=1, status='in_progress', event='schedule', path='.github/workflows/cycle-schedule.yml',
+                 sha=HEAD, conclusion=None, branch='develop'):
+    """The body of GET /actions/runs/{id} of a run of the scheduler."""
+    return {'id': run_id, 'run_attempt': attempt, 'path': path, 'event': event, 'status': status, 'conclusion': conclusion,
+            'head_branch': branch, 'head_sha': sha, 'display_title': f'cycle schedule {event} evaluate at {sha}',
+            'created_at': stamp(created), 'run_started_at': stamp(created), 'repository': {'full_name': R}}
+
+
+class SlotAdmissionTests(unittest.TestCase):
+    """Two opportunities of the GitHub schedule for each of the twelve logical slots, and at most one admitted evaluation per
+    slot (Owner decision #179/7429412689, INICIO 7431418468): the slot identity, the admission before the catalog, the
+    duplicate, the HOLDs, the second read of the admission by the evaluation, the decision the dispatch accepts and the
+    receipts recorded before the second opportunity."""
+
+    CRON, SECOND = ScheduleTriggerTests.CRON, ScheduleTriggerTests.SECOND
+    at = staticmethod(ScheduleTriggerTests.at)
+    SLOT = 'cycle-schedule-admission-20261124T1017Z'
+
+    def environ(self, cron=None, attempt='1', **changes):
+        return dict(ENVIRON, GITHUB_EVENT_NAME='schedule', SCHEDULE_CRON=cron or self.CRON, GITHUB_RUN_ATTEMPT=attempt, **changes)
+
+    def admit(self, sim, now, cron=None, attempt='1', environ=None):
+        """``schedule.main admit``: (exit, the receipt or None, the decision record or None, the outputs, stderr)."""
+        with tempfile.TemporaryDirectory() as folder:
+            out, records, outputs = Path(folder) / 'out', Path(folder) / 'records', Path(folder) / 'outputs'
+            env = environ or self.environ(cron, attempt, GITHUB_OUTPUT=str(outputs))
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = main_with_source(['admit', '--sha', HEAD, '--out-dir', str(out), '--record-dir', str(records)],
+                                        environ=env, reader=sim, fetcher=sim, ask=ask, clock=lambda: now)
+            receipt = next((json.loads(path.read_text(encoding='utf-8')) for path in sorted(out.glob('*.json'))), None) \
+                if out.exists() else None
+            if out.exists():
+                self.assertLessEqual(len(list(out.iterdir())), 1)
+            decision = records / 'cycle-schedule-decision.json'
+            record = json.loads(decision.read_text(encoding='utf-8')) if decision.exists() else None
+            told = dict(line.split('=', 1) for line in outputs.read_text(encoding='utf-8').splitlines()) if outputs.exists() else {}
+        return code, receipt, record, told, err.getvalue()
+
+    def own(self, sim, created, attempt=1, **changes):
+        sim.runs[int(RUN)] = schedule_run(int(RUN), created, attempt=attempt, **changes)
+
+    # -- the slot
+    def test_both_opportunities_answer_the_logical_slot_of_their_even_hour(self):
+        self.assertEqual(schedule.SCHEDULE_CRONS, (self.CRON, self.SECOND))
+        for hour in range(0, 24, 2):
+            slot = self.at(hour, 17)
+            for cron, first in ((self.CRON, slot), (self.SECOND, slot + 900)):
+                with self.subTest(hour=hour, cron=cron):
+                    self.assertEqual(schedule.logical_slot(cron, first), slot)
+                    self.assertEqual(schedule.logical_slot(cron, first + 7199), slot)
+                    self.assertEqual(schedule.logical_slot(cron, first - 1), slot - 7200)
+                    self.assertEqual(schedule.slot_of({'event': 'schedule', 'cron': cron}, first + 60), slot)
+        self.assertIsNone(schedule.slot_of({'event': 'workflow_dispatch', 'cron': None}, NOW))
+        self.assertEqual(schedule.slots_between(self.at(0), self.at(0, day=1)), 12)       # 24 opportunities, 12 slots
+        self.assertEqual((schedule.slot_key(self.at(10, 17)), schedule.admission_name(self.at(10, 17))),
+                         ('20261124T1017Z', self.SLOT))
+        self.assertEqual(schedule.duplicate_name(self.at(10, 17), 77, 2), 'cycle-schedule-duplicate-20261124T1017Z-r77-a2')
+
+    def test_the_trigger_of_the_second_opportunity_names_its_cron_and_the_logical_slot(self):
+        for now, delay, late in ((self.at(10, 33), 960, False), (self.at(10, 47), 1800, False), (self.at(10, 47, 1), 1801, True)):
+            with self.subTest(now=stamp(now)):
+                trigger = schedule.trigger_of(dict(CONTEXT, event='schedule', cron=self.SECOND), now)
+                self.assertEqual(trigger, {
+                    'event': 'schedule', 'cron': self.SECOND, 'started_at': stamp(now), 'started_at_source': 'evaluator clock',
+                    'scheduled_slot': '2026-11-24T10:17:00Z', 'start_delay_seconds': delay, 'late_start': late,
+                    'late_start_limit_seconds': 1800, 'declared_crons': [self.CRON, self.SECOND]})
+                self.assertEqual(schedule.trigger_interval_minutes(trigger, now, event='schedule'), 120)
+                for changed in (dict(scheduled_slot='2026-11-24T10:32:00Z'), dict(start_delay_seconds=delay - 900),
+                                dict(cron='47 */2 * * *'), dict(declared_crons=[self.SECOND])):
+                    with self.subTest(changed=changed), self.assertRaises(ValueError):
+                        schedule.trigger_interval_minutes(dict(trigger, **changed), now, event='schedule')
+
+    def test_the_receipts_recorded_before_the_second_opportunity_still_verify(self):
+        now = self.at(10, 19)
+        single = schedule.trigger_of(dict(CONTEXT, event='schedule', cron=self.CRON), now, crons=schedule.SINGLE_SCHEDULE_CRONS)
+        self.assertEqual(single['declared_crons'], [self.CRON])
+        self.assertEqual(schedule.trigger_interval_minutes(single, now, event='schedule'), 120)
+        with self.assertRaises(ValueError):    # the second opportunity did not exist in that cadence
+            schedule.trigger_interval_minutes(dict(single, cron=self.SECOND), now, event='schedule')
+        legacy = schedule.trigger_of(dict(CONTEXT, event='schedule', cron='17 23 * * *'), now, crons=schedule.LEGACY_SCHEDULE_CRONS)
+        self.assertEqual(schedule.trigger_interval_minutes(legacy, now, event='schedule'), 720)
+        # A decision of that cadence has no admission and still proves what it selected (the PIN chain reads it, cycle_runner).
+        record = ScheduleTriggerTests.run_schedule(ScheduleTriggerTests(), Sim(), now)
+        identity = {'sha': HEAD, 'run_id': int(RUN), 'attempt': 1}
+        before = dict(record, trigger=single)
+        before.pop('admission')
+        self.assertEqual(schedule._selection_context(before, now=now + 10, **identity), ('2026-11-24T00:00:00Z', now))
+        self.assertIsNone(schedule.scheduled_selection(before, now=now + 10, **identity))
+        with self.assertRaisesRegex(ValueError, 'earlier cadence carries an admission'):
+            schedule._selection_context(dict(record, trigger=single), now=now + 10, **identity)
+
+    # -- the admission
+    def test_a_free_slot_is_admitted_before_anything_of_the_catalog_is_read(self):
+        for cron, now in ((self.CRON, self.at(10, 19)), (self.SECOND, self.at(10, 35)), (self.SECOND, self.at(12, 16))):
+            with self.subTest(cron=cron, now=stamp(now)):
+                sim = Sim()
+                sim.admissions = []
+                self.own(sim, now - 120)
+                code, receipt, record, told, err = self.admit(sim, now, cron)
+                self.assertEqual((code, record), (0, None), err)
+                self.assertEqual({key: receipt[key] for key in ('record', 'state', 'code', 'slot', 'cron', 'opportunity', 'name', 'run_id',
+                                                                  'attempt', 'sha', 'reads')},
+                                 {'record': 'cycle-schedule-admission', 'state': 'ADMITTED', 'code': None, 'slot': '2026-11-24T10:17:00Z',
+                                  'cron': cron, 'opportunity': 2 if cron == self.SECOND else 1, 'name': self.SLOT,
+                                  'run_id': int(RUN), 'attempt': 1, 'sha': HEAD, 'reads': 3})
+                self.assertEqual(told, {'state': 'ADMITTED', 'slot_key': '20261124T1017Z', 'reads': '3'})
+                self.assertEqual([(call[1], call[2].get('name'), call[2].get('created')) for call in sim.calls],
+                                 [(f'/repos/{R}/actions/runs/{RUN}', None, None), (f'/repos/{R}/actions/artifacts', self.SLOT, None),
+                                  (f'/repos/{R}/actions/workflows/cycle-schedule.yml/runs', None, '>=2026-11-24T10:17:00Z')])
+
+    def test_the_other_opportunity_of_a_consumed_slot_leaves_only_the_duplicate(self):
+        now = self.at(10, 36)
+        for case, admission, holder in (
+                ('the first opportunity admitted it', admission_row(self.SLOT, artifact_id=6001, run=777),
+                 schedule_run(777, self.at(10, 18), status='completed', conclusion='failure')),
+                ('an earlier attempt of this run admitted it', admission_row(self.SLOT, artifact_id=6002), None)):
+            with self.subTest(case):
+                sim = Sim()
+                sim.admissions = [admission]
+                attempt = 1 if holder else 2
+                self.own(sim, self.at(10, 33), attempt=attempt)
+                if holder:
+                    sim.runs[777] = holder
+                code, receipt, record, told, err = self.admit(sim, now, self.SECOND, attempt=str(attempt))
+                self.assertEqual((code, record), (0, None), err)
+                self.assertEqual((receipt['record'], receipt['state'], receipt['slot'], receipt['admission']['artifact_id'],
+                                  receipt['admission']['run_id']),
+                                 ('cycle-schedule-duplicate', 'DUPLICATE', '2026-11-24T10:17:00Z', admission['id'],
+                                  admission['workflow_run']['id']))
+                self.assertEqual(told['state'], 'DUPLICATE')
+                self.assertEqual(receipt['reads'], 3 if holder else 2)
+                self.assertNotIn('/branches/develop', json.dumps(sim.calls))      # nothing of the evaluation is read
+
+    def test_an_admission_that_is_not_proven_is_a_hold_that_writes_nothing_of_the_slot(self):
+        now = self.at(10, 36)
+        def setup(sim):
+            sim.admissions = []
+            self.own(sim, self.at(10, 33))
+        cases = {
+            'the listing was not read': ('NOT_READ', lambda sim: sim.answers.append(('/actions/artifacts', (502, {})))),
+            'the count is above the rows (the 02:17Z answer)': ('NOT_READ', lambda sim: sim.answers.append(
+                ('/actions/artifacts', (200, {'total_count': 1, 'artifacts': []})))),
+            'the run itself was not read': ('NOT_READ', lambda sim: sim.runs.update({int(RUN): (404, {})})),
+            'the run itself on another commit': ('NOT_READ', lambda sim: self.own(sim, self.at(10, 33), sha='e' * 40)),
+            'the run itself is another attempt': ('NOT_READ', lambda sim: self.own(sim, self.at(10, 33), attempt=2)),
+            'the run itself is a manual dispatch': ('AMBIGUOUS', lambda sim: self.own(sim, self.at(10, 33), event='workflow_dispatch')),
+            'the run itself was created in the slot before (a delivery that waited)': ('AMBIGUOUS', lambda sim: self.own(sim, self.at(10, 31))),
+            'two admissions of the slot': ('AMBIGUOUS', lambda sim: setattr(sim, 'admissions', [
+                admission_row(self.SLOT, artifact_id=6001, run=777), admission_row(self.SLOT, artifact_id=6002, run=778)])),
+            'the holder is still running': ('AMBIGUOUS', lambda sim: (setattr(sim, 'admissions', [admission_row(self.SLOT, run=777)]),
+                                                                       sim.runs.update({777: schedule_run(777, self.at(10, 18))}))),
+            'the holder is not a scheduled run of the scheduler': ('AMBIGUOUS', lambda sim: (
+                setattr(sim, 'admissions', [admission_row(self.SLOT, run=777)]),
+                sim.runs.update({777: schedule_run(777, self.at(10, 18), status='completed', path='.github/workflows/cycle-dev.yml')}))),
+            'the holder was not read': ('NOT_READ', lambda sim: setattr(sim, 'admissions', [admission_row(self.SLOT, run=777)])),
+            'the admission names no run': ('AMBIGUOUS', lambda sim: setattr(sim, 'admissions', [
+                dict(admission_row(self.SLOT), workflow_run={})])),
+            'the admission of this run on another commit': ('AMBIGUOUS', lambda sim: setattr(sim, 'admissions', [
+                admission_row(self.SLOT, sha='e' * 40)])),
+            'the admission is of another branch': ('AMBIGUOUS', lambda sim: setattr(sim, 'admissions', [
+                admission_row(self.SLOT, run=777, branch='main')])),
+        }
+        for case, (kind, change) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                setup(sim)
+                change(sim)
+                code, receipt, record, told, err = self.admit(sim, now, self.SECOND)
+                self.assertEqual((code, receipt), (3, None), err)
+                self.assertEqual(told['state'], 'HOLD')
+                self.assertEqual(record['admission']['code'], f'SCHEDULE_ADMISSION_{kind}')
+                self.assertEqual((record['verdict']['decision'], record['verdict']['indeterminate'], record['units']),
+                                 ('HOLD', [{'unit': None, 'code': f'SCHEDULE_ADMISSION_{kind}'}], []))
+                self.assertEqual(record['gates']['stop']['code'], f'SCHEDULE_ADMISSION_{kind}')
+                self.assertEqual(schedule.trigger_interval_minutes(record['trigger'], adapter_epoch(record['evaluation']['evaluated_at']),
+                                                                   event='schedule'), 120)
+                self.assertEqual(record['budget']['requests']['made'], int(told['reads']))
+                self.assertNotIn('/branches/develop', json.dumps(sim.calls))
+
+    def test_only_a_scheduled_run_of_a_declared_expression_is_admitted(self):
+        for environ in (dict(ENVIRON), self.environ('47 */2 * * *'), self.environ(GITHUB_SHA='e' * 40),
+                        self.environ(GITHUB_REF='refs/heads/main')):
+            with self.subTest(environ=environ):
+                sim = Sim()
+                code, receipt, record, told, err = self.admit(sim, self.at(10, 36), environ=environ)
+                self.assertEqual((code, receipt, record, told, sim.calls), (2, None, None, {}, []), err)
+                self.assertIn('refused', err)
+
+    # -- the evaluation reads the admission again
+    def scheduled(self, folder, *extra, admission=ADMISSION_ARGS):
+        return ['evaluate', '--mode', 'evaluate', '--sha', HEAD, '--units', '', '--cli', 'unused', '--workflows', str(WORKFLOWS),
+                '--root', str(ROOT), '--out-dir', str(folder), '--expected-interval-minutes', '120', *ORIGINS_ARG, *admission, *extra]
+
+    def evaluate(self, sim, now, cron=None, admission=ADMISSION_ARGS):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, err, _ = CommandLineTests.run_main(self, self.scheduled(folder, admission=admission),
+                                                        environ=self.environ(cron), sim=sim, now=now)
+            path = Path(folder) / 'cycle-schedule-decision.json'
+            return code, json.loads(path.read_text(encoding='utf-8')) if path.exists() else None, err
+
+    def test_the_evaluation_reads_its_own_admission_first_and_counts_its_reads(self):
+        sim = Sim()
+        code, record, err = self.evaluate(sim, self.at(10, 36), self.SECOND)
+        self.assertIn(code, (0, 3), err)
+        self.assertEqual(record['admission'], {
+            'state': 'ADMITTED', 'code': None, 'slot': '2026-11-24T10:17:00Z', 'slot_key': '20261124T1017Z', 'cron': self.SECOND,
+            'name': self.SLOT, 'artifact_id': 7001, 'artifact_sha256': 'ad' * 32, 'admission_reads': 3})
+        self.assertEqual((sim.calls[0][1], sim.calls[0][2]['name']), (f'/repos/{R}/actions/artifacts', self.SLOT))
+        self.assertNotIn('stop', record['gates'])
+        made = record['budget']['requests']['made']
+        more = Sim()
+        _, again, _ = self.evaluate(more, self.at(10, 36), self.SECOND,
+                                    admission=ADMISSION_ARGS[:-1] + ('7',))
+        self.assertEqual(again['budget']['requests']['made'] - made, 4)     # the reads of the admission are in the limit of 400
+
+    def test_an_admission_that_is_not_exactly_its_own_holds_before_the_catalog(self):
+        def rows(**changes):
+            return [dict(admission_row(self.SLOT), **changes)]
+        cases = {
+            'another admission of the slot (two runs at once)': ('AMBIGUOUS', rows() + [admission_row(self.SLOT, artifact_id=6001, run=777)]),
+            'none (the clock crossed into the next slot)': ('AMBIGUOUS', [admission_row('cycle-schedule-admission-20261124T0817Z')]),
+            'another artifact id': ('AMBIGUOUS', rows(id=7002)),
+            'another digest': ('AMBIGUOUS', rows(digest='sha256:' + 'ae' * 32)),
+            'another run': ('AMBIGUOUS', [admission_row(self.SLOT, run=777)]),
+            'another commit': ('AMBIGUOUS', [admission_row(self.SLOT, sha='e' * 40)]),
+            'expired': ('AMBIGUOUS', rows(expired=True)),
+            'the listing was not read': ('NOT_READ', None),
+        }
+        for case, (kind, listed) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                if listed is None:
+                    sim.answers.append(('/actions/artifacts', (200, {'total_count': 1, 'artifacts': []})))
+                else:
+                    sim.admissions = listed
+                code, record, err = self.evaluate(sim, self.at(10, 36), self.SECOND)
+                self.assertEqual(code, 3, err)
+                code_name = f'SCHEDULE_ADMISSION_{kind}'
+                self.assertEqual((record['admission']['state'], record['admission']['code']), ('HOLD', code_name))
+                self.assertEqual((record['verdict']['decision'], record['verdict']['indeterminate'], record['units']),
+                                 ('HOLD', [{'unit': None, 'code': code_name}], []))
+                self.assertEqual({call[1] for call in sim.calls}, {f'/repos/{R}/actions/artifacts'})   # nothing else was read
+                self.assertIsNone(record['structural_table'])
+
+    def test_a_scheduled_evaluation_needs_its_admission_and_a_manual_one_has_none(self):
+        for case, argv, environ in (
+                ('a scheduled run without it', lambda folder: self.scheduled(folder, admission=()), self.environ()),
+                ('without its reads', lambda folder: self.scheduled(folder, admission=ADMISSION_ARGS[:4]), self.environ()),
+                ('no reads', lambda folder: self.scheduled(folder, admission=ADMISSION_ARGS[:-1] + ('0',)), self.environ()),
+                ('more reads than an admission makes', lambda folder: self.scheduled(folder, admission=ADMISSION_ARGS[:-1] + ('21',)),
+                 self.environ()),
+                ('a digest that is not one', lambda folder: self.scheduled(folder, admission=ADMISSION_ARGS[:3] + ('AD' * 32,) + ADMISSION_ARGS[4:]),
+                 self.environ()),
+                ('a manual run with one', lambda folder: NoWriteTests.arguments(self, folder) + list(ADMISSION_ARGS), dict(ENVIRON))):
+            with self.subTest(case), tempfile.TemporaryDirectory() as folder:
+                code, _, err, sim = CommandLineTests.run_main(self, argv(folder), environ=environ, now=self.at(10, 36))
+                self.assertEqual((code, sim.calls, os.listdir(folder)), (2, [], []), err)
+
+    # -- the dispatch accepts only the admitted evaluation of the slot
+    def test_the_dispatch_selects_only_from_the_admitted_evaluation_of_the_slot(self):
+        now = self.at(10, 36)
+        ev = evaluation(Sim(), UNITS, now=now, params={'expected_interval_seconds': 7200, 'max_requests': 400, 'max_active_units': 1})
+        ev.context, ev.admission = dict(CONTEXT, event='schedule', cron=self.SECOND), dict(ADMISSION)
+        record = ev.run()
+        identity = {'sha': HEAD, 'run_id': int(RUN), 'attempt': 1}
+        self.assertEqual(schedule._selection_context(record, now=now + 10, **identity)[1], now)
+        for change in ({'admission': None}, {'admission': dict(record['admission'], state='HOLD')},
+                       {'admission': dict(record['admission'], code='SCHEDULE_ADMISSION_AMBIGUOUS')},
+                       {'admission': dict(record['admission'], slot='2026-11-24T08:17:00Z')},
+                       {'admission': dict(record['admission'], name='cycle-schedule-admission-20261124T0817Z')},
+                       {'admission': dict(record['admission'], cron=self.CRON)}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'not the admitted evaluation of its slot'):
+                schedule._selection_context(dict(record, **change), now=now + 10, **identity)
+        manual = evaluation(Sim(), UNITS, now=now, params={'max_requests': 400, 'max_active_units': 1}).run()
+        self.assertIsNone(manual['admission'])
+        schedule._selection_context(manual, now=now + 10, **identity)
+        with self.assertRaisesRegex(ValueError, 'manual decision has no admission'):
+            schedule._selection_context(dict(manual, admission=record['admission']), now=now + 10, **identity)
+
+    # -- one evaluation per slot, end to end
+    def test_one_slot_two_deliveries_one_evaluation(self):
+        sim = Sim()
+        sim.admissions = []
+        first, second = int(RUN), 777
+        # 10:17 slot: the first opportunity is delivered and admitted; its admission is uploaded with the name of the slot.
+        self.own(sim, self.at(10, 18))
+        code, receipt, _, told, err = self.admit(sim, self.at(10, 19), self.CRON)
+        self.assertEqual((code, told['state']), (0, 'ADMITTED'), err)
+        sim.admissions.append(admission_row(self.SLOT, artifact_id=7001, run=first))
+        code, record, err = self.evaluate(sim, self.at(10, 20), self.CRON)
+        self.assertEqual(record['admission']['state'], 'ADMITTED', err)
+        # The second opportunity of the same slot arrives once the first run ended: it is the duplicate and evaluates nothing.
+        sim.runs[first] = schedule_run(first, self.at(10, 18), status='completed', conclusion='success')
+        environ = dict(self.environ(self.SECOND), GITHUB_RUN_ID=str(second))
+        sim.runs[second] = schedule_run(second, self.at(10, 33))
+        with tempfile.TemporaryDirectory() as folder:
+            environ['GITHUB_OUTPUT'] = str(Path(folder) / 'outputs')
+            code, receipt, record, told, err = self.admit(sim, self.at(10, 34), environ=environ)
+        self.assertEqual((code, receipt['state'], receipt['admission']['run_id'], record), (0, 'DUPLICATE', first, None), err)
+        # Two deliveries that read the slot as free at once both upload: each evaluation sees two admissions and holds.
+        sim.admissions.append(admission_row(self.SLOT, artifact_id=7002, run=second))
+        code, record, err = self.evaluate(sim, self.at(10, 21), self.CRON)
+        self.assertEqual((code, record['admission']['code']), (3, 'SCHEDULE_ADMISSION_AMBIGUOUS'), err)
+
+    # -- the transition (#179/7431504955): a slot evaluated by the cadence before the second opportunity
+    def earlier(self, sim, run=777, slot='2026-11-24T10:17:00Z', crons=None, evaluated=None, status='completed', admission=None,
+                extra=(), **changes):
+        """A scheduled run of the slot with its decision (by default of the workflow of before: no admission) and the ``extra``
+        artifacts its run lists."""
+        created = self.at(10, 18)
+        sim.schedule = [dict(schedule_run(run, created, status=status, conclusion='success' if status == 'completed' else None),
+                             **changes)]
+        trigger = schedule.trigger_of(dict(CONTEXT, event='schedule', cron=self.CRON), adapter_epoch(slot) + 60,
+                                      crons=crons or schedule.SINGLE_SCHEDULE_CRONS)
+        record = {'record': schedule.RECORD, 'schema_version': schedule.SCHEMA, 'trigger': trigger,
+                  'evaluation': {'run_id': str(evaluated or run), 'attempt': '1', 'sha': HEAD}}
+        if admission is not None:
+            record['admission'] = admission
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, 'w') as archive:
+            archive.writestr('cycle-schedule-decision.json', adapter_canonical(record))
+        data = out.getvalue()
+        sim.zips[8801] = data
+        sim.artifacts[run] = [{'id': 8801, 'name': f'cycle-schedule-decision-r{run}-a1', 'expired': False,
+                               'digest': 'sha256:' + hashlib.sha256(data).hexdigest(), 'created_at': stamp(created + 300),
+                               'workflow_run': {'id': run, 'head_sha': HEAD, 'head_branch': 'develop'}}] + list(extra)
+        return record
+
+    def second(self, sim):
+        sim.admissions = []
+        self.own(sim, self.at(10, 33))
+        return self.admit(sim, self.at(10, 36), self.SECOND)
+
+    def test_a_slot_the_earlier_cadence_evaluated_is_consumed(self):
+        sim = Sim()
+        self.earlier(sim)
+        code, receipt, record, told, err = self.second(sim)
+        self.assertEqual((code, record, receipt['state'], told['state']), (0, None, 'DUPLICATE', 'DUPLICATE'), err)
+        self.assertEqual(receipt['admission'], {'artifact_id': 8801, 'artifact_digest': sim.artifacts[777][0]['digest'],
+                                                'created_at': '2026-11-24T10:23:00Z', 'run_id': 777, 'conclusion': 'success',
+                                                'holder': 'an evaluation of the cadence before the second opportunity'})
+        self.assertEqual(receipt['reads'], 6)     # the run, the admissions, the runs of the slot, its artifacts, a download of two calls
+
+    def test_what_the_earlier_cadence_did_not_evaluate_in_the_slot_leaves_it_free(self):
+        for case, change in (
+                ('a decision of the two opportunities (its admission was a HOLD)',
+                 lambda sim: (self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission={
+                     'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'name': self.SLOT, 'run_id': 777}),
+                     self.jobs(sim, 'skipped'))),
+                ('a decision of the slot before', lambda sim: self.earlier(sim, slot='2026-11-24T08:17:00Z')),
+                ('a run of the slot with no decision that never ran its evaluation',
+                 lambda sim: (self.earlier(sim), sim.artifacts.update({777: []}), self.jobs(sim, 'skipped'))),
+                ('no other run of the slot', lambda sim: None)):
+            with self.subTest(case):
+                sim = Sim()
+                change(sim)
+                code, receipt, record, told, err = self.second(sim)
+                self.assertEqual((code, record, receipt['state']), (0, None, 'ADMITTED'), err)
+
+    # -- the reconciliation with the history of the slot (#179/7432045159)
+
+    def jobs(self, sim, conclusion, run=777, attempt=1, step='Evaluate the schedule', recorded='skipped', drop=()):
+        """The jobs of one attempt of a run of the slot: the evaluation job as the service lists it (the runner's own steps around
+        the steps of the workflow), its evaluation step ended with ``conclusion`` and its step that records the admission with
+        ``recorded`` (None: the run is of the version of the workflow before the admission). ``drop`` leaves steps out."""
+        names = schedule.EVALUATION_STEPS if recorded is not None else schedule.EVALUATION_STEPS_BEFORE
+        if recorded is None:      # the run is of the version before: its commit has the workflow without the admission
+            sim.contents[(HEAD, '.github/workflows/cycle-schedule.yml')] = BEFORE_WORKFLOW
+        ends = {'Evaluate the schedule': conclusion, 'Record the slot admission': recorded, 'Record the duplicate of the slot': 'skipped'}
+        steps = [{'name': 'Set up job', 'number': 1, 'status': 'completed', 'conclusion': 'success'}]
+        steps += [{'name': step if name == 'Evaluate the schedule' else name, 'number': number, 'status': 'completed',
+                   'conclusion': ends.get(name, 'success')} for number, name in enumerate(names, 2) if name not in drop]
+        steps += [{'name': 'Post Set up Python', 'number': 15, 'status': 'completed', 'conclusion': 'success'},
+                  {'name': 'Complete job', 'number': 17, 'status': 'completed', 'conclusion': 'success'}]
+        job = {'id': 990000 + attempt, 'name': 'Evaluate the cycle schedule', 'status': 'completed', 'conclusion': 'failure',
+               'steps': steps}
+        sim.answers.append((f'/actions/runs/{run}/attempts/{attempt}/jobs', (200, {'total_count': 1, 'jobs': [job]})))
+
+    def held(self, run=777, artifact_id=6001, name=None):
+        """The admission of the slot as the run that uploaded it lists it."""
+        return dict(admission_row(name or self.SLOT, artifact_id=artifact_id, run=run), created_at='2026-11-24T10:19:00Z')
+
+    def test_the_admission_listed_by_its_run_consumes_the_slot_when_the_listing_by_name_answers_nothing(self):
+        # The counterproof of #179/7432045159: the :17 (run 777) was admitted and evaluated the slot, the listing by name answers
+        # 0/0, and the run lists its admission and its decision of the two opportunities. The :32 records only the duplicate.
+        admitted = {'state': 'ADMITTED', 'code': None, 'slot': '2026-11-24T10:17:00Z', 'name': self.SLOT, 'cron': self.CRON}
+        for case, extra in (('the admission and the decision', [self.held()]), ('the admission alone (the evaluation failed)', None)):
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admitted, extra=extra or [])
+                if extra is None:
+                    sim.artifacts[777] = [self.held()]
+                code, receipt, record, told, err = self.second(sim)
+                self.assertEqual((code, record, receipt['state']), (0, None, 'DUPLICATE'), err)
+                self.assertEqual((receipt['admission']['run_id'], receipt['admission']['artifact_id'], receipt['admission']['holder']),
+                                 (777, 6001, 'the admission of the slot, listed by its run'))
+                self.assertNotIn('/artifacts/8801/zip', json.dumps(sim.calls))   # the admission decides: the decision is not downloaded
+
+    def test_a_decision_after_the_admission_and_a_hold_before_it_give_two_results(self):
+        held = {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'slot': '2026-11-24T10:17:00Z', 'name': self.SLOT, 'run_id': 777}
+        admitted = dict(held, state='ADMITTED', code=None)
+        sim = Sim()
+        self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admitted, extra=[self.held()])
+        self.assertEqual(self.second(sim)[1]['state'], 'DUPLICATE')       # evaluated after its admission: consumed
+        sim = Sim()
+        self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=held)
+        self.jobs(sim, 'skipped')
+        self.assertEqual(self.second(sim)[1]['state'], 'ADMITTED')        # stopped before its admission: nothing was written
+        sim = Sim()
+        self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admitted)
+        code, receipt, record, _, err = self.second(sim)                   # evaluated, and its admission is not listed: divergent
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_AMBIGUOUS'), err)
+
+    def test_a_run_with_no_decision_frees_the_slot_only_if_it_never_evaluated(self):
+        cases = {
+            'the evaluation step was skipped in its only attempt': ('ADMITTED', lambda sim: self.jobs(sim, 'skipped')),
+            'the evaluation ran and its decision is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'success')),
+            'the evaluation failed and its decision is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'failure')),
+            'the second attempt evaluated': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: (
+                sim.schedule[0].update(run_attempt=2), self.jobs(sim, 'skipped'), self.jobs(sim, 'success', attempt=2))),
+            'the jobs were not read': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: sim.answers.append(
+                ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 2, 'jobs': []})))),
+            'the evaluation job is not listed (7432593503)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: sim.answers.append(
+                ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))),
+            'the evaluation step is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', step='Other')),
+            'the admission may have been recorded': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', recorded='failure')),
+            'the workflow of before had no step for the admission': ('ADMITTED', lambda sim: self.jobs(sim, 'skipped', recorded=None)),
+            'the workflow with the admission lists no step for it (7432870979)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Record the slot admission',))),
+            'a step of the workflow is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Upload the decision record',))),
+            'the steps of the two versions are mixed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', recorded=None, drop=()) or sim.answers[-1][1][1]['jobs'][0]['steps'].insert(
+                6, {'name': 'Admit the run to its slot', 'number': 7, 'status': 'completed', 'conclusion': 'success'})),
+            'the version with the admission listed as the one before (7432978303)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Admit the run to its slot', 'Record the slot admission', 'Record the duplicate of the slot'))),
+            'two steps listed out of order with their numbers': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped') or self.swap(sim.answers[-1][1][1]['jobs'][0]['steps'], 1, 2)),
+            'the version before with a gap in its numbers': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', recorded=None) or sim.answers[-1][1][1]['jobs'][0]['steps'][3].update(number=9)),
+            'the version before at a commit with the admission': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: (self.jobs(
+                sim, 'skipped', recorded=None), sim.contents.pop((HEAD, '.github/workflows/cycle-schedule.yml')))),
+            'the workflow of the run is not read at its commit': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: (self.jobs(
+                sim, 'skipped'), sim.contents.update({(HEAD, '.github/workflows/cycle-schedule.yml'): ('raw', 502, {})}))),
+            'the run was admitted to another slot': ('ADMITTED', lambda sim: sim.artifacts.update(
+                {777: [self.held(name='cycle-schedule-admission-20261124T0817Z')]})),
+            'the run recorded a duplicate of this slot and no admission is read': ('SCHEDULE_ADMISSION_AMBIGUOUS', lambda sim: sim.artifacts.update(
+                {777: [dict(self.held(), name='cycle-schedule-duplicate-20261124T1017Z-r777-a1')]})),
+            'an artifact listed by the run names another run': ('SCHEDULE_ADMISSION_AMBIGUOUS', lambda sim: sim.artifacts.update(
+                {777: [self.held(run=778)]})),
+        }
+        for case, (expected, change) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim)
+                sim.artifacts[777] = []
+                change(sim)
+                code, receipt, record, told, err = self.second(sim)
+                if expected == 'ADMITTED':
+                    self.assertEqual((code, receipt['state']), (0, 'ADMITTED'), err)
+                else:
+                    self.assertEqual((code, receipt, record['admission']['code']), (3, None, expected), err)
+
+    def test_a_hold_after_the_admission_never_frees_the_slot(self):
+        """#179/7432593503, path 1: the :17 was admitted and uploaded its admission; its evaluation read the listing by name as 0/0
+        and wrote HOLD, naming that artifact. Its run then lists only that decision: the :32 holds, never a second evaluation."""
+        sim = Sim()
+        sim.admissions = []
+        code, record, err = self.evaluate(sim, self.at(10, 20), self.CRON)
+        self.assertEqual((code, record['admission']['state'], record['admission']['artifact_id']), (3, 'HOLD', 7001), err)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, 'w') as archive:
+            archive.writestr('cycle-schedule-decision.json', adapter_canonical(dict(record, evaluation=dict(record['evaluation'], run_id='777'))))
+        data = out.getvalue()
+        sim = Sim()
+        sim.schedule = [schedule_run(777, self.at(10, 18), status='completed', conclusion='failure')]
+        sim.zips[8801] = data
+        sim.artifacts[777] = [{'id': 8801, 'name': 'cycle-schedule-decision-r777-a1', 'expired': False,
+                               'digest': 'sha256:' + hashlib.sha256(data).hexdigest(), 'created_at': '2026-11-24T10:21:00Z',
+                               'workflow_run': {'id': 777, 'head_sha': HEAD, 'head_branch': 'develop'}}]
+        self.jobs(sim, 'failure', recorded='success')
+        code, receipt, record, _, err = self.second(sim)
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_AMBIGUOUS'), err)
+
+    def test_a_hold_before_the_admission_frees_the_slot_only_with_coherent_jobs(self):
+        held = {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'name': self.SLOT, 'run_id': 777}
+        cases = {
+            'the jobs confirm it': ('ADMITTED', held, lambda sim: self.jobs(sim, 'skipped')),
+            'the admission step ran': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: self.jobs(sim, 'skipped', recorded='success')),
+            'the evaluation step ran': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: self.jobs(sim, 'success')),
+            'the jobs are not listed': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: sim.answers.append(
+                ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))),
+            'the record names an admitted artifact': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, artifact_id=7001),
+                                                      lambda sim: self.jobs(sim, 'skipped')),
+            'the record is of another run': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, run_id=778), lambda sim: self.jobs(sim, 'skipped')),
+            'the record is of another slot': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, name='cycle-schedule-admission-20261124T0817Z'),
+                                              lambda sim: self.jobs(sim, 'skipped')),
+        }
+        for case, (expected, admission, change) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admission)
+                change(sim)
+                code, receipt, record, _, err = self.second(sim)
+                if expected == 'ADMITTED':
+                    self.assertEqual((code, receipt['state']), (0, 'ADMITTED'), err)
+                else:
+                    self.assertEqual((code, receipt, record['admission']['code']), (3, None, expected), err)
+
+    @staticmethod
+    def swap(steps, first, second):
+        steps[first]['name'], steps[second]['name'] = steps[second]['name'], steps[first]['name']
+
+    def test_the_version_of_a_run_is_read_at_its_commit_and_never_presumed(self):
+        for case, content, reason in (
+                ('absent', None, 'the workflow of the run is absent at its commit'),
+                ('not read', ('raw', 502, {}), 'the workflow of the run at its commit was not read: status 502, not a whole file')):
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim)
+                sim.artifacts[777] = []
+                self.jobs(sim, 'skipped', recorded=None)
+                sim.contents[(HEAD, '.github/workflows/cycle-schedule.yml')] = content
+                code, receipt, record, _, err = self.second(sim)
+                self.assertEqual((code, receipt, record['admission']['code'], record['admission']['reason']),
+                                 (3, None, 'SCHEDULE_ADMISSION_NOT_READ', reason), err)
+
+    def test_a_finished_run_whose_history_is_not_listed_holds(self):
+        """#179/7432593503, path 2: the run of the :17 ended in success and, for the :32, the listing by name, its artifacts and its
+        jobs all answer nothing. That is no proof that the evaluation was skipped."""
+        sim = Sim()
+        self.earlier(sim)
+        sim.artifacts[777] = []
+        sim.answers.append(('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))
+        code, receipt, record, _, err = self.second(sim)
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_NOT_READ'), err)
+        self.assertEqual(record['admission']['reason'], 'the evaluation job of the attempt 1 is not listed exactly once')
+
+    def test_two_deliveries_of_one_slot_evaluate_once_while_the_listing_by_name_lags(self):
+        sim = Sim()
+        sim.admissions = []                                    # the listing by name answers 0/0 all along
+        first, second = int(RUN), 777
+        self.own(sim, self.at(10, 18))
+        code, receipt, _, told, err = self.admit(sim, self.at(10, 19), self.CRON)
+        self.assertEqual((code, told['state']), (0, 'ADMITTED'), err)
+        sim.artifacts[first] = [self.held(run=first, artifact_id=7001)]   # its run lists the admission it uploaded
+        sim.schedule = [schedule_run(first, self.at(10, 18), status='completed', conclusion='success')]
+        environ = dict(self.environ(self.SECOND), GITHUB_RUN_ID=str(second))
+        sim.runs[second] = schedule_run(second, self.at(10, 33))
+        code, receipt, record, told, err = self.admit(sim, self.at(10, 34), environ=environ)
+        self.assertEqual((code, receipt['state'], receipt['admission']['run_id'], record), (0, 'DUPLICATE', first, None), err)
+        # While the first delivery is still running, the second holds: it is never a second evaluation.
+        sim.schedule = [schedule_run(first, self.at(10, 18))]
+        code, receipt, record, told, err = self.admit(sim, self.at(10, 34), environ=environ)
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_AMBIGUOUS'), err)
+
+    def test_an_earlier_cadence_that_is_not_proven_holds(self):
+        cases = {
+            'the runs of the slot were not read': ('NOT_READ', lambda sim: sim.answers.append(
+                ('/actions/workflows/cycle-schedule.yml/runs', (200, {'total_count': 2, 'workflow_runs': []})))),
+            'a run of the slot is still running': ('AMBIGUOUS', lambda sim: self.earlier(sim, status='in_progress')),
+            'a run of the slot is a manual dispatch': ('AMBIGUOUS', lambda sim: self.earlier(sim, event='workflow_dispatch')),
+            'its artifacts were not read': ('NOT_READ', lambda sim: (self.earlier(sim),
+                                                                     sim.answers.append(('/actions/runs/777/artifacts', (502, {}))))),
+            'its decision was not downloaded': ('NOT_READ', lambda sim: (self.earlier(sim),
+                                                                         setattr(sim, 'refuse_fetch', OSError('reset')))),
+            'its decision has another digest': ('NOT_READ', lambda sim: (self.earlier(sim), sim.artifacts[777][0].update(
+                digest='sha256:' + '0' * 64))),
+            'its decision is expired': ('NOT_READ', lambda sim: (self.earlier(sim), sim.artifacts[777][0].update(expired=True))),
+            'its decision is of another run': ('NOT_READ', lambda sim: self.earlier(sim, evaluated=778)),
+        }
+        for case, (kind, change) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                change(sim)
+                code, receipt, record, told, err = self.second(sim)
+                self.assertEqual((code, receipt), (3, None), err)
+                self.assertEqual(record['admission']['code'], f'SCHEDULE_ADMISSION_{kind}')
 
 
 if __name__ == '__main__':

@@ -876,6 +876,68 @@ class BuildTests(unittest.TestCase):
                 self.assertIn(f'Cadência da avaliação DEV **{status}**', body)
                 self.assertNotIn('CRON_AUSENTE', body)
 
+    def duplicate_world(self, **changes):
+        """The 10:17 slot delivered by both opportunities (#179/7429412689): run 601 was admitted and evaluated, run 602 (the
+        second opportunity) left only the receipt of the duplicate, whose document ``changes`` alter."""
+        row = run_of(602, event='schedule', workflow=pub.SCHEDULE_WORKFLOW, created='2026-11-24T10:33:00Z',
+                     updated='2026-11-24T10:34:00Z')
+        github = world(schedule_cases=[scheduled(601, at='2026-11-24T10:18:00Z'), (row, None)])
+        document = {'record': pub.schedule.DUPLICATE_RECORD, 'schema_version': pub.schedule.SCHEMA,
+                    'repository': pub.schedule.REPOSITORY, 'state': 'DUPLICATE', 'code': None, 'slot': '2026-11-24T10:17:00Z',
+                    'slot_key': '20261124T1017Z', 'cron': '32 */2 * * *', 'opportunity': 2,
+                    'name': 'cycle-schedule-admission-20261124T1017Z', 'run_id': 602, 'attempt': 1, 'sha': row['head_sha'],
+                    'admission': {'artifact_id': 7601, 'run_id': 601}, 'reads': 3, **changes}
+        raw = zipped(document, name='duplicate.json')
+        github.schedule_zips[7602] = raw
+        item = {'id': 7602, 'name': 'cycle-schedule-duplicate-20261124T1017Z-r602-a1', 'expired': False}
+        github.schedule_documents[602] = [artifact_metadata(row, item, raw)]
+        return github
+
+    def test_a_duplicate_of_an_admitted_slot_is_not_a_failed_reading(self):
+        _, out = self.build(self.duplicate_world())
+        record = json.loads((out / 'record.json').read_text())
+        body = (out / 'body.md').read_text()
+        cadence = record['agendamento']
+        self.assertEqual((cadence['estado'], cadence['slot_devido']), ('OBSERVADO', '2026-11-24T10:17:00Z'))
+        self.assertEqual([item['run'] for item in cadence['avaliacoes']], [601])          # the slot was evaluated once
+        self.assertEqual([(item['run'], item['tentativa'], item['artifact_id'], item['slot'], item['admitido_por'])
+                          for item in cadence['duplicatas']], [(602, 1, 7602, '2026-11-24T10:17:00Z', 601)])
+        self.assertNotIn('leitura falhou: AGENDAMENTO', body)
+
+    def test_a_receipt_of_a_duplicate_that_does_not_bind_its_run_is_a_failed_reading(self):
+        for changes in ({'run_id': 603}, {'attempt': 2}, {'sha': 'b' * 40}, {'cron': '17 11 * * *'}, {'slot_key': '20261124T0817Z'},
+                        {'record': pub.schedule.ADMISSION_RECORD}, {'state': 'ADMITTED'}, {'admission': None},
+                        {'admission': {'run_id': '601'}}, {'schema_version': 2}):
+            with self.subTest(changes=changes):
+                _, out = self.build(self.duplicate_world(**changes))
+                record = json.loads((out / 'record.json').read_text())
+                self.assertEqual(record['agendamento']['duplicatas'], [])
+                self.assertIn('DECISAO_RECUSADA', (out / 'body.md').read_text())
+        github = world(schedule_cases=[scheduled(601, at='2026-11-24T10:18:00Z'),
+                                       (run_of(602, event='schedule', workflow=pub.SCHEDULE_WORKFLOW,
+                                               created='2026-11-24T10:33:00Z'), None)])
+        _, out = self.build(github)                 # no decision and no receipt of a duplicate: a reading that failed, as before
+        self.assertIn('SEM_ARTIFACT', (out / 'body.md').read_text())
+
+    def test_a_receipt_of_the_cadence_before_the_second_opportunity_still_reads_as_its_slot(self):
+        before = scheduled(601, at='2026-11-24T10:18:00Z', crons=pub.schedule.SINGLE_SCHEDULE_CRONS)
+        self.assertEqual(before[1]['trigger']['declared_crons'], ['17 */2 * * *'])
+        _, out = self.build(world(schedule_cases=[before]))
+        cadence = json.loads((out / 'record.json').read_text())['agendamento']
+        self.assertEqual((cadence['estado'], [item['slot'] for item in cadence['avaliacoes']], cadence['duplicatas']),
+                         ('OBSERVADO', ['2026-11-24T10:17:00Z'], []))
+        second = scheduled(602, at='2026-11-24T10:40:00Z', cron='32 */2 * * *')
+        _, out = self.build(world(schedule_cases=[second]))
+        cadence = json.loads((out / 'record.json').read_text())['agendamento']
+        self.assertEqual((cadence['estado'], [(item['slot'], item['atraso_segundos']) for item in cadence['avaliacoes']]),
+                         ('OBSERVADO', [('2026-11-24T10:17:00Z', 1380)]))     # the second opportunity observes the 10:17 slot
+
+    def test_the_due_slot_is_a_logical_slot_never_the_second_opportunity(self):
+        start = rd._instant('2026-11-24T00:00:00Z', 'day')
+        for minutes in range(0, 24 * 60, 7):
+            due = pub.latest_slot(start + timedelta(minutes=minutes))
+            self.assertRegex(due, r'T(0[02468]|1[02468]|2[02]):17:00Z$')
+
     def test_a_slot_only_becomes_due_after_the_evaluators_late_start_limit(self):
         early = rd._instant('2026-11-24T10:46:59Z', 'before deadline')
         boundary = early + timedelta(seconds=1)
