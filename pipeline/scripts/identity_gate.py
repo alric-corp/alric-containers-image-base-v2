@@ -13,8 +13,8 @@ is never checked out and nothing that comes from it is executed:
      (absolute interpreter, ``-I -B``, empty working folder, an environment without the token);
   5. the files of the PR are listed to NOTE in the summary which protected paths it touches; the gate does not
      judge the review: the approval of a code owner is imposed by the native review of the branch protection;
-  6. the result is written as the check ``identity-gate`` on the HEAD SHA of the PR, because a job of
-     ``pull_request_target`` is recorded on the commit of the default branch, not on the PR.
+  6. the result is written as the existing check ``identity-gate`` and the commit status
+     ``identity-gate/verdict`` on the HEAD SHA of the PR. The status is independent of check suites.
 
 The evaluation is IDEMPOTENT: the same head SHA, with the same base, gives the same verdict in any event
 (``opened``, ``ready_for_review``, ``reopened``, a re-run). The gate does not look at the checks already on the
@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 
 CHECK_NAME = 'identity-gate'
+VERDICT_CONTEXT = 'identity-gate/verdict'
 MATRIX = 'pipeline/identity/matriz-identidades-autonomia.json'
 VERIFIER = 'pipeline/scripts/identity_policy_check.py'
 # Constants, not configuration: nothing in the environment of the job changes where the token goes.
@@ -137,7 +138,7 @@ class GateError(Exception):
 
 
 class NotJudged(GateError):
-    """The gate was asked about a pull request it must not judge (closed or merged when it ran): no verdict and no check."""
+    """The pull request was closed or merged at the time of judgment, so there is no verdict to publish."""
 
 
 def clean(text, work_dir=None, limit=LINE_LIMIT):
@@ -402,6 +403,12 @@ class HttpApi:
         return self._call('POST', '/check-runs', {'name': CHECK_NAME, 'head_sha': head_sha, 'status': 'completed',
                                                   'conclusion': conclusion, 'output': {'title': title, 'summary': summary}})
 
+    def create_verdict_status(self, head_sha, state, run_id):
+        body = {'context': VERDICT_CONTEXT, 'state': state, 'description': 'Protected identity gate verdict'}
+        if re.fullmatch(r'[1-9][0-9]{0,19}', run_id):
+            body['target_url'] = f'{SERVER_URL}/{self.repo}/actions/runs/{run_id}'
+        return self._call('POST', f'/statuses/{head_sha}', body)
+
     def _pages(self, path, limit):
         items = []
         for page in range(1, limit + 1):
@@ -477,12 +484,18 @@ def summary_lines(problems, touched, work_dir=None):
     return '\n'.join(lines)
 
 
-def report(event, api, problems, touched, work_dir=None):
+def report(event, api, problems, touched, work_dir=None, *, run_id=''):
     summary = summary_lines(problems, touched, work_dir)
+    conclusion = 'failure' if problems else 'success'
     if problems:
-        return api.create_check(event['head_sha'], 'failure', f'{CHECK_NAME}: {len(problems)} reason(s) to block', summary)
-    title = f'{CHECK_NAME}: pass' + (' (protected paths touched)' if touched else '')
-    return api.create_check(event['head_sha'], 'success', title, summary)
+        title = f'{CHECK_NAME}: {len(problems)} reason(s) to block'
+    else:
+        title = f'{CHECK_NAME}: pass' + (' (protected paths touched)' if touched else '')
+    # A failure in one endpoint must not prevent reporting the same verdict to the other endpoint.
+    try:
+        api.create_check(event['head_sha'], conclusion, title, summary)
+    finally:
+        api.create_verdict_status(event['head_sha'], conclusion, run_id)
 
 
 def main(environ=None, api=None, remote=None):
@@ -505,10 +518,8 @@ def main(environ=None, api=None, remote=None):
             problems, touched = judge(event, api, run, work)
             problems = [clean(item, work) for item in problems]
     except NotJudged as error:
-        # A pull request that is not open when the gate reads it gets NO check at all, not even a neutral one. A check belongs to the
-        # SHA, not to the pull request: two pull requests (or one that was closed and reopened) can share a head, and a neutral
-        # written on it after a failure could replace the failure for a required check that accepts neutral. A line in the log only.
-        print(f'{CHECK_NAME}: not judged ({clean(error, work_dir)}); no check written')
+        # Both reports belong to the SHA. A closed pull request sharing an open pull request's head leaves its verdict intact.
+        print(f'{CHECK_NAME}: not judged ({clean(error, work_dir)}); no verdict published')
         return 0
     except GateError as error:
         problems, touched = [clean(error, work_dir)], None
@@ -517,15 +528,14 @@ def main(environ=None, api=None, remote=None):
     try:
         if api is None:
             api = HttpApi(API_URL, event['repo'], token)
-        report(event, api, problems, touched, work_dir)
+        report(event, api, problems, touched, work_dir, run_id=environ.get('GITHUB_RUN_ID', ''))
     except GateError as error:
-        print(f'gate could not write the check: {clean(error)}', file=sys.stderr)
+        print(f'gate could not publish both reports: {clean(error)}', file=sys.stderr)
         return 3
     for item in problems:
         print(f'BLOCK {clean(item, work_dir)}')
     print(f'{CHECK_NAME}: {"block" if problems else "pass"}')
-    # The verdict is the check written on the head SHA, not the exit of this job: a job of pull_request_target is
-    # recorded on the commit of the default branch, where a red job would only be noise.
+    # The explicit reports on the PR head carry the verdict. The job exit code reports whether publication worked.
     return 0
 
 

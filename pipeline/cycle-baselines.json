@@ -3312,6 +3312,404 @@
           }
         ]
       }
+    },
+    {
+      "unit": "python3-15",
+      "release": "r47443127784-a1",
+      "build_run": 47443127784,
+      "build_sha": "5e0e6e668ca719249293b3b5396626743920cc99",
+      "release_record": {
+        "object_sha256": "531f87346f8dd91bffbff163ce4c51ad43aff8a30c45bf573734e0ce592979fd"
+      },
+      "independent_read": {
+        "record": "independent-promotion-observation-dev",
+        "collector_run": "r47444749160-a1",
+        "completed_at": "2026-12-04T23:12:29Z",
+        "members": {
+          "python3-15": "sha256:d5dcca879bb68eb3ade1a43be4d5301ff58912ac38c140f182b9347091032a3b",
+          "python3-15-dev": "sha256:b594bdb4bcedf091c2dcdfe1fb8b7b22fc3749f78d95233f6d9890690fe7cc12"
+        },
+        "stable": {
+          "python3-15": "sha256:d5dcca879bb68eb3ade1a43be4d5301ff58912ac38c140f182b9347091032a3b",
+          "python3-15-dev": "sha256:b594bdb4bcedf091c2dcdfe1fb8b7b22fc3749f78d95233f6d9890690fe7cc12"
+        }
+      },
+      "sbom": {
+        "sha256": "806ba7b1ecb664508302889e68fea448a3a40a91bd05368add35eb424d162e4a",
+        "packages_sha256": "f277a3676a2fb7975e7a498170adbc9a010a222e33d2df9d5d9c77b6b6f1d4bb",
+        "packages": [
+          {
+            "package": "busybox",
+            "arch": "aarch64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "busybox",
+            "arch": "x86_64",
+            "version": "1.38.0-r4"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "aarch64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "ca-certificates-bundle",
+            "arch": "x86_64",
+            "version": "20261118-r0"
+          },
+          {
+            "package": "gdbm",
+            "arch": "aarch64",
+            "version": "1.26-r10"
+          },
+          {
+            "package": "gdbm",
+            "arch": "x86_64",
+            "version": "1.26-r10"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "glibc-2.44-locale-posix",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "ld-linux-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlicommon1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlidec1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "aarch64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbrotlienc1",
+            "arch": "x86_64",
+            "version": "1.2.1-r4"
+          },
+          {
+            "package": "libbz2-1",
+            "arch": "aarch64",
+            "version": "1.0.8-r31"
+          },
+          {
+            "package": "libbz2-1",
+            "arch": "x86_64",
+            "version": "1.0.8-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "aarch64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libcrypt1-2.44",
+            "arch": "x86_64",
+            "version": "2.44-r31"
+          },
+          {
+            "package": "libexpat1",
+            "arch": "aarch64",
+            "version": "2.11.0-r0"
+          },
+          {
+            "package": "libexpat1",
+            "arch": "x86_64",
+            "version": "2.11.0-r0"
+          },
+          {
+            "package": "libffi",
+            "arch": "aarch64",
+            "version": "3.8.3-r0"
+          },
+          {
+            "package": "libffi",
+            "arch": "x86_64",
+            "version": "3.8.3-r0"
+          },
+          {
+            "package": "libgcc",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libgcc",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "aarch64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libstdc++",
+            "arch": "x86_64",
+            "version": "16.2.0-r5"
+          },
+          {
+            "package": "libuuid",
+            "arch": "aarch64",
+            "version": "2.42.4-r4"
+          },
+          {
+            "package": "libuuid",
+            "arch": "x86_64",
+            "version": "2.42.4-r4"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "aarch64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libxcrypt",
+            "arch": "x86_64",
+            "version": "4.5.2-r8"
+          },
+          {
+            "package": "libzstd1",
+            "arch": "aarch64",
+            "version": "1.6.0-r0"
+          },
+          {
+            "package": "libzstd1",
+            "arch": "x86_64",
+            "version": "1.6.0-r0"
+          },
+          {
+            "package": "mpdecimal",
+            "arch": "aarch64",
+            "version": "4.0.1-r7"
+          },
+          {
+            "package": "mpdecimal",
+            "arch": "x86_64",
+            "version": "4.0.1-r7"
+          },
+          {
+            "package": "ncurses",
+            "arch": "aarch64",
+            "version": "6.6.20261128-r0"
+          },
+          {
+            "package": "ncurses",
+            "arch": "x86_64",
+            "version": "6.6.20261128-r0"
+          },
+          {
+            "package": "ncurses-terminfo-base",
+            "arch": "aarch64",
+            "version": "6.6.20261128-r0"
+          },
+          {
+            "package": "ncurses-terminfo-base",
+            "arch": "x86_64",
+            "version": "6.6.20261128-r0"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libcrypto",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "aarch64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-4.0-libssl",
+            "arch": "x86_64",
+            "version": "4.0.4-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "aarch64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "openssl-provider-legacy-allowed",
+            "arch": "x86_64",
+            "version": "4.1.1-r0"
+          },
+          {
+            "package": "py3-pip-wheel",
+            "arch": "aarch64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3-pip-wheel",
+            "arch": "x86_64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3.15-pip",
+            "arch": "aarch64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3.15-pip",
+            "arch": "x86_64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3.15-pip-base",
+            "arch": "aarch64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3.15-pip-base",
+            "arch": "x86_64",
+            "version": "26.3-r0"
+          },
+          {
+            "package": "py3.15-setuptools",
+            "arch": "aarch64",
+            "version": "84.2.1-r1"
+          },
+          {
+            "package": "py3.15-setuptools",
+            "arch": "x86_64",
+            "version": "84.2.1-r1"
+          },
+          {
+            "package": "python-3.15",
+            "arch": "aarch64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "python-3.15",
+            "arch": "x86_64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "python-3.15-base",
+            "arch": "aarch64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "python-3.15-base",
+            "arch": "x86_64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "python-3.15-runtime",
+            "arch": "aarch64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "python-3.15-runtime",
+            "arch": "x86_64",
+            "version": "3.15.2_git20261204-r0"
+          },
+          {
+            "package": "readline",
+            "arch": "aarch64",
+            "version": "8.3-r4"
+          },
+          {
+            "package": "readline",
+            "arch": "x86_64",
+            "version": "8.3-r4"
+          },
+          {
+            "package": "sqlite-libs",
+            "arch": "aarch64",
+            "version": "3.54.1-r1"
+          },
+          {
+            "package": "sqlite-libs",
+            "arch": "x86_64",
+            "version": "3.54.1-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "aarch64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "tzdata",
+            "arch": "x86_64",
+            "version": "2026f-r1"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "aarch64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "wolfi-baselayout",
+            "arch": "x86_64",
+            "version": "20230201-r31"
+          },
+          {
+            "package": "xz",
+            "arch": "aarch64",
+            "version": "5.8.5-r0"
+          },
+          {
+            "package": "xz",
+            "arch": "x86_64",
+            "version": "5.8.5-r0"
+          },
+          {
+            "package": "zlib",
+            "arch": "aarch64",
+            "version": "1.4-r0"
+          },
+          {
+            "package": "zlib",
+            "arch": "x86_64",
+            "version": "1.4-r0"
+          }
+        ]
+      }
     }
   ]
 }
