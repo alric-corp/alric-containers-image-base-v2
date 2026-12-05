@@ -29,10 +29,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / 'pipeline'
 MELANGE = PIPELINE / 'melange'
 RELEASE = PIPELINE / 'release'
-UNITS = ('python3-13', 'python3-14')
+UNITS = ('python3-13', 'python3-14')     # the units whose recipe applies Wolfi patches (PINS: patches-commit and patch)
+ALL_UNITS = UNITS + ('python3-15',)     # every route; python3-15 applies none (PINS: no-patches)
 # The release manager of each series and the OIDC issuer of their certificates (the anchor, see the docstring).
 SIGNERS = {'3.13': ('thomas@python.org', 'https://accounts.google.com'),
-           '3.14': ('hugo@python.org', 'https://github.com/login/oauth')}
+           '3.14': ('hugo@python.org', 'https://github.com/login/oauth'),
+           '3.15': ('hugo@python.org', 'https://github.com/login/oauth')}
 # The configure options of Wolfi's recipes that decide what CPython embeds and what it takes from Wolfi (D41).
 DECISIVE = ('--with-system-expat', '--with-system-libmpdec', '--without-ensurepip',
             '--with-builtin-hashlib-hashes=blake2', '--with-wheel-pkg-dir=/usr/share/python-wheels')
@@ -158,18 +160,19 @@ class RecipePinsTests(unittest.TestCase):
     """check-recipe-pins.sh on each recipe, and the negative controls of each rule (code and reason)."""
 
     def test_each_recipe_passes_with_its_pins(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 code, out = run(RELEASE / unit / 'check-recipe-pins.sh', recipe_path(unit), release_dir(unit))
                 self.assertEqual((code, out.splitlines()[-1]), (0, 'RESULT PASS'), out)
                 self.assertIn(f'version {pins(unit)["version"][0][0]}', out)
 
-    def test_the_checker_and_the_verifier_are_the_same_in_both_units(self):
+    def test_the_checker_and_the_verifier_are_the_same_in_every_unit(self):
         for name in ('check-recipe-pins.sh', 'verify-release.sh', 'TOOL'):
             with self.subTest(name=name):
-                first, second = ((RELEASE / unit / name).read_bytes() for unit in UNITS)
-                self.assertEqual(first, second)
-        for unit in UNITS:
+                first, *others = ((RELEASE / unit / name).read_bytes() for unit in ALL_UNITS)
+                for other in others:
+                    self.assertEqual(first, other)
+        for unit in ALL_UNITS:
             for name in ('check-recipe-pins.sh', 'verify-release.sh'):
                 mode = (RELEASE / unit / name).stat().st_mode
                 self.assertTrue(mode & stat.S_IXUSR, f'{unit}/{name} is not executable')
@@ -240,11 +243,59 @@ class RecipePinsTests(unittest.TestCase):
                                                                       t, flags=re.M)),
             'malformed patches-commit': ('pins', None, lambda t: re.sub(r'^patches-commit [0-9a-f]{40}$', 'patches-commit main',
                                                                         t, flags=re.M)),
+            'no patches-commit': ('pins', None, lambda t: re.sub(r'^patches-commit [0-9a-f]{40}\n', '', t, flags=re.M)),
+            'one pinned patch line removed': ('patch', None, lambda t: re.sub(r'^patch \S+ [0-9a-f]{64}\n', '', t, count=1, flags=re.M)),
+            'patches without any patch line and without the declaration': ('pins', None, lambda t: re.sub(r'^patch \S+ [0-9a-f]{64}\n', '', t, flags=re.M)),
         }
+        patch_controls = {'patch hash in the recipe', 'patch hash in PINS', 'a pinned patch not fetched', 'patch from another commit',
+                          'fetch from another host', 'fetch without a checksum', 'patches applied out of order', 'a patch not applied',
+                          'malformed patches-commit', 'no patches-commit', 'one pinned patch line removed',
+                          'patches without any patch line and without the declaration'}
         for unit in UNITS:
             for name, (code, recipe_change, pins_change) in controls.items():
                 with self.subTest(unit=unit, control=name):
                     self.assertFails(self.control(unit, recipe_change, pins_change), code)
+        # python3-15 applies no patch: the controls that need one do not exist, and the ones of the declaration take their place.
+        for name, (code, recipe_change, pins_change) in controls.items():
+            if name in patch_controls:
+                continue
+            with self.subTest(unit='python3-15', control=name):
+                self.assertFails(self.control('python3-15', recipe_change, pins_change), code)
+        declaration = 'no-patches 0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch hunk-failed\n'
+        fetch = ('  - uses: fetch\n    with:\n      uri: https://raw.githubusercontent.com/wolfi-dev/os/' + 'a' * 40 +
+                 '/python-3.15/0007-x.patch\n      expected-sha256: ' + 'b' * 64 + '\n      extract: false\n\n')
+        declared = {
+            'PINS without patches and without the declaration': ('pins', None, lambda t: t.replace(declaration, '')),
+            'patches-commit with the declaration': ('pins', None, lambda t: t + 'patches-commit ' + 'a' * 40 + '\n'),
+            'a patch line with the declaration': ('pins', None, lambda t: t + 'patch 0007-x.patch ' + 'b' * 64 + '\n'),
+            'patches-commit without a patch line and without the declaration': ('pins', None, lambda t: t.replace(declaration, 'patches-commit ' + 'a' * 40 + '\n')),
+            'the declaration twice': ('pins', None, lambda t: t + declaration),
+            'the declaration with another reason': ('pins', None, lambda t: t.replace('hunk-failed', 'optional')),
+            'the declaration names no patch file': ('pins', None, lambda t: t.replace('0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch', '0007')),
+            'a patch fetched while PINS declares none': ('patch', lambda t: t.replace('  - name: Force use of system libraries\n', fetch + '  - name: Force use of system libraries\n', 1), None),
+            'a patch step while PINS declares none': ('patch', lambda t: t.replace('  - name: Force use of system libraries\n', '  - name: Patch\n    uses: patch\n    with:\n      patches: |\n        0007-x.patch\n\n  - name: Force use of system libraries\n', 1), None),
+        }
+        for name, (code, recipe_change, pins_change) in declared.items():
+            with self.subTest(unit='python3-15', control=name):
+                self.assertFails(self.control('python3-15', recipe_change, pins_change), code)
+
+    def test_the_older_units_must_have_patches_and_python3_15_must_declare_that_it_has_none(self):
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                found = pins(unit)
+                self.assertTrue(found['patch'])
+                self.assertEqual(len(found['patches-commit']), 1)
+                self.assertNotIn('no-patches', found)
+        found = pins('python3-15')
+        self.assertEqual(found['patch'], {})
+        self.assertNotIn('patches-commit', found)
+        self.assertEqual(found['no-patches'], [['0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch', 'hunk-failed']])
+        text = recipe_path('python3-15').read_text(encoding='utf-8')
+        self.assertNotIn('wolfi-dev/os', text.replace('Wolfi\'s python-3.15 recipe at wolfi-dev/os', ''))
+        self.assertNotIn('uses: patch', text)
+        # a recipe of the older units never passes with the PINS of 3.15 and the other way round
+        code, out = run(RELEASE / 'python3-15' / 'check-recipe-pins.sh', recipe_path('python3-14'), release_dir('python3-15'))
+        self.assertEqual(code, 1, out)
 
     def test_the_pins_of_one_unit_do_not_pass_the_recipe_of_the_other(self):
         code, out = run(RELEASE / UNITS[0] / 'check-recipe-pins.sh', recipe_path(UNITS[1]), release_dir(UNITS[0]))
@@ -256,7 +307,7 @@ class AnchorTests(unittest.TestCase):
     """The Sigstore anchor of each series: SIGNER, the bundle kept byte for byte, and the pinned verifier."""
 
     def test_signer_is_the_release_manager_of_the_series(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 fields = lines(RELEASE / unit / 'SIGNER')
                 self.assertEqual([f[0] for f in fields], ['series', 'identity', 'issuer'])
@@ -267,7 +318,7 @@ class AnchorTests(unittest.TestCase):
                 self.assertEqual(pins(unit)['version'][0][0].rsplit('.', 1)[0], series(unit))
 
     def test_the_bundle_is_the_pinned_file_signed_by_the_pinned_identity_over_the_pinned_tarball(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 found = pins(unit)
                 ((version,),), ((tarball, tarball_sha),), ((name, bundle_sha),) = found['version'], found['tarball'], found['bundle']
@@ -373,7 +424,7 @@ class RecipeTests(unittest.TestCase):
     """What D35 asks of the recipe beyond the pins: Wolfi's options, Wolfi's libraries, the layout of the image."""
 
     def test_wolfi_options_and_libraries(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 text = recipe_path(unit).read_text(encoding='utf-8')
                 for option in DECISIVE + ('--enable-optimizations', '--with-lto', '--enable-shared',
@@ -391,7 +442,7 @@ class RecipeTests(unittest.TestCase):
                 self.assertIn('  - uses: strip\n', text)
 
     def test_the_image_layout_of_wolfi(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 text = recipe_path(unit).read_text(encoding='utf-8')
                 version = series(unit)
@@ -401,11 +452,30 @@ class RecipeTests(unittest.TestCase):
                     self.assertIn(step, text)
 
 
+class ApiDiffTests(unittest.TestCase):
+    """The API difference the no-patches PINS of python3-15 costs a consumer is data in the release folder (#217/7442864199)."""
+
+    def test_the_declaration_is_the_measured_difference_and_the_readme_points_at_it(self):
+        rows = lines(RELEASE / 'python3-15' / 'API_DIFF')
+        self.assertEqual(rows, [['ssl.HAS_TLSv1_2', 'False', 'True'], ['ssl.PROTOCOL_TLSv1', 'absent', 'present'],
+                                ['ssl.PROTOCOL_TLSv1_1', 'absent', 'present'], ['ssl.PROTOCOL_TLSv1_2', 'absent', 'present']])
+        readme = (RELEASE / 'python3-15' / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`API_DIFF`', readme)
+        self.assertIn('entregue e não validada', readme)
+
+    def test_the_difference_exists_only_while_no_patch_is_applied(self):
+        # with a patch line the 0007 may apply and the declaration would be false: the file and the PINS change together
+        self.assertEqual(pins('python3-15')['patch'], {})
+        self.assertIn('no-patches', pins('python3-15'))
+        for unit in UNITS:
+            self.assertFalse((RELEASE / unit / 'API_DIFF').exists())
+
+
 class UnitDoesNotSwitchTests(unittest.TestCase):
     """A unidade não troca: the frameworks keep Wolfi's Python and nothing outside the route names its packages."""
 
     def test_the_frameworks_keep_wolfi_python(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             for name in (f'{unit}.yaml', f'{unit}-dev.yaml'):
                 with self.subTest(framework=name):
                     text = (PIPELINE / 'frameworks' / name).read_text(encoding='utf-8')
@@ -413,7 +483,7 @@ class UnitDoesNotSwitchTests(unittest.TestCase):
                     self.assertNotIn(ROUTE, text)
 
     def test_nothing_outside_the_route_names_its_packages(self):
-        route = {recipe_path(u) for u in UNITS} | {Path(__file__).resolve()}
+        route = {recipe_path(u) for u in ALL_UNITS} | {Path(__file__).resolve()}
         found = []
         for folder in ('pipeline', 'src', 'infra', '.github', 'tools', 'tests', 'build_tests'):
             for path in (ROOT / folder).rglob('*'):
@@ -434,7 +504,7 @@ class CoverageTests(unittest.TestCase):
         return json.loads((RELEASE / unit / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))
 
     def test_the_assessment_is_for_the_pinned_release_and_recipe(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 found, document = pins(unit), self.assessment(unit)
                 self.assertEqual(document['schema_version'], 1)
@@ -448,7 +518,7 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(sorted(s['architecture'] for s in document['subjects']), sorted(ARCHES))
 
     def test_every_component_of_the_inventory_is_assessed_on_every_architecture(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             document = self.assessment(unit)
             inventory = document['inventory']
             self.assertIn('cpython', inventory)
@@ -471,14 +541,14 @@ class CoverageTests(unittest.TestCase):
                     self.assertEqual((cpython['state'], cpython['scanner']), ('ROUTE_PACKAGE', 'ENUMERATED_WITHOUT_ADVISORIES'))
 
     def test_sources_are_pinned_by_hash(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             for source in self.assessment(unit)['sources']:
                 with self.subTest(unit=unit, source=source['id']):
                     self.assertRegex(source['url'], r'^https://')
                     self.assertRegex(source['sha256'], r'^[0-9a-f]{64}$')
 
     def test_the_table_is_the_assessment(self):
-        for unit in UNITS:
+        for unit in ALL_UNITS:
             with self.subTest(unit=unit):
                 rows = [line.split('\t') for line in (RELEASE / unit / 'coverage' / 'embedded-components.tsv')
                         .read_text(encoding='utf-8').splitlines() if line and not line.startswith('#')]
@@ -507,6 +577,14 @@ class ReadmeTests(unittest.TestCase):
                     self.assertIn(patch, text)
                 for name in pins(unit)['patch']:
                     self.assertIn(name[:4], text)
+
+    def test_the_readme_of_python3_15_says_why_no_patch_is_applied_and_what_it_costs(self):
+        text = (RELEASE / 'python3-15' / 'README.md').read_text(encoding='utf-8')
+        for fact in ('## Âncora de confiança', '## O que a âncora não cobre', '## Diferenças em relação ao Wolfi',
+                     '## Cobertura dos componentes embutidos (D41)', '## De onde o gate lê a última release da série',
+                     'https://www.python.org/downloads/metadata/sigstore/', 'https://www.python.org/api/v2/downloads/release/?is_published=true',
+                     'https://peps.python.org/api/release-cycle.json', '0007', 'hunk', 'não prova a rota "operacionalmente validada"'):
+            self.assertIn(fact, text)
 
 
 if __name__ == '__main__':
