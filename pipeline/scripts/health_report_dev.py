@@ -105,29 +105,64 @@ class Deadline:
         return remaining
 
 
+def _socket(answer):
+    """The socket under an open response, or None. A 2xx answer is an ``HTTPResponse`` (``fp.raw._sock``); the
+    ``HTTPError`` of urllib wraps one (``fp.fp.raw._sock``). shortcut: private attributes; upgrade when urllib exposes
+    a per-read timeout."""
+    for path in (('fp', 'raw', '_sock'), ('fp', 'fp', 'raw', '_sock')):
+        found = answer
+        try:
+            for name in path:
+                found = getattr(found, name)
+        except AttributeError:
+            continue
+        if hasattr(found, 'settimeout'):
+            return found
+    return None
+
+
 def _tighten(answer, seconds):
     """Best effort: bound the next blocking socket operation of an open response to ``seconds``. ``urlopen``
     fixes its timeout at connection; the deadline moves on while the body is read, so each chunk is bound to what
-    is left. When the socket is not reachable (a fake, another opener) the chunk check below still holds.
-    shortcut: reaches into ``fp.raw._sock`` (private); upgrade when urllib exposes a per-read timeout."""
-    try:
-        answer.fp.raw._sock.settimeout(seconds)
-    except AttributeError:
-        pass
+    is left; True when the socket was reached. When it is not (a fake, another opener) the chunk check below still holds."""
+    sock = _socket(answer)
+    if sock is None:
+        return False
+    sock.settimeout(seconds)
+    return True
+
+
+def _reader(answer):
+    """What reads the body one socket operation at a time. ``read(n)`` of a real response loops on ``recv`` until it
+    has ``n`` bytes or the body ends, so a body that arrives in drops keeps one call alive far past the deadline;
+    ``read1(n)`` does at most one ``recv``, which ``_tighten`` bounds. The ``HTTPError`` of urllib hides ``read1``
+    behind its wrapper, so it is taken from the response it wraps. Anything without it (a fake) is read with ``read``."""
+    source = answer.fp if isinstance(answer, urllib.error.HTTPError) else answer
+    if source is not None and hasattr(type(source), 'read1'):
+        return source.read1
+    return answer.read
 
 
 def _read_body(answer, deadline):
-    """The whole body of ``answer`` in chunks. Before each chunk the deadline is read and the socket bound to what
-    is left; after the last chunk it is read once more, so a body that ends past the deadline is a reading that did
-    not conclude (``TimeoutError``), never a late answer handed to the classifier."""
+    """The whole body of ``answer``, one socket operation at a time. Before each read the deadline is read and the
+    socket bound to what is left; after the last one it is read once more, so a body that ends past the deadline is
+    a reading that did not conclude (``TimeoutError``), never a late answer handed to the classifier. A read that the
+    socket cuts at the bound it was given is the deadline itself."""
+    read = _reader(answer)
     chunks = []
     while True:
+        bound = False
         if deadline is not None:
             left = deadline.left()
             if left <= 0:
                 raise TimeoutError('the deadline of the Actions readings is spent while reading the body')
-            _tighten(answer, left)
-        chunk = answer.read(CHUNK)
+            bound = _tighten(answer, left)
+        try:
+            chunk = read(CHUNK)
+        except TimeoutError:
+            if bound:
+                deadline.exceeded = True
+            raise
         if not chunk:
             break
         chunks.append(chunk)

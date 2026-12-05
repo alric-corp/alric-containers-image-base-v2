@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -388,6 +389,9 @@ class LateBody(io.BytesIO):
         self.ticks[0] = max(self.ticks[0], self.until)
         return super().read(size)
 
+    def read1(self, size=-1):       # the real response is read with read1 (one socket operation): the same arrival of the bytes
+        return self.read(size)
+
 
 class LastGetTests(unittest.TestCase):
     """The deadline ends inside the last GET: the open gets timeout=5 at t=235 and the body is read until t=305."""
@@ -507,6 +511,92 @@ class LastGetTests(unittest.TestCase):
         report.github_transport('t', opener, deadline)(f'/repos/{REPOSITORY}/actions/workflows?per_page=100')
         self.assertEqual(opener.open.call_args.kwargs['timeout'], 10.0)
         self.assertEqual([c.args for c in sock.settimeout.call_args_list], [(10.0,), (10.0,)])
+
+
+class RealSocketTests(unittest.TestCase):
+    """The body of a real response, over a real local socket (#49/7438423743): ``read(n)`` of ``http.client`` repeats ``recv`` until it has
+    ``n`` bytes, so a body that arrives in drops outlives the deadline inside one call. The server sends the headers at once and the
+    body one byte every 50 ms (400 bytes, 20 s): a transport bound to a 1 s deadline must raise within about a second, on 2xx and on 500."""
+
+    DEADLINE = 1.0
+    LIMIT = 2.0          # slack for a loaded host; the body alone takes 20 s
+
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                code = 500 if 'code=500' in self.path else 200
+                mode = 'stall' if 'mode=stall' in self.path else 'fast' if 'mode=fast' in self.path else 'drip'
+                body = b'{"total_count": 0, "workflow_runs": []}' if mode == 'fast' else b'x' * 400
+                self.send_response(code)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.flush()
+                try:
+                    if mode == 'fast':
+                        self.wfile.write(body)
+                    elif mode == 'drip':
+                        for index in range(len(body)):
+                            self.wfile.write(body[index:index + 1])
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    else:
+                        time.sleep(30)
+                except OSError:
+                    pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+        cls.server = Server(('127.0.0.1', 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def opener(self):
+        import urllib.request
+        inner = urllib.request.build_opener(urllib.request.ProxyHandler({}), report._NoRedirect)
+        port = self.server.server_address[1]
+
+        class Local:
+            def open(self, request, timeout=None):
+                url = f'http://127.0.0.1:{port}' + request.full_url[len(report.API):]
+                return inner.open(urllib.request.Request(url, headers=dict(request.header_items()), method='GET'), timeout=timeout)
+        return Local()
+
+    def get(self, query):
+        deadline = report.Deadline(self.DEADLINE)
+        get = report.github_transport('t', self.opener(), deadline)
+        started = time.monotonic()
+        try:
+            return get(f'/repos/{REPOSITORY}/actions/runs?{query}'), time.monotonic() - started, deadline
+        except TimeoutError:
+            return None, time.monotonic() - started, deadline
+
+    def test_a_body_that_arrives_in_drops_is_cut_at_the_deadline_on_2xx_and_on_500(self):
+        for code in (200, 500):
+            for mode in ('drip', 'stall'):
+                with self.subTest(code=code, mode=mode):
+                    response, took, deadline = self.get(f'code={code}&mode={mode}')
+                    self.assertIsNone(response)                         # never a late answer for the classifier
+                    self.assertTrue(deadline.exceeded)
+                    self.assertLess(took, self.LIMIT, f'the GET lasted {took:.1f} s past a {self.DEADLINE} s deadline')
+
+    def test_a_fast_body_is_read_whole_on_2xx_and_on_500(self):
+        for code in (200, 500):
+            with self.subTest(code=code):
+                response, took, deadline = self.get(f'code={code}&mode=fast')
+                self.assertEqual((response.status, json.loads(response.body)['total_count']), (code, 0))
+                self.assertFalse(deadline.exceeded)
 
 
 class MainTests(unittest.TestCase):
