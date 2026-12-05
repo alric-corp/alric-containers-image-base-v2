@@ -5360,5 +5360,126 @@ class CatalogGrowthTests(unittest.TestCase):
             self.assertEqual(members, (unit, unit + '-dev'))
 
 
+class ConsumedCycleAllocationTests(unittest.TestCase):
+    units = ('dotnet10', 'python3-13')
+    child = 47467674131
+
+    def scenario(self):
+        sim = GateTests().eligible()
+        baseline = derived(REAL['records']['45295882505'], 45299999997, unit='dotnet10', build_sha=NEW, source_sha=NEW)
+        sim.add_run(45299999997, 'dotnet10', NEW, baseline, conclusion='success', created=NOW - 86400)
+        return sim
+
+    def decide_all(self, sim, **limits):
+        return evaluate(sim, self.units, sha=NEW, params={'max_active_units': 1, 'max_requests': 400, **limits},
+                        source=Source(newer={'xz': '5.8.5-r0'}))
+
+    def refusal(self, sim, key, *, child=None, unit='dotnet10'):
+        child = self.child if child is None else child
+        token = f'r47467519754-a1.15909458076.{"a" * 64}.{key}'
+        document = derived(REAL['records']['45295882505'], child, unit=unit, source_sha=NEW,
+                           window=runner.cycle_window(str(child)), outcome='HOLD')
+        document['cycle'].pop('runner_sha', None)
+        document.pop('resumed_from', None)
+        document['continuity'].update(build_sha=None, advances=[])
+        document.update(stages=[], decisions=[], finops={'preflights': [], 'measurement': None, 'alert': None},
+                        hold={'stage': 'schedule', 'code': 'GOVERNED_ADMISSION_REFUSED',
+                              'cause': 'SCHEDULE_DESTINATION_NOT_FREE', 'decision': token, 'dispatches': 0,
+                              'detail': 'governed admission refused before the first effect'})
+        row = sim.add_run(child, unit, NEW, document, created=NOW - 30)
+        row['display_title'] += ' decision ' + token
+        return token
+
+    def test_the_confirmed_dotnet_refusal_leaves_the_slot_to_the_next_natural_candidate(self):
+        sim = self.scenario()
+        initial = self.decide_all(sim)
+        self.assertEqual(initial['verdict']['eligible'], ['dotnet10'])
+        unit = unit_of(initial, 'dotnet10')
+        self.assertEqual(unit['reasons'], ['WOLFI_CHANGED'])
+        key, window = unit['dedup_key'], unit['window']
+        token = self.refusal(sim, key)
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent') as proof:
+            record = self.decide_all(sim)
+        proof.assert_called_once()
+        self.assertEqual(proof.call_args.args[2:], (token, NEW, ['dotnet10'], self.child, 1))
+        self.assertEqual(proof.call_args.kwargs, {'conclusion': 'failure'})
+        deferred = unit_of(record, 'dotnet10')
+        self.assertEqual((deferred['decision'], deferred['code'], deferred['dedup_key']), ('DEFERRED', 'KEY_CONSUMED_TODAY', None))
+        self.assertEqual(deferred['data']['consumed'], {'run': self.child, 'attempt': 1, 'key': key, 'window': window})
+        self.assertEqual((record['verdict']['eligible'], record['verdict']['indeterminate']), (['python3-13'], []))
+        self.assertEqual(record['budget']['active_units'], {'selected': 1, 'limit': 1})
+        self.assertEqual(record['budget']['cycle_runs_per_day']['count'], initial['budget']['cycle_runs_per_day']['count'] + 1)
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+        self.assertEqual(sim.method_names(), {'GET'})
+        self.assertEqual(schedule.scheduled_selection(record, sha=NEW, run_id=int(RUN), attempt=1, now=NOW)['unit'],
+                         'python3-13')
+        cli = CommandLineTests()
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(schedule.Evaluation, 'run', return_value=record):
+            code, output, _, _ = cli.run_main(cli.arguments(folder, sha=NEW, units=' '.join(self.units)),
+                                             environ=dict(ENVIRON, GITHUB_SHA=NEW))
+        self.assertEqual(code, 0)
+        self.assertIn('the cycle key was already consumed today: dotnet10', output)
+        self.assertNotIn('a run is in flight', output)
+
+    def test_a_refusal_for_a_different_key_leaves_the_slot_free_for_dotnet(self):
+        sim = self.scenario()
+        self.refusal(sim, 'f' * 64)
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent'):
+            record = self.decide_all(sim)
+        self.assertEqual(record['verdict']['eligible'], ['dotnet10'])
+        self.assertEqual(unit_of(record, 'python3-13')['code'], 'BUDGET_ACTIVE_UNITS')
+
+    def test_a_terminal_or_its_parent_receipt_cannot_be_assumed_read(self):
+        for missing in ('terminal', 'parent receipt'):
+            with self.subTest(missing=missing):
+                sim = self.scenario()
+                self.refusal(sim, unit_of(self.decide_all(sim), 'dotnet10')['dedup_key'])
+                if missing == 'terminal':
+                    sim.answers.append((f'/runs/{self.child}/artifacts', (500, None)))
+                with unittest.mock.patch.object(runner, 'historical_schedule_intent',
+                                                side_effect=runner.Hold('SCHEDULE_ARTIFACT_ABSENT', missing)):
+                    record = self.decide_all(sim)
+                self.assertEqual(record['verdict']['decision'], 'HOLD')
+                self.assertEqual(record['verdict']['eligible_not_actionable'], ['python3-13'])
+                with self.assertRaises(ValueError):
+                    schedule.scheduled_selection(record, sha=NEW, run_id=int(RUN), attempt=1, now=NOW)
+                self.assertEqual(unit_of(record, 'dotnet10')['code'],
+                                 'CYCLE_RECORD_NOT_READ' if missing == 'terminal' else 'UNIT_OPEN_HOLD')
+
+    def test_more_than_one_child_for_the_same_key_holds_the_evaluation(self):
+        for unit in self.units:
+            with self.subTest(second_child_unit=unit):
+                sim = self.scenario()
+                key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+                self.refusal(sim, key)
+                self.refusal(sim, key, child=self.child + 1, unit=unit)
+                with unittest.mock.patch.object(runner, 'historical_schedule_intent'):
+                    record = self.decide_all(sim)
+                self.assertEqual(record['verdict']['decision'], 'HOLD')
+                self.assertEqual(record['verdict']['eligible'], [])
+                self.assertEqual(record['gates']['stop']['code'], 'CYCLE_KEY_HISTORY_NOT_READ')
+
+    def test_a_fresh_proof_charges_the_artifact_download_to_the_same_budget(self):
+        sim = self.scenario()
+        key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+        self.refusal(sim, key)
+        sim.records[self.child]['hold']['cause'] = 'GOVERNED_PREFLIGHT_FOUNDATION'
+        artifact = 15909458076
+        sim.zips[artifact] = b'parent archive'
+
+        def reconcile(reader, fetcher, *identity, **expected):
+            self.assertEqual(fetcher.artifact_zip(R, artifact), b'parent archive')
+
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent', side_effect=reconcile):
+            full = self.decide_all(sim)
+            limit = full['budget']['requests']['made'] - 1
+            reads = sim.calls.count(('GET', f'/artifacts/{artifact}/zip', {}))
+            cut = self.decide_all(sim, max_requests=limit)
+        self.assertEqual(full['verdict']['eligible'], ['python3-13'])
+        self.assertEqual((cut['verdict']['decision'], cut['gates']['stop']['code']), ('HOLD', 'BUDGET_REQUESTS'))
+        self.assertLessEqual(cut['budget']['requests']['made'], limit)
+        self.assertEqual(sim.calls.count(('GET', f'/artifacts/{artifact}/zip', {})), reads)
+
+
 if __name__ == '__main__':
     unittest.main()
