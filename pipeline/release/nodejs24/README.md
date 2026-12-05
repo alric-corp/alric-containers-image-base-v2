@@ -120,5 +120,8 @@ acrescentando `NODE_OPTIONS=--use-openssl-ca`, como na nodejs22:
   - há 165 cifras, e não 79;
   - a maiúscula de U+1DF95 deixa de ser "SS".
 
+As variáveis de imagem que a troca exige estão declaradas em `IMAGE_ENV` (hoje, só `NODE_OPTIONS=--use-openssl-ca`); a troca de
+unidade as aplica e o job da D36 as exercita, e até lá a rota com variável de imagem não é declarada validada.
+
 A prova de que a imagem mantém caminhos e variáveis é o consumer smoke antes do promote (#210), quando a
 unidade trocar. Ele precisa conferir também o conjunto de CAs e o que a aplicação usa do OpenSSL.
