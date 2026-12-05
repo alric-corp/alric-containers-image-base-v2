@@ -406,6 +406,18 @@ class StableAssembly(unittest.TestCase):
         self.assertEqual(detection['disponibilidade']['estado'], 'PARCIAL')
         self.assertEqual(detection['resumo'][UNIT], 'INDETERMINADO')
 
+    def test_a_verification_timeout_keeps_the_monitor_unavailable(self):
+        stable, staged = self.stage_for_monitor()
+        out = self.path / inputs.MONITOR_DIRECTORY
+        timed_out = inputs.subprocess.TimeoutExpired('verificar', inputs.MONITOR_VERIFY_TIMEOUT)
+        with patch.object(inputs, 'now_utc', return_value=self.now), \
+                patch.object(inputs, 'monitor_command', side_effect=[0, timed_out]) as run:
+            path, proof = inputs.produce_monitor(stable, staged, self.path, out)
+        self.assertEqual(run.call_args.args[:3], (self.path, inputs.MONITOR_VERIFY_TIMEOUT, 'verificar'))
+        self.assertIsNone(path)
+        self.assertEqual(proof, {'estado': 'INDISPONIVEL', 'codigo': 'MONITOR_PRAZO_EXCEDIDO'})
+        self.assertFalse(out.exists())
+
     def test_native_wolfi_verifier_reads_the_bound_locks_and_reports_the_missing_sources(self):
         stable, staged = self.stage_for_monitor()
         [unit] = staged['unidades']

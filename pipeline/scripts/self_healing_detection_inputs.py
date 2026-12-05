@@ -66,7 +66,7 @@ MONITOR_DIRECTORY = 'self-healing-monitor'
 MONITOR_REPORT = 'relatorio.json'
 MONITOR_PROVENANCE = 'procedencia.json'
 MONITOR_COLLECT_TIMEOUT = 180
-MONITOR_VERIFY_TIMEOUT = 45
+MONITOR_VERIFY_TIMEOUT = 120  # The verifier also reads both complete signed APKINDEX files.
 REPORT = 'deteccao.json'
 TOOL = 'tools/wolfi_monitor/detecta_diaria'
 
