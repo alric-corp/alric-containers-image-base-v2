@@ -403,8 +403,10 @@ class StableAssembly(unittest.TestCase):
         self.assertEqual(proof, inputs.strict_document((out / inputs.MONITOR_PROVENANCE).read_bytes()))
         detection = {'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}]}
         inputs.apply_availability(detection, [], {}, {}, monitor=proof)
-        self.assertEqual(detection['disponibilidade']['estado'], 'PARCIAL')
-        self.assertEqual(detection['resumo'][UNIT], 'INDETERMINADO')
+        availability = detection['disponibilidade']
+        self.assertEqual((availability['estado'], availability['monitor'], availability['codigo_monitor']),
+                         ('PARCIAL', 'INDISPONIVEL', 'MONITOR_FONTES_INDISPONIVEIS'))
+        self.assertEqual(detection['resumo'][UNIT], 'NENHUMA')
 
     def test_a_verification_timeout_keeps_the_monitor_unavailable(self):
         stable, staged = self.stage_for_monitor()
@@ -705,7 +707,7 @@ class ScanAndAvailability(unittest.TestCase):
         avail = report['disponibilidade']
         self.assertEqual((avail['estado'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
                          ('PARCIAL', 'INDISPONIVEL', 'MONITOR_SEM_AVALIACAO', 'AUTOMATICA'))
-        self.assertEqual(report['resumo'][UNIT], 'INDETERMINADO')
+        self.assertEqual(report['resumo'][UNIT], 'NENHUMA')
         inputs.apply_availability(report, [], {}, {}, monitor={'estado': 'DISPONIVEL'})
         self.assertEqual((report['disponibilidade']['estado'], report['disponibilidade']['monitor']), ('DISPONIVEL', 'DISPONIVEL'))
         self.assertNotIn('codigo_monitor', report['disponibilidade'])
@@ -731,7 +733,34 @@ class ScanAndAvailability(unittest.TestCase):
         admitted = publication.detection_availability(detection, run, now)
         self.assertEqual((admitted['estado'], admitted['monitor']), ('PARCIAL', 'DISPONIVEL'))
         self.assertEqual(detection['disponibilidade']['evidencia_monitor'], proof)
-        self.assertEqual(detection['resumo'][UNIT], 'INDETERMINADO')
+        self.assertEqual(detection['resumo'][UNIT], 'NENHUMA')
+
+    def test_monitor_availability_preserves_unit_decisions_and_summary_counts(self):
+        now = inputs.now_utc()
+        yesterday = inputs.stamp(now - timedelta(days=1))
+        missing_unit = 'go1-26'
+        previous = {'registro': summary.RECORD, 'esquema': summary.SCHEMA, 'agora': yesterday,
+                    'deteccao_agora': yesterday, 'contagens': [
+                        {'unidade': unit, 'achado': 'CVE-2026-10000',
+                         'desde': inputs.stamp(now - timedelta(days=35)), 'confirmado_em': yesterday,
+                         'estado': 'CONFIRMADA', 'indeterminado_desde': None, 'motivo': None}
+                        for unit in (UNIT, missing_unit)]}
+        partial = {'estado': 'PARCIAL', 'codigo': 'MONITOR_RESULTADO_INCONCLUSIVO',
+                   'relatorio': {'sha256': 'b' * 64}}
+        unavailable = {'estado': 'INDISPONIVEL', 'codigo': 'MONITOR_FONTES_INDISPONIVEIS'}
+        for monitor in (partial, unavailable):
+            with self.subTest(monitor=monitor['estado']):
+                detection = {'esquema': 1, 'ferramenta': inputs.TOOL, 'agora': inputs.stamp(now),
+                             'unidades': [{'unidade': unit, 'acao': 'NENHUMA'} for unit in (UNIT, missing_unit)]}
+                inputs.apply_availability(detection, [], {missing_unit: 'SEM_LEITURA_STABLE_ADMITIDA'}, {},
+                                          monitor=monitor)
+                calculated = summary.summarize(detection, now=inputs.stamp(now), previous=previous)
+
+                self.assertEqual(detection['disponibilidade']['estado'], 'PARCIAL')
+                self.assertEqual(detection['resumo'], {UNIT: 'NENHUMA', missing_unit: 'INDETERMINADO'})
+                self.assertEqual([(row['unidade'], row['motivo']) for row in calculated['contagens']],
+                                 [(missing_unit, 'UNIDADE_INCONCLUSIVA')])
+                self.assertEqual([notice['unidade'] for notice in calculated['avisos']], [missing_unit])
 
 
 if __name__ == '__main__':

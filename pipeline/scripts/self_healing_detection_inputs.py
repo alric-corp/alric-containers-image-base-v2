@@ -597,12 +597,12 @@ def apply_availability(report, evidence, missing, database, selection_mode=None,
     # The daily summary distinguishes an admitted report from absent evidence. The report's
     # partial verdict stays in the evidence and keeps the overall detection partial.
     monitor_input = 'INDISPONIVEL' if monitor['estado'] == 'INDISPONIVEL' else 'DISPONIVEL'
+    # The classifier accounts for the evidence of each unit. The collection's monitor
+    # availability can also reflect gaps that affect other units.
     for row in report['unidades']:
         code = missing.get(row['unidade'])
         if code is not None:
             row.update(acao='INDETERMINADO', acoes={'INDETERMINADO': 1}, motivo=code, achados=[], gatilhos_seletor=[])
-        elif monitor['estado'] != 'DISPONIVEL' and row['acao'] == 'NENHUMA':
-            row.update(acao='INDETERMINADO', acoes={'INDETERMINADO': 1}, motivo=monitor['codigo'])
     report['resumo'] = {row['unidade']: row['acao'] for row in report['unidades']}
     report['disponibilidade'] = availability(
         'PARCIAL' if missing or monitor['estado'] != 'DISPONIVEL' else 'DISPONIVEL',
