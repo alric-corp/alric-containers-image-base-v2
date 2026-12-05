@@ -75,11 +75,9 @@ OF_THE_BASE = {
     (BUILD, 'Build the reviewed CA anchors package (amd64 + arm64)'):
         '1e461c2daf32b4f3c142d19feb6f2d64c2d6256c31b49979aa5ef63874133465',
     (BUILD, 'Install the pinned apko'): '69d9a3de3fceabce2eca6ad3e5214ec6a000c9b1b52a1a9bd67d3141fccb1b46',
-    (BUILD, BUILD_STEP): 'e71cbc5f29b61bc01e906707541836191e65f63f917ce0b156706e6ef759a405',
     (BUILD, 'Install the pinned Trivy'): 'bb356ea1576f0cb77bb01602ab15ca98e4dde89eda1f3bcc46f20d9fc5285e16',
     (BUILD, 'Record the Trivy version'): '42138f5764db7a17a37661c1a39e64192d90b8f5e11df666d903d161d8668447',
     (BUILD, DIGESTS): 'bd43d0104bced482a8c098b0030e814d0278b9348554de4068f69f7e9509cd21',
-    (BUILD, 'Stage the artifacts of the members'): '37f39aa28724b6f2971dcc633898506ca2ddb2ef7a902e5ac1882cc37e33fe03',
     (BUILD, 'Preserve the SBOMs and the build inputs'):
         '7e488e7d5087673926cb4227db8aa66b6bd2b08322e81e8f57b7f3c72028191c',
     (BUILD, 'Preserve the scan evidence'): '098a9ea00be33777bbe809bd6d427bfe21e20bebe6a242918c4b36aeefe0705f',
@@ -91,7 +89,11 @@ SCAN_ONE_OF_THE_BASE = 'bdfa82ac46429eb691629309f2876bf6dfe3387f33e6aba82f1ddcf5
 PUBLISH_JOB_OF_THE_BASE = '81aaf2d543f7e8d9bbc0ebf10e5fcdc719f59644eaf5bfbbdee8451d88272fec'
 # The build job of the base but for its steps: name, runner, time limit, permissions, outputs, env.
 BUILD_JOB_HEAD_OF_THE_BASE = 'e61e0340c5887c6b25574f5431e26b5fd4593e977c2ccad01e684752ac7f058c'
-STEPS_THE_BATCH_CHANGED = (CHECK, RESOLVE, SCAN_ONE, SCAN_BATCH)
+# The two steps the lock of apko (#30) changed: the build, which locks once per member and builds with that file, and the
+# staging, which also copies the lock and its binding. Pinned by the test of the lock, not by the base.
+STAGE_STEP = 'Stage the artifacts of the members'
+STEPS_THE_BATCH_CHANGED = (CHECK, RESOLVE, SCAN_ONE, SCAN_BATCH, BUILD_STEP, STAGE_STEP)
+OF_THE_LOCKS = {BUILD_STEP: '5256303dd40c5e0077ae50411ed5d662ed6c5f334753bde2a4d8a1207be7d72a', STAGE_STEP: '36b531c3b3629a4d602386141d3672f3a1fd0f1cd34b31d183a4f8ac05d5e4b9'}
 
 # --- stand-ins, as programs --------------------------------------------------------------------
 # scan_counts.py OCI_LAYOUT [REPORTS_DIR] [--batch], by the interface of the request. The scenario
@@ -184,13 +186,42 @@ if sys.argv[1] == 'verify':
     print('sha256:' + hashlib.sha256(sys.argv[2].encode()).hexdigest())
 '''
 
-# apko: records the call; FAIL_BUILD names the build definition whose build ends with exit 1.
+# apko: records the call. ``lock`` writes the file of --output from the build definition it was given (the lock the
+# build then consumes); FAIL_LOCK and FAIL_BUILD name the build definition whose lock, or whose build, ends with exit 1.
+# A build with --lockfile records the SHA-256 of the file it was given, from inside the build.
 APKO = '''#!/bin/sh
 printf 'apko %s\\n' "$*" >> "$CALLS"
+command="$1"
 for argument in "$@"; do
-  [ "$argument" = "${FAIL_BUILD:-}" ] && exit 1
+  [ "$command" = lock ] && [ "$argument" = "${FAIL_LOCK:-}" ] && exit 1
+  [ "$command" = build ] && [ "$argument" = "${FAIL_BUILD:-}" ] && exit 1
+  [ "$previous" = --output ] && output="$argument"
+  [ "$previous" = --lockfile ] && lockfile="$argument"
+  previous="$argument"
 done
+if [ "$command" = lock ]; then
+  printf 'locked %s\\n' "$argument" > "$output"
+elif [ -n "${lockfile:-}" ]; then
+  printf 'apko-consumed %s\\n' "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$lockfile")" >> "$CALLS"
+fi
 exit 0
+'''
+
+# apko_lock_binding.py sha256 FILE | bind --layout L ...: records the call; sha256 prints the hash of the file; FAIL
+# names one "bind <layout>" that ends with exit 1.
+LOCK_BINDING = r'''
+import hashlib
+import os
+import sys
+
+with open(os.environ['CALLS'], 'a', encoding='utf-8') as calls:
+    calls.write('apko_lock_binding ' + ' '.join(sys.argv[1:]) + '\n')
+if sys.argv[1] == 'sha256':
+    print(hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest())
+    sys.exit(0)
+layout = sys.argv[sys.argv.index('--layout') + 1]
+if 'bind ' + layout == os.environ.get('FAIL', ''):
+    sys.exit(1)
 '''
 
 # python3 of the publish step, standing for scripts/publish_ecr.py: records the call, writes the
@@ -242,7 +273,7 @@ class Hosted(chain.Runner):
         python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding='utf-8')
         python.chmod(0o755)
         for name, source in (('scan_counts.py', SCAN_COUNTS), ('scan_batch_summary.py', SCAN_BATCH_SUMMARY),
-                             ('oci_artifact.py', OCI_ARTIFACT)):
+                             ('oci_artifact.py', OCI_ARTIFACT), ('apko_lock_binding.py', LOCK_BINDING)):
             (self.pipeline / 'scripts' / name).write_text(source, encoding='utf-8')
         apko = root / 'apko'
         apko.write_text(APKO, encoding='utf-8')
@@ -509,6 +540,11 @@ class OneUnitIsUnchangedTests(unittest.TestCase):
             with self.subTest(job=job, step=name):
                 self.assertEqual(sha256(step(job, name)), expected)
 
+    def test_the_two_steps_of_the_lock_are_exactly_these(self):
+        for name, expected in OF_THE_LOCKS.items():
+            with self.subTest(step=name):
+                self.assertEqual(sha256(step(BUILD, name)), expected)
+
     def test_the_steps_are_the_ones_of_the_base_in_the_same_order_with_one_more(self):
         names = [item['name'] for item in chain.steps(WORKFLOW, BUILD)]
         self.assertEqual(names.index(SCAN_BATCH), names.index(SCAN_ONE) + 1)
@@ -639,7 +675,8 @@ class UpstreamGateSequenceTests(unittest.TestCase):
         for code in (0, 1, 2):
             with self.subTest(dotnet_exit=code):
                 runner = self.runner()
-                result = runner.hosted(script, UPSTREAM_EXIT='0', DOTNET_EXIT=str(code), DISPATCH_SHA=SHA)
+                result = runner.hosted(script, UPSTREAM_EXIT='0', DOTNET_EXIT=str(code), DISPATCH_SHA=SHA,
+                                         GITHUB_RUN_ID='9001', GITHUB_RUN_ATTEMPT='1')
                 self.assertEqual(result[0], code, result)
                 self.assertEqual(runner.called()[:2], ['upstream build', 'dotnet build'])
                 self.assertEqual(any(call.startswith('apko ') for call in runner.called()), code == 0)
@@ -651,7 +688,8 @@ class UpstreamGateSequenceTests(unittest.TestCase):
         for code in (0, 1, 2):
             with self.subTest(helper_exit=code):
                 runner = self.runner()
-                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA)
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA,
+                                         GITHUB_RUN_ID='9001', GITHUB_RUN_ATTEMPT='1')
                 self.assertEqual(result[0], code, result)
                 self.assertEqual(runner.called()[0], 'upstream build')
                 self.assertEqual(any(call.startswith('apko ') for call in runner.called()), code == 0)
@@ -663,7 +701,8 @@ class UpstreamGateSequenceTests(unittest.TestCase):
         for code in (0, 1, 2):
             with self.subTest(helper_exit=code):
                 runner = self.runner()
-                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA)
+                result = runner.hosted(script, UPSTREAM_EXIT=str(code), DISPATCH_SHA=SHA,
+                                         GITHUB_RUN_ID='9001', GITHUB_RUN_ATTEMPT='1')
                 self.assertEqual(result[0], code, result)
                 self.assertEqual(runner.called()[0], 'upstream scan')
                 self.assertIn('node-complement/decision.json', runner.written())
@@ -961,31 +1000,56 @@ class BatchBuildTests(unittest.TestCase):
     def build(self, members, **env):
         runner = Hosted(self)
         runner.members(members)
+        env = {'GITHUB_RUN_ID': '9001', 'GITHUB_RUN_ATTEMPT': '2', 'DISPATCH_SHA': SHA, **env}
         return runner, runner.hosted(step(BUILD, BUILD_STEP)['run'], **env)
 
-    def test_every_member_of_every_unit_is_built_for_both_platforms_and_prepared(self):
+    def test_every_member_of_every_unit_is_locked_once_built_with_that_lock_prepared_and_bound(self):
         members = members_of(self.UNITS)
         runner, (code, out, err) = self.build(members)
         self.assertEqual((code, err), (0, ''), out)
         expected = []
         for name in members:
-            expected += [f'apko build --arch x86_64,aarch64 --sbom-path {name}.oci/sbom --repository-append '
-                         f'melange/packages --keyring-append melange/melange.rsa.pub frameworks/{name}.yaml '
-                         f'localhost/image-base-{name} {name}.oci', f'oci_artifact prepare {name}.oci']
+            lock = f'{name}.oci/apko.lock.json'
+            digest = hashlib.sha256(f'locked frameworks/{name}.yaml\n'.encode()).hexdigest()
+            expected += [f'apko lock --arch x86_64,aarch64 --repository-append melange/packages --keyring-append '
+                         f'melange/melange.rsa.pub --output {lock} frameworks/{name}.yaml',
+                         f'apko_lock_binding sha256 {lock}',
+                         f'apko build --arch x86_64,aarch64 --sbom-path {name}.oci/sbom --repository-append '
+                         f'melange/packages --keyring-append melange/melange.rsa.pub --lockfile {lock} '
+                         f'frameworks/{name}.yaml localhost/image-base-{name} {name}.oci',
+                         f'apko-consumed {digest}', f'oci_artifact prepare {name}.oci',
+                         f'apko_lock_binding bind --layout {name}.oci --member {name} --lock-sha256 {digest} '
+                         f'--run 9001 --attempt 2 --sha {SHA}']
         self.assertEqual(runner.called(), expected)
         self.assertEqual(sorted(path.name for path in runner.pipeline.glob('*.oci')), sorted(f'{name}.oci' for name in members))
+
+    def test_the_lock_is_taken_once_per_member_and_the_build_consumes_the_bytes_the_binding_pins(self):
+        members = members_of(self.UNITS)
+        runner, (code, out, err) = self.build(members)
+        self.assertEqual((code, err), (0, ''), out)
+        calls = runner.called()
+        for name in members:
+            lock = runner.pipeline / f'{name}.oci' / 'apko.lock.json'
+            digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+            self.assertEqual(len([c for c in calls if c.startswith('apko lock') and f'frameworks/{name}.yaml' in c]), 1)
+            self.assertIn(f'apko-consumed {digest}', calls)
+            self.assertTrue(any(c.startswith(f'apko_lock_binding bind --layout {name}.oci') and f'--lock-sha256 {digest} ' in c
+                                for c in calls))
+            self.assertLess(calls.index(f'apko-consumed {digest}'), calls.index(f'oci_artifact prepare {name}.oci'))
 
     def test_a_failure_of_any_member_fails_the_whole_batch_and_builds_nothing_after_it(self):
         # No build isolation inside a batch (roteiro §7 item 3): the job stops at the member that failed.
         members = members_of(self.UNITS)
         for position, failed in enumerate(members):
-            for name, env in (('the build', {'FAIL_BUILD': f'frameworks/{failed}.yaml'}),
-                              ('the layout', {'FAIL': f'prepare {failed}.oci'})):
+            for name, env, built_through in (('the lock', {'FAIL_LOCK': f'frameworks/{failed}.yaml'}, position),
+                                             ('the build', {'FAIL_BUILD': f'frameworks/{failed}.yaml'}, position + 1),
+                                             ('the layout', {'FAIL': f'prepare {failed}.oci'}, position + 1),
+                                             ('the binding', {'FAIL': f'bind {failed}.oci'}, position + 1)):
                 with self.subTest(failed=failed, at=name):
                     runner, (code, out, _) = self.build(members, **env)
                     self.assertNotEqual(code, 0)
-                    built = [call.split()[-1] for call in runner.called() if call.startswith('apko ')]
-                    self.assertEqual(built, [f'{item}.oci' for item in members[:position + 1]])
+                    built = [call.split()[-1] for call in runner.called() if call.startswith('apko build')]
+                    self.assertEqual(built, [f'{item}.oci' for item in members[:built_through]])
 
     def test_the_digest_of_every_member_is_recorded_in_one_output_in_catalog_order(self):
         members = members_of(self.UNITS)

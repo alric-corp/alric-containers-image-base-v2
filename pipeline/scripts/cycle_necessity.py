@@ -238,13 +238,13 @@ def baseline_packages(data, listed_digest, members, exclude):
     """``{(package, arch): version}`` the baseline build resolved, from the zip of its SBOM artifact; Unread otherwise.
 
     The zip must hash to the digest of its listing, hold the SPDX SBOM of every member and architecture of the unit (and no other
-    file), and every Wolfi package in it counts once with one version. The Factory's own packages (``exclude``) are not Wolfi's.
+    file, but the index evidence of a member and, once each, the apko lock of the build and its binding, which are not read here), and every Wolfi package in it counts once with one version. The Factory's own packages (``exclude``) are not Wolfi's.
     """
     def unread(reason, **data):
         return Unread('NECESSITY_BASELINE_NOT_READ', reason=reason, **data)
     if 'sha256:' + hashlib.sha256(data).hexdigest() != listed_digest:
         raise unread('the SBOM artifact does not hash to the digest of its listing (or the listing gave none)')
-    found, expected = {}, {(member, arch) for member in members for arch in ARCHES}
+    found, expected, locks = {}, {(member, arch) for member in members for arch in ARCHES}, set()
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for info in archive.infolist():
@@ -253,6 +253,10 @@ def baseline_packages(data, listed_digest, members, exclude):
                     continue
                 if named is None:
                     if re.fullmatch(r'[a-z0-9][a-z0-9.-]*\.oci/(validated-index\.json|sbom/sbom-index\.spdx\.json)', info.filename):
+                        continue
+                    lock = re.fullmatch(r'([a-z0-9][a-z0-9.-]*)\.oci/(apko\.lock\.json|apko-lock-binding\.json)', info.filename)
+                    if lock is not None and lock[1] in members and info.filename not in locks:      # the build's lock and its binding (#384): not read here
+                        locks.add(info.filename)
                         continue
                     raise unread('the SBOM artifact holds a file this reader does not know', file=info.filename[:100])
                 if info.file_size > SBOM_MEMBER_LIMIT:

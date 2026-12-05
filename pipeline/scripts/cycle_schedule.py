@@ -80,10 +80,14 @@ Lateness. The record says when the last concluded evaluation ended and how late 
 interval: ``since_last_seconds``, ``late_by_seconds``, ``late``. The search starts at ``history_since``. With no
 earlier completed evaluation in that period, the result is ``NO_RECENT_EVALUATION``.
 
-The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedule`` event of twelve daily slots,
-``SCHEDULE_CRONS`` (UTC). The record says which (``trigger``: event, cron, start, slot, ``start_delay_seconds``,
-``late_start``) and the schedule gate adds ``missed_slots`` (declared slots with no concluded evaluation after them). A
-scheduled run takes no input and is refused outside the limits D58 authorizes; it is evaluation only, as before.
+The trigger (3c-2). The evaluation runs as a manual dispatch or as the ``schedule`` event of twelve daily logical slots
+(``SLOT_CRONS``, UTC), each with two opportunities (``SCHEDULE_CRONS``: the slot and, fifteen minutes later, the second one
+of the Owner decision #179/7429412689). The record says which (``trigger``: event, cron, start, logical slot,
+``start_delay_seconds`` from the slot, ``late_start``) and the schedule gate adds ``missed_slots`` (logical slots with no
+concluded evaluation after them). A scheduled run takes no input and is refused outside the limits D58 authorizes; it is
+evaluation only, as before. Before the catalog is read, a scheduled run is admitted to its slot (``Admission``, the step
+``admit``): at most one evaluation per logical slot, the other opportunity of a consumed slot leaves only the receipt of the
+duplicate, and an admission that is not proven is a HOLD (``admission`` in the record).
 
 The approved origins (#239, D59 section 7). The route gate of #216 reads a declaration of the origin of the runtime of each
 unit (``pipeline/route-origins.json``, the format of ``route_select``): without it a unit whose recipes use Factory packages
@@ -162,6 +166,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+from http.client import HTTPException
 from importlib import util
 import json
 import os
@@ -170,6 +175,7 @@ import re
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 
 
 def _sibling(name):
@@ -244,12 +250,40 @@ DEFAULT_MAX_REQUESTS = 400
 CYCLE_JOB_TIMEOUT_MINUTES = 355
 DEFAULT_MAX_IN_FLIGHT_MINUTES = 2 * runner.DEADLINE_MINUTES
 ACTIVE_RUNS_READ_LIMIT = 20       # the active runs of the destination whose age is read; more is not a normal state
-# The workflow declares the same expression. Historical receipts retain their original UTC slots and interval.
+# The workflow declares the same expressions. Historical receipts retain their original UTC slots and interval.
+# Owner decision #179/7429412689: twelve logical slots a day (``SLOT_CRONS``, minute 17 of the even UTC hours) and two
+# opportunities of the GitHub ``schedule`` for each one: the slot itself and a second one fifteen minutes later
+# (``SECOND_OPPORTUNITY``: cron -> its offset after the slot). A run of either answers the same logical slot, and at most one
+# evaluation is admitted per slot (``Admission``). The second opportunity is not a retry: an admitted slot is consumed.
 SCHEDULE_EVENT = 'schedule'
-SCHEDULE_CRONS = ('17 */2 * * *',)
+SLOT_CRONS = ('17 */2 * * *',)
+SECOND_OPPORTUNITY = {'32 */2 * * *': 15 * 60}
+SCHEDULE_CRONS = SLOT_CRONS + tuple(SECOND_OPPORTUNITY)
 SCHEDULE_INTERVAL_MINUTES = DEFAULT_INTERVAL_MINUTES
+# The profile of the decisions recorded with the one expression, before the second opportunity (#377 to #179/7429412689).
+SINGLE_SCHEDULE_CRONS = ('17 */2 * * *',)
 LEGACY_SCHEDULE_CRONS = ('17 11 * * *', '17 23 * * *')
 LEGACY_SCHEDULE_INTERVAL_MINUTES = 720
+# The admission of a slot (#179/7429412689). The artifact named by the slot is the key: listed by its exact name before the
+# catalog is read; absent, the slot is free and this run uploads it before the evaluation; present, the slot is consumed and
+# the run leaves only the receipt of the duplicate. The evaluation lists the name again and requires exactly its own artifact.
+ADMISSION_PREFIX = 'cycle-schedule-admission-'
+DUPLICATE_PREFIX = 'cycle-schedule-duplicate-'
+ADMISSION_RECORD = 'cycle-schedule-admission'
+DUPLICATE_RECORD = 'cycle-schedule-duplicate'
+ADMISSION_DEADLINE_SECONDS = 120
+ADMISSION_MAX_READS = 20
+ADMISSION_DECISION_BYTES = 4_000_000   # a decision of a run of the slot read by the admission (7431504955, 7432045159)
+# The job of cycle-schedule.yml whose run is the evaluation, and its steps in each version of the workflow: before the second
+# opportunity (no admission) and with it (pinned by the contract of the workflow). The admission reads them to prove that a run
+# of the slot stopped before its admission (#179/7432870979): the steps listed must be exactly those of one version.
+EVALUATE_JOB, EVALUATE_STEP, ADMISSION_STEP = 'Evaluate the cycle schedule', 'Evaluate the schedule', 'Record the slot admission'
+EVALUATION_STEPS_BEFORE = ('Check dispatch origin', 'Check out the requested commit', 'Confirm checked-out commit', 'Set up Python',
+                           'Install the pinned core package', EVALUATE_STEP, 'Upload the decision record')
+EVALUATION_STEPS = EVALUATION_STEPS_BEFORE[:5] + ('Admit the run to its slot', ADMISSION_STEP, 'Record the duplicate of the slot') \
+    + EVALUATION_STEPS_BEFORE[5:]
+# The version a run executed is the workflow at its own commit (#179/7432978303): with this step it is the version with the admission.
+ADMISSION_MARKER = b'- name: Admit the run to its slot\n'
 # Safety deadline for existing governed decisions, including each stage of an admitted cycle.
 DECISION_MAX_AGE_MINUTES = 720
 # Bound the diagnostic search below the GitHub cap of 1,000 filtered runs. At 12 slots a day, 30 days gives 360
@@ -294,6 +328,7 @@ NO_REEVALUATION_YET = json.dumps({'policy': 'reevaluation', 'schema_version': 1,
 EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
+RECEIPT_PROVEN_REFUSALS = ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
 # ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
 # ELIGIBLE and at least one unit waits for a run in flight: a green run that names them), STRUCTURAL_ONLY (no unit is ELIGIBLE
@@ -835,6 +870,21 @@ def scheduled_arguments(context, arguments, params):
                       'and the active units')
 
 
+def admission_arguments(context, arguments):
+    """The admission a scheduled evaluation verifies before the catalog ({artifact_id, artifact_sha256, reads}), or None for
+    a manual dispatch, which has no slot. A scheduled run without it, or a manual one with it, is refused."""
+    given = (arguments.admission_artifact_id, arguments.admission_artifact_sha256, arguments.admission_reads)
+    if context['event'] != SCHEDULE_EVENT:
+        if given != (None, None, None):
+            raise Refused('a manual evaluation has no slot and no admission')
+        return None
+    identifier, digest, reads = given
+    if type(identifier) is not int or identifier < 1 or not isinstance(digest, str) \
+            or re.fullmatch(r'[0-9a-f]{64}', digest) is None or type(reads) is not int or not 1 <= reads <= ADMISSION_MAX_READS:
+        raise Refused('a scheduled evaluation verifies the admission of its slot: artifact id, sha256 and reads')
+    return {'artifact_id': identifier, 'artifact_sha256': digest, 'reads': reads}
+
+
 def _daily_slots(expression):
     """Seconds of the UTC day for a fixed hour or an every-other-hour step."""
     found = re.fullmatch(r'([0-5]?[0-9]) ([01]?[0-9]|2[0-3]|\*/2) \* \* \*', expression or '')
@@ -856,9 +906,10 @@ def previous_slot(expression, at):
 
 
 def slots_between(after, until, inclusive=False):
-    """How many slots of the declared crons fall after ``after`` and before ``until`` (at ``until`` too if inclusive)."""
+    """How many logical slots fall after ``after`` and before ``until`` (at ``until`` too if inclusive). The second
+    opportunity of a slot is not another slot."""
     count = 0
-    for expression in SCHEDULE_CRONS:
+    for expression in SLOT_CRONS:
         offsets = _daily_slots(expression)
         for day in range(int(after // DAY_SECONDS), int(until // DAY_SECONDS) + 1):   # ``range`` takes ints; a float clock is exact below
             for offset in offsets:
@@ -868,11 +919,31 @@ def slots_between(after, until, inclusive=False):
     return count
 
 
+def logical_slot(expression, at):
+    """The logical slot (epoch) of a run of ``expression`` seen at ``at``: the latest instant of that cron not after ``at``,
+    less the offset of a second opportunity (``32 */2`` answers the ``HH:17`` slot of the same even hour)."""
+    return previous_slot(expression, at) - SECOND_OPPORTUNITY.get(expression, 0)
+
+
 def slot_of(context, now):
-    """The slot (epoch) a scheduled run answers: the latest instant of the cron that fired it, not after ``now``."""
+    """The logical slot (epoch) a scheduled run answers: the latest instant of the cron that fired it, not after ``now``,
+    brought back to its slot when it is the second opportunity."""
     if context.get('event') != SCHEDULE_EVENT:
         return None
-    return previous_slot(context['cron'], now)
+    return logical_slot(context['cron'], now)
+
+
+def slot_key(slot):
+    """The slot as it is written in the names of the admission and the duplicate: ``AAAAMMDDTHHMMZ``."""
+    return time.strftime('%Y%m%dT%H%MZ', time.gmtime(slot))
+
+
+def admission_name(slot):
+    return ADMISSION_PREFIX + slot_key(slot)
+
+
+def duplicate_name(slot, run, attempt):
+    return f'{DUPLICATE_PREFIX}{slot_key(slot)}-r{run}-a{attempt}'
 
 
 def trigger_of(context, now, *, crons=SCHEDULE_CRONS):
@@ -893,7 +964,8 @@ def trigger_interval_minutes(trigger, at, *, event=None):
     """Verify a recorded trigger with the cadence that produced it."""
     if not isinstance(trigger, dict):
         raise ValueError('malformed decision trigger')
-    profiles = ((SCHEDULE_CRONS, SCHEDULE_INTERVAL_MINUTES), (LEGACY_SCHEDULE_CRONS, LEGACY_SCHEDULE_INTERVAL_MINUTES))
+    profiles = ((SCHEDULE_CRONS, SCHEDULE_INTERVAL_MINUTES), (SINGLE_SCHEDULE_CRONS, SCHEDULE_INTERVAL_MINUTES),
+                (LEGACY_SCHEDULE_CRONS, LEGACY_SCHEDULE_INTERVAL_MINUTES))
     for crons, minutes in profiles:
         if trigger.get('declared_crons') == list(crons):
             break
@@ -1109,9 +1181,22 @@ def _selection_context(record, sha, run_id, attempt, now):
     _require_selection(evaluation['window'] == {'id': window, 'seconds': seconds} and window_of(now, seconds)[0] == window
                        and params['window_seconds'] == seconds, 'evaluation is outside its declared window')
     event = trigger['event']
+    admission = record.get('admission')
     if event == SCHEDULE_EVENT:
         _require_selection(params['expected_interval_seconds'] == record['schedule']['expected_interval_seconds'] == interval,
                            'decision interval differs from its declared cadence')
+        if trigger['declared_crons'] == list(SCHEDULE_CRONS):
+            # #179/7429412689: a scheduled decision of the two opportunities acts only as the one admitted evaluation of its slot.
+            slot = adapter._epoch(trigger['scheduled_slot'])
+            _require_selection(isinstance(admission, dict) and admission.get('state') == 'ADMITTED' and admission.get('code') is None
+                               and slot is not None and admission.get('slot') == trigger['scheduled_slot']
+                               and admission.get('name') == admission_name(slot) and admission.get('cron') == trigger['cron'],
+                               'the scheduled decision is not the admitted evaluation of its slot')
+        else:
+            # A decision recorded before the second opportunity had no admission: it still proves what it selected then.
+            _require_selection(admission is None, 'a decision of an earlier cadence carries an admission')
+    else:
+        _require_selection(admission is None, 'a manual decision has no admission')
     gates = record['gates']
     _require_selection(all(gates[g]['state'] == 'OK' and gates[g]['code'] is None for g in ('develop', 'ci')) and gates['develop']['head'] == sha
                        and type(gates['ci']['run']) is int and gates['ci']['run'] > 0 and record['schedule']['state'] == 'OK'
@@ -1246,7 +1331,312 @@ class ContentsAt:
         return self._folders[folder]
 
 
+# ---- the admission of a slot (#179/7429412689) ---------------------------------------------------
+
+class Admission:
+    """The admission of one scheduled run to its logical slot, decided before anything of the catalog is read.
+
+    It reads the run itself (its identity and ``created_at``), the artifacts of the repository with the exact name of the slot
+    (``admission_name``) and the run that holds an admission found. The answer is one of three:
+
+    * ``ADMITTED``: the slot has no admission. This run uploads it (the workflow, before the evaluation) and evaluates.
+    * ``DUPLICATE``: the slot was admitted by another run, completed, or by an earlier attempt of this run. Only the receipt of
+      the duplicate is written: no evaluation, no dispatch and no step of the self-healing chain.
+    * ``HOLD``: ``SCHEDULE_ADMISSION_NOT_READ`` (a read that is not proven: a listing not read to its end, a run not read) or
+      ``SCHEDULE_ADMISSION_AMBIGUOUS`` (more than one admission of the slot, an admission whose run is not a scheduled run of this
+      workflow on develop or is still active, a run created in another slot than its clock says). Nothing of the slot is written,
+      so the other opportunity of the same slot may still be admitted.
+
+    The listing by name is not the only source (#179/7432045159): with no admission listed by name, every scheduled run created
+    since the slot is read by its own artifacts (``_slot_history``). An admission of the slot listed by its run, or a decision of
+    the cadence before the second opportunity (the transition, #179/7431504955), consumes the slot; a history that diverges, a run
+    of the slot still active, or an evaluation whose decision is not listed is a HOLD.
+
+    The limit (the proposal 7424022790): the creation of a run is the delivery of the event. A delivery more than two hours late
+    reads as the next occurrence of the same expression: the slot it was for is lost and the next one still has one evaluation.
+    """
+
+    def __init__(self, context, sha, reader, now, fetcher=None):
+        self.context, self.sha, self.reader, self.now, self.fetcher = context, sha, reader, int(now), fetcher
+        self.run, self.attempt = int(context['run_id']), int(context['attempt'])
+        self.slot = slot_of(context, self.now)
+        self.name = admission_name(self.slot)
+
+    def base(self):
+        return {'slot': _stamp(self.slot), 'slot_key': slot_key(self.slot), 'cron': self.context['cron'],
+                'opportunity': 2 if self.context['cron'] in SECOND_OPPORTUNITY else 1, 'name': self.name,
+                'run_id': self.run, 'attempt': self.attempt, 'sha': self.sha, 'decided_at': _stamp(self.now)}
+
+    def decide(self):
+        try:
+            return {**self.base(), **self._decide()}
+        except Stop as stop:
+            return {**self.base(), 'state': 'HOLD', 'code': stop.code, **stop.data}
+
+    def _run(self, identifier):
+        state, body = _read(self.reader, f'/repos/{REPOSITORY}/actions/runs/{identifier}')
+        if state != 'OK':
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the run {identifier} was not read: {body or state}')
+        facts, reason = adapter._run_facts(body, REPOSITORY)
+        if facts is None or facts['id'] != identifier:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the run {identifier} was not read: {reason or "another run answered"}')
+        if facts['path'] != WORKFLOW_PATH or facts['event'] != SCHEDULE_EVENT or facts['head_branch'] != adapter.ADMITTED_REF:
+            raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', reason=f'the run {identifier} is not a scheduled run of {WORKFLOW_FILE} on develop')
+        return facts
+
+    def _decide(self):
+        own = self._run(self.run)
+        created = adapter._epoch(own['created_at'])
+        if own['head_sha'] != self.sha or own['run_attempt'] != self.attempt or created is None or created > self.now:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason='this run does not read as the attempt that executes')
+        if logical_slot(self.context['cron'], created) != self.slot:
+            raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', run_created_at=own['created_at'],
+                       reason='the run was created in another slot than the one its clock answers')
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/artifacts', {'name': self.name}, 'artifacts')
+        if state != 'OK':
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the admissions of the slot: {rows}')
+        found = {'run_created_at': own['created_at']}
+        if not rows:
+            earlier = self._slot_history()
+            if earlier is not None:
+                return {'state': 'DUPLICATE', 'code': None, **found, 'admission': earlier}
+            return {'state': 'ADMITTED', 'code': None, **found}
+        if len(rows) > 1 or rows[0].get('name') != self.name:
+            raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', admissions=[row['id'] for row in rows],
+                       reason='the slot has more than one admission, or the listing answered another name')
+        row = rows[0]
+        origin = adapter._object(row.get('workflow_run'))
+        holder = origin.get('id')
+        if type(holder) is not int or holder <= 0 or origin.get('head_branch') != adapter.ADMITTED_REF \
+                or not isinstance(row.get('digest'), str):
+            raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', admissions=[row['id']], reason='the admission of the slot does not name its run')
+        held = {'artifact_id': row['id'], 'artifact_digest': row['digest'], 'created_at': row.get('created_at'), 'run_id': holder}
+        if holder == self.run:
+            # Only the admission step of this run uploads this name, and this attempt has not: an earlier attempt admitted the slot.
+            if origin.get('head_sha') != self.sha:
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', admissions=[row['id']], reason='the admission of this run names another commit')
+            held['holder'] = 'an earlier attempt of this run'
+        else:
+            facts = self._run(holder)
+            if facts['status'] != 'completed':
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', admissions=[row['id']],
+                           reason=f'the run {holder} that holds the admission is still {facts["status"]}')
+            held.update(holder='another run', conclusion=facts['conclusion'], run_created_at=facts['created_at'])
+        return {'state': 'DUPLICATE', 'code': None, **found, 'admission': held}
+
+    def _slot_history(self):
+        """The reconciliation of the slot with the history of its runs, when the listing by name shows no admission (#179/7432045159:
+        that listing can answer 0/0 while the run that holds the admission lists it). Every scheduled run created since the slot is
+        read by its own artifacts, each one bound to its run:
+
+        * the admission of this slot is listed by the run: the slot is consumed (``DUPLICATE``);
+        * a decision of the cadence before the second opportunity names this slot (#179/7431504955): consumed;
+        * a decision of the two opportunities names this slot: it frees the slot only as the HOLD of the step admit (no admitted
+          artifact named), with jobs that confirm it; any other decision of the slot diverges (``SCHEDULE_ADMISSION_AMBIGUOUS``);
+        * no decision and no admission: the run is free of the slot only when, in every attempt, the evaluation job is listed and
+          neither its admission nor its evaluation step ran; anything else is a HOLD;
+        * a duplicate of this slot with no admission read anywhere is a HOLD: the slot was consumed by a run that is not read.
+
+        Returns the evidence of the consumption, or None when every run of the slot is proved not to have consumed it."""
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/workflows/{WORKFLOW_FILE}/runs',
+                                       {'branch': adapter.ADMITTED_REF, 'event': SCHEDULE_EVENT, 'created': '>=' + _stamp(self.slot)},
+                                       'workflow_runs')
+        if state != 'OK':
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the scheduled runs of the slot: {rows}')
+        duplicate = re.compile(rf'{re.escape(DUPLICATE_PREFIX)}{slot_key(self.slot)}-r[1-9][0-9]*-a[1-9][0-9]*')
+        duplicates = []
+        for row in rows:
+            if row['id'] == self.run:
+                continue
+            if row.get('path') != WORKFLOW_PATH or row.get('event') != SCHEDULE_EVENT or row.get('head_branch') != adapter.ADMITTED_REF:
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', reason=f'the run {row["id"]} of the slot is not a scheduled run of {WORKFLOW_FILE} on develop')
+            if row.get('status') != 'completed':
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', reason=f'the scheduled run {row["id"]} of the slot is still {row.get("status")}')
+            state, artifacts = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/runs/{row["id"]}/artifacts', {}, 'artifacts')
+            if state != 'OK':
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the artifacts of the run {row["id"]}: {artifacts}')
+            if any(adapter._object(item.get('workflow_run')).get('id') != row['id'] for item in artifacts):
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', reason=f'an artifact listed by the run {row["id"]} names another run')
+            held = [item for item in artifacts if item.get('name') == self.name]
+            if held:
+                item = held[0]
+                if len(held) != 1 or item.get('expired') is not False or not isinstance(item.get('digest'), str):
+                    raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the admission listed by the run {row["id"]} is not readable')
+                return {'artifact_id': item['id'], 'artifact_digest': item['digest'], 'created_at': item.get('created_at'),
+                        'run_id': row['id'], 'holder': 'the admission of the slot, listed by its run', 'conclusion': row.get('conclusion')}
+            names = [str(item.get('name')) for item in artifacts]
+            if any(duplicate.fullmatch(name) for name in names):
+                duplicates.append(row['id'])
+                continue
+            named = re.compile(rf'{re.escape(RECORD)}-r{row["id"]}-a[1-9][0-9]*')
+            decisions = [item for item in artifacts if named.fullmatch(str(item.get('name')))]
+            if not decisions:
+                if not any(name.startswith(ADMISSION_PREFIX) for name in names):   # admitted to another slot: not of this one
+                    self._stopped_before_evaluating(row)
+                continue
+            for item in decisions:
+                if item.get('expired') is not False or not isinstance(item.get('digest'), str):
+                    raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the decision {item.get("name")} is not readable')
+                record = self._decision(item)
+                trigger, evaluation = record.get('trigger'), record.get('evaluation')
+                if record.get('record') != RECORD or not isinstance(trigger, dict) or not isinstance(evaluation, dict) \
+                        or evaluation.get('run_id') != str(row['id']):
+                    raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the decision {item["name"]} is not one of its run')
+                if trigger.get('scheduled_slot') != _stamp(self.slot):
+                    continue
+                if trigger.get('declared_crons') == list(SINGLE_SCHEDULE_CRONS):
+                    return {'artifact_id': item['id'], 'artifact_digest': item['digest'], 'created_at': item.get('created_at'),
+                            'run_id': row['id'], 'holder': 'an evaluation of the cadence before the second opportunity',
+                            'conclusion': row.get('conclusion')}
+                admission = record.get('admission')
+                if trigger.get('declared_crons') == list(SCHEDULE_CRONS) and isinstance(admission, dict) \
+                        and admission.get('state') == 'HOLD' and admission.get('name') == self.name \
+                        and admission.get('run_id') == row['id'] and 'artifact_id' not in admission:
+                    # The HOLD of the step admit, before any admission (#179/7432045159, 7432593503): the record names no admitted
+                    # artifact, and the jobs of every attempt confirm that neither the admission nor the evaluation ran.
+                    self._stopped_before_evaluating(row)
+                    continue
+                # A decision of the slot that names an admitted artifact (the HOLD of the second read of the evaluation, an evaluation)
+                # while its run lists no admission of the slot: the history diverges.
+                raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', run=row['id'],
+                           reason=f'the decision {item["name"]} names the slot and no admission of it is listed by its run')
+        if duplicates:
+            raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', runs=duplicates,
+                       reason='a duplicate of the slot was recorded and no admission of it is read')
+        return None
+
+    def _stopped_before_evaluating(self, row):
+        """A run of the slot frees it only with coherent evidence that it stopped before any admission (#179/7432593503,
+        7432870979, 7432978303). The version of the workflow the run executed is the file at its own commit: with the admission
+        step, the version with the admission; without it, the version before. In every attempt the evaluation job is listed once,
+        completed, and its steps (without the runner's own) are exactly those of that version, in order and numbered from 2 with
+        no gap; its evaluation step was skipped and, in the version with the admission, so was the step that records it. A job or a
+        step that is not listed is never read as skipped."""
+        attempts, head = row.get('run_attempt'), row.get('head_sha')
+        if type(attempts) is not int or not 1 <= attempts <= 10 or not isinstance(head, str) or SHA.fullmatch(head) is None:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the attempts or the commit of the run {row["id"]} are not readable')
+        try:
+            workflow = ContentsAt(self.reader, REPOSITORY, head).read(WORKFLOW_PATH)
+        except Stop as stop:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                       reason=f'the workflow of the run at its commit was not read: {stop.data.get("reason")}') from stop
+        if workflow is None:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'], reason='the workflow of the run is absent at its commit')
+        expected = EVALUATION_STEPS if ADMISSION_MARKER in workflow else EVALUATION_STEPS_BEFORE
+        known = set(EVALUATION_STEPS) | set(EVALUATION_STEPS_BEFORE)
+        for attempt in range(1, attempts + 1):
+            state, jobs = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/runs/{row["id"]}/attempts/{attempt}/jobs', {},
+                                           'jobs')
+            if state != 'OK':
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the jobs of the run {row["id"]} attempt {attempt}: {jobs}')
+            evaluation = [job for job in jobs if job.get('name') == EVALUATE_JOB]
+            if len(evaluation) != 1:
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                           reason=f'the evaluation job of the attempt {attempt} is not listed exactly once')
+            job, = evaluation
+            steps = job.get('steps')
+            if job.get('status') != 'completed' or not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the evaluation job of the run {row["id"]} is not readable')
+            own = [step for step in steps if step.get('name') in known]
+            numbers = [step.get('number') for step in own]
+            if tuple(step.get('name') for step in own) != expected or not all(type(number) is int for number in numbers) \
+                    or numbers != list(range(2, 2 + len(expected))):
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                           reason=f'the steps of the evaluation job of the attempt {attempt} are not all those of the workflow of its commit')
+            listed = {step['name']: step for step in own}
+            if listed[EVALUATE_STEP].get('conclusion') != 'skipped' \
+                    or (expected == EVALUATION_STEPS and listed[ADMISSION_STEP].get('conclusion') != 'skipped'):
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                           reason='a run of the slot may have recorded its admission or evaluated, and neither is listed')
+
+    def _decision(self, item):
+        try:
+            self.reader.charge(2)       # the download is two calls (the address, then the storage)
+            return runner._artifact_json(self.fetcher, item, 'cycle-schedule-decision.json', limit=ADMISSION_DECISION_BYTES)
+        except Exception as error:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the decision {item["name"]} was not read: {type(error).__name__}') from error
+
+
+def scheduled_parameters(sha):
+    """The parameters of a scheduled evaluation: the declared defaults, through the same bounds."""
+    return parameters(argparse.Namespace(
+        mode=MODE, sha=sha, expected_interval_minutes=SCHEDULE_INTERVAL_MINUTES, window_hours=DEFAULT_WINDOW_HOURS,
+        max_units=DEFAULT_MAX_UNITS, max_cycle_runs_per_day=DEFAULT_MAX_CYCLE_RUNS, max_requests=DEFAULT_MAX_REQUESTS,
+        deadline_seconds=DEFAULT_DEADLINE_SECONDS, max_baseline_age_days=DEFAULT_MAX_BASELINE_AGE_DAYS,
+        max_in_flight_minutes=DEFAULT_MAX_IN_FLIGHT_MINUTES, max_active_units=retry.DEFAULT_LIMITS.max_active_units))
+
+
+def admission_hold_record(context, sha, now, params, decision, reads):
+    """The decision record of a scheduled run whose admission is HOLD: no catalog was read, the run is red (exit 3), and the
+    readers of the decisions (the daily summary) see an ordinary HOLD of the evaluation."""
+    record = new_record(context, sha, now, params)
+    record['admission'] = dict(decision)
+    record['gates']['stop'] = {'state': 'HOLD', 'code': decision['code'], 'reason': decision.get('reason')}
+    _hand_hold(record, params, decision['code'], reads)
+    return record
+
+
+def admit(arguments, environ, reader, clock, fetcher=None):
+    """The step ``admit`` of a scheduled run: exit 0 for ADMITTED and DUPLICATE (the receipt is in ``--out-dir``), 3 for a
+    HOLD (its decision record is in ``--record-dir``), 2 for a refused context."""
+    try:
+        context = read_context(environ, arguments.sha)
+        if context['event'] != SCHEDULE_EVENT:
+            raise Refused('only a scheduled run is admitted to a slot')
+        out, records = Path(arguments.out_dir), Path(arguments.record_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        records.mkdir(parents=True, exist_ok=True)
+    except Refused as error:
+        print(f'::error::the admission is refused: {error}', file=sys.stderr)
+        return 2
+    deadline = Deadline(clock, ADMISSION_DEADLINE_SECONDS)
+    now = int(deadline.started)
+    counted = CountingReader(reader if reader is not None else runner.RateReader(), ADMISSION_MAX_READS, deadline)
+    admission = Admission(context, arguments.sha, counted, now,
+                          DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline))
+    try:
+        decision = admission.decide()
+    except Exception as error:   # an unexpected error is a HOLD of the admission, never an admission
+        traceback.print_exc()
+        decision = {**admission.base(), 'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ',
+                    'reason': f'unexpected error: {type(error).__name__}'}
+    reads = counted.made
+    state = decision['state']
+    if state in ('ADMITTED', 'DUPLICATE'):
+        document = {'record': ADMISSION_RECORD if state == 'ADMITTED' else DUPLICATE_RECORD, 'schema_version': SCHEMA,
+                    'repository': REPOSITORY, **decision, 'reads': reads}
+        path = out / ('admission.json' if state == 'ADMITTED' else 'duplicate.json')
+        path.write_text(adapter.canonical(document) + '\n', encoding='utf-8')
+    else:
+        record = admission_hold_record(context, arguments.sha, now, scheduled_parameters(arguments.sha), decision, reads)
+        write_record(record, records)
+        _summary(record, environ)
+    if environ.get('GITHUB_OUTPUT'):
+        with open(environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f"state={state}\nslot_key={decision['slot_key']}\nreads={reads}\n")
+    detail = f"slot {decision['slot']} ({decision['cron']}), run r{decision['run_id']}-a{decision['attempt']}"
+    if state == 'ADMITTED':
+        print(f'cycle schedule admission: ADMITTED {detail}', flush=True)
+        return 0
+    if state == 'DUPLICATE':
+        print(f"::notice::slot already admitted by run {decision['admission']['run_id']}: this run is a duplicate, "
+              f'no evaluation ({detail})', flush=True)
+        return 0
+    print(f"::error::admission HOLD {decision['code']}: {decision.get('reason')} ({detail})", file=sys.stderr)
+    return 3
+
+
 # ---- the evaluation --------------------------------------------------------------------------------
+
+def _hand_hold(record, params, code, made):
+    """A HOLD of the whole evaluation, written by hand: nothing of an evaluation that did not run is used."""
+    record['budget']['requests'] = {'made': made, 'limit': params['max_requests']}
+    hold = {'unit': None, 'code': code}
+    record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
+                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
+                         'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
+                         'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
+
 
 def new_record(context, sha, now, params):
     """The record of an evaluation before anything is decided: the same shape whatever happens to the evaluation."""
@@ -1255,7 +1645,7 @@ def new_record(context, sha, now, params):
         'record': RECORD, 'schema_version': SCHEMA, 'repository': REPOSITORY, 'mode': MODE,
         'evaluation': {'run_id': context['run_id'], 'attempt': context['attempt'], 'sha': sha,
                        'evaluated_at': _stamp(now), 'window': {'id': window, 'seconds': params['window_seconds']}},
-        'trigger': trigger_of(context, now), 'parameters': dict(params), 'structural_table': None, 'origins': None, 'baselines': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
+        'trigger': trigger_of(context, now), 'admission': None, 'parameters': dict(params), 'structural_table': None, 'origins': None, 'baselines': None, 'gates': {}, 'schedule': None, 'budget': {}, 'units': [],
         'verdict': None, 'writes': {'performed': False, 'dispatches': 0}, 'not_verified': list(NOT_VERIFIED)}
 
 
@@ -1266,12 +1656,7 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     if deadline is not None and deadline.hit:
         record['gates']['deadline'] = {'state': 'HOLD', 'code': 'EVALUATION_DEADLINE', 'seconds': deadline.seconds,
                                        'elapsed_seconds': deadline.elapsed()}
-    record['budget']['requests'] = {'made': None, 'limit': params['max_requests']}
-    hold = {'unit': None, 'code': 'UNEXPECTED_ERROR'}   # written by hand: nothing of the evaluation that failed is used
-    record['verdict'] = {'decision': 'HOLD', 'counts': {name: 0 for name in DECISIONS}, 'holds': [dict(hold)], 'eligible': [],
-                         'eligible_not_actionable': [], 'pin_updates': [], 'pin_updates_not_actionable': [], 'baselines_expired': [], 'deferred': [], 'structural': [], 'indeterminate': [dict(hold)], 'structural_codes': list(STRUCTURAL_CODES),
-                         'structural_cleared': [], 'structural_not_evaluated': [], 'baselines_aging': [],
-                         'does_not_prove': list(VERDICT_DOES_NOT_PROVE)}
+    _hand_hold(record, params, 'UNEXPECTED_ERROR', None)
     return record
 
 
@@ -1279,8 +1664,11 @@ class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
-                 origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None):
+                 origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None,
+                 admission=None):
         self.sha, self.context, self.params, self.requested = sha, context, params, units
+        # A scheduled run: the admission its step uploaded ({artifact_id, artifact_sha256, reads}), verified before the catalog.
+        self.admission = admission
         self.deadline = deadline         # the clock deadline (Deadline), or None
         self.input_error = input_error   # why the units asked for are not well formed, or None
         self.reader, self.fetcher, self.ask = reader, fetcher, ask
@@ -1456,7 +1844,7 @@ class Evaluation:
             out.append(dict(read, units=match[1].split(), resume=match[3], created=created))
         return sorted(out, key=lambda row: row['id'], reverse=True)
 
-    def record_of(self, row):
+    def record_of(self, row, *, fetcher=None):
         """The cycle record of a concluded run, classified: ('REFUSAL'|'COMPLETE'|'HOLD', facts); Stop when unread."""
         # The D17 incident and its consumed key come from a1. The separate closure proof
         # gets the unmodified listing and authenticates the intervening attempts.
@@ -1466,7 +1854,7 @@ class Evaluation:
             outcome = self._records[row['id']]
         else:
             try:
-                outcome = self._classify(row)
+                outcome = self._classify(row, fetcher=fetcher)
             except Stop as stop:
                 outcome = stop
             self._records[row['id']] = outcome
@@ -1474,7 +1862,7 @@ class Evaluation:
             raise outcome
         return outcome
 
-    def _governed_preflight_refusal(self, document, row, read):
+    def _governed_preflight_refusal(self, document, row, read, *, fetcher=None):
         hold = read['hold'] or {}
         title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
         cycle = read['cycle']
@@ -1503,13 +1891,14 @@ class Evaluation:
                     or document.get('destination_waits', []) != []
                     or 'measurement' not in finops or 'alert' not in finops or finops['alert'] is not None):
                 return False
-        if cause in ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE'):
-            return runner.confirm_late_schedule_receipt(self.reader, self.fetcher, token=title[4], sha=cycle['source_sha'],
-                                                        unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
+        if cause in RECEIPT_PROVEN_REFUSALS:
+            return runner.confirm_late_schedule_receipt(
+                self.reader, self.fetcher if fetcher is None else fetcher, token=title[4], sha=cycle['source_sha'],
+                unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
         return cause in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
                          'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
 
-    def _classify(self, row):
+    def _classify(self, row, *, fetcher=None):
         run, attempt = row['id'], row['run_attempt']
 
         def unread(code, reason):
@@ -1529,11 +1918,11 @@ class Evaluation:
                        reason=f'the artifact {name} is not listed and the run is {self._age_days(row["created"])} days old')
         if len(listed) != 1 or listed[0].get('expired'):
             raise unread('CYCLE_RECORD_NOT_READ', f'the run has not exactly one live artifact {name}')
-        if run == runner.D17_HOLD_RUN and isinstance(self.reader, CountingReader):
+        if fetcher is None and run == runner.D17_HOLD_RUN and isinstance(self.reader, CountingReader):
             self.reader.charge(2)
         try:
-            document = runner.read_record(self.fetcher.artifact_zip(self.repository, listed[0]['id']),
-                                          listed[0].get('digest'))
+            source = self.fetcher if fetcher is None else fetcher
+            document = runner.read_record(source.artifact_zip(self.repository, listed[0]['id']), listed[0].get('digest'))
         except runner.Hold as hold:
             raise unread('CYCLE_RECORD_NOT_READ', hold.code) from hold
         hold = document.get('hold')
@@ -1547,8 +1936,11 @@ class Evaluation:
         if cycle['run_id'] != str(run) or cycle['attempt'] != str(attempt) or sorted(cycle['units']) != sorted(row['units']):
             raise unread('CYCLE_RECORD_INVALID', 'the record is not of the run, attempt and units of its listing')
         read.update(run_id=run, window=cycle['window'])
-        if self._governed_preflight_refusal(document, row, read):
-            return ('REFUSAL', {'run_id': run, 'code': read['hold']['code']})
+        if self._governed_preflight_refusal(document, row, read, fetcher=fetcher):
+            refusal = {'run_id': run, 'code': hold['code']}
+            if hold.get('cause') in RECEIPT_PROVEN_REFUSALS:
+                refusal['confirmed_decision'] = hold['decision']
+            return ('REFUSAL', refusal)
         if read['outcome'] == 'COMPLETE':
             expected = [(stage, units) for stage, units in runner.planned(cycle['units'])]
             seen = [(entry['stage'], entry['units']) for entry in read['entries']]
@@ -2062,8 +2454,41 @@ class Evaluation:
             holds.append({'unit': None, 'code': stop.code})
 
     # -- the whole evaluation
+    def admitted(self):
+        """The admission of this scheduled run, read again before the catalog: the name of the slot of the trigger lists
+        exactly the artifact this attempt uploaded. Another admission of the slot (two runs at once), a slot that moved since the
+        admission (the clock crossed into the next slot) or a listing not read to its end is a HOLD, and nothing is evaluated."""
+        slot = slot_of(self.context, self.now)
+        name = admission_name(slot)
+        expected = self.admission
+        gate = {'slot': _stamp(slot), 'slot_key': slot_key(slot), 'cron': self.context['cron'], 'name': name,
+                'artifact_id': expected['artifact_id'], 'artifact_sha256': expected['artifact_sha256'],
+                'admission_reads': expected['reads']}
+        state, rows = adapter._listing(self.reader, f'/repos/{self.repository}/actions/artifacts', {'name': name}, 'artifacts')
+        if state != 'OK':
+            return {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'reason': f'the admissions of the slot: {rows}', **gate}
+        if len(rows) != 1:
+            return {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_AMBIGUOUS', 'admissions': [row['id'] for row in rows],
+                    'reason': f'{len(rows)} admissions of the slot, exactly the one of this attempt expected', **gate}
+        row, = rows
+        origin = adapter._object(row.get('workflow_run'))
+        if row['id'] != expected['artifact_id'] or row.get('name') != name \
+                or row.get('digest') != 'sha256:' + expected['artifact_sha256'] or row.get('expired') is not False \
+                or origin.get('id') != int(self.context['run_id']) or origin.get('head_sha') != self.sha \
+                or origin.get('head_branch') != adapter.ADMITTED_REF:
+            return {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_AMBIGUOUS', 'admissions': [row['id']],
+                    'reason': 'the admission of the slot is not the one this attempt uploaded', **gate}
+        return {'state': 'ADMITTED', 'code': None, **gate}
+
     def run(self):
         record = new_record(self.context, self.sha, self.now, self.params)
+        if self.admission is not None:
+            record['admission'] = self.admitted()
+            if record['admission']['state'] != 'ADMITTED':   # nothing of the catalog is read
+                code = record['admission']['code']
+                record['gates']['stop'] = {'state': 'HOLD', 'code': code, 'reason': record['admission']['reason']}
+                _hand_hold(record, self.params, code, getattr(self.reader, 'made', None))
+                return record
         holds = []                                   # the checks of the evaluation that hold every ELIGIBLE unit
         table = None                                 # the known structural pairs, or None when the table is not readable
         try:
@@ -2106,6 +2531,43 @@ class Evaluation:
 
     def _names(self):
         return list(self.requested if self.requested else [name for name, _ in self.catalog])
+
+    def _consumed_cycle(self, unit):
+        """Prove the existing child before withholding a slot from its natural key."""
+        key = unit['dedup_key']
+        matches = []
+        for row in self.cycle_rows():
+            if row['created'] < self.window_start:
+                continue
+            title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
+            if title[4] and title[4].endswith('.' + key):
+                matches.append((row, title[4]))
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', unit=unit['unit'], reason='ambiguous children for the cycle key')
+        row, token = matches[0]
+        run = row['id']
+        if (row['status'], row['run_attempt'], row['resume'], row['units']) != ('completed', 1, None, [unit['unit']]) \
+                or row['conclusion'] not in ('success', 'failure') or row['created'] > self.now:
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child is not a terminal first attempt')
+
+        def artifact_zip(repository, artifact):
+            if isinstance(self.reader, CountingReader):
+                self.reader.charge(2)
+            return self.fetcher.artifact_zip(repository, artifact)
+
+        fetcher = SimpleNamespace(artifact_zip=artifact_zip)
+        kind, facts = self.record_of(row, fetcher=fetcher)
+        if kind not in ('COMPLETE', 'REFUSAL') or (kind == 'REFUSAL' and facts['code'] != 'GOVERNED_ADMISSION_REFUSED'):
+            raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child has no admitted terminal disposition')
+        if facts.get('confirmed_decision') != token:
+            try:
+                runner.historical_schedule_intent(self.reader, fetcher, token, row['head_sha'], row['units'], run, 1,
+                                                  conclusion=row['conclusion'])
+            except (runner.Hold, runner.Refused, OSError, ValueError, HTTPException, KeyError, TypeError) as error:
+                raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child and parent receipt did not authenticate') from error
+        return {'run': run, 'attempt': 1, 'key': key, 'window': unit['window']}
 
     def _evaluate(self, record, holds):
         if self.input_error:
@@ -2175,7 +2637,17 @@ class Evaluation:
                             data={'limit': self.params['max_active_units'], 'would_be_eligible_for': list(unit['reasons']),
                                   'waiting_since': unit.get('waiting_since')})
             else:
-                selected += 1
+                try:
+                    consumption = self._consumed_cycle(unit)
+                except (Stop, BudgetExceeded) as error:
+                    if isinstance(error, BudgetExceeded) or getattr(self.reader, 'exceeded', False):
+                        raise Stop('BUDGET_REQUESTS') from error
+                    raise
+                if consumption is None:
+                    selected += 1
+                else:
+                    unit.update(decision='DEFERRED', code='KEY_CONSUMED_TODAY', reasons=[], dedup_key=None,
+                                data={'consumed': consumption, 'would_be_eligible_for': list(unit['reasons'])})
         if getattr(self.reader, 'exceeded', False):
             holds.append({'unit': None, 'code': 'BUDGET_REQUESTS'})
             for unit in units:
@@ -2190,7 +2662,7 @@ class Evaluation:
 
         * ``eligible``: the units a cycle is needed for. Under a HOLD verdict they are named but are not actionable
           (``eligible_not_actionable``): the mutable path of 3c-3 acts only when the verdict's decision is ELIGIBLE;
-        * ``deferred``: the units that wait for a run in flight (nothing is started for them now, the run is green);
+        * ``deferred``: the units with a known reason to wait, including a consumed cycle key;
         * ``structural``: the HOLDs whose code is in ``STRUCTURAL_CODES`` (known, closed, informative only);
         * ``indeterminate``: every other HOLD, of a unit or of the evaluation (an unread answer, an ambiguous history, a
           moved ``develop``, a CI that is not green, a budget that ran out, ...).
@@ -2356,11 +2828,22 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     evaluate.add_argument('--max-in-flight-minutes', type=int, default=DEFAULT_MAX_IN_FLIGHT_MINUTES,
                           help='a run in flight older than this is a red HOLD (CYCLE_STUCK); younger, the unit is DEFERRED')
     evaluate.add_argument('--max-active-units', type=int, default=retry.DEFAULT_LIMITS.max_active_units)
+    evaluate.add_argument('--admission-artifact-id', type=int, default=None,
+                          help='a scheduled run: the admission of its slot that the step admit wrote and the workflow uploaded')
+    evaluate.add_argument('--admission-artifact-sha256', default=None)
+    evaluate.add_argument('--admission-reads', type=int, default=None, help='the reads of the admission, counted in the limit')
+    admission = commands.add_parser('admit', help='admit a scheduled run to its logical slot, before the catalog is read')
+    admission.add_argument('--sha', required=True)
+    admission.add_argument('--out-dir', required=True, help='where the receipt of the admission or of the duplicate is written')
+    admission.add_argument('--record-dir', required=True, help='where the decision record of a HOLD is written')
     arguments = parser.parse_args(argv)
+    if arguments.command == 'admit':
+        return admit(arguments, environ, reader, clock, fetcher)
     try:
         params = parameters(arguments)
         context = read_context(environ, arguments.sha)
         scheduled_arguments(context, arguments, params)
+        admitted = admission_arguments(context, arguments)
         names, input_error = [], None
         try:
             names = _units(arguments.units)
@@ -2384,7 +2867,9 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
     now = int(deadline.started)
     try:   # whatever happens to the evaluation, a record is written: an error is not swallowed, it is the record
         counted = CountingReader(reader if reader is not None else runner.RateReader(), params['max_requests'], deadline)
+        counted.made = admitted['reads'] if admitted is not None else 0   # the reads of the admission are in the limit
         evaluation = Evaluation(
+            admission=admitted,
             sha=arguments.sha, context=context, params=params, units=names, reader=counted,
             external=ExternalReader(source if source is not None else necessity.HttpSource(), counted, deadline), clock=clock,
             verifiers=verifiers,
@@ -2415,9 +2900,13 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
         return 3
     waiting = [item for item in verdict['deferred'] if item['code'] == 'BUDGET_ACTIVE_UNITS']
     support = [item['unit'] for item in verdict['deferred'] if item['code'] == 'SUPPORT_DECISION_PENDING']
-    running = [item for item in verdict['deferred'] if item['code'] not in ('BUDGET_ACTIVE_UNITS', 'SUPPORT_DECISION_PENDING')]
+    consumed = [item['unit'] for item in verdict['deferred'] if item['code'] == 'KEY_CONSUMED_TODAY']
+    running = [item for item in verdict['deferred'] if item['code'] not in (
+        'BUDGET_ACTIVE_UNITS', 'SUPPORT_DECISION_PENDING', 'KEY_CONSUMED_TODAY')]
     if support:
         print('::notice::automatic action awaits the Owner support decision: ' + ', '.join(sorted(support)), flush=True)
+    if consumed:
+        print('::notice::deferred, the cycle key was already consumed today: ' + ', '.join(sorted(consumed)), flush=True)
     if running:
         print('::notice::deferred, a run is in flight: ' + ', '.join(
             sorted(f"{item['unit']} {item['code']}" for item in running)), flush=True)

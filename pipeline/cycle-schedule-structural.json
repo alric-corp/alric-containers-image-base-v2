@@ -59,8 +59,8 @@
     },
     {
       "unit": "python3-15",
-      "code": "NO_BASELINE",
-      "reason": "no cycle of the unit was ever listed; the first cycle is a manual dispatch until the Owner decides the policy of a unit without a baseline; the unit is new in the twelve-unit catalog (D11, D60 section 4) and has no cycle"
+      "code": "BASELINE_EXPIRED",
+      "reason": "the baseline evidence of the unit (pipeline/cycle-baselines.json) expires by age, counted from its independent read; the unit is then undecided until the entry is renewed (a new independent read, the offline producer, a reviewed PR); a warning says it ten days before"
     }
   ]
 }

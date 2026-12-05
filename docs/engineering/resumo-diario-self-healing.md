@@ -146,8 +146,9 @@ code span e trocado por um aviso fixo quando casa o padrão proibido, e o corpo 
 
 D49 definiu o dispatch e deixou o agendamento ao #179. O `resumo-diario.yml` continua sem `schedule`: o único workflow com
 `schedule` é o `cycle-schedule.yml`, e é ele que despacha o resumo, pelo job `self-healing` (#215; reserva 7415305859,
-aprovação 7421230200; seção 3.13 do guia). Cada slot da cadência de 2 h dá no máximo um passo. A detecção vem a partir do slot
-das 08:17Z (05:17 em São Paulo), e o resumo num slot seguinte, depois de a detecção do dia concluir, em geral o das 10:17Z.
+aprovação 7421230200; seção 3.13 do guia). Cada slot da cadência de 2 h dá no máximo um passo, mesmo com as duas oportunidades
+de gatilho (`:17` e `:32`, #179/7429412689): só o run admitido ao slot dá o passo. A detecção vem a partir do slot das 08:17Z
+(05:17 em São Paulo), e o resumo num slot seguinte, depois de a detecção do dia concluir, em geral o das 10:17Z.
 O resumo despachado assim recebe:
 
 - `sha`: o do run do agendador, que tem de ser a cabeça da `develop` no envio;

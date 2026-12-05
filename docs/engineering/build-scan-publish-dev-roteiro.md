@@ -50,8 +50,15 @@ Dois jobs. `build-scan` sempre roda (sem AWS); `publish` só com `publish=true` 
    `pipeline/frameworks/<membro>.yaml`, para o job antes de qualquer build.
 2. **Build melange** — `melange keygen` efêmero + build do pacote `image-base-ca-certificates`
    nas duas arquiteturas (`x86_64`, `aarch64`), imagem melange fixada por digest.
-3. **apko build** — para cada membro da unidade, OCI multi-arch (amd64+arm64) com SBOM; depois
-   `oci_artifact.py prepare` embrulha o índice.
+3. **apko lock e apko build** — para cada membro da unidade, `apko lock` uma vez (v1.4.6, as mesmas
+   arquiteturas, o repositório local de melange e a chave do build) para `<membro>.oci/apko.lock.json`;
+   o `apko build --lockfile` consome **esse mesmo arquivo** e gera o OCI multi-arch (amd64+arm64) com SBOM;
+   `oci_artifact.py prepare` embrulha o índice; e `apko_lock_binding.py bind` grava
+   `<membro>.oci/apko-lock-binding.json` (run, tentativa, SHA, membro, SHA-256 dos bytes do lock, digest do
+   índice e os dois digests de plataforma), depois de conferir que o SHA-256 do arquivo é o de antes do
+   build e que cada pacote do lock aparece no SBOM da plataforma. O lock e o binding entram no ZIP
+   `sbom-and-build-inputs-<tentativa>`, ao lado de `validated-index.json` (#30, #215). Um lock prova a que
+   o build foi fixado, não que a imagem esteja livre de vulnerabilidades; o consumo no detector é outro corte.
 4. **Trivy** — versão `v0.76.2` fixada; `scan_counts.py` roda uma varredura por arquitetura,
    grava `reports/<framework>/trivy-<arch>.json` e `evidence-<arch>.json` com os dígitos de
    índice/manifesto, o `exit_code` do Trivy e a contagem por severidade. Um achado **falha o
