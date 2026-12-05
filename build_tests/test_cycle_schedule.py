@@ -5859,8 +5859,9 @@ class SlotAdmissionTests(unittest.TestCase):
     def test_what_the_earlier_cadence_did_not_evaluate_in_the_slot_leaves_it_free(self):
         for case, change in (
                 ('a decision of the two opportunities (its admission was a HOLD)',
-                 lambda sim: self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission={
-                     'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'name': self.SLOT})),
+                 lambda sim: (self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission={
+                     'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'name': self.SLOT, 'run_id': 777}),
+                     self.jobs(sim, 'skipped'))),
                 ('a decision of the slot before', lambda sim: self.earlier(sim, slot='2026-11-24T08:17:00Z')),
                 ('a run of the slot with no decision that never ran its evaluation',
                  lambda sim: (self.earlier(sim), sim.artifacts.update({777: []}), self.jobs(sim, 'skipped'))),
@@ -5873,10 +5874,13 @@ class SlotAdmissionTests(unittest.TestCase):
 
     # -- the reconciliation with the history of the slot (#179/7432045159)
 
-    def jobs(self, sim, conclusion, run=777, attempt=1, step='Evaluate the schedule'):
-        """The jobs of one attempt of a run of the slot: the evaluation job, whose evaluation step ended with ``conclusion``."""
-        steps = [{'name': 'Admit the run to its slot', 'status': 'completed', 'conclusion': 'success'},
-                 {'name': step, 'status': 'completed', 'conclusion': conclusion}]
+    def jobs(self, sim, conclusion, run=777, attempt=1, step='Evaluate the schedule', recorded='skipped'):
+        """The jobs of one attempt of a run of the slot: the evaluation job, whose evaluation step ended with ``conclusion`` and whose
+        step that records the admission ended with ``recorded`` (None: the workflow of the run has no such step)."""
+        steps = [{'name': 'Admit the run to its slot', 'status': 'completed', 'conclusion': 'success'}]
+        if recorded is not None:
+            steps.append({'name': 'Record the slot admission', 'status': 'completed', 'conclusion': recorded})
+        steps.append({'name': step, 'status': 'completed', 'conclusion': conclusion})
         job = {'id': 990000 + attempt, 'name': 'Evaluate the cycle schedule', 'status': 'completed', 'conclusion': 'failure',
                'steps': steps}
         sim.answers.append((f'/actions/runs/{run}/attempts/{attempt}/jobs', (200, {'total_count': 1, 'jobs': [job]})))
@@ -5902,13 +5906,14 @@ class SlotAdmissionTests(unittest.TestCase):
                 self.assertNotIn('/artifacts/8801/zip', json.dumps(sim.calls))   # the admission decides: the decision is not downloaded
 
     def test_a_decision_after_the_admission_and_a_hold_before_it_give_two_results(self):
-        held = {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'slot': '2026-11-24T10:17:00Z', 'name': self.SLOT}
+        held = {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'slot': '2026-11-24T10:17:00Z', 'name': self.SLOT, 'run_id': 777}
         admitted = dict(held, state='ADMITTED', code=None)
         sim = Sim()
         self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admitted, extra=[self.held()])
         self.assertEqual(self.second(sim)[1]['state'], 'DUPLICATE')       # evaluated after its admission: consumed
         sim = Sim()
         self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=held)
+        self.jobs(sim, 'skipped')
         self.assertEqual(self.second(sim)[1]['state'], 'ADMITTED')        # stopped before its admission: nothing was written
         sim = Sim()
         self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admitted)
@@ -5924,8 +5929,11 @@ class SlotAdmissionTests(unittest.TestCase):
                 sim.schedule[0].update(run_attempt=2), self.jobs(sim, 'skipped'), self.jobs(sim, 'success', attempt=2))),
             'the jobs were not read': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: sim.answers.append(
                 ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 2, 'jobs': []})))),
-            'the run never started its evaluation job': ('ADMITTED', lambda sim: sim.answers.append(
+            'the evaluation job is not listed (7432593503)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: sim.answers.append(
                 ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))),
+            'the evaluation step is not listed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', step='Other')),
+            'the admission may have been recorded': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(sim, 'skipped', recorded='failure')),
+            'the workflow of before had no step for the admission': ('ADMITTED', lambda sim: self.jobs(sim, 'skipped', recorded=None)),
             'the run was admitted to another slot': ('ADMITTED', lambda sim: sim.artifacts.update(
                 {777: [self.held(name='cycle-schedule-admission-20261124T0817Z')]})),
             'the run recorded a duplicate of this slot and no admission is read': ('SCHEDULE_ADMISSION_AMBIGUOUS', lambda sim: sim.artifacts.update(
@@ -5944,6 +5952,63 @@ class SlotAdmissionTests(unittest.TestCase):
                     self.assertEqual((code, receipt['state']), (0, 'ADMITTED'), err)
                 else:
                     self.assertEqual((code, receipt, record['admission']['code']), (3, None, expected), err)
+
+    def test_a_hold_after_the_admission_never_frees_the_slot(self):
+        """#179/7432593503, path 1: the :17 was admitted and uploaded its admission; its evaluation read the listing by name as 0/0
+        and wrote HOLD, naming that artifact. Its run then lists only that decision: the :32 holds, never a second evaluation."""
+        sim = Sim()
+        sim.admissions = []
+        code, record, err = self.evaluate(sim, self.at(10, 20), self.CRON)
+        self.assertEqual((code, record['admission']['state'], record['admission']['artifact_id']), (3, 'HOLD', 7001), err)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, 'w') as archive:
+            archive.writestr('cycle-schedule-decision.json', adapter_canonical(dict(record, evaluation=dict(record['evaluation'], run_id='777'))))
+        data = out.getvalue()
+        sim = Sim()
+        sim.schedule = [schedule_run(777, self.at(10, 18), status='completed', conclusion='failure')]
+        sim.zips[8801] = data
+        sim.artifacts[777] = [{'id': 8801, 'name': 'cycle-schedule-decision-r777-a1', 'expired': False,
+                               'digest': 'sha256:' + hashlib.sha256(data).hexdigest(), 'created_at': '2026-11-24T10:21:00Z',
+                               'workflow_run': {'id': 777, 'head_sha': HEAD, 'head_branch': 'develop'}}]
+        self.jobs(sim, 'failure', recorded='success')
+        code, receipt, record, _, err = self.second(sim)
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_AMBIGUOUS'), err)
+
+    def test_a_hold_before_the_admission_frees_the_slot_only_with_coherent_jobs(self):
+        held = {'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ', 'name': self.SLOT, 'run_id': 777}
+        cases = {
+            'the jobs confirm it': ('ADMITTED', held, lambda sim: self.jobs(sim, 'skipped')),
+            'the admission step ran': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: self.jobs(sim, 'skipped', recorded='success')),
+            'the evaluation step ran': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: self.jobs(sim, 'success')),
+            'the jobs are not listed': ('SCHEDULE_ADMISSION_NOT_READ', held, lambda sim: sim.answers.append(
+                ('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))),
+            'the record names an admitted artifact': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, artifact_id=7001),
+                                                      lambda sim: self.jobs(sim, 'skipped')),
+            'the record is of another run': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, run_id=778), lambda sim: self.jobs(sim, 'skipped')),
+            'the record is of another slot': ('SCHEDULE_ADMISSION_AMBIGUOUS', dict(held, name='cycle-schedule-admission-20261124T0817Z'),
+                                              lambda sim: self.jobs(sim, 'skipped')),
+        }
+        for case, (expected, admission, change) in cases.items():
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim, crons=schedule.SCHEDULE_CRONS, admission=admission)
+                change(sim)
+                code, receipt, record, _, err = self.second(sim)
+                if expected == 'ADMITTED':
+                    self.assertEqual((code, receipt['state']), (0, 'ADMITTED'), err)
+                else:
+                    self.assertEqual((code, receipt, record['admission']['code']), (3, None, expected), err)
+
+    def test_a_finished_run_whose_history_is_not_listed_holds(self):
+        """#179/7432593503, path 2: the run of the :17 ended in success and, for the :32, the listing by name, its artifacts and its
+        jobs all answer nothing. That is no proof that the evaluation was skipped."""
+        sim = Sim()
+        self.earlier(sim)
+        sim.artifacts[777] = []
+        sim.answers.append(('/actions/runs/777/attempts/1/jobs', (200, {'total_count': 0, 'jobs': []})))
+        code, receipt, record, _, err = self.second(sim)
+        self.assertEqual((code, receipt, record['admission']['code']), (3, None, 'SCHEDULE_ADMISSION_NOT_READ'), err)
+        self.assertEqual(record['admission']['reason'], 'the evaluation job of the attempt 1 is not listed exactly once')
 
     def test_two_deliveries_of_one_slot_evaluate_once_while_the_listing_by_name_lags(self):
         sim = Sim()

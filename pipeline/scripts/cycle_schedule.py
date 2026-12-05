@@ -275,7 +275,7 @@ ADMISSION_DEADLINE_SECONDS = 120
 ADMISSION_MAX_READS = 20
 ADMISSION_DECISION_BYTES = 4_000_000   # a decision of a run of the slot read by the admission (7431504955, 7432045159)
 # The job and the step of cycle-schedule.yml whose run is the evaluation (pinned by the contract of the workflow).
-EVALUATE_JOB, EVALUATE_STEP = 'Evaluate the cycle schedule', 'Evaluate the schedule'
+EVALUATE_JOB, EVALUATE_STEP, ADMISSION_STEP = 'Evaluate the cycle schedule', 'Evaluate the schedule', 'Record the slot admission'
 # Safety deadline for existing governed decisions, including each stage of an admitted cycle.
 DECISION_MAX_AGE_MINUTES = 720
 # Bound the diagnostic search below the GitHub cap of 1,000 filtered runs. At 12 slots a day, 30 days gives 360
@@ -1423,10 +1423,10 @@ class Admission:
 
         * the admission of this slot is listed by the run: the slot is consumed (``DUPLICATE``);
         * a decision of the cadence before the second opportunity names this slot (#179/7431504955): consumed;
-        * a decision of the two opportunities names this slot: its admission was a HOLD (the run stopped before the evaluation and,
-          by the admitted contract, wrote nothing of the slot) or the history diverges (``SCHEDULE_ADMISSION_AMBIGUOUS``);
-        * no decision and no admission: the run is free of the slot only when its evaluation step did not run in any attempt; an
-          evaluation that ran and whose decision is not listed is a HOLD;
+        * a decision of the two opportunities names this slot: it frees the slot only as the HOLD of the step admit (no admitted
+          artifact named), with jobs that confirm it; any other decision of the slot diverges (``SCHEDULE_ADMISSION_AMBIGUOUS``);
+        * no decision and no admission: the run is free of the slot only when, in every attempt, the evaluation job is listed and
+          neither its admission nor its evaluation step ran; anything else is a HOLD;
         * a duplicate of this slot with no admission read anywhere is a HOLD: the slot was consumed by a run that is not read.
 
         Returns the evidence of the consumption, or None when every run of the slot is proved not to have consumed it."""
@@ -1482,8 +1482,14 @@ class Admission:
                             'conclusion': row.get('conclusion')}
                 admission = record.get('admission')
                 if trigger.get('declared_crons') == list(SCHEDULE_CRONS) and isinstance(admission, dict) \
-                        and admission.get('state') == 'HOLD' and admission.get('name') == self.name:
-                    continue        # stopped before the evaluation, and nothing of the slot was written
+                        and admission.get('state') == 'HOLD' and admission.get('name') == self.name \
+                        and admission.get('run_id') == row['id'] and 'artifact_id' not in admission:
+                    # The HOLD of the step admit, before any admission (#179/7432045159, 7432593503): the record names no admitted
+                    # artifact, and the jobs of every attempt confirm that neither the admission nor the evaluation ran.
+                    self._stopped_before_evaluating(row)
+                    continue
+                # A decision of the slot that names an admitted artifact (the HOLD of the second read of the evaluation, an evaluation)
+                # while its run lists no admission of the slot: the history diverges.
                 raise Stop('SCHEDULE_ADMISSION_AMBIGUOUS', run=row['id'],
                            reason=f'the decision {item["name"]} names the slot and no admission of it is listed by its run')
         if duplicates:
@@ -1492,7 +1498,9 @@ class Admission:
         return None
 
     def _stopped_before_evaluating(self, row):
-        """A run of the slot with no decision and no admission is free of the slot only when no attempt ran its evaluation step."""
+        """A run of the slot frees it only with coherent evidence that it stopped before any admission (#179/7432593503): in every
+        attempt the evaluation job is listed, completed, and both its step that records the admission (when the workflow of the run
+        has it) and its evaluation step were skipped. A job or a step that is not listed is never read as skipped."""
         attempts = row.get('run_attempt')
         if type(attempts) is not int or not 1 <= attempts <= 10:
             raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the attempts of the run {row["id"]} are not readable')
@@ -1501,15 +1509,20 @@ class Admission:
                                            'jobs')
             if state != 'OK':
                 raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the jobs of the run {row["id"]} attempt {attempt}: {jobs}')
-            for job in jobs:
-                if job.get('name') != EVALUATE_JOB:
-                    continue
-                steps = job.get('steps')
-                if job.get('status') != 'completed' or not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
-                    raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the evaluation job of the run {row["id"]} is not readable')
-                if any(step.get('name') == EVALUATE_STEP and step.get('conclusion') != 'skipped' for step in steps):
-                    raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
-                               reason='the evaluation of a run of the slot ran and its decision is not listed')
+            evaluation = [job for job in jobs if job.get('name') == EVALUATE_JOB]
+            if len(evaluation) != 1:
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                           reason=f'the evaluation job of the attempt {attempt} is not listed exactly once')
+            job, = evaluation
+            steps = job.get('steps')
+            if job.get('status') != 'completed' or not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the evaluation job of the run {row["id"]} is not readable')
+            evaluated = [step for step in steps if step.get('name') == EVALUATE_STEP]
+            recorded = [step for step in steps if step.get('name') == ADMISSION_STEP]
+            if len(evaluated) != 1 or evaluated[0].get('conclusion') != 'skipped' or len(recorded) > 1 \
+                    or any(step.get('conclusion') != 'skipped' for step in recorded):
+                raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                           reason='a run of the slot may have recorded its admission or evaluated, and neither is listed')
 
     def _decision(self, item):
         try:

@@ -544,8 +544,8 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual((script.ADMISSION_PREFIX, script.DUPLICATE_PREFIX), ('cycle-schedule-admission-', 'cycle-schedule-duplicate-'))
         # the admission reads the jobs of a run of the slot by these names (#179/7432045159): the job and the step of the evaluation
         job = load(TEXT)['jobs']['evaluate']
-        self.assertEqual((script.EVALUATE_JOB, script.EVALUATE_STEP), (job['name'], NAMES[8]))
-        self.assertEqual(job['steps'][8]['name'], script.EVALUATE_STEP)
+        self.assertEqual((script.EVALUATE_JOB, script.EVALUATE_STEP, script.ADMISSION_STEP), (job['name'], NAMES[8], NAMES[6]))
+        self.assertEqual((job['steps'][8]['name'], job['steps'][6]['name']), (script.EVALUATE_STEP, script.ADMISSION_STEP))
 
     def test_the_guard_binds_the_run_to_develop_and_to_the_sha(self):
         doc = load(TEXT)
