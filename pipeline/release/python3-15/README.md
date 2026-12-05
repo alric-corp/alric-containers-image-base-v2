@@ -17,6 +17,7 @@ a rota.
 | `TOOL` | o verificador aceito: cosign, fixado por versão e pelo SHA-256 de cada binário Linux |
 | `verify-release.sh` | confere o bundle contra `SIGNER`, `TOOL` e `PINS` |
 | `check-recipe-pins.sh` | confere a receita contra `PINS` |
+| `API_DIFF` | a API de `ssl` que a rota não tem e o Wolfi tem (efeito do `no-patches`), como dado |
 | `coverage/` | avaliação de cobertura dos componentes embutidos (D41 (1)) |
 
 ## Âncora de confiança
@@ -69,7 +70,7 @@ padrão (`config-opts-gil` e `config-opts-common`).
   **não aplica** ao tarball: o hunk de `Modules/_ssl.c` falha (`Hunk #1 FAILED at 7122`) e um de `Lib/test/test_ssl.py`, porque o Wolfi
   compila o branch, com commits depois da 3.15.2. A Factory não fabrica patch. O `PINS` declara `no-patches` com essa razão, e o
   verificador recusa um `PINS` sem patches e sem a declaração.
-  - **O que isso custa, medido** (imagens runtime, aarch64): `ssl.HAS_TLSv1_2` é `False` na rota e `True` no Wolfi, e
+  - **O que isso custa, medido** (declarado como dado em `API_DIFF`; a rota entra como entregue e não validada) (imagens runtime, aarch64): `ssl.HAS_TLSv1_2` é `False` na rota e `True` no Wolfi, e
     `ssl.PROTOCOL_TLSv1`, `PROTOCOL_TLSv1_1` e `PROTOCOL_TLSv1_2` não existem na rota. O que **não** muda: `ssl.create_default_context()` tem
     o mesmo intervalo (TLS 1.2 a 1.3), `minimum_version` e `maximum_version` aceitam `TLSv1_2` e `TLSv1_3`, e um handshake TLS 1.2 real
     com `www.python.org` funcionou na rota. Código que testa `ssl.HAS_TLSv1_2` ou usa `PROTOCOL_TLSv1_2` quebra.

@@ -452,6 +452,25 @@ class RecipeTests(unittest.TestCase):
                     self.assertIn(step, text)
 
 
+class ApiDiffTests(unittest.TestCase):
+    """The API difference the no-patches PINS of python3-15 costs a consumer is data in the release folder (#217/7442864199)."""
+
+    def test_the_declaration_is_the_measured_difference_and_the_readme_points_at_it(self):
+        rows = lines(RELEASE / 'python3-15' / 'API_DIFF')
+        self.assertEqual(rows, [['ssl.HAS_TLSv1_2', 'False', 'True'], ['ssl.PROTOCOL_TLSv1', 'absent', 'present'],
+                                ['ssl.PROTOCOL_TLSv1_1', 'absent', 'present'], ['ssl.PROTOCOL_TLSv1_2', 'absent', 'present']])
+        readme = (RELEASE / 'python3-15' / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`API_DIFF`', readme)
+        self.assertIn('entregue e não validada', readme)
+
+    def test_the_difference_exists_only_while_no_patch_is_applied(self):
+        # with a patch line the 0007 may apply and the declaration would be false: the file and the PINS change together
+        self.assertEqual(pins('python3-15')['patch'], {})
+        self.assertIn('no-patches', pins('python3-15'))
+        for unit in UNITS:
+            self.assertFalse((RELEASE / unit / 'API_DIFF').exists())
+
+
 class UnitDoesNotSwitchTests(unittest.TestCase):
     """A unidade não troca: the frameworks keep Wolfi's Python and nothing outside the route names its packages."""
 
