@@ -73,6 +73,22 @@ class ImageEnvTests(unittest.TestCase):
         self.assertIn('`IMAGE_ENV`', readme)
         self.assertIn('NODE_OPTIONS=--use-openssl-ca', readme)
 
+    HASHES = ('RSA-MD4', 'cshake-128', 'cshake-256', 'cshake-keccak-128', 'cshake-keccak-256', 'cshake128', 'cshake256', 'md4', 'md4WithRSAEncryption')
+
+    def test_the_api_diff_is_the_nine_hashes_wolfi_has_and_the_route_has_not_and_the_readme_points_at_it(self):
+        rows = [line.split() for line in (RELEASE / 'API_DIFF').read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.startswith('#')]
+        self.assertEqual(rows, [[f'crypto.getHashes:{name}', 'absent', 'present'] for name in self.HASHES])
+        readme = (RELEASE / 'README.md').read_text(encoding='utf-8')
+        self.assertIn('`API_DIFF`', readme)
+        for name in ('md4', 'RSA-MD4', 'cshake'):
+            self.assertIn(name, readme)
+
+    def test_the_api_diff_holds_only_while_the_official_binary_embeds_openssl_3(self):
+        document = json.loads((RELEASE / 'coverage' / 'assessment.json').read_text(encoding='utf-8'))
+        for subject in document['subjects']:
+            self.assertRegex(subject['inventory']['openssl'], r'\A3\.')     # another line in the binary is a new measurement, not a silent pass
+
     def test_nothing_applies_the_declaration_yet(self):
         for name in ('nodejs26.yaml', 'nodejs26-dev.yaml'):
             text = (ROOT / 'pipeline' / 'frameworks' / name).read_text(encoding='utf-8')
