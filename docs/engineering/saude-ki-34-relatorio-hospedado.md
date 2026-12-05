@@ -32,6 +32,8 @@ O registro de digests das leituras (`*.record.json`) não muda de forma. Ele nã
 
 As leituras do Actions têm um prazo total de relógio de 240 s (relógio monotônico), menor que os 5 minutos do passo. Esgotado o prazo, nenhuma requisição sai, cada leitura restante é uma leitura que não concluiu, o relatório sai INCONCLUSIVO (código 2) e o `health-report.meta.json` traz `actions_deadline_exceeded: true`. Uma API lenta não derruba o job cuja coleta passou.
 
+A observação do classificador abre na primeira leitura do job, e não no passo do relatório: o `plan` e o `inspect` rodam em passos anteriores, e um relatório cujo intervalo não está dentro da observação é INDETERMINADO (KI-33 §6). O início é o menor `provenance.started_at` entre os dois, aceito só se a coleta é completa e o início não é mais velho que o `timeout-minutes` do job. Corrige o run `47542849490/a1`, em que uma DEV completa e sem pendências saiu INCONCLUSIVA por SH-04 em `plan` e `inspect`. Atrito declarado: o início vem do próprio relatório; a amarração à operação (`op_id`, `config_sha256`, `collection.json` da operação e janela) continua sendo do classificador.
+
 O estado sai no relatório, no resumo do job e no artifact sanitizado. Ele não muda a conclusão do job: o modo `health` também serve às coletas de janela das unidades, e o modo `registry-readback` não executa o passo.
 
 ## 3. Nunca SAUDÁVEL por falta de dado
