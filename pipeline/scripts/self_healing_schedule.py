@@ -326,21 +326,28 @@ class Link:
             raise Deferred('DEVELOP_MOVEU', [head])
 
     def admitted(self, now):
-        """Whether this scheduled attempt holds the admission of its logical slot (#179/7429412689): the one artifact named by
-        the slot is of this run and commit, and its document names this attempt. Another run's admission (this run is a
-        duplicate), an earlier attempt's (a re-run is a duplicate too), none (its admission was a HOLD, or the clock is past its
-        slot) is never a step; a listing not read defers, and two admissions of one slot hold."""
+        """Whether this scheduled attempt holds the admission of its logical slot (#179/7429412689). The proof is the artifact of
+        the slot listed by this run (a listing bound to the run; the listing of the repository by name can answer 0/0 for a while,
+        #179/7432045159), on this commit, whose document names this attempt. The listing by name then must show no other run with
+        the slot. A duplicate, a re-run, an admission that was a HOLD, or a clock past the slot is never a step; a listing not
+        read defers, and two runs with the admission of one slot hold."""
         name = admission_name(slot_of(self.env['SCHEDULE_CRON'], now))
-        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/artifacts', {'name': name}, 'artifacts')
+        state, rows = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/runs/{self.run}/artifacts', {}, 'artifacts')
         if state != 'OK':
             raise Deferred('LEITURA_DA_ADMISSAO_FALHOU', [name])
-        if len(rows) > 1:
-            raise Hold('SELF_HEALING_SLOT_AMBIGUOUS', f'the slot has {len(rows)} admissions ({name})')
-        mine = [row for row in rows if row.get('name') == name and row.get('expired') is False
-                and (adapter._object(row.get('workflow_run')).get('id'), adapter._object(row.get('workflow_run')).get('head_sha'))
-                == (self.run, self.sha)]
-        if not mine:
+        mine = [row for row in rows if row.get('name') == name]
+        if len(mine) > 1:
+            raise Hold('SELF_HEALING_SLOT_AMBIGUOUS', f'this run lists {len(mine)} admissions of {name}')
+        if not mine or mine[0].get('expired') is not False \
+                or (adapter._object(mine[0].get('workflow_run')).get('id'), adapter._object(mine[0].get('workflow_run')).get('head_sha')) \
+                != (self.run, self.sha):
             return False
+        state, listed = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/artifacts', {'name': name}, 'artifacts')
+        if state != 'OK':
+            raise Deferred('LEITURA_DA_ADMISSAO_FALHOU', [name])
+        others = sorted({adapter._object(row.get('workflow_run')).get('id') for row in listed} - {self.run}, key=str)
+        if others or len(listed) > 1:
+            raise Hold('SELF_HEALING_SLOT_AMBIGUOUS', f'the slot {name} has an admission of another run: {others}')
         document = self.document(mine[0], ADMISSION_MEMBER)
         return (document.get('record'), document.get('state'), document.get('name'), document.get('run_id'), document.get('attempt'),
                 document.get('sha')) == ('cycle-schedule-admission', 'ADMITTED', name, self.run, self.attempt, self.sha)

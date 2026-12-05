@@ -1018,10 +1018,22 @@ admissão encontrada. São três resultados:
   ativo, um run criado em outro slot que o do relógio). O registro da decisão é um `HOLD` sem catálogo, e o run fica vermelho.
   Nada do slot fica gravado, então a outra oportunidade do mesmo slot ainda pode ser admitida.
 
-Na transição (#179/7431504955), um `:17` avaliado pelo workflow anterior deixa decisão e nenhuma admissão. Por isso, sem
-admissão listada, a admissão lê os runs `schedule` criados desde o slot. Uma decisão do perfil anterior (`declared_crons` só com
-`17 */2 * * *`) que nomeia o mesmo slot consome o slot, e o `:32` vira `DUPLICATE`. Um run do slot ainda ativo, ou uma decisão
-ilegível, é `HOLD`.
+**A conciliação com o histórico do slot (#179/7432045159).** A listagem por nome pode responder 0/0 enquanto o run que detém a
+admissão já a lista. Por isso, sem admissão listada por nome, a admissão lê cada run `schedule` criado desde o slot pelos
+artifacts do próprio run:
+
+- **a admissão do slot listada pelo run:** o slot está consumido (`DUPLICATE`);
+- **uma decisão do perfil anterior** (`declared_crons` só com `17 */2 * * *`) que nomeia o slot: consumido. É o caso de
+  transição, #179/7431504955, em que um `:17` avaliado pelo workflow anterior deixa decisão e nenhuma admissão;
+- **uma decisão das duas oportunidades** que nomeia o slot:
+  - se a admissão dela foi `HOLD`, o run parou antes da avaliação e não gravou nada, então o slot continua livre;
+  - em qualquer outro caso, sem admissão listada pelo run, o histórico diverge (`HOLD`);
+- **nenhuma decisão e nenhuma admissão:** o run só libera o slot se, em todas as tentativas, o passo `Evaluate the schedule`
+  ficou `skipped`. Uma avaliação que rodou e cuja decisão não aparece é `HOLD`;
+- **um recibo de duplicidade do slot sem nenhuma admissão lida:** `HOLD`;
+- **um run do slot ainda ativo, ou uma leitura incompleta:** `HOLD`.
+
+O elo do self-healing prova a própria admissão pela listagem do próprio run, e não pela listagem por nome.
 
 A admissão consome o slot, qualquer que seja o resultado da avaliação: a segunda oportunidade não é retentativa. As leituras da
 admissão entram no limite de 400 requisições. O despacho só aceita a decisão admitida do slot (`admission` no registro), e o
@@ -1066,8 +1078,8 @@ O custo estimado continua em modo de relato.
 
 - **Ativação.** Só roda com `SELF_HEALING_SCHEDULE_ENABLED=true` no `schedule` de qualquer das duas expressões, ou com
   `self_healing_step=true` no despacho manual, que é a prova manual do passo. No `schedule`, o passo só é dado pela tentativa que
-  detém a admissão do slot: o elo lê o artifact com o nome do slot e exige que seja deste run, deste commit e, pelo documento,
-  desta tentativa. Um run duplicado, uma tentativa repetida ou uma admissão em `HOLD` dá `NOTHING_DUE` `SLOT_NAO_ADMITIDO`, sem
+  detém a admissão do slot: o elo lê o artifact com o nome do slot na listagem do próprio run e exige que seja deste run, deste
+  commit e, pelo documento, desta tentativa. A listagem por nome só serve para recusar um slot com admissão de outro run. Um run duplicado, uma tentativa repetida ou uma admissão em `HOLD` dá `NOTHING_DUE` `SLOT_NAO_ADMITIDO`, sem
   ler a cadeia. Assim, a outra oportunidade de um slot consumido nunca avança de novo um passo do dia. A variável nasce desligada. Quem a liga é o executor de operações, com GET antes e
   depois, depois da integração, da D45 e de uma prova manual.
 - **Os dois passos do dia (UTC).**
