@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
@@ -304,6 +305,175 @@ class StableAssembly(unittest.TestCase):
         self.assertFalse(got['unidades'])
 
 
+    def stage_for_monitor(self, *, with_locks=True):
+        if with_locks:
+            _, self.sbom = independent_observation(lock_package_version='1-r0')
+        staged = self.stage_and_collect()
+        stable = (self.path / 'out').resolve()
+        inputs.write_json(stable / inputs.STAGED, staged)
+        inputs.write_json(stable / inputs.LOCK_MANIFEST, inputs.lock_manifest(staged))
+        return stable, staged
+
+    def wolfi_commands(self, manifest, *, collect=0, verdict='SEM_ACHADO', change=None):
+        def run(work, timeout, command, *args):
+            def option(name):
+                return args[args.index(name) + 1]
+
+            if command == 'coletar':
+                self.assertEqual(args, ('--saida', str(work / 'coleta-wolfi'), '--descobrir', '--indice', '--arvore'))
+                self.assertEqual(timeout, inputs.MONITOR_COLLECT_TIMEOUT)
+                return collect
+            self.assertEqual(command, 'verificar')
+            self.assertEqual((timeout, option('--locks'), option('--coleta')),
+                             (inputs.MONITOR_VERIFY_TIMEOUT, str(manifest), str(work / 'coleta-wolfi')))
+            key = ROOT / inputs.captura.CHAVE_FIXADA
+            self.assertEqual((option('--chave'), option('--chave-sha256')),
+                             (str(key), inputs.sha256(key.read_bytes())))
+            _, loaded = inputs.locks.load(manifest)
+            rows = [{key: lock[key] for key in ('image', 'variant', 'build', 'status',
+                                               'sha256' if lock['status'] == 'read' else 'reason')} for lock in loaded]
+            stamp = inputs.stamp(self.now)
+            report = {'schema': 1, 'tool': 'tools/wolfi_monitor', 'generated_at': stamp,
+                      'source_window': {'observed_start': stamp, 'observed_end': stamp, 'declared': []},
+                      'lock_manifest': {'sha256': inputs.sha256(manifest.read_bytes()), 'locks': len(rows),
+                                        'read': sum(row['status'] == 'read' for row in rows)},
+                      'verdict': {'overall': verdict, 'withdrawal': 'SEM_ACHADO', 'mapping': verdict},
+                      'withdrawal': {'per_lock': rows}, 'mapping': {'rows': []}}
+            if change:
+                change(report)
+            out = Path(option('--saida'))
+            out.mkdir()
+            inputs.write_json(out / inputs.MONITOR_REPORT, report)
+            return inputs.wolfi_report.EXIT[verdict]
+        return run
+
+    def test_monitor_does_not_fetch_public_sources_without_a_valid_lock(self):
+        stable, staged = self.stage_for_monitor(with_locks=False)
+        with patch.object(inputs, 'monitor_command') as run:
+            path, proof = inputs.produce_monitor(stable, staged, self.path, self.path / inputs.MONITOR_DIRECTORY)
+        run.assert_not_called()
+        self.assertIsNone(path)
+        self.assertEqual(proof, {'estado': 'INDISPONIVEL', 'codigo': 'MONITOR_SEM_LOCK_APKO_ADMITIDO'})
+
+    def test_rejects_a_changed_lock_or_manifest_before_any_monitor_command(self):
+        stable, staged = self.stage_for_monitor()
+        manifest = stable / inputs.LOCK_MANIFEST
+        lock = Path(staged['unidades'][0]['membros'][0]['lock_apko']['path'])
+        for file, change, code in (
+            (lock, b'changed', 'MONITOR_LOCK_DIVERGENTE'),
+            (manifest, b'{"schema": 1, "locks": []}', 'MONITOR_MANIFESTO_LOCK_DIVERGENTE'),
+        ):
+            with self.subTest(file=file.name), patch.object(inputs, 'monitor_command') as run:
+                original = file.read_bytes()
+                file.write_bytes(change)
+                path, proof = inputs.produce_monitor(stable, staged, self.path, self.path / inputs.MONITOR_DIRECTORY)
+                file.write_bytes(original)
+                self.assertIsNone(path)
+                self.assertEqual(proof['codigo'], code)
+                run.assert_not_called()
+
+    def test_refuses_a_report_with_other_lock_bytes_or_a_stale_timestamp(self):
+        stable, staged = self.stage_for_monitor()
+        manifest = stable / inputs.LOCK_MANIFEST
+        for expected, change in (
+            ('MONITOR_VINCULO_LOCK_DIVERGENTE', lambda report: report['lock_manifest'].update(sha256='0' * 64)),
+            ('MONITOR_VINCULO_LOCK_DIVERGENTE', lambda report: report['withdrawal']['per_lock'][0].update(sha256='0' * 64)),
+            ('MONITOR_RELATORIO_OBSOLETO',
+             lambda report: report.update(generated_at=inputs.stamp(self.now - timedelta(days=2)))),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory(dir=self.path) as folder:
+                out = Path(folder) / inputs.MONITOR_DIRECTORY
+                with patch.object(inputs, 'now_utc', return_value=self.now), \
+                        patch.object(inputs, 'monitor_command', side_effect=self.wolfi_commands(manifest, change=change)):
+                    path, proof = inputs.produce_monitor(stable, staged, Path(folder), out)
+                self.assertIsNone(path)
+                self.assertEqual(proof['codigo'], expected)
+                self.assertFalse(out.exists())
+
+    def test_failed_public_reads_leave_a_report_for_audit_and_do_not_feed_the_detector(self):
+        stable, staged = self.stage_for_monitor()
+        out = self.path / inputs.MONITOR_DIRECTORY
+        commands = self.wolfi_commands(stable / inputs.LOCK_MANIFEST, collect=11, verdict='INCONCLUSIVO')
+        with patch.object(inputs, 'monitor_command', side_effect=commands), patch.object(inputs, 'now_utc', return_value=self.now):
+            path, proof = inputs.produce_monitor(stable, staged, self.path, out)
+        self.assertIsNone(path)
+        self.assertEqual((proof['estado'], proof['codigo'], proof['coleta_status']),
+                         ('INDISPONIVEL', 'MONITOR_FONTES_INDISPONIVEIS', 11))
+        self.assertEqual(proof['relatorio']['sha256'], inputs.sha256((out / inputs.MONITOR_REPORT).read_bytes()))
+        self.assertEqual(proof, inputs.strict_document((out / inputs.MONITOR_PROVENANCE).read_bytes()))
+        detection = {'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}]}
+        inputs.apply_availability(detection, [], {}, {}, monitor=proof)
+        self.assertEqual(detection['disponibilidade']['estado'], 'PARCIAL')
+        self.assertEqual(detection['resumo'][UNIT], 'INDETERMINADO')
+
+    def test_native_wolfi_verifier_reads_the_bound_locks_and_reports_the_missing_sources(self):
+        stable, staged = self.stage_for_monitor()
+        [unit] = staged['unidades']
+        unit['procedencia']['leitura']['observada_em'] = inputs.stamp(inputs.now_utc() - timedelta(minutes=1))
+        out = self.path / inputs.MONITOR_DIRECTORY
+        verify = inputs.monitor_command
+        fetch = inputs.wolfi_report.fetch
+        url = 'https://github.com/user-attachments/files/34030887/wolfi-withdrawn-packages-20261111.txt'
+        response = Mock(status=200, headers={}, geturl=Mock(return_value=url), read=Mock(return_value=b'other-1-r0.apk\n'))
+        opener = Mock(open=Mock(return_value=nullcontext(response)))
+
+        def run(work, timeout, command, *args):
+            if command == 'verificar':
+                return verify(work, timeout, command, *args)
+            collector = fetch.Collector(args[args.index('--saida') + 1], opener_factory=lambda _redirects: opener)
+            collector.get('sample-list', 'withdrawal_list', url)
+            collector.save()
+            return 0
+
+        with patch.object(inputs, 'monitor_command', side_effect=run):
+            path, proof = inputs.produce_monitor(stable, staged, self.path, out)
+        self.assertEqual(path, out / inputs.MONITOR_REPORT)
+        self.assertEqual((proof['estado'], proof['apko_locks']['read'], proof['veredito']['mapping']),
+                         ('PARCIAL', 2, 'INCONCLUSIVO'))
+        self.assertEqual(proof['relatorio']['sha256'], inputs.sha256(path.read_bytes()))
+        request, = opener.open.call_args.args
+        self.assertEqual((request.get_method(), request.full_url), ('GET', url))
+
+    def test_detector_consumes_the_hosted_report_and_emits_the_same_sha256(self):
+        stable, staged = self.stage_for_monitor()
+        out = self.path / 'detection'
+        detected = {'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}]}
+        [unit] = staged['unidades']
+        monitor_path = self.path / inputs.MONITOR_DIRECTORY / inputs.MONITOR_REPORT
+        commands = self.wolfi_commands(stable / inputs.LOCK_MANIFEST)
+
+        def capture(_prepared, capture, _root, *, monitor):
+            self.assertEqual(Path(monitor), monitor_path)
+            digest = inputs.sha256(monitor_path.read_bytes())
+            detected['fontes'] = {'monitor': {'sha256': digest, 'gerado_em': inputs.stamp(self.now)}}
+            return 0
+
+        def detect(argv):
+            result = Path(argv[argv.index('--saida') + 1])
+            result.mkdir()
+            inputs.write_json(result / inputs.REPORT, detected)
+            return 0
+
+        with patch.object(inputs, 'now_utc', return_value=self.now), \
+                patch.object(inputs, 'monitor_command', side_effect=commands), \
+                patch.object(inputs, 'scanner_database', return_value={}), \
+                patch.object(inputs, 'scan_unit', return_value=(unit, unit['procedencia'])), \
+                patch.object(inputs.captura, 'capturar', side_effect=capture), \
+                patch.object(inputs.detecta_diaria, 'main', side_effect=detect), \
+                patch.dict(inputs.os.environ, {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
+                                               'GITHUB_SHA': 'a' * 40}, clear=True):
+            inputs.detect(stable, self.path / 'trivy', self.path, out)
+        result = inputs.strict_document((out / inputs.REPORT).read_bytes())
+        self.assertEqual(list(out.iterdir()), [out / inputs.REPORT])
+        available = result['disponibilidade']
+        self.assertEqual(available['monitor'], 'DISPONIVEL')
+        proof = inputs.strict_document((monitor_path.parent / inputs.MONITOR_PROVENANCE).read_bytes())
+        self.assertEqual((proof['run'], proof['tentativa'], proof['source_sha']), ('123', '2', 'a' * 40))
+        self.assertEqual(available['evidencia_monitor'], proof)
+        self.assertEqual(result['fontes']['monitor']['sha256'], proof['relatorio']['sha256'])
+        self.assertEqual(proof['apko_locks']['read'], 2)
+
+
 class Listing:
     """The run listing of one workflow, as the API pages it; ``fail`` answers 500."""
 
@@ -441,6 +611,17 @@ class ArtifactAdmission(unittest.TestCase):
 
 
 class ScanAndAvailability(unittest.TestCase):
+    def test_monitor_process_gets_no_github_or_aws_authority(self):
+        path = ROOT / 'pipeline'
+        with patch.dict(inputs.os.environ, {'GITHUB_TOKEN': 'ignored', 'AWS_SESSION_TOKEN': 'ignored'}, clear=True), \
+                patch.object(inputs.subprocess, 'run', return_value=Mock(returncode=11)) as run:
+            self.assertEqual(inputs.monitor_command(path, 10, 'coletar'), 11)
+        args, = run.call_args.args
+        self.assertEqual(args[1:], ['-Es', '-B', '-m', 'tools.wolfi_monitor', 'coletar'])
+        self.assertEqual(run.call_args.kwargs['cwd'], ROOT)
+        self.assertEqual(run.call_args.kwargs['timeout'], 10)
+        self.assertEqual(run.call_args.kwargs['env'], {'PATH': inputs.os.defpath, 'HOME': str(path), 'TZ': 'UTC'})
+
     def test_scan_checks_exact_input_bytes_and_the_wolfi_result(self):
         with tempfile.TemporaryDirectory() as fs:
             folder = Path(fs)
@@ -505,16 +686,15 @@ class ScanAndAvailability(unittest.TestCase):
                 summary.summarize(result, now=inputs.stamp(inputs.now_utc()))
 
     def test_the_monitor_is_unavailable_by_an_explicit_code_never_by_omission(self):
-        # #30 has no hosted producer yet: every document says so with the code, and a monitor that was read clears it
         now = inputs.stamp(inputs.now_utc())
         report = {'esquema': 1, 'ferramenta': inputs.TOOL, 'agora': now,
                   'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}], 'fontes': {}}
         inputs.apply_availability(report, [], {}, {}, 'AUTOMATICA')
         avail = report['disponibilidade']
         self.assertEqual((avail['estado'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
-                         ('PARCIAL', 'INDISPONIVEL', 'MONITOR_SEM_PRODUTOR', 'AUTOMATICA'))
-        report['fontes'] = {'monitor': {'sha256': '0' * 64}}
-        inputs.apply_availability(report, [], {}, {})
+                         ('PARCIAL', 'INDISPONIVEL', 'MONITOR_SEM_AVALIACAO', 'AUTOMATICA'))
+        self.assertEqual(report['resumo'][UNIT], 'INDETERMINADO')
+        inputs.apply_availability(report, [], {}, {}, monitor={'estado': 'DISPONIVEL'})
         self.assertEqual((report['disponibilidade']['estado'], report['disponibilidade']['monitor']), ('DISPONIVEL', 'DISPONIVEL'))
         self.assertNotIn('codigo_monitor', report['disponibilidade'])
         self.assertNotIn('selecao', report['disponibilidade'])
@@ -522,7 +702,7 @@ class ScanAndAvailability(unittest.TestCase):
             inputs.unavailable(Path(fs), 'SELECAO_AUTOMATICA_INCOMPLETA', None, 'AUTOMATICA')
             avail = inputs.strict_document((Path(fs) / inputs.REPORT).read_bytes())['disponibilidade']
             self.assertEqual((avail['codigo'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
-                             ('SELECAO_AUTOMATICA_INCOMPLETA', 'INDISPONIVEL', 'MONITOR_SEM_PRODUTOR', 'AUTOMATICA'))
+                             ('SELECAO_AUTOMATICA_INCOMPLETA', 'INDISPONIVEL', 'MONITOR_SEM_AVALIACAO', 'AUTOMATICA'))
 
 
 if __name__ == '__main__':
