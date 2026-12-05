@@ -1,0 +1,381 @@
+"""Hosted health report of DEV (#49, KI-34): pipeline/scripts/health_report_dev.py, offline.
+
+The three states come from the reviewed scenarios of ``tests/fixtures/health`` (H-2 HEALTHY, F-4 FAILURE, I-1
+INCONCLUSIVE), written as the files the three readings of ``health-collect-dev.yml`` leave in the reports directory and
+passed through the same chain the job runs: ``catalog_capture``, ``collect``, ``read_capture``, ``render``. The
+Actions come from the scenario (``ActionsSources``) or from a fake of the GitHub REST API behind the real transport
+adapter. Nothing here reads a service, AWS or the network.
+
+What is not proven here: the real files of a real run, the Actions API answering as the fake does (N-04), the
+permission of the job token (N-05), and the real transport against api.github.com.
+"""
+import contextlib
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import urllib.error
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / 'pipeline' / 'scripts' / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+report = _load('health_report_dev')
+sources = _load('health_collect_sources')
+
+from distroless_factory.adapters.health_classification import (  # noqa: E402
+    Confirmation, Result, Written, classify,
+)
+from distroless_factory.adapters.health_collection import ActionsSources  # noqa: E402
+from tests.unit.adapters.test_health_fixtures import contract, contract_bytes, observation  # noqa: E402
+
+CONTRACT = contract_bytes()
+WINDOW = 'dev-v2-health-test'
+REPOSITORY = 'example-org/example-repo'
+NOW = datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc)
+
+
+def actions_of(obs):
+    """The Actions of a scenario, as the readers would have answered."""
+    a = obs.actions
+    return ActionsSources(lambda: a.runs, lambda: dict(a.run_status), lambda: dict(a.artifacts), lambda: a.workflows,
+                          a.report_artifact)
+
+
+def write_reports(directory, obs, *, complete=True, window=WINDOW):
+    """The files of the three readings of a job whose reading was ``obs`` (no promote: the job runs none)."""
+    d = Path(directory)
+    op_id = obs.plan.op_id
+    (d / 'plan.json').write_bytes(obs.plan.report.value)
+    (d / 'plan.exit').write_text(f'{obs.plan.exit_code}\n', encoding='ascii')
+    if obs.inspect.value is not None:
+        (d / 'inspect.json').write_bytes(obs.inspect.value)
+    catalog = obs.catalog
+    values = {'units': catalog.units, 'states': dict(catalog.states), 'stable': dict(catalog.stable),
+              'histories': dict(catalog.histories), 'approval': catalog.approval, 'policy': catalog.policy}
+    (d / 'catalog.capture.json').write_bytes(sources.catalog_capture(values, op_id))
+    (d / 'collection.json').write_text(json.dumps({
+        'record': 'health-collection', 'op_id': str(op_id), 'window': window, 'complete': complete,
+        'problems': [] if complete else ['inspect: the reading did not complete']}), encoding='ascii')
+    return op_id
+
+
+def moments(obs):
+    times = iter((obs.started_at, obs.finished_at))
+    return lambda: next(times)
+
+
+def run(directory, obs, **changes):
+    op_id = write_reports(directory, obs, **{k: changes.pop(k) for k in ('complete', 'window') if k in changes})
+    arguments = dict(op_id=op_id, window=WINDOW, config_sha256=obs.config_sha256, actions=actions_of(obs),
+                     moment=moments(obs), contract_source='reference')
+    arguments.update(changes)
+    return report.produce(Path(directory), CONTRACT, **arguments)
+
+
+class StatesTests(unittest.TestCase):
+    """Criterion 2: each state is demonstrable, from a reviewed scenario, through the hosted chain."""
+
+    def check(self, scenario, result, code):
+        obs = observation(scenario)
+        self.assertEqual(len(obs.writes), 0)   # the job runs no promote and no repair
+        with tempfile.TemporaryDirectory() as directory:
+            got_code, summary = run(directory, obs)
+            body = (Path(directory) / 'health-report.json').read_bytes()
+            meta = json.loads((Path(directory) / 'health-report.meta.json').read_text())
+        self.assertEqual((got_code, summary['state']), (code, result.value))
+        self.assertIs(classify(contract(), obs).result, result)
+        self.assertEqual(json.loads(body)['result'], result.value)
+        self.assertEqual(meta['report_sha256'], hashlib.sha256(body).hexdigest())
+        self.assertEqual((meta['contract_source'], meta['collection_complete']), ('reference', True))
+
+    def test_healthy(self):
+        self.check('H-2', Result.HEALTHY, 0)
+
+    def test_failure(self):
+        self.check('F-4', Result.FAILURE, 1)
+
+    def test_inconclusive(self):
+        self.check('I-1', Result.INCONCLUSIVE, 2)
+
+
+class NeverHealthyByLackOfDataTests(unittest.TestCase):
+    """Criterion 3: from the HEALTHY scenario, every way to lose a reading gives something else."""
+
+    def produced(self, damage, **changes):
+        obs = observation('H-2')
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            damage(Path(directory))
+            arguments = dict(op_id=op_id, window=WINDOW, config_sha256=obs.config_sha256, actions=actions_of(obs),
+                             moment=moments(obs), contract_source='reference')
+            arguments.update(changes)
+            code, summary = report.produce(Path(directory), CONTRACT, **arguments)
+        return code, summary
+
+    def test_the_undamaged_control_is_healthy(self):
+        self.assertEqual(self.produced(lambda d: None)[1]['state'], 'HEALTHY')
+
+    def test_each_loss_is_not_healthy(self):
+        def collection(**fields):
+            def damage(d):
+                document = json.loads((d / 'collection.json').read_text())
+                document.update(fields)
+                (d / 'collection.json').write_text(json.dumps(document))
+            return damage
+
+        def delete(name):
+            return lambda d: (d / name).unlink()
+
+        def write(name, text):
+            return lambda d: (d / name).write_text(text)
+
+        damages = {
+            'collection incomplete': collection(complete=False, problems=['catalog: the reading did not complete']),
+            'collection complete with a problem': collection(problems=['x']),
+            'collection of another window': collection(window='dev-v2-other-window'),
+            'collection of another operation': collection(op_id='op-promote-r1-a1'),
+            'collection missing': delete('collection.json'),
+            'collection not json': write('collection.json', 'not json'),
+            'catalog missing': delete('catalog.capture.json'),
+            'catalog truncated': lambda d: (d / 'catalog.capture.json').write_bytes(
+                (d / 'catalog.capture.json').read_bytes()[:300]),
+            'catalog empty': write('catalog.capture.json', ''),
+            'plan missing': delete('plan.json'),
+            'plan exit missing': delete('plan.exit'),
+            'plan not json': write('plan.json', 'not json'),
+            'inspect missing': delete('inspect.json'),
+            'inspect not json': write('inspect.json', '[]'),
+        }
+        for name, damage in damages.items():
+            with self.subTest(damage=name):
+                code, summary = self.produced(damage)
+                self.assertNotEqual(summary['state'], 'HEALTHY')
+                self.assertNotEqual(code, 0)
+
+    def test_an_incomplete_collection_is_inconclusive_not_a_refusal(self):
+        code, summary = self.produced(lambda d: (d / 'collection.json').write_text(
+            json.dumps({'record': 'health-collection', 'op_id': 'op-promote-r9000-a1', 'window': WINDOW,
+                        'complete': False, 'problems': ['plan: the reading did not complete']})))
+        self.assertEqual((code, summary['state'], summary['collection_complete']), (2, 'INCONCLUSIVE', False))
+
+    def test_an_actions_reading_that_did_not_conclude_is_not_healthy(self):
+        obs = observation('H-2')
+        for status in (401, 403, 429, 500, 302):
+            with self.subTest(status=status):
+                api = Api(status=status)
+                actions = report.github_actions(report.github_transport('t', api.opener), repository=REPOSITORY,
+                                                now=NOW)
+                with tempfile.TemporaryDirectory() as directory:
+                    op_id = write_reports(directory, obs)
+                    code, summary = report.produce(Path(directory), CONTRACT, op_id=op_id, window=WINDOW,
+                                                   config_sha256=obs.config_sha256, actions=actions,
+                                                   moment=moments(obs), contract_source='reference')
+                self.assertNotEqual(summary['state'], 'HEALTHY')
+
+    def test_a_report_that_is_not_read_back_is_never_written(self):
+        obs = observation('H-2')
+        for written in (Written.INDETERMINATE,):
+            with self.subTest(written=written), tempfile.TemporaryDirectory() as directory:
+                op_id = write_reports(directory, obs)
+                lost = Confirmation('0' * 64, written, Result.INCONCLUSIVE)
+                with mock.patch.object(report, 'confirm_written', return_value=lost):
+                    with self.assertRaises(report.Refused):
+                        report.produce(Path(directory), CONTRACT, op_id=op_id, window=WINDOW,
+                                       config_sha256=obs.config_sha256, actions=actions_of(obs), moment=moments(obs),
+                                       contract_source='reference')
+                self.assertFalse((Path(directory) / 'health-report.json').exists())
+
+    def test_a_refused_contract_is_a_refusal_never_a_state(self):
+        obs = observation('H-2')
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            with self.assertRaises(report.Refused):
+                report.produce(Path(directory), b'{}', op_id=op_id, window=WINDOW, config_sha256=obs.config_sha256,
+                               actions=actions_of(obs), moment=moments(obs), contract_source='reference')
+            self.assertFalse((Path(directory) / 'health-report.json').exists())
+
+
+class CaptureInputsTests(unittest.TestCase):
+    """What the classifier is given, read from the capture the step composes (not only the state it ends in)."""
+
+    def capture(self, **collection):
+        obs = observation('H-2')
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            if collection:
+                path = Path(directory) / 'collection.json'
+                document = json.loads(path.read_text())
+                document.update(collection)
+                path.write_text(json.dumps(document))
+            _, built, complete = report.observe(Path(directory), CONTRACT, op_id=op_id, window=WINDOW,
+                                                config_sha256=obs.config_sha256, actions=actions_of(obs),
+                                                moment=moments(obs))
+        return json.loads(built.capture), complete
+
+    def test_a_complete_collection_gives_the_readings_and_claims_coherence(self):
+        document, complete = self.capture()
+        self.assertTrue(complete)
+        self.assertTrue(document['coherent'])
+        self.assertEqual(document['inspect'].get('read'), None)   # a report, not a class
+        self.assertEqual(document['catalog']['states']['python3-14']['value']['artifact'], 'python3-14')
+
+    def test_an_incomplete_collection_gives_unread_inspect_and_catalog_and_no_coherence(self):
+        document, complete = self.capture(complete=False, problems=['catalog: the reading did not complete'])
+        self.assertFalse(complete)
+        self.assertFalse(document['coherent'])
+        self.assertEqual(document['inspect'], {'read': 'INDETERMINATE'})
+        readings = [entry['read'] for group in ('states', 'stable', 'histories')
+                    for entry in document['catalog'][group].values()]
+        self.assertTrue(readings)
+        self.assertEqual(set(readings), {'INDETERMINATE'})
+
+    def test_a_report_is_a_reading_only_when_it_is_one_json_object(self):
+        self.assertEqual(report._report_read(b'{"a": 1}').status.value, 'CONCLUDED')
+        for body in (None, b'', b'not json', b'[]', b'"x"', b'1'):
+            with self.subTest(body=body):
+                self.assertEqual(report._report_read(body).status.value, 'INDETERMINATE')
+
+
+class Api:
+    """A fake of the GitHub REST API behind an opener: one write workflow, one completed promote run r200-a1 and its
+    artifact named by run and attempt. ``status`` other than 200 answers every request with it."""
+
+    def __init__(self, status=200, artifact='factory-v2-dev-promote-reports-r200-a1'):
+        self.status, self.artifact, self.requests = status, artifact, []
+        self.opener = self
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        path = request.full_url.removeprefix('https://api.github.com')
+        if self.status != 200:
+            raise urllib.error.HTTPError(request.full_url, self.status, 'x', {}, io.BytesIO(b'{}'))
+        base = f'/repos/{REPOSITORY}/actions'
+        if path.startswith(f'{base}/workflows?'):
+            document = {'total_count': 1, 'workflows': [{'id': 7, 'path': report.WRITE_WORKFLOW, 'state': 'active'}]}
+        elif path.startswith(f'{base}/workflows/7/runs?'):
+            run = {'id': 200, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success',
+                   'path': report.WRITE_WORKFLOW, 'head_sha': 'a' * 40}
+            document = {'total_count': 1, 'workflow_runs': [run]}
+        elif path.startswith(f'{base}/runs/200/artifacts?'):
+            document = {'total_count': 1, 'artifacts': [{'id': 1, 'name': self.artifact, 'expired': False,
+                                                         'workflow_run': {'id': 200}}]}
+        else:
+            raise AssertionError(f'unexpected request {path}')
+        answer = mock.MagicMock()
+        answer.status = 200
+        answer.headers = {}
+        answer.read.return_value = json.dumps(document).encode()
+        answer.__enter__.return_value = answer
+        return answer
+
+
+class ActionsTests(unittest.TestCase):
+    def listed(self, api):
+        actions = report.github_actions(report.github_transport('t', api.opener), repository=REPOSITORY, now=NOW)
+        return actions, actions.artifacts()
+
+    def test_the_promote_artifact_of_each_operation_gets_the_fixed_name(self):
+        api = Api()
+        _, artifacts = self.listed(api)
+        (listing,) = artifacts.values()
+        self.assertEqual([item.name for page in listing.pages for item in page.items], [report.REPORT_ARTIFACT])
+
+    def test_an_artifact_of_another_run_keeps_its_own_name(self):
+        _, artifacts = self.listed(Api(artifact='factory-v2-dev-promote-reports-r201-a1'))
+        (listing,) = artifacts.values()
+        self.assertEqual([item.name for page in listing.pages for item in page.items],
+                         ['factory-v2-dev-promote-reports-r201-a1'])
+
+    def test_runs_are_listed_from_the_last_24_hours_only(self):
+        api = Api()
+        self.listed(api)
+        runs = [r.full_url for r in api.requests if '/runs?' in r.full_url]
+        self.assertEqual(len(runs), 1)
+        self.assertIn('created=%3E%3D2026-12-04T01%3A00%3A00Z', runs[0])
+
+    def test_the_transport_sends_get_to_the_api_host_with_the_token_in_the_header_only(self):
+        api = Api()
+        self.listed(api)
+        for request in api.requests:
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertTrue(request.full_url.startswith('https://api.github.com/repos/'))
+            self.assertEqual(request.get_header('Authorization'), 'Bearer t')
+            self.assertNotIn('Bearer', request.full_url)
+
+    def test_the_transport_refuses_another_host_a_traversal_and_another_api(self):
+        get = report.github_transport('t', Api().opener)
+        for path in ('https://evil.example/repos/a/b/actions/runs', '//evil.example/repos/a/b/actions/runs',
+                     '/repos/a/b/actions/../../../user', '/user', '/repos/a/b/issues', '/repos/a/b/actions/x y', ''):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                get(path)
+
+    def test_the_transport_does_not_follow_a_redirect(self):
+        handler = report._NoRedirect()
+        self.assertIsNone(handler.redirect_request(None, None, 302, 'Found', {}, 'https://evil.example/'))
+
+    def test_a_token_is_required(self):
+        for token in (None, ''):
+            with self.assertRaises(ValueError):
+                report.github_transport(token)
+
+
+class MainTests(unittest.TestCase):
+    def arguments(self, directory, **changes):
+        base = {'--reports': directory, '--contract-source': 'reference', '--op-id': 'op-promote-r9000-a1', '--window': WINDOW,
+                '--config-sha256': 'a' * 64, '--repository': REPOSITORY}
+        base.update(changes)
+        return [item for pair in base.items() for item in pair]
+
+    def test_the_arguments_are_checked_and_the_token_is_never_an_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, value in (('--op-id', 'op-recover-r1-a1'), ('--window', 'X'), ('--config-sha256', 'z'),
+                                ('--repository', 'nope'), ('--contract-source', 'official')):
+                with self.subTest(argument=name), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    report.main(self.arguments(directory, **{name: value}))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                report.main(self.arguments(directory) + ['--token', 'x'])
+
+    def test_without_a_token_the_step_refuses_with_3_and_writes_no_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for token in (None, ''):
+                with self.subTest(token=token), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(report.main(self.arguments(directory), token=token), 3)
+                self.assertFalse((Path(directory) / 'health-report.json').exists())
+
+    def test_the_reference_contract_of_the_script_is_the_fixture_byte_for_byte(self):
+        self.assertEqual(report.REFERENCE_CONTRACT, (ROOT / 'tests/fixtures/health/contract-reference.json').read_bytes())
+        self.assertEqual(report.REFERENCE_CONTRACT, CONTRACT)
+
+    def test_the_real_chain_with_the_fake_api_ends_in_a_state_and_prints_no_token(self):
+        obs = observation('H-2')
+        with tempfile.TemporaryDirectory() as directory:
+            op_id = write_reports(directory, obs)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = report.main(self.arguments(directory, **{'--op-id': str(op_id), '--config-sha256':
+                                                                obs.config_sha256}), token='secret-token',
+                                   opener=Api().opener)
+            self.assertIn(code, (0, 1, 2))
+            self.assertNotIn('secret-token', out.getvalue())
+            self.assertEqual(json.loads(out.getvalue())['contract_source'], 'reference')
+            self.assertTrue((Path(directory) / 'health-report.json').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

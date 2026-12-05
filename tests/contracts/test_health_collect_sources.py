@@ -278,18 +278,75 @@ class FitTests(Offline):
 
 
 class ProductionTests(unittest.TestCase):
+    # #49: the one place where the sources call the collector, to encode the catalog read without loss.
+    ENCODER = {'catalog_capture'}
+    ALLOWED_IMPORTS = {'collect', 'ActionsSources'}
+
     def test_production_calls_no_collector_and_declares_no_coherence(self):
         for path in PRODUCTION:
             tree = ast.parse(path.read_text(encoding='utf-8'))
-            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-            attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+            skipped = {id(node) for function in ast.walk(tree)
+                       if isinstance(function, ast.FunctionDef) and function.name in self.ENCODER
+                       for node in ast.walk(function)}
+            names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and id(node) not in skipped}
+            attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                          and id(node) not in skipped}
             imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
-                        for alias in node.names}
-            keywords = {keyword.arg for node in ast.walk(tree) if isinstance(node, ast.Call) for keyword in node.keywords}
+                        for alias in node.names} - (self.ALLOWED_IMPORTS if path.name == 'health_collect_sources.py'
+                                                    else set())
+            keywords = {keyword.arg for node in ast.walk(tree) if isinstance(node, ast.Call)
+                        and id(node) not in skipped for keyword in node.keywords}
             with self.subTest(module=path.name):
                 self.assertFalse((names | attributes | imported | keywords) & COLLECTOR)
                 self.assertFalse({node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
                                  & {'distroless_factory.adapters.health_capture'})
+
+    def test_the_encoder_never_asserts_coherence(self):
+        tree = ast.parse(PRODUCTION[0].read_text(encoding='utf-8'))
+        (function,) = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                       and node.name == 'catalog_capture']
+        coherent = [keyword.value for node in ast.walk(function) if isinstance(node, ast.Call)
+                    for keyword in node.keywords if keyword.arg == 'coherent']
+        self.assertEqual([getattr(value, 'value', None) for value in coherent], [False])
+
+
+class CatalogCaptureTests(unittest.TestCase):
+    """#49: the catalog the reading took is encoded without loss, and nothing else in the file is a reading."""
+
+    @staticmethod
+    def answer(name, args):
+        return StableObservation(DEV, args[1], None) if name == 'registry' else (() if name == 'receipts' else None)
+
+    def values(self, answer):
+        sources = load('health_collect_sources')
+        reads = sources.port_reads(Ports(answer), DEV, UNITS, lambda: None)
+        values = {'units': reads.units, 'states': reads.states(), 'stable': reads.stable(),
+                  'histories': reads.histories(), 'approval': reads.approval(), 'policy': reads.policy()}
+        return sources, values
+
+    def test_the_catalog_decodes_to_what_was_read(self):
+        sources, values = self.values(lambda name, args: StableObservation(DEV, args[1], None)
+                                      if name == 'registry' else (AccessDenied('denied') if name == 'states' else ()))
+        capture = sources.catalog_capture(values, OP)
+        catalog = decode_capture(capture, lambda path: b'{}').catalog
+        self.assertEqual(catalog.units, values['units'])
+        for name in ('states', 'stable', 'histories'):
+            self.assertEqual(dict(getattr(catalog, name)), values[name], name)
+        self.assertEqual((catalog.approval, catalog.policy), (None, None))
+
+    def test_every_other_section_of_the_file_is_unread_and_not_coherent(self):
+        sources, values = self.values(self.answer)
+        document = json.loads(sources.catalog_capture(values, OP))
+        self.assertEqual((document['plan']['read'], document['inspect']['read'], document['coherent']),
+                         ('INDETERMINATE', 'INDETERMINATE', False))
+        self.assertEqual(document['writes'], {})
+        self.assertEqual(document['scenario'], 'catalog-reading-only')
+
+    def test_a_catalog_with_a_credential_shape_is_refused_not_encoded(self):
+        sources, values = self.values(self.answer)
+        with mock.patch.object(sources, 'collect', side_effect=health_collection.CollectionRefused(
+                health_collection.Refusal.SECRET_SHAPE, 'x')), self.assertRaises(health_collection.CollectionRefused):
+            sources.catalog_capture(values, OP)
 
 
 class StepTests(Offline):
@@ -640,14 +697,20 @@ class StepTests(Offline):
                 self.assertEqual(guard['refused'], [])
                 self.assertTrue(guard['seen'])
         self.assertEqual(sorted(path.name for path in out.iterdir()),
-                         ['catalog.record.json', 'collection.json', 'inspect.exit', 'inspect.json',
-                          'inspect.record.json', 'inspect.stderr.txt', 'plan.exit', 'plan.json', 'plan.record.json',
-                          'plan.stderr.txt'])
+                         ['catalog.capture.json', 'catalog.record.json', 'collection.json', 'inspect.exit',
+                          'inspect.json', 'inspect.record.json', 'inspect.stderr.txt', 'plan.exit', 'plan.json',
+                          'plan.record.json', 'plan.stderr.txt'])
         self.assertEqual(json.loads((out / 'plan.json').read_bytes())['op_id'], str(OP))
         for path in out.glob('*.json'):
             if path.name in ('plan.json', 'inspect.json'):
                 continue   # the reports of the CLI as they came; the sanitize step of the workflow cleans them
             text = path.read_text(encoding='ascii')
+            if path.name == 'catalog.capture.json':
+                # #49: an HC-1 capture, the one file with the key (it asserts no coherence) and the receipts.
+                self.assertFalse(json.loads(text)['coherent'])
+                for identifier in (ACCOUNT, BUCKET, ROLE, 'arn:'):
+                    self.assertNotIn(identifier, text)
+                continue
             with self.subTest(record=path.name):
                 for identifier in (ACCOUNT, BUCKET, ROLE, 'arn:', 'coherent'):
                     self.assertNotIn(identifier, text)
