@@ -430,8 +430,9 @@ class Runner:
         return found
 
 
-STAGED = ('sbom/sbom-index.spdx.json', 'sbom/sbom-x86_64.spdx.json', 'validated-index.json', 'index.json',
-          'blobs/sha256/layer')
+STAGED = ('sbom/sbom-index.spdx.json', 'sbom/sbom-x86_64.spdx.json', 'validated-index.json', 'apko.lock.json',
+          'apko-lock-binding.json', 'index.json', 'blobs/sha256/layer')
+UPLOADED = 5      # the first five of STAGED go to sbom-and-build-inputs: the SBOMs, the validated index, the lock, its binding
 
 
 def check_staging(case, members):
@@ -454,7 +455,7 @@ def check_staging(case, members):
                             for path in (pipeline / folder).rglob('*') if path.is_file())
              for folder in ('upload-sbom', 'upload-layouts')}
     case.assertEqual(found['upload-sbom'], sorted(f'{name}.oci/{relative}' for name in members
-                                                 for relative in STAGED[:3]))
+                                                 for relative in STAGED[:UPLOADED]))
     case.assertEqual(found['upload-layouts'], sorted(f'{name}.oci/{relative}' for name in members
                                                     for relative in STAGED))
     case.assertEqual(sorted(path.name for path in pipeline.iterdir()), ['upload-layouts', 'upload-sbom'])

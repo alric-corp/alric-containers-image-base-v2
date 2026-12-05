@@ -286,11 +286,21 @@ jobs:
           done < "$RUNNER_TEMP/factory-v2/unit/members"
           for framework in "${members[@]}"; do
             mkdir -p "${framework}.oci/sbom"
+            # One lock per member, taken once: the build consumes these very bytes (#30). The lock lives in the layout
+            # directory, its SHA-256 is taken before the build, and the binding refuses a file that changed.
+            ../apko lock --arch x86_64,aarch64 \
+              --repository-append melange/packages \
+              --keyring-append melange/melange.rsa.pub \
+              --output "${framework}.oci/apko.lock.json" "frameworks/${framework}.yaml"
+            lock_sha256="$(python3 -B scripts/apko_lock_binding.py sha256 "${framework}.oci/apko.lock.json")"
             ../apko build --arch x86_64,aarch64 --sbom-path "${framework}.oci/sbom" \
               --repository-append melange/packages \
               --keyring-append melange/melange.rsa.pub \
+              --lockfile "${framework}.oci/apko.lock.json" \
               "frameworks/${framework}.yaml" "localhost/image-base-${framework}" "${framework}.oci"
             python3 -B scripts/oci_artifact.py prepare "${framework}.oci"
+            python3 -B scripts/apko_lock_binding.py bind --layout "${framework}.oci" --member "${framework}" \
+              --lock-sha256 "$lock_sha256" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --sha "$DISPATCH_SHA"
           done
 
       - name: Install the pinned Trivy
@@ -480,6 +490,8 @@ jobs:
             mkdir "upload-sbom/${member}.oci"
             cp -R "${member}.oci/sbom" "upload-sbom/${member}.oci/sbom"
             cp "${member}.oci/validated-index.json" "upload-sbom/${member}.oci/validated-index.json"
+            cp "${member}.oci/apko.lock.json" "upload-sbom/${member}.oci/apko.lock.json"
+            cp "${member}.oci/apko-lock-binding.json" "upload-sbom/${member}.oci/apko-lock-binding.json"
           done
           for member in "${members[@]}"; do
             mv "${member}.oci" "upload-layouts/${member}.oci"

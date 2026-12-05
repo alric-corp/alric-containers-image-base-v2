@@ -184,6 +184,26 @@ class BaselineSbomTests(unittest.TestCase):
         self.assertIn('exactly', self.refused(sbom_zip(members=MEMBERS + ('go1-26',)))['reason'])
         self.assertIn('exactly', self.refused(sbom_zip(arches=('x86_64',)))['reason'])
 
+    def test_the_apko_lock_and_its_binding_of_each_member_are_admitted_and_not_read(self):
+        """#384: the staging puts ``apko.lock.json`` and ``apko-lock-binding.json`` beside the SBOMs of each member; the reader admits exactly those two."""
+        locks = tuple((f'{member}.oci/{name}', garbage) for member in MEMBERS for name in ('apko.lock.json', 'apko-lock-binding.json')
+                      for garbage in ('not json at all',))
+        self.assertEqual(self.read(sbom_zip(extra=locks)), self.read(sbom_zip()))                      # same packages: the lock is never a source
+        self.assertEqual(self.read(sbom_zip(extra=locks[:1])), self.read(sbom_zip()))                  # one of them alone is admitted too
+
+    def test_any_other_name_beside_the_lock_is_still_refused(self):
+        for name in ('python3-13.oci/apko.lock.json.bak', 'python3-13.oci/sbom/apko.lock.json', 'python3-13.oci/other/apko.lock.json',
+                     'apko.lock.json', 'python3-13.oci/apko-lock-binding.json.', 'python3-13.oci/APKO.lock.json',
+                     'go1-26.oci/apko.lock.json', 'python3-13.oci/apko.lock.json/x'):
+            with self.subTest(name=name):
+                self.assertIn('does not know', self.refused(sbom_zip(extra=((name, '{}'),)))['reason'])
+
+    def test_a_lock_is_admitted_once_per_name(self):
+        twice = (('python3-13.oci/apko.lock.json', '{}'), ('python3-13.oci/apko.lock.json', '{}'))
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')                                                          # zipfile warns about the duplicate name
+            self.assertIn('does not know', self.refused(sbom_zip(extra=twice))['reason'])
+
     def test_a_file_the_reader_does_not_know_and_a_repeated_sbom_are_refused(self):
         self.assertIn('does not know', self.refused(sbom_zip(extra=(('python3-13.oci/sbom/sbom-riscv64.spdx.json', '{}'),)))['reason'])
         self.assertIn('does not know', self.refused(sbom_zip(extra=(('notes.txt', 'x'),)))['reason'])

@@ -33,6 +33,7 @@ PIN = re.compile(r'^[\w.-]+/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}$')
 EXPECTED_RUN = '"$GATE_PYTHON" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/identity_gate.py"'
 CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
+PERMISSIONS = '  contents: read\n  pull-requests: read\n  checks: write\n  statuses: write\n'
 
 
 def load_script(name, path):
@@ -75,8 +76,8 @@ def violations(text):
     if other != ['pull_request_target']:
         problems.append(f'other triggers: {other}')
     perms = re.search(r'(?m)^permissions:\n((?:  [\w-]+: \w+\n)+)', body + '\n')
-    if perms is None or perms.group(1) != '  contents: read\n  pull-requests: read\n  checks: write\n':
-        problems.append('top-level permissions are not exactly contents read, pull-requests read, checks write')
+    if perms is None or perms.group(1) != PERMISSIONS:
+        problems.append('top-level permissions are not exactly contents read, pull-requests read, checks write, statuses write')
     if len(re.findall(r'(?m)^\s+permissions:', body)) != 0 or len(re.findall(r'(?m)^permissions:', body)) != 1:
         problems.append('permissions are set in more than one place')
     for pattern, what in ((r'secrets', 'secrets'), (r'actions/cache', 'a cache'), (r'(?m)^\s+cache(-dependency-path)?:', 'a cache key'),
@@ -160,10 +161,11 @@ class TheWorkflow(unittest.TestCase):
             ('    branches: [develop]\n', '    branches: [develop, main]\n', 'trigger'),
             ('on:\n  pull_request_target:\n', 'on:\n  pull_request:\n', 'trigger'),
             ('on:\n  pull_request_target:\n', 'on:\n  workflow_dispatch:\n  pull_request_target:\n', 'other triggers'),
-            ('  checks: write\n', '  checks: write\n  statuses: write\n', 'permissions'),
+            ('  checks: write\n', '', 'permissions'),
+            ('  statuses: write\n', '', 'permissions'),
             ('  pull-requests: read\n', '  pull-requests: write\n', 'permissions'),
             ('  contents: read\n', '  contents: write\n', 'permissions'),
-            ('  contents: read\n  pull-requests: read\n  checks: write\n', '  contents: read\n  pull-requests: read\n  checks: write\n  id-token: write\n', 'permissions'),
+            (PERMISSIONS, PERMISSIONS + '  id-token: write\n', 'permissions'),
             ('jobs:\n  gate:\n', 'jobs:\n  gate:\n    permissions:\n      contents: write\n', 'more than one place'),
             ('          GATE_TOKEN: ${{ github.token }}\n', '          GATE_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n', 'secrets'),
             ('          fetch-depth: 1\n', '          fetch-depth: 1\n          ref: ${{ github.head_ref }}\n', 'head'),
@@ -211,8 +213,9 @@ class TheWorkflow(unittest.TestCase):
             if path.name == 'identity-gate.yml':
                 continue
             for line in path.read_text(encoding='utf-8').splitlines():
-                self.assertNotEqual(re.sub(r'^\s*(-\s+)?name:\s*', '', line).strip().strip('\'"'), gate.CHECK_NAME if 'name:' in line else None,
-                                    f'{path.name}: {line}')
+                if 'name:' in line:
+                    name = re.sub(r'^\s*(-\s+)?name:\s*', '', line).strip().strip('\'"')
+                    self.assertNotIn(name, {gate.CHECK_NAME, gate.VERDICT_CONTEXT}, f'{path.name}: {line}')
 
     def test_the_gate_is_the_only_pull_request_target_workflow_and_the_only_one_with_checks_write(self):
         for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
@@ -220,7 +223,7 @@ class TheWorkflow(unittest.TestCase):
             if path.name == 'identity-gate.yml':
                 continue
             self.assertNotIn('pull_request_target', '\n'.join(code_lines(text)), path.name)
-            self.assertNotRegex('\n'.join(code_lines(text)), r'checks:\s*write', path.name)
+            self.assertNotRegex('\n'.join(code_lines(text)), r'(?:checks|statuses):\s*write', path.name)
 
 
 class TheScript(unittest.TestCase):
@@ -257,15 +260,13 @@ class TheScript(unittest.TestCase):
         for name in ('GITHUB_API_URL', 'GATE_REMOTE', 'GITHUB_SERVER_URL', 'GITHUB_REF_NAME'):
             self.assertNotIn(name, code, name)
         self.assertEqual(sorted(set(re.findall(r"environ(?:\.get)?[\[(]'(\w+)'", code))),
-                         ['GATE_PYTHON', 'GATE_TOKEN', 'GITHUB_EVENT_PATH', 'GITHUB_WORKSPACE', 'PATH'])  # PATH only to find git
+                         ['GATE_PYTHON', 'GATE_TOKEN', 'GITHUB_EVENT_PATH', 'GITHUB_RUN_ID', 'GITHUB_WORKSPACE', 'PATH'])
 
     def test_the_check_is_written_on_the_head_sha_of_the_event_and_nowhere_else(self):
-        # the verdict and the failure of an error: a pull request that is not open gets NO check (a check belongs to the SHA)
-        self.assertEqual(len(re.findall(r'api\.create_check\(', self.TEXT)), 2)
+        reports = re.findall(r"api\.(create_check|create_verdict_status)\(([^,]+), ([^,]+),", self.TEXT)
+        self.assertEqual(reports, [('create_check', "event['head_sha']", 'conclusion'),
+                                   ('create_verdict_status', "event['head_sha']", 'conclusion')])
         self.assertNotIn("'neutral'", self.TEXT)
-        for match in re.finditer(r'api\.create_check\(([^,]+),', self.TEXT):
-            self.assertEqual(match.group(1), "event['head_sha']")
-        self.assertNotIn('base_sha', ''.join(re.findall(r'create_check\([^)]*\)', self.TEXT)))
 
     def test_the_check_name_is_the_one_of_the_settings(self):
         self.assertEqual(gate.CHECK_NAME, 'identity-gate')
@@ -729,10 +730,7 @@ class TheCodeowners(unittest.TestCase):
         matrix = json.loads((ROOT / 'pipeline' / 'identity' / 'matriz-identidades-autonomia.json').read_text(encoding='utf-8'))
         pinned = matrix['rules']['pull_request_target_allowed']
         self.assertEqual(list(pinned), ['identity-gate.yml'])
-        current = hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()
-        self.assertEqual(current, '43c22a582e9f96e5fa4999ee590f756772fc28038b6092635ec3ab76ec35abb9')
-        successor = 'e443546d73362fbd9ccf35e5fd142b2f9abf7295a2b96b179661d4e75daa13af'
-        self.assertEqual(pinned['identity-gate.yml'], sorted([current, successor]))
+        self.assertEqual(pinned['identity-gate.yml'], [hashlib.sha256(WORKFLOW.read_bytes()).hexdigest()])
 
     def test_every_real_protected_file_on_disk_is_covered(self):
         for folder in (item.rstrip('/') for item in gate.PROTECTED_PREFIXES if (ROOT / item).is_dir()):

@@ -50,7 +50,7 @@ def api_attempt(run, workflow, sha, started, completed):
             'run_started_at': started, 'updated_at': completed}
 
 
-def independent_observation():
+def independent_observation(*, lock_package_version=None):
     """Inert wire documents for the unit tests. The real replay is recorded separately."""
     members = [UNIT, UNIT + '-dev']
     release, op = 'r91-a1', 'op-promote-r92-a1'
@@ -77,11 +77,30 @@ def independent_observation():
         subjects_by_path = {inputs.baseline.INDEX_SBOM: digest}
         subjects_by_path.update({path: platforms[platform] for platform, path in inputs.baseline.PLATFORMS})
         for name, subject in subjects_by_path.items():
-            raw = document({'spdxVersion': 'SPDX-2.3', 'name': f'{member}/{name}'})
+            sbom = {'spdxVersion': 'SPDX-2.3', 'name': f'{member}/{name}'}
+            arch = next((arch for arch, path in inputs.apko.SBOM_OF.items() if path == name), None)
+            if lock_package_version and arch:
+                sbom['packages'] = [{'externalRefs': [
+                    {'referenceLocator': f'pkg:apk/wolfi/{member}@1-r0?arch={arch}'}
+                ]}]
+            raw = document(sbom)
             build_entries.append((f'{member}.oci/{name}', raw))
             sboms.append({'path': name, 'subject': subject, 'sha256': inputs.sha256(raw)})
         build_entries.append((f'{member}.oci/validated-index.json',
                               document({'digest': digest, 'platforms': platforms, 'sboms': sboms})))
+        if lock_package_version:
+            packages = [{'name': member, 'version': lock_package_version, 'architecture': arch,
+                         'url': f'https://packages.wolfi.dev/os/{arch}/{member}-{lock_package_version}.apk'}
+                        for arch in inputs.PLATFORMS]
+            lock = document({'version': 'v1', 'contents': {'packages': packages}})
+            binding = {
+                'record': 'apko-lock-binding', 'schema_version': 1, 'run': '91', 'attempt': '1', 'sha': 'a' * 40,
+                'member': member, 'index_digest': digest, 'platforms': platforms,
+                'lock': {'path': 'apko.lock.json', 'sha256': inputs.sha256(lock), 'bytes': len(lock), 'version': 'v1',
+                         'packages': {arch: 1 for arch in inputs.PLATFORMS}},
+            }
+            build_entries.extend([(f'{member}.oci/apko.lock.json', lock),
+                                  (f'{member}.oci/apko-lock-binding.json', document(binding))])
     report = {
         'record': 'independent-promotion-observation-dev', 'schema_version': 1, 'environment': 'DEV',
         'complete': True, 'exit_code': 0, 'account_matches_expected': True, 'units': [UNIT],
@@ -164,11 +183,96 @@ class StableAssembly(unittest.TestCase):
         for member in unit['membros']:
             self.assertEqual(member['digest'], expected[member['membro']]['digest'])
             self.assertEqual(set(member['plataformas']), {'x86_64', 'aarch64'})
+            self.assertTrue(member['lock_apko']['missing'])
+            self.assertEqual(inputs.lock_proof(member['lock_apko']),
+                             {'estado': 'INDISPONIVEL', 'codigo': 'LOCK_APKO_AUSENTE_NO_BUILD'})
             for platform, detail in member['plataformas'].items():
                 path = Path(detail['sbom']['arquivo'])
                 self.assertEqual(inputs.sha256(path.read_bytes()), detail['sbom']['sha256'])
                 oci = 'linux/amd64' if platform == 'x86_64' else 'linux/arm64'
                 self.assertEqual(detail['digest_plataforma'], expected[member['membro']]['platforms'][oci])
+
+    def test_the_collector_writes_the_wolfi_manifest_from_the_original_bound_build_zip(self):
+        _, self.sbom = independent_observation(lock_package_version='1-r0')
+        self.stage()
+        out = self.path / 'out'
+        with patch.dict(inputs.os.environ, {'GITHUB_OUTPUT': str(self.path / 'github-output'),
+                                            'GITHUB_REPOSITORY_ID': str(PRODUCER.repository_id),
+                                            'GITHUB_REPOSITORY_OWNER_ID': str(PRODUCER.owner_id),
+                                            'GITHUB_TOKEN': 'test-token'}, clear=True), \
+                patch.object(inputs, 'GitHubEvidence', return_value=self.github), \
+                patch.object(inputs, 'now_utc', return_value=self.now):
+            self.assertEqual(inputs.main(['collect', '--read-runs', f'{UNIT}={self.reader_run}', '--out', str(out)]), 0)
+        manifest, parsed = inputs.locks.load(out / inputs.LOCK_MANIFEST)
+        staged = inputs.strict_document((out / inputs.STAGED).read_bytes())
+        [unit] = staged['unidades']
+        self.assertEqual(manifest['locks'], [member['lock_apko'] for member in unit['membros']])
+        self.assertEqual([entry['variant'] for entry in parsed], ['prod', 'dev'])
+        with zipfile.ZipFile(io.BytesIO(self.sbom)) as original:
+            for entry, loaded, observed in zip(manifest['locks'], parsed, self.read['members'], strict=True):
+                source = entry['build']
+                self.assertEqual((source['run_id'], source['run_attempt'], source['commit']),
+                                 (self.build_run.run, self.build_run.attempt, self.read['source_sha']))
+                self.assertEqual(source['release'], self.read['release_id'])
+                self.assertEqual(source['artifact_digest'], 'sha256:' + inputs.sha256(self.sbom))
+                self.assertEqual((source['member'], source['index_digest'], source['platforms']),
+                                 (observed['member'], observed['digest'], observed['platforms']))
+                self.assertEqual(Path(entry['path']).read_bytes(), original.read(source['lock_member']))
+                self.assertEqual(source['binding_sha256'], inputs.sha256(original.read(source['binding_member'])))
+                self.assertEqual(loaded['status'], 'read')
+                self.assertEqual({package['channel'] for package in loaded['packages']}, {'wolfi'})
+                self.assertEqual(inputs.lock_proof(entry), {
+                    'estado': 'DISPONIVEL', 'sha256': entry['expected_sha256'], 'membro_zip': source['lock_member'],
+                    'vinculo_zip': source['binding_member'], 'vinculo_sha256': source['binding_sha256'],
+                })
+        Path(manifest['locks'][0]['path']).write_bytes(b'changed')
+        self.assertEqual(inputs.lock_proof(manifest['locks'][0]),
+                         {'estado': 'INDISPONIVEL', 'codigo': 'LOCK_APKO_ALTERADO_APOS_COLETA'})
+        with self.assertRaises(inputs.locks.LockError):
+            inputs.locks.load(out / inputs.LOCK_MANIFEST)
+
+    def test_a_partial_pair_or_binding_from_another_member_run_or_platform_never_supplies_a_lock(self):
+        _, raw = independent_observation(lock_package_version='1-r0')
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        binding_name = f'{UNIT}.oci/apko-lock-binding.json'
+        lock_name = f'{UNIT}.oci/apko.lock.json'
+        for case, update in (
+                ('run', {'run': '92'}), ('attempt', {'attempt': '2'}), ('sha', {'sha': 'b' * 40}),
+                ('member', {'member': f'{UNIT}-dev'}), ('index', {'index_digest': 'sha256:' + '1' * 64}),
+                ('platform', {'platforms': {'linux/amd64': 'sha256:' + '2' * 64}}),
+                ('schema', {'schema_version': True}), ('lock-bytes', {}), ('partial', {})):
+            with self.subTest(case=case):
+                files = dict(original)
+                if case == 'partial':
+                    del files[binding_name]
+                elif case == 'lock-bytes':
+                    files[lock_name] += b'\n'
+                else:
+                    files[binding_name] = document({**json.loads(files[binding_name]), **update})
+                self.sbom = zipped(files.items())
+                self.stage()
+                out = self.path / case
+                result = inputs.collect(self.github, f'{UNIT}={self.reader_run}', out, {UNIT}, self.now)
+                self.assertEqual(result['indisponiveis'], {})
+                [unit] = result['unidades']
+                prod, dev = unit['membros']
+                self.assertEqual(inputs.lock_proof(prod['lock_apko']), {
+                    'estado': 'INDISPONIVEL', 'codigo': 'VINCULO_LOCK_APKO_INCOMPLETO' if case == 'partial'
+                    else 'VINCULO_LOCK_APKO_DIVERGENTE',
+                })
+                self.assertFalse((out / UNIT / f'{UNIT}.apko.lock.json').exists())
+                self.assertEqual(inputs.lock_proof(dev['lock_apko'])['estado'], 'DISPONIVEL')
+                self.assertTrue(Path(prod['plataformas']['x86_64']['sbom']['arquivo']).is_file())
+
+    def test_a_correctly_bound_lock_disagreeing_with_the_spdx_is_unavailable(self):
+        _, self.sbom = independent_observation(lock_package_version='2-r0')
+        got = self.stage_and_collect()
+        [unit] = got['unidades']
+        for member in unit['membros']:
+            self.assertEqual(inputs.lock_proof(member['lock_apko']),
+                             {'estado': 'INDISPONIVEL', 'codigo': 'LOCK_APKO_DIVERGE_DO_SPDX'})
+            self.assertTrue(Path(member['plataformas']['aarch64']['sbom']['arquivo']).is_file())
 
     def test_stale_or_wrong_attempt_never_reaches_promotion_or_build(self):
         expired = self.stage_and_collect(now=self.now + timedelta(days=1))

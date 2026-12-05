@@ -56,19 +56,31 @@ class GitHub:
         self.first = {}                   # run id -> body of its first attempt, when it differs from the run
         self.fail = set()
         self.asked = []
+        # The admissions of the slots (#179/7429412689). None: the run ``admitted_as`` (run, attempt, sha) holds the admission of
+        # every slot, listed by its run and by the name of the slot, its ZIP in the fetcher. A list replaces both listings: each run
+        # lists its own rows, the name lists every row. ``global_lag``: the listing by name answers 0/0 (#179/7432045159).
+        self.admissions = None
+        self.admitted_as = (RUN, ATTEMPT, SHA)
+        self.global_lag = False
+        self.fetcher = None
 
     def get(self, path, query):
         self.asked.append((path, dict(query)))
         if any(path.startswith(prefix) for prefix in self.fail):
             return 500, {}
         base = f'/repos/{R}'
+        if path == f'{base}/actions/artifacts':
+            rows = self.admissions if self.admissions is not None else [admission(self.fetcher, query['name'], *self.admitted_as)]
+            rows = [] if self.global_lag else [row for row in rows if row['name'] == query['name']]
+            return 200, {'total_count': len(rows), 'artifacts': rows}
         if path == f'{base}/actions/workflows/cycle-schedule.yml/runs':
             return 200, {'total_count': len(self.schedule_runs), 'workflow_runs': self.schedule_runs}
         if path.startswith(f'{base}/actions/workflows/') and path.endswith('/runs'):
             rows = self.children.get(path.split('/')[-2], [])
             return 200, {'total_count': len(rows), 'workflow_runs': rows}
         if path.startswith(f'{base}/actions/runs/') and path.endswith('/artifacts'):
-            rows = self.artifacts.get(int(path.split('/')[-2]), [])
+            run = int(path.split('/')[-2])
+            rows = list(self.artifacts.get(run, [])) + self.admissions_of(run)
             return 200, {'total_count': len(rows), 'artifacts': rows}
         if path == f'{base}/actions/runs':
             rows = self.active.get(query['status'], [])
@@ -83,6 +95,14 @@ class GitHub:
             return (200, run) if run else (404, {})
         raise AssertionError(path)
 
+    def admissions_of(self, run):
+        if self.admissions is not None:
+            return [row for row in self.admissions if row['workflow_run']['id'] == run]
+        if run != self.admitted_as[0]:
+            return []
+        start = int(datetime(2026, 12, 4, tzinfo=timezone.utc).timestamp()) + 17 * 60
+        return [admission(self.fetcher, link.admission_name(start + hours * 3600), *self.admitted_as) for hours in range(0, 72, 2)]
+
 
 class Fetcher:
     def __init__(self):
@@ -91,6 +111,19 @@ class Fetcher:
     def artifact_zip(self, repository, artifact_id):
         assert repository == R
         return self.zips[artifact_id]
+
+
+def admission(fetcher, slot_name, run=RUN, attempt=ATTEMPT, sha=SHA, artifact_id=None, **changes):
+    """The admission of a slot that the evaluate job of ``run`` uploaded (cycle_schedule.Admission), its ZIP in the fetcher;
+    ``changes`` alter its document only."""
+    name = slot_name
+    document = {'record': 'cycle-schedule-admission', 'schema_version': 1, 'repository': R, 'state': 'ADMITTED', 'code': None,
+                'name': name, 'run_id': run, 'attempt': attempt, 'sha': sha, **changes}
+    raw = zipped('admission.json', document)
+    identifier = artifact_id or 8000 + len(fetcher.zips)
+    fetcher.zips[identifier] = raw
+    return {'id': identifier, 'name': name, 'expired': False, 'workflow_run': {'id': run, 'head_sha': sha},
+            'digest': 'sha256:' + hashlib.sha256(raw).hexdigest(), 'created_at': '2026-12-05T08:18:00Z'}
 
 
 def run_body(run_id, workflow, title, status='completed', sha=SHA):
@@ -103,6 +136,7 @@ def run_body(run_id, workflow, title, status='completed', sha=SHA):
 class Base(unittest.TestCase):
     def setUp(self):
         self.github, self.fetcher = GitHub(), Fetcher()
+        self.github.fetcher = self.fetcher
         self.next_artifact = 1000
         self.github.schedule_runs.append(self.schedule_row(RUN))
         self.now = at(8, 20)
@@ -163,8 +197,10 @@ class Base(unittest.TestCase):
 class Authorization(Base):
     def test_only_its_own_activation_on_develop_of_this_repository(self):
         self.link()
+        self.link(SCHEDULE_CRON='32 */2 * * *')            # the second opportunity of the slot (#179/7429412689)
         self.link(GITHUB_EVENT_NAME='workflow_dispatch', SELF_HEALING_SCHEDULE_ENABLED='', SELF_HEALING_STEP='true')
-        for changes in ({'SELF_HEALING_SCHEDULE_ENABLED': ''}, {'SCHEDULE_CRON': '17 11 * * *'}, {'GITHUB_REF': 'refs/heads/x'},
+        for changes in ({'SELF_HEALING_SCHEDULE_ENABLED': ''}, {'SCHEDULE_CRON': '17 11 * * *'}, {'SCHEDULE_CRON': '32 */3 * * *'},
+                        {'SCHEDULE_CRON': ''}, {'GITHUB_REF': 'refs/heads/x'},
                         {'GITHUB_EVENT_NAME': 'push'}, {'GITHUB_REPOSITORY': 'other/repo'},
                         {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'SELF_HEALING_STEP': 'false'},
                         {'GITHUB_SHA': 'nope'}, {'GITHUB_RUN_ID': '0'}):
@@ -532,6 +568,123 @@ class Send(Base):
                     self.link().send(name, artifact_id, digest, self.dir / 'r.json', transport, lambda _: None)
                 self.assertEqual(hold.exception.code, 'SELF_HEALING_INTENT_MISMATCH')
         transport.dispatch.assert_not_called()
+
+
+class SlotAdmission(Base):
+    """Two opportunities per logical slot, one step per slot (#179/7429412689): only the attempt that holds the admission of
+    its slot reads the chain, so the other opportunity of a consumed slot never advances a daily step again."""
+
+    SECOND = '32 */2 * * *'
+
+    def prepare(self, **env):
+        return self.link(**env).prepare(self.dir / 'intent.json')
+
+    def admissions_asked(self):
+        return [query['name'] for path, query in self.github.asked if path == f'/repos/{R}/actions/artifacts']
+
+    def own_listing_read(self):
+        return any(path == f'/repos/{R}/actions/runs/{RUN}/artifacts' for path, _ in self.github.asked)
+
+    def completed_detection(self, run=800):
+        """The 08:17Z slot already took the detection (run ``run``) and the detection concluded: the summary is due next."""
+        intent = self.prior('deteccao', run, receipt=link.SENT, child=500)
+        self.github.runs[500] = run_body(500, link.DETECTION, intent['titulo'])
+        self.detection_artifact(500)
+
+    def test_the_slot_of_both_opportunities_is_the_one_of_the_evaluator(self):
+        schedule = link.runner._sibling('cycle_schedule')
+        self.assertEqual(link.SCHEDULE_CRONS, schedule.SCHEDULE_CRONS)
+        self.assertEqual({cron: offset for cron, offset in link.SLOT_OFFSETS.items() if offset}, schedule.SECOND_OPPORTUNITY)
+        self.assertEqual(set(link.SLOT_OFFSETS), set(schedule.SCHEDULE_CRONS))
+        self.assertEqual(link.ADMISSION_PREFIX, schedule.ADMISSION_PREFIX)
+        start = at(0) - 86400
+        for cron in link.SCHEDULE_CRONS:
+            for seconds in range(0, 3 * 86400, 7 * 60 + 13):
+                now = start + seconds
+                with self.subTest(cron=cron, now=now):
+                    slot = link.slot_of(cron, now)
+                    self.assertEqual(slot, schedule.slot_of({'event': 'schedule', 'cron': cron}, now))
+                    self.assertEqual(link.admission_name(slot), schedule.admission_name(slot))
+        self.assertEqual(link.admission_name(link.slot_of(self.SECOND, at(8, 40))), 'cycle-schedule-admission-20261205T0817Z')
+        self.assertEqual(link.admission_name(link.slot_of(self.SECOND, at(8, 31))), 'cycle-schedule-admission-20261205T0617Z')
+        self.assertEqual(link.admission_name(link.slot_of('17 */2 * * *', at(0, 5))), 'cycle-schedule-admission-20261204T2217Z')
+
+    def test_the_second_opportunity_takes_the_step_of_a_slot_only_it_delivered(self):
+        self.now = at(8, 40)
+        self.assertEqual(self.prepare(SCHEDULE_CRON=self.SECOND), {'action': 'DETECCAO', 'motivo': '', 'intent_key': f'{DAY}-deteccao'})
+        self.assertEqual(self.admissions_asked(), ['cycle-schedule-admission-20261205T0817Z'])
+
+    def test_the_other_opportunity_of_a_consumed_slot_never_advances_the_chain_again(self):
+        self.completed_detection()
+        self.now = at(8, 47)
+        name = 'cycle-schedule-admission-20261205T0817Z'
+        # The control: the attempt that holds the admission would take the summary, the next step of the day.
+        self.github.admissions = [admission(self.fetcher, name)]
+        self.assertEqual(self.prepare(SCHEDULE_CRON=self.SECOND)['action'], 'RESUMO')
+        (self.dir / 'intent.json').unlink()
+        rerun = {'GITHUB_RUN_ATTEMPT': str(ATTEMPT + 1)}
+        held = {'another run (the first opportunity)': ([admission(self.fetcher, name, run=801)], {}),
+                'a re-run of the admitted run (its attempt 1 holds the slot)': ([admission(self.fetcher, name)], rerun),
+                'this run on another commit': ([admission(self.fetcher, name, sha='b' * 40)], {}),
+                'a document of another attempt': ([admission(self.fetcher, name, attempt=ATTEMPT + 1)], {}),
+                'a document of another slot': ([admission(self.fetcher, name, name='cycle-schedule-admission-20261205T1017Z')], {}),
+                'a document that is not an admission': ([admission(self.fetcher, name, state='DUPLICATE')], {}),
+                'an expired admission': ([dict(admission(self.fetcher, name), expired=True)], {}),
+                'no admission (its admission was a HOLD)': ([], {})}
+        for case, (rows, env) in held.items():
+            for cron in (self.SECOND, '17 */2 * * *'):
+                with self.subTest(case, cron=cron):
+                    self.github.admissions, self.github.asked = rows, []
+                    self.assertEqual(self.prepare(SCHEDULE_CRON=cron, **env),
+                                     {'action': 'NOTHING_DUE', 'motivo': 'SLOT_NAO_ADMITIDO', 'intent_key': ''})
+                    self.assertTrue(self.own_listing_read())
+                    self.assertIn(self.admissions_asked(), ([], [name]))
+                    self.assertFalse(any('/actions/workflows/' in path or path.endswith('/actions/runs')
+                                         for path, _ in self.github.asked))     # the chain is not even read
+                    self.assertFalse((self.dir / 'intent.json').exists())
+
+    def test_an_unread_or_ambiguous_admission_never_takes_a_step(self):
+        name = 'cycle-schedule-admission-20261205T0817Z'
+        for failing in (f'/repos/{R}/actions/runs/{RUN}/artifacts', f'/repos/{R}/actions/artifacts'):
+            with self.subTest(failing=failing):
+                self.github.fail = {failing}
+                with self.assertRaises(link.Deferred) as deferred:
+                    self.prepare()
+                self.assertEqual((deferred.exception.code, deferred.exception.detail), ('LEITURA_DA_ADMISSAO_FALHOU', [name]))
+        self.github.fail = set()
+        self.github.admissions = [admission(self.fetcher, name), admission(self.fetcher, name, artifact_id=8999)]
+        for lag in (False, True):                                    # this run lists two admissions of the slot
+            with self.subTest(global_lag=lag):
+                self.github.global_lag = lag
+                with self.assertRaises(link.Hold) as hold:
+                    self.prepare()
+                self.assertEqual(hold.exception.code, 'SELF_HEALING_SLOT_AMBIGUOUS')
+        self.github.global_lag = False
+        self.github.admissions = [admission(self.fetcher, name), admission(self.fetcher, name, run=801)]
+        with self.assertRaises(link.Hold) as hold:
+            self.prepare()
+        self.assertEqual(hold.exception.code, 'SELF_HEALING_SLOT_AMBIGUOUS')
+        self.assertFalse((self.dir / 'intent.json').exists())
+
+    def test_a_row_of_this_listing_that_names_another_run_is_not_its_admission(self):
+        name = 'cycle-schedule-admission-20261205T0817Z'
+        row = admission(self.fetcher, name)                         # its document names this run and attempt
+        row['workflow_run'] = {'id': 801, 'head_sha': SHA}
+        self.github.admissions, self.github.artifacts[RUN] = [], [row]
+        self.assertEqual(self.prepare(), {'action': 'NOTHING_DUE', 'motivo': 'SLOT_NAO_ADMITIDO', 'intent_key': ''})
+
+    def test_a_listing_by_name_that_lags_does_not_hide_the_admission_of_this_run(self):
+        # #179/7432045159: the listing of the repository by name answers 0/0 while the run lists its own admission.
+        self.github.global_lag = True
+        self.now = at(8, 40)
+        self.assertEqual(self.prepare(SCHEDULE_CRON=self.SECOND)['action'], 'DETECCAO')
+        self.assertTrue(self.own_listing_read())
+        self.assertEqual(self.admissions_asked(), ['cycle-schedule-admission-20261205T0817Z'])
+
+    def test_a_manual_proof_reads_no_admission(self):
+        out = self.prepare(GITHUB_EVENT_NAME='workflow_dispatch', SELF_HEALING_STEP='true')
+        self.assertEqual(out['action'], 'DETECCAO')
+        self.assertEqual(self.admissions_asked(), [])
 
 
 class CommandLine(Base):

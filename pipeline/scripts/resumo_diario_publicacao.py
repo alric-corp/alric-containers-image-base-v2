@@ -487,10 +487,37 @@ def schedule_decision(github, run, now):
             'atrasado': trigger['late_start'], 'holds': [{'unidade': row['unit'], 'codigo': row['code']} for row in holds]}
 
 
+def schedule_duplicate(github, run):
+    """A run of the other opportunity of a slot already admitted (#179/7429412689): it has no decision, only the receipt of
+    the duplicate, authenticated like a decision and bound to this run, its first attempt and its commit."""
+    source = 'AGENDAMENTO'
+    listing = github.json('GET', f'/actions/runs/{run["id"]}/artifacts', {'per_page': PAGE})
+    artifacts = listing.get('artifacts') if isinstance(listing, dict) else None
+    if (not isinstance(artifacts, list) or type(listing.get('total_count')) is not int
+            or listing['total_count'] != len(artifacts) or len(artifacts) > PAGE):
+        raise ReadFailed(source, 'LISTAGEM_INCOMPLETA')
+    pattern = re.compile(rf'{re.escape(schedule.DUPLICATE_PREFIX)}([0-9]{{8}}T[0-9]{{4}}Z)-r{run["id"]}-a1')
+    keys = {found[1] for found in (pattern.fullmatch(item['name']) for item in artifacts
+                                   if isinstance(item, dict) and isinstance(item.get('name'), str)) if found}
+    if len(keys) != 1:
+        raise ReadFailed(source, 'SEM_ARTIFACT')
+    key, = keys
+    document, proof = attempt_document(github, run, f'{schedule.DUPLICATE_PREFIX}{key}-r', 'duplicate.json', source)
+    admission = document.get('admission') if isinstance(document, dict) else None
+    if (not isinstance(admission, dict) or document.get('record') != schedule.DUPLICATE_RECORD
+            or document.get('schema_version') != schedule.SCHEMA or document.get('repository') != schedule.REPOSITORY
+            or document.get('state') != 'DUPLICATE' or document.get('slot_key') != key
+            or (document.get('run_id'), document.get('attempt'), document.get('sha')) != (run['id'], 1, run['head_sha'])
+            or document.get('cron') not in schedule.SCHEDULE_CRONS or type(admission.get('run_id')) is not int):
+        raise ReadFailed(source, 'DECISAO_RECUSADA')
+    return {**proof, 'slot': document.get('slot'), 'admitido_por': admission['run_id']}
+
+
 def latest_slot(now):
-    # The evaluator declares the daily crons and how much lateness is admissible.
+    # The evaluator declares the daily logical slots and how much lateness is admissible. The second opportunity of a slot
+    # is not another slot.
     cutoff = now.timestamp() - schedule.LATE_START_SECONDS
-    return rd._text(datetime.fromtimestamp(max(schedule.previous_slot(cron, cutoff) for cron in schedule.SCHEDULE_CRONS),
+    return rd._text(datetime.fromtimestamp(max(schedule.previous_slot(cron, cutoff) for cron in schedule.SLOT_CRONS),
                                            tz=timezone.utc))
 
 
@@ -505,7 +532,7 @@ def read_schedule(github, now):
     if (not isinstance(rows, list) or type(listing.get('total_count')) is not int
             or listing['total_count'] != len(rows) or len(rows) > PAGE):
         raise ReadFailed(source, 'LISTAGEM_INCOMPLETA')
-    observations, readings, failures, pending = [], [], [], []
+    observations, readings, failures, pending, duplicates = [], [], [], [], []
     ids = set()
     incomplete = False
     for row in rows:
@@ -522,7 +549,14 @@ def read_schedule(github, now):
                 continue
             if not isinstance(run.get('conclusion'), str) or not run['conclusion']:
                 raise ReadFailed(source, 'EXECUCAO_SEM_CONCLUSAO')
-            decision = schedule_decision(github, run, now)
+            try:
+                decision = schedule_decision(github, run, now)
+            except ReadFailed as error:
+                if error.code != 'SEM_ARTIFACT':
+                    raise
+                # No decision: only an authenticated duplicate of an admitted slot is not a failed reading.
+                duplicates.append(schedule_duplicate(github, run))
+                continue
         except ReadFailed as error:
             incomplete = True
             readings.append(_notice(error, source))
@@ -551,7 +585,8 @@ def read_schedule(github, now):
     else:
         status = 'CRON_AUSENTE'
         readings.append({'fonte': source, 'codigo': status})
-    return {'estado': status, 'slot_devido': slot, 'avaliacoes': observations, 'pendentes': pending}, readings, failures
+    return {'estado': status, 'slot_devido': slot, 'avaliacoes': observations, 'pendentes': pending,
+            'duplicatas': duplicates}, readings, failures
 
 
 # --- the chain failures -------------------------------------------------------------------------------
