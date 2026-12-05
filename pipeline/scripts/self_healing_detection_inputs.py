@@ -594,6 +594,9 @@ def unavailable(out, code, failed=None, selection_mode=None):
 
 def apply_availability(report, evidence, missing, database, selection_mode=None, *, monitor=None):
     monitor = monitor or {'estado': 'INDISPONIVEL', 'codigo': 'MONITOR_SEM_AVALIACAO'}
+    # The daily summary distinguishes an admitted report from absent evidence. The report's
+    # partial verdict stays in the evidence and keeps the overall detection partial.
+    monitor_input = 'INDISPONIVEL' if monitor['estado'] == 'INDISPONIVEL' else 'DISPONIVEL'
     for row in report['unidades']:
         code = missing.get(row['unidade'])
         if code is not None:
@@ -604,7 +607,7 @@ def apply_availability(report, evidence, missing, database, selection_mode=None,
     report['disponibilidade'] = availability(
         'PARCIAL' if missing or monitor['estado'] != 'DISPONIVEL' else 'DISPONIVEL',
         unidades=missing, evidencias=evidence, banco_trivy=database,
-        monitor=monitor['estado'],
+        monitor=monitor_input,
         **({'codigo_monitor': monitor['codigo']} if 'codigo' in monitor else {}),
         **({'evidencia_monitor': monitor} if 'relatorio' in monitor else {}),
         **({'selecao': selection_mode} if selection_mode else {}),

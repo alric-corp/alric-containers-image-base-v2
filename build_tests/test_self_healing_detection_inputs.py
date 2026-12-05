@@ -704,6 +704,23 @@ class ScanAndAvailability(unittest.TestCase):
             self.assertEqual((avail['codigo'], avail['monitor'], avail['codigo_monitor'], avail['selecao']),
                              ('SELECAO_AUTOMATICA_INCOMPLETA', 'INDISPONIVEL', 'MONITOR_SEM_AVALIACAO', 'AUTOMATICA'))
 
+    def test_daily_summary_accepts_an_admitted_monitor_with_an_inconclusive_result(self):
+        publication = load('resumo_diario_publicacao')
+        now = inputs.now_utc()
+        sha = 'a' * 40
+        run = {'id': 123, 'run_attempt': 2, 'head_sha': sha, 'conclusion': 'success',
+               'run_started_at': inputs.stamp(now - timedelta(minutes=5)), 'updated_at': inputs.stamp(now)}
+        detection = {'esquema': 1, 'ferramenta': inputs.TOOL, 'agora': inputs.stamp(now),
+                     'unidades': [{'unidade': UNIT, 'acao': 'NENHUMA'}]}
+        proof = {'estado': 'PARCIAL', 'codigo': 'MONITOR_RESULTADO_INCONCLUSIVO', 'relatorio': {'sha256': 'b' * 64}}
+        with patch.dict(inputs.os.environ, {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
+                                           'GITHUB_SHA': sha}, clear=True):
+            inputs.apply_availability(detection, [], {}, {}, monitor=proof)
+        admitted = publication.detection_availability(detection, run, now)
+        self.assertEqual((admitted['estado'], admitted['monitor']), ('PARCIAL', 'DISPONIVEL'))
+        self.assertEqual(detection['disponibilidade']['evidencia_monitor'], proof)
+        self.assertEqual(detection['resumo'][UNIT], 'INDETERMINADO')
+
 
 if __name__ == '__main__':
     unittest.main()
