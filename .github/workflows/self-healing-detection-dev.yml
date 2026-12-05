@@ -100,6 +100,7 @@ jobs:
             --cache-dir "$work/cache" --db-repository ghcr.io/aquasecurity/trivy-db:2
 
       - name: Scan the SPDX and capture the detection
+        id: detect
         timeout-minutes: 24
         run: |
           set -euo pipefail
@@ -107,6 +108,10 @@ jobs:
           python3 -I -B pipeline/scripts/self_healing_detection_inputs.py detect \
             --inputs "$RUNNER_TEMP/self-healing-stable" --trivy "$work/trivy" \
             --cache "$work/cache" --out "$RUNNER_TEMP/self-healing-report"
+          monitor="$RUNNER_TEMP/self-healing-monitor"
+          if [ -f "$monitor/relatorio.json" ] && [ -f "$monitor/procedencia.json" ]; then
+            echo 'monitor_report=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Record missing detection evidence
         if: ${{ failure() && steps.checkout_verified.outcome == 'success' }}
@@ -122,5 +127,16 @@ jobs:
         with:
           name: self-healing-detection-r${{ github.run_id }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/self-healing-report/deteccao.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload the Wolfi monitor evidence
+        if: ${{ !cancelled() && steps.detect.outputs.monitor_report == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-healing-wolfi-monitor-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/self-healing-monitor/relatorio.json
+            ${{ runner.temp }}/self-healing-monitor/procedencia.json
           if-no-files-found: error
           retention-days: 90
