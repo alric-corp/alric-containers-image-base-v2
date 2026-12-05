@@ -278,6 +278,7 @@ class Sim:
         self.answers = []                # (substring of the path, answer) the simulation gives first
         self.compare = {}                # baseline commit -> the status of its comparison with the commit that introduced the reevaluation document
         self.zips = {}                   # artifact id -> bytes
+        self.lock_files = True           # the ZIP of the build SBOM carries, per member, the apko lock and its binding (the staging of #384)
         self.refuse_fetch = None
 
     # -- the reader
@@ -331,7 +332,9 @@ class Sim:
             for entry in record.get('stages', []):
                 if entry['stage'] == 'build' and entry.get('run_id') == run:
                     members = [member for unit in record['cycle']['units'] for member in (unit, unit + '-dev')]
-                    data = signed.sbom_zip(members=members)
+                    locks = tuple((f'{member}.oci/{name}', '{"version": "0"}') for member in members
+                                  for name in ('apko.lock.json', 'apko-lock-binding.json')) if self.lock_files else ()
+                    data = signed.sbom_zip(members=members, extra=locks)
                     identifier = 15000000000 + run % 1000000
                     self.zips[identifier] = data
                     return [{'id': identifier, 'name': f'sbom-and-build-inputs-{entry["attempt"]}', 'expired': False,
@@ -4147,6 +4150,25 @@ class SecondSourceTests(unittest.TestCase):
             sim = Sim()
             sim.answers = [('/actions/runs/45294038230/artifacts', answer)]
             self.hold('NECESSITY_BASELINE_NOT_READ', sim=sim)   # the listing of the artifacts of the build run was not read
+
+    def test_the_apko_lock_and_its_binding_in_the_zip_of_the_baseline_keep_NO_CHANGE_and_any_other_file_is_a_hold(self):
+        """#384 / #215 P1 of 04/12: the staging puts the lock and its binding in the SBOM ZIP; the closed reader must still read it."""
+        run = 45294038230
+        members = ('python3-13', 'python3-13-dev')
+        locks = tuple((f'{member}.oci/{name}', '{"version": "0"}') for member in members for name in ('apko.lock.json', 'apko-lock-binding.json'))
+
+        def with_zip(data):
+            sim = Sim()
+            sim.artifacts[run] = [{'id': 15000000001, 'name': 'sbom-and-build-inputs-1', 'expired': False, 'digest': signed.digest(data)}]
+            sim.zips[15000000001] = data
+            return sim
+        unit = unit_of(evaluate(with_zip(signed.sbom_zip(extra=locks)), ('python3-13',), sha=HEAD))
+        self.assertEqual((unit['decision'], unit['code']), ('NO_CHANGE', 'NO_CHANGE'))
+        unit = unit_of(evaluate(Sim(), ('python3-13',), sha=HEAD))                                  # the default simulation carries the lock too
+        self.assertEqual((unit['decision'], unit['code']), ('NO_CHANGE', 'NO_CHANGE'))
+        for name in ('python3-13.oci/stranger.txt', 'python3-13.oci/apko.lock.json.bak', 'go1-26.oci/apko.lock.json', 'apko.lock.json'):
+            with self.subTest(name):
+                self.hold('NECESSITY_BASELINE_NOT_READ', sim=with_zip(signed.sbom_zip(extra=locks + ((name, '{}'),))))
 
     def test_a_service_that_answers_403_to_everything_gives_a_red_run_and_decides_no_unit(self):
         sim = Sim()
