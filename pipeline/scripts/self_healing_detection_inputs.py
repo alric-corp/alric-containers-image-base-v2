@@ -6,8 +6,9 @@ link of #215): every successful ``independent-read-dev.yml`` run of ``develop`` 
 authenticated, its report names its one unit, and the newest of each unit is chosen. A candidate that cannot be read
 makes the whole automatic selection unavailable, so a superseded stable is never scanned in place of a newer one.
 
-The monitor report of #30 is not produced on a hosted runner yet: the availability says so explicitly
-(``monitor`` ``INDISPONIVEL``, ``codigo_monitor`` ``MONITOR_SEM_PRODUTOR``), never by omission.
+The original build ZIP also supplies the apko lock and its binding to the Wolfi monitor's input manifest.
+Builds without that evidence retain their SPDX inputs and an explicit missing lock. The hosted monitor
+report itself is still unavailable (MONITOR_SEM_PRODUTOR).
 """
 
 import argparse
@@ -35,13 +36,14 @@ try:
     sys.path[:0] = [str(ROOT), str(ROOT / 'pipeline' / 'scripts')]
     if __name__ == '__main__':
         sys.path.insert(0, str(ROOT / 'src'))
+    import apko_lock_binding as apko
     import cycle_actions_adapter as actions
     import cycle_baseline_produce as baseline
     import independent_read_dev as reader
     from distroless_factory.catalog.units import canonical_units
     from distroless_factory.drivers.verifier_tools import TRIVY_PIN
     from distroless_factory.lifecycle.identity import BuildTag, OperationId, ProducerIdentity, ReleaseId
-    from tools.wolfi_monitor import captura, detecta_diaria
+    from tools.wolfi_monitor import captura, detecta_diaria, locks
 finally:
     sys.path[:] = original_path
 
@@ -59,6 +61,8 @@ MONITOR_CODE = 'MONITOR_SEM_PRODUTOR'
 MAX_SPAN = re.compile(r'r[1-9][0-9]{0,17}-a[1-9][0-9]{0,2}')
 PLATFORMS = ('x86_64', 'aarch64')
 STAGED = 'stable.json'
+LOCK_MANIFEST = 'apko-locks.json'
+LOCK_BINDING_LIMIT = 64 * 1024
 REPORT = 'deteccao.json'
 TOOL = 'tools/wolfi_monitor/detecta_diaria'
 
@@ -119,14 +123,17 @@ def read_file(path, limit=baseline.SBOM_LIMIT):
     return raw
 
 
-def zip_members(raw, wanted, limit):
+def zip_members(raw, wanted, limit, *, optional=False):
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             names = archive.namelist()
-            require(len(set(names)) == len(names) and set(wanted) <= set(names), 'ZIP_MEMBROS_INVALIDOS')
+            present = set(names)
+            require(len(present) == len(names) and (optional or set(wanted) <= present), 'ZIP_MEMBROS_INVALIDOS')
             result = {}
             remaining = limit
             for name in wanted:
+                if name not in present:
+                    continue
                 info = archive.getinfo(name)
                 require(0 < info.file_size <= remaining, 'ZIP_FORA_DO_LIMITE')
                 with archive.open(info) as member:
@@ -241,6 +248,60 @@ def promotion_tags(document, producer, evidence, operation, operation_sha):
     return tags
 
 
+def stage_apko_lock(unit, build, sbom_zip, spdx, out):
+    """Stage the lock only after the authenticated ZIP, the stable read and the platform SPDX agree."""
+    member = build['member']
+    lock_name, binding_name = (f'{member}.oci/{name}' for name in (apko.LOCK, apko.BINDING))
+    entry = {'image': unit, 'variant': 'prod' if member == unit else 'dev', 'build': build}
+    try:
+        pair = zip_members(sbom_zip, (lock_name, binding_name), apko.MAX_LOCK + LOCK_BINDING_LIMIT, optional=True)
+        require(pair, 'LOCK_APKO_AUSENTE_NO_BUILD')
+        require(len(pair) == 2, 'VINCULO_LOCK_APKO_INCOMPLETO')
+        raw, binding_raw = pair[lock_name], pair[binding_name]
+        require(len(raw) <= apko.MAX_LOCK and len(binding_raw) <= LOCK_BINDING_LIMIT, 'LOCK_APKO_FORA_DO_LIMITE')
+        lock, binding = strict_document(raw), strict_document(binding_raw)
+        pinned = {arch: set(packages) for arch, packages in apko.locked_packages(lock).items()}
+        locks.packages(lock)  # The monitor also needs the package URLs to classify their channels.
+        locks.keyring(lock)
+        digest = sha256(raw)
+        expected = {
+            'record': 'apko-lock-binding', 'schema_version': 1, 'member': member,
+            'run': str(build['run_id']), 'attempt': str(build['run_attempt']), 'sha': build['commit'],
+            'index_digest': build['index_digest'], 'platforms': build['platforms'],
+            'lock': {'path': apko.LOCK, 'sha256': digest, 'bytes': len(raw), 'version': lock['version'],
+                     'packages': {arch: len(items) for arch, items in pinned.items()}},
+        }
+        # Compare JSON values by type too, so a boolean cannot stand in for a schema or package count.
+        require(json.dumps(binding, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                'VINCULO_LOCK_APKO_DIVERGENTE')
+        for arch, path in apko.SBOM_OF.items():
+            require(pinned[arch] <= apko.sbom_packages(spdx[f'{member}.oci/{path}'], arch),
+                    'LOCK_APKO_DIVERGE_DO_SPDX')
+    except Unavailable as error:
+        return {**entry, 'missing': True, 'reason': str(error)}
+    except (ValueError, TypeError, RecursionError):
+        return {**entry, 'missing': True, 'reason': 'LOCK_APKO_OU_SPDX_INVALIDO'}
+    path = out / f'{member}.{apko.LOCK}'
+    path.write_bytes(raw)
+    return {**entry, 'path': str(path.resolve()), 'expected_sha256': digest,
+            'build': {**build, 'lock_member': lock_name, 'binding_member': binding_name,
+                      'binding_sha256': sha256(binding_raw)}}
+
+
+def lock_proof(entry):
+    """Report the usable lock evidence without a local path or package URLs."""
+    if entry is None or entry.get('missing'):
+        return {'estado': 'INDISPONIVEL', 'codigo': entry['reason'] if entry else 'LOCK_APKO_SEM_EVIDENCIA'}
+    try:
+        require(sha256(read_file(Path(entry['path']), apko.MAX_LOCK)) == entry['expected_sha256'],
+                'LOCK_APKO_ALTERADO_APOS_COLETA')
+    except (OSError, Unavailable):
+        return {'estado': 'INDISPONIVEL', 'codigo': 'LOCK_APKO_ALTERADO_APOS_COLETA'}
+    build = entry['build']
+    return {'estado': 'DISPONIVEL', 'sha256': entry['expected_sha256'], 'membro_zip': build['lock_member'],
+            'vinculo_zip': build['binding_member'], 'vinculo_sha256': build['binding_sha256']}
+
+
 def collect_unit(github, unit, run, out, now):
     attempt = github.attempt(run, READ_WORKFLOW)
     raw, read_artifact = github.artifact(attempt, f'{READ_ARTIFACT}-{run}', baseline.REPORT_LIMIT)
@@ -272,6 +333,11 @@ def collect_unit(github, unit, run, out, now):
     files = zip_members(sbom_zip, paths, baseline.SBOM_LIMIT)
     baseline.bind_sbom(unit, report, sbom_zip)
     platforms = {item['member']: item['platforms'] for item in report['members']}
+    build_source = {
+        'run_id': build.run, 'run_attempt': build.attempt, 'commit': build_attempt['head_sha'],
+        'branch': build_attempt['head_branch'], 'release': evidence['release'],
+        'artifact_id': sbom_artifact['id'], 'artifact_name': sbom_artifact['nome'], 'artifact_digest': sbom_artifact['digest'],
+    }
     unit_dir = out / unit
     unit_dir.mkdir()
     result = []
@@ -284,6 +350,9 @@ def collect_unit(github, unit, run, out, now):
             location.write_bytes(content)
             manifest['plataformas'][arch] = {'sbom': {'arquivo': str(location), 'sha256': sha256(content)},
                                             'digest_plataforma': platforms[member][platform]}
+        lock_source = {**build_source, 'member': member, 'index_digest': manifest['digest'],
+                       'platforms': platforms[member]}
+        manifest['lock_apko'] = stage_apko_lock(unit, lock_source, sbom_zip, files, unit_dir)
         result.append(manifest)
     return {'unidade': unit, 'release': evidence['release'], 'membros': result,
             'procedencia': {
@@ -397,6 +466,7 @@ def scan_unit(unit, trivy, cache, folder):
         result['membros'].append(member)
         members.append({
             'membro': member['membro'], 'digest': member['digest'], 'tag': member['tag'],
+            'lock_apko': lock_proof(entry.get('lock_apko')),
             'plataformas': {arch: {'digest': entry['plataformas'][arch]['digest_plataforma'],
                                    'sbom_sha256': detail['sbom']['sha256'], 'trivy_sha256': detail['trivy']['sha256']}
                             for arch, detail in member['plataformas'].items()},
@@ -503,6 +573,9 @@ def main(argv=None):
         github = GitHubEvidence(producer, os.environ['GITHUB_TOKEN'])
         units = {item.unit_id for item in canonical_units()}
         result = collect(github, args.read_runs, args.out.resolve(), units, now_utc())
+        write_json(args.out / LOCK_MANIFEST, {'schema': locks.MANIFEST_SCHEMA, 'locks': [
+            member['lock_apko'] for unit in result['unidades'] for member in unit['membros']
+        ]})
         write_json(args.out / STAGED, result)
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print(f'available={str(bool(result["unidades"])).lower()}', file=output)
