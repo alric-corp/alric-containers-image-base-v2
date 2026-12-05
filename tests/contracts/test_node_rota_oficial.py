@@ -436,7 +436,7 @@ class SignedManifestTests(unittest.TestCase):
         for unit in UNITS:
             with self.subTest(unit=unit):
                 found = sorted(p.name for p in (RELEASE / unit).iterdir())
-                declared = ['IMAGE_ENV'] if unit == 'nodejs26' else []      # the image variables the unit needs when it switches (#217/7442635758)
+                declared = ['API_DIFF', 'IMAGE_ENV'] if unit == 'nodejs26' else []      # the image variables the unit needs when it switches (#217/7442635758)
                 self.assertEqual(found, sorted(['README.md', 'coverage', 'keys', *SCRIPTS, *declared] + [p.name for p in releases(unit)]))
 
     def test_each_release_holds_its_pins_and_the_signed_manifest_only(self):
