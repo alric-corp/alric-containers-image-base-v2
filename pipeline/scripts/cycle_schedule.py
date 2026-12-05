@@ -282,6 +282,8 @@ EVALUATION_STEPS_BEFORE = ('Check dispatch origin', 'Check out the requested com
                            'Install the pinned core package', EVALUATE_STEP, 'Upload the decision record')
 EVALUATION_STEPS = EVALUATION_STEPS_BEFORE[:5] + ('Admit the run to its slot', ADMISSION_STEP, 'Record the duplicate of the slot') \
     + EVALUATION_STEPS_BEFORE[5:]
+# The version a run executed is the workflow at its own commit (#179/7432978303): with this step it is the version with the admission.
+ADMISSION_MARKER = b'- name: Admit the run to its slot\n'
 # Safety deadline for existing governed decisions, including each stage of an admitted cycle.
 DECISION_MAX_AGE_MINUTES = 720
 # Bound the diagnostic search below the GitHub cap of 1,000 filtered runs. At 12 slots a day, 30 days gives 360
@@ -1505,12 +1507,23 @@ class Admission:
 
     def _stopped_before_evaluating(self, row):
         """A run of the slot frees it only with coherent evidence that it stopped before any admission (#179/7432593503,
-        7432870979): in every attempt the evaluation job is listed once, completed, with exactly the steps of one version of the
-        workflow; its evaluation step was skipped and, in the version with the admission, so was the step that records it. A job or
-        a step that is not listed is never read as skipped, and only a run of the version before the admission has no such step."""
-        attempts = row.get('run_attempt')
-        if type(attempts) is not int or not 1 <= attempts <= 10:
-            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the attempts of the run {row["id"]} are not readable')
+        7432870979, 7432978303). The version of the workflow the run executed is the file at its own commit: with the admission
+        step, the version with the admission; without it, the version before. In every attempt the evaluation job is listed once,
+        completed, and its steps (without the runner's own) are exactly those of that version, in order and numbered from 2 with
+        no gap; its evaluation step was skipped and, in the version with the admission, so was the step that records it. A job or a
+        step that is not listed is never read as skipped."""
+        attempts, head = row.get('run_attempt'), row.get('head_sha')
+        if type(attempts) is not int or not 1 <= attempts <= 10 or not isinstance(head, str) or SHA.fullmatch(head) is None:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the attempts or the commit of the run {row["id"]} are not readable')
+        try:
+            workflow = ContentsAt(self.reader, REPOSITORY, head).read(WORKFLOW_PATH)
+        except Stop as stop:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
+                       reason=f'the workflow of the run at its commit was not read: {stop.data.get("reason")}') from stop
+        if workflow is None:
+            raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'], reason='the workflow of the run is absent at its commit')
+        expected = EVALUATION_STEPS if ADMISSION_MARKER in workflow else EVALUATION_STEPS_BEFORE
+        known = set(EVALUATION_STEPS) | set(EVALUATION_STEPS_BEFORE)
         for attempt in range(1, attempts + 1):
             state, jobs = adapter._listing(self.reader, f'/repos/{REPOSITORY}/actions/runs/{row["id"]}/attempts/{attempt}/jobs', {},
                                            'jobs')
@@ -1524,16 +1537,15 @@ class Admission:
             steps = job.get('steps')
             if job.get('status') != 'completed' or not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
                 raise Stop('SCHEDULE_ADMISSION_NOT_READ', reason=f'the evaluation job of the run {row["id"]} is not readable')
-            # The steps of the workflow (not the runner's own: set up, post, complete) are those of one version, all of them, in order:
-            # the version with the admission must show its admission skipped; only the version before it may have no such step.
-            known = set(EVALUATION_STEPS) | set(EVALUATION_STEPS_BEFORE)
-            listed = {step.get('name'): step for step in steps if step.get('name') in known}
-            names = tuple(step.get('name') for step in steps if step.get('name') in known)
-            if names not in (EVALUATION_STEPS, EVALUATION_STEPS_BEFORE):
+            own = [step for step in steps if step.get('name') in known]
+            numbers = [step.get('number') for step in own]
+            if tuple(step.get('name') for step in own) != expected or not all(type(number) is int for number in numbers) \
+                    or numbers != list(range(2, 2 + len(expected))):
                 raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
-                           reason=f'the steps of the evaluation job of the attempt {attempt} are not those of a version of the workflow')
+                           reason=f'the steps of the evaluation job of the attempt {attempt} are not all those of the workflow of its commit')
+            listed = {step['name']: step for step in own}
             if listed[EVALUATE_STEP].get('conclusion') != 'skipped' \
-                    or (names == EVALUATION_STEPS and listed[ADMISSION_STEP].get('conclusion') != 'skipped'):
+                    or (expected == EVALUATION_STEPS and listed[ADMISSION_STEP].get('conclusion') != 'skipped'):
                 raise Stop('SCHEDULE_ADMISSION_NOT_READ', run=row['id'],
                            reason='a run of the slot may have recorded its admission or evaluated, and neither is listed')
 

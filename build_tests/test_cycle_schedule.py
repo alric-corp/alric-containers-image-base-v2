@@ -5512,6 +5512,10 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         self.assertEqual(sim.calls.count(('GET', f'/artifacts/{artifact}/zip', {})), reads)
 
 
+# The workflow at the commit of a run of the version before the second opportunity: its evaluation job has no admission step.
+BEFORE_WORKFLOW = b"jobs:\n  evaluate:\n    name: Evaluate the cycle schedule\n    steps:\n      - name: Evaluate the schedule\n"
+
+
 def schedule_run(run_id, created, attempt=1, status='in_progress', event='schedule', path='.github/workflows/cycle-schedule.yml',
                  sha=HEAD, conclusion=None, branch='develop'):
     """The body of GET /actions/runs/{id} of a run of the scheduler."""
@@ -5879,12 +5883,14 @@ class SlotAdmissionTests(unittest.TestCase):
         the steps of the workflow), its evaluation step ended with ``conclusion`` and its step that records the admission with
         ``recorded`` (None: the run is of the version of the workflow before the admission). ``drop`` leaves steps out."""
         names = schedule.EVALUATION_STEPS if recorded is not None else schedule.EVALUATION_STEPS_BEFORE
+        if recorded is None:      # the run is of the version before: its commit has the workflow without the admission
+            sim.contents[(HEAD, '.github/workflows/cycle-schedule.yml')] = BEFORE_WORKFLOW
         ends = {'Evaluate the schedule': conclusion, 'Record the slot admission': recorded, 'Record the duplicate of the slot': 'skipped'}
-        steps = [{'name': 'Set up job', 'status': 'completed', 'conclusion': 'success'}]
-        steps += [{'name': step if name == 'Evaluate the schedule' else name, 'status': 'completed', 'conclusion': ends.get(name, 'success')}
-                  for name in names if name not in drop]
-        steps += [{'name': 'Post Set up Python', 'status': 'completed', 'conclusion': 'success'},
-                  {'name': 'Complete job', 'status': 'completed', 'conclusion': 'success'}]
+        steps = [{'name': 'Set up job', 'number': 1, 'status': 'completed', 'conclusion': 'success'}]
+        steps += [{'name': step if name == 'Evaluate the schedule' else name, 'number': number, 'status': 'completed',
+                   'conclusion': ends.get(name, 'success')} for number, name in enumerate(names, 2) if name not in drop]
+        steps += [{'name': 'Post Set up Python', 'number': 15, 'status': 'completed', 'conclusion': 'success'},
+                  {'name': 'Complete job', 'number': 17, 'status': 'completed', 'conclusion': 'success'}]
         job = {'id': 990000 + attempt, 'name': 'Evaluate the cycle schedule', 'status': 'completed', 'conclusion': 'failure',
                'steps': steps}
         sim.answers.append((f'/actions/runs/{run}/attempts/{attempt}/jobs', (200, {'total_count': 1, 'jobs': [job]})))
@@ -5944,7 +5950,17 @@ class SlotAdmissionTests(unittest.TestCase):
                 sim, 'skipped', drop=('Upload the decision record',))),
             'the steps of the two versions are mixed': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
                 sim, 'skipped', recorded=None, drop=()) or sim.answers[-1][1][1]['jobs'][0]['steps'].insert(
-                6, {'name': 'Admit the run to its slot', 'status': 'completed', 'conclusion': 'success'})),
+                6, {'name': 'Admit the run to its slot', 'number': 7, 'status': 'completed', 'conclusion': 'success'})),
+            'the version with the admission listed as the one before (7432978303)': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', drop=('Admit the run to its slot', 'Record the slot admission', 'Record the duplicate of the slot'))),
+            'two steps listed out of order with their numbers': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped') or self.swap(sim.answers[-1][1][1]['jobs'][0]['steps'], 1, 2)),
+            'the version before with a gap in its numbers': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: self.jobs(
+                sim, 'skipped', recorded=None) or sim.answers[-1][1][1]['jobs'][0]['steps'][3].update(number=9)),
+            'the version before at a commit with the admission': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: (self.jobs(
+                sim, 'skipped', recorded=None), sim.contents.pop((HEAD, '.github/workflows/cycle-schedule.yml')))),
+            'the workflow of the run is not read at its commit': ('SCHEDULE_ADMISSION_NOT_READ', lambda sim: (self.jobs(
+                sim, 'skipped'), sim.contents.update({(HEAD, '.github/workflows/cycle-schedule.yml'): ('raw', 502, {})}))),
             'the run was admitted to another slot': ('ADMITTED', lambda sim: sim.artifacts.update(
                 {777: [self.held(name='cycle-schedule-admission-20261124T0817Z')]})),
             'the run recorded a duplicate of this slot and no admission is read': ('SCHEDULE_ADMISSION_AMBIGUOUS', lambda sim: sim.artifacts.update(
@@ -6009,6 +6025,24 @@ class SlotAdmissionTests(unittest.TestCase):
                     self.assertEqual((code, receipt['state']), (0, 'ADMITTED'), err)
                 else:
                     self.assertEqual((code, receipt, record['admission']['code']), (3, None, expected), err)
+
+    @staticmethod
+    def swap(steps, first, second):
+        steps[first]['name'], steps[second]['name'] = steps[second]['name'], steps[first]['name']
+
+    def test_the_version_of_a_run_is_read_at_its_commit_and_never_presumed(self):
+        for case, content, reason in (
+                ('absent', None, 'the workflow of the run is absent at its commit'),
+                ('not read', ('raw', 502, {}), 'the workflow of the run at its commit was not read: status 502, not a whole file')):
+            with self.subTest(case):
+                sim = Sim()
+                self.earlier(sim)
+                sim.artifacts[777] = []
+                self.jobs(sim, 'skipped', recorded=None)
+                sim.contents[(HEAD, '.github/workflows/cycle-schedule.yml')] = content
+                code, receipt, record, _, err = self.second(sim)
+                self.assertEqual((code, receipt, record['admission']['code'], record['admission']['reason']),
+                                 (3, None, 'SCHEDULE_ADMISSION_NOT_READ', reason), err)
 
     def test_a_finished_run_whose_history_is_not_listed_holds(self):
         """#179/7432593503, path 2: the run of the :17 ended in success and, for the :32, the listing by name, its artifacts and its

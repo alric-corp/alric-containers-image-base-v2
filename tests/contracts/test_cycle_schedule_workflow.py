@@ -548,6 +548,7 @@ class CycleScheduleWorkflowContractTests(unittest.TestCase):
         self.assertEqual((job['steps'][8]['name'], job['steps'][6]['name']), (script.EVALUATE_STEP, script.ADMISSION_STEP))
         # every step of this version, in order, and those of the version before the second opportunity (b4fa317f, #377)
         self.assertEqual(script.EVALUATION_STEPS, tuple(step['name'] for step in job['steps']))
+        self.assertEqual(TEXT.encode('utf-8').count(script.ADMISSION_MARKER), 1)       # the version of a run is told by this step
         self.assertEqual(script.EVALUATION_STEPS_BEFORE, ('Check dispatch origin', 'Check out the requested commit',
                                                           'Confirm checked-out commit', 'Set up Python', 'Install the pinned core package',
                                                           'Evaluate the schedule', 'Upload the decision record'))
