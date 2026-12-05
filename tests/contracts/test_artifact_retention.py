@@ -107,6 +107,26 @@ def _code(text):
     return '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
 
 
+def _uploading_jobs(text):
+    """D36 (#217): a workflow the subset cannot read whole (ci.yml keeps flow lists in its triggers and in the needs of
+    the required check) is read job by job: each job that names upload-artifact must load with the subset on its own,
+    and nothing outside the jobs may name it. Returns ``{'jobs': ...}`` with those jobs only, or None (fail-closed)."""
+    head, separator, body = text.partition('\njobs:\n')
+    marks = list(re.finditer(r'^  ([A-Za-z0-9_-]+):$', body, re.MULTILINE))
+    if not separator or not marks or body[:marks[0].start()].strip() or 'upload-artifact' in _code(head):
+        return None
+    jobs = {}
+    for index, mark in enumerate(marks):
+        block = body[mark.start():(marks[index + 1].start() if index + 1 < len(marks) else len(body))]
+        if 'upload-artifact' not in _code(block):
+            continue
+        try:
+            jobs.update(load('jobs:\n' + block)['jobs'])
+        except (ValueError, KeyError, TypeError):
+            return None
+    return {'jobs': jobs}
+
+
 def upload_steps(directory):
     """([(workflow, job, prefix, retention-days)], problems) over the workflow files of the directory."""
     found, problems = [], []
@@ -122,8 +142,10 @@ def upload_steps(directory):
         try:
             document = load(text)
         except ValueError as error:
-            problems.append(f'{name}: names upload-artifact, but the YAML subset cannot read it ({error})')
-            continue
+            document = _uploading_jobs(text)
+            if document is None:
+                problems.append(f'{name}: names upload-artifact, but the YAML subset cannot read it ({error})')
+                continue
         jobs = document.get('jobs')
         if not isinstance(jobs, dict) or not all(isinstance(job, dict) for job in jobs.values()):
             problems.append(f'{name}: names upload-artifact, but its jobs cannot be read')
@@ -168,8 +190,10 @@ def retention_problems(directory, policy):
         elif days != declared[(workflow, prefix)]:
             problems.append(f'{where}: the artifact {prefix!r} keeps {days} days, '
                             f'the policy says {declared[(workflow, prefix)]}')
+    # D36 (#217): a workflow that already failed closed above is not also reported entry by entry.
+    unreadable = {problem.split(':', 1)[0] for problem in problems if ': names upload-artifact' in problem}
     problems += [f'{workflow}: the policy names {prefix!r}, but no step uploads it'
-                 for workflow, prefix in sorted(set(declared) - set(used))]
+                 for workflow, prefix in sorted(set(declared) - set(used)) if workflow not in unreadable]
     return problems
 
 
@@ -379,6 +403,40 @@ class WorkflowRetentionTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertTrue(problems[0].startswith('ci.yml: names upload-artifact, but the YAML subset cannot read it ('),
                         problems)
+
+    # D36 (#217): ci.yml is outside the subset as a whole; its jobs that upload are read one by one.
+    def test_the_route_uploads_of_ci_yml_are_read_job_by_job(self):
+        steps, problems = upload_steps(WORKFLOWS)
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(step for step in steps if step[0] == 'ci.yml'),
+                         [('ci.yml', 'route-build', 'factory-v2-route-ci-leg-', 90),
+                          ('ci.yml', 'route-summary', 'factory-v2-route-ci-summary-r', 90)])
+
+    def test_an_upload_job_that_does_not_load_on_its_own_still_fails_closed(self):
+        self.edit('ci.yml', '    needs: route-build\n', '    needs: [route-build]\n')
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith('ci.yml: names upload-artifact, but the YAML subset cannot read it ('), problems)
+
+    def test_upload_artifact_named_outside_the_jobs_still_fails_closed(self):
+        self.edit('ci.yml', '\njobs:\n', '\nenv:\n  NOTE: actions/upload-artifact\n\njobs:\n')
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith('ci.yml: names upload-artifact, but the YAML subset cannot read it ('), problems)
+
+    def test_a_route_upload_without_its_entry_or_with_other_days_is_still_found(self):
+        self.edit('ci.yml', '          name: factory-v2-route-ci-leg-${{ matrix.unit }}',
+                  '          name: factory-v2-route-ci-other-${{ matrix.unit }}')
+        self.assertEqual(self.problems(), ["ci.yml: job route-build: the artifact 'factory-v2-route-ci-other-' is not in the policy",
+                                           "ci.yml: the policy names 'factory-v2-route-ci-leg-', but no step uploads it"])
+
+    def test_a_route_upload_with_other_days_is_found(self):
+        path = self.copy / 'ci.yml'
+        text = path.read_text(encoding='utf-8')
+        start = text.index('\n  route-summary:\n')
+        path.write_text(text[:start] + text[start:].replace('retention-days: 90', 'retention-days: 30'), encoding='utf-8')
+        self.assertEqual(self.problems(), ["ci.yml: job route-summary: the artifact 'factory-v2-route-ci-summary-r' keeps 30 "
+                                           "days, the policy says 90"])
 
     def test_an_upload_named_outside_a_step_fails_closed(self):
         (self.copy / 'note.yml').write_text('permissions:\n  contents: read\njobs:\n  note:\n    steps:\n'
