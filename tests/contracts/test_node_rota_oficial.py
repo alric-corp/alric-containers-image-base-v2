@@ -31,13 +31,13 @@ MELANGE = PIPELINE / 'melange'
 RELEASE = PIPELINE / 'release'
 # The unit, the Wolfi package its images use today and the runtime dependencies of that package that are not
 # shared libraries (.PKGINFO of nodejs-24 24.22.3-r2, read on 2026-11-19).
-UNITS = {'nodejs24': ('nodejs-24', ['ca-certificates-bundle'])}
+UNITS = {'nodejs24': ('nodejs-24', ['ca-certificates-bundle']), 'nodejs26': ('nodejs-26', ['ca-certificates-bundle'])}
 PLATFORMS = (('x86_64', 'x64'), ('aarch64', 'arm64'))
 SCRIPTS = ('check-recipe-pins.sh', 'verify-release.sh', 'derive-binary-hash.sh')
 SOURCE_COMMIT = '481637f813e912c4aa3622d7964ab426c97b8e8d'
 # The units whose release folder, key anchor and coverage evidence do not depend on the version a mechanical update
 # (D19) moves to: nodejs22 has its route active, nodejs24 is ready. UNITS keeps the unit-specific route checks.
-VERSION_AGNOSTIC_UNITS = ('nodejs22', 'nodejs24')
+VERSION_AGNOSTIC_UNITS = ('nodejs22', 'nodejs24', 'nodejs26')
 BASH = shutil.which('bash')
 
 
