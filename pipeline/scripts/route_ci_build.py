@@ -110,13 +110,16 @@ OUTPUT_LIMIT = 4096
 # with PROBE; anything else in its output is ignored.
 # A verdict on the certificate is TRUSTED or REFUSED <code>; a probe that did not reach the verdict is ERROR <code>
 # (Codex B, #217/7452528021: a transport error is never read as a refusal). Node completes the handshake without
-# rejecting and reads authorizationError, which only the verification of the chain sets.
+# rejecting and reads authorized and authorizationError, which only the verification of the chain sets; with no
+# reason given, it is no verdict (Codex B, #217/7453073409).
 NODE_TRUST_PROBE = """const tls = require('tls'), fs = require('fs');
 const srv = tls.createServer({key: fs.readFileSync('/t/leaf.key'), cert: fs.readFileSync('/t/leaf.crt')}, s => s.end());
 srv.listen(0, '127.0.0.1', () => {
   const c = tls.connect({host: '127.0.0.1', port: srv.address().port, servername: 'localhost', rejectUnauthorized: false}, () => {
     // authorized and authorizationError (a string such as UNABLE_TO_VERIFY_LEAF_SIGNATURE) come from the verification only
-    console.log(c.authorized ? 'PROBE TRUSTED' : 'PROBE REFUSED ' + String(c.authorizationError || 'UNVERIFIED'));
+    const e = c.authorizationError;
+    console.log(c.authorized === true ? 'PROBE TRUSTED'
+      : typeof e === 'string' && e ? 'PROBE REFUSED ' + e : 'PROBE ERROR NO_VERIFICATION_RESULT');
     c.end(); srv.close();
   });
   c.on('error', e => { console.log('PROBE ERROR ' + (e.code || 'UNKNOWN')); srv.close(); });
@@ -299,9 +302,22 @@ def api_differences(current, route):
     return differences, sorted(set(route) - set(current))
 
 
-def indeterminate(vector):
-    """The scenarios of a trust vector whose probe did not reach a verdict on the certificate."""
-    return {scenario: value for scenario, value in vector.items() if isinstance(value, str) and value.startswith('ERROR')}
+# The only refusals that are a verdict on trust (Codex B, #217/7453073409): OpenSSL's X509_V_ERR codes that say the
+# issuer is not trusted, by name in Node and by number in Python. Any other output (no code, an unknown text, a
+# fallback, another verification error such as an expired or mismatched test certificate) is no verdict, even when
+# both images give it.
+UNTRUSTED_ISSUER = {'UNABLE_TO_GET_ISSUER_CERT': 2, 'DEPTH_ZERO_SELF_SIGNED_CERT': 18, 'SELF_SIGNED_CERT_IN_CHAIN': 19,
+                    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY': 20, 'UNABLE_TO_VERIFY_LEAF_SIGNATURE': 21, 'CERT_UNTRUSTED': 27}
+TRUST_VERDICTS = {'nodejs': {'TRUSTED'} | {f'REFUSED {name}' for name in UNTRUSTED_ISSUER},
+                  'python': {'TRUSTED'} | {f'REFUSED {code}' for code in UNTRUSTED_ISSUER.values()}}
+
+
+def indeterminate(vector, family):
+    """The scenarios of a handshake vector whose output is not an explicit verdict on the certificate. Java's vector
+    is the list of cacerts, not a handshake, and keytool must list one certificate at least."""
+    if family not in TRUST_VERDICTS:
+        return {}
+    return {scenario: value for scenario, value in vector.items() if value not in TRUST_VERDICTS[family]}
 
 
 def probe_line(text, where):
@@ -860,11 +876,13 @@ class Leg:
             program, scenarios = ['/t/probe.js'], {
                 'image-bundle': ([(with_ca, '/' + BUNDLE)], {}),
                 'openssl-store': ([], {'SSL_CERT_FILE': '/t/ca.crt', 'NODE_EXTRA_CA_CERTS': '/t/empty.pem'}),
-                'extra-only': ([], {'SSL_CERT_FILE': '/t/empty.pem', 'NODE_EXTRA_CA_CERTS': '/t/ca.crt'})}
+                'extra-only': ([], {'SSL_CERT_FILE': '/t/empty.pem', 'NODE_EXTRA_CA_CERTS': '/t/ca.crt'}),
+                'no-ca': ([], {'SSL_CERT_FILE': '/t/empty.pem', 'NODE_EXTRA_CA_CERTS': '/t/empty.pem'})}
         else:
             program, scenarios = ['/t/probe.py'], {
                 'image-bundle': ([(with_ca, '/' + BUNDLE)], {}),
-                'openssl-store': ([], {'SSL_CERT_FILE': '/t/ca.crt'})}
+                'openssl-store': ([], {'SSL_CERT_FILE': '/t/ca.crt'}),
+                'no-ca': ([], {'SSL_CERT_FILE': '/t/empty.pem'})}
         vector = {}
         for scenario, (mounts, env) in scenarios.items():
             text, kind = self.container(f'trust-{scenario}', member, variant, self.interpreter(member, variant), program,
@@ -880,20 +898,26 @@ class Leg:
             self.facts['trust'] = {'applicable': False}
             return ('not applicable: the Go toolchain ships no trust store; a Go program reads the store of the image, '
                     'which the route does not change')
-        tls = self.material() if self.route['family'] != 'java' else None
+        family = self.route['family']
+        tls = self.material() if family != 'java' else None
         found, problems = {}, []
         for member in self.swapped():
             current = self.trust_vector(member, 'current', tls)
             found[member] = {'current': current}
             self.facts['trust'] = {'applicable': True, 'members': found}
-            if indeterminate(current):
+            if indeterminate(current, family):
                 raise Failure(INFRA, f'{member}: the control probe on the current image did not reach a verdict: '
-                                     f'{indeterminate(current)}')
+                                     f'{indeterminate(current, family)}')
+            if family in TRUST_VERDICTS and (current.get('image-bundle') != 'TRUSTED'
+                                             or not current.get('no-ca', '').startswith('REFUSED ')):
+                # The control must tell trust from refusal: the CA added to its own bundle is trusted, and with no CA
+                # the same certificate is refused. A probe that cannot say both proves nothing about the route.
+                raise Failure(INFRA, f'{member}: the control does not tell trust from refusal: {current}')
             route = self.trust_vector(member, 'route', tls)
             found[member]['route'] = route
-            if indeterminate(route):
+            if indeterminate(route, family):
                 raise Failure(CONTRACT, f'{member}: the probe on the route image did not reach a verdict where the '
-                                        f'current image did, so the route is not certified: {indeterminate(route)}')
+                                        f'current image did, so the route is not certified: {indeterminate(route, family)}')
             if current != route:
                 problems.append(f'{member}: TLS trust differs: {current} / {route}')
         self.facts['trust'] = {'applicable': True, 'members': found}
@@ -1158,6 +1182,15 @@ def readiness_file_holds(raw, data):
             and document.get('readiness') == data.get('readiness'))
 
 
+def report_fields_hold(data):
+    """The fields the summary reads and prints have their shape: a result, a class and a failed stage from their sets,
+    and each stage a result from its set and a detail that is text or nothing."""
+    return (data.get('result') in ('PASS', 'FAIL') and data.get('class') in (None, INFRA, RECIPE, CONTRACT)
+            and data.get('failed_stage') in (None, *STAGES)
+            and all(stage.get('result') in ('PASS', 'FAIL', 'SKIPPED') and isinstance(stage.get('detail'), (str, type(None)))
+                    for stage in data['stages']))
+
+
 def stages_of(data):
     stages = data.get('stages')
     return [stage for stage in stages if isinstance(stage, dict)] if isinstance(stages, list) and all(
@@ -1179,7 +1212,7 @@ def summarize(legs, plan_error, needs, reports, env):
     elif build_job.get('result') != 'success':
         # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
         problems.append(f'the build job is {build_job.get("result")}, not success')
-    found, ready_files = {}, {}
+    found, ready_files, unreadable = {}, {}, set()
 
     def artifact_of(key):
         return f'{LEG_ARTIFACT}{key[0]}-{key[1]}-r{env.get("GITHUB_RUN_ID")}-a{env.get("GITHUB_RUN_ATTEMPT")}'
@@ -1201,8 +1234,11 @@ def summarize(legs, plan_error, needs, reports, env):
             continue
         try:
             data = strict_json(path.read_text(encoding='utf-8'), path.name)
-        except ValueError:
-            problems.append(f'{path.name} is not readable JSON')
+        except (UnicodeDecodeError, ValueError):
+            data = None
+        if not isinstance(data, dict):  # [] or a string is JSON, not a report (Codex B, #217/7453073409)
+            problems.append(f'{path.name} is not a readable JSON object')
+            unreadable.add(key)
             continue
         if key in found:
             problems.append(f'two reports for {key}')
@@ -1212,8 +1248,9 @@ def summarize(legs, plan_error, needs, reports, env):
         data = found.pop(key, None)
         row = {'family': leg['family'], 'unit': leg['unit'], 'arch': leg['arch']}
         if data is None:
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
-                                         'detail': 'the leg left no report (cancelled, timed out or the runner was lost)'})
+            row.update(result='FAIL', **{'class': INFRA, 'stage': None, 'detail': (
+                'the report of the leg is not a readable JSON object' if key in unreadable
+                else 'the leg left no report (cancelled, timed out or the runner was lost)')})
         elif data.get('schema') != SCHEMA or (data.get('revision'), data.get('run_id'), data.get('run_attempt')) != (
                 env.get('GITHUB_SHA'), env.get('GITHUB_RUN_ID'), env.get('GITHUB_RUN_ATTEMPT')):
             row.update(result='FAIL', **{'class': INFRA, 'stage': None,
@@ -1225,9 +1262,12 @@ def summarize(legs, plan_error, needs, reports, env):
         elif [stage.get('name') for stage in stages_of(data)] != list(STAGES):
             row.update(result='FAIL', **{'class': INFRA, 'stage': None,
                                          'detail': f'the report does not list the stages {list(STAGES)} by name, in order'})
+        elif not report_fields_hold(data):
+            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                         'detail': 'the result, class, failed stage or stage details of the report are malformed'})
         else:
             failed = data.get('failed_stage')
-            detail = next((stage['detail'] for stage in data['stages'] if stage['name'] == failed), None)
+            detail = next((stage.get('detail') for stage in data['stages'] if stage['name'] == failed), None)
             row.update(result=data.get('result'), **{'class': data.get('class'), 'stage': failed, 'detail': detail})
             if data.get('result') == 'PASS' and (data.get('class') or failed or
                                                  [stage.get('result') for stage in data['stages']] != ['PASS'] * len(STAGES)):
@@ -1236,9 +1276,13 @@ def summarize(legs, plan_error, needs, reports, env):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness does not follow from the stages'})
             elif data.get('result') == 'PASS' and not readiness_file_holds(ready_files.get(key), data):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness file is missing or does not match the report'})
-        row['readiness'] = (data or {}).get('readiness', {}).get('verdict') if row['result'] == 'PASS' else FAILED
-        row['known_differences'] = len((data or {}).get('readiness', {}).get('known_differences') or {})
-        row['readiness_sha256'] = (data or {}).get('readiness_sha256')
+        # the readiness of a PASS row was checked by readiness_holds; a FAIL row keeps only what is well-formed
+        readiness = data.get('readiness') if isinstance(data, dict) and isinstance(data.get('readiness'), dict) else {}
+        known = readiness.get('known_differences')
+        row['readiness'] = readiness.get('verdict') if row['result'] == 'PASS' else FAILED
+        row['known_differences'] = len(known) if isinstance(known, dict) else 0
+        sha = data.get('readiness_sha256') if isinstance(data, dict) else None
+        row['readiness_sha256'] = sha if isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha) else None
         rows.append(row)
     for key in found:
         problems.append(f'a report for {key}, which the plan did not ask for')

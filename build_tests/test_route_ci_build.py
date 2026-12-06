@@ -16,6 +16,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import tarfile
 import tempfile
@@ -766,18 +767,77 @@ class CutTwoStageTests(TreeCase):
         with mock.patch.object(rcb.Leg, 'material', return_value=None), \
                 mock.patch.object(rcb.Leg, 'trust_vector', return_value=same):
             self.assertFailure(rcb.INFRA, 'the control probe on the current image did not reach a verdict', leg.stage_trust)
-        vectors = {'current': {'openssl-store': 'TRUSTED'}, 'route': {'openssl-store': 'ERROR ECONNRESET'}}
+        control = {'image-bundle': 'TRUSTED', 'no-ca': 'REFUSED UNABLE_TO_VERIFY_LEAF_SIGNATURE'}
+        vectors = {'current': dict(control, **{'openssl-store': 'TRUSTED'}), 'route': dict(control, **{'openssl-store': 'ERROR ECONNRESET'})}
         with mock.patch.object(rcb.Leg, 'material', return_value=None), \
                 mock.patch.object(rcb.Leg, 'trust_vector', side_effect=lambda member, variant, tls: vectors[variant]):
             self.assertFailure(rcb.CONTRACT, 'did not reach a verdict where the current image did', leg.stage_trust)
-        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20', 'c': 'ERROR EPIPE'}), {'c': 'ERROR EPIPE'})
+        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20', 'c': 'ERROR EPIPE'}, 'python'), {'c': 'ERROR EPIPE'})
+        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20'}, 'nodejs'), {'b': 'REFUSED 20'})
+        self.assertEqual(rcb.indeterminate({'cacerts_entries': 112}, 'java'), {})
         # The probes separate the verdict on the certificate from a probe that did not reach it.
         self.assertIn('rejectUnauthorized: false', rcb.NODE_TRUST_PROBE)
-        self.assertIn('c.authorized ? ', rcb.NODE_TRUST_PROBE)
-        self.assertIn('String(c.authorizationError', rcb.NODE_TRUST_PROBE)
+        self.assertIn("c.authorized === true ? 'PROBE TRUSTED'", rcb.NODE_TRUST_PROBE)
+        self.assertIn("typeof e === 'string' && e ? 'PROBE REFUSED ' + e : 'PROBE ERROR NO_VERIFICATION_RESULT'", rcb.NODE_TRUST_PROBE)
+        self.assertNotIn('UNVERIFIED', rcb.NODE_TRUST_PROBE)
         self.assertIn("'PROBE ERROR '", rcb.NODE_TRUST_PROBE)
         self.assertNotIn('https.get', rcb.NODE_TRUST_PROBE)
         self.assertIn("print('PROBE ERROR', type(error).__name__)", rcb.PYTHON_TRUST_PROBE)
+
+    def trust_leg(self, family, member):
+        leg = self.leg()
+        leg.route = dict(leg.route, family=family)
+        leg.images = {member: {'replaced': ['x'], 'current': {'tar': Path('c')}, 'route': {'tar': Path('r')}}}
+        tls = self.root / 'tls'
+        tls.mkdir(exist_ok=True)
+        (tls / 'ca.crt').write_text('CA\n')
+        return leg, tls
+
+    def stage_trust_with(self, leg, tls, output, calls=None):
+        """stage_trust with the real trust_vector; only what the container prints is replaced, by variant and scenario."""
+        def container(label, member, variant, *args, **kwargs):
+            if calls is not None:
+                calls.append((label, variant, kwargs.get('env') or {}, [target for _, target in kwargs.get('mounts', ())]))
+            return output(variant, label[len('trust-'):]) + '\n', rcb.INFRA if variant == 'current' else rcb.CONTRACT
+        with mock.patch.object(rcb.Leg, 'material', return_value=tls), \
+                mock.patch.object(rcb, 'read_image_file', return_value=b'BUNDLE\n'), \
+                mock.patch.object(rcb.Leg, 'interpreter', return_value='/usr/bin/x'), \
+                mock.patch.object(rcb.Leg, 'container', side_effect=container):
+            return leg.stage_trust()
+
+    def test_only_an_explicit_verdict_certifies_trust_even_when_both_sides_agree(self):
+        # Codex B, #217/7453073409: the same output without a verdict on both sides passed as trust kept.
+        for family, member, refused in (('nodejs', 'nodejs24', 'REFUSED UNABLE_TO_VERIFY_LEAF_SIGNATURE'), ('python', 'python3-13', 'REFUSED 20')):
+            leg, tls = self.trust_leg(family, member)
+            for line in ('PROBE REFUSED UNVERIFIED', 'PROBE ', 'PROBE INCOMPLETE', 'PROBE REFUSED', 'PROBE REFUSED CERT_HAS_EXPIRED',
+                         'PROBE REFUSED 10', 'PROBE REFUSED 20 21', 'PROBE ERROR NO_VERIFICATION_RESULT', 'PROBE trusted',
+                         'PROBE TRUSTED yes', 'PROBE REFUSED ' + ('20' if family == 'nodejs' else 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')):
+                with self.subTest(family=family, line=line):
+                    self.assertFailure(rcb.INFRA, 'the control probe on the current image did not reach a verdict',
+                                       self.stage_trust_with, leg, tls, lambda variant, scenario: f'noise\n{line}')
+            good = {'image-bundle': 'TRUSTED', 'openssl-store': 'TRUSTED', 'no-ca': refused}
+            calls = []
+            self.assertIn('TLS trust of the current image kept by the route',
+                          self.stage_trust_with(leg, tls, lambda variant, scenario: f'PROBE {good.get(scenario, "TRUSTED")}', calls))
+            # The negative control gives the image no CA: no bundle mounted over the image's own, and every store empty.
+            no_ca = [(env, mounts) for label, _, env, mounts in calls if label == 'trust-no-ca']
+            self.assertEqual(len(no_ca), 2)
+            for env, mounts in no_ca:
+                self.assertNotIn('/' + rcb.BUNDLE, mounts)
+                self.assertTrue(env and set(env.values()) == {'/t/empty.pem'}, env)
+            # The control must tell trust from refusal.
+            for broken in ({'image-bundle': refused}, {'no-ca': 'TRUSTED'}):
+                with self.subTest(family=family, control=broken):
+                    self.assertFailure(rcb.INFRA, 'the control does not tell trust from refusal', self.stage_trust_with, leg, tls,
+                                       lambda variant, scenario: f'PROBE {dict(good, **broken).get(scenario, "TRUSTED")}')
+            # The route: a fallback where the control gave a verdict is CONTRACT; trusting a CA it was never given is CONTRACT.
+            self.assertFailure(rcb.CONTRACT, 'did not reach a verdict where the current image did', self.stage_trust_with, leg, tls,
+                               lambda variant, scenario: 'PROBE REFUSED UNVERIFIED' if variant == 'route' and scenario == 'no-ca'
+                               else f'PROBE {good.get(scenario, "TRUSTED")}')
+            self.assertFailure(rcb.CONTRACT, 'TLS trust differs', self.stage_trust_with, leg, tls,
+                               lambda variant, scenario: 'PROBE TRUSTED' if variant == 'route' and scenario == 'no-ca'
+                               else f'PROBE {good.get(scenario, "TRUSTED")}')
+            self.assertIn('no-ca', leg.facts['trust']['members'][member]['current'])
 
     def test_a_leg_that_fails_at_the_route_stage_still_names_its_family(self):
         facts = rcb.Leg(self.root, 'nodejs26', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a', env={}).facts
@@ -1029,6 +1089,63 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('route-ci-go1-26-x86_64.json is not in the artifact of its leg (factory-v2-route-ci-leg-go1-26-x86_64-r7-a2)',
                       summary['problems'])
         self.assertEqual({row['arch']: row['result'] for row in summary['legs']}['x86_64'], 'FAIL')
+
+    def test_a_report_that_is_not_an_object_fails_its_leg_and_never_the_summary(self):
+        # Codex B, #217/7453073409: [] or a string at the exact place of a report broke the summary.
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        for raw in (b'[]', b'"not a report"', b'3', b'null', b'true', b'\xff\xfe'):
+            with self.subTest(raw=raw):
+                self.report('x86_64')
+                self.report('aarch64')
+                path.write_bytes(raw)
+                summary, markdown = self.judge()
+                rows = {row['arch']: row for row in summary['legs']}
+                self.assertEqual((summary['result'], rows['x86_64']['result'], rows['x86_64']['class'], rows['x86_64']['detail']),
+                                 ('FAIL', 'FAIL', 'INFRA', 'the report of the leg is not a readable JSON object'))
+                self.assertEqual(rows['aarch64']['result'], 'PASS')
+                self.assertIn('route-ci-go1-26-x86_64.json is not a readable JSON object', summary['problems'])
+
+    def test_a_malformed_field_of_a_report_never_breaks_the_summary(self):
+        """Every field of a passing report, and every field of each stage, replaced by a value of another shape."""
+        judged = {'schema', 'unit', 'arch', 'family', 'platform', 'revision', 'run_id', 'run_attempt', 'result', 'class',
+                  'failed_stage', 'stages', 'readiness', 'readiness_sha256'}
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        self.report('x86_64')
+        self.report('aarch64')
+        valid = json.loads(path.read_text())
+        self.assertEqual(set(valid), judged)
+        cases = [(field, dict(valid, **{field: bad}), field in judged) for field in sorted(valid) for bad in ([], 3, 'x', None, {}, True)
+                 if bad != valid[field] or type(bad) is not type(valid[field])]
+        for index in (0, len(rcb.STAGES) - 1):
+            for key in ('name', 'result', 'detail', 'class'):
+                for bad in ([], 3, None, {}):
+                    stages = [dict(stage) for stage in valid['stages']]
+                    stages[index][key] = bad
+                    # a stage without a detail is admitted; its class is not read from the stage
+                    cases.append((f'stages[{index}].{key}', dict(valid, stages=stages), key in ('name', 'result') or key == 'detail' and bad is not None))
+        for key in ('verdict', 'known_differences', 'build'):
+            for bad in ([], 3, 'x', None):
+                cases.append((f'readiness.{key}', dict(valid, readiness=dict(valid['readiness'], **{key: bad})), True))
+        for field, document, fails in cases:
+            with self.subTest(field=field, value=document.get(field)):
+                path.write_text(json.dumps(document))
+                summary, markdown = self.judge()
+                row = {row['arch']: row for row in summary['legs']}['x86_64']
+                if fails:
+                    self.assertEqual((summary['result'], row['result'], row['class']), ('FAIL', 'FAIL', 'INFRA'))
+                self.assertIn('| go | go1-26 | x86_64 |', markdown)
+                # the row the automation reads is well-formed whatever the report held
+                self.assertIn(row['readiness'], rcb.VERDICT_ORDER)
+                self.assertIs(type(row['known_differences']), int)
+                self.assertTrue(row['readiness_sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['readiness_sha256']))
+                self.assertTrue(row['detail'] is None or isinstance(row['detail'], str))
+        # A failed stage without a detail is read as no detail.
+        self.report('x86_64', result='FAIL', kind=rcb.RECIPE, failed='packages')
+        document = json.loads(path.read_text())
+        del document['stages'][rcb.STAGES.index('packages')]['detail']
+        path.write_text(json.dumps(document))
+        row = {row['arch']: row for row in self.judge(build='failure')[0]['legs']}['x86_64']
+        self.assertEqual((row['result'], row['class'], row['stage'], row['detail']), ('FAIL', 'RECIPE', 'packages', None))
 
     def test_the_command_recomputes_the_plan_and_writes_the_summary(self):
         with tempfile.TemporaryDirectory() as folder:
