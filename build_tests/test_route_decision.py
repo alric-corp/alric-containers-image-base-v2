@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -156,6 +157,38 @@ class WindowOf72HoursTests(unittest.TestCase):
         self.assertEqual((answer['decisao'], answer['motivo'], answer['regra']), (rd.AVISAR, 'ROTA_NAO_VALIDADA', '72h'))
 
 
+class WindowCoherenceTests(unittest.TestCase):
+    """Codex B and Codex C (#403): a MEDIUM or LOW CVE moves only on a count that ``dado_seletor.py`` can make again from its own
+    instants: a label changed to ``VENCIDO``, or a count with no instants, never authorizes the move."""
+
+    def moves(self, contagem, severity='MEDIUM'):
+        return decide(finding(severity=severity, contagem=contagem))['decisao']
+
+    def test_the_real_count_of_48_hours_waits_and_the_same_count_with_the_label_changed_is_refused(self):
+        real = count(48)
+        self.assertEqual(decide(finding(severity='MEDIUM', contagem=real))['motivo'], 'AGUARDANDO_72H')
+        for campo, valor in (('prazo_72h', 'VENCIDO'), ('janela', 'NAO_SE_APLICA'), ('horas_min', 80.0), ('horas_max', 90.0),
+                             ('regra', 'imediata'), ('tipo', rd.RECEITA_REMOVIDA), ('agora', '2026-12-09T12:00:00Z'),
+                             ('inicio_mais_cedo', '2026-12-01T00:00:00Z')):
+            with self.subTest(campo), self.assertRaises(ValueError):
+                self.moves(dict(real, **{campo: valor}))
+
+    def test_a_count_with_no_instants_cannot_be_vencido(self):
+        for contagem in ({'tipo': rd.CORRECAO_SO_NO_FORNECEDOR, 'regra': '72h', 'inicio_mais_cedo': None, 'inicio_mais_tarde': None,
+                          'base': 'x', 'agora': '2026-12-05T12:00:00Z', 'horas_min': 72, 'horas_max': None,
+                          'prazo_72h': 'VENCIDO', 'janela': 'NAO_SE_APLICA'},
+                         {'tipo': rd.CORRECAO_SO_NO_FORNECEDOR, 'regra': '72h', 'inicio_mais_cedo': None, 'inicio_mais_tarde': None,
+                          'base': 'x', 'agora': '2026-12-05T12:00:00Z', 'horas_min': 1, 'horas_max': 1,
+                          'prazo_72h': 'VENCIDO', 'janela': 'INICIADA'},
+                         {'regra': '72h', 'prazo_72h': 'VENCIDO', 'janela': 'INICIADA'}):
+            with self.subTest(contagem=contagem), self.assertRaises(ValueError):
+                self.moves(contagem)
+
+    def test_a_real_vencido_count_still_moves_and_the_rounded_hours_do_not_decide(self):
+        self.assertEqual(self.moves(count(72)), rd.TROCAR)
+        self.assertEqual(self.moves(count(100), severity='LOW'), rd.TROCAR)
+        self.assertEqual(self.moves(count(71.99)), rd.MANTER)
+
 class FixSituationsTests(unittest.TestCase):
     def test_wolfi_fixed_keeps_wolfi_in_any_severity(self):
         for severity in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW'):
@@ -167,12 +200,12 @@ class FixSituationsTests(unittest.TestCase):
         self.assertEqual((answer['decisao'], answer['motivo'], answer['registrar']), (rd.MANTER, 'SEM_CORRECAO', True))
 
     def test_no_fix_for_30_days_warns_the_owner(self):
-        for days, expected in ((29, rd.MANTER), (30, rd.AVISAR), (31, rd.AVISAR), (400, rd.AVISAR)):
+        for days, expected in ((29, rd.MANTER), (30, rd.MANTER), (31, rd.AVISAR), (400, rd.AVISAR)):   # after the 30 days, never at the 30th (D49)
             with self.subTest(days=days):
                 answer = decide(finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=days))
                 self.assertEqual(answer['decisao'], expected)
                 self.assertTrue(answer['registrar'])
-        self.assertEqual(decide(finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=30))['motivo'], 'SEM_CORRECAO_ALEM_DE_30_DIAS')
+        self.assertEqual(decide(finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=31))['motivo'], 'SEM_CORRECAO_ALEM_DE_30_DIAS')
 
     def test_a_version_without_vendor_support_follows_the_exit_by_date(self):
         for case in (finding(severity='CRITICAL', versao_sem_suporte=True), finding(rd.RECEITA_REMOVIDA, severity=None, versao_sem_suporte=True)):
@@ -275,7 +308,7 @@ class PureTests(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
         imported = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         imported |= {node.module.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
-        self.assertEqual(imported, {'json', 'pathlib', 're'})
+        self.assertEqual(imported, {'importlib', 'json', 'pathlib', 're', 'sys', 'route_select'})
         names = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
         for forbidden in ('write_text', 'write_bytes', 'unlink', 'mkdir', 'rename', 'replace', 'touch', 'now', 'utcnow', 'time'):
             self.assertNotIn(forbidden, names)
@@ -285,13 +318,18 @@ class PureTests(unittest.TestCase):
 
 
 class ReadingHelpersTests(unittest.TestCase):
-    def tree(self, **files):
+    def tree(self, recipes=True, **files):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         for name, text in files.items():
             path = Path(folder.name) / 'pipeline' / 'release' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding='utf-8')
+            unit = re.fullmatch(r'([a-z]+)(\d+(?:-\d+)*)', name.split('/')[0])
+            if unit and recipes:       # the recipe of the route, which a route needs
+                recipe = Path(folder.name) / 'pipeline' / 'melange' / f'image-base-{unit[1]}-{unit[2]}.yaml'
+                recipe.parent.mkdir(parents=True, exist_ok=True)
+                recipe.write_text('package:\n', encoding='utf-8')
         return folder.name
 
     def test_a_unit_without_a_release_folder_has_no_route(self):
@@ -314,6 +352,16 @@ class ReadingHelpersTests(unittest.TestCase):
         both = self.tree(**{'nodejs24/v24.22.3/PINS': 'x\n', 'nodejs24/IMAGE_ENV': 'NODE_OPTIONS --use-openssl-ca\n', 'nodejs24/API_DIFF': 'a b c\n'})
         self.assertEqual(rd.estado_da_rota(both, 'nodejs24')['pendencias'], ('API_DIFF', 'IMAGE_ENV'))
 
+    def test_the_two_layouts_of_the_pins_and_the_recipe_make_a_route(self):
+        for name in ('go1-25/PINS', 'java21/PINS', 'nodejs24/v24.22.3/PINS'):
+            with self.subTest(name):
+                unit = name.split('/')[0]
+                self.assertTrue(rd.estado_da_rota(self.tree(**{name: 'x\n'}), unit)['existe'])
+                self.assertFalse(rd.estado_da_rota(self.tree(recipes=False, **{name: 'x\n'}), unit)['existe'], 'no recipe, no route')
+                self.assertFalse(rd.estado_da_rota(self.tree(**{name: ''}), unit)['existe'], 'an empty PINS declares nothing')
+        for unit in ('go1-25', 'go1-26', 'java21', 'java25', 'nodejs24', 'nodejs26', 'python3-15'):    # the real repository
+            self.assertTrue(rd.estado_da_rota(ROOT, unit)['existe'], unit)
+
     def test_a_folder_without_pins_is_not_a_route(self):
         root = self.tree(**{'go1-27/README.md': 'x\n'})
         self.assertFalse(rd.estado_da_rota(root, 'go1-27')['existe'])
@@ -321,7 +369,7 @@ class ReadingHelpersTests(unittest.TestCase):
         self.assertFalse(rd.estado_da_rota(root, 'go1-27')['existe'])
 
     def test_the_real_repository_has_routes_and_none_is_validated(self):
-        for unit in ('nodejs26', 'go1-27', 'python3-15', 'nodejs24', 'python3-13'):
+        for unit in ('nodejs26', 'go1-27', 'go1-25', 'java21', 'python3-15', 'nodejs24', 'python3-13'):
             if not (ROOT / 'pipeline' / 'release' / unit).is_dir():
                 continue
             state = rd.estado_da_rota(ROOT, unit)
@@ -332,14 +380,36 @@ class ReadingHelpersTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rd.estado_da_rota('/tmp', unit)
 
+    def declaration(self, document):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'route-origins.json'
+            path.write_text(document if isinstance(document, str) else json.dumps(document), encoding='utf-8')
+            return rd.ler_declaracao(path)
+
     def test_the_origin_of_a_unit_is_the_declaration_and_absent_is_wolfi(self):
-        declaration = {'schema_version': 1, 'units': {'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}}
+        declaration = self.declaration({'schema_version': 1, 'units': {
+            'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}, 'go1-25': {'origin': 'wolfi'}}})
         self.assertEqual(rd.origem_de(declaration, 'nodejs22'), rd.ROTA)
+        self.assertEqual(rd.origem_de(declaration, 'go1-25'), rd.WOLFI)
         self.assertEqual(rd.origem_de(declaration, 'python3-13'), rd.WOLFI)
-        for bad in (None, {}, {'schema_version': 2, 'units': {}}, {'schema_version': 1, 'units': []},
-                    {'schema_version': 1, 'units': {'x': {'origin': 'other'}}}):
+        for bad in (None, [], 'x'):
             with self.assertRaises(ValueError):
                 rd.origem_de(bad, 'x')
+
+    def test_the_reader_is_the_one_of_the_build_and_refuses_what_it_refuses(self):
+        """Codex B and Codex C (#403): the second reader accepted ``schema_version: true``, a null entry, an alternative origin without
+        ``packages`` and two entries of one unit (the last one won); ``route_select`` refuses all of them."""
+        route = '{"origin": "rota-alternativa", "packages": ["image-base-nodejs-24"]}'
+        for name, text in (('schema_version true', '{"schema_version": true, "units": {}}'),
+                           ('null entry', '{"schema_version": 1, "units": {"nodejs24": null}}'),
+                           ('route without packages', '{"schema_version": 1, "units": {"nodejs24": {"origin": "rota-alternativa"}}}'),
+                           ('duplicate unit', '{"schema_version": 1, "units": {"nodejs24": ' + route + ', "nodejs24": {"origin": "wolfi"}}}'),
+                           ('wolfi with packages', '{"schema_version": 1, "units": {"nodejs24": {"origin": "wolfi", "packages": ["x"]}}}'),
+                           ('another origin', '{"schema_version": 1, "units": {"nodejs24": {"origin": "other"}}}'),
+                           ('extra top field', '{"schema_version": 1, "units": {}, "x": 1}'),
+                           ('not an object', '[]')):
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.declaration(text)
 
     def test_the_real_declaration_is_read_and_a_decision_follows_its_origin(self):
         declaration = rd.ler_declaracao(ROOT / 'pipeline' / 'route-origins.json')

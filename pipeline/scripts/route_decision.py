@@ -32,9 +32,25 @@ key, a severity that is not CRITICAL, HIGH, MEDIUM or LOW, a count of another tr
 ``rota-alternativa``. The answer is the same for the same input (idempotent), and applying ``TROCAR`` makes the origin
 ``rota-alternativa``, for which the next answer is ``MANTER``.
 """
+import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import route_select  # noqa: E402  the reader of the declaration that the build uses: one reading, one validity
+
+
+def _carregar(nome, caminho):
+    """A module of the repository by file (read only), as ``cycle_necessity.py`` loads the reader of the monitor."""
+    spec = importlib.util.spec_from_file_location(nome, caminho)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+ds = _carregar('dado_seletor_lido', Path(__file__).resolve().parents[2] / 'tools' / 'wolfi_monitor' / 'dado_seletor.py')
 
 TROCAR, MANTER, AVISAR = 'TROCAR', 'MANTER', 'AVISAR'
 WOLFI, ROTA = 'wolfi', 'rota-alternativa'
@@ -97,10 +113,35 @@ def _conferir_achado(achado):
     if contagem is not None:
         _exigir(isinstance(contagem, dict) and contagem.get('tipo') == gatilho and gatilho in (CORRECAO_SO_NO_FORNECEDOR, RECEITA_REMOVIDA),
                 'a contagem é do mesmo gatilho (a de dado_seletor.py)')
-        _exigir(contagem.get('prazo_72h') in ('VENCIDO', 'NAO_VENCIDO', 'INDETERMINADO')
-                and contagem.get('janela') in ('NAO_SE_APLICA', 'INICIADA', 'LIMITE_SUPERIOR', NAO_INICIADA)
-                and contagem.get('regra') in (IMEDIATA, JANELA), 'contagem fora do contrato de dado_seletor.py')
+        _conferir_contagem(contagem)
     return achado
+
+
+CONTAGEM_CHAVES = frozenset({'tipo', 'regra', 'inicio_mais_cedo', 'inicio_mais_tarde', 'base', 'agora', 'horas_min', 'horas_max',
+                             'prazo_72h', 'janela'})
+
+
+def _conferir_contagem(contagem):
+    """The count is the one ``dado_seletor.py`` makes from its own instants: it is made again from them and every field must agree
+    (the hours up to the rounding of the count). The state of the window is never taken from the label alone, nor from rounded hours."""
+    _exigir(set(contagem) == CONTAGEM_CHAVES, 'a contagem não tem os campos de dado_seletor.py')
+    _exigir(isinstance(contagem['base'], str) and contagem['base'], 'a contagem não diz a base do início')
+    try:
+        agora = ds.instante(contagem['agora'])
+        cedo = None if contagem['inicio_mais_cedo'] is None else ds.instante(contagem['inicio_mais_cedo'])
+        tarde = None if contagem['inicio_mais_tarde'] is None else ds.instante(contagem['inicio_mais_tarde'])
+        if cedo is None and tarde is None:
+            esperada = ds.sem_inicio(contagem['tipo'], contagem['base'], agora, contagem['regra'])
+        else:
+            esperada = ds.contagem(contagem['tipo'], ds.Inicio(cedo, tarde, contagem['base']), agora, contagem['regra'])
+    except (ValueError, TypeError) as erro:
+        raise ValueError(f'a contagem não se refaz a partir dos seus instantes: {erro}') from None
+    for campo in CONTAGEM_CHAVES - {'horas_min', 'horas_max'}:
+        _exigir(contagem[campo] == esperada[campo], f'a contagem contradiz os seus instantes em {campo}')
+    for campo in ('horas_min', 'horas_max'):
+        dado, refeito = contagem[campo], esperada[campo]
+        _exigir((dado is None) == (refeito is None) and (dado is None or (type(dado) in (int, float) and abs(dado - refeito) <= 0.002)),
+                f'a contagem contradiz os seus instantes em {campo}')
 
 
 def _trocar_ou_avisar(unidade, origem, regra, rota, motivo):
@@ -132,7 +173,7 @@ def decide(unidade, origem, achado, rota):
     if gatilho == WOLFI_CORRIGIU:
         return _resposta(MANTER, 'WOLFI_CORRIGIU', unidade, origem)
     if gatilho == SEM_CORRECAO:
-        if achado['dias_sem_correcao'] >= AVISO_SEM_CORRECAO_DIAS:
+        if achado['dias_sem_correcao'] > AVISO_SEM_CORRECAO_DIAS:   # the warning is after the 30 days, never at the 30th (D49)
             return _resposta(AVISAR, 'SEM_CORRECAO_ALEM_DE_30_DIAS', unidade, origem, registrar=True,
                              detalhe=f'sem correção em nenhuma origem há {achado["dias_sem_correcao"]} dias; o stable fica')
         return _resposta(MANTER, 'SEM_CORRECAO', unidade, origem, registrar=True)
@@ -157,28 +198,44 @@ def decide(unidade, origem, achado, rota):
                      detalhe='o prazo de 72 h não está provado nem vencido nem em curso')
 
 
-def origem_de(declaracao, unidade):
-    """The origin of ``unidade`` in the parsed ``route-origins.json``: absent is ``wolfi`` (the rule of ``route_select.py``)."""
-    _exigir(isinstance(declaracao, dict) and declaracao.get('schema_version') == 1 and isinstance(declaracao.get('units'), dict),
-            'declaração de origens fora do contrato')
+def origem_de(unidades, unidade):
+    """The origin of ``unidade`` in the declaration read by ``ler_declaracao`` (``route_select.parse_declaration``): a unit that the
+    declaration does not name is ``wolfi`` (the rule of ``route_select.py``). An entry that is not valid never gets here: it is refused
+    by the reader, which is the one of the build."""
+    _exigir(isinstance(unidades, dict), 'declaração de origens fora do contrato')
     _exigir(isinstance(unidade, str) and UNIDADE.fullmatch(unidade) is not None, 'unidade fora da forma')
-    entrada = declaracao['units'].get(unidade)
+    entrada = unidades.get(unidade)
     if entrada is None:
         return WOLFI
-    _exigir(isinstance(entrada, dict) and entrada.get('origin') in ORIGENS, 'origem da unidade fora do contrato')
-    return entrada['origin']
+    _exigir(isinstance(entrada, tuple) and len(entrada) == 2 and entrada[0] in ORIGENS, 'origem da unidade fora do contrato')
+    return entrada[0]
 
 
 def ler_declaracao(caminho):
-    """The parsed declaration file (read only), with the size limit of ``route_select.py``; ValueError when it is not one."""
-    caminho = Path(caminho)
-    _exigir(caminho.is_file() and not caminho.is_symlink(), 'a declaração não é um arquivo regular')
-    bruto = caminho.read_bytes()
-    _exigir(0 < len(bruto) <= DECLARACAO_LIMITE, 'a declaração está vazia ou é grande demais')
-    try:
-        return json.loads(bruto)
-    except ValueError:
-        raise ValueError('a declaração não é JSON') from None
+    """The declaration file read (read only) by the reader that the build uses, ``route_select.load_declaration``: the same size limit,
+    strict JSON (no duplicate key), the same entries. ``{unit: (origin, packages)}``; ValueError when it is not valid."""
+    return route_select.load_declaration(Path(caminho))
+
+
+def _receita(raiz, unidade):
+    """The recipe of the route of ``unidade`` (``image-base-<family>-<version>.yaml``): a route without its recipe is not a route."""
+    partes = re.fullmatch(r'([a-z]+)(\d+(?:-\d+)*)', unidade)
+    if partes is None:
+        return False
+    receita = Path(raiz) / 'pipeline' / 'melange' / f'image-base-{partes[1]}-{partes[2]}.yaml'
+    return receita.is_file() and not receita.is_symlink()
+
+
+def _arquivo_com_dados(caminho):
+    return caminho.is_file() and not caminho.is_symlink() and caminho.stat().st_size > 0
+
+
+def _tem_pins(pasta):
+    """The two layouts of D36: ``PINS`` in the root of the release folder (Go, Java) or in a ``v*`` folder (Node, Python)."""
+    if _arquivo_com_dados(pasta / 'PINS'):
+        return True
+    return any(item.is_dir() and not item.is_symlink() and item.name.startswith('v') and _arquivo_com_dados(item / 'PINS')
+               for item in pasta.iterdir())
 
 
 def estado_da_rota(raiz, unidade, evidencia_validacao=False):
@@ -190,8 +247,7 @@ def estado_da_rota(raiz, unidade, evidencia_validacao=False):
     _exigir(isinstance(unidade, str) and UNIDADE.fullmatch(unidade) is not None, 'unidade fora da forma')
     _exigir(type(evidencia_validacao) is bool, 'evidencia_validacao é booleano')
     pasta = Path(raiz) / 'pipeline' / 'release' / unidade
-    existe = pasta.is_dir() and not pasta.is_symlink() and any(
-        item.is_dir() and not item.is_symlink() and item.name.startswith('v') and (item / 'PINS').is_file() for item in pasta.iterdir())
+    existe = pasta.is_dir() and not pasta.is_symlink() and _receita(raiz, unidade) and _tem_pins(pasta)
     pendencias = []
     if existe:
         for nome in PENDENCIAS:
