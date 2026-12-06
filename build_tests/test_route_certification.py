@@ -80,6 +80,18 @@ class RoutesInUseTests(unittest.TestCase):
                 view = rc.routes_in_use(reader(**changed))
                 self.assertEqual((view['state'], view['code'], view['units']), ('STOP', 'DECLARATION_NOT_READ', {}))
 
+    def test_only_the_units_on_the_route_are_read_from_the_evidence(self):
+        """A unit the declaration keeps on Wolfi is not a route in use: the evidence holds only the route units (the reader's rule)."""
+        declaration = json.loads(READ(cs.ORIGINS_PATH))
+        declaration['units']['go1-26'] = {'origin': cs.route.WOLFI}
+        raw = json.dumps(declaration).encode()
+        evidence = json.loads(READ(cs.ORIGINS_EVIDENCE_PATH))
+        evidence['declaration_sha256'] = hashlib.sha256(raw).hexdigest()
+        view = rc.routes_in_use(reader(**{cs.ORIGINS_PATH: raw, cs.ORIGINS_EVIDENCE_PATH: json.dumps(evidence).encode()}))
+        self.assertEqual(view['state'], cs.EVIDENCE_STATE)
+        self.assertNotIn('go1-26', view['units'])
+        self.assertEqual(set(view['units']), set(evidence['units']))
+
     def test_a_unit_whose_evidence_does_not_hold_keeps_the_code_of_the_reader_and_the_others_stay(self):
         evidence = json.loads(READ(cs.ORIGINS_EVIDENCE_PATH))
         broken = sorted(evidence['units'])[0]
