@@ -41,6 +41,7 @@ option to skip a stage.
 Standard library only.
 """
 import argparse
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -403,17 +404,58 @@ def framework_files(root, unit):
     return found
 
 
+def route_paths(route):
+    """What a route is made of, as ``(files, folders)``: its recipe and frameworks, and its release and smoke folders.
+    The one definition of the inputs of a route: the plan re-runs a unit when one of them changes (``affected``), and
+    its readiness is bound to their bytes (``inputs_digest``)."""
+    return ((f'pipeline/melange/{route["recipe"]}', *route['frameworks']),
+            (f'{route["anchors"]}/', f'tools/smoke/{route["smoke"]}/'))
+
+
 def affected(routes, changed):
     """The units a set of changed paths touches; every unit when a shared file changed."""
     if any(path == shared or (shared.endswith('/') and path.startswith(shared)) for path in changed for shared in SHARED):
         return set(routes)
     found = set()
     for unit, route in routes.items():
-        own = (f'pipeline/melange/{route["recipe"]}', *route['frameworks'])
-        prefixes = (f'{route["anchors"]}/', f'tools/smoke/{route["smoke"]}/')
+        own, prefixes = route_paths(route)
         if any(path in own or path.startswith(prefixes) for path in changed):
             found.add(unit)
     return found
+
+
+def route_inputs(root, route):
+    """Every file whose change re-plans the route (``affected``): the shared files and folders, then its own, as sorted
+    repository paths. A named file that does not exist stays in the list (``inputs_digest`` binds its absence); a link
+    or another kind of file among them fails (CONTRACT): its bytes would not bind anything."""
+    own, prefixes = route_paths(route)
+    files, folders = set(own), list(prefixes)
+    for shared in SHARED:
+        if shared.endswith('/'):
+            folders.append(shared)
+        else:
+            files.add(shared)
+    for folder in folders:
+        base = root / folder
+        if base.is_symlink() or (base.exists() and not base.is_dir()):
+            raise Failure(CONTRACT, f'{folder} is not a folder')
+        for path in sorted(base.rglob('*')) if base.is_dir() else []:
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise Failure(CONTRACT, f'{path.relative_to(root)}: an input of the route that is not a regular file')
+            if path.is_file():
+                files.add(str(path.relative_to(root)))
+    for name in files:
+        if (root / name).is_symlink() or ((root / name).exists() and not (root / name).is_file()):
+            raise Failure(CONTRACT, f'{name}: an input of the route that is not a regular file')
+    return sorted(files)
+
+
+def inputs_digest(root, route):
+    """The SHA-256 of the inputs of a route: one ``path NUL sha256`` line per file of ``route_inputs``, in order, with
+    ``absent`` for a named file that does not exist."""
+    lines = ''.join(f'{name}\0{sha256_file(root / name) if (root / name).is_file() else "absent"}\n'
+                    for name in route_inputs(root, route))
+    return hashlib.sha256(lines.encode('utf-8')).hexdigest()
 
 
 def plan(root, event, changed):
@@ -546,6 +588,8 @@ class Leg:
         if self.unit not in routes:
             raise Failure(CONTRACT, f'{self.unit} is not a route of the repository')
         self.route = routes[self.unit]
+        # the bytes of every input of the route, so its readiness is bound to them (route_readiness)
+        self.facts['inputs_sha256'] = inputs_digest(self.root, self.route)
         self.recipe_path = self.melange / self.route['recipe']
         self.recipe = recipe_facts(self.recipe_path)
         anchors = self.root / self.route['anchors']
@@ -724,7 +768,9 @@ class Leg:
             self.images[member] = entry
             self.facts['images'][member] = {
                 'replaced': replaced,
-                'current': {'lock_sha256': current['lock_sha256'], 'image_sha256': sha256_file(current['tar'])},
+                'current': {'lock_sha256': current['lock_sha256'], 'image_sha256': sha256_file(current['tar']),
+                            # the Wolfi packages the route was compared with (route_readiness returns them)
+                            'versions': {wolfi: current['packages'].get(wolfi) for wolfi in replaced}},
                 'route': {'lock_sha256': entry['route']['lock_sha256'], 'image_sha256': sha256_file(entry['route']['tar'])}}
         if not swapped:
             raise Failure(CONTRACT, f'no image of {self.unit} holds a package the route replaces')
@@ -1046,6 +1092,7 @@ class Leg:
         self.facts['readiness'] = readiness(self.facts, getattr(self, 'known', {}), getattr(self, 'image_env', {}))
         deterministic = {'schema': READINESS_SCHEMA, 'unit': self.unit, 'arch': self.arch,
                          'revision': self.facts['revision'], 'recipe': self.facts.get('recipe'),
+                         'inputs_sha256': self.facts.get('inputs_sha256'),
                          'apks': self.facts['apks'], 'readiness': self.facts['readiness']}
         raw = (json.dumps(deterministic, indent=2, sort_keys=True) + '\n').encode('utf-8')
         (self.out / f'route-ci-readiness-{self.unit}-{self.arch}.json').write_bytes(raw)
@@ -1179,6 +1226,7 @@ def readiness_file_holds(raw, data):
         return False
     return (isinstance(document, dict) and document.get('schema') == READINESS_SCHEMA
             and (document.get('unit'), document.get('arch'), document.get('revision')) == (data.get('unit'), data.get('arch'), data.get('revision'))
+            and isinstance(document.get('inputs_sha256'), str) and document['inputs_sha256'] == data.get('inputs_sha256')
             and document.get('readiness') == data.get('readiness'))
 
 
@@ -1197,21 +1245,10 @@ def stages_of(data):
         isinstance(stage, dict) for stage in stages) else []
 
 
-def summarize(legs, plan_error, needs, reports, env):
-    """Judges the legs of this run against the plan the summary recomputed from the same commit and event (``legs``,
-    or ``plan_error`` when it failed). Returns (summary, markdown); summary['result'] is PASS only when the plan
-    holds and every planned leg left a passing report of this commit, run and attempt."""
-    problems, rows = [], []
-    build_job = needs.get('route-build') or {}
-    if plan_error is not None:
-        problems.append(f'the plan fails: {plan_error}')
-        legs = []
-    if not legs:
-        if plan_error is None and build_job.get('result') != 'skipped':
-            problems.append(f'no leg was planned, but the build job is {build_job.get("result")}')
-    elif build_job.get('result') != 'success':
-        # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
-        problems.append(f'the build job is {build_job.get("result")}, not success')
+def collect_reports(reports, env, problems):
+    """The leg reports and readiness files under ``reports``, each bound to the artifact of its own leg of this
+    run and attempt: ``(found, ready_files, unreadable)`` by ``(unit, arch)``; what cannot be admitted goes to
+    ``problems``. Shared by the summary and by ``route_readiness``."""
     found, ready_files, unreadable = {}, {}, set()
 
     def artifact_of(key):
@@ -1243,47 +1280,182 @@ def summarize(legs, plan_error, needs, reports, env):
         if key in found:
             problems.append(f'two reports for {key}')
         found[key] = data
+    return found, ready_files, unreadable
+
+
+def judge_leg(leg, found, ready_files, unreadable, env):
+    """The row of one planned leg from what ``collect_reports`` admitted (its report is taken out of ``found``).
+    Shared by the summary and by ``route_readiness``, so a leg is judged the same way by both."""
+    key = (leg['unit'], leg['arch'])
+    data = found.pop(key, None)
+    row = {'family': leg['family'], 'unit': leg['unit'], 'arch': leg['arch']}
+    if data is None:
+        row.update(result='FAIL', **{'class': INFRA, 'stage': None, 'detail': (
+            'the report of the leg is not a readable JSON object' if key in unreadable
+            else 'the leg left no report (cancelled, timed out or the runner was lost)')})
+    elif data.get('schema') != SCHEMA or (data.get('revision'), data.get('run_id'), data.get('run_attempt')) != (
+            env.get('GITHUB_SHA'), env.get('GITHUB_RUN_ID'), env.get('GITHUB_RUN_ATTEMPT')):
+        row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                     'detail': 'the report is not of this commit, run and attempt'})
+    elif (data.get('unit'), data.get('arch'), data.get('family'), data.get('platform')) != (
+            leg['unit'], leg['arch'], leg['family'], ARCHES.get(leg['arch'], {}).get('platform')):
+        row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                     'detail': 'the report names another unit, architecture, family or platform than its leg'})
+    elif [stage.get('name') for stage in stages_of(data)] != list(STAGES):
+        row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                     'detail': f'the report does not list the stages {list(STAGES)} by name, in order'})
+    elif not report_fields_hold(data):
+        row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                     'detail': 'the result, class, failed stage or stage details of the report are malformed'})
+    else:
+        failed = data.get('failed_stage')
+        detail = next((stage.get('detail') for stage in data['stages'] if stage['name'] == failed), None)
+        row.update(result=data.get('result'), **{'class': data.get('class'), 'stage': failed, 'detail': detail})
+        if data.get('result') == 'PASS' and (data.get('class') or failed or
+                                             [stage.get('result') for stage in data['stages']] != ['PASS'] * len(STAGES)):
+            row.update(result='FAIL', **{'class': INFRA, 'detail': 'a PASS report whose stages did not all pass'})
+        elif data.get('result') == 'PASS' and not readiness_holds(data):
+            row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness does not follow from the stages'})
+        elif data.get('result') == 'PASS' and not readiness_file_holds(ready_files.get(key), data):
+            row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness file is missing or does not match the report'})
+    # the readiness of a PASS row was checked by readiness_holds; a FAIL row keeps only what is well-formed
+    readiness = data.get('readiness') if isinstance(data, dict) and isinstance(data.get('readiness'), dict) else {}
+    known = readiness.get('known_differences')
+    row['readiness'] = readiness.get('verdict') if row['result'] == 'PASS' else FAILED
+    row['known_differences'] = len(known) if isinstance(known, dict) else 0
+    sha = data.get('readiness_sha256') if isinstance(data, dict) else None
+    row['readiness_sha256'] = sha if isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha) else None
+    return row
+
+
+def wolfi_compared(report):
+    """What of Wolfi a leg compared the route with, per member: the lock of the current image and the versions of the
+    packages the route replaces; None when the report does not say it."""
+    images = report.get('images') if isinstance(report, dict) else None
+    if not isinstance(images, dict):
+        return None
+    found = {}
+    for member, entry in sorted(images.items()):
+        current = entry.get('current') if isinstance(entry, dict) else None
+        if not isinstance(current, dict):
+            return None
+        found[member] = {'lock_sha256': current.get('lock_sha256'), 'versions': current.get('versions')}
+    return found
+
+
+EVIDENCE_WORKFLOW = '.github/workflows/ci.yml'
+SUMMARY_ARTIFACT = 'factory-v2-route-ci-summary-'
+NO_EVIDENCE = 'NO_EVIDENCE'
+
+
+def route_readiness(evidence, root, unit, run, *, max_age, now=None):
+    """Whether the D36 job proved ``unit`` ready for the tree at ``root``, read from the artifacts of one run of it
+    (``evidence``: the folder where they were downloaded) and its ``run`` as the caller authenticated it from the API
+    (``path``, ``event``, ``head_branch``, ``head_sha``, ``id``, ``attempt`` and ``completed_at``, an aware datetime).
+
+    Returns ``{unit, verdict, validated, evidence, reasons}``. ``verdict`` is VALIDATED, DELIVERED_NOT_VALIDATED,
+    FAILED or NO_EVIDENCE, and ``validated`` is True only for VALIDATED: both architectures passed in a push run of
+    ci.yml on develop, every report and readiness file is bound to its leg of that run and attempt and agrees with the
+    summary of the run, and the inputs of the route (``route_inputs``) have the bytes they had in the run. It reads
+    files only and decides no age by itself: ``max_age`` (a timedelta, or None for no limit) is the caller's, and
+    ``evidence`` always carries the end of the run and the Wolfi packages the route was compared with."""
+    result = {'unit': unit, 'verdict': NO_EVIDENCE, 'validated': False, 'evidence': {}, 'reasons': []}
+
+    def without(reason):
+        result.update(verdict=NO_EVIDENCE, validated=False)
+        result['reasons'].append(reason)
+        return result
+    if not (isinstance(run, dict) and run.get('path') == EVIDENCE_WORKFLOW and run.get('event') == 'push'
+            and run.get('head_branch') == 'develop' and isinstance(run.get('head_sha'), str)
+            and re.fullmatch('[0-9a-f]{40}', run['head_sha']) and type(run.get('id')) is int and run['id'] > 0
+            and type(run.get('attempt')) is int and run['attempt'] > 0):
+        return without('the evidence is not a push run of ci.yml on develop')
+    completed = run.get('completed_at')
+    result['evidence'] = {'run_id': run['id'], 'attempt': run['attempt'], 'revision': run['head_sha'],
+                          'completed_at': completed.isoformat() if isinstance(completed, datetime) else None}
+    if max_age is not None and not (isinstance(completed, datetime) and completed.tzinfo is not None
+                                    and isinstance(now, datetime) and now.tzinfo is not None
+                                    and timedelta(0) <= now - completed <= max_age):
+        return without(f'the run is not within the age the caller admits ({max_age})')
+    try:
+        routes = discover(root)
+    except Failure as exc:
+        return without(f'the routes of the tree cannot be read: {exc.reason}')
+    if unit not in routes:
+        return without(f'{unit} is not a route of the D36 job')
+    route = routes[unit]
+    env = {'GITHUB_SHA': run['head_sha'], 'GITHUB_RUN_ID': str(run['id']), 'GITHUB_RUN_ATTEMPT': str(run['attempt'])}
+    problems = []
+    found, ready_files, unreadable = collect_reports(Path(evidence), env, problems)
+    own = [name for arch in ARCHES for name in (f'route-ci-{unit}-{arch}.json', f'route-ci-readiness-{unit}-{arch}.json')]
+    mine = [problem for problem in problems if any(name in problem for name in own)
+            or any(repr((unit, arch)) in problem for arch in ARCHES)]
+    if mine:
+        return without('; '.join(mine))
+    reports_of = {arch: found.get((unit, arch)) for arch in ARCHES}  # judge_leg takes them out of found
+    rows = {arch: judge_leg({'unit': unit, 'family': route['family'], 'arch': arch}, found, ready_files, unreadable, env)
+            for arch in ARCHES}
+    try:
+        summary = strict_json((Path(evidence) / f'{SUMMARY_ARTIFACT}r{run["id"]}-a{run["attempt"]}' / 'summary.json')
+                              .read_text(encoding='utf-8'), 'summary')
+    except (OSError, UnicodeDecodeError, ValueError):
+        return without('the summary of the run is not there or not readable')
+    listed = {row.get('arch'): row for row in summary.get('legs', []) if isinstance(row, dict) and row.get('unit') == unit} \
+        if isinstance(summary, dict) and isinstance(summary.get('legs'), list) else {}
+    if not (isinstance(summary, dict) and summary.get('schema') == SUMMARY_SCHEMA
+            and (summary.get('revision'), summary.get('run_id'), summary.get('run_attempt'))
+            == (env['GITHUB_SHA'], env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT'])
+            and set(listed) == set(ARCHES)
+            and all({key: listed[arch].get(key) for key in ('result', 'readiness', 'readiness_sha256')}
+                    == {key: rows[arch][key] for key in ('result', 'readiness', 'readiness_sha256')} for arch in ARCHES)):
+        return without('the summary of the run does not say what the legs of the unit say')
+    digest = inputs_digest(root, route)
+    for arch, row in rows.items():
+        raw = ready_files.get((unit, arch))
+        try:
+            document = strict_json(raw.decode('utf-8'), 'readiness') if raw is not None else None
+        except (UnicodeDecodeError, ValueError):
+            document = None
+        if not (isinstance(document, dict) and row['readiness_sha256'] == hashlib.sha256(raw).hexdigest()):
+            return without(f'{arch}: no readiness file bound to the report of the leg')
+        if document.get('inputs_sha256') != digest:
+            return without(f'{arch}: the inputs of the route changed since the run')
+    failed = [(arch, row) for arch, row in rows.items() if row['result'] != 'PASS']
+    for arch, row in failed:
+        if row['stage'] is None:  # no report of the leg, or one that does not hold: nothing was proved either way
+            return without(f'{arch}: {row["detail"]}')
+    result['evidence']['legs'] = {arch: {'readiness_sha256': row['readiness_sha256'], 'result': row['result'],
+                                         'class': row['class'], 'stage': row['stage']} for arch, row in rows.items()}
+    result['evidence']['wolfi'] = {arch: wolfi_compared(reports_of[arch]) for arch in ARCHES}
+    if failed:
+        result['verdict'] = FAILED
+        result['reasons'] += [f'{arch}: {row["class"]} at {row["stage"]}: {row["detail"]}' for arch, row in failed]
+        return result
+    result['verdict'] = min((row['readiness'] for row in rows.values()), key=VERDICT_ORDER.index)
+    result['validated'] = result['verdict'] == VALIDATED
+    if not result['validated']:
+        result['reasons'].append('a declared difference of API: delivered, not validated')
+    return result
+
+
+def summarize(legs, plan_error, needs, reports, env):
+    """Judges the legs of this run against the plan the summary recomputed from the same commit and event (``legs``,
+    or ``plan_error`` when it failed). Returns (summary, markdown); summary['result'] is PASS only when the plan
+    holds and every planned leg left a passing report of this commit, run and attempt."""
+    problems, rows = [], []
+    build_job = needs.get('route-build') or {}
+    if plan_error is not None:
+        problems.append(f'the plan fails: {plan_error}')
+        legs = []
+    if not legs:
+        if plan_error is None and build_job.get('result') != 'skipped':
+            problems.append(f'no leg was planned, but the build job is {build_job.get("result")}')
+    elif build_job.get('result') != 'success':
+        # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
+        problems.append(f'the build job is {build_job.get("result")}, not success')
+    found, ready_files, unreadable = collect_reports(reports, env, problems)
     for leg in legs:
-        key = (leg['unit'], leg['arch'])
-        data = found.pop(key, None)
-        row = {'family': leg['family'], 'unit': leg['unit'], 'arch': leg['arch']}
-        if data is None:
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None, 'detail': (
-                'the report of the leg is not a readable JSON object' if key in unreadable
-                else 'the leg left no report (cancelled, timed out or the runner was lost)')})
-        elif data.get('schema') != SCHEMA or (data.get('revision'), data.get('run_id'), data.get('run_attempt')) != (
-                env.get('GITHUB_SHA'), env.get('GITHUB_RUN_ID'), env.get('GITHUB_RUN_ATTEMPT')):
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
-                                         'detail': 'the report is not of this commit, run and attempt'})
-        elif (data.get('unit'), data.get('arch'), data.get('family'), data.get('platform')) != (
-                leg['unit'], leg['arch'], leg['family'], ARCHES.get(leg['arch'], {}).get('platform')):
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
-                                         'detail': 'the report names another unit, architecture, family or platform than its leg'})
-        elif [stage.get('name') for stage in stages_of(data)] != list(STAGES):
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
-                                         'detail': f'the report does not list the stages {list(STAGES)} by name, in order'})
-        elif not report_fields_hold(data):
-            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
-                                         'detail': 'the result, class, failed stage or stage details of the report are malformed'})
-        else:
-            failed = data.get('failed_stage')
-            detail = next((stage.get('detail') for stage in data['stages'] if stage['name'] == failed), None)
-            row.update(result=data.get('result'), **{'class': data.get('class'), 'stage': failed, 'detail': detail})
-            if data.get('result') == 'PASS' and (data.get('class') or failed or
-                                                 [stage.get('result') for stage in data['stages']] != ['PASS'] * len(STAGES)):
-                row.update(result='FAIL', **{'class': INFRA, 'detail': 'a PASS report whose stages did not all pass'})
-            elif data.get('result') == 'PASS' and not readiness_holds(data):
-                row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness does not follow from the stages'})
-            elif data.get('result') == 'PASS' and not readiness_file_holds(ready_files.get(key), data):
-                row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness file is missing or does not match the report'})
-        # the readiness of a PASS row was checked by readiness_holds; a FAIL row keeps only what is well-formed
-        readiness = data.get('readiness') if isinstance(data, dict) and isinstance(data.get('readiness'), dict) else {}
-        known = readiness.get('known_differences')
-        row['readiness'] = readiness.get('verdict') if row['result'] == 'PASS' else FAILED
-        row['known_differences'] = len(known) if isinstance(known, dict) else 0
-        sha = data.get('readiness_sha256') if isinstance(data, dict) else None
-        row['readiness_sha256'] = sha if isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha) else None
-        rows.append(row)
+        rows.append(judge_leg(leg, found, ready_files, unreadable, env))
     for key in found:
         problems.append(f'a report for {key}, which the plan did not ask for')
     for key in ready_files.keys() - {(leg['unit'], leg['arch']) for leg in legs}:

@@ -8,6 +8,7 @@ provenance scripts on a runner (the leg reports of the CI run of the PR).
 Standard library only; no network beyond 127.0.0.1, no docker, no AWS.
 """
 import contextlib
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import http.server
@@ -928,13 +929,13 @@ class SummaryTests(unittest.TestCase):
         data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'family': 'go', 'platform': rcb.ARCHES[arch]['platform'],
                 'revision': ENV['GITHUB_SHA'],
                 'run_id': ENV['GITHUB_RUN_ID'], 'run_attempt': ENV['GITHUB_RUN_ATTEMPT'], 'result': result,
-                'class': kind, 'failed_stage': failed, 'stages': stages,
+                'class': kind, 'failed_stage': failed, 'stages': stages, 'inputs_sha256': 'e' * 64,
                 'readiness': rcb.readiness({'stages': stages, 'result': result, 'class': kind}, {}, {})}
         data.update(change)
         folder = self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2'
         folder.mkdir(parents=True, exist_ok=True)
         ready = {'schema': rcb.READINESS_SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
-                 'readiness': data.get('readiness')}
+                 'inputs_sha256': data.get('inputs_sha256'), 'readiness': data.get('readiness')}
         raw = (json.dumps(ready, sort_keys=True) + '\n').encode()
         if 'readiness_sha256' not in change:
             data['readiness_sha256'] = hashlib.sha256(raw).hexdigest()
@@ -1035,14 +1036,27 @@ class SummaryTests(unittest.TestCase):
         # #406, run 47566177794: the readiness file of every leg was read as a second report of it.
         with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
             root = make_tree(Path(folder) / 'tree')
-            for name in rcb.STAGES:
+            for name in rcb.STAGES[1:]:
                 stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', return_value='ok'))
+            # the route stage sets the digest of the inputs, which a PASS readiness file must carry
+            stack.enter_context(mock.patch.object(rcb.Leg, 'stage_route', autospec=True,
+                                                  side_effect=lambda leg: leg.facts.update(inputs_sha256='e' * 64) or 'ok'))
             for arch in ('x86_64', 'aarch64'):
                 rcb.Leg(root, 'go1-26', arch, Path('/bin/false'), Path(folder) / 'w',
                         self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
         summary = self.judge()[0]
         self.assertEqual((summary['result'], summary['problems']), ('PASS', []))
         self.assertEqual(summary['readiness']['units'], {'go1-26': 'VALIDATED'})
+
+    def test_a_readiness_file_of_other_inputs_than_its_report_fails_the_leg(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), inputs_sha256='d' * 64)))
+        rows = {row['arch']: row for row in self.judge()[0]['legs']}
+        self.assertEqual((rows['aarch64']['result'], rows['aarch64']['detail']),
+                         ('FAIL', 'the readiness file is missing or does not match the report'))
+        self.assertEqual(rows['x86_64']['result'], 'PASS')
 
     def test_a_missing_or_altered_readiness_file_fails_the_leg(self):
         self.report('x86_64')
@@ -1108,7 +1122,7 @@ class SummaryTests(unittest.TestCase):
     def test_a_malformed_field_of_a_report_never_breaks_the_summary(self):
         """Every field of a passing report, and every field of each stage, replaced by a value of another shape."""
         judged = {'schema', 'unit', 'arch', 'family', 'platform', 'revision', 'run_id', 'run_attempt', 'result', 'class',
-                  'failed_stage', 'stages', 'readiness', 'readiness_sha256'}
+                  'failed_stage', 'stages', 'readiness', 'readiness_sha256', 'inputs_sha256'}
         path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
         self.report('x86_64')
         self.report('aarch64')
@@ -1172,6 +1186,195 @@ class SummaryTests(unittest.TestCase):
                 code = rcb.main(['summary', '--root', str(root), '--event', 'pull_request', '--changed', str(changed),
                                  '--needs-env', 'NEEDS', '--reports', str(self.reports), '--out', str(out)])
             self.assertEqual((code, json.loads(out.read_text())['result']), (1, 'FAIL'))
+
+
+class RouteInputsTests(TreeCase):
+    def test_the_inputs_are_exactly_what_re_plans_the_route_and_bind_its_bytes(self):
+        routes = rcb.discover(self.root)
+        route = routes['go1-26']
+        inputs = rcb.route_inputs(self.root, route)
+        self.assertIn('pipeline/melange/image-base-go-1-26.yaml', inputs)
+        self.assertIn('pipeline/release/go1-26/check-recipe-pins.sh', inputs)
+        self.assertNotIn('pipeline/melange/image-base-java-21.yaml', inputs)
+        before = rcb.inputs_digest(self.root, route)
+        for name in inputs:
+            # one definition: every input re-plans the unit, and every byte of it moves the digest
+            self.assertIn('go1-26', rcb.affected(routes, [name]), name)
+            path = self.root / name
+            if path.is_file():
+                original = path.read_bytes()
+                path.write_bytes(original + b'#')
+                self.assertNotEqual(rcb.inputs_digest(self.root, route), before, name)
+                path.write_bytes(original)
+        self.assertEqual(rcb.inputs_digest(self.root, route), before)
+        # a file of another route changes neither the plan of this one nor its digest
+        other = self.root / 'pipeline/melange/image-base-java-21.yaml'
+        other.write_text(other.read_text() + '# x\n')
+        self.assertNotIn('go1-26', rcb.affected(routes, ['pipeline/melange/image-base-java-21.yaml']))
+        self.assertEqual(rcb.inputs_digest(self.root, route), before)
+        # a new file of the route (an API_DIFF) and a shared file that appears are both bound
+        write(self.root, {'pipeline/release/go1-26/API_DIFF': 'a.x absent present\n'})
+        self.assertNotEqual(rcb.inputs_digest(self.root, route), before)
+        (self.root / 'pipeline/release/go1-26/API_DIFF').unlink()
+        self.assertEqual(rcb.inputs_digest(self.root, route), before)
+        write(self.root, {'.github/workflows/ci.yml': 'name: x\n'})
+        self.assertNotEqual(rcb.inputs_digest(self.root, route), before)
+        # a file in a shared folder (the signing keys) is an input of every route
+        before = rcb.inputs_digest(self.root, route)
+        write(self.root, {'pipeline/melange/keys/melange.rsa.pub': 'key\n'})
+        self.assertIn('pipeline/melange/keys/melange.rsa.pub', rcb.route_inputs(self.root, route))
+        self.assertEqual(rcb.affected(routes, ['pipeline/melange/keys/melange.rsa.pub']), set(routes))
+        self.assertNotEqual(rcb.inputs_digest(self.root, route), before)
+        # a link among the inputs binds nothing, whether to a file or to a folder: it fails
+        (self.root / 'pipeline/release/go1-26/link').symlink_to('check-recipe-pins.sh')
+        self.assertFailure(rcb.CONTRACT, 'not a regular file', rcb.inputs_digest, self.root, route)
+        (self.root / 'pipeline/release/go1-26/link').unlink()
+        (self.root / 'pipeline/release/go1-26/folder').symlink_to(self.root / 'pipeline/frameworks', target_is_directory=True)
+        self.assertFailure(rcb.CONTRACT, 'not a regular file', rcb.inputs_digest, self.root, route)
+
+
+RUN = {'path': '.github/workflows/ci.yml', 'event': 'push', 'head_branch': 'develop', 'head_sha': ENV['GITHUB_SHA'],
+       'id': int(ENV['GITHUB_RUN_ID']), 'attempt': int(ENV['GITHUB_RUN_ATTEMPT']),
+       'completed_at': datetime(2026, 12, 6, 6, 0, tzinfo=timezone.utc)}
+
+
+class RouteReadinessTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.evidence = Path(self._dir.name) / 'evidence'
+
+    def build(self, **stages):
+        """The artifacts of one run for go1-26: the two legs, with the real route stage and the others replaced
+        (``stages``: name -> side effect taking the leg), and the summary the job writes from them."""
+        with contextlib.ExitStack() as stack:
+            for name in rcb.STAGES[1:]:
+                effect = stages.get(name, lambda leg: 'ok')
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', autospec=True, side_effect=effect))
+            for arch in rcb.ARCHES:
+                rcb.Leg(self.root, 'go1-26', arch, Path('/bin/false'), Path(self._dir.name) / 'w',
+                        self.evidence / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
+        summary, _ = rcb.summarize(LEGS, None, {'route-build': {'result': 'success'}}, self.evidence, ENV)
+        folder = self.evidence / 'factory-v2-route-ci-summary-r7-a2'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'summary.json').write_text(json.dumps(summary))
+        return summary
+
+    def read(self, run=RUN, unit='go1-26', **kwargs):
+        kwargs.setdefault('max_age', None)
+        return rcb.route_readiness(self.evidence, self.root, unit, run, **kwargs)
+
+    def test_two_validated_legs_of_a_push_run_on_develop_with_the_same_inputs_validate_the_route(self):
+        self.build()
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated'], found['reasons']), ('VALIDATED', True, []))
+        self.assertEqual(found['evidence']['revision'], ENV['GITHUB_SHA'])
+        self.assertEqual(found['evidence']['completed_at'], '2026-12-06T06:00:00+00:00')
+        self.assertEqual(set(found['evidence']['legs']), set(rcb.ARCHES))
+        self.assertEqual(set(found['evidence']['wolfi']), set(rcb.ARCHES))
+        # the age is the caller's: within it the proof holds, beyond it there is none
+        now = RUN['completed_at'] + timedelta(days=2)
+        self.assertTrue(self.read(max_age=timedelta(days=3), now=now)['validated'])
+        for max_age, when in ((timedelta(days=1), now), (timedelta(days=3), None), (timedelta(days=3), now.replace(tzinfo=None)),
+                              (timedelta(days=3), RUN['completed_at'] - timedelta(seconds=1))):
+            with self.subTest(max_age=max_age, now=when):
+                self.assertEqual(self.read(max_age=max_age, now=when)['verdict'], 'NO_EVIDENCE')
+        with self.assertRaises(TypeError):
+            rcb.route_readiness(self.evidence, self.root, 'go1-26', RUN)  # max_age has no default
+
+    def test_a_run_that_is_not_a_push_of_ci_on_develop_of_this_run_is_no_evidence(self):
+        self.build()
+        for change in (dict(event='pull_request'), dict(head_branch='main'), dict(path='.github/workflows/other.yml'),
+                       dict(id=8), dict(attempt=1), dict(head_sha='e' * 40), dict(id='7'), dict(attempt=True),
+                       dict(attempt='2')):
+            with self.subTest(change=change):
+                found = self.read(dict(RUN, **change))
+                self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertEqual(self.read(unit='java21')['verdict'], 'NO_EVIDENCE')
+        self.assertIn('not a route of the D36 job', self.read(unit='nodejs22')['reasons'][0])
+
+    def test_a_change_of_an_input_after_the_run_leaves_no_evidence(self):
+        self.build()
+        recipe = self.root / 'pipeline/melange/image-base-go-1-26.yaml'
+        recipe.write_text(recipe.read_text() + '# changed\n')
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('the inputs of the route changed since the run', found['reasons'][0])
+
+    def test_a_missing_leg_or_a_summary_that_disagrees_leaves_no_evidence(self):
+        self.build()
+        summary_file = self.evidence / 'factory-v2-route-ci-summary-r7-a2' / 'summary.json'
+        summary = json.loads(summary_file.read_text())
+        changed = json.loads(json.dumps(summary))
+        changed['legs'][0]['readiness'] = 'DELIVERED_NOT_VALIDATED'
+        summary_file.write_text(json.dumps(changed))
+        self.assertIn('the summary of the run does not say', self.read()['reasons'][0])
+        summary_file.unlink()
+        self.assertIn('the summary of the run is not there', self.read()['reasons'][0])
+        summary_file.write_text(json.dumps(summary))
+        self.assertTrue(self.read()['validated'])
+        leg = self.evidence / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2'
+        (leg / 'route-ci-readiness-go1-26-aarch64.json').write_text('{}')
+        self.assertEqual(self.read()['verdict'], 'NO_EVIDENCE')
+        for path in leg.iterdir():
+            path.unlink()
+        leg.rmdir()
+        self.assertEqual(self.read()['verdict'], 'NO_EVIDENCE')
+
+    def rebuild_summary(self):
+        summary, _ = rcb.summarize(LEGS, None, {'route-build': {'result': 'success'}}, self.evidence, ENV)
+        (self.evidence / 'factory-v2-route-ci-summary-r7-a2' / 'summary.json').write_text(json.dumps(summary))
+
+    def test_a_stray_copy_of_a_file_of_the_unit_leaves_no_evidence(self):
+        self.build()
+        leg = self.evidence / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2'
+        stray = self.evidence / 'factory-v2-route-ci-summary-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        stray.write_bytes((leg / 'route-ci-go1-26-x86_64.json').read_bytes())
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('not in the artifact of its leg', found['reasons'][0])
+
+    def test_a_leg_whose_report_does_not_hold_is_no_evidence_not_a_failure(self):
+        self.build()
+        path = self.evidence / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), run_id='6')))
+        self.rebuild_summary()  # the summary of the run agrees: the leg is not of this run
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('aarch64: the report is not of this commit, run and attempt', found['reasons'])
+
+    def test_the_least_ready_leg_decides(self):
+        self.build(api=lambda leg: (setattr(leg, 'known', {'a.x': ['absent', 'present']}) if leg.arch == 'aarch64' else None) or 'ok')
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated']), ('DELIVERED_NOT_VALIDATED', False))
+
+    def test_the_readiness_file_of_a_failed_leg_must_be_the_one_its_report_names(self):
+        def parity(leg):
+            if leg.arch == 'aarch64':
+                raise rcb.Failure(rcb.RECIPE, 'the route differs')
+            return 'ok'
+        self.build(parity=parity)
+        self.assertEqual(self.read()['verdict'], 'FAILED')
+        path = self.evidence / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-readiness-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), extra=True)))
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('aarch64: no readiness file bound to the report of the leg', found['reasons'])
+
+    def test_a_declared_difference_is_delivered_not_validated_and_a_failed_leg_is_failed(self):
+        self.build(api=lambda leg: setattr(leg, 'known', {'a.x': ['absent', 'present']}) or 'ok')
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated']), ('DELIVERED_NOT_VALIDATED', False))
+
+        def parity(leg):
+            if leg.arch == 'aarch64':
+                raise rcb.Failure(rcb.CONTRACT, 'the route differs')
+            return 'ok'
+        for path in sorted(self.evidence.rglob('*'), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
+        self.build(parity=parity)
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated']), ('FAILED', False))
+        self.assertIn('aarch64: CONTRACT at parity: the route differs', found['reasons'])
 
 
 if __name__ == '__main__':

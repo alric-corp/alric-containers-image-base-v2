@@ -312,6 +312,16 @@ Um link, outro tipo, uma linha fora do formato ou um nome repetido é CONTRACT.
 
 O resumo dá o veredito por unidade e por família, que é o do par menos pronto, e recusa um relatório cujo veredito não decorre dos estágios. Cada arquivo tem de estar no artifact do próprio par (`factory-v2-route-ci-leg-<unidade>-<arch>-r<run>-a<tentativa>`), e o relatório tem de dizer a unidade, a arquitetura, a família e a plataforma do par planejado. Um relatório que não é objeto JSON, ou cujos campos lidos (`result`, `class`, `failed_stage` e o resultado e o detalhe de cada estágio) fogem da forma, falha a perna como INFRA, e o resumo continua sendo escrito.
 
+**A prontidão como evidência do seletor (#216).** A D36 é a única definição de rota validada (#216/7453397427). Cada push na `develop` roda todas as rotas. O arquivo de prontidão de cada perna guarda `inputs_sha256`, o SHA-256 dos bytes de cada entrada da rota. As entradas são exatamente o que replaneja a unidade (`route_paths`, a mesma definição de `affected`): receita, frameworks, `pipeline/release/<unidade>/`, a pasta do smoke e os arquivos compartilhados. Um arquivo nomeado que não existe entra como ausente, e um link falha.
+
+`route_readiness(evidence, root, unit, run, *, max_age, now)` lê os artifacts de uma run e devolve `VALIDATED`, `DELIVERED_NOT_VALIDATED`, `FAILED` ou `NO_EVIDENCE`. `validated` só é verdadeiro com todas estas condições:
+- a run é um push de `ci.yml` na `develop`;
+- as duas pernas estão ligadas a essa run e tentativa e são julgadas como no resumo (`judge_leg`);
+- o resumo da run concorda;
+- as entradas têm hoje os bytes da run.
+
+A idade é do chamador: `max_age` não tem padrão. A evidência traz o fim da run e os pacotes do Wolfi comparados: o lock da imagem atual e as versões dos pacotes trocados. O `IMAGE_ENV` provado pela D36 conta como configuração validada. O `API_DIFF` dá `DELIVERED_NOT_VALIDATED` e não autoriza troca.
+
 **Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e
 saída do smoke) e os logs de cada comando. O artifact é `factory-v2-route-ci-leg-…-r<run>-a<tentativa>`.
 
