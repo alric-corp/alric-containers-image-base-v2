@@ -5519,6 +5519,11 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
                  ('a decision of another commit', lambda d: d['schedule_decision'].update(sha=HEAD)),
                  ('a decision of another window', lambda d: d['schedule_decision'].update(window='2026-12-05T00:00:00Z')),
                  ('a decision of another key', lambda d: d['schedule_decision'].update(key='e' * 64)),
+                 ('no continuity', lambda d: d.pop('continuity')),
+                 ('a continuity of another start', lambda d: d['continuity'].update(initial_sha=HEAD)),
+                 ('only a later stage', lambda d: d['stages'][0].update(stage='register', workflow='release-register-dev.yml')
+                  or d['hold'].update(stage='register')),
+                 ('the build entry twice', lambda d: d['stages'].append(dict(d['stages'][0]))),
                  ('a stage of another commit', lambda d: d['stages'][0].update(sha=HEAD)),
                  ('a stage of another unit', lambda d: d['stages'][0].update(units=['python3-13'])),
                  ('a stage with no commit', lambda d: d['stages'][0].pop('sha')),

@@ -1920,7 +1920,13 @@ class Evaluation:
                       and not read['advances'] and read['build_sha'] is None
                       and 'resumed_from' not in document and 'governed_origin' not in document and 'dev_result' not in document
                       and document.get('decisions') == [] and document.get('destination_waits', []) == []
-                      and hold.get('code') == REFUSED_BEFORE_DISPATCH and bool(entries) and hold.get('stage') == entries[-1]['stage'])
+                      and hold.get('code') == REFUSED_BEFORE_DISPATCH 
+                      # before the first effect the chain is the entry of the build and nothing else: a terminal that holds
+                      # only a later stage, a repeated one or no continuity does not prove that no earlier stage ran
+                      and isinstance(document.get('continuity'), dict)
+                      and document['continuity'].get('initial_sha') == cycle['source_sha'] and 'build_sha' in document['continuity']
+                      and [entry['stage'] for entry in entries] == [runner.planned(cycle['units'])[0][0]]
+                      and hold.get('stage') == entries[0]['stage'])
         if not identified:
             return False
         if not all(entry['run_id'] is None and entry['attempt'] is None and entry['url'] is None and entry['conclusion'] is None
