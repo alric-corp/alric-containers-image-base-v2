@@ -16,6 +16,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import tarfile
 import tempfile
@@ -359,6 +360,13 @@ class CommandTests(TreeCase):
         self.assertFailure(rcb.RECIPE, 'exit 3', self.leg.run, 'bad', ['sh', '-c', 'echo compile error; exit 3'], rcb.RECIPE, 30)
         self.assertFailure(rcb.INFRA, 'exit 1', self.leg.run, 'net', ['sh', '-c', 'echo "dial tcp: i/o timeout"; exit 1'],
                            rcb.RECIPE, 30, None, True)
+        # The line of a real leg (05/12): the index of Wolfi arrived cut. Infrastructure, not the recipe.
+        index = ('ERRO failed to build package: unable to build guest: unable to lock image configuration: resolving apk '
+                 'packages: for arch "arm64": error getting repository indexes: reading index '
+                 'https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz: fetching '
+                 'https://packages.wolfi.dev/os/aarch64/APKINDEX.tar.gz: unable to write to cache file: unexpected EOF')
+        self.assertFailure(rcb.INFRA, 'exit 1', self.leg.run, 'index', ['sh', '-c', f"echo '{index}'; exit 1"],
+                           rcb.RECIPE, 30, None, True)
         # Without network_signs the same log keeps the class of the stage.
         self.assertFailure(rcb.CONTRACT, 'exit 1', self.leg.run, 'net2', ['sh', '-c', 'echo "i/o timeout"; exit 1'],
                            rcb.CONTRACT, 30)
@@ -555,7 +563,8 @@ class StageTests(TreeCase):
             facts = leg.execute()
         self.assertEqual([(s['name'], s['result'], s['class']) for s in facts['stages']], [
             ('route', 'PASS', None), ('pins', 'PASS', None), ('sources', 'FAIL', 'INFRA'), ('provenance', 'SKIPPED', None),
-            ('packages', 'SKIPPED', None), ('images', 'SKIPPED', None), ('parity', 'SKIPPED', None), ('smoke', 'SKIPPED', None)])
+            ('packages', 'SKIPPED', None), ('images', 'SKIPPED', None), ('parity', 'SKIPPED', None), ('trust', 'SKIPPED', None),
+            ('api', 'SKIPPED', None), ('smoke', 'SKIPPED', None)])
         self.assertEqual((facts['result'], facts['class'], facts['failed_stage']), ('FAIL', 'INFRA', 'sources'))
         report = json.loads((self.root / 'report/route-ci-go1-26-x86_64.json').read_text())
         self.assertEqual((report['revision'], report['run_id'], report['run_attempt']), ('f' * 40, '7', '1'))
@@ -627,6 +636,275 @@ class StageTests(TreeCase):
         self.assertFalse((self.root / 'r').exists())
 
 
+class DeclarationTests(TreeCase):
+    """Cut 2 of D36: IMAGE_ENV and API_DIFF, the declarations of the owner of the routes, read fail-closed."""
+
+    def test_image_env_and_api_diff_are_read_and_an_absent_file_is_empty(self):
+        release = self.root / 'pipeline/release/java21'
+        self.assertEqual((rcb.read_image_env(release / 'IMAGE_ENV'), rcb.read_api_diff(release / 'API_DIFF')), ({}, {}))
+        write(self.root, {'pipeline/release/java21/IMAGE_ENV': '# why\nNODE_OPTIONS --use-openssl-ca\n\nA_B two words\n',
+                          'pipeline/release/java21/API_DIFF': '# why\nssl.HAS_TLSv1_2 False True\ncrypto.getHashes:md4 absent present\n'})
+        self.assertEqual(rcb.read_image_env(release / 'IMAGE_ENV'), {'NODE_OPTIONS': '--use-openssl-ca', 'A_B': 'two words'})
+        self.assertEqual(rcb.read_api_diff(release / 'API_DIFF'),
+                         {'ssl.HAS_TLSv1_2': ('False', 'True'), 'crypto.getHashes:md4': ('absent', 'present')})
+
+    def test_every_form_the_job_cannot_read_is_contract(self):
+        release = self.root / 'pipeline/release/java21'
+        for name, text, reader in (('IMAGE_ENV', 'lower --x\n', rcb.read_image_env), ('IMAGE_ENV', 'A "quoted"\n', rcb.read_image_env),
+                                   ('IMAGE_ENV', 'A x\nA y\n', rcb.read_image_env), ('IMAGE_ENV', 'ALONE\n', rcb.read_image_env),
+                                   ('API_DIFF', 'a.b absent\n', rcb.read_api_diff), ('API_DIFF', 'a.b x x\n', rcb.read_api_diff),
+                                   ('API_DIFF', 'a.b x y\na.b x z\n', rcb.read_api_diff), ('API_DIFF', 'a.b x y z\n', rcb.read_api_diff),
+                                   ('API_DIFF', 'a.b "x" y\n', rcb.read_api_diff)):
+            with self.subTest(name=name, text=text):
+                write(self.root, {f'pipeline/release/java21/{name}': text})
+                self.assertFailure(rcb.CONTRACT, 'a line is not one', reader, release / name)
+        (release / 'IMAGE_ENV').unlink()
+        (release / 'IMAGE_ENV').symlink_to('PINS')
+        self.assertFailure(rcb.CONTRACT, 'not a regular file', rcb.read_image_env, release / 'IMAGE_ENV')
+
+    def test_a_difference_is_what_the_route_lacks_or_changes_and_additions_are_only_recorded(self):
+        current = {'ssl.HAS_TLSv1_2': 'True', 'ssl.PROTOCOL_TLSv1': '3', 'ssl.X': 'present', 'hashlib.md5': 'present'}
+        route = {'ssl.HAS_TLSv1_2': 'False', 'ssl.X': 'present', 'hashlib.md5': 'present', 'hashlib.sm3': 'present'}
+        self.assertEqual(rcb.api_differences(current, route),
+                         ({'ssl.HAS_TLSv1_2': ('False', 'True'), 'ssl.PROTOCOL_TLSv1': ('absent', 'present')}, ['hashlib.sm3']))
+        self.assertEqual(rcb.api_differences(current, dict(current)), ({}, []))
+
+    def test_the_route_config_carries_image_env_only_where_it_replaced_a_package(self):
+        leg = rcb.Leg(self.root, 'java21', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a', env={})
+        leg.stage_route()
+        leg.image_env = {'NODE_OPTIONS': '--use-openssl-ca'}
+        text, replaced = leg.route_config('java21')
+        self.assertEqual(replaced, ['openjdk-21-jre'])
+        self.assertTrue(text.endswith('\nenvironment:\n  NODE_OPTIONS: "--use-openssl-ca"\n'))
+        write(self.root, {'pipeline/frameworks/java21.yaml': 'environment:\n  JAVA_HOME: /usr/lib/jvm\ncontents:\n  packages:\n    - openjdk-21-jre\n'})
+        text, _ = leg.route_config('java21')
+        self.assertTrue(text.startswith('environment:\n  NODE_OPTIONS: "--use-openssl-ca"\n  JAVA_HOME: /usr/lib/jvm\n'))
+        write(self.root, {'pipeline/frameworks/java21.yaml': 'contents:\n  packages:\n    - tzdata\n'})
+        self.assertEqual(leg.route_config('java21'), ('contents:\n  packages:\n    - tzdata\n', []))
+
+
+class CutTwoStageTests(TreeCase):
+    def leg(self, unit='java21'):
+        leg = rcb.Leg(self.root, unit, 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report', 'm', 'a', env={})
+        leg.stage_route()
+        return leg
+
+    def env_images(self, current_env, route_env, image_env):
+        leg = self.leg()
+        leg.image_env = image_env
+        files = ['usr/bin/java']
+        cur = docker_archive(self.root / 'c.tar', 'localhost/route-ci/java21:current-amd64', dict(CONFIG, Env=current_env), files)
+        rou = docker_archive(self.root / 'r.tar', 'localhost/route-ci/java21:route-amd64', dict(CONFIG, Env=route_env), files)
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre'], 'current': {'tar': cur, 'packages': {'openjdk-21-jre': 'x'}},
+                                 'route': {'tar': rou, 'packages': {'image-base-java-21-jre': '21.0.13-r0'}}}}
+        return leg
+
+    def test_the_route_env_is_the_current_env_plus_image_env_and_nothing_else(self):
+        base = ['PATH=/usr/bin', 'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt']
+        self.env_images(base, base + ['NODE_OPTIONS=--use-openssl-ca'], {'NODE_OPTIONS': '--use-openssl-ca'}).stage_parity()
+        cases = {
+            'Env differs beyond IMAGE_ENV': (base, base + ['NODE_OPTIONS=--use-openssl-ca', 'EXTRA=1'], {'NODE_OPTIONS': '--use-openssl-ca'}),
+            'Env differs beyond IMAGE_ENV: ': (base, base, {'NODE_OPTIONS': '--use-openssl-ca'}),
+            "IMAGE_ENV sets ['SSL_CERT_FILE']": (base, ['PATH=/usr/bin', 'SSL_CERT_FILE=/x'], {'SSL_CERT_FILE': '/x'}),
+        }
+        for fragment, (current_env, route_env, image_env) in cases.items():
+            with self.subTest(fragment):
+                self.assertFailure(rcb.CONTRACT, fragment, self.env_images(current_env, route_env, image_env).stage_parity)
+
+    def api_leg(self, current, route, declared):
+        leg = self.leg()
+        leg.api_diff = declared
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}, 'java21-dev': {'replaced': []}}
+        maps = {'current': current, 'route': route}
+        return leg, mock.patch.object(rcb.Leg, 'api_map', side_effect=lambda member, variant: maps[variant])
+
+    def test_api_without_difference_passes_and_a_declared_difference_is_known(self):
+        leg, patch = self.api_leg({'a.x': 'present'}, {'a.x': 'present', 'a.y': 'present'}, {})
+        with patch:
+            self.assertEqual(leg.stage_api(), 'public API of the current image kept by the route')
+        self.assertEqual((leg.known, leg.facts['api']['members']['java21']['added']), ({}, 1))
+        leg, patch = self.api_leg({'a.x': 'present', 'a.flag': 'True'}, {'a.flag': 'False'},
+                                  {'a.x': ('absent', 'present'), 'a.flag': ('False', 'True')})
+        with patch:
+            self.assertIn('2 declared difference(s)', leg.stage_api())
+        self.assertEqual(leg.known, {'a.flag': ['False', 'True'], 'a.x': ['absent', 'present']})
+
+    def test_an_undeclared_a_stale_or_a_wrongly_valued_difference_is_contract(self):
+        cases = {
+            'differences not declared in API_DIFF: java21: a.x absent present': ({'a.x': 'present'}, {}, {}),
+            "API_DIFF declares what is not observed: ['a.z']": ({'a.x': 'present'}, {'a.x': 'present'}, {'a.z': ('absent', 'present')}),
+            'not declared in API_DIFF: java21: a.flag False True': ({'a.flag': 'True'}, {'a.flag': 'False'}, {'a.flag': ('absent', 'present')}),
+        }
+        for fragment, (current, route, declared) in cases.items():
+            leg, patch = self.api_leg(current, route, declared)
+            with self.subTest(fragment), patch:
+                self.assertFailure(rcb.CONTRACT, fragment, leg.stage_api)
+
+    def test_a_difference_of_one_member_is_never_covered_by_another_member(self):
+        # Codex B, #217/7452528021: the runtime lacks the name, the dev image changes its value; only the dev one is declared.
+        leg = self.leg()
+        leg.api_diff = {'ssl.HAS_TLSv1_2': ('False', 'True')}
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}, 'java21-dev': {'replaced': ['openjdk-21']}}
+        maps = {('java21', 'current'): {'ssl.HAS_TLSv1_2': 'True'}, ('java21', 'route'): {},
+                ('java21-dev', 'current'): {'ssl.HAS_TLSv1_2': 'True'}, ('java21-dev', 'route'): {'ssl.HAS_TLSv1_2': 'False'}}
+        with mock.patch.object(rcb.Leg, 'api_map', side_effect=lambda member, variant: maps[(member, variant)]):
+            self.assertFailure(rcb.CONTRACT, 'java21: ssl.HAS_TLSv1_2 absent present', leg.stage_api)
+        self.assertEqual(leg.facts['api']['unexpected'],
+                         [{'member': 'java21', 'attribute': 'ssl.HAS_TLSv1_2', 'route': 'absent', 'wolfi': 'present'}])
+        self.assertEqual(leg.known, {})
+        # The same difference in both members, declared once, is known.
+        maps[('java21', 'route')] = {'ssl.HAS_TLSv1_2': 'False'}
+        with mock.patch.object(rcb.Leg, 'api_map', side_effect=lambda member, variant: maps[(member, variant)]):
+            leg.stage_api()
+        self.assertEqual(leg.known, {'ssl.HAS_TLSv1_2': ['False', 'True']})
+
+    def test_a_probe_without_a_verdict_is_infra_on_the_control_and_never_certifies_the_route(self):
+        # Codex B, #217/7452528021: ECONNRESET on both sides was read as trust kept.
+        leg = self.leg('python3-13') if False else self.leg()
+        leg.route = dict(leg.route, family='nodejs')
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}}
+        same = {'openssl-store': 'ERROR ECONNRESET'}
+        with mock.patch.object(rcb.Leg, 'material', return_value=None), \
+                mock.patch.object(rcb.Leg, 'trust_vector', return_value=same):
+            self.assertFailure(rcb.INFRA, 'the control probe on the current image did not reach a verdict', leg.stage_trust)
+        control = {'image-bundle': 'TRUSTED', 'no-ca': 'REFUSED UNABLE_TO_VERIFY_LEAF_SIGNATURE'}
+        vectors = {'current': dict(control, **{'openssl-store': 'TRUSTED'}), 'route': dict(control, **{'openssl-store': 'ERROR ECONNRESET'})}
+        with mock.patch.object(rcb.Leg, 'material', return_value=None), \
+                mock.patch.object(rcb.Leg, 'trust_vector', side_effect=lambda member, variant, tls: vectors[variant]):
+            self.assertFailure(rcb.CONTRACT, 'did not reach a verdict where the current image did', leg.stage_trust)
+        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20', 'c': 'ERROR EPIPE'}, 'python'), {'c': 'ERROR EPIPE'})
+        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20'}, 'nodejs'), {'b': 'REFUSED 20'})
+        self.assertEqual(rcb.indeterminate({'cacerts_entries': 112}, 'java'), {})
+        # The probes separate the verdict on the certificate from a probe that did not reach it.
+        self.assertIn('rejectUnauthorized: false', rcb.NODE_TRUST_PROBE)
+        self.assertIn("c.authorized === true ? 'PROBE TRUSTED'", rcb.NODE_TRUST_PROBE)
+        self.assertIn("typeof e === 'string' && e ? 'PROBE REFUSED ' + e : 'PROBE ERROR NO_VERIFICATION_RESULT'", rcb.NODE_TRUST_PROBE)
+        self.assertNotIn('UNVERIFIED', rcb.NODE_TRUST_PROBE)
+        self.assertIn("'PROBE ERROR '", rcb.NODE_TRUST_PROBE)
+        self.assertNotIn('https.get', rcb.NODE_TRUST_PROBE)
+        self.assertIn("print('PROBE ERROR', type(error).__name__)", rcb.PYTHON_TRUST_PROBE)
+
+    def trust_leg(self, family, member):
+        leg = self.leg()
+        leg.route = dict(leg.route, family=family)
+        leg.images = {member: {'replaced': ['x'], 'current': {'tar': Path('c')}, 'route': {'tar': Path('r')}}}
+        tls = self.root / 'tls'
+        tls.mkdir(exist_ok=True)
+        (tls / 'ca.crt').write_text('CA\n')
+        return leg, tls
+
+    def stage_trust_with(self, leg, tls, output, calls=None):
+        """stage_trust with the real trust_vector; only what the container prints is replaced, by variant and scenario."""
+        def container(label, member, variant, *args, **kwargs):
+            if calls is not None:
+                calls.append((label, variant, kwargs.get('env') or {}, [target for _, target in kwargs.get('mounts', ())]))
+            return output(variant, label[len('trust-'):]) + '\n', rcb.INFRA if variant == 'current' else rcb.CONTRACT
+        with mock.patch.object(rcb.Leg, 'material', return_value=tls), \
+                mock.patch.object(rcb, 'read_image_file', return_value=b'BUNDLE\n'), \
+                mock.patch.object(rcb.Leg, 'interpreter', return_value='/usr/bin/x'), \
+                mock.patch.object(rcb.Leg, 'container', side_effect=container):
+            return leg.stage_trust()
+
+    def test_only_an_explicit_verdict_certifies_trust_even_when_both_sides_agree(self):
+        # Codex B, #217/7453073409: the same output without a verdict on both sides passed as trust kept.
+        for family, member, refused in (('nodejs', 'nodejs24', 'REFUSED UNABLE_TO_VERIFY_LEAF_SIGNATURE'), ('python', 'python3-13', 'REFUSED 20')):
+            leg, tls = self.trust_leg(family, member)
+            for line in ('PROBE REFUSED UNVERIFIED', 'PROBE ', 'PROBE INCOMPLETE', 'PROBE REFUSED', 'PROBE REFUSED CERT_HAS_EXPIRED',
+                         'PROBE REFUSED 10', 'PROBE REFUSED 20 21', 'PROBE ERROR NO_VERIFICATION_RESULT', 'PROBE trusted',
+                         'PROBE TRUSTED yes', 'PROBE REFUSED ' + ('20' if family == 'nodejs' else 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')):
+                with self.subTest(family=family, line=line):
+                    self.assertFailure(rcb.INFRA, 'the control probe on the current image did not reach a verdict',
+                                       self.stage_trust_with, leg, tls, lambda variant, scenario: f'noise\n{line}')
+            good = {'image-bundle': 'TRUSTED', 'openssl-store': 'TRUSTED', 'no-ca': refused}
+            calls = []
+            self.assertIn('TLS trust of the current image kept by the route',
+                          self.stage_trust_with(leg, tls, lambda variant, scenario: f'PROBE {good.get(scenario, "TRUSTED")}', calls))
+            # The negative control gives the image no CA: no bundle mounted over the image's own, and every store empty.
+            no_ca = [(env, mounts) for label, _, env, mounts in calls if label == 'trust-no-ca']
+            self.assertEqual(len(no_ca), 2)
+            for env, mounts in no_ca:
+                self.assertNotIn('/' + rcb.BUNDLE, mounts)
+                self.assertTrue(env and set(env.values()) == {'/t/empty.pem'}, env)
+            # The control must tell trust from refusal.
+            for broken in ({'image-bundle': refused}, {'no-ca': 'TRUSTED'}):
+                with self.subTest(family=family, control=broken):
+                    self.assertFailure(rcb.INFRA, 'the control does not tell trust from refusal', self.stage_trust_with, leg, tls,
+                                       lambda variant, scenario: f'PROBE {dict(good, **broken).get(scenario, "TRUSTED")}')
+            # The route: a fallback where the control gave a verdict is CONTRACT; trusting a CA it was never given is CONTRACT.
+            self.assertFailure(rcb.CONTRACT, 'did not reach a verdict where the current image did', self.stage_trust_with, leg, tls,
+                               lambda variant, scenario: 'PROBE REFUSED UNVERIFIED' if variant == 'route' and scenario == 'no-ca'
+                               else f'PROBE {good.get(scenario, "TRUSTED")}')
+            self.assertFailure(rcb.CONTRACT, 'TLS trust differs', self.stage_trust_with, leg, tls,
+                               lambda variant, scenario: 'PROBE TRUSTED' if variant == 'route' and scenario == 'no-ca'
+                               else f'PROBE {good.get(scenario, "TRUSTED")}')
+            self.assertIn('no-ca', leg.facts['trust']['members'][member]['current'])
+
+    def test_a_leg_that_fails_at_the_route_stage_still_names_its_family(self):
+        facts = rcb.Leg(self.root, 'nodejs26', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a', env={}).facts
+        self.assertEqual((facts['family'], facts['platform']), ('nodejs', 'linux/amd64'))
+        self.assertIsNone(rcb.Leg(self.root, 'ruby3-4', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a',
+                                  env={}).facts['family'])
+
+    def test_trust_must_be_the_same_vector_and_go_has_none(self):
+        leg = self.leg()
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}, 'java21-dev': {'replaced': ['openjdk-21']}}
+        same = {'cacerts_entries': 112, 'cacerts_sha256': 'a' * 64}
+        with mock.patch.object(rcb.Leg, 'trust_vector', return_value=same):
+            self.assertIn('TLS trust of the current image kept by the route', leg.stage_trust())
+        vectors = {'current': {'openssl-store': 'TRUSTED'}, 'route': {'openssl-store': 'REFUSED UNABLE_TO_VERIFY_LEAF_SIGNATURE'}}
+        with mock.patch.object(rcb.Leg, 'trust_vector', side_effect=lambda member, variant, tls: vectors[variant]):
+            self.assertFailure(rcb.CONTRACT, 'TLS trust differs', leg.stage_trust)
+        go = self.leg('go1-26')
+        self.assertIn('not applicable', go.stage_trust())
+        self.assertEqual(go.facts['trust'], {'applicable': False})
+
+    def test_a_probe_that_fails_on_the_current_image_is_infra_and_on_the_route_contract(self):
+        leg = self.leg()
+        leg.images = {'java21': {'current': {'tar': Path('c')}, 'route': {'tar': Path('r')}}}
+        seen = []
+        def run(name, args, kind, timeout, cwd=None, network_signs=False):
+            seen.append((name, kind, args))
+            path = self.root / 'log'
+            path.write_text('noise\nPROBE TRUSTED\n')
+            return path
+        with mock.patch.object(rcb.Leg, 'run', side_effect=run), mock.patch.object(rcb.Leg, 'loaded', return_value='img:tag'):
+            self.assertEqual(leg.container('trust-x', 'java21', 'current', '/e', ['a'], env={'K': 'v'})[1], rcb.INFRA)
+            self.assertEqual(leg.container('trust-x', 'java21', 'route', '/e', ['a'], tmpfs=True)[1], rcb.CONTRACT)
+        command = seen[0][2]
+        for flag in ('--network', 'none', '--read-only', '10000:10000', '--cap-drop', 'ALL', 'no-new-privileges:true', '--pull=never'):
+            self.assertIn(flag, command)
+        self.assertIn('--tmpfs', seen[1][2])
+        self.assertEqual(rcb.probe_line('noise\nPROBE {"a": 1}\n', 'w'), '{"a": 1}')
+        with self.assertRaises(ValueError):
+            rcb.probe_line('PROBE a\nPROBE b\n', 'w')
+
+    def test_the_readiness_names_what_passed_and_the_verdict(self):
+        stages = [{'name': name, 'result': 'PASS'} for name in rcb.STAGES]
+        ready = rcb.readiness({'stages': stages, 'result': 'PASS', 'class': None}, {}, {'NODE_OPTIONS': '--use-openssl-ca'})
+        self.assertEqual((ready['build'], ready['provenance'], ready['compatibility'], ready['verdict'], ready['image_env']),
+                         ('PASS', 'PASS', 'PASS', 'VALIDATED', {'NODE_OPTIONS': '--use-openssl-ca'}))
+        self.assertEqual(rcb.readiness({'stages': stages, 'result': 'PASS', 'class': None}, {'a.x': ['absent', 'present']}, {})['verdict'],
+                         'DELIVERED_NOT_VALIDATED')
+        failed = [dict(stage, result='FAIL' if stage['name'] == 'trust' else 'SKIPPED' if stage['name'] in ('api', 'smoke') else 'PASS')
+                  for stage in stages]
+        verdict = rcb.readiness({'stages': failed, 'result': 'FAIL', 'class': 'CONTRACT'}, {}, {})
+        self.assertEqual((verdict['build'], verdict['provenance'], verdict['compatibility'], verdict['verdict'], verdict['class']),
+                         ('PASS', 'PASS', 'FAIL', 'FAILED', 'CONTRACT'))
+
+    def test_the_leg_writes_a_deterministic_readiness_and_its_hash(self):
+        with contextlib.ExitStack() as stack:
+            for name in rcb.STAGES:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', return_value='ok'))
+            leg = rcb.Leg(self.root, 'go1-26', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a',
+                          env={'GITHUB_SHA': 'f' * 40})
+            facts = leg.execute()
+        raw = (self.root / 'r' / 'route-ci-readiness-go1-26-x86_64.json').read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), facts['readiness_sha256'])
+        document = json.loads(raw)
+        self.assertEqual((document['schema'], document['readiness']['verdict']), ('route-ci-readiness-v1', 'VALIDATED'))
+        self.assertNotIn('seconds', raw.decode())
+
+
 ENV = {'GITHUB_SHA': 'f' * 40, 'GITHUB_RUN_ID': '7', 'GITHUB_RUN_ATTEMPT': '2'}
 LEGS = [{'unit': 'go1-26', 'family': 'go', 'arch': 'x86_64', 'runner': 'ubuntu-24.04'},
         {'unit': 'go1-26', 'family': 'go', 'arch': 'aarch64', 'runner': 'ubuntu-24.04-arm'}]
@@ -647,12 +925,20 @@ class SummaryTests(unittest.TestCase):
             stages[index].update(result='FAIL', **{'class': kind, 'detail': 'why'})
             for stage in stages[index + 1:]:
                 stage.update(result='SKIPPED', detail=None)
-        data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
+        data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'family': 'go', 'platform': rcb.ARCHES[arch]['platform'],
+                'revision': ENV['GITHUB_SHA'],
                 'run_id': ENV['GITHUB_RUN_ID'], 'run_attempt': ENV['GITHUB_RUN_ATTEMPT'], 'result': result,
-                'class': kind, 'failed_stage': failed, 'stages': stages}
+                'class': kind, 'failed_stage': failed, 'stages': stages,
+                'readiness': rcb.readiness({'stages': stages, 'result': result, 'class': kind}, {}, {})}
         data.update(change)
         folder = self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2'
         folder.mkdir(parents=True, exist_ok=True)
+        ready = {'schema': rcb.READINESS_SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
+                 'readiness': data.get('readiness')}
+        raw = (json.dumps(ready, sort_keys=True) + '\n').encode()
+        if 'readiness_sha256' not in change:
+            data['readiness_sha256'] = hashlib.sha256(raw).hexdigest()
+        (folder / f'route-ci-readiness-go1-26-{arch}.json').write_bytes(raw)
         (folder / f'route-ci-go1-26-{arch}.json').write_text(json.dumps(data))
 
     def judge(self, legs=LEGS, plan_error=None, build='success'):
@@ -727,6 +1013,147 @@ class SummaryTests(unittest.TestCase):
         summary = self.judge(legs=LEGS[:1])[0]
         self.assertEqual(summary['result'], 'FAIL')
         self.assertIn("('go1-26', 'aarch64'), which the plan did not ask for", summary['problems'][0])
+
+    def test_the_readiness_of_a_family_is_its_least_ready_leg_and_must_follow_from_the_report(self):
+        self.report('x86_64')
+        known = rcb.readiness({'stages': [{'name': n, 'result': 'PASS'} for n in rcb.STAGES], 'result': 'PASS', 'class': None},
+                              {'a.x': ['absent', 'present']}, {})
+        self.report('aarch64', readiness=known)
+        summary, markdown = self.judge()
+        self.assertEqual(summary['result'], 'PASS')
+        self.assertEqual(summary['readiness'], {'families': {'go': 'DELIVERED_NOT_VALIDATED'},
+                                                'units': {'go1-26': 'DELIVERED_NOT_VALIDATED'}})
+        self.assertIn('`go1-26` DELIVERED_NOT_VALIDATED', markdown)
+        self.report('aarch64', readiness=dict(known, verdict='VALIDATED'))
+        rows = {row['arch']: row for row in self.judge()[0]['legs']}
+        self.assertEqual((rows['aarch64']['result'], rows['aarch64']['readiness']), ('FAIL', 'FAILED'))
+        self.assertIn('the readiness does not follow from the stages', rows['aarch64']['detail'])
+        self.report('aarch64', readiness=dict(known, compatibility='NOT_RUN'))
+        self.assertEqual(self.judge()[0]['result'], 'FAIL')
+
+    def test_the_output_of_a_real_leg_is_read_as_one_report_and_its_readiness(self):
+        # #406, run 47566177794: the readiness file of every leg was read as a second report of it.
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+            root = make_tree(Path(folder) / 'tree')
+            for name in rcb.STAGES:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', return_value='ok'))
+            for arch in ('x86_64', 'aarch64'):
+                rcb.Leg(root, 'go1-26', arch, Path('/bin/false'), Path(folder) / 'w',
+                        self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
+        summary = self.judge()[0]
+        self.assertEqual((summary['result'], summary['problems']), ('PASS', []))
+        self.assertEqual(summary['readiness']['units'], {'go1-26': 'VALIDATED'})
+
+    def test_a_missing_or_altered_readiness_file_fails_the_leg(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        (self.reports / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-readiness-go1-26-aarch64.json').unlink()
+        rows = {row['arch']: row for row in self.judge()[0]['legs']}
+        self.assertEqual((rows['aarch64']['result'], rows['aarch64']['class']), ('FAIL', 'INFRA'))
+        self.assertIn('the readiness file is missing or does not match', rows['aarch64']['detail'])
+        self.assertEqual(rows['x86_64']['result'], 'PASS')
+        self.report('aarch64', readiness_sha256='d' * 64)
+        self.assertIn('does not match', {row['arch']: row for row in self.judge()[0]['legs']}['aarch64']['detail'])
+
+    def test_a_file_that_is_not_a_report_of_a_leg_is_a_problem(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        (self.reports / 'route-ci-summary.json').write_text('{}')
+        summary = self.judge()[0]
+        self.assertEqual(summary['result'], 'FAIL')
+        self.assertIn('route-ci-summary.json is not the report of a leg', summary['problems'])
+
+    def test_each_file_is_bound_to_the_artifact_and_the_leg_it_claims(self):
+        # Codex B, #217/7452528021: a report under another name, or with the platforms swapped, passed as VALIDATED.
+        cases = {
+            'the report names another unit, architecture, family or platform than its leg': [
+                dict(platform='linux/arm64'), dict(unit='go1-25'), dict(family='java')],
+        }
+        for detail, changes in cases.items():
+            for change in changes:
+                with self.subTest(change=change):
+                    self.report('x86_64', **change)
+                    self.report('aarch64')
+                    rows = {row['arch']: row for row in self.judge()[0]['legs']}
+                    self.assertEqual((rows['x86_64']['result'], rows['x86_64']['class'], rows['x86_64']['detail']),
+                                     ('FAIL', 'INFRA', detail))
+                    self.assertEqual(rows['aarch64']['result'], 'PASS')
+        self.report('x86_64')                                                            # the report says the other architecture
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), arch='aarch64')))
+        self.assertIn('names another unit', {row['arch']: row for row in self.judge()[0]['legs']}['x86_64']['detail'])
+        self.report('x86_64')
+        moved = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2'
+        moved.rename(self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r6-a2')       # the artifact of another run
+        summary = self.judge()[0]
+        self.assertIn('route-ci-go1-26-x86_64.json is not in the artifact of its leg (factory-v2-route-ci-leg-go1-26-x86_64-r7-a2)',
+                      summary['problems'])
+        self.assertEqual({row['arch']: row['result'] for row in summary['legs']}['x86_64'], 'FAIL')
+
+    def test_a_report_that_is_not_an_object_fails_its_leg_and_never_the_summary(self):
+        # Codex B, #217/7453073409: [] or a string at the exact place of a report broke the summary.
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        for raw in (b'[]', b'"not a report"', b'3', b'null', b'true', b'\xff\xfe'):
+            with self.subTest(raw=raw):
+                self.report('x86_64')
+                self.report('aarch64')
+                path.write_bytes(raw)
+                summary, markdown = self.judge()
+                rows = {row['arch']: row for row in summary['legs']}
+                self.assertEqual((summary['result'], rows['x86_64']['result'], rows['x86_64']['class'], rows['x86_64']['detail']),
+                                 ('FAIL', 'FAIL', 'INFRA', 'the report of the leg is not a readable JSON object'))
+                self.assertEqual(rows['aarch64']['result'], 'PASS')
+                self.assertIn('route-ci-go1-26-x86_64.json is not a readable JSON object', summary['problems'])
+
+    def test_a_malformed_field_of_a_report_never_breaks_the_summary(self):
+        """Every field of a passing report, and every field of each stage, replaced by a value of another shape."""
+        judged = {'schema', 'unit', 'arch', 'family', 'platform', 'revision', 'run_id', 'run_attempt', 'result', 'class',
+                  'failed_stage', 'stages', 'readiness', 'readiness_sha256'}
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        self.report('x86_64')
+        self.report('aarch64')
+        valid = json.loads(path.read_text())
+        self.assertEqual(set(valid), judged)
+        cases = [(field, dict(valid, **{field: bad}), field in judged) for field in sorted(valid) for bad in ([], 3, 'x', None, {}, True)
+                 if bad != valid[field] or type(bad) is not type(valid[field])]
+        for index in (0, len(rcb.STAGES) - 1):
+            for key in ('name', 'result', 'detail', 'class'):
+                for bad in ([], 3, None, {}):
+                    stages = [dict(stage) for stage in valid['stages']]
+                    stages[index][key] = bad
+                    # a stage without a detail is admitted; its class is not read from the stage
+                    cases.append((f'stages[{index}].{key}', dict(valid, stages=stages), key in ('name', 'result') or key == 'detail' and bad is not None))
+        for key in ('verdict', 'known_differences', 'build'):
+            for bad in ([], 3, 'x', None):
+                cases.append((f'readiness.{key}', dict(valid, readiness=dict(valid['readiness'], **{key: bad})), True))
+        for field, document, fails in cases:
+            with self.subTest(field=field, value=document.get(field)):
+                path.write_text(json.dumps(document))
+                summary, markdown = self.judge()
+                row = {row['arch']: row for row in summary['legs']}['x86_64']
+                if fails:
+                    self.assertEqual((summary['result'], row['result'], row['class']), ('FAIL', 'FAIL', 'INFRA'))
+                self.assertIn('| go | go1-26 | x86_64 |', markdown)
+                # the row the automation reads is well-formed whatever the report held
+                self.assertIn(row['readiness'], rcb.VERDICT_ORDER)
+                self.assertIs(type(row['known_differences']), int)
+                self.assertTrue(row['readiness_sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['readiness_sha256']))
+                self.assertTrue(row['detail'] is None or isinstance(row['detail'], str))
+        # In a failed report, a stage result out of its set makes the row INFRA instead of keeping the class the report claims.
+        self.report('x86_64', result='FAIL', kind=rcb.RECIPE, failed='packages')
+        document = json.loads(path.read_text())
+        document['stages'][-1]['result'] = 'DONE'
+        path.write_text(json.dumps(document))
+        row = {row['arch']: row for row in self.judge(build='failure')[0]['legs']}['x86_64']
+        self.assertEqual((row['result'], row['class'], row['detail']),
+                         ('FAIL', 'INFRA', 'the result, class, failed stage or stage details of the report are malformed'))
+        # A failed stage without a detail is read as no detail.
+        self.report('x86_64', result='FAIL', kind=rcb.RECIPE, failed='packages')
+        document = json.loads(path.read_text())
+        del document['stages'][rcb.STAGES.index('packages')]['detail']
+        path.write_text(json.dumps(document))
+        row = {row['arch']: row for row in self.judge(build='failure')[0]['legs']}['x86_64']
+        self.assertEqual((row['result'], row['class'], row['stage'], row['detail']), ('FAIL', 'RECIPE', 'packages', None))
 
     def test_the_command_recomputes_the_plan_and_writes_the_summary(self):
         with tempfile.TemporaryDirectory() as folder:
