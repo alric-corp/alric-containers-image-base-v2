@@ -1,0 +1,18 @@
+# The public API the nodejs26 route does not have and the nodejs-26 of Wolfi has (#217, the rule of the corte 2 of D36). Cause: the official binary
+# embeds OpenSSL 3.5.9, and Wolfi's build uses the OpenSSL 4.0.x of the system, whose set of hashes is not the same. One
+# "attribute route wolfi" per line, as measured on 2026-12-05 with crypto.getHashes() on the runtime images of the route and of Wolfi
+# (arm64, Node v26.14.0 on both; x86_64 not measured).
+# Declared here, not applied: no framework names the route, a unit that switches must know that code using these hashes changes,
+# and until the route is exercised it is delivered and not validated.
+#
+# The route also has hashes that Wolfi does not (measured, not a loss): RSA-RIPEMD160, RSA-SHA512/224, RSA-SM3, keccak-224, md5-sha1, ripemd,
+# ripemd-160, ripemd160, ripemd160WithRSA, rmd160, sha-512/224, sha2-512/224, sha512-224, sha512-224WithRSAEncryption, sm3, sm3WithRSAEncryption.
+crypto.getHashes:RSA-MD4 absent present
+crypto.getHashes:cshake-128 absent present
+crypto.getHashes:cshake-256 absent present
+crypto.getHashes:cshake-keccak-128 absent present
+crypto.getHashes:cshake-keccak-256 absent present
+crypto.getHashes:cshake128 absent present
+crypto.getHashes:cshake256 absent present
+crypto.getHashes:md4 absent present
+crypto.getHashes:md4WithRSAEncryption absent present

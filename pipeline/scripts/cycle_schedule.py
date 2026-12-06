@@ -328,6 +328,9 @@ NO_REEVALUATION_YET = json.dumps({'policy': 'reevaluation', 'schema_version': 1,
 EVIDENCE_WARNING_DAYS = 10     # an entry of the baseline evidence is flagged (green) this many days before it expires
 POLICY_GLOBAL_FIELDS = ('policy', 'schema_version', 'environment', 'enabled', 'soak_hours')
 DECISIONS = ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')
+# What a stage entry says when the dispatch was refused before it was sent: no request reached the service (#179, 06/12).
+NO_EFFECT_OUTCOMES = ('NOT_AUTHORIZED', 'REFUSED', 'DESTINATION_BUSY', 'DESTINATION_UNKNOWN')
+REFUSED_BEFORE_DISPATCH = 'NOT_AUTHORIZED'
 RECEIPT_PROVEN_REFUSALS = ('SCHEDULE_DISPATCH_RECEIPT_PENDING', 'SCHEDULE_DESTINATION_NOT_FREE')
 # The verdict of the whole evaluation (what the run says; the decision of a unit is one of ``DECISIONS``):
 # ELIGIBLE (a cycle is needed for the units in ``eligible``, a pin is to be moved for the units in ``pin_updates``), NO_CHANGE (every unit proved unchanged), DEFERRED (nothing is
@@ -1898,6 +1901,51 @@ class Evaluation:
         return cause in ('GOVERNED_PREFLIGHT_FOUNDATION', 'GOVERNED_PREFLIGHT_NOT_INTEGRATED', 'GOVERNED_FINOPS_PARAMS',
                          'SCHEDULE_DEVELOP_MOVED', 'DEVELOP_CI_RUNNING', 'DEVELOP_CI_NOT_GREEN', 'BUDGET_CYCLE_RUNS')
 
+    def _unauthorized_before_dispatch(self, document, row, read, *, fetcher=None):
+        """A terminal HOLD of ``NOT_AUTHORIZED``: the cycle read the destination again right before the dispatch of a stage and the
+        authorization did not hold (#179, the child of 06/12 01:54Z). Nothing was sent when every stage entry has no run and a
+        dispatch outcome of a refusal, and the child is the one the parent authenticated (the title token is the schedule decision and
+        the receipt of the parent confirms it, as for the refusal of the governed admission). Any run, conclusion or outcome that may have
+        reached the service leaves the HOLD open."""
+        hold, cycle = read['hold'] or {}, read['cycle']
+        title = runner.CYCLE_TITLE.fullmatch(' '.join(row['display_title'].split()))
+        decision = document.get('schedule_decision')
+        entries = read['entries']
+        identified = (read['outcome'] == 'HOLD' and row['conclusion'] == 'failure' and row['status'] == 'completed'
+                      and row['run_attempt'] == 1 and row['head_branch'] == 'develop' and row['event'] == 'workflow_dispatch'
+                      and title is not None and title.lastindex == 4 and isinstance(decision, dict)
+                      and title[4] == decision.get('decision') and title[2] == row['head_sha'] == cycle['source_sha']
+                      and len(cycle['units']) == 1 and cycle['op_id'] == runner.cycle_op_id(cycle['run_id'], cycle['attempt'])
+                      and cycle['window'] == runner.cycle_window(cycle['run_id'])
+                      and not read['advances'] and read['build_sha'] is None
+                      and 'resumed_from' not in document and 'governed_origin' not in document and 'dev_result' not in document
+                      and document.get('decisions') == [] and document.get('destination_waits', []) == []
+                      and hold.get('code') == REFUSED_BEFORE_DISPATCH 
+                      # before the first effect the chain is the entry of the build and nothing else: a terminal that holds
+                      # only a later stage, a repeated one or no continuity does not prove that no earlier stage ran
+                      and isinstance(document.get('continuity'), dict)
+                      and document['continuity'].get('initial_sha') == cycle['source_sha'] and 'build_sha' in document['continuity']
+                      and [entry['stage'] for entry in entries] == [runner.planned(cycle['units'])[0][0]]
+                      and hold.get('stage') == entries[0]['stage'])
+        if not identified:
+            return False
+        if not all(entry['run_id'] is None and entry['attempt'] is None and entry['url'] is None and entry['conclusion'] is None
+                   and entry['dispatch_outcome'] in NO_EFFECT_OUTCOMES
+                   and not entry.get('retried_runs') and entry.get('origin') in (None, 'DISPATCHED') for entry in entries):
+            return False
+        if not all(entry['units'] == cycle['units'] and entry.get('sha') == cycle['source_sha'] for entry in entries) \
+                or hold.get('units') != cycle['units']:
+            return False
+        # The parent's own intent, authenticated by its receipt, is the whole of what the child must have written as its decision: the
+        # title token alone does not tie the unit, the commit, the window and the key of the terminal to it.
+        try:
+            _, intent = runner.historical_schedule_intent(
+                self.reader, self.fetcher if fetcher is None else fetcher, title[4], cycle['source_sha'], cycle['units'], row['id'],
+                row['run_attempt'], conclusion='failure')
+        except (runner.Hold, runner.Refused, ValueError, OSError, HTTPException, KeyError, TypeError):
+            return False
+        return isinstance(intent, dict) and adapter.canonical(decision) == adapter.canonical(intent)
+
     def _classify(self, row, *, fetcher=None):
         run, attempt = row['id'], row['run_attempt']
 
@@ -1941,6 +1989,8 @@ class Evaluation:
             if hold.get('cause') in RECEIPT_PROVEN_REFUSALS:
                 refusal['confirmed_decision'] = hold['decision']
             return ('REFUSAL', refusal)
+        if self._unauthorized_before_dispatch(document, row, read, fetcher=fetcher):
+            return ('REFUSAL', {'run_id': run, 'code': hold['code'], 'confirmed_decision': document['schedule_decision']['decision']})
         if read['outcome'] == 'COMPLETE':
             expected = [(stage, units) for stage, units in runner.planned(cycle['units'])]
             seen = [(entry['stage'], entry['units']) for entry in read['entries']]
@@ -2559,7 +2609,7 @@ class Evaluation:
 
         fetcher = SimpleNamespace(artifact_zip=artifact_zip)
         kind, facts = self.record_of(row, fetcher=fetcher)
-        if kind not in ('COMPLETE', 'REFUSAL') or (kind == 'REFUSAL' and facts['code'] != 'GOVERNED_ADMISSION_REFUSED'):
+        if kind not in ('COMPLETE', 'REFUSAL') or (kind == 'REFUSAL' and facts['code'] not in ('GOVERNED_ADMISSION_REFUSED', REFUSED_BEFORE_DISPATCH)):
             raise Stop('CYCLE_KEY_HISTORY_NOT_READ', run=run, reason='the child has no admitted terminal disposition')
         if facts.get('confirmed_decision') != token:
             try:
