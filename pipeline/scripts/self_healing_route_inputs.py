@@ -38,6 +38,19 @@ rest); with no trigger it is the finding of Wolfi's fix or of no fix anywhere. A
 no fix is proven in any origin (a proven start, or the monitor's first sighting, which is an upper bound of the start); the
 elapsed seconds are then a lower bound of the real time, so the 30-day warning is never early. Without it the unit is ``HOLD``.
 
+Race on ``summary.json`` (R22 P2-1): the reader opens the file by itself, so the bytes it parses are not the ones hashed here.
+The module therefore looks at the file before and after the reader: the SHA-256 and the stat signature (device, inode, size,
+mtime and ctime) must be the same in both looks, otherwise the evidence is ``NO_EVIDENCE``. This reduces the window, it does not
+close it: a writer that replaces the bytes and puts them back inside the call is seen only through the stat signature, and that
+cannot tell a write from the original when the file system stamps times coarsely. The integrated reader takes a path, not bytes,
+so a full fix needs the reader to accept the verified bytes. The evidence folder must be the caller's own and not writable by
+anyone else during the call. The leg reports and readiness files are read by the reader only (the readiness ones are bound by the
+hashes in the summary).
+
+Nothing the files hold raises out of ``route_inputs``: a finding that cannot be read is ``HOLD`` and a route that cannot be read is
+``NO_EVIDENCE`` or ``HOLD`` with its reason. Only a wrong argument of the caller (``max_age``, ``now``, ``unidade``, the digests,
+``revisao``) raises ``ValueError``, and a programming error is not caught.
+
 What it does not prove: that the checkout at ``root`` is the commit ``revisao`` (the inputs digest binds the route's bytes, not
 the commit), that the caller authenticated the downloads, the ``severidade_nivel`` accepted by the Owner, the application of a
 switch, or any gate by family.
@@ -45,6 +58,7 @@ switch, or any gate by family.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+import math
 from pathlib import Path
 import sys
 
@@ -110,9 +124,9 @@ def _read_detection(raw, expected_sha256, unidade, now, max_age):
     rcb = _rcb()
     try:
         document = rcb.strict_json(raw.decode('utf-8'), 'detection')
-    except (UnicodeDecodeError, rcb.Failure, ValueError):
+    except (UnicodeDecodeError, rcb.Failure, ValueError, RecursionError):
         raise Hold('o relatório do detector não é JSON estrito') from None
-    _require(isinstance(document, dict) and document.get('esquema') == 1 and document.get('ferramenta') == DETECTOR
+    _require(isinstance(document, dict) and type(document.get('esquema')) is int and document['esquema'] == 1 and document.get('ferramenta') == DETECTOR
              and isinstance(document.get('unidades'), list), 'o relatório não é o do detector #215')
     instant = _instant(document.get('agora'))
     _require(_aware(instant) and timedelta(0) <= now - instant <= max_age, f'o relatório do detector não está dentro de {max_age}')
@@ -138,6 +152,8 @@ def _finding(unit, instant, now, sem_correcao_desde):
     items = unit.get('achados')
     _require(isinstance(triggers, list) and isinstance(items, list) and all(isinstance(i, dict) for i in triggers + items),
              'a unidade não traz achados e gatilhos no formato do detector')
+    supplier = unit.get('fornecedor')
+    _require(supplier is None or isinstance(supplier, dict), 'o fornecedor da unidade não está no formato do detector')
     achado = None
     if triggers:
         _require(all(t.get('tipo') in (rd.CORRECAO_SO_NO_FORNECEDOR, rd.RECEITA_REMOVIDA) for t in triggers),
@@ -145,6 +161,8 @@ def _finding(unit, instant, now, sem_correcao_desde):
         trigger = min(enumerate(triggers), key=lambda pair: (_urgency(pair[1]), pair[0]))[1]
         count = {key: trigger.get(key) for key in rd.CONTAGEM_CHAVES}
         _require(None not in (count['tipo'], count['regra'], count['base'], count['agora']), 'gatilho sem a contagem do dado_seletor')
+        _require(all(type(count[key]) in (int, float) and math.isfinite(count[key]) for key in ('horas_min', 'horas_max')
+                     if count[key] is not None), 'a contagem do gatilho traz horas que não são números finitos')
         _require(_instant(count['agora']) == instant, 'a contagem do gatilho não é do instante do relatório')
         achado = {'gatilho': trigger['tipo'], 'contagem': count}
         if trigger['tipo'] == rd.CORRECAO_SO_NO_FORNECEDOR:
@@ -163,7 +181,7 @@ def _finding(unit, instant, now, sem_correcao_desde):
             achado['segundos_sem_correcao'] = int((now - sem_correcao_desde).total_seconds())
     else:
         raise Hold(f'ação da unidade que o elo não mapeia: {unit.get("acao")!r}')
-    if achado is not None and (unit.get('fornecedor') or {}).get('suportada') is False:
+    if achado is not None and (supplier or {}).get('suportada') is False:
         achado['versao_sem_suporte'] = True
     return achado
 
@@ -177,6 +195,12 @@ def _policy(items):
 
 
 # --- the evidence of the route ---------------------------------------------------------------------
+def _signature(path):
+    """What the file system says of a file: it changes when the file is written or replaced (ctime cannot be set by a writer)."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, now):
     """``(readiness answer or None, reasons, provenance)``: the D36 reader called over files whose provenance was checked first."""
     rcb = _rcb()
@@ -188,7 +212,10 @@ def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, no
         return None, ['o head_sha do run não é a revisão da árvore'], provenance
     summary = Path(evidence) / f'{rcb.SUMMARY_ARTIFACT}r{run["id"]}-a{run["attempt"]}' / 'summary.json'
     try:
-        if summary.is_symlink() or not summary.is_file() or summary.stat().st_size > FILE_LIMIT:
+        if summary.is_symlink() or not summary.is_file():
+            return None, ['o summary.json da execução não está lá'], provenance
+        before = _signature(summary)
+        if before[2] > FILE_LIMIT:
             return None, ['o summary.json da execução não está lá'], provenance
         digest = hashlib.sha256(summary.read_bytes()).hexdigest()
     except OSError:
@@ -199,8 +226,14 @@ def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, no
         answer = rcb.route_readiness(Path(evidence), Path(root), unidade, run, max_age=max_age, now=now)
         route = rcb.discover(Path(root)).get(unidade)
         provenance['inputs_sha256'] = rcb.inputs_digest(Path(root), route) if route is not None else None
-    except (OSError, ValueError, KeyError, TypeError, rcb.Failure) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, rcb.Failure) as error:
         return None, [f'a leitura da evidência falhou: {type(error).__name__}'], provenance
+    try:
+        unchanged = _signature(summary) == before and hashlib.sha256(summary.read_bytes()).hexdigest() == summary_sha256
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        return None, ['o summary.json mudou durante a leitura da evidência'], provenance
     provenance.update(run_id=run['id'], attempt=run['attempt'], event=run.get('event'), head_branch=run.get('head_branch'))
     return answer, list(answer.get('reasons', [])), provenance
 
@@ -241,6 +274,9 @@ def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, s
     try:
         unit, instant = _read_detection(detection, detection_sha256, unidade, now, max_age)
         achado = _finding(unit, instant, now, sem_correcao_desde.astimezone(timezone.utc) if _aware(sem_correcao_desde) else sem_correcao_desde)
+    except OverflowError:
+        result['razoes'].append('sem_correcao_desde não cabe no calendário')
+        return result
     except Hold as hold:
         result['razoes'].append(str(hold))
         return result
@@ -248,7 +284,11 @@ def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, s
     validated = _validated(answer, unidade, run)
     if answer is not None and not validated and not reasons:
         reasons = ['a evidência não é VALIDATED para as duas arquiteturas']
-    pasta = rd.estado_da_rota(root, unidade, evidencia_validacao=validated)
+    try:
+        pasta = rd.estado_da_rota(root, unidade, evidencia_validacao=validated)
+    except (OSError, UnicodeDecodeError) as error:
+        result['razoes'] += [f'a pasta de release da unidade não pôde ser lida: {type(error).__name__}']
+        return result
     verdict = VALIDATED if validated else answer['verdict'] if answer is not None and answer.get('verdict') != VALIDATED \
         else NO_EVIDENCE
     result.update(estado=PRONTO, entradas={'achado': achado, 'rota': pasta}, evidencia=verdict, razoes=reasons,

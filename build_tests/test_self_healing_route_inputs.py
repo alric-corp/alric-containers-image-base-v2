@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -615,6 +616,189 @@ class UnsupportedVersionTests(Link):
     def test_a_supported_version_carries_no_flag(self):
         found = self.validated(detect('HIGH', supported=True))
         self.assertNotIn('versao_sem_suporte', found['entradas']['achado'])
+
+
+SUMMARY = 'factory-v2-route-ci-summary-r7-a2'
+DEEP = b'[' * 200000 + b']' * 200000       # nested past the recursion limit of the JSON parser
+
+
+class SummaryRaceTests(Link):
+    """R22 P2-1: the SHA-256 of ``summary.json`` is checked, the D36 reader reads the file again, and the file is checked again."""
+
+    def swapping_reader(self, restore):
+        path = self.evidence / SUMMARY / 'summary.json'
+        original = path.read_bytes()
+        real = link._rcb().route_readiness
+
+        def reader(*args, **kwargs):
+            time.sleep(0.05)                                                # past the granularity of the file system's clock
+            document = json.loads(original)
+            document['adulterated'] = True
+            path.write_bytes(json.dumps(document).encode())               # between the check and the reader's own read
+            try:
+                return real(*args, **kwargs)
+            finally:
+                if restore:
+                    path.write_bytes(original)
+        return reader
+
+    def test_a_summary_swapped_between_the_check_and_the_reader_is_no_evidence(self):
+        self.build()
+        authenticated = self.summary_sha()
+        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=False)):
+            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
+        self.assertNoEvidence(found, 'mudou')
+        self.assertWarns_(self.decide(found), 'ROTA_NAO_VALIDADA', ['EVIDENCIA_DA_D36'])
+
+    def test_a_summary_swapped_and_put_back_is_seen_by_its_stat(self):
+        self.build()
+        authenticated = self.summary_sha()
+        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=True)):
+            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
+        self.assertNoEvidence(found, 'mudou')
+
+    def test_a_swap_is_seen_by_its_bytes_when_the_stat_cannot_tell(self):
+        self.build()
+        authenticated = self.summary_sha()
+        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=False)), \
+                mock.patch.object(link, '_signature', return_value=(0, 0, 0, 0, 0)):
+            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
+        self.assertNoEvidence(found, 'mudou')
+
+    def test_a_put_back_with_the_old_mtime_is_seen_by_the_ctime(self):
+        self.build()
+        authenticated = self.summary_sha()
+        path = self.evidence / SUMMARY / 'summary.json'
+        stamp = path.stat()
+        reader = self.swapping_reader(restore=True)
+
+        def reader_and_utime(*args, **kwargs):
+            try:
+                return reader(*args, **kwargs)
+            finally:
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with mock.patch.object(link._rcb(), 'route_readiness', reader_and_utime):
+            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
+        self.assertEqual((path.stat().st_mtime_ns, self.summary_sha()), (stamp.st_mtime_ns, authenticated))
+        self.assertNoEvidence(found, 'mudou')
+
+    def test_the_documented_limit_a_swap_that_leaves_bytes_and_stat_as_they_were_is_not_seen(self):
+        """shortcut of the module: the check is before and after the reader, never during it. A writer that swaps the bytes and
+        puts them back inside the call, on a file system whose stat cannot tell it, is not detected (the reader parsed the swapped
+        bytes). The evidence folder must be the caller's own; a full fix needs the reader to take the verified bytes."""
+        self.build()
+        authenticated = self.summary_sha()
+        # a file system that stamps times coarsely gives the same signature to the file and to its rewrite (modelled by a fixed one)
+        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=True)), \
+                mock.patch.object(link, '_signature', return_value=(0, 0, 0, 0, 0)):
+            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
+        self.assertEqual(found['evidencia'], 'VALIDATED')
+        self.assertEqual(self.summary_sha(), authenticated)            # what the file has afterwards is what was authenticated
+
+    def test_an_untouched_summary_still_validates(self):
+        self.build()
+        self.assertEqual(self.inputs(detect('HIGH'))['evidencia'], 'VALIDATED')
+
+
+class NoEscapeTests(Link):
+    """R22 P2-2: what the files hold never raises out of the link; the finding is a HOLD and the route is NO_EVIDENCE."""
+
+    def assertHold(self, found, part):
+        self.assertEqual((found['estado'], found['entradas'], found['evidencia']), (link.HOLD, None, 'NO_EVIDENCE'), found)
+        self.assertTrue(any(part in reason for reason in found['razoes']), found['razoes'])
+
+    def test_a_supplier_that_is_not_an_object_is_a_hold(self):
+        self.build()
+        for supplier in (['x'], 'text', 5, True, 0, ''):
+            with self.subTest(supplier=supplier):
+                self.assertHold(self.inputs(dict(detect('HIGH'), fornecedor=supplier)), 'fornecedor')
+        unit = detect('HIGH')
+        self.assertEqual(self.inputs(dict(unit, fornecedor=None))['estado'], link.PRONTO)
+        self.assertEqual(self.inputs(dict(unit, fornecedor={}))['estado'], link.PRONTO)
+
+    def test_a_detector_report_nested_past_the_recursion_limit_is_a_hold(self):
+        self.build()
+        raw = json.dumps(report_of(detect('HIGH'))).encode()
+        self.assertHold(self.inputs(None, raw=raw[:-1] + b', "x": ' + DEEP + b'}'), 'JSON estrito')
+
+    def test_a_summary_or_a_leg_report_nested_past_the_recursion_limit_is_no_evidence(self):
+        self.build()
+        summary = self.evidence / SUMMARY / 'summary.json'
+        original = summary.read_bytes()
+        summary.write_bytes(DEEP)
+        found = self.inputs(detect('HIGH'), summary_sha=sha(DEEP))
+        self.assertNoEvidence(found, 'RecursionError')
+        summary.write_bytes(original)
+        leg = next(self.evidence.glob(f'factory-v2-route-ci-leg-{UNIT}-x86_64-r7-a2/route-ci-{UNIT}-x86_64.json'))
+        leg.write_bytes(DEEP)
+        self.assertNoEvidence(self.inputs(detect('HIGH'), summary_sha=sha(original)), 'RecursionError')
+
+    def test_an_api_diff_that_is_not_utf_8_is_not_a_crash(self):
+        self.build()
+        self.declare('API_DIFF', 'x\n')
+        (self.root / f'pipeline/release/{UNIT}/API_DIFF').write_bytes(b'\xff\xfe\n')
+        found = self.inputs(detect('HIGH'))
+        self.assertNotEqual(found['evidencia'], 'VALIDATED')
+        self.assertTrue(found['razoes'])
+        if found['estado'] == link.PRONTO:
+            self.assertFalse(found['entradas']['rota']['evidencia_validacao'])
+
+    def test_a_programming_error_is_not_swallowed(self):
+        self.build()
+        with mock.patch.object(link._rcb(), 'route_readiness', side_effect=NameError('bug')), self.assertRaises(NameError):
+            self.inputs(detect('HIGH'))
+
+    def test_a_time_that_cannot_be_converted_is_a_hold_or_a_caller_error_never_an_overflow(self):
+        self.build()
+        unit = detect('HIGH', fixed='', wolfi='SEM_CORRECAO')
+        early = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=5)))
+        self.assertHold(self.inputs(unit, sem_correcao_desde=early), 'sem_correcao_desde')
+
+
+class StrictFindingTests(Link):
+    """R21 P3 and R22 P3: values that pass ``== 1`` or ``decide``'s arithmetic without being what they must be."""
+
+    def test_a_schema_that_is_true_is_not_the_schema_1(self):
+        self.build()
+        raw = raw_of(dict(report_of(detect('HIGH')), esquema=True))
+        found = self.inputs(None, raw=raw)
+        self.assertEqual((found['estado'], found['entradas']), (link.HOLD, None))
+        self.assertTrue(any('detector' in reason for reason in found['razoes']))
+
+    def test_a_count_with_hours_that_are_not_finite_numbers_is_a_hold(self):
+        self.build()
+        unit = detect('MEDIUM')
+        good = unit['gatilhos_seletor'][0]
+        self.assertEqual(self.inputs(unit)['estado'], link.PRONTO)
+        for text in ('NaN', 'Infinity', '-Infinity', '"208"', 'true'):
+            for key in ('horas_min', 'horas_max'):
+                if good[key] is None:
+                    continue
+                with self.subTest(text=text, key=key):
+                    raw = json.dumps(report_of(unit)).replace(f'"{key}": {json.dumps(good[key])}', f'"{key}": {text}').encode()
+                    self.assertIn(text.encode(), raw)
+                    found = self.inputs(None, raw=raw)
+                    self.assertEqual((found['estado'], found['entradas']), (link.HOLD, None), found)
+                    self.assertTrue(any('contagem' in reason for reason in found['razoes']), found['razoes'])
+
+    def test_a_report_of_the_detector_exactly_max_age_old_is_accepted_and_one_second_more_is_not(self):
+        self.build()
+        unit = detect('HIGH')
+        raw = raw_of(report_of(unit))
+        for extra, state in ((0, link.PRONTO), (1, link.HOLD)):
+            now = AGORA + MAX_AGE + timedelta(seconds=extra)
+            run = dict(RUN, completed_at=now - timedelta(hours=1))
+            found = self.inputs(None, raw=raw, now=now, run=run)
+            self.assertEqual(found['estado'], state, found)
+        self.assertTrue(any('dentro de' in reason for reason in found['razoes']))
+
+    def test_a_boolean_is_not_the_id_or_the_attempt_of_the_run(self):
+        self.build()
+        unit = detect('HIGH')
+        for change in (dict(id=True), dict(attempt=True), dict(id=False), dict(attempt=False)):
+            with self.subTest(change=change):
+                found = self.inputs(unit, run=dict(RUN, **change), summary_sha='0' * 64)
+                self.assertNoEvidence(found, 'id e tentativa')
 
 
 class BoundaryTests(unittest.TestCase):
