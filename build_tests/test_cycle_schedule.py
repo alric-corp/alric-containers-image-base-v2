@@ -5466,6 +5466,7 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         document['schedule_decision'].update(decision=token, key=key, sha=NEW)
         for entry in document['stages']:
             entry['sha'] = NEW
+        self.intent = copy.deepcopy(document['schedule_decision'])          # what the parent's receipt authenticates
         if change is not None:
             change(document)
         row = sim.add_run(child, 'dotnet10', NEW, document, created=NOW - 30)
@@ -5482,7 +5483,7 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         sim = self.scenario()
         key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
         token = self.unauthorized(sim, key)
-        with unittest.mock.patch.object(runner, 'historical_schedule_intent') as proof:
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent', return_value=(None, self.intent)) as proof:
             record = self.decide_all(sim)
         proof.assert_called()
         self.assertEqual(proof.call_args.args[2:], (token, NEW, ['dotnet10'], self.child, 1))
@@ -5512,6 +5513,16 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
                  ('earlier attempts of the stage that ran', lambda d: d['stages'][0].update(
                      retried_runs=[{'run_id': 45299999002, 'attempt': 1, 'conclusion': 'failure'}])),
                  ('an inherited stage', lambda d: d['stages'][0].update(origin='INHERITED')),
+                 ('a decision without its key, commit, unit, window and workflow',
+                  lambda d: d.update(schedule_decision={'decision': d['schedule_decision']['decision']})),
+                 ('a decision of another unit', lambda d: d['schedule_decision'].update(unit='python3-13')),
+                 ('a decision of another commit', lambda d: d['schedule_decision'].update(sha=HEAD)),
+                 ('a decision of another window', lambda d: d['schedule_decision'].update(window='2026-12-05T00:00:00Z')),
+                 ('a decision of another key', lambda d: d['schedule_decision'].update(key='e' * 64)),
+                 ('a stage of another commit', lambda d: d['stages'][0].update(sha=HEAD)),
+                 ('a stage of another unit', lambda d: d['stages'][0].update(units=['python3-13'])),
+                 ('a stage with no commit', lambda d: d['stages'][0].pop('sha')),
+                 ('the hold names other units', lambda d: d['hold'].update(units=['python3-13'])),
                  ('a DEV result', lambda d: d.update(dev_result={'units': ['dotnet10']})),
                  ('an advance of the head', lambda d: d['continuity'].update(advances=[{'sha': NEW}])),
                  ('the commit of the record is another', lambda d: d['cycle'].update(source_sha=HEAD)))
@@ -5520,7 +5531,7 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
                 sim = self.scenario()
                 key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
                 self.unauthorized(sim, key, change=change)
-                with unittest.mock.patch.object(runner, 'historical_schedule_intent'):
+                with unittest.mock.patch.object(runner, 'historical_schedule_intent', return_value=(None, self.intent)):
                     record = self.decide_all(sim)
                 held = unit_of(record, 'dotnet10')
                 self.assertEqual(held['decision'], 'HOLD')

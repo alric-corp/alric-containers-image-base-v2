@@ -1927,9 +1927,18 @@ class Evaluation:
                    and entry['dispatch_outcome'] in NO_EFFECT_OUTCOMES
                    and not entry.get('retried_runs') and entry.get('origin') in (None, 'DISPATCHED') for entry in entries):
             return False
-        return runner.confirm_late_schedule_receipt(
-            self.reader, self.fetcher if fetcher is None else fetcher, token=title[4], sha=cycle['source_sha'],
-            unit=cycle['units'][0], child=row['id'], attempt=row['run_attempt'])
+        if not all(entry['units'] == cycle['units'] and entry.get('sha') == cycle['source_sha'] for entry in entries) \
+                or hold.get('units') != cycle['units']:
+            return False
+        # The parent's own intent, authenticated by its receipt, is the whole of what the child must have written as its decision: the
+        # title token alone does not tie the unit, the commit, the window and the key of the terminal to it.
+        try:
+            _, intent = runner.historical_schedule_intent(
+                self.reader, self.fetcher if fetcher is None else fetcher, title[4], cycle['source_sha'], cycle['units'], row['id'],
+                row['run_attempt'], conclusion='failure')
+        except (runner.Hold, runner.Refused, ValueError, OSError, HTTPException, KeyError, TypeError):
+            return False
+        return isinstance(intent, dict) and adapter.canonical(decision) == adapter.canonical(intent)
 
     def _classify(self, row, *, fetcher=None):
         run, attempt = row['id'], row['run_attempt']
