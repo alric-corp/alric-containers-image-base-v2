@@ -93,13 +93,26 @@ class NeverPromoteWithoutAValidatedRouteTests(unittest.TestCase):
         self.assertEqual((answer['decisao'], answer['motivo']), (rd.AVISAR, 'ROTA_NAO_VALIDADA'))
         self.assertIn('EVIDENCIA_DA_D36', answer['detalhe'])
 
-    def test_a_pending_api_diff_or_image_env_is_not_validated_even_with_the_evidence(self):
-        for pending in (('API_DIFF',), ('IMAGE_ENV',), ('API_DIFF', 'IMAGE_ENV')):
+    def test_a_pending_api_diff_is_not_validated_even_with_the_evidence(self):
+        for pending in (('API_DIFF',), ('API_DIFF', 'IMAGE_ENV'), ('IMAGE_ENV', 'API_DIFF')):
             with self.subTest(pending=pending):
                 answer = decide(finding(severity='HIGH'), route={'existe': True, 'pendencias': pending, 'evidencia_validacao': True})
                 self.assertEqual((answer['decisao'], answer['motivo']), (rd.AVISAR, 'ROTA_NAO_VALIDADA'))
-                for name in pending:
-                    self.assertIn(name, answer['detalhe'])
+                self.assertIn('API_DIFF', answer['detalhe'])
+                self.assertNotIn('IMAGE_ENV', answer['detalhe'])
+
+    def test_an_image_env_proved_by_the_d36_is_a_validated_configuration_and_without_the_proof_it_is_pending(self):
+        """#216/7453397427: IMAGE_ENV alone no longer blocks when the evidence of the D36 is there; without it, it is still pending."""
+        proved = {'existe': True, 'pendencias': ('IMAGE_ENV',), 'evidencia_validacao': True}
+        for case in (finding(severity='HIGH'), finding(rd.RECEITA_REMOVIDA, severity=None), finding(severity='MEDIUM', contagem=count(80))):
+            with self.subTest(case=case):
+                answer = decide(case, route=proved)
+                self.assertEqual(answer['decisao'], rd.TROCAR)
+                self.assertEqual(answer['origem_destino'], rd.ROTA)
+        answer = decide(finding(severity='HIGH'), route=dict(proved, evidencia_validacao=False))
+        self.assertEqual((answer['decisao'], answer['motivo']), (rd.AVISAR, 'ROTA_NAO_VALIDADA'))
+        self.assertIn('IMAGE_ENV', answer['detalhe'])
+        self.assertIn('EVIDENCIA_DA_D36', answer['detalhe'])
 
     def test_a_validated_route_moves_and_the_same_with_a_removed_recipe_and_a_vencido_window(self):
         for case in (finding(severity='HIGH'), finding(rd.RECEITA_REMOVIDA, severity=None),
@@ -188,9 +201,14 @@ class WindowCoherenceTests(unittest.TestCase):
         """Codex B (#403): ``LIMITE_SUPERIOR`` (only ``mais_tarde``) 73 h ago is a coherent count, but not the ``INICIADA`` window of the INICIO."""
         upper = ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, ds.Inicio(None, NOW - timedelta(hours=73), 'only an upper bound'), NOW)
         self.assertEqual((upper['janela'], upper['prazo_72h']), ('LIMITE_SUPERIOR', 'VENCIDO'))
-        answer = decide(finding(severity='MEDIUM', contagem=upper))
+        for severity in ('MEDIUM', 'LOW'):      # OP 3 P3 1 (#216/7460951538): the deadline proved past is a warning, never a switch
+            answer = decide(finding(severity=severity, contagem=upper))
+            self.assertEqual((answer['decisao'], answer['motivo'], answer['registrar']), (rd.AVISAR, 'PRAZO_VENCIDO_SEM_INICIO_COMPROVADO', True))
+            self.assertNotEqual(decide(finding(severity=severity, contagem=upper), route=READY)['decisao'], rd.TROCAR)
+        recent = ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, ds.Inicio(None, NOW - timedelta(hours=60), 'only an upper bound'), NOW)
+        self.assertEqual((recent['janela'], recent['prazo_72h']), ('LIMITE_SUPERIOR', 'INDETERMINADO'))
+        answer = decide(finding(severity='MEDIUM', contagem=recent))
         self.assertEqual((answer['decisao'], answer['motivo']), (rd.MANTER, 'JANELA_SEM_INICIO_COMPROVADO'))
-        self.assertEqual(decide(finding(severity='LOW', contagem=upper))['decisao'], rd.MANTER)
         self.assertEqual(self.moves(count(73)), rd.TROCAR)                               # INICIADA, as before
 
     def test_a_real_vencido_count_still_moves_and_the_rounded_hours_do_not_decide(self):
