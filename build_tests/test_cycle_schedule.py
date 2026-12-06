@@ -5507,7 +5507,11 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
                  ('the hold is at another stage', lambda d: d['hold'].update(stage='sign')),
                  ('no stage entry', lambda d: d.update(stages=[])),
                  ('the title token is not the decision', lambda d: d['schedule_decision'].update(decision='x' * 40)),
-                 ('a resume', lambda d: d.update(resumed_from={'run_id': 1})),
+                 ('a resume', lambda d: d.update(resumed_from={'input': '45299999001', 'run_id': None, 'attempt': None,
+                                                              'chain': [], 'summary': None})),
+                 ('earlier attempts of the stage that ran', lambda d: d['stages'][0].update(
+                     retried_runs=[{'run_id': 45299999002, 'attempt': 1, 'conclusion': 'failure'}])),
+                 ('an inherited stage', lambda d: d['stages'][0].update(origin='INHERITED')),
                  ('a DEV result', lambda d: d.update(dev_result={'units': ['dotnet10']})),
                  ('an advance of the head', lambda d: d['continuity'].update(advances=[{'sha': NEW}])),
                  ('the commit of the record is another', lambda d: d['cycle'].update(source_sha=HEAD)))
@@ -5529,6 +5533,19 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         with unittest.mock.patch.object(runner, 'historical_schedule_intent', side_effect=runner.Hold('SCHEDULE_ARTIFACT_ABSENT', 'none')):
             record = self.decide_all(sim)
         self.assertNotEqual(unit_of(record, 'dotnet10')['code'], 'KEY_CONSUMED_TODAY')
+
+    def test_the_key_history_accepts_only_the_two_codes_of_a_refusal_before_the_dispatch(self):
+        """A refused resume is a REFUSAL of its own code; the child that consumed the key of the day is one of the two admitted codes."""
+        sim = self.scenario()
+        key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+        self.refusal(sim, key)
+        sim.records[self.child]['hold'] = {'stage': 'resume', 'code': 'RESUME_EXISTS', 'units': None, 'expected_title': None,
+                                           'observed_title': None, 'detail': 'x', 'evidence': None}
+        sim.records[self.child]['stages'] = []
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent'):
+            record = self.decide_all(sim)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual(record['gates']['stop']['code'], 'CYCLE_KEY_HISTORY_NOT_READ')
 
     def test_a_refusal_for_a_different_key_leaves_the_slot_free_for_dotnet(self):
         sim = self.scenario()

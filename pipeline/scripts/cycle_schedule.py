@@ -1924,7 +1924,8 @@ class Evaluation:
         if not identified:
             return False
         if not all(entry['run_id'] is None and entry['attempt'] is None and entry['url'] is None and entry['conclusion'] is None
-                   and entry['dispatch_outcome'] in NO_EFFECT_OUTCOMES for entry in entries):
+                   and entry['dispatch_outcome'] in NO_EFFECT_OUTCOMES
+                   and not entry.get('retried_runs') and entry.get('origin') in (None, 'DISPATCHED') for entry in entries):
             return False
         return runner.confirm_late_schedule_receipt(
             self.reader, self.fetcher if fetcher is None else fetcher, token=title[4], sha=cycle['source_sha'],
