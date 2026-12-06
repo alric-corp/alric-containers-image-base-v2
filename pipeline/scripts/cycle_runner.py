@@ -350,9 +350,9 @@ PREFLIGHT_FILES = {
 }
 # #280/#312 bind the same records preflight before the first register, approve and promote writer, respectively.
 RECOVERY_PREFLIGHT = {
-    'register': '91f00a6d3893ba271518ff916c17fdab143465a621ef87b999f37b530592566d',
+    'register': 'cdccaf26b48170212b17a2ba5b30dcf18a76fe284c429434ad183aab4e7520f4',
     'approve': 'a7fb57ce436e84fe95eb75219b2ab7b5429c9c00271f4e18d7bff8f3d994a592',
-    'promote': '80ff2744057d8fcc917898987bdb7a49316377dbd357ccebdbeb3a3814824d98',
+    'promote': 'ae05b83ae1576fd8ad83a1a87c7cfabd42629440fdd2a99fa1dc3331897eb4d9',
 }
 # GitHub Actions permits a rerun within 30 days of creation and execution for up to 35 days including waits.
 # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs

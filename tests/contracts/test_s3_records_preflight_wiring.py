@@ -134,9 +134,12 @@ class WiringTests(unittest.TestCase):
                     self.assertIn('for label in 1-inspect 2-plan 2b-prefetch 3-promote 4-close; do', text)
 
     def test_the_report_lands_in_the_directory_the_job_keeps(self):
-        # promote and register upload the directory itself; approve sanitizes reports/ and uploads the copy.
-        self.assertIn('path: ${{ runner.temp }}/factory-v2/reports/', TEXTS['promote-dev.yml'])
-        self.assertIn('path: ${{ runner.temp }}/factory-v2/run/', TEXTS['release-register-dev.yml'])
+        for name in ('release-register-dev.yml', 'promote-dev.yml'):
+            with self.subTest(workflow=name):
+                _, _, source, _ = WRITERS[name]
+                projection = next(step for step in STEPS[name] if step.get('id') == 'public_reports')
+                self.assertIn(f'"{source}" "$base/public" "$base/config/dev.toml"', projection['run'])
+                self.assertEqual(STEPS[name][-1]['with']['path'], '${{ runner.temp }}/factory-v2/public/')
         self.assertIn('python3 -I - "$base/reports" "$base/public" <<\'PY\'', TEXTS['approve-policy-dev.yml'])
         self.assertIn('path: ${{ runner.temp }}/factory-v2/public/', TEXTS['approve-policy-dev.yml'])
 

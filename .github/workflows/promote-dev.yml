@@ -277,16 +277,16 @@ jobs:
       - name: Prepare the configuration and the profiles
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           account="$FACTORY_V2_DEV_ACCOUNT"
           role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
           bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"
-          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$bucket" ] \
-            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET must be set"
+          [ "$DEV_CONFIG_MATCHES" = true ] || fail "the masked DEV config must match the admitted configuration"
           # The formats of CL-09 §3.2, checked before any value is written to the log (a value with a
           # newline could carry a workflow command). The messages never repeat a value. The CLI
           # validates again and compares account and region with its fixed table (O-12).
@@ -297,7 +297,7 @@ jobs:
           role_name="${BASH_REMATCH[2]}"
           [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$bucket" != *--* ]] \
             || fail "FACTORY_V2_DEV_RECORDS_BUCKET is not a bucket name of CL-09 §3.2"
-          # GitHub does not mask variables; from here on the log replaces these values.
+          # The step header already masks the config secrets. Also mask the derived role name.
           for value in "$account" "$role_arn" "$role_name" "$bucket"; do echo "::add-mask::${value}"; done
           umask 077
           base="$RUNNER_TEMP/factory-v2"
@@ -1118,7 +1118,7 @@ jobs:
         if: ${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}
         timeout-minutes: 40
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
@@ -1310,8 +1310,8 @@ jobs:
           # A partial promotion (CL-09 §10.6: result PARTIAL, at least one unit promoted and at least
           # one not) is red by this same rule, with no rule of its own: its promote ended with 1 and
           # its result is not PROMOTED. Red alone does not tell PARTIAL from BLOCKED, and does not
-          # say that nothing was written: read result and units in reports/attestation.json, which
-          # the next step uploads whatever this one decides.
+          # say that nothing was written: the public projection keeps the result and units from
+          # reports/attestation.json, whichever verdict this step decides.
           base="$RUNNER_TEMP/factory-v2"
           status=0
           for label in 3-promote 4-close; do
@@ -1326,16 +1326,25 @@ jobs:
           if [ "$att" != 0 ] || [ "$result" != PROMOTED ]; then status=1; fi
           exit "$status"
 
-      - name: Upload the reports (retention RD-09)
-        # always(): this step sends the reports to the artifact store of GitHub, never to AWS, so
-        # that a NO_GO, a failure or a cancellation keeps its evidence. Only reports/ goes: never
-        # the identity/ directory with the tokens and profiles.
+      - name: Prepare the public reports
+        id: public_reports
         if: always()
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          [ -e "$base/reports" ] || exit 0
+          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/dev_public_evidence.py" publish promote \
+            "$base/reports" "$base/public" "$base/config/dev.toml"
+
+      - name: Upload the reports (retention RD-09)
+        # Keep sanitized failure evidence. A failed projection cannot publish any reports.
+        if: ${{ always() && steps.public_reports.outcome == 'success' }}
         timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: factory-v2-dev-promote-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/factory-v2/reports/
+          path: ${{ runner.temp }}/factory-v2/public/
           if-no-files-found: warn
           include-hidden-files: false
           # RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json and
