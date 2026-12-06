@@ -219,6 +219,33 @@ class InterleavingTest(unittest.TestCase):
         with self.assertRaises(ls.LeaseHeld):
             manager.acquire(DEST, 'run-1')
 
+    def test_lost_response_without_a_write_does_not_confirm_an_expired_record_of_the_same_holder(self):
+        # the store lost the answer and wrote nothing; the record still shows this holder at the OLD token, expired.
+        # Only the token tells that apart from an acquisition that landed (read-back must match holder AND token).
+        class DroppingReplace(ls.InMemoryLeaseStore):
+            def replace(self, key, data, expected_version):
+                raise ls.StoreIndeterminate('lost, nothing written')
+        store = DroppingReplace()
+        manager = ls.LeaseManager(store, TTL)
+        first = manager.acquire(DEST, 'run-1')
+        store.advance(TTL)                        # expired: the same holder tries again and would be token 2
+        before = store.read(DEST)
+        with self.assertRaises(ls.LeaseHeld):
+            manager.acquire(DEST, 'run-1')
+        self.assertEqual(store.read(DEST), before)   # nothing was written, so nothing was acquired
+        record = ls.decode_lease(before[0])
+        self.assertEqual((record.holder, record.token, first.token), ('run-1', 1, 1))
+        # no write right exists: a rival takes over at token 2 and the fenced destination refuses the old token
+        plain, destination = ls.InMemoryLeaseStore(0.0), ls.InMemoryFencedDestination()
+        plain_manager = ls.LeaseManager(plain, TTL)
+        plain_manager.acquire(DEST, 'run-1')
+        plain.advance(TTL)
+        second = plain_manager.acquire(DEST, 'run-2')
+        ls.fenced_write(destination, second, 'k', b'new')
+        with self.assertRaises(ls.StaleToken):
+            ls.fenced_write(destination, first, 'k', b'old')
+        self.assertEqual(second.token, 2)
+
     def test_same_holder_with_an_older_token_cannot_renew(self):
         store, manager, _ = make()
         old = manager.acquire(DEST, 'run-1')
