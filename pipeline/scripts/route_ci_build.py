@@ -1095,6 +1095,8 @@ def executable_dirs(config):
 
 # --- the summary --------------------------------------------------------------------------------------------
 
+READINESS_FILE = re.compile(r'route-ci-readiness-([a-z0-9][a-z0-9-]*)-(x86_64|aarch64)\.json')
+LEG_REPORT = re.compile(r'route-ci-([a-z0-9][a-z0-9-]*)-(x86_64|aarch64)\.json')
 VERDICT_ORDER = (FAILED, NOT_VALIDATED, VALIDATED)  # the worst first: a family or unit is as ready as its least ready leg
 
 
@@ -1108,6 +1110,20 @@ def readiness_holds(data):
     if not isinstance(known, dict) or not isinstance(data.get('readiness_sha256'), str):
         return False
     return found.get('verdict') == (NOT_VALIDATED if known else VALIDATED)
+
+
+def readiness_file_holds(raw, data):
+    """The readiness file of a PASS leg is there, its SHA-256 is the one the report names, and it says the same
+    readiness for the same unit, architecture and commit."""
+    if raw is None or hashlib.sha256(raw).hexdigest() != data.get('readiness_sha256'):
+        return False
+    try:
+        document = strict_json(raw.decode('utf-8'), 'readiness')
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (isinstance(document, dict) and document.get('schema') == READINESS_SCHEMA
+            and (document.get('unit'), document.get('arch'), document.get('revision')) == (data.get('unit'), data.get('arch'), data.get('revision'))
+            and document.get('readiness') == data.get('readiness'))
 
 
 def stages_of(data):
@@ -1131,8 +1147,17 @@ def summarize(legs, plan_error, needs, reports, env):
     elif build_job.get('result') != 'success':
         # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
         problems.append(f'the build job is {build_job.get("result")}, not success')
-    found = {}
+    found, ready_files = {}, {}
     for path in sorted(reports.rglob('route-ci-*.json')) if reports.is_dir() else []:
+        named = READINESS_FILE.fullmatch(path.name)
+        if named:  # the readiness file of a leg, never a report (#406, run 47566177794)
+            if named.groups() in ready_files:
+                problems.append(f'two readiness files for {named.groups()}')
+            ready_files[named.groups()] = path.read_bytes()
+            continue
+        if not LEG_REPORT.fullmatch(path.name):
+            problems.append(f'{path.name} is not the report of a leg')
+            continue
         try:
             data = strict_json(path.read_text(encoding='utf-8'), path.name)
         except ValueError:
@@ -1165,12 +1190,16 @@ def summarize(legs, plan_error, needs, reports, env):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'a PASS report whose stages did not all pass'})
             elif data.get('result') == 'PASS' and not readiness_holds(data):
                 row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness does not follow from the stages'})
+            elif data.get('result') == 'PASS' and not readiness_file_holds(ready_files.get(key), data):
+                row.update(result='FAIL', **{'class': INFRA, 'detail': 'the readiness file is missing or does not match the report'})
         row['readiness'] = (data or {}).get('readiness', {}).get('verdict') if row['result'] == 'PASS' else FAILED
         row['known_differences'] = len((data or {}).get('readiness', {}).get('known_differences') or {})
         row['readiness_sha256'] = (data or {}).get('readiness_sha256')
         rows.append(row)
     for key in found:
         problems.append(f'a report for {key}, which the plan did not ask for')
+    for key in ready_files.keys() - {(leg['unit'], leg['arch']) for leg in legs}:
+        problems.append(f'a readiness file for {key}, which the plan did not ask for')
     result = 'PASS' if not problems and all(row['result'] == 'PASS' for row in rows) else 'FAIL'
     families = {}
     for row in rows:

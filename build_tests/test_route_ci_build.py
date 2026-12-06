@@ -821,11 +821,17 @@ class SummaryTests(unittest.TestCase):
                 stage.update(result='SKIPPED', detail=None)
         data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
                 'run_id': ENV['GITHUB_RUN_ID'], 'run_attempt': ENV['GITHUB_RUN_ATTEMPT'], 'result': result,
-                'class': kind, 'failed_stage': failed, 'stages': stages, 'readiness_sha256': 'e' * 64,
+                'class': kind, 'failed_stage': failed, 'stages': stages,
                 'readiness': rcb.readiness({'stages': stages, 'result': result, 'class': kind}, {}, {})}
         data.update(change)
         folder = self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2'
         folder.mkdir(parents=True, exist_ok=True)
+        ready = {'schema': rcb.READINESS_SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
+                 'readiness': data.get('readiness')}
+        raw = (json.dumps(ready, sort_keys=True) + '\n').encode()
+        if 'readiness_sha256' not in change:
+            data['readiness_sha256'] = hashlib.sha256(raw).hexdigest()
+        (folder / f'route-ci-readiness-go1-26-{arch}.json').write_bytes(raw)
         (folder / f'route-ci-go1-26-{arch}.json').write_text(json.dumps(data))
 
     def judge(self, legs=LEGS, plan_error=None, build='success'):
@@ -917,6 +923,38 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('the readiness does not follow from the stages', rows['aarch64']['detail'])
         self.report('aarch64', readiness=dict(known, compatibility='NOT_RUN'))
         self.assertEqual(self.judge()[0]['result'], 'FAIL')
+
+    def test_the_output_of_a_real_leg_is_read_as_one_report_and_its_readiness(self):
+        # #406, run 47566177794: the readiness file of every leg was read as a second report of it.
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as stack:
+            root = make_tree(Path(folder) / 'tree')
+            for name in rcb.STAGES:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', return_value='ok'))
+            for arch in ('x86_64', 'aarch64'):
+                rcb.Leg(root, 'go1-26', arch, Path('/bin/false'), Path(folder) / 'w', self.reports / f'leg-{arch}', 'm', 'a',
+                        env=dict(ENV)).execute()
+        summary = self.judge()[0]
+        self.assertEqual((summary['result'], summary['problems']), ('PASS', []))
+        self.assertEqual(summary['readiness']['units'], {'go1-26': 'VALIDATED'})
+
+    def test_a_missing_or_altered_readiness_file_fails_the_leg(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        (self.reports / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-readiness-go1-26-aarch64.json').unlink()
+        rows = {row['arch']: row for row in self.judge()[0]['legs']}
+        self.assertEqual((rows['aarch64']['result'], rows['aarch64']['class']), ('FAIL', 'INFRA'))
+        self.assertIn('the readiness file is missing or does not match', rows['aarch64']['detail'])
+        self.assertEqual(rows['x86_64']['result'], 'PASS')
+        self.report('aarch64', readiness_sha256='d' * 64)
+        self.assertIn('does not match', {row['arch']: row for row in self.judge()[0]['legs']}['aarch64']['detail'])
+
+    def test_a_file_that_is_not_a_report_of_a_leg_is_a_problem(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        (self.reports / 'route-ci-summary.json').write_text('{}')
+        summary = self.judge()[0]
+        self.assertEqual(summary['result'], 'FAIL')
+        self.assertIn('route-ci-summary.json is not the report of a leg', summary['problems'])
 
     def test_the_command_recomputes_the_plan_and_writes_the_summary(self):
         with tempfile.TemporaryDirectory() as folder:
