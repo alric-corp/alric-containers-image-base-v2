@@ -217,6 +217,8 @@ class PublicEvidenceTests(unittest.TestCase):
             "from pathlib import Path\n"
             "payload = json.loads(os.environ['CYCLE_REPOSITORY_VARIABLES'])\n"
             "Path(os.environ['RUNNER_TEMP'], 'input.json').write_text(json.dumps(payload))\n"
+            "Path(os.environ['RUNNER_TEMP'], 'names.json').write_text(json.dumps(\n"
+            "    sorted(name for name in os.environ if name in ('DEV_CONFIG_ACCOUNT', 'DEV_CONFIG_ROLE', 'DEV_CONFIG_BUCKET'))))\n"
         )
         (workspace / "pipeline/cycle-finops.json").write_text("{}\n")
         interpreter = self.temp / "cycle-dev-venv/bin/python"
@@ -229,11 +231,110 @@ class PublicEvidenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout + result.stderr, b"")
         self.assertFalse((self.temp / "cycle-dev-config.json").exists())
+        # The runner must not inherit the three secret copies, only the reduced JSON.
+        self.assertEqual(json.loads((self.temp / "names.json").read_bytes()), [])
         consumed = json.loads((self.temp / "input.json").read_bytes())
         self.assertEqual(consumed, {
             "FACTORY_V2_DEV_ACCOUNT": ACCOUNT, "FACTORY_V2_DEV_OPERATOR_ROLE_ARN": ROLE_ARN,
             "FACTORY_V2_DEV_RECORDS_BUCKET": BUCKET,
         })
+
+    def run_script(self, *args, env=None):
+        return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *args], env=env or self.env,
+                              capture_output=True)
+
+    def publish_refused(self, kind, blobs, directory="run"):
+        source = self.base / directory
+        source.mkdir()
+        for name, body in blobs.items():
+            (source / name).write_bytes(body)
+        result = self.run_script("publish", kind, str(source), str(self.public), str(self.base / "config" / "dev.toml"))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"DEV configuration or public evidence refused\n")
+        self.assertEqual(result.stdout, b"")
+        self.assertFalse(self.public.exists())
+
+    def test_register_refuses_a_divergent_masked_configuration(self):
+        step = next(step for step in steps("release-register-dev")
+                    if step["name"] == "Prepare the configuration and the identity profile")
+        values = dict(FACTORY_V2_DEV_ACCOUNT=ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN=ROLE_ARN,
+                      FACTORY_V2_DEV_RECORDS_BUCKET=BUCKET, GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
+        refused = subprocess.run(["bash", "-c", step["run"]], env=dict(self.env, **values, DEV_CONFIG_MATCHES="false"),
+                                 capture_output=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertNotIn(b"::add-mask::", refused.stdout)
+        accepted = subprocess.run(["bash", "-c", step["run"]], env=dict(self.env, **values, DEV_CONFIG_MATCHES="true"),
+                                  capture_output=True)
+        self.assertEqual(accepted.returncode, 0)
+        # The role name is masked on its own line, as are the account, the ARN and the bucket.
+        self.assertEqual(sorted(line for line in accepted.stdout.decode().splitlines() if line.startswith("::add-mask::")),
+                         sorted("::add-mask::" + value for value in (ACCOUNT, ROLE_ARN, ROLE, BUCKET)))
+
+    def test_json_keys_are_redacted_and_cannot_merge(self):
+        source = self.base / "run"
+        source.mkdir()
+        (source / "register.json").write_bytes(dump({BUCKET: "a", "ok": "b"}))
+        self.assertEqual(self.project("release-register-dev").returncode, 0)
+        body = (self.public / "register.json").read_bytes()
+        self.assert_private(body)
+        self.assertIn(b"<BUCKET>", body)
+        merged = self.base / "run2"
+        merged.mkdir()
+        (merged / "register.json").write_bytes(dump({f"x {BUCKET}": 1, f"x {ROLE_ARN}": 2, "x <BUCKET>": 3}))
+        result = self.run_script("publish", "register", str(merged), str(self.base / "other"),
+                                 str(self.base / "config" / "dev.toml"))
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.base / "other").exists())
+
+    def test_a_file_outside_the_list_is_refused_whole(self):
+        self.publish_refused("register", {"register.json": b"{}\n", "extra.txt": b"unlisted\n"})
+
+    def test_a_digest_exemption_requires_the_whole_string_to_be_a_digest(self):
+        digest = "a" * 64
+        source = self.base / "run"
+        source.mkdir()
+        (source / "register.json").write_bytes(dump({
+            "after": f"{digest} {ROLE_ARN}", "before": f"{ROLE_ARN} {digest}", "whole": digest,
+            "prefixed": "sha256:" + digest, "sha1": "b" * 40,
+        }))
+        self.assertEqual(self.project("release-register-dev").returncode, 0)
+        public = json.loads((self.public / "register.json").read_bytes())
+        self.assert_private((self.public / "register.json").read_bytes())
+        self.assertEqual((public["whole"], public["prefixed"], public["sha1"]), (digest, "sha256:" + digest, "b" * 40))
+
+    def test_a_refusal_prints_only_the_fixed_phrase(self):
+        fixed = b"DEV configuration or public evidence refused\n"
+        missing = self.base / ("missing-" + ROLE) / "dev.toml"
+        source = self.base / "run"
+        source.mkdir()
+        (source / "register.json").write_bytes(b"{}\n")
+        result = self.run_script("publish", "register", str(source), str(self.public), str(missing))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", fixed))
+        result = self.run_script("cycle-config", str(self.temp / "x" / ROLE / "out.json"), env=dict(self.env, **CONFIG))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", fixed))
+
+    def test_the_cycle_config_is_private_and_never_overwrites(self):
+        output = self.temp / "cycle-config.json"
+        previous = os.umask(0)
+        try:
+            result = self.run_script("cycle-config", str(output), env=dict(self.env, **CONFIG))
+        finally:
+            os.umask(previous)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        again = self.run_script("cycle-config", str(output), env=dict(self.env, **CONFIG))
+        self.assertEqual(again.returncode, 1)
+        self.assertEqual(json.loads(output.read_bytes())["FACTORY_V2_DEV_ACCOUNT"], ACCOUNT)
+        elsewhere = self.temp / "elsewhere.json"
+        elsewhere.write_text("keep")
+        link = self.temp / "link.json"
+        link.symlink_to(elsewhere)
+        self.assertEqual(self.run_script("cycle-config", str(link), env=dict(self.env, **CONFIG)).returncode, 1)
+        self.assertEqual(elsewhere.read_text(), "keep")
+
+    def test_a_remaining_identifier_shape_refuses_the_publication(self):
+        # The redaction rules do not mask an access key id, so only the final check stops it.
+        self.publish_refused("register", {"register.stderr.txt": b"key AKIAABCDEFGHIJKLMNOP seen\n"})
 
 
 if __name__ == "__main__":
