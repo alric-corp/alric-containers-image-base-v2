@@ -108,12 +108,18 @@ OUTPUT_LIMIT = 4096
 
 # The probes run inside the images, without network, read-only, as 10000:10000. A probe prints one line that starts
 # with PROBE; anything else in its output is ignored.
-NODE_TRUST_PROBE = """const https = require('https'), fs = require('fs');
-const srv = https.createServer({key: fs.readFileSync('/t/leaf.key'), cert: fs.readFileSync('/t/leaf.crt')}, (q, s) => s.end('ok'));
+# A verdict on the certificate is TRUSTED or REFUSED <code>; a probe that did not reach the verdict is ERROR <code>
+# (Codex B, #217/7452528021: a transport error is never read as a refusal). Node completes the handshake without
+# rejecting and reads authorizationError, which only the verification of the chain sets.
+NODE_TRUST_PROBE = """const tls = require('tls'), fs = require('fs');
+const srv = tls.createServer({key: fs.readFileSync('/t/leaf.key'), cert: fs.readFileSync('/t/leaf.crt')}, s => s.end());
 srv.listen(0, '127.0.0.1', () => {
-  https.get({host: '127.0.0.1', port: srv.address().port, servername: 'localhost', path: '/'},
-            r => { r.resume(); r.on('end', () => { console.log('PROBE TRUSTED'); srv.close(); }); })
-    .on('error', e => { console.log('PROBE REFUSED ' + (e.code || 'ERROR')); srv.close(); });
+  const c = tls.connect({host: '127.0.0.1', port: srv.address().port, servername: 'localhost', rejectUnauthorized: false}, () => {
+    // authorized and authorizationError (a string such as UNABLE_TO_VERIFY_LEAF_SIGNATURE) come from the verification only
+    console.log(c.authorized ? 'PROBE TRUSTED' : 'PROBE REFUSED ' + String(c.authorizationError || 'UNVERIFIED'));
+    c.end(); srv.close();
+  });
+  c.on('error', e => { console.log('PROBE ERROR ' + (e.code || 'UNKNOWN')); srv.close(); });
 });
 """
 PYTHON_TRUST_PROBE = """import socket, ssl, threading
@@ -136,6 +142,8 @@ try:
             print('PROBE TRUSTED')
 except ssl.SSLCertVerificationError as error:
     print('PROBE REFUSED', str(error.verify_code))
+except Exception as error:
+    print('PROBE ERROR', type(error).__name__)
 """
 PYTHON_API_PROBE = """import json, ssl, hashlib, socket
 found = {}
@@ -291,6 +299,11 @@ def api_differences(current, route):
     return differences, sorted(set(route) - set(current))
 
 
+def indeterminate(vector):
+    """The scenarios of a trust vector whose probe did not reach a verdict on the certificate."""
+    return {scenario: value for scenario, value in vector.items() if isinstance(value, str) and value.startswith('ERROR')}
+
+
 def probe_line(text, where):
     lines = [line[len('PROBE '):] for line in text.splitlines() if line.startswith('PROBE ')]
     if len(lines) != 1:
@@ -412,7 +425,9 @@ class Leg:
         self.env = os.environ if env is None else env
         self.logs = report / 'logs'
         self.melange = root / 'pipeline/melange'
-        self.facts = {'schema': SCHEMA, 'unit': unit, 'arch': arch, 'platform': ARCHES[arch]['platform'],
+        family = next((name for name in FAMILIES if re.fullmatch(name + r'[0-9]+(?:-[0-9]+)*', unit)), None)
+        # the family is known before the route stage, so a leg that fails there still names it (the summary binds it)
+        self.facts = {'schema': SCHEMA, 'unit': unit, 'arch': arch, 'platform': ARCHES[arch]['platform'], 'family': family,
                       'revision': self.env.get('GITHUB_SHA'), 'run_id': self.env.get('GITHUB_RUN_ID'),
                       'run_attempt': self.env.get('GITHUB_RUN_ATTEMPT'),
                       'tools': {'melange_image': melange_image, 'apko_image': apko_image},
@@ -868,8 +883,17 @@ class Leg:
         tls = self.material() if self.route['family'] != 'java' else None
         found, problems = {}, []
         for member in self.swapped():
-            current, route = self.trust_vector(member, 'current', tls), self.trust_vector(member, 'route', tls)
-            found[member] = {'current': current, 'route': route}
+            current = self.trust_vector(member, 'current', tls)
+            found[member] = {'current': current}
+            self.facts['trust'] = {'applicable': True, 'members': found}
+            if indeterminate(current):
+                raise Failure(INFRA, f'{member}: the control probe on the current image did not reach a verdict: '
+                                     f'{indeterminate(current)}')
+            route = self.trust_vector(member, 'route', tls)
+            found[member]['route'] = route
+            if indeterminate(route):
+                raise Failure(CONTRACT, f'{member}: the probe on the route image did not reach a verdict where the '
+                                        f'current image did, so the route is not certified: {indeterminate(route)}')
             if current != route:
                 problems.append(f'{member}: TLS trust differs: {current} / {route}')
         self.facts['trust'] = {'applicable': True, 'members': found}
@@ -911,21 +935,28 @@ class Leg:
         return found
 
     def stage_api(self):
-        observed, members = {}, {}
+        """Each member's differences are checked against API_DIFF on their own, before anything is aggregated (Codex B,
+        #217/7452528021): a difference of the runtime image is never covered by another one of the dev image."""
+        members, unexpected, observed, known = {}, [], set(), {}
         for member in self.swapped():
             differences, added = api_differences(self.api_map(member, 'current'), self.api_map(member, 'route'))
-            observed.update(differences)
             members[member] = {'differences': {key: list(value) for key, value in sorted(differences.items())},
                                'added': len(added), 'added_sample': added[:SAMPLE]}
-        unexpected = sorted(key for key in observed if self.api_diff.get(key) != observed[key])
+            for key, value in sorted(differences.items()):
+                observed.add(key)
+                if self.api_diff.get(key) != value:
+                    unexpected.append((member, key, value))
+                else:
+                    known[key] = list(value)
         stale = sorted(key for key in self.api_diff if key not in observed)
-        self.known = {key: list(observed[key]) for key in sorted(observed) if key not in unexpected}
-        self.facts['api'] = {'members': members, 'unexpected': {key: list(observed[key]) for key in unexpected},
-                             'stale': stale, 'known': self.known}
+        self.known = {} if unexpected else dict(sorted(known.items()))
+        self.facts['api'] = {'members': members, 'stale': stale, 'known': self.known,
+                             'unexpected': [{'member': member, 'attribute': key, 'route': value[0], 'wolfi': value[1]}
+                                            for member, key, value in unexpected]}
         problems = []
         if unexpected:
             problems.append(f'differences not declared in {API_DIFF}: '
-                            + ', '.join(f'{key} {observed[key][0]} {observed[key][1]}' for key in unexpected[:SAMPLE]))
+                            + ', '.join(f'{member}: {key} {value[0]} {value[1]}' for member, key, value in unexpected[:SAMPLE]))
         if stale:
             problems.append(f'{API_DIFF} declares what is not observed: {stale[:SAMPLE]}')
         if problems:
@@ -1095,6 +1126,7 @@ def executable_dirs(config):
 
 # --- the summary --------------------------------------------------------------------------------------------
 
+LEG_ARTIFACT = 'factory-v2-route-ci-leg-'   # the prefix of the artifact of a leg in ci.yml (retention RD-09)
 READINESS_FILE = re.compile(r'route-ci-readiness-([a-z0-9][a-z0-9-]*)-(x86_64|aarch64)\.json')
 LEG_REPORT = re.compile(r'route-ci-([a-z0-9][a-z0-9-]*)-(x86_64|aarch64)\.json')
 VERDICT_ORDER = (FAILED, NOT_VALIDATED, VALIDATED)  # the worst first: a family or unit is as ready as its least ready leg
@@ -1148,22 +1180,30 @@ def summarize(legs, plan_error, needs, reports, env):
         # failure with passing reports is a contradiction (a step after the leg failed); cancelled or skipped is legs not run
         problems.append(f'the build job is {build_job.get("result")}, not success')
     found, ready_files = {}, {}
+
+    def artifact_of(key):
+        return f'{LEG_ARTIFACT}{key[0]}-{key[1]}-r{env.get("GITHUB_RUN_ID")}-a{env.get("GITHUB_RUN_ATTEMPT")}'
     for path in sorted(reports.rglob('route-ci-*.json')) if reports.is_dir() else []:
-        named = READINESS_FILE.fullmatch(path.name)
-        if named:  # the readiness file of a leg, never a report (#406, run 47566177794)
-            if named.groups() in ready_files:
-                problems.append(f'two readiness files for {named.groups()}')
-            ready_files[named.groups()] = path.read_bytes()
-            continue
-        if not LEG_REPORT.fullmatch(path.name):
+        named = READINESS_FILE.fullmatch(path.name) or LEG_REPORT.fullmatch(path.name)
+        if not named:
             problems.append(f'{path.name} is not the report of a leg')
+            continue
+        key = named.groups()
+        # Each file is bound to the artifact of its own leg (Codex B, #217/7452528021): the folder that download-artifact
+        # makes for it is named after the unit, the architecture, the run and the attempt.
+        if path.parent.name != artifact_of(key) or path.parent.parent != reports:
+            problems.append(f'{path.name} is not in the artifact of its leg ({artifact_of(key)})')
+            continue
+        if READINESS_FILE.fullmatch(path.name):  # the readiness file of a leg, never a report (#406, run 47566177794)
+            if key in ready_files:
+                problems.append(f'two readiness files for {key}')
+            ready_files[key] = path.read_bytes()
             continue
         try:
             data = strict_json(path.read_text(encoding='utf-8'), path.name)
         except ValueError:
             problems.append(f'{path.name} is not readable JSON')
             continue
-        key = (data.get('unit'), data.get('arch'))
         if key in found:
             problems.append(f'two reports for {key}')
         found[key] = data
@@ -1178,6 +1218,10 @@ def summarize(legs, plan_error, needs, reports, env):
                 env.get('GITHUB_SHA'), env.get('GITHUB_RUN_ID'), env.get('GITHUB_RUN_ATTEMPT')):
             row.update(result='FAIL', **{'class': INFRA, 'stage': None,
                                          'detail': 'the report is not of this commit, run and attempt'})
+        elif (data.get('unit'), data.get('arch'), data.get('family'), data.get('platform')) != (
+                leg['unit'], leg['arch'], leg['family'], ARCHES.get(leg['arch'], {}).get('platform')):
+            row.update(result='FAIL', **{'class': INFRA, 'stage': None,
+                                         'detail': 'the report names another unit, architecture, family or platform than its leg'})
         elif [stage.get('name') for stage in stages_of(data)] != list(STAGES):
             row.update(result='FAIL', **{'class': INFRA, 'stage': None,
                                          'detail': f'the report does not list the stages {list(STAGES)} by name, in order'})

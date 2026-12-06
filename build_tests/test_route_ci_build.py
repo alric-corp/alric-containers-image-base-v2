@@ -730,14 +730,60 @@ class CutTwoStageTests(TreeCase):
 
     def test_an_undeclared_a_stale_or_a_wrongly_valued_difference_is_contract(self):
         cases = {
-            'differences not declared in API_DIFF: a.x absent present': ({'a.x': 'present'}, {}, {}),
+            'differences not declared in API_DIFF: java21: a.x absent present': ({'a.x': 'present'}, {}, {}),
             "API_DIFF declares what is not observed: ['a.z']": ({'a.x': 'present'}, {'a.x': 'present'}, {'a.z': ('absent', 'present')}),
-            'not declared in API_DIFF: a.flag False True': ({'a.flag': 'True'}, {'a.flag': 'False'}, {'a.flag': ('absent', 'present')}),
+            'not declared in API_DIFF: java21: a.flag False True': ({'a.flag': 'True'}, {'a.flag': 'False'}, {'a.flag': ('absent', 'present')}),
         }
         for fragment, (current, route, declared) in cases.items():
             leg, patch = self.api_leg(current, route, declared)
             with self.subTest(fragment), patch:
                 self.assertFailure(rcb.CONTRACT, fragment, leg.stage_api)
+
+    def test_a_difference_of_one_member_is_never_covered_by_another_member(self):
+        # Codex B, #217/7452528021: the runtime lacks the name, the dev image changes its value; only the dev one is declared.
+        leg = self.leg()
+        leg.api_diff = {'ssl.HAS_TLSv1_2': ('False', 'True')}
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}, 'java21-dev': {'replaced': ['openjdk-21']}}
+        maps = {('java21', 'current'): {'ssl.HAS_TLSv1_2': 'True'}, ('java21', 'route'): {},
+                ('java21-dev', 'current'): {'ssl.HAS_TLSv1_2': 'True'}, ('java21-dev', 'route'): {'ssl.HAS_TLSv1_2': 'False'}}
+        with mock.patch.object(rcb.Leg, 'api_map', side_effect=lambda member, variant: maps[(member, variant)]):
+            self.assertFailure(rcb.CONTRACT, 'java21: ssl.HAS_TLSv1_2 absent present', leg.stage_api)
+        self.assertEqual(leg.facts['api']['unexpected'],
+                         [{'member': 'java21', 'attribute': 'ssl.HAS_TLSv1_2', 'route': 'absent', 'wolfi': 'present'}])
+        self.assertEqual(leg.known, {})
+        # The same difference in both members, declared once, is known.
+        maps[('java21', 'route')] = {'ssl.HAS_TLSv1_2': 'False'}
+        with mock.patch.object(rcb.Leg, 'api_map', side_effect=lambda member, variant: maps[(member, variant)]):
+            leg.stage_api()
+        self.assertEqual(leg.known, {'ssl.HAS_TLSv1_2': ['False', 'True']})
+
+    def test_a_probe_without_a_verdict_is_infra_on_the_control_and_never_certifies_the_route(self):
+        # Codex B, #217/7452528021: ECONNRESET on both sides was read as trust kept.
+        leg = self.leg('python3-13') if False else self.leg()
+        leg.route = dict(leg.route, family='nodejs')
+        leg.images = {'java21': {'replaced': ['openjdk-21-jre']}}
+        same = {'openssl-store': 'ERROR ECONNRESET'}
+        with mock.patch.object(rcb.Leg, 'material', return_value=None), \
+                mock.patch.object(rcb.Leg, 'trust_vector', return_value=same):
+            self.assertFailure(rcb.INFRA, 'the control probe on the current image did not reach a verdict', leg.stage_trust)
+        vectors = {'current': {'openssl-store': 'TRUSTED'}, 'route': {'openssl-store': 'ERROR ECONNRESET'}}
+        with mock.patch.object(rcb.Leg, 'material', return_value=None), \
+                mock.patch.object(rcb.Leg, 'trust_vector', side_effect=lambda member, variant, tls: vectors[variant]):
+            self.assertFailure(rcb.CONTRACT, 'did not reach a verdict where the current image did', leg.stage_trust)
+        self.assertEqual(rcb.indeterminate({'a': 'TRUSTED', 'b': 'REFUSED 20', 'c': 'ERROR EPIPE'}), {'c': 'ERROR EPIPE'})
+        # The probes separate the verdict on the certificate from a probe that did not reach it.
+        self.assertIn('rejectUnauthorized: false', rcb.NODE_TRUST_PROBE)
+        self.assertIn('c.authorized ? ', rcb.NODE_TRUST_PROBE)
+        self.assertIn('String(c.authorizationError', rcb.NODE_TRUST_PROBE)
+        self.assertIn("'PROBE ERROR '", rcb.NODE_TRUST_PROBE)
+        self.assertNotIn('https.get', rcb.NODE_TRUST_PROBE)
+        self.assertIn("print('PROBE ERROR', type(error).__name__)", rcb.PYTHON_TRUST_PROBE)
+
+    def test_a_leg_that_fails_at_the_route_stage_still_names_its_family(self):
+        facts = rcb.Leg(self.root, 'nodejs26', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a', env={}).facts
+        self.assertEqual((facts['family'], facts['platform']), ('nodejs', 'linux/amd64'))
+        self.assertIsNone(rcb.Leg(self.root, 'ruby3-4', 'x86_64', Path('/bin/false'), self.root / 'w', self.root / 'r', 'm', 'a',
+                                  env={}).facts['family'])
 
     def test_trust_must_be_the_same_vector_and_go_has_none(self):
         leg = self.leg()
@@ -819,7 +865,8 @@ class SummaryTests(unittest.TestCase):
             stages[index].update(result='FAIL', **{'class': kind, 'detail': 'why'})
             for stage in stages[index + 1:]:
                 stage.update(result='SKIPPED', detail=None)
-        data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'revision': ENV['GITHUB_SHA'],
+        data = {'schema': rcb.SCHEMA, 'unit': 'go1-26', 'arch': arch, 'family': 'go', 'platform': rcb.ARCHES[arch]['platform'],
+                'revision': ENV['GITHUB_SHA'],
                 'run_id': ENV['GITHUB_RUN_ID'], 'run_attempt': ENV['GITHUB_RUN_ATTEMPT'], 'result': result,
                 'class': kind, 'failed_stage': failed, 'stages': stages,
                 'readiness': rcb.readiness({'stages': stages, 'result': result, 'class': kind}, {}, {})}
@@ -931,8 +978,8 @@ class SummaryTests(unittest.TestCase):
             for name in rcb.STAGES:
                 stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', return_value='ok'))
             for arch in ('x86_64', 'aarch64'):
-                rcb.Leg(root, 'go1-26', arch, Path('/bin/false'), Path(folder) / 'w', self.reports / f'leg-{arch}', 'm', 'a',
-                        env=dict(ENV)).execute()
+                rcb.Leg(root, 'go1-26', arch, Path('/bin/false'), Path(folder) / 'w',
+                        self.reports / f'factory-v2-route-ci-leg-go1-26-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
         summary = self.judge()[0]
         self.assertEqual((summary['result'], summary['problems']), ('PASS', []))
         self.assertEqual(summary['readiness']['units'], {'go1-26': 'VALIDATED'})
@@ -955,6 +1002,33 @@ class SummaryTests(unittest.TestCase):
         summary = self.judge()[0]
         self.assertEqual(summary['result'], 'FAIL')
         self.assertIn('route-ci-summary.json is not the report of a leg', summary['problems'])
+
+    def test_each_file_is_bound_to_the_artifact_and_the_leg_it_claims(self):
+        # Codex B, #217/7452528021: a report under another name, or with the platforms swapped, passed as VALIDATED.
+        cases = {
+            'the report names another unit, architecture, family or platform than its leg': [
+                dict(platform='linux/arm64'), dict(unit='go1-25'), dict(family='java')],
+        }
+        for detail, changes in cases.items():
+            for change in changes:
+                with self.subTest(change=change):
+                    self.report('x86_64', **change)
+                    self.report('aarch64')
+                    rows = {row['arch']: row for row in self.judge()[0]['legs']}
+                    self.assertEqual((rows['x86_64']['result'], rows['x86_64']['class'], rows['x86_64']['detail']),
+                                     ('FAIL', 'INFRA', detail))
+                    self.assertEqual(rows['aarch64']['result'], 'PASS')
+        self.report('x86_64')                                                            # the report says the other architecture
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), arch='aarch64')))
+        self.assertIn('names another unit', {row['arch']: row for row in self.judge()[0]['legs']}['x86_64']['detail'])
+        self.report('x86_64')
+        moved = self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2'
+        moved.rename(self.reports / 'factory-v2-route-ci-leg-go1-26-x86_64-r6-a2')       # the artifact of another run
+        summary = self.judge()[0]
+        self.assertIn('route-ci-go1-26-x86_64.json is not in the artifact of its leg (factory-v2-route-ci-leg-go1-26-x86_64-r7-a2)',
+                      summary['problems'])
+        self.assertEqual({row['arch']: row['result'] for row in summary['legs']}['x86_64'], 'FAIL')
 
     def test_the_command_recomputes_the_plan_and_writes_the_summary(self):
         with tempfile.TemporaryDirectory() as folder:
