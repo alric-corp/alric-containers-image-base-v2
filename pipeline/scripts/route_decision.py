@@ -21,12 +21,14 @@ The rules, in this order:
    - a CRITICAL or HIGH CVE, and a removed recipe, at once (``imediata``);
    - a MEDIUM or LOW CVE only after the window of 72 hours is over (``VENCIDO``) and only when the window is ``INICIADA`` (the start
      has a proven lower bound). A window with no proof of its start, with only an upper bound (``LIMITE_SUPERIOR``) or still
-     undetermined, keeps the unit: no start is invented.
+     undetermined, keeps the unit: no start is invented. Only when that upper bound alone already proves the 72 h past
+     (``VENCIDO``) is the answer ``AVISAR`` (never ``TROCAR``), so a proved deadline is not silent (#216/7460951538).
 6. A reason to move moves the unit only to a route that is **ready and validated**. No route, or a route that is not validated,
    never replaces anything: the answer is ``AVISAR``. "Validated" is not inferred from the contract tests: it needs the explicit
-   evidence of the CI job of D36 that the caller passes (``evidencia_validacao``), and no pending ``API_DIFF`` or ``IMAGE_ENV``
-   in the release folder of the route (``estado_da_rota`` reads them). Today no route has that evidence, so an existing route is
-   still ``AVISAR``, never ``TROCAR``.
+   evidence of the CI job of D36 that the caller passes (``evidencia_validacao``), and no pending ``API_DIFF`` in the release
+   folder of the route (``estado_da_rota`` reads it). An ``IMAGE_ENV`` declared there is a validated configuration when that
+   evidence is present (#216/7453397427) and is pending without it; ``API_DIFF`` always blocks. Today no route has that
+   evidence, so an existing route is still ``AVISAR``, never ``TROCAR``.
 
 Anything the function does not recognise is a ``ValueError`` (the caller fails closed, as ``route_select.py`` does): an unknown
 key, a severity that is not CRITICAL, HIGH, MEDIUM or LOW, a count of another trigger, an origin that is not ``wolfi`` or
@@ -149,7 +151,9 @@ def _trocar_ou_avisar(unidade, origem, regra, rota, motivo):
     if not rota['existe']:
         return _resposta(AVISAR, 'SEM_ROTA', unidade, origem, regra, True,
                          detalhe=f'a condição ({motivo}) pede a troca e a unidade não tem rota alternativa')
-    faltas = list(rota['pendencias']) + ([] if rota['evidencia_validacao'] else ['EVIDENCIA_DA_D36'])
+    # an IMAGE_ENV declared and proved by the D36 is a validated configuration (#216/7453397427); API_DIFF always blocks
+    faltas = [nome for nome in rota['pendencias'] if not (nome == 'IMAGE_ENV' and rota['evidencia_validacao'])] \
+        + ([] if rota['evidencia_validacao'] else ['EVIDENCIA_DA_D36'])
     if faltas:
         return _resposta(AVISAR, 'ROTA_NAO_VALIDADA', unidade, origem, regra, True,
                          detalhe=f'a condição ({motivo}) pede a troca; a rota não está validada: falta {", ".join(faltas)}')
@@ -191,6 +195,11 @@ def decide(unidade, origem, achado, rota):
     if contagem['janela'] == NAO_INICIADA:
         return _resposta(MANTER, 'JANELA_NAO_INICIADA', unidade, origem, JANELA, True,
                          detalhe='sem prova do instante em que a correção oficial ficou disponível')
+    if contagem['janela'] != 'INICIADA' and contagem['prazo_72h'] == VENCIDO:
+        # the latest possible start is 72 h or more in the past: the deadline is proved past, but the start is not proved, and
+        # the INICIO of #216 asks for INICIADA to switch: so a warning, never a switch (OP 3 P3 1, #216/7460951538)
+        return _resposta(AVISAR, 'PRAZO_VENCIDO_SEM_INICIO_COMPROVADO', unidade, origem, JANELA, True,
+                         detalhe='o limite superior do início está a 72 h ou mais: o prazo venceu, mas só troca com a janela INICIADA')
     if contagem['janela'] != 'INICIADA':
         # only an upper bound of the start (LIMITE_SUPERIOR) is not the proof of the start that the INICIO of #216 asks for
         return _resposta(MANTER, 'JANELA_SEM_INICIO_COMPROVADO', unidade, origem, JANELA, True,
