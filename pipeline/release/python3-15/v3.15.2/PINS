@@ -1,0 +1,15 @@
+# CPython 3.15.2: the official source release; the current image runs the 3.15 branch at a later commit
+# (README.md, "Diferenças").
+# Source: https://www.python.org/ftp/python/3.15.2/ ; read on 2026-12-05 (the SHA-256 of the tarball is the
+# digest the bundle signs: verify-release.sh checks it with cosign).
+#
+# "tarball" is the file the recipe fetches. "bundle" is the official Sigstore bundle next to it,
+# kept here byte for byte; its message digest is the tarball hash, and verify-release.sh checks
+# its signature with the identity and issuer pinned in ../SIGNER. No Wolfi patch is applied to this release,
+# so there are no "patches-commit" and "patch" lines: the one Wolfi patch left for the OpenSSL 4 support of this line (0007, from wolfi-dev/os
+# a96a2bce6b02939c15e79f1ed5487221cd60db60, python-3.15/) does not apply to this tarball (its hunk of Modules/_ssl.c fails: Wolfi builds the
+# 3.15 branch, which has commits after 3.15.2), and no patch is made by the Factory (README.md, "Diferenças").
+version 3.15.2
+tarball Python-3.15.2.tar.xz 8b5536d280142ecf6cdfe15d12a21ba1c65e300bbf7b28a8d0cdb849575797de
+bundle Python-3.15.2.tar.xz.sigstore d1bbd6bb4bd3865d18f5c2cc1ae0da08c2d9f09d6e82729b527ca06f572d62fa
+no-patches 0007-Always-provide-PROTOCOL_TLSv1-and-fix-HAS_TLSv1_2-wi.patch hunk-failed

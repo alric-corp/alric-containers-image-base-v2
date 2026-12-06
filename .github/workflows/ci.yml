@@ -345,3 +345,157 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python -I pipeline/scripts/ci_shard.py verify --needs-env NEEDS
+
+  route-plan:
+    # D36 (#217, #36/7441430824): the alternative routes are built and checked here even when no image uses
+    # them, so a route stays ready for a switch (D21-R1). Three jobs after the required aggregator, outside
+    # it: the plan, one leg per unit and architecture on a native runner, and the summary by family.
+    # pipeline/scripts/route_ci_build.py decides the legs, runs the stages and classifies the first failure
+    # as INFRA, RECIPE or CONTRACT. No AWS, no token, no secret; nothing is published, signed or promoted,
+    # and no framework of the repository changes. Contract: tests/contracts/test_route_ci_job.py.
+    name: Alternative routes, plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      any: ${{ steps.plan.outputs.any }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Plan the legs of the alternative routes
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # A pull request runs the routes its change touches (HEAD^1 is the base of the merge commit);
+          # a push to develop runs every route.
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/route-ci-changed"
+          else
+            : > "$RUNNER_TEMP/route-ci-changed"
+          fi
+          python -I pipeline/scripts/route_ci_build.py plan --root "$GITHUB_WORKSPACE" --event "$EVENT_NAME" \
+            --changed "$RUNNER_TEMP/route-ci-changed" --output "$GITHUB_OUTPUT"
+
+  route-build:
+    name: Alternative route ${{ matrix.unit }} on ${{ matrix.arch }}
+    needs: route-plan
+    if: needs.route-plan.outputs.any == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.route-plan.outputs.matrix) }}
+    env:
+      # The digests of build-scan-publish-dev.yml: the same melange and apko as the real builds.
+      APKO_IMAGE: cgr.dev/chainguard/apko@sha256:7fcdcd1ca1fb1e4601fac698458d1b0d6cde7d9e7f0e3cca733aee894889f2e6
+      MELANGE_IMAGE: cgr.dev/chainguard/melange@sha256:15dd85c0e35c099e4142c463d8479da769f319f01ab0f9e6ff427f79d63091f9
+      ROUTE_UNIT: ${{ matrix.unit }}
+      ROUTE_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Set up QEMU for arm64 (the pinned action of the build workflow)
+        # D36 names the pinned QEMU action. Each leg runs on a runner of its own architecture, so no stage
+        # depends on emulation; the action keeps the toolset of build-scan-publish-dev.yml.
+        uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4
+        with:
+          platforms: arm64
+
+      - name: Record the melange version
+        run: docker run --rm "$MELANGE_IMAGE" version
+
+      - name: Install the pinned apko
+        run: |
+          set -eu
+          docker create --name apko-extract "$APKO_IMAGE"
+          docker cp apko-extract:/usr/bin/apko "$RUNNER_TEMP/apko"
+          docker rm apko-extract
+          chmod +x "$RUNNER_TEMP/apko"
+          "$RUNNER_TEMP/apko" version
+
+      - name: Build and check the route (pins, sources, provenance, packages, images, parity, smoke)
+        run: |
+          set -euo pipefail
+          python -I pipeline/scripts/route_ci_build.py leg --root "$GITHUB_WORKSPACE" --unit "$ROUTE_UNIT" \
+            --arch "$ROUTE_ARCH" --apko "$RUNNER_TEMP/apko" --work "$RUNNER_TEMP/route-ci-work" \
+            --report "$RUNNER_TEMP/route-ci-report"
+
+      - name: Upload the report and the logs of the leg (retention RD-09)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-route-ci-leg-${{ matrix.unit }}-${{ matrix.arch }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/route-ci-report
+          retention-days: 90
+          if-no-files-found: error
+
+  route-summary:
+    # It needs only route-build (a scalar: the jobs that upload are read by the YAML subset of the retention lint), so
+    # it recomputes the plan from the same commit and event rather than trusting an output: a failed plan fails here
+    # again, and a plan with legs fails unless every leg left a passing report of this run.
+    name: Alternative routes, summary by family
+    needs: route-build
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Set up Python 3.15
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Download the reports of the legs of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: factory-v2-route-ci-leg-*-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/route-ci-reports
+
+      - name: Judge every planned leg and summarize by family
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/route-ci-changed"
+          else
+            : > "$RUNNER_TEMP/route-ci-changed"
+          fi
+          python -I pipeline/scripts/route_ci_build.py summary --root "$GITHUB_WORKSPACE" --event "$EVENT_NAME" \
+            --changed "$RUNNER_TEMP/route-ci-changed" --needs-env NEEDS --reports "$RUNNER_TEMP/route-ci-reports" \
+            --out "$RUNNER_TEMP/route-ci-summary/summary.json" --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the summary (retention RD-09)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-v2-route-ci-summary-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/route-ci-summary
+          retention-days: 90
+          if-no-files-found: error

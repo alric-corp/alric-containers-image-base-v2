@@ -70,6 +70,10 @@ WRITE_WORKFLOW = '.github/workflows/promote-dev.yml'
 REPORT_ARTIFACT = 'operation-report'
 PROMOTE_ARTIFACT = 'factory-v2-dev-promote-reports-r{run}-a{attempt}'
 LOOKBACK = timedelta(hours=24)
+# The job of ``health-collect-dev.yml`` cannot run longer than its ``timeout-minutes``: the readings it wrote began
+# at most this long before the report step (a test pins it to the workflow).
+JOB_TIMEOUT = timedelta(minutes=225)
+_INSTANT = '%Y-%m-%dT%H:%M:%S.%fZ'
 BUDGET = 60
 REQUEST_TIMEOUT = 30
 # The wall-clock deadline of the Actions readings, in seconds, below the 5 minutes of the step: a slow API ends in
@@ -290,9 +294,48 @@ def _catalog(reports):
     return _unread_catalog() if catalog is None else catalog
 
 
+def _readings_began(reports, now):
+    """When the first of the plan and the inspect of this job began, from the ``started_at`` they carry; None when
+    either does not give one, or one is older than the job can be (``JOB_TIMEOUT``). A later one is no start: ``_opening`` keeps the earlier of it and ``now``.
+
+    The observation of the classifier is the interval the readings ran in (KI-33 §6: a report whose own interval is
+    not inside it is INDETERMINATE). The hosted job reads the plan and the inspect in earlier steps and runs this
+    report after them, so an interval that opens when this step starts leaves both outside it, and a complete DEV
+    never reaches HEALTHY (#49, run 47542849490/a1). The interval opens at the first reading instead.
+    shortcut: the bound is the report's own ``started_at``, limited to the job timeout. The report is tied to this
+    operation by ``op_id``, ``config_sha256`` and the ``collection.json`` of this operation and window, which the
+    classifier checks; a start from outside the job is refused here. Upgrade when the workflow passes the start of
+    the job to the step."""
+    starts = []
+    for name in ('plan.json', 'inspect.json'):
+        try:
+            started = datetime.strptime(_json(_file(reports, name))['provenance']['started_at'],
+                                        _INSTANT).replace(tzinfo=timezone.utc)
+        except (TypeError, KeyError, ValueError):
+            return None
+        starts.append(started)
+    began = min(starts)
+    return began if now - JOB_TIMEOUT <= began else None
+
+
+def _opening(moment, reports):
+    """``moment`` whose first answer (the start of the observation) is the start of the readings of ``reports``
+    when that is earlier; the later answers are untouched."""
+    calls = []
+
+    def opening():
+        now = moment()
+        calls.append(now)
+        began = _readings_began(reports, now) if len(calls) == 1 else None
+        return began if began is not None and began < now else now
+    return opening
+
+
 def observe(reports, contract_body, *, op_id, window, config_sha256, actions, moment):
     """The ``HealthReport`` of the files in ``reports`` and the Actions given. Raises ``Refused``."""
     complete = _complete(reports, op_id, window)
+    if complete:
+        moment = _opening(moment, reports)
     plan = _plan(reports, op_id)
     inspect = _report_read(_file(reports, 'inspect.json')) if complete else Read.indeterminate()
     catalog = _catalog(reports) if complete else _unread_catalog()

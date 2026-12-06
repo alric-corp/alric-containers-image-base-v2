@@ -1,0 +1,16 @@
+# Components CPython embeds with the options of Wolfi (D41 (1)), per architecture. Derived from assessment.json.
+architecture	component	version	state	scanner	where	identifier
+aarch64	cpython	3.15.2	ROUTE_PACKAGE	ENUMERATED_WITHOUT_ADVISORIES	usr/bin/python3.15 usr/lib/libpython3.15.so.1.0 usr/lib/python3.15/	cpe:2.3:a:python:python:3.15.2:*:*:*:*:*:*:*
+aarch64	expat	2.9.0	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:libexpat_project:libexpat:2.9.0:*:*:*:*:*:*:*
+aarch64	hacl-star	8ba599b2f6c9701b3dc961db895b0856a2210f76	EMBEDDED	NOT_ENUMERATED	usr/lib/python3.15/lib-dynload/_blake2.cpython-315-aarch64-linux-gnu.so usr/lib/python3.15/lib-dynload/_hmac.cpython-315-aarch64-linux-gnu.so	cpe:2.3:a:hacl-star:hacl-star:8ba599b2f6c9701b3dc961db895b0856a2210f76:*:*:*:*:*:*:*
+aarch64	macholib	1.0	EMBEDDED	NOT_ENUMERATED	usr/lib/python3.15/ctypes/macholib/	pkg:pypi/macholib@1.0
+aarch64	mimalloc	2.5.2	EMBEDDED	NOT_ENUMERATED	usr/lib/libpython3.15.so.1.0	-
+aarch64	mpdecimal	2.5.1	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:bytereef:mpdecimal:2.5.1:*:*:*:*:*:*:*
+aarch64	pip	26.2.2	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:pypa:pip:26.2.2:*:*:*:*:*:*:* pkg:pypi/pip@26.2.2
+x86_64	cpython	3.15.2	ROUTE_PACKAGE	ENUMERATED_WITHOUT_ADVISORIES	usr/bin/python3.15 usr/lib/libpython3.15.so.1.0 usr/lib/python3.15/	cpe:2.3:a:python:python:3.15.2:*:*:*:*:*:*:*
+x86_64	expat	2.9.0	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:libexpat_project:libexpat:2.9.0:*:*:*:*:*:*:*
+x86_64	hacl-star	8ba599b2f6c9701b3dc961db895b0856a2210f76	EMBEDDED	NOT_ENUMERATED	usr/lib/python3.15/lib-dynload/_blake2.cpython-315-x86_64-linux-gnu.so usr/lib/python3.15/lib-dynload/_hmac.cpython-315-x86_64-linux-gnu.so	cpe:2.3:a:hacl-star:hacl-star:8ba599b2f6c9701b3dc961db895b0856a2210f76:*:*:*:*:*:*:*
+x86_64	macholib	1.0	EMBEDDED	NOT_ENUMERATED	usr/lib/python3.15/ctypes/macholib/	pkg:pypi/macholib@1.0
+x86_64	mimalloc	2.5.2	EMBEDDED	NOT_ENUMERATED	usr/lib/libpython3.15.so.1.0	-
+x86_64	mpdecimal	2.5.1	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:bytereef:mpdecimal:2.5.1:*:*:*:*:*:*:*
+x86_64	pip	26.2.2	REPLACED_BY_WOLFI	WOLFI_PACKAGE	-	cpe:2.3:a:pypa:pip:26.2.2:*:*:*:*:*:*:* pkg:pypi/pip@26.2.2
