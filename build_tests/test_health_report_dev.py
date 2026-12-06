@@ -51,6 +51,61 @@ REPOSITORY = 'example-org/example-repo'
 NOW = datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc)
 
 
+# The real files of the hosted proof of #49, run 47542849490/a1 (artifact 15942067107, sanitized by the job:
+# <ACCOUNT>, <ARN>, <BUCKET>, <ROLE-ID>): the plan and the inspect, byte for byte as keys and values, except that the
+# plan lists its first 2 of 26 decisions. Both ended 0 and concluded: NOTHING_TO_DO and 0 operations.
+ARTIFACT_PLAN = (
+    '{"command":"plan","configuration":{"account":"<ACCOUNT>","authorized_window":"dev-v2-health-report-20261205","'
+    'clock":"system","environment":"DEV","fixed_now":null,"policies_dir":"policies","profile":"factory-v2-dev-opera'
+    'tor","records":{"base_prefix":"","bucket":"<BUCKET>","policy_deny_sids":["DenyInsecureTransport","DenyUncondit'
+    'ionalRecordWrite","DenyRecordWriteWithOtherCondition","DenyRecordDeletion","DenyVersioningChange","DenyLifecyc'
+    'leConfiguration"]},"region":"us-east-1","registry":{"repository_prefix":"image-base-"},"role_arn":"<ARN>"},"en'
+    'vironment":"DEV","error":null,"execution":null,"exit_code":0,"gates":null,"op_id":"op-promote-r47542849490-a1"'
+    ',"outcome":"DONE","plan":{"decisions":[{"environment":"DEV","ready_at":null,"reasons":["WATERMARK_AHEAD"],"rel'
+    'ease":{"producer":{"owner_id":178685987,"repository":"alric-corp/alric-containers-image-base-v2","repository_i'
+    'd":1424800881},"release_id":"r42346308351-a1"},"status":"BLOCKED"},{"environment":"DEV","ready_at":null,"reaso'
+    'ns":["WATERMARK_AHEAD"],"release":{"producer":{"owner_id":178685987,"repository":"alric-corp/alric-containers-'
+    'image-base-v2","repository_id":1424800881},"release_id":"r42772419737-a1"},"status":"BLOCKED"}],"environment":'
+    '"DEV","history":[],"now":"2026-12-05T16:35:14.854416Z","observations":[],"op_id":"op-promote-r47542849490-a1",'
+    '"operation":null,"release":null,"requested":null,"resume":false,"status":"NOTHING_TO_DO","units":[]},"prefligh'
+    't":{"detail":"","expected":{"account":"<ACCOUNT>","role_arn":"<ARN>"},"observed":{"account":"<ACCOUNT>","arn":'
+    '"<ARN>","user_id":"<ROLE-ID>:github-r47542849490-a1-h1-plan"},"result":"MATCH"},"provenance":{"arguments":{"co'
+    'mmand":"plan","config":"/home/runner/work/_temp/factory-v2/config/dev.toml","environment":"DEV","mode":null,"o'
+    'p_id":"op-promote-r47542849490-a1","operation":null,"release":null,"resume":false,"window":"dev-v2-health-repo'
+    'rt-20261205"},"caller_arn":"<ARN>","config_sha256":"a46cafbd33a5663f319829094428159f5c7120ea651262d2bca23ade2b'
+    'dde443","executor":{"package":"distroless-factory","revision":"8a046af0ee5fe1e9bc720876619bc3e37290060b","vers'
+    'ion":"0.1.0.dev0+g8a046af0ee5fe1e9bc720876619bc3e37290060b"},"finished_at":"2026-12-05T16:35:25.206882Z","oper'
+    'ator":"github-r47542849490-a1-h1-plan","policies":[{"path":"producers.json","sha256":"b8c78a184efd990752d52279'
+    '9e2ae444efb85a8aede40936af351dc4ea92794d"},{"path":"promotion/DEV.json","sha256":"ba98bc00ee81ef7715df4bd3f063'
+    '210b3eeac324aabd99c0e57bbbfd9bb67eab"},{"path":"promotion/HOM.json","sha256":"7d7f61f3a8aa86d1a5b4590973bca604'
+    '73c2341aa8b9b9d15f80271f941914ae"},{"path":"quarantine.json","sha256":"00266fda6755350f4e0c3660478a16489fa9db2'
+    'f9af143c260aadf4319198506"}],"started_at":"2026-12-05T16:35:14.056594Z"},"reconciliation":null,"record":"opera'
+    'tion-report","schema_version":2,"verifier":null,"window":"dev-v2-health-report-20261205"}'
+)
+ARTIFACT_INSPECT = (
+    '{"command":"reconcile","configuration":{"account":"<ACCOUNT>","authorized_window":"dev-v2-health-report-202612'
+    '05","clock":"system","environment":"DEV","fixed_now":null,"policies_dir":"policies","profile":"factory-v2-dev-'
+    'operator","records":{"base_prefix":"","bucket":"<BUCKET>","policy_deny_sids":["DenyInsecureTransport","DenyUnc'
+    'onditionalRecordWrite","DenyRecordWriteWithOtherCondition","DenyRecordDeletion","DenyVersioningChange","DenyLi'
+    'fecycleConfiguration"]},"region":"us-east-1","registry":{"repository_prefix":"image-base-"},"role_arn":"<ARN>"'
+    '},"environment":"DEV","error":null,"execution":null,"exit_code":0,"gates":null,"op_id":"op-promote-r4754284949'
+    '0-a1","outcome":"DONE","plan":null,"preflight":{"detail":"","expected":{"account":"<ACCOUNT>","role_arn":"<ARN'
+    '>"},"observed":{"account":"<ACCOUNT>","arn":"<ARN>","user_id":"<ROLE-ID>:github-r47542849490-a1-h2-inspect"},"'
+    'result":"MATCH"},"provenance":{"arguments":{"command":"reconcile","config":"/home/runner/work/_temp/factory-v2'
+    '/config/dev.toml","environment":"DEV","mode":"inspect","op_id":"op-promote-r47542849490-a1","operation":null,"'
+    'release":null,"resume":false,"window":"dev-v2-health-report-20261205"},"caller_arn":"<ARN>","config_sha256":"a'
+    '46cafbd33a5663f319829094428159f5c7120ea651262d2bca23ade2bdde443","executor":{"package":"distroless-factory","r'
+    'evision":"8a046af0ee5fe1e9bc720876619bc3e37290060b","version":"0.1.0.dev0+g8a046af0ee5fe1e9bc720876619bc3e3729'
+    '0060b"},"finished_at":"2026-12-05T16:35:29.112239Z","operator":"github-r47542849490-a1-h2-inspect","policies":'
+    '[{"path":"producers.json","sha256":"b8c78a184efd990752d522799e2ae444efb85a8aede40936af351dc4ea92794d"},{"path"'
+    ':"promotion/DEV.json","sha256":"ba98bc00ee81ef7715df4bd3f063210b3eeac324aabd99c0e57bbbfd9bb67eab"},{"path":"pr'
+    'omotion/HOM.json","sha256":"7d7f61f3a8aa86d1a5b4590973bca60473c2341aa8b9b9d15f80271f941914ae"},{"path":"quaran'
+    'tine.json","sha256":"00266fda6755350f4e0c3660478a16489fa9db2f9af143c260aadf4319198506"}],"started_at":"2026-12'
+    '-05T16:35:25.904442Z"},"reconciliation":{"mode":"inspect","operation":null,"operations":[]},"record":"operatio'
+    'n-report","schema_version":2,"verifier":null,"window":"dev-v2-health-report-20261205"}'
+)
+
+
 def actions_of(obs):
     """The Actions of a scenario, as the readers would have answered."""
     a = obs.actions
@@ -210,6 +265,100 @@ class NeverHealthyByLackOfDataTests(unittest.TestCase):
                 report.produce(Path(directory), b'{}', op_id=op_id, window=WINDOW, config_sha256=obs.config_sha256,
                                actions=actions_of(obs), moment=moments(obs), contract_source='reference')
             self.assertFalse((Path(directory) / 'health-report.json').exists())
+
+
+class HostedRunTimeTests(unittest.TestCase):
+    """The observation opens at the first reading of the job, not at the report step (#49, run 47542849490/a1).
+
+    The job reads the plan and the inspect in earlier steps and runs the report after them. The classifier takes a
+    report whose interval is not inside the observation as INDETERMINATE (KI-33 §6), so with an observation that
+    opened at the report step a complete DEV with nothing to do ended INCONCLUSIVE with SH-04 on the plan and on
+    the inspect, whatever the catalog said."""
+    OP = 'op-promote-r47542849490-a1'
+    ARTIFACT_WINDOW = 'dev-v2-health-report-20261205'
+    CONFIG = 'a46cafbd33a5663f319829094428159f5c7120ea651262d2bca23ade2bdde443'
+    # The report step of the run: after the plan (16:35:14 to 16:35:25) and the inspect (16:35:25 to 16:35:29).
+    STEP_START = datetime(2026, 12, 5, 16, 35, 43, tzinfo=timezone.utc)
+    STEP_END = datetime(2026, 12, 5, 16, 35, 47, tzinfo=timezone.utc)
+
+    def run_step(self, damage=lambda d: None, step=None):
+        obs = observation('H-2')
+        step = step or (self.STEP_START, self.STEP_END)
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            write_reports(d, obs, window=self.ARTIFACT_WINDOW)
+            (d / 'plan.json').write_text(ARTIFACT_PLAN, encoding='ascii')
+            (d / 'inspect.json').write_text(ARTIFACT_INSPECT, encoding='ascii')
+            (d / 'plan.exit').write_text('0\n', encoding='ascii')
+            document = json.loads((d / 'collection.json').read_text())
+            document['op_id'] = self.OP
+            (d / 'collection.json').write_text(json.dumps(document))
+            damage(d)
+            times = iter(step)
+            code, summary = report.produce(d, CONTRACT, op_id=report.OperationId.parse(self.OP),
+                                           window=self.ARTIFACT_WINDOW, config_sha256=self.CONFIG,
+                                           actions=actions_of(obs), moment=lambda: next(times),
+                                           contract_source='reference')
+            findings = json.loads((d / 'health-report.json').read_text())['findings']
+        return code, summary, [(f['signal'], f['subject']) for f in findings if f['signal'] == 'SH-04']
+
+    def test_a_complete_collection_whose_plan_and_inspect_concluded_is_healthy(self):
+        code, summary, sh04 = self.run_step()
+        self.assertEqual((code, summary['state'], sh04), (0, 'HEALTHY', []))
+
+    def test_a_report_of_another_operation_is_still_not_healthy(self):
+        def other_operation(d):
+            plan = json.loads((d / 'plan.json').read_text())
+            plan['op_id'] = 'op-promote-r1-a1'
+            plan['provenance']['arguments']['op_id'] = 'op-promote-r1-a1'
+            (d / 'plan.json').write_text(json.dumps(plan))
+        code, summary, sh04 = self.run_step(other_operation)
+        self.assertEqual((code, summary['state'], sh04), (2, 'INCONCLUSIVE', [('SH-04', 'plan')]))
+
+    def test_a_start_older_than_the_job_can_be_is_not_taken(self):
+        def old(d):
+            plan = json.loads((d / 'plan.json').read_text())
+            plan['provenance']['started_at'] = '2026-12-05T10:00:00.000000Z'
+            (d / 'plan.json').write_text(json.dumps(plan))
+        code, summary, sh04 = self.run_step(old)   # no start is taken, so the observation opens at the step
+        self.assertEqual((code, summary['state'], sh04), (2, 'INCONCLUSIVE', [('SH-04', 'plan'), ('SH-04', 'inspect')]))
+
+    def test_a_report_that_ended_after_the_observation_is_still_not_healthy(self):
+        early = (self.STEP_START.replace(second=20), self.STEP_START.replace(second=21))
+        code, summary, sh04 = self.run_step(step=early)
+        self.assertEqual((code, summary['state']), (2, 'INCONCLUSIVE'))
+        self.assertTrue(sh04)
+
+    def test_an_unreadable_start_is_not_taken(self):
+        def unreadable(d):
+            inspect = json.loads((d / 'inspect.json').read_text())
+            inspect['provenance']['started_at'] = 'yesterday'
+            (d / 'inspect.json').write_text(json.dumps(inspect))
+        code, summary, sh04 = self.run_step(unreadable)
+        self.assertEqual((code, summary['state']), (2, 'INCONCLUSIVE'))
+        self.assertTrue(sh04)
+
+    def test_an_incomplete_collection_does_not_open_the_observation_early(self):
+        def incomplete(d):
+            document = json.loads((d / 'collection.json').read_text())
+            document.update(complete=False, problems=['inspect: the reading did not complete'])
+            (d / 'collection.json').write_text(json.dumps(document))
+        code, summary, sh04 = self.run_step(incomplete)
+        self.assertEqual((code, summary['state'], summary['collection_complete']), (2, 'INCONCLUSIVE', False))
+        self.assertIn(('SH-04', 'plan'), sh04)   # the plan stays outside an observation that opened at the step
+
+    def test_the_observation_opens_at_the_earliest_of_the_plan_and_the_inspect(self):
+        def inspect_first(d):
+            inspect = json.loads((d / 'inspect.json').read_text())
+            inspect['provenance']['started_at'] = '2026-12-05T16:35:10.000000Z'
+            (d / 'inspect.json').write_text(json.dumps(inspect))
+        code, summary, sh04 = self.run_step(inspect_first)
+        self.assertEqual((code, summary['state'], sh04), (0, 'HEALTHY', []))
+
+    def test_the_job_timeout_is_the_one_of_the_workflow(self):
+        text = (ROOT / '.github' / 'workflows' / 'health-collect-dev.yml').read_text()
+        job = re.search(r'^    timeout-minutes: (\d+)$', text, re.MULTILINE)
+        self.assertEqual(report.JOB_TIMEOUT.total_seconds(), int(job.group(1)) * 60)
 
 
 class CaptureInputsTests(unittest.TestCase):
