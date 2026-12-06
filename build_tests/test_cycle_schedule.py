@@ -5452,6 +5452,117 @@ class ConsumedCycleAllocationTests(unittest.TestCase):
         self.assertIn('the cycle key was already consumed today: dotnet10', output)
         self.assertNotIn('a run is in flight', output)
 
+    REAL_UNAUTHORIZED = Path(__file__).parent / 'fixtures' / 'cycle_record_not_authorized_dotnet10_47595426890.json'
+
+    def unauthorized(self, sim, key, *, change=None, child=None):
+        """The terminal of the child 47595426890 of 06/12 01:54Z (#179), as the real record was read (``fixtures/``), moved to the run, the
+        commit and the key of this scenario: the destination was not free right before the dispatch of the build, nothing was sent."""
+        child = self.child if child is None else child
+        token = f'r47467519754-a1.15909458076.{"a" * 64}.{key}'
+        document = json.loads(self.REAL_UNAUTHORIZED.read_text())
+        document['cycle'].update(run_id=str(child), op_id=f'op-cycle-r{child}-a1', source_sha=NEW,
+                                 window=runner.cycle_window(str(child)))
+        document['continuity']['initial_sha'] = NEW
+        document['schedule_decision'].update(decision=token, key=key, sha=NEW)
+        for entry in document['stages']:
+            entry['sha'] = NEW
+        self.intent = copy.deepcopy(document['schedule_decision'])          # what the parent's receipt authenticates
+        if change is not None:
+            change(document)
+        row = sim.add_run(child, 'dotnet10', NEW, document, created=NOW - 30)
+        row['display_title'] += ' decision ' + token
+        return token
+
+    def test_the_real_terminal_that_was_not_authorized_before_the_dispatch_is_a_refusal_and_the_evaluation_goes_on(self):
+        """#179, the evaluation of 06/12 03:13Z: the child of the slot read the destination again right before the dispatch and stopped with
+        ``NOT_AUTHORIZED`` and nothing sent; as an open hold it stopped every evaluation after it (``UNIT_OPEN_HOLD``)."""
+        real = json.loads(self.REAL_UNAUTHORIZED.read_text())
+        self.assertEqual((real['hold']['code'], real['hold']['stage'], real['hold']['cause']),
+                         ('NOT_AUTHORIZED', 'build', 'SCHEDULE_DESTINATION_NOT_FREE'))
+        self.assertEqual([(e['run_id'], e['dispatch_outcome']) for e in real['stages']], [(None, 'NOT_AUTHORIZED')])
+        sim = self.scenario()
+        key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+        token = self.unauthorized(sim, key)
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent', return_value=(None, self.intent)) as proof:
+            record = self.decide_all(sim)
+        proof.assert_called()
+        self.assertEqual(proof.call_args.args[2:], (token, NEW, ['dotnet10'], self.child, 1))
+        self.assertEqual(proof.call_args.kwargs, {'conclusion': 'failure'})
+        deferred = unit_of(record, 'dotnet10')
+        self.assertEqual((deferred['decision'], deferred['code']), ('DEFERRED', 'KEY_CONSUMED_TODAY'))
+        self.assertEqual((record['verdict']['eligible'], record['verdict']['holds'], record['verdict']['indeterminate']),
+                         (['python3-13'], [], []))
+        self.assertEqual(record['writes'], {'performed': False, 'dispatches': 0})
+
+    def test_a_terminal_with_a_run_an_outcome_that_may_have_been_sent_or_no_receipt_stays_an_open_hold(self):
+        sent = {'attempt': 1, 'conclusion': 'success', 'run_id': 45299999001, 'dispatch_outcome': 'DISPATCHED',
+                'url': runner.run_url(runner.REPOSITORY, 45299999001)}
+        cases = (('a stage with a run', lambda d: d['stages'].insert(0, dict(d['stages'][0], **sent, stage='build'))),
+                 ('the outcome may have reached the service', lambda d: d['stages'][0].update(dispatch_outcome='UNKNOWN')),
+                 ('rejected', lambda d: d['stages'][0].update(dispatch_outcome='REJECTED')),
+                 ('a conclusion without a run', lambda d: d['stages'][0].update(conclusion='failure')),
+                 ('a run with no conclusion', lambda d: d['stages'][0].update(run_id=45299999001, attempt=1,
+                                                                             url=runner.run_url(runner.REPOSITORY, 45299999001))),
+                 ('a build sha', lambda d: d['continuity'].update(build_sha=NEW)),
+                 ('another code', lambda d: d['hold'].update(code='AMBIGUOUS')),
+                 ('the hold is at another stage', lambda d: d['hold'].update(stage='sign')),
+                 ('no stage entry', lambda d: d.update(stages=[])),
+                 ('the title token is not the decision', lambda d: d['schedule_decision'].update(decision='x' * 40)),
+                 ('a resume', lambda d: d.update(resumed_from={'input': '45299999001', 'run_id': None, 'attempt': None,
+                                                              'chain': [], 'summary': None})),
+                 ('earlier attempts of the stage that ran', lambda d: d['stages'][0].update(
+                     retried_runs=[{'run_id': 45299999002, 'attempt': 1, 'conclusion': 'failure'}])),
+                 ('an inherited stage', lambda d: d['stages'][0].update(origin='INHERITED')),
+                 ('a decision without its key, commit, unit, window and workflow',
+                  lambda d: d.update(schedule_decision={'decision': d['schedule_decision']['decision']})),
+                 ('a decision of another unit', lambda d: d['schedule_decision'].update(unit='python3-13')),
+                 ('a decision of another commit', lambda d: d['schedule_decision'].update(sha=HEAD)),
+                 ('a decision of another window', lambda d: d['schedule_decision'].update(window='2026-12-05T00:00:00Z')),
+                 ('a decision of another key', lambda d: d['schedule_decision'].update(key='e' * 64)),
+                 ('no continuity', lambda d: d.pop('continuity')),
+                 ('a continuity of another start', lambda d: d['continuity'].update(initial_sha=HEAD)),
+                 ('only a later stage', lambda d: d['stages'][0].update(stage='register', workflow='release-register-dev.yml')
+                  or d['hold'].update(stage='register')),
+                 ('the build entry twice', lambda d: d['stages'].append(dict(d['stages'][0]))),
+                 ('a stage of another commit', lambda d: d['stages'][0].update(sha=HEAD)),
+                 ('a stage of another unit', lambda d: d['stages'][0].update(units=['python3-13'])),
+                 ('a stage with no commit', lambda d: d['stages'][0].pop('sha')),
+                 ('the hold names other units', lambda d: d['hold'].update(units=['python3-13'])),
+                 ('a DEV result', lambda d: d.update(dev_result={'units': ['dotnet10']})),
+                 ('an advance of the head', lambda d: d['continuity'].update(advances=[{'sha': NEW}])),
+                 ('the commit of the record is another', lambda d: d['cycle'].update(source_sha=HEAD)))
+        for name, change in cases:
+            with self.subTest(name):
+                sim = self.scenario()
+                key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+                self.unauthorized(sim, key, change=change)
+                with unittest.mock.patch.object(runner, 'historical_schedule_intent', return_value=(None, self.intent)):
+                    record = self.decide_all(sim)
+                held = unit_of(record, 'dotnet10')
+                self.assertEqual(held['decision'], 'HOLD')
+                self.assertIn(held['code'], ('UNIT_OPEN_HOLD', 'CYCLE_RECORD_INVALID'))
+                self.assertNotEqual(unit_of(record, 'dotnet10')['code'], 'KEY_CONSUMED_TODAY')
+                self.assertTrue(record['verdict']['holds'] or record['verdict']['indeterminate'] or
+                                unit_of(record, 'dotnet10')['decision'] != 'DEFERRED')
+        sim = self.scenario()                                                        # the parent receipt does not confirm the child
+        self.unauthorized(sim, unit_of(self.decide_all(sim), 'dotnet10')['dedup_key'])
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent', side_effect=runner.Hold('SCHEDULE_ARTIFACT_ABSENT', 'none')):
+            record = self.decide_all(sim)
+        self.assertNotEqual(unit_of(record, 'dotnet10')['code'], 'KEY_CONSUMED_TODAY')
+
+    def test_the_key_history_accepts_only_the_two_codes_of_a_refusal_before_the_dispatch(self):
+        """A refused resume is a REFUSAL of its own code; the child that consumed the key of the day is one of the two admitted codes."""
+        sim = self.scenario()
+        key = unit_of(self.decide_all(sim), 'dotnet10')['dedup_key']
+        self.refusal(sim, key)
+        sim.records[self.child]['hold'] = {'stage': 'resume', 'code': 'RESUME_EXISTS', 'units': None, 'expected_title': None,
+                                           'observed_title': None, 'detail': 'x', 'evidence': None}
+        sim.records[self.child]['stages'] = []
+        with unittest.mock.patch.object(runner, 'historical_schedule_intent'):
+            record = self.decide_all(sim)
+        self.assertEqual(record['verdict']['decision'], 'HOLD')
+        self.assertEqual(record['gates']['stop']['code'], 'CYCLE_KEY_HISTORY_NOT_READ')
+
     def test_a_refusal_for_a_different_key_leaves_the_slot_free_for_dotnet(self):
         sim = self.scenario()
         self.refusal(sim, 'f' * 64)

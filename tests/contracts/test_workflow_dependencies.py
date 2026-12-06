@@ -532,12 +532,15 @@ class PythonVersionTests(unittest.TestCase):
         text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
         # No matrix over Python: the version is the literal of each setup-python, one per job.
         self.assertNotIn('python-version: [', text)
-        self.assertEqual(re.findall(r'^\s+python-version: (.+?)\s*$', text, re.M), [f"'{self.VERSION}'"] * 4)
+        # Four jobs of the required check and, since D36 (#217), the three jobs of the alternative routes.
+        self.assertEqual(re.findall(r'^\s+python-version: (.+?)\s*$', text, re.M), [f"'{self.VERSION}'"] * (4 + 3))
         self.assertEqual(re.findall(r'^  ([A-Za-z0-9_-]+):$', text.split('\njobs:\n', 1)[1], re.M),
-                         ['light', 'unit', 'build', 'tests'])
+                         ['light', 'unit', 'build', 'tests', 'route-plan', 'route-build', 'route-summary'])
         self.assertEqual(re.findall(r'^    name: (.+)$', text, re.M),
                          ['Shard plan, architecture and hosted suites', 'Tests, shard ${{ matrix.shard }} of 3',
-                          'build_tests, shard ${{ matrix.shard }} of 3', 'Suite and architecture tests (Python 3.15)'])
+                          'build_tests, shard ${{ matrix.shard }} of 3', 'Suite and architecture tests (Python 3.15)',
+                          'Alternative routes, plan', 'Alternative route ${{ matrix.unit }} on ${{ matrix.arch }}',
+                          'Alternative routes, summary by family'])
 
 
 class ActionPinTests(unittest.TestCase):
@@ -593,7 +596,9 @@ class CiHostedStepsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8')
+        # The jobs of the required check: the route jobs of D36 (#217) after them have their own actions and
+        # conditions, in their own contract (tests/contracts/test_route_ci_job.py).
+        cls.text = (WORKFLOWS / 'ci.yml').read_text(encoding='utf-8').split('\n  route-plan:\n', 1)[0]
         light = cls.text.split('\njobs:\n', 1)[1].split('\n  unit:\n', 1)[0]
         chunks = re.split(r'\n      - name: ', '\n' + light.split('\n    steps:\n', 1)[1])
         cls.steps = [(chunk.split('\n', 1)[0], chunk.rstrip('\n')) for chunk in chunks[1:]]
