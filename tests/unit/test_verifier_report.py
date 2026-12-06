@@ -787,7 +787,8 @@ class SectionTests(unittest.TestCase):
         for call in verifier['calls']:
             self.assertEqual(set(call), CALL_KEYS)
             self.assertEqual(set(call['image']), {'artifact', 'build_tag', 'digest'})
-            self.assertEqual(set(call['evidence']), {'cause', 'cosign', 'trivy', 'vulnerability_db'})
+            self.assertEqual(set(call['evidence']), {'cause', 'cosign', 'scan', 'trivy', 'vulnerability_db'})
+            self.assertIsNone(call['evidence']['scan'])      # this stand-in gives no counts (X-16)
             self.assertEqual(set(call['evidence']['cosign']), {'executed', 'pinned', 'source'})
             self.assertEqual(set(call['evidence']['vulnerability_db']),
                              {'digest', 'downloaded_at', 'source', 'updated_at', 'version'})

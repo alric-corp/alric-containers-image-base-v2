@@ -724,6 +724,40 @@ class SchemaTwoTests(unittest.TestCase):
         call(two, 3).update(evidence=evidence(cosign=not_read('2.4.1')))
         self.assert_read('H-1', self.promote('H-1'), two)
 
+    def test_x16_the_scan_counts_of_the_evidence_are_optional_and_closed(self):
+        # CL-14 §9.5: reports written before the counts (no key) and after (null or the counts) read the same;
+        # a malformed section is refused, never read as absent.
+        severities = dict.fromkeys(('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN', 'OTHER'), 0)
+        classes = dict.fromkeys(('ANUNCIADA_INSTALAVEL', 'ANUNCIADA_NAO_INSTALAVEL', 'ANUNCIADA_SEM_PROVA',
+                                 'SEM_CORRECAO', 'EXCECAO_VIGENTE'), 0)
+        good = {'classes': dict(classes, SEM_CORRECAO=2), 'secrets': 0, 'severities': dict(severities, LOW=2)}
+        for name, scan in (('absent', None), ('null', 'null'), ('counts', good)):
+            with self.subTest(accepted=name):
+                two = verified(self.promote('H-1'))
+                if scan == 'null':
+                    call(two)['evidence']['scan'] = None
+                elif scan is not None:
+                    call(two)['evidence']['scan'] = scan
+                self.assert_read('H-1', self.promote('H-1'), two)
+        bad = {
+            'a count as a text': dict(good, secrets='0'),
+            'a count as a boolean': dict(good, secrets=True),
+            'a negative count': dict(good, classes=dict(classes, SEM_CORRECAO=-1)),
+            'a boolean count in a class': dict(good, classes=dict(classes, SEM_CORRECAO=True)),
+            'a text count in a severity': dict(good, severities=dict(severities, LOW='2')),
+            'a class missing': dict(good, classes={k: v for k, v in classes.items() if k != 'SEM_CORRECAO'}),
+            'a class of another name': dict(good, classes=dict(classes, NOVA=0)),
+            'a severity missing': dict(good, severities={k: v for k, v in severities.items() if k != 'LOW'}),
+            'a key more': dict(good, findings=[]),
+            'a key less': {key: value for key, value in good.items() if key != 'secrets'},
+            'a list': [],
+        }
+        for name, scan in bad.items():
+            with self.subTest(refused=name):
+                two = verified(self.promote('H-1'))
+                call(two)['evidence']['scan'] = scan
+                self.assert_refused('H-1', two)
+
     def test_malformed_verifier_sections(self):
         def gates(document, *items):
             call(document)['gates'] = [dict(item) for item in items]
