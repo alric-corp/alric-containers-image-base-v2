@@ -1,12 +1,28 @@
 # Contrato: RETRY, REMEDIATE e lease durável com fencing (autonomia, #235)
 
-Estado: **proposta de autoria da Kiro Worker W1, não aceita** (as seções 10 e 11 foram acrescentadas em 2026-11-24 pelo Worker D, Claude Code, com a ligação ao runner do ciclo e a avaliação do lease; o contrato continua sem aceite do Owner; a D60 §7, #36 7151423243, aceitou temporariamente a opção A do lease: seção 11). Este documento não edita nenhum contrato existente: a emenda da CL-09 §10.4 e §10.6 está descrita na seção 8 como proposta. O código está em `pipeline/scripts/cycle_retry_policy.py` e `pipeline/scripts/cycle_destination_lease.py`, com testes em `build_tests/`. Tudo é offline: nenhum módulo chama AWS, GitHub, workflow ou orquestrador.
+Estado: **implementado e integrado no `develop`; aceite do Owner pendente.** O texto nasceu como proposta da Kiro Worker W1 (as seções 10 e 11 vieram em 2026-11-24 do Worker D, Claude Code). A política de decisão e a porta de lease entraram pelo commit `a017603c` (#243); os limites, pelo merge `362ff428` (PR #247); a evidência de causa (`cycle_failure_evidence.py`), a ligação ao runner do ciclo e a emenda da CL-09 §10.4, pelo merge `205d1e27` (PR #282); e o predicado de encerramento do ciclo no runner, pelo merge `188b02c9` (PR #366). Cada atribuição foi conferida por `git merge-base --is-ancestor` e pelo diff do `205d1e27` contra o primeiro pai; a D60 §7 (#36 7151423243) aceitou **temporariamente** a opção A do lease (seção 11), e a CL-09 §10.4 foi emendada nesse sentido (`contrato-composicao-cli-cl-09.md` L1016). Este documento não edita contrato existente. O código está em `pipeline/scripts/cycle_retry_policy.py`, `cycle_destination_lease.py`, `cycle_limits_contract.py` e `cycle_failure_evidence.py`, com testes em `build_tests/`. Os módulos de política e de lease são offline (nenhum chama AWS, GitHub ou workflow); quem fala com o GitHub é o runner (`cycle_runner.py`), na retomada (seção 10).
+
+Âncoras de arquivo e linha desta revisão: leitura do `develop` `11b603ab`; os números de linha valem para esse SHA e mudam com edição posterior dos arquivos citados.
+
+## 0. Situação por camada (separação obrigatória)
+
+Cada linha diz uma coisa só. "Integrado" não é "ativado", e "ativado" não é "comprovado".
+
+| Camada | Situação | Âncora lida |
+|---|---|---|
+| **Contrato implementado** | Política de decisão `PASS`/`RETRY`/`REMEDIATE`/`HOLD`, tabelas de causa, backoff, `decide_write`, `reconcile`, `plan_units`, limites com tetos e porta de lease com fencing existem como código e teste | `cycle_retry_policy.py` L67 (`RetryLimits`), L90 (`DEFAULT_LIMITS`), L125 (`classify_failure`), L151 (`decide`), L218 (`decide_write`), L244 (`reconcile`), L275 (`plan_units`); `cycle_destination_lease.py` L126 (`LeaseStore`), L145 (`FencedDestination`), L153 (`LeaseManager`); `cycle_limits_contract.py` L31 (teto de 3000 s) |
+| **Capacidade integrada** | Só a decisão `decide` e a evidência de causa estão ligadas ao runner, e só na **retomada** (`--from-run`). `plan_units`, `decide_write`, `reconcile` e a lease **não** são chamados por nenhum módulo de produção: não há chamador fora do módulo que os define e dos testes: a busca por `cycle_destination_lease` em `pipeline/`, `src/`, `.github/` e `build_tests/` só acha o próprio módulo, `cycle_retry_policy.py` e o teste dele; `decide_write` é chamado por `reconcile` dentro de `cycle_retry_policy.py` (L252); `plan_units` é usado só em testes (`build_tests/test_cycle_retry_policy.py` L252, `test_cycle_limits_contract.py` L170) e citado num comentário de `cycle_limits_contract.py` L7. Fora do runner, `cycle_schedule.py` só lê `DEFAULT_LIMITS.max_active_units` e `max_attempts` como valor (L867, L1221, L1566, L2360 e L2830), sem decidir nada | `cycle_runner.py` L221-222 (importa a política e `cycle_failure_evidence`), L1569 (`failure_code`), L1766 (`retry.decide`), L1807 (`may_redispatch`), L383-384 (`NEVER_REDISPATCHED`, `RECONCILE_BY_RERUN`) |
+| **Capacidade ativada** | **Não ativada como capacidade autônoma.** A retomada com RETRY ou REMEDIATE só roda quando uma pessoa despacha `cycle-dev.yml` com o input `resume_run`. O avaliador do agendamento nunca re-executa um ciclo parado (`UNIT_OPEN_HOLD`). O workflow **não tem parâmetro de execução** para os limites: o runner chama o `run` sem nenhum argumento de limite, e usa `DEFAULT_LIMITS` (3 tentativas, 1800 s, backoff 30 a 300 s, 1 unidade) enquanto `pipeline/cycle-finops.json` não existe; o arquivo não existe no `develop` lido. Sem esse arquivo, o envio do `--finops-params` não acontece | `cycle-dev.yml` L34-35 (input `resume_run`), L160-163 (`--finops-params` só se o arquivo existir), L167-168 (`--from-run`), L172-177 (chamada sem limites); `cycle_runner.py` L1085 (`DEFAULT_LIMITS` quando `limits` é `None`), L4211-4218 (limites só vêm do arquivo de FinOps); `cycle_schedule.py` L63 (`UNIT_OPEN_HOLD`); `cycle-schedule.yml` e `cycle_schedule.py` (nenhum dos dois contém `resume_run` nem `--from-run`, conferido por busca: o dispatch agendado não retoma) |
+| **Capacidade operacionalmente comprovada** | **Não verificado nesta revisão.** Nenhuma execução real de RETRY ou REMEDIATE foi lida aqui; a prova existente é de testes offline com respostas construídas (`build_tests/test_cycle_runner.py`, `test_cycle_retry_policy.py`, `test_cycle_failure_evidence.py`, `test_cycle_destination_lease.py`). O texto não afirma prova operacional | seção 10.1, último parágrafo (nenhum run do repositório terminou como `timed_out`) |
+| **Aceite pendente** | (a) o aceite do contrato pelo Owner; (b) os padrões e tetos da seção 3, que o Owner fixa; (c) a lease durável com fencing, mantida aberta pela D60 §7 (seção 11.4); (d) a decisão do 3c-3 sobre retomada automática e cancelamento deliberado (seção 10.2); (e) a ativação dos limites como parâmetro de execução. Nada disso é declarado aceito aqui | D60 §7 (#36 7151423243); seção 11.4 |
+
+RETRY e REMEDIATE, portanto, **existem e estão integrados na retomada manual**, mas **não estão ativos** como comportamento do ciclo: faltam os parâmetros de execução nos workflows (limites) e a retomada automática.
 
 Decisões de origem: D51 §3 e §7, D52 §4 (#36). A decisão do Owner de 2026-11-20 fixa **uma única IAM Role OIDC existente**, e toda operação AWS real roda por GitHub Actions com ela. Este item não cria role, permissão nem prefixo, e não faz chamada AWS.
 
 ## 1. Escopo, e o que fica para depois
 
-Entrega: funções puras de decisão e a porta de lease com duplas em memória. **Não entrega:** o adaptador real da porta de lease, a ligação nos workflows, a ligação no orquestrador (#179) e a ligação no CLI. Essas ligações são o item posterior da seção 7, que precisa de reserva própria porque edita `.github/workflows/**`, `cycle_orchestrator.py` e `src/distroless_factory/cli.py`.
+Entrega: funções puras de decisão e a porta de lease com duplas em memória, mais (seção 10) a ligação de `decide` ao runner do ciclo na retomada. **Não entrega:** o adaptador real da porta de lease; a ligação de `plan_units`, `decide_write` e `reconcile` a qualquer chamador; parâmetros de execução dos limites nos workflows; a retomada automática; a ligação no orquestrador (`cycle_orchestrator.py` não importa a política, lido) e no CLI (`src/distroless_factory/cli.py`). Cada ligação que falta é o item posterior da seção 7, que precisa de reserva própria porque edita `.github/workflows/**` ou `src/distroless_factory/cli.py`.
 
 ## 2. Decisões
 
@@ -34,7 +50,7 @@ Quem chama traduz o que viu (código de saída do CLI, resposta do serviço, est
 
 Nomes e tipos, fixos. A #238 só os consome.
 
-| Nome | Tipo | Padrão proposto | Teto (validado) | Observação |
+| Nome | Tipo | Padrão no código (`cycle_retry_policy.py` L67-75) | Teto (validado, L57-59) | Observação |
 |---|---|---|---|---|
 | `max_attempts` | int ≥ 1 | 3 | 10 | Conta a tentativa que falhou. Vale para RETRY e REMEDIATE juntos |
 | `max_duration_seconds` | int ≥ 1 | 1800 | 3000 | A sessão da role dura 3600 s e a execução precisa acabar antes dos últimos 10 minutos (CL-09 §10.4) |
@@ -42,7 +58,7 @@ Nomes e tipos, fixos. A #238 só os consome.
 | `backoff_max_seconds` | int ≥ `backoff_base_seconds` | 300 | | Teto do atraso |
 | `max_active_units` | int ≥ 1 | 1 | 8 | Unidades em processamento ao mesmo tempo. O padrão 1 acompanha a D-G1 (escritor único por destino) |
 
-Valores padrão e tetos são **proposta da W1**; o Owner os fixa. Booleano, float e texto são recusados. Os tetos são do código; subir um teto é mudança de código revisada.
+Os valores padrão e os tetos estão implementados como acima, mas foram escolhidos pela W1 e **seguem sem aceite do Owner**, que os fixa. No ciclo, só `max_attempts` e `max_duration_seconds` chegam ao runner, e só pelo arquivo de parâmetros de FinOps (`cycle_runner.py` L4217-4218); `backoff_*` e `max_active_units` usam o padrão do código, sem parâmetro de execução. Booleano, float e texto são recusados. Os tetos são do código; subir um teto é mudança de código revisada.
 
 **Nomes canônicos (D54 §7), definidos em `pipeline/scripts/cycle_limits_contract.py`.** `max_duration_seconds` é sempre em segundos. `max_active_units` conta unidades em processamento (esta seção). `max_concurrent_jobs` conta jobs simultâneos e é o limite que a #238 consome (`finops-autonomia.md`). O nome `max_concurrency` não existe mais: tinha dois sentidos (unidades aqui, jobs na #238) e é recusado, não aceito como alias. `max_job_duration_minutes` (minutos, antigo nome da #238) só entra por `from_finops_minutes`, o adaptador de entrada declarado, que converte com `minutes_to_seconds`. A conversão inversa, `seconds_to_minutes`, recusa segundos que não sejam minutos inteiros em vez de arredondar. Valor ausente, zero, negativo, não inteiro, booleano ou texto levanta `LimitsError`, e quem chama decide HOLD. O teto de 3000 s vale também para o limite que a #238 recebe. Não coberto: a ligação ao orquestrador (#179) e um teto para `max_concurrent_jobs` e `max_attempts` na #238 (nenhum foi decidido).
 
@@ -84,13 +100,14 @@ Opção do Owner, **não escrita aqui**: onde a lease mora. A única role existe
 
 `plan_units(decisions, limits, now)` separa as unidades em `done`, `held`, `runnable`, `waiting` (RETRY cujo `not_before` não chegou) e `deferred` (excedem `max_active_units`, ordem por id). Um HOLD não bloqueia as outras unidades. O que ele **não** faz: isolar efeito em recurso compartilhado entre unidades; se duas unidades compartilham um destino, a lease do destino é que as serializa.
 
-## 7. Pontos existentes que vão consumir estes módulos (item posterior, com reserva própria)
+## 7. Pontos existentes e o que já consome estes módulos
 
-Nada abaixo é editado por este item. Cada linha diz onde a ligação entra e o que entra.
+A tabela é o plano original de ligação, lido de novo contra o `develop` `11b603ab`. **Já feito:** a linha do ciclo (`cycle_runner.py`) consome `decide` na retomada, como mostra a seção 10 (o runner substituiu o `cycle_orchestrator.py` como ponto de ligação; o orquestrador não importa a política). **Ainda não feito:** todas as outras linhas, e o uso de `plan_units`, `decide_write` e `reconcile` por qualquer chamador. Cada linha diz onde a ligação entraria e o que entraria; o que falta segue sendo item posterior com reserva própria.
 
 | Ponto existente | Uso futuro |
 |---|---|
-| `pipeline/scripts/cycle_orchestrator.py` (#179) | Chama `decide` e `plan_units` por unidade e etapa; guarda `AttemptState`; aplica `RetryLimits` (os mesmos valores que a #238 lê) |
+| `pipeline/scripts/cycle_runner.py` (#179, #239) | **Feito para `decide`** (seção 10): decide por estágio na retomada, guarda as tentativas em `retried_runs` e aplica `RetryLimits`. **Não feito:** `plan_units` por unidade (o runner é um ciclo, uma release) |
+| `pipeline/scripts/cycle_orchestrator.py` (#179) | Não importa a política (lido). Continua sendo o ponto onde `plan_units` por unidade entraria, no 3c-3 |
 | `.github/workflows/release-register-dev.yml` e o comando `register-release` do CLI | Escrita create-once: o `op_id` é do registro; `decide_write` antes de repetir; resposta perdida vira `REMEDIATE`/`RECONCILE` (o `register-release` já relê, CL-09 §7) |
 | `.github/workflows/promote-dev.yml` e o comando `promote` do CLI | Traduz o código de saída (3, `NOT_CONCLUDED`; 1, `DECLINED`; 70, `DEFECT`, CL-09 §8) e a causa do relatório em `Failure`. `NOT_CONCLUDED` sem causa conhecida é efeito `UNKNOWN`: nunca `RETRY` direto, antes `RECONCILE` |
 | `.github/workflows/inspect-dev.yml` e `reconcile --mode inspect` do CLI | É a leitura do `RECONCILE`: fornece a `Observed` que `reconcile` e `decide_write` consomem. Leitura que não conclui vira `INDETERMINATE` |
@@ -100,7 +117,11 @@ Nada abaixo é editado por este item. Cada linha diz onde a ligação entra e o 
 
 Toda chamada AWS real dessas ligações roda por GitHub Actions com a role única existente. Nenhuma nova identidade é necessária por este desenho.
 
-## 8. Proposta de emenda da CL-09 §10.4 e §10.6 (não aplicada aqui)
+## 8. Emenda da CL-09 §10.4 e §10.6: proposta original e o que foi aplicado
+
+**Aplicado, em outra forma.** A CL-09 recebeu a emenda de 2026-11-25 (`contrato-composicao-cli-cl-09.md` L1016, e a repetição de L1108), que formaliza a opção A da D60 §7 (seção 11 deste documento) e mantém o limite "sem trava, lease nem fencing" como limite declarado. **Não** foi aplicado o texto abaixo, que afirmava a existência de uma lease por destino como módulo: ele fica como registro da proposta original e **não vale** onde diverge da emenda. A emenda aplicada é o que vigora; este documento não a altera.
+
+Proposta original (histórica):
 
 - §10.4, primeiro item: trocar "Sem trava, lease nem fencing (ADR-0011 A.4, OPEN)" por: a lease por destino com token de fencing existe como porta e módulo (`cycle_destination_lease.py`), **sem adaptador real**; o fencing só protege destino que recuse token menor; o ECR não tem essa checagem e o limite continua aberto.
 - §10.4, quarto item: "os checks do destino não se repetem durante a execução" passa a ser mitigado por `decide_write`, que revalida imediatamente antes de cada escrita, sem fechar a janela entre a releitura e a escrita.
