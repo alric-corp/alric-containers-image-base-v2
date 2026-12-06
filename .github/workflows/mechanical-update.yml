@@ -8,8 +8,9 @@
 #           and the pull request tree as DATA in another folder; nothing of that tree is imported or executed, and
 #           the generator runs from the trusted folder in a process without any token. It decides ELIGIBLE or HOLD,
 #           and the decision names this run, this attempt, this workflow and the trusted SHA.
-#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It uses no
-#           action and checks nothing out, and it runs no artifact: it takes the decision from the OUTPUT of the verify
+#   merge   the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), read from AWS Secrets Manager (AWSCURRENT) by OIDC into the
+#           environment of one child process (mechanical_update_pat.py, #218 A3). It uses one action (the pinned AWS credentials step) and
+#           checks nothing out, and it runs no artifact: it takes the decision from the OUTPUT of the verify
 #           job of the same run (a job output cannot come from another run) and gets the executor and the policy again
 #           from the protected SHA through the contents API, comparing each file with its git object id. It refuses a
 #           decision of another run, attempt or workflow, or whose trusted code is not the decided base, then re-reads
@@ -17,7 +18,7 @@
 # The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
 # `true`, and only from the develop. The comparison of the expression is case-insensitive, so the job guard is not
 # trusted alone: the first step compares the value and the ref byte by byte, and every later step needs its output.
-# The PAT lives only in the Environment `factory-mechanical-update`, restricted by the Owner to the branch develop. No credential other than the secret is ever tried; an absent secret is a HOLD.
+# The PAT lives only in AWS Secrets Manager. The job declares the Environment `factory-pat-read` (restricted by the Owner to the branch develop, no secret in it), whose subject the isolated role factory-distroless-v2-pat-reader trusts. The role ARN and the secret id come from the repository variables MECHANICAL_UPDATE_AWS_ROLE_ARN and MECHANICAL_UPDATE_PAT_SECRET_ID. An absent variable, secret or access is a refusal that fails the run.
 # The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
 # (docs/engineering/integracao-automatica-d19-r1.md, the configuration of the Owner).
 name: Factory - Atualização mecânica (manual)
@@ -209,9 +210,10 @@ jobs:
     if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.verify.outputs.result == 'ELIGIBLE' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: factory-mechanical-update
+    environment: factory-pat-read
     permissions:
       contents: read
+      id-token: write
     outputs:
       receipt: ${{ steps.receipt.outputs.receipt }}
     steps:
@@ -240,7 +242,7 @@ jobs:
           case "$TRUSTED_SHA" in *[!0123456789abcdef]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
           [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
           mkdir -p "$RUNNER_TEMP/exec" "$RUNNER_TEMP/fetched"
-          for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_merge_receipt.py pipeline/mechanical-update/D19.json; do
+          for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_merge_receipt.py pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
             want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
@@ -259,11 +261,28 @@ jobs:
           set -eu
           printf '%s' "$DECISION" > "$RUNNER_TEMP/exec/decision.json"
 
+      - name: Validate the PAT configuration (fail closed)
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
+          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
+        run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
+
+      - name: Assume the isolated PAT reader role by OIDC (no access key)
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+        with:
+          role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+
       - name: Merge the decided pull request
         id: merge
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
-          FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
+          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
           DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -273,9 +292,10 @@ jobs:
         run: |
           set -u
           rc=0
-          python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision "$RUNNER_TEMP/exec/decision.json" \
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout "$RUNNER_TEMP/exec/merge-result.json" -- \
+            python3 -B "$RUNNER_TEMP/exec/mechanical_update_merge.py" --decision "$RUNNER_TEMP/exec/decision.json" \
             --decision-sha256 "$DECISION_SHA256" --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" \
-            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" > "$RUNNER_TEMP/exec/merge-result.json" || rc=$?
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || rc=$?
           echo "exit=${rc}" >> "$GITHUB_OUTPUT"
           exit 0
 
