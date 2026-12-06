@@ -27,6 +27,7 @@ cycle_hom.py at develop f8659391; a code added there falls in OPERATIONAL_FAILUR
 Upgrade: derive the tables from those modules once a contract exports them.
 """
 import json
+import re
 import sys
 
 HEALTHY_DEV_HOM = 'HEALTHY_DEV_HOM'
@@ -57,6 +58,9 @@ CYCLE_CONCURRENCY = frozenset({
 FAILED_RUN = frozenset({'failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required', 'stale'})
 # HOM continuation (cycle_hom.py).
 HOM_LEGITIMATE = frozenset({'HOM_APPROVAL_PENDING', 'HOM_PROMOTION_PENDING', 'HOM_ORIGIN_REFUSED'})
+# cycle_hom.py saves outcome REFUSED (neutral, exit 0, before any effect) for these two codes.
+HOM_NEUTRAL_REFUSALS = frozenset({'HOM_NOT_SCHEDULE_ORIGIN', 'HOM_UNIT_OUTSIDE_POLICY'})
+SHA = re.compile(r'[0-9a-f]{40}')
 HOM_CONCURRENCY = frozenset({'HOM_DESTINATION_PENDING', 'HOM_DESTINATION_LOCK_ACTIVE', 'HOM_OPERATION_ALREADY_SUBMITTED',
                              'HOM_APPROVAL_ALREADY_EXISTS'})
 
@@ -182,9 +186,11 @@ def _hom(doc):
     child = _obj(doc.get('child'))
     notes = {'unit': doc.get('unit'), 'sha': doc.get('sha'), 'dev_run': child.get('id')}
     if outcome == 'PROMOTED':
-        if effect != 'CONFIRMED' or not isinstance(child.get('id'), int):
+        if effect != 'CONFIRMED' or code is not None or type(child.get('id')) is not int:
             return _verdict(OPERATIONAL_FAILURE, (None, 'PROMOTED_WITHOUT_CONFIRMED_EFFECT_OR_CHILD'), **notes)
         return _verdict(INCONCLUSIVE, (None, 'HOM_PROMOTED_DEV_RECORD_NOT_SUPPLIED'), hom_promoted=True, **notes)
+    if outcome == 'REFUSED' and code in HOM_NEUTRAL_REFUSALS and effect == 'NONE':
+        return _verdict(LEGITIMATE_HOLD, (None, code), effect=effect, neutral_refusal=True, **notes)
     if outcome == 'HOLD' and code in HOM_CONCURRENCY:
         return _verdict(MANUAL_CONCURRENCY, (None, code), basis='CODE', effect=effect, **notes)
     if outcome == 'HOLD' and code in HOM_LEGITIMATE and effect in ('NONE', 'APPROVAL_ONLY'):
@@ -215,7 +221,11 @@ def classify(*documents):
         by_kind = dict(results)
         cycle, hom = seen[CYCLE], seen[HOM]
         if by_kind[CYCLE].get('dev_complete') and by_kind[HOM].get('hom_promoted'):   # both shapes were checked
-            bound = (hom.get('sha') == cycle['cycle'].get('source_sha') and hom.get('unit') in cycle['cycle']['units']
+            sha, unit = hom.get('sha'), hom.get('unit')
+            # both sides must be real values before they are compared: None == None never binds
+            bound = (isinstance(sha, str) and SHA.fullmatch(sha) is not None
+                     and sha == cycle['cycle'].get('source_sha')
+                     and isinstance(unit, str) and unit != '' and unit in cycle['cycle']['units']
                      and _obj(hom.get('child')).get('id') == int(cycle['cycle']['run_id']))
             if bound:
                 healthy, overall, reasons = True, HEALTHY_DEV_HOM, ['DEV_COMPLETE_AND_HOM_PROMOTED']

@@ -105,6 +105,12 @@ class Evaluation(unittest.TestCase):
         document['verdict']['indeterminate'] = [{'unit': None, 'code': 'DEVELOP_MOVED'}]
         self.assertEqual(c.classify(document)['class'], c.LEGITIMATE_HOLD)
 
+    def test_gate_with_an_unknown_state_is_operational(self):
+        document = decision()
+        document['gates']['ci'] = {'state': 'MAYBE', 'code': None}
+        result = c.classify(document)
+        self.assertEqual((result['class'], result['reasons']), (c.OPERATIONAL_FAILURE, [[None, 'GATE_ci_STATE_UNKNOWN']]))
+
     def test_schedule_gate_not_ok_is_operational(self):
         document = decision(schedule={'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ'})
         self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
@@ -242,6 +248,64 @@ class Continuation(unittest.TestCase):
             with self.subTest(change):
                 result = c.classify(cycle(), hom(**change))
                 self.assertEqual((result['class'], result['healthy']), (c.OPERATIONAL_FAILURE, False))
+
+    def test_missing_sha_on_both_sides_does_not_bind(self):
+        document = cycle()
+        del document['cycle']['source_sha']
+        result = c.classify(document, hom(sha=None))
+        self.assertEqual((result['class'], result['healthy']), (c.OPERATIONAL_FAILURE, False))
+        self.assertEqual(result['reasons'], ['HOM_NOT_BOUND_TO_THE_DEV_CYCLE'])
+
+    def test_equal_sha_that_is_not_40_lowercase_hex_does_not_bind(self):
+        for bad in ('zz', 'A' * 40, 'a' * 39, 'a' * 41, '', 7):
+            with self.subTest(bad):
+                document = cycle()
+                document['cycle']['source_sha'] = bad
+                self.assertFalse(c.classify(document, hom(sha=bad))['healthy'])
+
+    def test_missing_or_empty_unit_does_not_bind(self):
+        for bad in (None, '', 5):
+            with self.subTest(bad):
+                document = cycle()
+                document['cycle']['units'] = [bad]
+                result = c.classify(document, hom(unit=bad))
+                self.assertFalse(result['healthy'])
+
+    def test_boolean_child_id_does_not_bind(self):
+        document = cycle(run_id='1')
+        self.assertFalse(c.classify(document, hom(child={'id': True}))['healthy'])
+        self.assertEqual(c.classify(hom(child={'id': True}))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_promoted_with_a_code_is_operational(self):
+        self.assertEqual(c.classify(cycle(), hom(code='HOM_APPROVAL_PENDING'))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_neutral_refusals_are_not_failures(self):
+        for code in ('HOM_NOT_SCHEDULE_ORIGIN', 'HOM_UNIT_OUTSIDE_POLICY'):
+            with self.subTest(code):
+                result = c.classify(cycle(), hom(outcome='REFUSED', code=code, effect='NONE'))
+                self.assertEqual((result['class'], result['healthy']), (c.LEGITIMATE_HOLD, False))
+                self.assertFalse(c.classify(cycle(), hom(outcome='REFUSED', code=code, effect='UNKNOWN'))['healthy'])
+                self.assertEqual(c.classify(hom(outcome='REFUSED', code=code, effect='UNKNOWN'))['class'],
+                                 c.OPERATIONAL_FAILURE)
+
+    def test_refused_with_another_code_is_operational(self):
+        self.assertEqual(c.classify(hom(outcome='REFUSED', code='HOM_SOMETHING', effect='NONE'))['class'],
+                         c.OPERATIONAL_FAILURE)
+
+    def test_timed_out_stage_run_is_operational(self):
+        stages = [stage('build'), stage('sign', 'timed_out')]
+        result = c.classify(cycle('HOLD', {'stage': 'sign', 'code': 'RETRY_NOT_AUTHORIZED'}, stages))
+        self.assertEqual(result['reasons'], [['sign', 'STAGE_RUN_timed_out']])
+
+    def test_healthy_pair_with_a_legitimate_hold_evaluation_is_a_legitimate_hold(self):
+        document = decision('HOLD')
+        document['verdict']['indeterminate'] = [{'unit': 'beta', 'code': 'UNIT_OPEN_HOLD'}]
+        result = c.classify(document, cycle(), hom())
+        self.assertEqual((result['class'], result['healthy']), (c.LEGITIMATE_HOLD, False))
+
+    def test_hom_approval_already_exists_is_concurrency(self):
+        result = c.classify(cycle(), hom(outcome='HOLD', code='HOM_APPROVAL_ALREADY_EXISTS', effect='NONE'))
+        self.assertEqual(result['class'], c.MANUAL_CONCURRENCY)
 
     def test_hom_alone_is_inconclusive(self):
         self.assertEqual(c.classify(hom())['class'], c.INCONCLUSIVE)
