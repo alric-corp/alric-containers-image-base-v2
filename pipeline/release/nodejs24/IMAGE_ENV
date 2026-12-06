@@ -1,0 +1,9 @@
+# The image variables a unit needs when it switches to this route (#217, #217/7442635758, reserved in #217/7443734811): what Wolfi's
+# nodejs-24 gets from its build (--openssl-use-def-ca-store) and the official binary does not. One "NAME value" per line; nothing
+# else is read. Declared here, not applied: no framework names the route, and the D36 job exercises these variables before any route
+# that has one is called validated.
+#
+# The official binary trusts the CA list built into Node unless it is told to use the OpenSSL store; with this option the image
+# keeps Wolfi's rule (trust the bundle of the image). Measured on 2026-11-19 (README.md, "O que muda na imagem, se a unidade trocar"):
+# the CA sets default, bundled, system and extra have the same 118 certificates with the option, on both assemblies.
+NODE_OPTIONS --use-openssl-ca
