@@ -1,0 +1,336 @@
+"""Offline tests of ``tools.cycle_classifier.classify`` (#52, #179, #240).
+
+Three fixtures are reduced copies of reports of hosted runs, read by GET on 2026-12-06 (the fields the classifier reads,
+nothing else; no account, role, bucket or registry identifier is in them):
+the evaluation of the schedule run 47602183878, the DEV cycle record of the run 47595426890 (the dotnet10 open HOLD) and
+the DEV cycle record of the run 47573910356 (java21, COMPLETE). Every other document is synthetic, built here.
+"""
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import unittest
+
+from tools.cycle_classifier import classify as c
+
+FIXTURES = os.path.join(os.path.dirname(__file__), 'fixtures')
+
+
+def load(name):
+    with open(os.path.join(FIXTURES, name), encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def decision(verdict='NO_CHANGE', units=None, **changes):
+    """A synthetic evaluation: every unit NO_CHANGE unless the test says otherwise."""
+    units = units if units is not None else [{'unit': 'alpha', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}}]
+    counts = {name: len([u for u in units if u['decision'] == name]) for name in ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')}
+    document = {'record': c.DECISION, 'schema_version': 1, 'mode': 'evaluate', 'admission': {'state': 'ADMITTED'},
+                'gates': {'develop': {'state': 'OK', 'code': None}, 'ci': {'state': 'OK', 'code': None},
+                          'active_runs': {'state': 'OK', 'code': None}},
+                'schedule': {'state': 'OK', 'code': None}, 'trigger': {'event': 'schedule', 'late_start': False},
+                'units': units, 'writes': {'performed': False, 'dispatches': 0},
+                'verdict': {'decision': verdict, 'counts': counts, 'eligible': [], 'structural': [], 'indeterminate': [],
+                            'eligible_not_actionable': []}}
+    document.update(changes)
+    return document
+
+
+def hom(**changes):
+    document = {'record': c.HOM, 'schema_version': 1, 'sha': 'a' * 40, 'unit': 'java21', 'cycle': 'r9-a1',
+                'outcome': 'PROMOTED', 'code': None, 'dispatches': [], 'effect': 'CONFIRMED', 'child': {'id': 47573910356}}
+    document.update(changes)
+    return document
+
+
+class Evaluation(unittest.TestCase):
+    def test_every_unit_unchanged_is_nothing_to_do(self):
+        result = c.classify(decision())
+        self.assertEqual((result['class'], result['healthy']), (c.NOTHING_TO_DO, False))
+
+    def test_no_change_with_another_unit_decision_is_not_nothing_to_do(self):
+        units = [{'unit': 'a', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}},
+                 {'unit': 'b', 'decision': 'DEFERRED', 'code': 'X', 'data': {}}]
+        self.assertEqual(c.classify(decision('NO_CHANGE', units))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_no_change_verdict_that_still_lists_an_eligible_unit_is_not_nothing_to_do(self):
+        document = decision()
+        document['verdict']['eligible'] = ['alpha']
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_no_units_at_all_is_not_nothing_to_do(self):
+        self.assertNotEqual(c.classify(decision('NO_CHANGE', []))['class'], c.NOTHING_TO_DO)
+
+    def test_eligible_deferred_and_structural_only_are_inconclusive(self):
+        for verdict in ('ELIGIBLE', 'DEFERRED', 'STRUCTURAL_ONLY'):
+            with self.subTest(verdict):
+                self.assertEqual(c.classify(decision(verdict))['class'], c.INCONCLUSIVE)
+
+    def test_known_structural_hold_is_legitimate(self):
+        document = decision('HOLD')
+        document['verdict']['indeterminate'] = [{'unit': 'beta', 'code': 'UNIT_OPEN_HOLD'}]
+        result = c.classify(document)
+        self.assertEqual(result['class'], c.LEGITIMATE_HOLD)
+        self.assertEqual(result['reasons'], [['beta', 'UNIT_OPEN_HOLD']])
+
+    def test_unknown_code_is_operational(self):
+        document = decision('HOLD')
+        document['verdict']['indeterminate'] = [{'unit': 'beta', 'code': 'A_CODE_NOBODY_KNOWS'}]
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_unread_gate_is_operational(self):
+        document = decision('HOLD')
+        document['gates']['ci'] = {'state': 'HOLD', 'code': 'DEVELOP_CI_NOT_READ'}
+        document['verdict']['indeterminate'] = [{'unit': None, 'code': 'DEVELOP_CI_NOT_READ'}]
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_gate_hold_alone_is_classified_even_if_the_verdict_lists_nothing(self):
+        document = decision('HOLD')
+        document['gates']['active_runs'] = {'state': 'HOLD', 'code': 'ACTIVE_RUN_STUCK'}
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_admission_hold_is_operational(self):
+        document = decision('HOLD', admission={'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ'})
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_admission_hold_is_operational_even_under_a_green_verdict(self):
+        document = decision('NO_CHANGE', admission={'state': 'HOLD', 'code': 'SCHEDULE_ADMISSION_NOT_READ'})
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_develop_moved_is_a_legitimate_stop(self):
+        document = decision('HOLD')
+        document['gates']['develop'] = {'state': 'HOLD', 'code': 'DEVELOP_MOVED'}
+        document['verdict']['indeterminate'] = [{'unit': None, 'code': 'DEVELOP_MOVED'}]
+        self.assertEqual(c.classify(document)['class'], c.LEGITIMATE_HOLD)
+
+    def test_schedule_gate_not_ok_is_operational(self):
+        document = decision(schedule={'state': 'HOLD', 'code': 'SCHEDULE_HISTORY_NOT_READ'})
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_hold_verdict_without_any_code_is_operational(self):
+        self.assertEqual(c.classify(decision('HOLD'))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_non_hold_verdict_with_indeterminate_holds_is_operational(self):
+        document = decision('ELIGIBLE')
+        document['verdict']['indeterminate'] = [{'unit': 'beta', 'code': 'UNIT_OPEN_HOLD'}]
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_a_write_in_an_evaluation_is_operational(self):
+        for writes in ({'performed': True, 'dispatches': 0}, {'performed': False, 'dispatches': 1}):
+            with self.subTest(writes):
+                self.assertEqual(c.classify(decision(writes=writes))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_run_in_flight_is_concurrency_with_origin_not_read(self):
+        document = decision('DEFERRED')
+        document['gates']['active_runs'] = {'state': 'DEFERRED', 'code': 'ACTIVE_RUN', 'runs': [7]}
+        result = c.classify(document)
+        self.assertEqual(result['class'], c.MANUAL_CONCURRENCY)
+        self.assertTrue(result['documents'][0]['origin_of_the_other_run_not_read'])
+
+    def test_operational_wins_over_concurrency_and_legitimate(self):
+        document = decision('HOLD')
+        document['gates']['active_runs'] = {'state': 'DEFERRED', 'code': 'ACTIVE_RUN'}
+        document['verdict']['indeterminate'] = [{'unit': 'a', 'code': 'UNIT_OPEN_HOLD'}, {'unit': None, 'code': 'UNEXPECTED_ERROR'}]
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_concurrency_wins_over_legitimate(self):
+        document = decision('HOLD')
+        document['gates']['active_runs'] = {'state': 'DEFERRED', 'code': 'ACTIVE_RUN'}
+        document['verdict']['indeterminate'] = [{'unit': 'a', 'code': 'UNIT_OPEN_HOLD'}]
+        self.assertEqual(c.classify(document)['class'], c.MANUAL_CONCURRENCY)
+
+    def test_malformed_evaluation_is_operational(self):
+        for broken in ({'record': c.DECISION}, decision(verdict='MAYBE'), dict(decision(), units='x')):
+            with self.subTest(str(broken)[:40]):
+                self.assertEqual(c.classify(broken)['class'], c.OPERATIONAL_FAILURE)
+
+
+def stage(name, conclusion='success', run=100):
+    return {'stage': name, 'conclusion': conclusion, 'run_id': run, 'units': ['java21'], 'dispatch_outcome': 'DISPATCHED'}
+
+
+def cycle(outcome='COMPLETE', hold=None, stages=None, run_id='47573910356', **changes):
+    document = {'record': c.CYCLE, 'schema_version': 1, 'outcome': outcome, 'hold': hold,
+                'cycle': {'run_id': run_id, 'units': ['java21'], 'source_sha': 'a' * 40},
+                'stages': [stage(s) for s in c.STAGES] if stages is None else stages,
+                'schedule_decision': {'unit': 'java21'}}
+    document.update(changes)
+    return document
+
+
+class CycleRecord(unittest.TestCase):
+    def test_complete_alone_is_inconclusive_not_healthy(self):
+        result = c.classify(cycle())
+        self.assertEqual((result['class'], result['healthy']), (c.INCONCLUSIVE, False))
+
+    def test_running_is_inconclusive(self):
+        self.assertEqual(c.classify(cycle('RUNNING'))['class'], c.INCONCLUSIVE)
+
+    def test_complete_with_a_missing_or_failed_stage_is_operational(self):
+        short = [stage(s) for s in c.STAGES[:-1]]
+        failed = [stage(s) for s in c.STAGES[:-1]] + [stage('independent_read', 'failure')]
+        for stages in (short, failed):
+            with self.subTest(len(stages)):
+                self.assertEqual(c.classify(cycle(stages=stages))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_complete_with_a_skipped_stage_is_operational(self):
+        stages = [stage(s) for s in c.STAGES[:-1]] + [stage('independent_read', 'skipped')]
+        result = c.classify(cycle(stages=stages))
+        self.assertEqual((result['class'], result['documents'][0]['missing']), (c.OPERATIONAL_FAILURE, ['independent_read']))
+
+    def test_prior_cycle_in_flight_is_concurrency(self):
+        result = c.classify(cycle('HOLD', {'stage': 'resume', 'code': 'RESUME_PRIOR_IN_FLIGHT'}, []))
+        self.assertEqual(result['class'], c.MANUAL_CONCURRENCY)
+
+    def test_complete_with_a_hold_is_operational(self):
+        self.assertEqual(c.classify(cycle(hold={'code': 'NOT_AUTHORIZED'}))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_hold_before_any_effect_is_legitimate(self):
+        hold = {'stage': 'schedule', 'code': 'GOVERNED_ADMISSION_REFUSED', 'cause': 'GOVERNED_DECISION_EXPIRED'}
+        self.assertEqual(c.classify(cycle('HOLD', hold, []))['class'], c.LEGITIMATE_HOLD)
+
+    def test_hold_with_a_failed_stage_run_is_operational(self):
+        stages = [stage('build'), stage('sign', 'failure')]
+        hold = {'stage': 'sign', 'code': 'RETRY_NOT_AUTHORIZED'}
+        result = c.classify(cycle('HOLD', hold, stages))
+        self.assertEqual(result['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(result['reasons'], [['sign', 'STAGE_RUN_failure']])
+
+    def test_unknown_hold_code_is_operational(self):
+        self.assertEqual(c.classify(cycle('HOLD', {'stage': 'build', 'code': 'NEW_CODE'}, []))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_legitimate_code_with_unknown_cause_is_operational(self):
+        hold = {'stage': 'build', 'code': 'NOT_AUTHORIZED', 'cause': 'NEW_CAUSE'}
+        self.assertEqual(c.classify(cycle('HOLD', hold, []))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_destination_busy_with_a_foreign_run_is_concurrency(self):
+        evidence = {'readings': [{'active_ids': [47573910356, 555], 'state': 'BUSY'}], 'reason': 'busy'}
+        hold = {'stage': 'build', 'code': 'NOT_AUTHORIZED', 'cause': 'SCHEDULE_DESTINATION_NOT_FREE', 'evidence': evidence}
+        result = c.classify(cycle('HOLD', hold, []))
+        self.assertEqual(result['class'], c.MANUAL_CONCURRENCY)
+        self.assertEqual(result['documents'][0]['foreign_runs'], [555])
+
+    def test_destination_busy_with_only_its_own_run_is_operational(self):
+        evidence = {'readings': [{'active_ids': [47573910356], 'state': 'UNKNOWN'}], 'reason': 'total changed'}
+        hold = {'stage': 'build', 'code': 'NOT_AUTHORIZED', 'cause': 'SCHEDULE_DESTINATION_NOT_FREE', 'evidence': evidence}
+        result = c.classify(cycle('HOLD', hold, []))
+        self.assertEqual(result['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(result['reasons'], [['build', 'DESTINATION_READ_INCONSISTENT']])
+
+    def test_concurrency_code_without_evidence_is_concurrency_by_code(self):
+        result = c.classify(cycle('HOLD', {'stage': 'promote', 'code': 'PROMOTE_BY_OTHER_PATH'}, []))
+        self.assertEqual((result['class'], result['documents'][0]['basis']), (c.MANUAL_CONCURRENCY, 'CODE'))
+
+    def test_malformed_cycle_is_operational(self):
+        for broken in ({'record': c.CYCLE}, cycle('DONE'), cycle(run_id='abc'), cycle(stages='x')):
+            with self.subTest(str(broken)[:40]):
+                self.assertEqual(c.classify(broken)['class'], c.OPERATIONAL_FAILURE)
+
+
+class Continuation(unittest.TestCase):
+    def test_dev_complete_and_hom_promoted_and_bound_is_healthy(self):
+        result = c.classify(cycle(), hom())
+        self.assertEqual((result['class'], result['healthy']), (c.HEALTHY_DEV_HOM, True))
+
+    def test_order_of_the_documents_does_not_matter(self):
+        self.assertEqual(c.classify(hom(), cycle())['class'], c.HEALTHY_DEV_HOM)
+
+    def test_hom_bound_to_another_cycle_is_operational(self):
+        for change in ({'sha': 'b' * 40}, {'unit': 'go1-26'}, {'child': {'id': 1}}):
+            with self.subTest(change):
+                result = c.classify(cycle(), hom(**change))
+                self.assertEqual((result['class'], result['healthy']), (c.OPERATIONAL_FAILURE, False))
+
+    def test_hom_alone_is_inconclusive(self):
+        self.assertEqual(c.classify(hom())['class'], c.INCONCLUSIVE)
+
+    def test_promoted_without_a_confirmed_effect_is_operational(self):
+        self.assertEqual(c.classify(cycle(), hom(effect='UNKNOWN'))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_promoted_without_the_dev_child_is_operational(self):
+        self.assertEqual(c.classify(hom(child={}))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_hom_pending_is_legitimate_only_without_an_unknown_effect(self):
+        pending = hom(outcome='HOLD', code='HOM_APPROVAL_PENDING', effect='NONE')
+        self.assertEqual(c.classify(cycle(), pending)['class'], c.LEGITIMATE_HOLD)
+        unknown = hom(outcome='HOLD', code='HOM_APPROVAL_PENDING', effect='UNKNOWN')
+        self.assertEqual(c.classify(cycle(), unknown)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_hom_lock_is_concurrency_and_unconfirmed_post_is_operational(self):
+        lock = hom(outcome='HOLD', code='HOM_DESTINATION_LOCK_ACTIVE', effect='NONE')
+        self.assertEqual(c.classify(cycle(), lock)['class'], c.MANUAL_CONCURRENCY)
+        post = hom(outcome='HOLD', code='HOM_POST_UNCONFIRMED', effect='UNKNOWN')
+        self.assertEqual(c.classify(cycle(), post)['class'], c.OPERATIONAL_FAILURE)
+
+    def test_hom_holds_are_not_healthy_even_with_a_complete_dev(self):
+        for code in ('HOM_APPROVAL_PENDING', 'HOM_DESTINATION_PENDING', 'HOM_STAGE_RESULT_UNKNOWN'):
+            with self.subTest(code):
+                result = c.classify(cycle(), hom(outcome='HOLD', code=code, effect='NONE'))
+                self.assertFalse(result['healthy'])
+
+    def test_duplicate_or_unknown_document_is_operational(self):
+        self.assertEqual(c.classify(cycle(), cycle())['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(c.classify({'record': 'something-else'})['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(c.classify()['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(c.classify([])['class'], c.OPERATIONAL_FAILURE)
+
+
+class HostedFixtures(unittest.TestCase):
+    def test_schedule_run_47602183878_is_a_legitimate_hold_with_an_eligible_unit_not_actionable(self):
+        result = c.classify(load('decision_r47602183878.json'))
+        self.assertEqual(result['class'], c.LEGITIMATE_HOLD)
+        self.assertEqual(sorted(result['reasons']), [['dotnet10', 'UNIT_OPEN_HOLD']])
+        self.assertEqual(result['documents'][0]['eligible_not_actionable'], ['python3-13'])
+
+    def test_the_structural_nodejs22_block_is_not_a_hold_of_its_own(self):
+        # NO_BASELINE is structural: informative, never part of the indeterminate list that turned the run red
+        document = load('decision_r47602183878.json')
+        self.assertEqual([h['code'] for h in document['verdict']['structural']], ['NO_BASELINE'])
+        self.assertEqual([h['code'] for h in document['verdict']['indeterminate']], ['UNIT_OPEN_HOLD'])
+
+    def test_dotnet10_cycle_run_47595426890_is_a_reader_failure_not_a_concurrent_flow(self):
+        result = c.classify(load('cycle_hold_r47595426890.json'))
+        self.assertEqual(result['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(result['reasons'], [['build', 'DESTINATION_READ_INCONSISTENT']])
+
+    def test_java21_cycle_run_47573910356_is_complete_but_not_healthy_without_hom(self):
+        result = c.classify(load('cycle_complete_r47573910356.json'))
+        self.assertEqual((result['class'], result['healthy']), (c.INCONCLUSIVE, False))
+        self.assertTrue(result['documents'][0]['dev_complete'])
+
+    def test_java21_cycle_with_a_synthetic_hom_result_is_healthy(self):
+        document = load('cycle_complete_r47573910356.json')
+        result = c.classify(document, hom(sha=document['cycle']['source_sha']))
+        self.assertEqual(result['class'], c.HEALTHY_DEV_HOM)
+
+    def test_fixture_is_not_mutated_by_the_classifier(self):
+        document = load('decision_r47602183878.json')
+        before = copy.deepcopy(document)
+        c.classify(document)
+        self.assertEqual(document, before)
+
+    def test_fixtures_carry_no_account_arn_or_registry_identifier(self):
+        for name in os.listdir(FIXTURES):
+            with open(os.path.join(FIXTURES, name), encoding='utf-8') as stream:
+                text = stream.read()
+            with self.subTest(name):
+                self.assertIsNone(re.search(r'(?<![0-9a-f])[0-9]{12}(?![0-9a-f])', text))
+                self.assertNotIn('arn:aws', text)
+                self.assertNotIn('amazonaws', text)
+
+
+class Command(unittest.TestCase):
+    def test_unreadable_input_exits_with_2(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(c.main([os.path.join(FIXTURES, 'absent.json')]), 2)
+
+    def test_readable_input_exits_with_0(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(c.main([os.path.join(FIXTURES, 'cycle_complete_r47573910356.json')]), 0)
+        self.assertEqual(json.loads(out.getvalue())['class'], c.INCONCLUSIVE)
+
+
+if __name__ == '__main__':
+    unittest.main()
