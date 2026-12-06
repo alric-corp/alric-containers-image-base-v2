@@ -15,11 +15,12 @@ The rules, in this order:
 1. A unit already on the alternative route is kept there: it never goes back to Wolfi by itself (D21).
 2. No finding: keep. A version the vendor no longer supports: keep, the exit is by date and is not decided here.
 3. Wolfi has an installable fix: keep, the image uses Wolfi.
-4. No fix anywhere: keep the ``stable``, record the condition, and warn once it has lasted 30 days or more (the warning itself is
+4. No fix anywhere: keep the ``stable``, record the condition, and warn once it has lasted more than 30 days (``segundos_sem_correcao`` > 30 days in seconds, as the summary compares it) (the warning itself is
    emitted by another item).
 5. A fix at the vendor and none in Wolfi, or the removal of the recipe by Wolfi, is a reason to move, by the severity of D21-R1:
    - a CRITICAL or HIGH CVE, and a removed recipe, at once (``imediata``);
-   - a MEDIUM or LOW CVE only after the window of 72 hours is over (``VENCIDO``). A window with no proof of its start, or still
+   - a MEDIUM or LOW CVE only after the window of 72 hours is over (``VENCIDO``) and only when the window is ``INICIADA`` (the start
+     has a proven lower bound). A window with no proof of its start, with only an upper bound (``LIMITE_SUPERIOR``) or still
      undetermined, keeps the unit: no start is invented.
 6. A reason to move moves the unit only to a route that is **ready and validated**. No route, or a route that is not validated,
    never replaces anything: the answer is ``AVISAR``. "Validated" is not inferred from the contract tests: it needs the explicit
@@ -64,9 +65,9 @@ EM_JANELA = ('MEDIUM', 'LOW')
 SEVERIDADES = IMEDIATAS + EM_JANELA
 VENCIDO = 'VENCIDO'
 NAO_INICIADA = 'NAO_INICIADA'
-AVISO_SEM_CORRECAO_DIAS = 30
+AVISO_SEM_CORRECAO = 30 * 86400      # seconds: the producer of the summary compares the elapsed time, not whole days (D49)
 PENDENCIAS = ('API_DIFF', 'IMAGE_ENV')
-ACHADO_CHAVES = frozenset({'gatilho', 'severidade', 'contagem', 'dias_sem_correcao', 'versao_sem_suporte'})
+ACHADO_CHAVES = frozenset({'gatilho', 'severidade', 'contagem', 'segundos_sem_correcao', 'versao_sem_suporte'})
 ROTA_CHAVES = frozenset({'existe', 'pendencias', 'evidencia_validacao'})
 UNIDADE = re.compile(r'[a-z][a-z0-9]*(-[a-z0-9]+)?')
 DECLARACAO_LIMITE = 64 * 1024
@@ -105,10 +106,10 @@ def _conferir_achado(achado):
     else:
         _exigir('severidade' not in achado or achado['severidade'] in SEVERIDADES, 'severidade desconhecida')
     if gatilho == SEM_CORRECAO:
-        dias = achado.get('dias_sem_correcao')
-        _exigir(type(dias) is int and dias >= 0, 'sem correção exige dias_sem_correcao inteiro, zero ou mais')
+        dias = achado.get('segundos_sem_correcao')
+        _exigir(type(dias) is int and dias >= 0, 'sem correção exige segundos_sem_correcao inteiro, zero ou mais (o tempo decorrido, em segundos)')
     else:
-        _exigir('dias_sem_correcao' not in achado, 'dias_sem_correcao é só do gatilho SEM_CORRECAO')
+        _exigir('segundos_sem_correcao' not in achado, 'segundos_sem_correcao é só do gatilho SEM_CORRECAO')
     contagem = achado.get('contagem')
     if contagem is not None:
         _exigir(isinstance(contagem, dict) and contagem.get('tipo') == gatilho and gatilho in (CORRECAO_SO_NO_FORNECEDOR, RECEITA_REMOVIDA),
@@ -173,9 +174,9 @@ def decide(unidade, origem, achado, rota):
     if gatilho == WOLFI_CORRIGIU:
         return _resposta(MANTER, 'WOLFI_CORRIGIU', unidade, origem)
     if gatilho == SEM_CORRECAO:
-        if achado['dias_sem_correcao'] > AVISO_SEM_CORRECAO_DIAS:   # the warning is after the 30 days, never at the 30th (D49)
+        if achado['segundos_sem_correcao'] > AVISO_SEM_CORRECAO:   # the warning is after the 30 days, never at the 30th (D49)
             return _resposta(AVISAR, 'SEM_CORRECAO_ALEM_DE_30_DIAS', unidade, origem, registrar=True,
-                             detalhe=f'sem correção em nenhuma origem há {achado["dias_sem_correcao"]} dias; o stable fica')
+                             detalhe=f'sem correção em nenhuma origem há {achado["segundos_sem_correcao"] // 86400} dias; o stable fica')
         return _resposta(MANTER, 'SEM_CORRECAO', unidade, origem, registrar=True)
     if gatilho == RECEITA_REMOVIDA:
         return _trocar_ou_avisar(unidade, origem, IMEDIATA, rota, 'RECEITA_REMOVIDA')
@@ -190,6 +191,10 @@ def decide(unidade, origem, achado, rota):
     if contagem['janela'] == NAO_INICIADA:
         return _resposta(MANTER, 'JANELA_NAO_INICIADA', unidade, origem, JANELA, True,
                          detalhe='sem prova do instante em que a correção oficial ficou disponível')
+    if contagem['janela'] != 'INICIADA':
+        # only an upper bound of the start (LIMITE_SUPERIOR) is not the proof of the start that the INICIO of #216 asks for
+        return _resposta(MANTER, 'JANELA_SEM_INICIO_COMPROVADO', unidade, origem, JANELA, True,
+                         detalhe='MEDIUM ou LOW só troca com a janela INICIADA (início com limite inferior comprovado)')
     if contagem['prazo_72h'] == VENCIDO:
         return _trocar_ou_avisar(unidade, origem, JANELA, rota, f'CORRECAO_SO_NO_FORNECEDOR_{severidade}_72H')
     if contagem['prazo_72h'] == 'NAO_VENCIDO':

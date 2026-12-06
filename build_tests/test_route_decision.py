@@ -6,7 +6,7 @@ idempotence and what the function refuses. No network, no clock, no file written
 test (used by the script of mutants).
 """
 import ast
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -184,6 +184,15 @@ class WindowCoherenceTests(unittest.TestCase):
             with self.subTest(contagem=contagem), self.assertRaises(ValueError):
                 self.moves(contagem)
 
+    def test_only_a_window_with_a_proven_lower_bound_moves_and_an_upper_bound_alone_keeps(self):
+        """Codex B (#403): ``LIMITE_SUPERIOR`` (only ``mais_tarde``) 73 h ago is a coherent count, but not the ``INICIADA`` window of the INICIO."""
+        upper = ds.contagem(ds.CORRECAO_SO_NO_FORNECEDOR, ds.Inicio(None, NOW - timedelta(hours=73), 'only an upper bound'), NOW)
+        self.assertEqual((upper['janela'], upper['prazo_72h']), ('LIMITE_SUPERIOR', 'VENCIDO'))
+        answer = decide(finding(severity='MEDIUM', contagem=upper))
+        self.assertEqual((answer['decisao'], answer['motivo']), (rd.MANTER, 'JANELA_SEM_INICIO_COMPROVADO'))
+        self.assertEqual(decide(finding(severity='LOW', contagem=upper))['decisao'], rd.MANTER)
+        self.assertEqual(self.moves(count(73)), rd.TROCAR)                               # INICIADA, as before
+
     def test_a_real_vencido_count_still_moves_and_the_rounded_hours_do_not_decide(self):
         self.assertEqual(self.moves(count(72)), rd.TROCAR)
         self.assertEqual(self.moves(count(100), severity='LOW'), rd.TROCAR)
@@ -196,16 +205,19 @@ class FixSituationsTests(unittest.TestCase):
             self.assertEqual((answer['decisao'], answer['motivo'], answer['registrar']), (rd.MANTER, 'WOLFI_CORRIGIU', False))
 
     def test_no_fix_anywhere_keeps_the_stable_and_records(self):
-        answer = decide(finding(rd.SEM_CORRECAO, severity='CRITICAL', dias_sem_correcao=3))
+        answer = decide(finding(rd.SEM_CORRECAO, severity='CRITICAL', segundos_sem_correcao=3 * 86400))
         self.assertEqual((answer['decisao'], answer['motivo'], answer['registrar']), (rd.MANTER, 'SEM_CORRECAO', True))
 
-    def test_no_fix_for_30_days_warns_the_owner(self):
-        for days, expected in ((29, rd.MANTER), (30, rd.MANTER), (31, rd.AVISAR), (400, rd.AVISAR)):   # after the 30 days, never at the 30th (D49)
-            with self.subTest(days=days):
-                answer = decide(finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=days))
+    def test_no_fix_for_more_than_30_days_warns_the_owner_and_the_30_days_exact_do_not(self):
+        day = 86400
+        for seconds, expected in ((29 * day, rd.MANTER), (30 * day - 1, rd.MANTER), (30 * day, rd.MANTER),
+                                  (30 * day + 1, rd.AVISAR), (31 * day, rd.AVISAR), (400 * day, rd.AVISAR)):   # D49: a second after
+            with self.subTest(seconds=seconds):
+                answer = decide(finding(rd.SEM_CORRECAO, severity=None, segundos_sem_correcao=seconds))
                 self.assertEqual(answer['decisao'], expected)
                 self.assertTrue(answer['registrar'])
-        self.assertEqual(decide(finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=31))['motivo'], 'SEM_CORRECAO_ALEM_DE_30_DIAS')
+        self.assertEqual(decide(finding(rd.SEM_CORRECAO, severity=None, segundos_sem_correcao=30 * day + 1))['motivo'],
+                         'SEM_CORRECAO_ALEM_DE_30_DIAS')
 
     def test_a_version_without_vendor_support_follows_the_exit_by_date(self):
         for case in (finding(severity='CRITICAL', versao_sem_suporte=True), finding(rd.RECEITA_REMOVIDA, severity=None, versao_sem_suporte=True)):
@@ -219,7 +231,7 @@ class FixSituationsTests(unittest.TestCase):
 
 class StatesAndIdempotenceTests(unittest.TestCase):
     CASES = (None, finding(severity='CRITICAL'), finding(rd.RECEITA_REMOVIDA, severity=None), finding(rd.WOLFI_CORRIGIU, severity='HIGH'),
-             finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=45), finding(severity='MEDIUM', contagem=count(80)),
+             finding(rd.SEM_CORRECAO, severity=None, segundos_sem_correcao=45 * 86400), finding(severity='MEDIUM', contagem=count(80)),
              finding(severity='LOW', contagem=count(10)))
 
     def test_a_unit_on_the_route_stays_there_whatever_comes(self):
@@ -279,8 +291,8 @@ class FailClosedTests(unittest.TestCase):
     def test_bad_finding(self):
         bad = ({}, {'severidade': 'HIGH'}, finding('OTHER'), finding(severity='SEVERE'), finding(severity=None), finding(severity='high'),
                finding(extra=1), finding(versao_sem_suporte='yes'), finding(rd.SEM_CORRECAO, severity=None),
-               finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=-1), finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=True),
-               finding(dias_sem_correcao=3), finding(rd.WOLFI_CORRIGIU, severity='OTHER'), 'HIGH', [], 3)
+               finding(rd.SEM_CORRECAO, severity=None, segundos_sem_correcao=-1), finding(rd.SEM_CORRECAO, severity=None, dias_sem_correcao=True),
+               finding(segundos_sem_correcao=3 * 86400), finding(rd.WOLFI_CORRIGIU, severity='OTHER'), 'HIGH', [], 3)
         for case in bad:
             with self.subTest(case=case):
                 self.refused('python3-13', rd.WOLFI, case, READY)
