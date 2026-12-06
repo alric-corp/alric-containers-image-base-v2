@@ -34,8 +34,10 @@ ALLOWED_ACTIONS = ('actions/checkout', 'actions/setup-python', 'actions/upload-a
 CHAIN = ('build-scan-publish-dev.yml', 'sign-dev.yml', 'release-register-dev.yml', 'consumer-smoke-dev.yml',
          'approve-policy-dev.yml', 'promote-dev.yml', 'independent-read-dev.yml')
 FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials',
-                  'workflow_call', 'schedule:', 'cron:', 'environment:', 'secrets.', 'pull_request', 'push:',
+                  'workflow_call', 'schedule:', 'cron:', 'environment:', 'pull_request', 'push:',
                   'factory-v2-destination-DEV')
+CONFIG_ENV = {name: '${{ secrets.' + name + ' }}' for name in
+              ('DEV_CONFIG_ACCOUNT', 'DEV_CONFIG_ROLE', 'DEV_CONFIG_BUCKET')}
 
 
 def _runner():
@@ -112,13 +114,19 @@ def problems(text):
         holders = [step.get('name') for step in steps if name in json.dumps(step)]
         if holders not in ([], ['Run the cycle']) or name in json.dumps(job.get('env', {})) or name in json.dumps(doc.get('env', {})):
             out.append('the token is handed to the run step only')
-    if not any(re.search(r'"\$python" -I -B ', step.get('run', '')) for step in steps if step.get('name') == 'Run the cycle'):
+    if not any(re.search(r'"\$python" -I -B "[^"\n]*/cycle_runner\.py" run', step.get('run', ''))
+               for step in steps if step.get('name') == 'Run the cycle'):
         out.append('the runner runs isolated (-I)')
     if tuple(actions) != ALLOWED_ACTIONS:
         out.append('checkout, Python and artifact actions only, in that order')
+    visible = re.sub(r'(?m)^\s*#.*$', '', text)
     for token in FORBIDDEN_TEXT:
-        if token in re.sub(r'(?m)^\s*#.*$', '', text):
+        if token in visible:
             out.append(f'text {token!r} is not allowed')
+    if re.search(r'toJSON\s*\(\s*vars\s*\)', visible, re.IGNORECASE):
+        out.append('the variables context is not expanded')
+    if sorted(re.findall(r'\bsecrets\.(\w+)', visible)) != sorted(CONFIG_ENV):
+        out.append('only the three masked configuration values may enter')
     return out
 
 
@@ -128,8 +136,7 @@ class CycleWorkflowContractTests(unittest.TestCase):
 
     def test_the_run_step_hands_the_token_and_the_variables_and_nothing_else(self):
         step = next(s for s in load(TEXT)['jobs']['cycle']['steps'] if s['name'] == 'Run the cycle')
-        self.assertEqual(step['env'], {'GITHUB_TOKEN': '${{ github.token }}',
-                                       'CYCLE_REPOSITORY_VARIABLES': '${{ toJSON(vars) }}'})
+        self.assertEqual(step['env'], {'GITHUB_TOKEN': '${{ github.token }}', **CONFIG_ENV})
         code = step['run']
         self.assertIn('set -euo pipefail', code)
         self.assertEqual(len(re.findall(r'cycle_runner\.py"? run', code)), 1)
@@ -257,8 +264,12 @@ class CycleWorkflowMutantTests(unittest.TestCase):
             'write-all': self.broken('    permissions:\n      actions: write\n      contents: read', '    permissions: write-all'),
             'contents write': self.broken('      actions: write\n      contents: read', '      actions: write\n      contents: write'),
             'top-level actions': self.broken('permissions:\n  contents: read\n\ndefaults', 'permissions:\n  contents: read\n  actions: write\n\ndefaults'),
-            'role variable named': self.broken('CYCLE_REPOSITORY_VARIABLES: ${{ toJSON(vars) }}',
-                                               'CYCLE_REPOSITORY_VARIABLES: ${{ toJSON(vars) }}\n          X: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'),
+            'role variable named': self.broken('DEV_CONFIG_ROLE: ${{ secrets.DEV_CONFIG_ROLE }}',
+                                               'DEV_CONFIG_ROLE: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'),
+            'entire variables context': self.broken('DEV_CONFIG_ROLE: ${{ secrets.DEV_CONFIG_ROLE }}',
+                                                     'DEV_CONFIG_ROLE: ${{ toJSON( vars ) }}'),
+            'unexpected secret': self.broken('DEV_CONFIG_ROLE: ${{ secrets.DEV_CONFIG_ROLE }}',
+                                             'DEV_CONFIG_ROLE: ${{ secrets.DEV_CONFIG_ROLE }}\n          EXTRA: ${{ secrets.UNRELATED }}'),
             'aws action': self.broken('      - name: Set up Python', '      - name: Aws\n        uses: aws-actions/configure-aws-credentials@v4\n\n      - name: Set up Python'),
             'destination group': self.broken('group: factory-v2-cycle-DEV', 'group: factory-v2-destination-DEV'),
             'cancels in progress': self.broken('cancel-in-progress: false', 'cancel-in-progress: true'),
@@ -276,7 +287,8 @@ class CycleWorkflowMutantTests(unittest.TestCase):
                 '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n', '          DISTROLESS_FACTORY_BUILD_MODE: pinned\n          GITHUB_TOKEN: ${{ github.token }}\n'),
             'token at the job': self.broken('      DISPATCH_UNITS: ${{ inputs.units }}\n',
                                             '      DISPATCH_UNITS: ${{ inputs.units }}\n      GH_TOKEN: ${{ github.token }}\n'),
-            'runner not isolated': self.broken('"$python" -I -B ', '"$python" -B '),
+            'runner not isolated': self.broken('"$python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner.py"',
+                                               '"$python" -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_runner.py"'),
             'step removed': self.broken('      - name: Confirm checked-out commit', '      - name: Another'),
             'HOM enabled by default': self.broken("vars.CYCLE_HOM_ENABLED == 'true'", "vars.CYCLE_HOM_ENABLED != 'false'"),
             'HOM loses DEV dependency': self.broken('    needs: cycle', '    needs: other'),
