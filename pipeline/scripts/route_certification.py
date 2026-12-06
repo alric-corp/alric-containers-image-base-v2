@@ -8,7 +8,13 @@ One answer per route unit of every family, with no reading of its own: the view 
 * The routes in use (the units of ``pipeline/route-origins.json`` whose origin is the route): ``cycle_schedule.load_origins_evidence``
   and ``cycle_schedule.evidence_summary``, called exactly as ``cycle_schedule._selection_origins`` calls them (the declaration read by
   ``route.parse_declaration``, the SHA-256 of its bytes, the route units and their packages). ``route-origins-evidence.json`` is
-  read by nothing else here. A unit in use is ``certified`` only when its evidence holds (``EVIDENCE_STATE``) and it has a real release.
+  read by nothing else here.
+
+"Certified" has one meaning (the Owner: no route is certified without the proofs that go with it): ``VALIDATED`` by the D36 job,
+whose proofs are the build, provenance, parity, trust, API and consumer smoke of the route against the current image. A route in
+use has no equivalent proof yet, so it is **never** certified here: with its evidence whole and a real release it is
+``REAL_RELEASE_CERTIFICATION_INCOMPLETE``, without a real release ``NO_REAL_RELEASE``, with its evidence in HOLD ``EVIDENCE_HOLD``;
+each one lists the proofs it lacks.
 
 Every part says what it does not prove. The view writes only the files asked for, never reaches the network and decides nothing: it
 is not an approval, a promotion or a switch.
@@ -26,6 +32,13 @@ NO_EVIDENCE = 'NO_EVIDENCE'
 STOP = 'STOP'
 D36_NOT_PROVED = ('TRUST, SCAN and consumer smoke of the promotion, which keep their own gates',
                   'the switch itself, which is the decision of the selector and of its link')
+# What a route in use lacks to be certified like a D36 route (the gaps of #217/7453289346).
+IN_USE_MISSING = ('a SCAN that sees the route payload: the scanner does not see a package of the Factory (#217/7453289346)',
+                  'the HOM promotion of the route',
+                  'the parity and API comparison of the route against the Wolfi image (the proofs D36 gives an alternative route)')
+REAL_RELEASE_INCOMPLETE = 'REAL_RELEASE_CERTIFICATION_INCOMPLETE'
+NO_REAL_RELEASE = 'NO_REAL_RELEASE'
+EVIDENCE_HOLD = 'EVIDENCE_HOLD'
 IN_USE_NOT_PROVED = ('TRUST, SCAN and consumer smoke of the promotion, which keep their own gates',
                      'the content of the route payload by SCAN: the scanner does not see a package of the Factory (#217/7453289346)')
 
@@ -108,7 +121,14 @@ def routes_in_use(read):
                        pinned_versions=summary['pinned_versions'],
                        decisions=[item['id'] for item in summary['decisions']],
                        deliveries=[item['item'] for item in summary['deliveries']])
-        row['certified'] = row['evidence_state'] == cs.EVIDENCE_STATE and row['real_release'] is not None
+        if row['evidence_state'] != cs.EVIDENCE_STATE:
+            row['status'], missing = EVIDENCE_HOLD, ['an evidence of the origin that holds']
+        elif row['real_release'] is None:
+            row['status'], missing = NO_REAL_RELEASE, ['a real release of the route']
+        else:
+            row['status'], missing = REAL_RELEASE_INCOMPLETE, []
+        row['missing'] = missing + list(IN_USE_MISSING)
+        row['certified'] = False     # no proof equivalent to D36 exists for a route in use: never certified by a real release alone
         units[unit] = row
     return {'state': record['state'], 'evidence_sha256': record['sha256'], 'declaration_sha256': record['declaration_sha256'],
             'units': units, 'proves': list(record['proves']),
@@ -118,9 +138,13 @@ def routes_in_use(read):
 def certification(root, evidence=None, run=None, *, max_age, now=None, read=None):
     """The whole view: the D36 routes and the routes in use. ``read`` is the reader of the checkout (``checkout_reader(root)``
     when not given)."""
+    alternative = alternative_routes(root, evidence, run, max_age=max_age, now=now)
     return {'schema': SCHEMA, 'run': None if run is None else {key: run.get(key) for key in ('id', 'attempt', 'event', 'head_branch',
                                                                                             'head_sha')},
-            'alternative': alternative_routes(root, evidence, run, max_age=max_age, now=now),
+            # the one meaning of certified: VALIDATED by the D36 job; no route in use is in this list
+            'certified': sorted(unit for unit, answer in alternative['units'].items()
+                                if answer['verdict'] == 'VALIDATED' and answer['validated'] is True),
+            'alternative': alternative,
             'in_use': routes_in_use(read or checkout_reader(root))}
 
 
@@ -130,22 +154,25 @@ def markdown(view):
     if alternative['state'] == STOP:
         lines += [f'Alternative routes: the routes of the tree cannot be read: {alternative["reason"]}', '']
     else:
-        lines += ['| Alternative route | Verdict | Validated | Revision | Reason |', '| --- | --- | --- | --- | --- |']
+        lines += ['| Alternative route | Verdict | Certified | Revision | Reason |', '| --- | --- | --- | --- | --- |']
         for unit, answer in alternative['units'].items():
             reason = (answer['reasons'] or [''])[0].replace('|', '/')[:160]
             revision = (answer['evidence'].get('revision') or '')[:12]
-            lines.append(f'| {unit} | {answer["verdict"]} | {"yes" if answer["validated"] else "no"} | {revision} | {reason} |')
+            certified = 'yes' if unit in view['certified'] else 'no'
+            lines.append(f'| {unit} | {answer["verdict"]} | {certified} | {revision} | {reason} |')
         lines.append('')
     in_use = view['in_use']
     if in_use['state'] == STOP:
         lines += [f'Routes in use: the evidence of the origins is not read ({in_use["code"]}): {in_use["reason"]}', '']
     else:
-        lines += ['| Route in use | Evidence | Certified | Real release | Pinned versions |', '| --- | --- | --- | --- | --- |']
+        lines += ['| Route in use | Status | Certified | Evidence | Real release | Pinned versions | Missing proofs |',
+                  '| --- | --- | --- | --- | --- | --- | --- |']
         for unit, row in in_use['units'].items():
             evidence = row['evidence_state'] if row['hold_code'] is None else f'{row["evidence_state"]} {row["hold_code"]}'
             release = row['real_release']['release'] if row['real_release'] else (row['real_release_absent'] or '-')
             versions = ', '.join(f'{name} {version}' for name, version in sorted(row['pinned_versions'].items()))
-            lines.append(f'| {unit} | {evidence} | {"yes" if row["certified"] else "no"} | {release} | {versions} |')
+            missing = '; '.join(row['missing']).replace('|', '/')
+            lines.append(f'| {unit} | {row["status"]} | no | {evidence} | {release} | {versions} | {missing} |')
         lines.append('')
     not_proved = list(dict.fromkeys(alternative.get('does_not_prove', []) + in_use.get('does_not_prove', [])))
     lines += ['Not proved by this view:'] + [f'- {item}' for item in not_proved]

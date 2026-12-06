@@ -326,7 +326,11 @@ A idade é do chamador: `max_age` não tem padrão. A evidência traz o fim da r
 - **As rotas alternativas da D36:** `route_readiness`, sobre os artifacts de uma run e a run autenticada pelo chamador. Sem run, cada unidade sai `NO_EVIDENCE`.
 - **As rotas já em uso** (as unidades de `pipeline/route-origins.json` em `rota-alternativa`): `cycle_schedule.load_origins_evidence` e `evidence_summary`, chamados como em `_selection_origins`.
   - Um problema do arquivo é o `Stop` do leitor, como está; um problema de uma unidade é o HOLD dela, com o código do leitor.
-  - A unidade só sai certificada com a evidência íntegra (`FORM_AND_LOCAL_LINKS`) e uma release real.
+  - "Certificada" tem um sentido só: `VALIDATED` pela D36. Uma rota em uso ainda não tem prova equivalente e **nunca** sai certificada aqui:
+    - com a evidência íntegra e uma release real, sai `REAL_RELEASE_CERTIFICATION_INCOMPLETE`;
+    - sem release real, sai `NO_REAL_RELEASE`;
+    - com a evidência em HOLD, sai `EVIDENCE_HOLD`.
+    Cada uma lista as provas que faltam: o SCAN que enxergue a carga da rota, a promoção HOM e a comparação de paridade e de API com o Wolfi.
 
 Cada parte diz o que não prova: TRUST, SCAN e consumer smoke da promoção; o que o próprio leitor da evidência não confere; e o SCAN, que não enxerga a carga de uma rota da Fábrica. A visão escreve só os arquivos pedidos, não acessa a rede e não decide nada.
 

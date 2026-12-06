@@ -46,22 +46,49 @@ class RoutesInUseTests(unittest.TestCase):
                 summary = cs.evidence_summary(entries[unit]) if unit in entries else None
                 self.assertEqual(row['real_release'], summary and summary['real_release'])
                 self.assertEqual(row['real_release_absent'], summary and summary['real_release_absent'])
-                # certified only when the evidence holds and a real release exists: never inferred otherwise
-                self.assertEqual(row['certified'], row['evidence_state'] == cs.EVIDENCE_STATE and row['real_release'] is not None)
+                # a route in use is never certified: no proof equivalent to D36 exists for it (the Owner's rule, OP 1 on #417)
+                self.assertIs(row['certified'], False)
+                self.assertEqual(row['missing'][-len(rc.IN_USE_MISSING):], list(rc.IN_USE_MISSING))
         self.assertEqual(view['does_not_prove'][:len(record['does_not_prove'])], record['does_not_prove'])
         self.assertIn('the content of the route payload by SCAN: the scanner does not see a package of the Factory (#217/7453289346)',
                       view['does_not_prove'])
 
-    def test_a_unit_without_a_real_release_is_never_certified(self):
+    def test_a_real_release_is_never_a_certificate_and_says_what_is_missing(self):
         evidence = json.loads(READ(cs.ORIGINS_EVIDENCE_PATH))
         units = evidence['units']
         released = next(unit for unit, entry in units.items() if entry['real_release'] is not None)
         absent = next(entry['real_release_absent'] for entry in units.values() if entry['real_release_absent'] is not None)
-        self.assertTrue(rc.routes_in_use(READ)['units'][released]['certified'])
+        row = rc.routes_in_use(READ)['units'][released]
+        # a real release with the evidence whole: incomplete, never certified (OP 1 on #417; the gaps of #217/7453289346)
+        self.assertEqual((row['status'], row['certified']), ('REAL_RELEASE_CERTIFICATION_INCOMPLETE', False))
+        self.assertIsNotNone(row['real_release'])
+        self.assertEqual(row['missing'], list(rc.IN_USE_MISSING))
+        for gap in ('SCAN that sees the route payload', 'HOM promotion', 'parity and API comparison'):
+            self.assertTrue(any(gap in item for item in row['missing']), gap)
         units[released] = dict(units[released], real_release=None, real_release_absent=absent)
         view = rc.routes_in_use(reader(**{cs.ORIGINS_EVIDENCE_PATH: json.dumps(evidence).encode()}))
         row = view['units'][released]
-        self.assertEqual((row['certified'], row['real_release'], row['real_release_absent']), (False, None, absent['code']))
+        self.assertEqual((row['status'], row['certified'], row['real_release'], row['real_release_absent']),
+                         ('NO_REAL_RELEASE', False, None, absent['code']))
+        self.assertEqual(row['missing'], ['a real release of the route', *rc.IN_USE_MISSING])
+
+    def test_the_view_certifies_only_what_d36_validated_and_never_a_route_in_use(self):
+        def readiness(evidence, root, unit, run, *, max_age, now=None):
+            verdict = 'VALIDATED' if unit.startswith('go') else 'DELIVERED_NOT_VALIDATED'
+            return {'unit': unit, 'verdict': verdict, 'validated': verdict == 'VALIDATED', 'evidence': {}, 'reasons': []}
+        with mock.patch.object(rcb, 'route_readiness', side_effect=readiness):
+            view = rc.certification(ROOT, Path('/evidence'), AlternativeRoutesTests.RUN, max_age=None)
+        self.assertEqual(view['certified'], sorted(unit for unit in rcb.discover(ROOT) if unit.startswith('go')))
+        self.assertTrue(any(row['real_release'] for row in view['in_use']['units'].values()))
+        self.assertFalse(set(view['certified']) & set(view['in_use']['units']))
+        # a validated flag without the VALIDATED verdict is not a certificate either
+        with mock.patch.object(rcb, 'route_readiness', side_effect=lambda *args, **kwargs: dict(readiness(*args, **kwargs), validated=True)):
+            view = rc.certification(ROOT, Path('/evidence'), AlternativeRoutesTests.RUN, max_age=None)
+        self.assertEqual(view['certified'], sorted(unit for unit in rcb.discover(ROOT) if unit.startswith('go')))
+        text = rc.markdown(view)
+        released = next(unit for unit, row in view['in_use']['units'].items() if row['real_release'])
+        self.assertIn(f'| {released} | REAL_RELEASE_CERTIFICATION_INCOMPLETE | no |', text)
+        self.assertNotIn('| yes | FORM_AND_LOCAL_LINKS', text)
 
     def test_a_declaration_or_an_evidence_that_does_not_hold_is_the_stop_of_the_reader_as_it_is(self):
         raw = READ(cs.ORIGINS_PATH)
@@ -98,7 +125,8 @@ class RoutesInUseTests(unittest.TestCase):
         evidence['units'][broken]['deliveries'] = 'not a list'
         view = rc.routes_in_use(reader(**{cs.ORIGINS_EVIDENCE_PATH: json.dumps(evidence).encode()}))
         row = view['units'][broken]
-        self.assertEqual((row['evidence_state'], row['certified']), ('HOLD', False))
+        self.assertEqual((row['evidence_state'], row['certified'], row['status']), ('HOLD', False, 'EVIDENCE_HOLD'))
+        self.assertEqual(row['missing'][0], 'an evidence of the origin that holds')
         self.assertIsNotNone(row['hold_code'])
         self.assertEqual(view['state'], 'PARTIAL')
         for unit in set(evidence['units']) - {broken}:
@@ -157,7 +185,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((view['schema'], view['run']), (rc.SCHEMA, None))
         self.assertTrue(all(answer['verdict'] == 'NO_EVIDENCE' for answer in view['alternative']['units'].values()))
         text = (self.folder / 'view.md').read_text()
-        self.assertIn('| Route in use | Evidence | Certified | Real release | Pinned versions |', text)
+        self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | Missing proofs |', text)
+        self.assertEqual(view['certified'], [])          # no run: nothing is certified
         self.assertIn('Not proved by this view:', text)
         self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['view.json', 'view.md'])
         self.assertEqual({path: READ(path) for path in before}, before)
