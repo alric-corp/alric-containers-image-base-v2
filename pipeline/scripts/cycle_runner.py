@@ -435,6 +435,7 @@ class ListingNotes:
         self.active_ids = set()
         self.can_reread = True
         self._totals = {}
+        self._previous = {}          # the total of the page before, by status: a rise from it is never a run that ended
         self._status_rows = 0
         self.changed_total = False
         self.total_rose = False      # a total larger than the first one read of its status: never a run that ended (#179)
@@ -477,8 +478,10 @@ class ListingNotes:
         page = query['page']
         if type(total) is int and self._totals.setdefault(query['status'], total) != total:
             self.changed_total = True
-            if total > self._totals[query['status']]:
-                self.total_rose = True
+        if type(total) is int:
+            if total > self._previous.get(query['status'], total) or total > self._totals[query['status']]:
+                self.total_rose = True       # compared with the page before and with the first one: 4, 3, 4 is a rise
+            self._previous[query['status']] = total
         limit = min(self.FILTERED_LIMIT, adapter.MAX_PAGES * adapter.PAGE_SIZE)
         if status != 200:
             self.page_problem = f'HTTP {status}' if type(status) is int and 100 <= status <= 599 else 'invalid HTTP status'
@@ -546,12 +549,14 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
     excess_rows = 'one status returned more rows than its reported total'
     waits = list(gap_waits)
     attempt = 0
+    rose = False
     while True:
         notes = ListingNotes(reader, repository, clock, paths, except_child)
         state = adapter.destination_state(notes, repository, {'workflows': paths})
         # destination_state discards prior and partial pages when one listing fails.
         # An observed writer is still a reason to refuse, even if it disappears on another read.
         seen = notes.active_ids - {except_child}
+        rose = rose or notes.total_rose
         if notes.excess_rows:
             reason = notes.page_problem or (changed_total if notes.changed_total else excess_rows)
             state = {'state': 'UNKNOWN', 'active': [], 'reason': reason}
@@ -584,13 +589,16 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
             gap_only = (state['reason'] == short_listing and notes.count_gap and not notes.changed_total and not notes.excess_rows
                         # a total that only fell between pages is a run that ended during the reading (the parent of the
                         # schedule finishing its self-healing): it waits like the gap; only a later coherent scan is accepted
-                        or notes.changed_total and not notes.total_rose and not notes.excess_rows)
+                        or notes.changed_total and not rose and not notes.excess_rows)
             if not (waits and gap_only):
                 break
             if before_wait is not None:
                 before_wait()
             (time.sleep if sleep is None else sleep)(waits.pop(0))
         attempt += 1
+    if rose and state['state'] == 'FREE':
+        # a total that rose in any reading is a run that appeared, not one that ended: no later coherent scan frees the destination
+        state = {'state': 'UNKNOWN', 'active': [], 'reason': changed_total}
     return {**state, 'readings': readings}
 
 

@@ -4676,6 +4676,34 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.assertEqual((result['state'], slept, len(result['readings'])), ('UNKNOWN', [], 2))
         self.assertEqual(result['reason'], 'the reported total changed between pages')
 
+    def test_a_rise_after_a_fall_between_pages_is_a_rise_and_no_scan_frees_the_destination(self):
+        """Codex C (#411): the totals 4, 3, 4 of successive pages: the last is above the page before it, a run that appeared."""
+        child = {'id': 46541924815, 'path': runner.CYCLE_WORKFLOW_PATH}
+        other = lambda n: {'id': 100 + n, 'path': '.github/workflows/ci.yml'}
+
+        def wave(q, calls):
+            if q['status'] != 'in_progress':
+                return None
+            if self.scans_of(calls) > 1:
+                return 200, {'total_count': 1, 'workflow_runs': [child] if q['page'] == 1 else []}
+            return 200, {'total_count': {1: 4, 2: 3, 3: 4}[q['page']],
+                         'workflow_runs': {1: [child], 2: [other(0)], 3: [other(1), other(2)]}[q['page']]}
+        result, slept, _ = self.read_gap(wave)
+        self.assertNotEqual(result['state'], 'FREE')
+        self.assertEqual(slept, [])
+
+    def test_a_rise_on_the_first_scan_is_not_freed_by_a_coherent_reread(self):
+        child = {'id': 46541924815, 'path': runner.CYCLE_WORKFLOW_PATH}
+
+        def rising(q, calls):
+            if q['status'] != 'in_progress':
+                return None
+            if self.scans_of(calls) == 1:
+                return 200, {'total_count': 2 if q['page'] == 1 else 3, 'workflow_runs': [child] if q['page'] == 1 else []}
+            return 200, {'total_count': 1, 'workflow_runs': [child] if q['page'] == 1 else []}
+        result, slept, _ = self.read_gap(rising)
+        self.assertEqual((result['state'], result['reason'], slept), ('UNKNOWN', 'the reported total changed between pages', []))
+
     def test_a_fall_with_more_rows_than_the_total_stays_a_hold_without_waiting(self):
         other = {'id': 5, 'path': '.github/workflows/ci.yml'}
 
