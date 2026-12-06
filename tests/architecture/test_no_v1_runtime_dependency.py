@@ -19,8 +19,15 @@ fetched) and fails on:
 A mention in a comment, a docstring, Markdown or a recorded JSON fixture is text, not a dependency, and is
 out of scope. Reference in prose is classified in the delivery report, not here.
 
-shortcut: purely lexical (no data flow), so a V1 path assembled from variables that never appear as one
-literal in a call is not seen; upgrade to an audit-hook probe if a runtime loader of V1 data appears.
+shortcut: purely lexical (no data flow); upgrade to an audit-hook probe if a runtime loader of V1 data
+appears. Known lexical false negatives, each registered by the R124 review (P3-1) and none present in the tree:
+a bare module (``import_module('scripts')``, ``__import__('scripts')``); parts given separately
+(``Path('..') / 'scripts' / 'pipeline'``, ``os.path.join('scripts', 'pipeline')``); a name split by
+concatenation or an f-string; upper case (``ALRIC-CONTAINERS-IMAGE-BASE``); ``importlib.util.find_spec``;
+``getattr(importlib, 'import_module')``; ``include:`` quoted, indented or in a list; a relative import
+(harmless: it stays inside the V2 tree); the V1 repositories ``alric-containers-docs-external`` and
+``alric-containers-troubleshooting``, which are not in V1_REPOSITORY. The synthetic tests are not mutated
+by the tree mutants (see the report); one scanner-class mutant is run apart.
 """
 import ast
 import functools
@@ -30,9 +37,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF = 'tests/architecture/test_no_v1_runtime_dependency.py'
-PY_ROOTS = ('src', 'pipeline', 'hosted', 'tests', 'build_tests')
-TEXT_SUFFIXES = frozenset({'.yml', '.yaml', '.sh', '.toml', '.txt', '.json', '.cfg'})
-TEXT_ROOTS = ('.github/workflows', 'pipeline')
+PY_ROOTS = ('src', 'pipeline', 'hosted', 'tests', 'build_tests', 'tools', 'infra')
+TEXT_SUFFIXES = frozenset({'.yml', '.yaml', '.sh', '.toml', '.txt', '.json', '.cfg', '.tf', '.hcl'})
+TEXT_ROOTS = ('.github/workflows', 'pipeline', 'infra')
 TEXT_FILES = ('pyproject.toml', 'setup.py')
 SKIP_PARTS = frozenset({'__pycache__', 'd46-sources'})   # d46-sources: recorded third-party CVE records
 
@@ -62,7 +69,9 @@ HISTORICAL_REFERENCES = {
     'tests/unit/lifecycle/test_model.py':
         'recorded V1 producer identity used as a test value of ProducerIdentity',
     'tests/unit/catalog/test_infra_parity.py':
-        'name of a real infrastructure resource (state bucket), not a V1 dependency',
+        'deny-list de identificadores V1 que a infra não pode conter (V1_IDENTIFIERS), não é dependência',
+    'tools/aws_dev_inventory/__init__.py':
+        'nome do bucket V1 sondado só para provar ausência (HeadBucket somente leitura)',
 }
 
 
@@ -134,7 +143,8 @@ def scan_python(source, name='<memory>'):
         if id(node) in flagged or id(node) in docstrings:
             continue
         if isinstance(node, ast.Constant) and isinstance(node.value, str) \
-                and (V1_REPOSITORY.search(node.value) or V1_COMMIT.search(node.value)):
+                and (V1_REPOSITORY.search(node.value) or V1_COMMIT.search(node.value)
+                     or V1_PATH.search(node.value) or V1_DOTTED.match(node.value)):
             findings.append((name, node.lineno, 'literal', node.value[:60]))
     return findings
 
@@ -226,6 +236,12 @@ class ScannerTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(self.kinds(source), ['path'])
 
+    def test_a_loose_v1_path_or_module_literal_is_a_finding(self):
+        for source in ("_P = 'scripts/pipeline/catalog.py'\nopen(_P)",
+                       "import importlib\n_M = 'scripts.pipeline.catalog'\nimportlib.import_module(_M)"):
+            with self.subTest(source=source):
+                self.assertEqual(self.kinds(source), ['literal'])
+
     def test_a_literal_is_allowlistable_only_as_literal(self):
         self.assertEqual(self.kinds("ID = 'alric-corp/alric-containers-image-base'"), ['literal'])
         self.assertEqual(self.kinds("SHA = '87e59b4f2b5a5a55fa3d23da1cfcd76ab516ee0f'"), ['literal'])
@@ -277,10 +293,13 @@ class TreeTests(unittest.TestCase):
                          'hosted/s3_conformance/runner.py', 'build_tests/test_scan_counts.py', 'setup.py'):
             self.assertIn(expected, names)
         self.assertTrue(any(name.startswith('tests/unit/') for name in names))
+        self.assertIn('tools/aws_dev_inventory/__init__.py', names)
+        self.assertTrue(any(name.startswith('infra/') for name in names))
         texts = {path.relative_to(ROOT).as_posix() for path in text_files()}
         self.assertIn('.github/workflows/ci.yml', texts)
         self.assertIn('pipeline/frameworks/go1-26.yaml', texts)
         self.assertIn('pyproject.toml', texts)
+        self.assertTrue(any(name.startswith('infra/') and name.endswith('.tf') for name in texts))
 
 
 if __name__ == '__main__':
