@@ -1219,8 +1219,17 @@ class RouteInputsTests(TreeCase):
         self.assertEqual(rcb.inputs_digest(self.root, route), before)
         write(self.root, {'.github/workflows/ci.yml': 'name: x\n'})
         self.assertNotEqual(rcb.inputs_digest(self.root, route), before)
-        # a link among the inputs binds nothing: it fails
+        # a file in a shared folder (the signing keys) is an input of every route
+        before = rcb.inputs_digest(self.root, route)
+        write(self.root, {'pipeline/melange/keys/melange.rsa.pub': 'key\n'})
+        self.assertIn('pipeline/melange/keys/melange.rsa.pub', rcb.route_inputs(self.root, route))
+        self.assertEqual(rcb.affected(routes, ['pipeline/melange/keys/melange.rsa.pub']), set(routes))
+        self.assertNotEqual(rcb.inputs_digest(self.root, route), before)
+        # a link among the inputs binds nothing, whether to a file or to a folder: it fails
         (self.root / 'pipeline/release/go1-26/link').symlink_to('check-recipe-pins.sh')
+        self.assertFailure(rcb.CONTRACT, 'not a regular file', rcb.inputs_digest, self.root, route)
+        (self.root / 'pipeline/release/go1-26/link').unlink()
+        (self.root / 'pipeline/release/go1-26/folder').symlink_to(self.root / 'pipeline/frameworks', target_is_directory=True)
         self.assertFailure(rcb.CONTRACT, 'not a regular file', rcb.inputs_digest, self.root, route)
 
 
@@ -1275,7 +1284,8 @@ class RouteReadinessTests(TreeCase):
     def test_a_run_that_is_not_a_push_of_ci_on_develop_of_this_run_is_no_evidence(self):
         self.build()
         for change in (dict(event='pull_request'), dict(head_branch='main'), dict(path='.github/workflows/other.yml'),
-                       dict(id=8), dict(attempt=1), dict(head_sha='e' * 40), dict(id='7'), dict(attempt=True)):
+                       dict(id=8), dict(attempt=1), dict(head_sha='e' * 40), dict(id='7'), dict(attempt=True),
+                       dict(attempt='2')):
             with self.subTest(change=change):
                 found = self.read(dict(RUN, **change))
                 self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
@@ -1309,6 +1319,46 @@ class RouteReadinessTests(TreeCase):
             path.unlink()
         leg.rmdir()
         self.assertEqual(self.read()['verdict'], 'NO_EVIDENCE')
+
+    def rebuild_summary(self):
+        summary, _ = rcb.summarize(LEGS, None, {'route-build': {'result': 'success'}}, self.evidence, ENV)
+        (self.evidence / 'factory-v2-route-ci-summary-r7-a2' / 'summary.json').write_text(json.dumps(summary))
+
+    def test_a_stray_copy_of_a_file_of_the_unit_leaves_no_evidence(self):
+        self.build()
+        leg = self.evidence / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2'
+        stray = self.evidence / 'factory-v2-route-ci-summary-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        stray.write_bytes((leg / 'route-ci-go1-26-x86_64.json').read_bytes())
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('not in the artifact of its leg', found['reasons'][0])
+
+    def test_a_leg_whose_report_does_not_hold_is_no_evidence_not_a_failure(self):
+        self.build()
+        path = self.evidence / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), run_id='6')))
+        self.rebuild_summary()  # the summary of the run agrees: the leg is not of this run
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('aarch64: the report is not of this commit, run and attempt', found['reasons'])
+
+    def test_the_least_ready_leg_decides(self):
+        self.build(api=lambda leg: (setattr(leg, 'known', {'a.x': ['absent', 'present']}) if leg.arch == 'aarch64' else None) or 'ok')
+        found = self.read()
+        self.assertEqual((found['verdict'], found['validated']), ('DELIVERED_NOT_VALIDATED', False))
+
+    def test_the_readiness_file_of_a_failed_leg_must_be_the_one_its_report_names(self):
+        def parity(leg):
+            if leg.arch == 'aarch64':
+                raise rcb.Failure(rcb.RECIPE, 'the route differs')
+            return 'ok'
+        self.build(parity=parity)
+        self.assertEqual(self.read()['verdict'], 'FAILED')
+        path = self.evidence / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-readiness-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), extra=True)))
+        found = self.read()
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('aarch64: no readiness file bound to the report of the leg', found['reasons'])
 
     def test_a_declared_difference_is_delivered_not_validated_and_a_failed_leg_is_failed(self):
         self.build(api=lambda leg: setattr(leg, 'known', {'a.x': ['absent', 'present']}) or 'ok')
