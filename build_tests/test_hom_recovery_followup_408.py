@@ -18,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'pipeline/hom'), str(ROOT / 'pipeline/scripts')]
 from retention import MATURE_TAG, R3_PROFILE, RetentionLedger
+from storage import LOCK
 from distroless_factory.lifecycle import rules
 from distroless_factory.lifecycle.hom_promotion import PromotionHold
 from distroless_factory.lifecycle.identity import OperationId
@@ -139,6 +140,62 @@ class RetryBindingTests(Scenario):
                 self.assertRaisesRegex(PromotionHold, 'retry differs from the bound recovery intent'):
             self.runtime.recover(**args, terminated=TAKEOVER)
         self.assertEqual(self.untouched(args['release']), before)
+
+
+class PendingRecoveryGuardTests(Scenario):
+    """Pins `not pending or pending == {op}`: an unresolved recovery blocks every other recovery operation.
+
+    The state is reachable without any takeover: the first recovery failed, its retry was refused for lack of
+    reconciliation and released the destination lock, so the ledger still lists the recovery as pending.
+    """
+    GUARD = 'previous HOM recovery is unresolved'
+
+    def pending_after_failed_recovery(self):
+        args, _, current = self.interrupted('intent')
+        release, op = args['release'], args['operation']
+        view = self.endpoint.view
+        artifact = release.images[0].artifact
+        view.states.write(replace(view.states.read(HOM, artifact), watermark=Watermark(release.ref)))
+        view.receipts.create(rules.receipt_for_failure(op, release, release.units[0], OperationPhase.GATES,
+                                                       'recovery failed', args['clock'].now()))
+        with self.assertRaisesRegex(PromotionHold, 'requires reconciliation to the frozen destination'):
+            self.runtime.recover(**args, terminated=TAKEOVER)
+        ledger = RetentionLedger(self.endpoint.transport).load()
+        self.assertEqual(ledger.pending(), {str(op.op_id)})
+        return args, current
+
+    def refused(self, args, other):
+        before = self.untouched(args['release'])
+        versions = deepcopy(self.endpoint.transport.bucket.versions)
+        with patch.object(self.runtime, 'execute_hom_recovery') as runner, \
+                patch.object(self.runtime, 'recovery_admission') as admission, \
+                self.assertRaisesRegex(PromotionHold, self.GUARD):
+            self.runtime.recover(**other)
+        runner.assert_not_called()
+        admission.assert_not_called()
+        self.assertEqual(self.untouched(args['release']), before)
+        self.assertIsNone(self.endpoint.view.receipts.read(HOM, other['release'].units[0], other['operation'].op_id))
+        ledger = RetentionLedger(self.endpoint.transport).load()
+        self.assertEqual(ledger.pending(), {str(args['operation'].op_id)})
+        self.assertNotIn(str(other['operation'].op_id), ledger.intents)
+        # Records and journal: only the destination lock moved (acquired then released), nothing else was written.
+        after = self.endpoint.transport.bucket.versions
+        moved = {key for key in set(versions) | set(after) if versions.get(key) != after.get(key)}
+        self.assertLessEqual(moved, {LOCK})
+
+    def test_a_recovery_of_another_original_operation_is_refused_while_one_is_pending(self):
+        args, current = self.pending_after_failed_recovery()
+        release, original = current
+        self.assertNotEqual(str(original), str(args['original_op']))
+        other = dict(args, release=release, original_op=original,
+                     operation=recovery_operation(release, 'op-recover-r701-a1', 'offline'), execution='r701-a1')
+        self.refused(args, other)
+
+    def test_another_operation_for_the_same_original_is_refused_while_one_is_pending(self):
+        args, _ = self.pending_after_failed_recovery()
+        other = dict(args, operation=recovery_operation(args['release'], 'op-recover-r701-a1', 'offline'),
+                     execution='r701-a1')
+        self.refused(args, other)
 
 
 class CreateOnceReceiptTests(Scenario):
