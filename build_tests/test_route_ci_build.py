@@ -1048,6 +1048,16 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual((summary['result'], summary['problems']), ('PASS', []))
         self.assertEqual(summary['readiness']['units'], {'go1-26': 'VALIDATED'})
 
+    def test_a_readiness_file_of_other_inputs_than_its_report_fails_the_leg(self):
+        self.report('x86_64')
+        self.report('aarch64')
+        path = self.reports / 'factory-v2-route-ci-leg-go1-26-aarch64-r7-a2' / 'route-ci-go1-26-aarch64.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), inputs_sha256='d' * 64)))
+        rows = {row['arch']: row for row in self.judge()[0]['legs']}
+        self.assertEqual((rows['aarch64']['result'], rows['aarch64']['detail']),
+                         ('FAIL', 'the readiness file is missing or does not match the report'))
+        self.assertEqual(rows['x86_64']['result'], 'PASS')
+
     def test_a_missing_or_altered_readiness_file_fails_the_leg(self):
         self.report('x86_64')
         self.report('aarch64')
