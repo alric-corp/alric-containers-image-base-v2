@@ -4630,6 +4630,69 @@ class ScheduledDispatchTests(unittest.TestCase):
         result, slept, _ = self.read_gap(gap, gap_waits=())                       # a reader that gives no waits keeps the single reread
         self.assertEqual((result['state'], len(result['readings']), slept), ('UNKNOWN', 2, []))
 
+    def fell(self, scans_at_two, first_page2=1, writer_after=False):
+        """The listing of ``in_progress`` of the slot of 06/12 01:54Z (#179): the parent of the schedule, still running its self-healing, is
+        counted in the total and has no row of the cycle workflow in it. The first ``scans_at_two`` scans say total 2 with one row on page 1;
+        the second of them says total 1 on page 2 (the parent ended between the pages); later scans say total 1."""
+        child = {'id': 46541924815, 'path': runner.CYCLE_WORKFLOW_PATH}
+        writer = {'id': 77, 'path': runner.CYCLE_WORKFLOW_PATH}
+
+        def answer(q, calls):
+            if q['status'] != 'in_progress':
+                return None
+            scans = self.scans_of(calls)
+            if scans < scans_at_two:
+                return 200, {'total_count': 2, 'workflow_runs': [child] if q['page'] == 1 else []}
+            if scans == scans_at_two:
+                if q['page'] == 1:
+                    return 200, {'total_count': 2, 'workflow_runs': [child]}
+                return 200, {'total_count': first_page2, 'workflow_runs': []}
+            rows = [child] + ([writer] if writer_after else [])
+            return 200, {'total_count': len(rows), 'workflow_runs': rows if q['page'] == 1 else []}
+        return answer
+
+    def test_a_total_that_fell_between_pages_because_a_run_ended_waits_and_is_free_when_a_scan_is_coherent(self):
+        """#179, the cycle of 06/12 01:51Z: scan one saw total 2 and one row, the reread saw total 2 and then total 1 (the parent of the schedule
+        finished at that instant), and the guard held a destination that was free."""
+        result, slept, calls = self.read_gap(self.fell(scans_at_two=2))
+        self.assertEqual((result['state'], slept), ('FREE', [5]))
+        self.assertEqual([r['state'] for r in result['readings']], ['UNKNOWN', 'UNKNOWN', 'FREE'])
+        self.assertEqual(result['readings'][1]['reason'], 'the reported total changed between pages')
+
+    def test_a_total_that_fell_is_never_accepted_without_a_coherent_scan_and_the_waits_are_bounded(self):
+        result, slept, _ = self.read_gap(self.fell(scans_at_two=99))               # the scans never agree
+        self.assertEqual((result['state'], slept, len(result['readings'])), ('UNKNOWN', [5, 15, 30], 5))
+        result, slept, _ = self.read_gap(self.fell(scans_at_two=2, writer_after=True))   # a writer is there once the total is steady
+        self.assertEqual(result['state'], 'BUSY')
+        self.assertEqual([row['id'] for row in result['active']], [77])
+
+    def test_a_total_that_rose_between_pages_stays_a_hold_without_waiting(self):
+        child = {'id': 46541924815, 'path': runner.CYCLE_WORKFLOW_PATH}
+
+        def rose(q, calls):
+            if q['status'] == 'in_progress':
+                return 200, {'total_count': 2 if q['page'] == 1 else 3, 'workflow_runs': [child] if q['page'] == 1 else []}
+        result, slept, _ = self.read_gap(rose)
+        self.assertEqual((result['state'], slept, len(result['readings'])), ('UNKNOWN', [], 2))
+        self.assertEqual(result['reason'], 'the reported total changed between pages')
+
+    def test_a_fall_with_more_rows_than_the_total_stays_a_hold_without_waiting(self):
+        other = {'id': 5, 'path': '.github/workflows/ci.yml'}
+
+        def excess(q, calls):
+            if q['status'] == 'in_progress':
+                return 200, {'total_count': 3 if q['page'] == 1 else 2, 'workflow_runs': [other] * 3 if q['page'] == 1 else []}
+        result, slept, _ = self.read_gap(excess)
+        self.assertEqual((result['state'], slept, len(result['readings'])), ('UNKNOWN', [], 2))
+
+    def test_a_fall_with_a_spent_rate_limit_or_without_waits_does_not_wait(self):
+        self.github.last_rate = {'remaining': 0, 'reset': 1234}
+        result, slept, _ = self.read_gap(self.fell(scans_at_two=2))
+        self.assertEqual((result['state'], slept), ('UNKNOWN', []))
+        self.github.last_rate = None
+        result, slept, _ = self.read_gap(self.fell(scans_at_two=2), gap_waits=())
+        self.assertEqual((result['state'], slept), ('UNKNOWN', []))
+
     def test_each_wait_is_preceded_by_the_revalidation_and_a_refusal_there_ends_the_reading(self):
         order = []
         def gap(q, _):
@@ -4711,7 +4774,8 @@ class ScheduledDispatchTests(unittest.TestCase):
 
         with self.active_pages(shrinking), self.assertRaises(runner.Hold) as refused:
             self.handle()
-        self.assertEqual([r['state'] for r in refused.exception.evidence['readings']], ['UNKNOWN', 'UNKNOWN'])
+        # the divergence persists in every scan: the immediate reread and one after each wait (#179), and the hold stays
+        self.assertEqual([r['state'] for r in refused.exception.evidence['readings']], ['UNKNOWN'] * 5)
         self.assertEqual(self.posts, [])
 
     def test_own_child_does_not_make_a_shrinking_listing_safe_for_the_governed_consumer(self):
@@ -4725,7 +4789,7 @@ class ScheduledDispatchTests(unittest.TestCase):
         with self.active_pages(shrinking), self.assertRaises(runner.Hold) as refused:
             self.service.live(self.selected, except_child=self.child)
         self.assertEqual([(r['state'], r['active_ids']) for r in refused.exception.evidence['readings']],
-                         [('UNKNOWN', [self.child]), ('UNKNOWN', [self.child])])
+                         [('UNKNOWN', [self.child])] * 5)       # persistent: the scan, the reread and one after each wait
         self.assertEqual(refused.exception.evidence['reason'], 'the reported total changed between pages')
         self.assertEqual(self.posts, [])
 
