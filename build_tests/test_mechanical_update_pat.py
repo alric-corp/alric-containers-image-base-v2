@@ -116,6 +116,13 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(out, '')
 
 
+    def test_a_refusal_prints_only_the_fixed_reason_not_the_environment(self):
+        code, out, err = run_main(['run', '--child-stdout', '/nonexistent/x', '--', 'true'], Runner(code=254, stderr='AccessDenied'))
+        self.assertEqual(err, '::error::PAT read refused: ACCESS_DENIED\n')
+        for value in ENV.values():
+            self.assertNotIn(value, err)
+
+
 class RunTests(unittest.TestCase):
     def go(self, runner=None, **extra):
         runner = runner or Runner()
