@@ -1,0 +1,14 @@
+# Go 1.27.4, the official Linux toolchains for the alternative route of go1-27 (VERSION: see go.dev/dl).
+# The same version as Wolfi's go-1.27 1.27.4-r0 in the stable go1-27-dev image (read in the SBOM of build 47405288572).
+# Read on 2026-12-05 from https://go.dev/dl/?mode=json&include=all (field sha256 of each file); each value is
+# also the content of https://dl.google.com/go/<file>.sha256. See README.md.
+#
+# "tarball" lines must equal the official checksum of the file. "binary" lines are the SHA-256 of bin/go and
+# bin/gofmt inside each checked tarball; the recipe checks them again when it builds.
+version 1.27.4
+tarball go1.27.4.linux-amd64.tar.gz 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+tarball go1.27.4.linux-arm64.tar.gz 3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+binary x86_64 bin/go de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050
+binary x86_64 bin/gofmt 96d48ae3c8754e4a10e8f5ec2472d1344767d276e0ba6e94948c00cf8558e378
+binary aarch64 bin/go 59c65090beeda377c09007eb8fae1c6aadf0a7b551e65ee13d461092d29e8005
+binary aarch64 bin/gofmt 3ca5e23c92e957338205edb7c8a19a0c4f211b2cf606e21171925f3001d12825
