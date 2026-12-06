@@ -1139,6 +1139,14 @@ class SummaryTests(unittest.TestCase):
                 self.assertIs(type(row['known_differences']), int)
                 self.assertTrue(row['readiness_sha256'] is None or re.fullmatch('[0-9a-f]{64}', row['readiness_sha256']))
                 self.assertTrue(row['detail'] is None or isinstance(row['detail'], str))
+        # In a failed report, a stage result out of its set makes the row INFRA instead of keeping the class the report claims.
+        self.report('x86_64', result='FAIL', kind=rcb.RECIPE, failed='packages')
+        document = json.loads(path.read_text())
+        document['stages'][-1]['result'] = 'DONE'
+        path.write_text(json.dumps(document))
+        row = {row['arch']: row for row in self.judge(build='failure')[0]['legs']}['x86_64']
+        self.assertEqual((row['result'], row['class'], row['detail']),
+                         ('FAIL', 'INFRA', 'the result, class, failed stage or stage details of the report are malformed'))
         # A failed stage without a detail is read as no detail.
         self.report('x86_64', result='FAIL', kind=rcb.RECIPE, failed='packages')
         document = json.loads(path.read_text())
