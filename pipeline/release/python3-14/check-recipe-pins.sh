@@ -8,6 +8,9 @@
 # verify-release.sh ties PINS to the official Sigstore bundle; this ties the recipe to PINS. It
 # reads text only, the recipe line by line in the layout of the image-base-python-3-NN recipes.
 # The source is one tarball for every architecture, so the recipe has no conditional step.
+# A release has the patches of Wolfi that its recipe applies (patches-commit and patch lines) or, when none of them applies to
+# the official source, one "no-patches" line that names the patch that does not apply and says why (hunk-failed), and then
+# the recipe fetches and applies none. Nothing else is accepted: a PINS without patches and without the declaration is refused.
 # Prints "RESULT PASS" and exits 0, or "RESULT FAIL <code>: <reason>" and exits 1. Exit 2 is a
 # usage error. The codes are stable; the contract test asserts them.
 set -eu
@@ -24,15 +27,23 @@ pins="${2%/}/PINS"
 
 hex64() { printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{64}$'; }
 
-# 1. PINS: only known lines, one version, tarball, bundle and patches-commit, at least one patch.
-unknown="$(awk '!/^#/ && NF && $1 !~ /^(version|tarball|bundle|patches-commit|patch)$/' "${pins}")"
+# 1. PINS: only known lines, one version, tarball and bundle, and either patches-commit with at least one patch or one no-patches.
+unknown="$(awk '!/^#/ && NF && $1 !~ /^(version|tarball|bundle|patches-commit|patch|no-patches)$/' "${pins}")"
 [ -z "${unknown}" ] || fail pins "unknown line in PINS: ${unknown}"
 count() { awk -v k="$1" '$1 == k' "${pins}" | wc -l | tr -d ' '; }
-for key in version tarball bundle patches-commit; do
+for key in version tarball bundle; do
   [ "$(count "${key}")" = 1 ] || fail pins "PINS must have exactly one ${key} line"
 done
-[ "$(count patch)" -ge 1 ] || fail pins "PINS has no patch line"
-[ -z "$(awk '($1 == "version" || $1 == "patches-commit") && NF != 2; ($1 == "tarball" || $1 == "bundle" || $1 == "patch") && NF != 3' "${pins}")" ] \
+if [ "$(count no-patches)" = 0 ]; then
+  [ "$(count patches-commit)" = 1 ] || fail pins "PINS must have exactly one patches-commit line"
+  [ "$(count patch)" -ge 1 ] || fail pins "PINS has no patch line"
+else
+  [ "$(count no-patches)" = 1 ] && [ "$(count patches-commit)" = 0 ] && [ "$(count patch)" = 0 ] \
+    || fail pins "no-patches excludes patches-commit and patch, and appears once"
+  [ -z "$(awk '$1 == "no-patches" && ($3 != "hunk-failed" || $2 !~ /\.patch$/ || $2 ~ /\//)' "${pins}")" ] \
+    || fail pins "no-patches must name the patch that does not apply and say hunk-failed"
+fi
+[ -z "$(awk '($1 == "version" || $1 == "patches-commit") && NF != 2; ($1 == "tarball" || $1 == "bundle" || $1 == "patch" || $1 == "no-patches") && NF != 3' "${pins}")" ] \
   || fail pins "a PINS line has the wrong number of fields"
 
 version="$(awk '$1 == "version" { print $2 }' "${pins}")"
@@ -45,7 +56,7 @@ hex64 "${tarball_sha}" || fail pins "malformed tarball hash"
 [ "$(awk '$1 == "bundle" { print $2 }' "${pins}")" = "${tarball}.sigstore" ] || fail pins "the bundle is not ${tarball}.sigstore"
 hex64 "$(awk '$1 == "bundle" { print $3 }' "${pins}")" || fail pins "malformed bundle hash"
 commit="$(awk '$1 == "patches-commit" { print $2 }' "${pins}")"
-printf '%s\n' "${commit}" | grep -Eq '^[0-9a-f]{40}$' || fail pins "malformed patches-commit"
+[ "$(count no-patches)" = 1 ] || printf '%s\n' "${commit}" | grep -Eq '^[0-9a-f]{40}$' || fail pins "malformed patches-commit"
 [ -z "$(awk '$1 == "patch" && ($3 !~ /^[0-9a-f]+$/ || length($3) != 64 || $2 !~ /\.patch$/ || $2 ~ /\//)' "${pins}")" ] \
   || fail pins "malformed patch line"
 [ -z "$(awk '$1 == "patch" { print $2 }' "${pins}" | sort | uniq -d)" ] || fail pins "duplicate patch in PINS"
@@ -83,6 +94,7 @@ found="$(printf '%s\n' "${fetches}" | awk -v u="${source_uri}" '$1 == u { print 
 prefix="https://raw.githubusercontent.com/wolfi-dev/os/${commit}/python-3.${minor}/"
 printf '%s\n' "${fetches}" | while read -r uri sha other; do
   [ "${uri}" = "${source_uri}" ] && continue
+  [ "$(count no-patches)" = 0 ] || fail patch "PINS declares no patches and the recipe fetches ${uri}"
   case "${uri}" in
     "${prefix}"*) ;;
     *) fail fetch "fetch outside the pinned source and patches: ${uri}" ;;
@@ -101,10 +113,14 @@ applied="$(awk '
   /^      patches: \|[[:space:]]*$/ { inside = 1; steps++; next }
   inside && /^        [^ ]/ { print $1; next }
   inside { inside = 0 }
-  END { if (steps != 1) print "STEPS " steps }' "${recipe}")"
-[ "${applied}" = "$(awk '$1 == "patch" { print $2 }' "${pins}")" ] || fail patch "the patch step does not apply the patches of PINS in order"
+  END { if (steps != 1) print "STEPS " (steps + 0) }' "${recipe}")"
+if [ "$(count no-patches)" = 1 ]; then
+  [ "${applied}" = "STEPS 0" ] || fail patch "PINS declares no patches and the recipe has a patch step"
+else
+  [ "${applied}" = "$(awk '$1 == "patch" { print $2 }' "${pins}")" ] || fail patch "the patch step does not apply the patches of PINS in order"
+fi
 
 echo "source ${tarball} ${tarball_sha}"
-echo "patches $(count patch) from wolfi-dev/os ${commit}"
+if [ "$(count no-patches)" = 1 ]; then echo "patches none ($(awk '$1 == "no-patches" { print $2 }' "${pins}") does not apply)"; else echo "patches $(count patch) from wolfi-dev/os ${commit}"; fi
 echo "version ${version}"
 echo "RESULT PASS"

@@ -2,13 +2,17 @@
 # one eligible unit to cycle-dev.yml. Cron dispatch is enabled by the repository activation variable.
 # The self-healing job takes at most one step of the daily chain of #215 per slot (the detection, then the summary on
 # #214), with its intent recorded before the request; it is enabled by its own variable, SELF_HEALING_SCHEDULE_ENABLED.
+# A scheduled run is first admitted to its logical slot (#179/7429412689): at most one evaluation per slot; the other
+# opportunity of a consumed slot records only the duplicate, and neither the dispatch nor the self-healing job runs for it.
 name: Factory - Agendamento do ciclo DEV (avaliacao)
 run-name: cycle schedule ${{ github.event_name }} ${{ github.event_name == 'schedule' && 'evaluate' || inputs.mode }} at ${{ github.sha }}
 
 on:
-  # Twelve daily slots at minute 17 of the even UTC hours. The evaluator declares the same expression.
+  # Twelve daily logical slots at minute 17 of the even UTC hours, each with a second opportunity fifteen minutes later
+  # (Owner decision #179/7429412689). The evaluator declares the same expressions.
   schedule:
     - cron: '17 */2 * * *'
+    - cron: '32 */2 * * *'
   workflow_dispatch:
     inputs:
       sha:
@@ -60,6 +64,7 @@ jobs:
     outputs:
       decision_artifact_id: ${{ steps.decision_record.outputs.artifact-id }}
       decision_artifact_sha256: ${{ steps.decision_record.outputs.artifact-digest }}
+      admission: ${{ steps.admission.outputs.state }}
     permissions:
       actions: read
       contents: read
@@ -82,7 +87,7 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) ;;
             schedule)
-              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || fail "unexpected schedule expression"
+              [ "$SCHEDULE_CRON" = '17 */2 * * *' ] || [ "$SCHEDULE_CRON" = '32 */2 * * *' ] || fail "unexpected schedule expression"
               [ "$DISPATCH_UNITS" = '' ] || fail "a scheduled run evaluates the whole catalog"
               [ "$DISPATCH_INTERVAL" = 120 ] || fail "a scheduled run keeps the 120 minute interval" ;;
             *) fail "manual dispatch or the declared schedule required" ;;
@@ -155,16 +160,66 @@ jobs:
           print('core installation verified at ' + expected)
           PY
 
-      - name: Evaluate the schedule
-        timeout-minutes: 15
+      - name: Admit the run to its slot
+        id: admission
+        if: github.event_name == 'schedule'
+        timeout-minutes: 4
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SCHEDULE_CRON: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
           unset PYTHONPATH PYTHONHOME
+          mkdir "$RUNNER_TEMP/cycle-schedule-admission" "$RUNNER_TEMP/cycle-schedule-record"
+          # Before anything of the catalog is read (#179/7429412689): the artifact named by the logical slot says whether the
+          # slot is free (ADMITTED), already consumed (DUPLICATE) or not proven (HOLD, exit 3, its decision record is written).
+          "$RUNNER_TEMP/cycle-schedule-venv/bin/python" -I -B "$GITHUB_WORKSPACE/pipeline/scripts/cycle_schedule.py" admit \
+            --sha "$DISPATCH_SHA" --out-dir "$RUNNER_TEMP/cycle-schedule-admission" \
+            --record-dir "$RUNNER_TEMP/cycle-schedule-record"
+
+      - name: Record the slot admission
+        id: admission_record
+        if: steps.admission.outputs.state == 'ADMITTED'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-admission-${{ steps.admission.outputs.slot_key }}
+          path: ${{ runner.temp }}/cycle-schedule-admission/admission.json
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 90
+
+      - name: Record the duplicate of the slot
+        if: steps.admission.outputs.state == 'DUPLICATE'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cycle-schedule-duplicate-${{ steps.admission.outputs.slot_key }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cycle-schedule-admission/duplicate.json
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 90
+
+      - name: Evaluate the schedule
+        timeout-minutes: 15
+        if: github.event_name == 'workflow_dispatch' || steps.admission_record.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          ADMISSION_ID: ${{ steps.admission_record.outputs.artifact-id }}
+          ADMISSION_SHA256: ${{ steps.admission_record.outputs.artifact-digest }}
+          ADMISSION_READS: ${{ steps.admission.outputs.reads }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
           python="$RUNNER_TEMP/cycle-schedule-venv/bin/python"
-          mkdir "$RUNNER_TEMP/cycle-schedule-record"
+          mkdir -p "$RUNNER_TEMP/cycle-schedule-record"
+          # A scheduled evaluation lists the admission of its slot again and requires exactly the artifact uploaded above.
+          admission=()
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            admission=(--admission-artifact-id "$ADMISSION_ID" --admission-artifact-sha256 "$ADMISSION_SHA256"
+                       --admission-reads "$ADMISSION_READS")
+          fi
           # The origin declaration is the file of this commit (D42; its evidence is next to it) and the evaluator refuses a
           # scheduled run that reads any other. The evaluator only reads (GET) and writes the record. It runs isolated: no
           # PYTHONPATH, no user site, no script folder on the path; its components are loaded by file from the checkout. It ends by its own clock
@@ -176,11 +231,12 @@ jobs:
             --cli "$RUNNER_TEMP/cycle-schedule-venv/bin/distroless-factory" \
             --workflows "$GITHUB_WORKSPACE/.github/workflows" --root "$GITHUB_WORKSPACE" \
             --origins "$GITHUB_WORKSPACE/pipeline/route-origins.json" \
-            --out-dir "$RUNNER_TEMP/cycle-schedule-record"
+            --out-dir "$RUNNER_TEMP/cycle-schedule-record" "${admission[@]}"
 
       - name: Upload the decision record
         id: decision_record
-        if: always()
+        # A duplicate of a consumed slot has no decision: its receipt is the record.
+        if: always() && steps.admission.outputs.state != 'DUPLICATE'
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -193,7 +249,7 @@ jobs:
   dispatch:
     name: Dispatch the eligible DEV cycle
     needs: evaluate
-    if: github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.execute_selected == true))
+    if: github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && vars.CYCLE_DEV_SCHEDULE_ENABLED == 'true' && needs.evaluate.outputs.admission == 'ADMITTED') || (github.event_name == 'workflow_dispatch' && inputs.execute_selected == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -396,7 +452,8 @@ jobs:
 
   self-healing:
     name: Advance the daily self-healing chain
-    # after the cycle dispatch (which waits for the evaluation): a cycle it dispatched is an active run here
+    # after the cycle dispatch (which waits for the evaluation): a cycle it dispatched is an active run here. Only the run that
+    # holds the admission of its slot takes a step (the script reads it): the other opportunity of a consumed slot never does.
     needs: dispatch
     if: "!cancelled() && github.ref == 'refs/heads/develop' && ((github.event_name == 'schedule' && vars.SELF_HEALING_SCHEDULE_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.self_healing_step == true))"
     runs-on: ubuntu-24.04
@@ -416,7 +473,7 @@ jobs:
           [[ "$GITHUB_REF" == refs/heads/develop ]] || exit 2
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/cycle-schedule.yml@$GITHUB_REF" ]] || exit 2
           case "$GITHUB_EVENT_NAME" in
-            schedule) [[ "$SELF_HEALING_SCHEDULE_ENABLED" == true && "$SCHEDULE_CRON" == '17 */2 * * *' ]] || exit 2 ;;
+            schedule) [[ "$SELF_HEALING_SCHEDULE_ENABLED" == true && ( "$SCHEDULE_CRON" == '17 */2 * * *' || "$SCHEDULE_CRON" == '32 */2 * * *' ) ]] || exit 2 ;;
             workflow_dispatch) [[ "$SELF_HEALING_STEP" == true ]] || exit 2 ;;
             *) exit 2 ;;
           esac

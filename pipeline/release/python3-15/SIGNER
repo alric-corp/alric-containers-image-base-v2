@@ -1,0 +1,11 @@
+# Sigstore identity of the CPython 3.15 release manager, as python.org publishes it.
+# Source: https://www.python.org/downloads/metadata/sigstore/ , table "Release / PEP / Release
+# manager / OIDC Issuer", row 3.15 (PEP 790), read on 2026-12-05, page SHA-256
+# 07af78bd18c2100325c7aff555d4e851590b9a568c2e910e42102fbb0f9f5a44.
+#
+# Every 3.15 release bundle must carry this e-mail as the certificate SAN and this OIDC issuer.
+# verify-release.sh passes both to the verifier; the contract test reads both from the bundle
+# certificate. A change of release manager or issuer is a reviewed change of this file.
+series 3.15
+identity hugo@python.org
+issuer https://github.com/login/oauth

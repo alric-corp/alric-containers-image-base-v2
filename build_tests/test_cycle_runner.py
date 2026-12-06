@@ -4188,6 +4188,8 @@ class ScheduledDispatchTests(unittest.TestCase):
                                             'budget': {'cycle_runs_per_day': {'limit': 12}}}, 'cycle-schedule-decision.json'))
         self.service = runner.ScheduledDispatch(SHA, parent, 1, artifact, self.github.artifacts[artifact]['digest'][7:],
                                                  self.github, self.github, lambda: self.now)
+        self.slept = []                  # the waits of the rereads of a count gap (#179): never slept in a test
+        self.service.gap_sleep = self.slept.append
         self.service.schedule.scheduled_selection = lambda record, **context: self.selected
         self.service.schedule.scheduled_pin_requests = lambda record, **context: self.pins
         self.folder = Path(self.temp.name) / str(parent)
@@ -4565,13 +4567,96 @@ class ScheduledDispatchTests(unittest.TestCase):
         self.assertIn('managed destination reread', log.getvalue())
         self.assertEqual((len(self.posts), (self.folder / 'intent.json').read_bytes()), (1, original))
 
+    def scans_of(self, calls):
+        return len([call for call in calls if call == ('in_progress', 1)])
+
+    def test_a_queued_count_without_rows_that_clears_after_the_waits_is_free_and_submits_once(self):
+        """#179, the slot of 05/12 02:17Z: ``queued`` said total 1 with no row in two readings one second apart, and the guard held a free destination."""
+        self.mode = 'ack'
+        self.prepare()
+        original = (self.folder / 'intent.json').read_bytes()
+
+        def lag(query, calls):
+            if query['status'] == 'queued' and self.scans_of(calls) <= 2:       # the scan and the immediate reread both see it
+                return 200, {'total_count': 1, 'workflow_runs': []}
+        with self.active_pages(lag) as calls, contextlib.redirect_stdout(io.StringIO()) as log:
+            self.handle()
+        self.assertEqual(self.scans_of(calls), 4)                      # scan, reread, the scan after the first wait (coherent), and the read of the submission
+        self.assertEqual(self.slept, [runner.DESTINATION_GAP_WAITS[0]])
+        self.assertIn('managed destination reread', log.getvalue())
+        self.assertEqual((len(self.posts), (self.folder / 'intent.json').read_bytes()), (1, original))
+
+    def read_gap(self, answer, **over):
+        slept = []
+        kwargs = dict(gap_waits=runner.DESTINATION_GAP_WAITS, sleep=slept.append, except_child=46541924815)
+        kwargs.update(over)
+        with self.active_pages(answer) as calls:
+            result = runner.read_active_destination(self.github, R, [runner.CYCLE_WORKFLOW_PATH], **kwargs)
+        return result, slept, calls
+
+    def test_the_waits_are_for_a_count_gap_only_and_every_other_doubt_stops_at_the_immediate_reread(self):
+        child = {'id': 46541924815, 'path': runner.CYCLE_WORKFLOW_PATH}
+        writer = {'id': 77, 'path': runner.CYCLE_WORKFLOW_PATH}
+
+        def gap(q, _):
+            return 200, {'total_count': 1, 'workflow_runs': []}
+        result, slept, _ = self.read_gap(gap)                                     # the control: the gap alone waits, three times
+        self.assertEqual((result['state'], len(result['readings']), slept), ('UNKNOWN', 5, [5, 15, 30]))
+        self.assertEqual(sum(runner.DESTINATION_GAP_WAITS), 50)                    # the whole wait is under a minute
+
+        def writer_seen(q, calls):                                                 # a writer seen in a scan that then looks short
+            if q['status'] == 'queued':
+                return 200, {'total_count': 2, 'workflow_runs': [writer]}
+        def page_problem(q, _):
+            return 500, {}
+        def changed_total(q, calls):
+            if q['status'] == 'in_progress':
+                return 200, {'total_count': 2 if q['page'] == 1 else 3, 'workflow_runs': [child] if q['page'] == 1 else [child, writer]}
+        def excess(q, _):
+            return 200, {'total_count': 1, 'workflow_runs': [child, writer]}
+        def several_pages(q, _):                                                   # a total of more than one page is never a "gap"
+            return 200, {'total_count': 250, 'workflow_runs': []}
+        for name, answer in (('writer seen', writer_seen), ('page problem', page_problem), ('changed total', changed_total),
+                             ('excess rows', excess), ('several pages', several_pages)):
+            with self.subTest(name):
+                result, slept, _ = self.read_gap(answer)
+                self.assertNotEqual(result['state'], 'FREE')
+                self.assertEqual(slept, [], name)
+                self.assertLessEqual(len(result['readings']), 2)
+        self.github.last_rate = {'remaining': 0, 'reset': 1234}                    # a spent rate limit does not wait for more reads
+        result, slept, _ = self.read_gap(gap)
+        self.assertEqual((result['state'], slept), ('UNKNOWN', []))
+        self.github.last_rate = None
+        result, slept, _ = self.read_gap(gap, gap_waits=())                       # a reader that gives no waits keeps the single reread
+        self.assertEqual((result['state'], len(result['readings']), slept), ('UNKNOWN', 2, []))
+
+    def test_each_wait_is_preceded_by_the_revalidation_and_a_refusal_there_ends_the_reading(self):
+        order = []
+        def gap(q, _):
+            return 200, {'total_count': 1, 'workflow_runs': []}
+        slept = []
+        with self.active_pages(gap):
+            result = runner.read_active_destination(self.github, R, [runner.CYCLE_WORKFLOW_PATH], gap_waits=(5, 15, 30),
+                                                    sleep=lambda seconds: (order.append(('sleep', seconds)), slept.append(seconds)),
+                                                    before_wait=lambda: order.append('revalidate'))
+        self.assertEqual(order, ['revalidate', ('sleep', 5), 'revalidate', ('sleep', 15), 'revalidate', ('sleep', 30)])
+
+        def refused():
+            raise runner.Hold('SCHEDULE_SELECTION_CHANGED', 'moved')
+        with self.active_pages(gap), self.assertRaises(runner.Hold) as stopped:
+            runner.read_active_destination(self.github, R, [runner.CYCLE_WORKFLOW_PATH], gap_waits=(5,), sleep=slept.append,
+                                           before_wait=refused)
+        self.assertEqual(stopped.exception.code, 'SCHEDULE_SELECTION_CHANGED')
+
     def test_persistent_page_mismatch_keeps_the_intent_and_no_child_can_be_submitted_by_a_later_parent(self):
         self.prepare()
         with self.active_pages(lambda query, _: inconsistent(query)) as calls, self.assertRaises(runner.Hold) as refused:
             self.handle()
-        self.assertEqual(calls, [('in_progress', 1)] * 2)
+        self.assertEqual(calls, [('in_progress', 1)] * 5)         # the scan, the immediate reread and one more after each wait
+        self.assertEqual(self.slept, list(runner.DESTINATION_GAP_WAITS))
         error = refused.exception
         self.assertEqual((error.code, error.evidence['state']), ('SCHEDULE_DESTINATION_NOT_FREE', 'UNKNOWN'))
+        self.assertEqual(len(error.evidence['readings']), 5)      # every reading is in the evidence
         for reading in error.evidence['readings']:
             self.assertEqual(reading['active_ids'], [])
             self.assertEqual(untimed(reading['listings']), [{'status': 'in_progress', 'page': 1, 'http': 200,
@@ -4833,9 +4918,9 @@ class ScheduledDispatchTests(unittest.TestCase):
                 reason = 'a managed workflow is active' if state == 'BUSY' else 'the listing was not read to its end'
                 self.assertEqual(evidence['reason'], reason)
                 self.assertTrue(all(r['reason'] == reason for r in evidence['readings']))
-                self.assertEqual([r['active_ids'] for r in evidence['readings']], [active] if state == 'BUSY' else [[], []])
+                self.assertEqual([r['active_ids'] for r in evidence['readings']], [active] if state == 'BUSY' else [[]] * 5)
                 self.assertEqual(scans, [[(status, 1) for status in adapter.ACTIVE_STATUSES]] if state == 'BUSY'
-                                 else [[('in_progress', 1)] * 2])
+                                 else [[('in_progress', 1)] * 5])
                 for observation in evidence['readings']:
                     self.assertEqual(observation['listings'][0]['rate'], {'remaining': 19, 'reset': 1234})
                 # The evaluator also sees earlier records that lack these diagnostics.
@@ -4985,6 +5070,25 @@ class ScheduledDispatchTests(unittest.TestCase):
                 self.assertIn(record['hold']['cause'], summary)
                 self.assertNotIn('COBRANCA_REAL', err + out + summary)
         self.assertEqual(self.github.dispatches, [])
+
+    def test_every_reviewed_preflight_pin_is_the_sha256_of_its_file_in_this_repository(self):
+        """#179 (05/12, 12:17Z): the lock of apko (#384) changed build-scan-publish-dev.yml and not its pin, and every scheduled cycle held at
+        GOVERNED_PREFLIGHT_NOT_INTEGRATED. A pin that is not the file of the commit is a red CI, not a held slot."""
+        pins = dict(runner.PREFLIGHT_FILES)
+        for writer, expected in runner.RECOVERY_PREFLIGHT.items():
+            pins[f'.github/workflows/{runner.STAGE_WORKFLOW[writer]}'] = expected
+        self.assertEqual(len(pins), len(runner.PREFLIGHT_FILES) + len(runner.RECOVERY_PREFLIGHT))      # six different files, none shared
+        for name, expected in pins.items():
+            with self.subTest(name):
+                self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected,
+                                 f'{name} changed: review it and move its pin in cycle_runner.py')
+        for writer in ('build', *runner.RECOVERY_PREFLIGHT):                                             # the rollout of the real checkout
+            with self.subTest(rollout=writer):
+                try:
+                    self.service.rollout(ROOT, writer=writer)
+                except runner.Hold as hold:                  # a later check (the foundation, by the clock) may hold; not the binding
+                    self.assertNotEqual(hold.evidence and hold.evidence.get('cause') or hold.code, 'GOVERNED_PREFLIGHT_NOT_INTEGRATED')
+                    self.assertNotIn('first-writer binding', str(hold))
 
     def test_unknown_rollout_blocks_and_manual_event_needs_explicit_opt_in(self):
         with self.assertRaisesRegex(runner.Hold, 'first-writer binding'):
