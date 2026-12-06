@@ -246,20 +246,43 @@ class ChainInputGuardTest(ChainTestCase):
                 self.store.replace(DEST, b'x', bad)
         self.assertEqual(self.put_count(), 0)
 
+    def test_replace_of_a_version_that_is_not_in_the_chain_is_a_mismatch_and_writes_nothing(self):
+        self.manager.acquire(DEST, 'run-1')
+        before = dict(self.port.objects)
+        puts = self.put_count()
+        for bad in ('2', '5', '999999999998'):
+            with self.assertRaises(ls.VersionMismatch):
+                self.store.replace(DEST, b'x', bad)
+        with self.assertRaises(ls.VersionMismatch):
+            chain.CreateOnceChainLeaseStore(self.port, PREFIX).replace('empty-dest', b'x', '1')
+        self.assertEqual((self.port.objects, self.put_count()), (before, puts))
+        self.assertEqual(self.store.read(DEST)[1], '1')          # the chain is still readable
+        self.assertEqual(self.store.replace(DEST, b'y', '1'), '2')
+
+    def test_replace_get_that_times_out_is_unknown_and_writes_nothing(self):
+        self.manager.acquire(DEST, 'run-1')
+        puts = self.put_count()
+
+        def boom(key):
+            raise TimeoutError('slow')
+        self.port.get = boom
+        with self.assertRaises(ls.StoreIndeterminate):
+            self.store.replace(DEST, b'x', '1')
+        self.assertEqual(self.put_count(), puts)
+
     def test_the_last_representable_version_cannot_be_extended(self):
+        self.port.objects[f'{self.key}999999999999.json'] = b'x'      # the version exists; only seq+1 is out of range
         with self.assertRaises(ValueError):
             self.store.replace(DEST, b'x', '999999999999')
         self.assertEqual(self.put_count(), 0)
 
     def test_bad_destination_prefix_and_data_are_refused(self):
-        for dest in ('', 'a/b', '../x', 'a b', None):
+        for dest in ('', 'a/b', '../x', 'a b', None, '.', '..'):
             for call in (lambda d=dest: self.store.read(d), lambda d=dest: self.store.create(d, b'x'),
                          lambda d=dest: self.store.replace(d, b'x', '1')):
                 with self.assertRaises(ValueError):
                     call()
-        for prefix in ('', '/a', 'a/', 'a//b', 'a b', '..', None, 'a/b/c/d/e'):
-            if prefix == '..':
-                continue            # dots are allowed in a name; the folder is still under the prefix
+        for prefix in ('', '/a', 'a/', 'a//b', 'a b', '..', '.', 'a/..', './a', 'a/./b', None, 'a/b/c/d/e'):
             with self.assertRaises(ValueError):
                 chain.CreateOnceChainLeaseStore(self.port, prefix)
         for data in ('text', None, bytearray(b'x')):
@@ -298,6 +321,11 @@ class ChainInvalidChainTest(ChainTestCase):
         self.port.objects[f'{self.key}000000000003.json'] = self.valid(3)
         self.advance(TTL)
         self.acquire_refused(ls.LeaseRecordInvalid)
+
+    def test_a_listed_key_that_is_not_text_holds_without_a_crash(self):
+        for key in (b'bytes', 7, None):
+            self.port.list_prefix = lambda prefix, k=key: [k]
+            self.acquire_refused(ls.LeaseRecordInvalid)
 
     def test_an_unreadable_record_is_never_overwritten(self):
         self.port.objects[f'{self.key}000000000001.json'] = b'not json'
