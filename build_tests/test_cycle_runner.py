@@ -4053,8 +4053,10 @@ class GovernedManualResumeTests(ResumeCase):
 
 
 class GovernedRecoveryTests(unittest.TestCase):
-    def run_failure(self, workflow, conclusion, clear=False, *, independent=True):
+    def run_failure(self, workflow, conclusion, clear=False, *, independent=True, shape=None):
         github = FakeGitHub()
+        if shape:
+            shape(github, workflow)
         if independent:
             def publish_report(run, inputs, name, units):
                 FakeGitHub.after(github, run, inputs, name, units)
@@ -4153,6 +4155,24 @@ class GovernedRecoveryTests(unittest.TestCase):
                 github, record = self.run_failure(workflow, conclusion)
                 self.assertEqual(record['outcome'], 'HOLD')
                 self.assertEqual(sum(item['path'].endswith(f'/{workflow}/dispatches') for item in github.dispatches), 1)
+
+    def test_governed_cycle_holds_when_the_register_writer_is_cancelled_mid_step_and_dispatches_once(self):
+        # Ungoverned, the same failure is REMEDIATE and the stage is run again (see RetryTests). Governed, the
+        # service cannot rule out a deliberate cancellation: HOLD, one dispatch, record and decision kept.
+        # ``clear=True`` would let a second dispatch succeed, so a wrongly allowed repeat shows as a COMPLETE cycle.
+        workflow = 'release-register-dev.yml'
+        github, record = self.run_failure(workflow, 'cancelled', clear=True, shape=writer_cancelled_mid_step)
+        self.assertEqual(record['outcome'], 'HOLD', 'a repeat of the register stage was allowed')
+        self.assertEqual((record['hold']['code'], record['hold']['stage']), ('GOVERNED_CANCELLED', 'register'))
+        self.assertEqual(sum(item['path'].endswith(f'/{workflow}/dispatches') for item in github.dispatches), 1)
+        self.assertEqual([item['path'].split('/')[-2] for item in github.dispatches], list(CHAIN_ORDER[:3]))
+        register = record['stages'][-1]                       # the failed run stays in the record, not erased
+        self.assertEqual((register['stage'], register['conclusion']), ('register', 'cancelled'))
+        self.assertNotIn('retried_runs', register)
+        row = record['decisions'][-1]                         # the policy said REMEDIATE/RECONCILE; the guard refused it
+        self.assertEqual((row['code'], row['effect'], row['policy'], row['action'], row['executed'], row['hold']),
+                         ('INTERRUPTED_OPERATION', 'UNKNOWN', 'REMEDIATE', 'RECONCILE', None, 'GOVERNED_CANCELLED'))
+        self.assertNotIn('dev_result', record)
 
     def test_persistent_transient_failures_stop_at_the_policy_attempt_limit(self):
         github, record = self.run_failure('consumer-smoke-dev.yml', 'timed_out')
