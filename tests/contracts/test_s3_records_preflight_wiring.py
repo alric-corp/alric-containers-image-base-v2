@@ -139,7 +139,9 @@ class WiringTests(unittest.TestCase):
                 _, _, source, _ = WRITERS[name]
                 projection = next(step for step in STEPS[name] if step.get('id') == 'public_reports')
                 self.assertIn(f'"{source}" "$base/public" "$base/config/dev.toml"', projection['run'])
-                self.assertEqual(STEPS[name][-1]['with']['path'], '${{ runner.temp }}/factory-v2/public/')
+                expected = ('${{ steps.public_reports.outputs.path }}' if name == 'promote-dev.yml'
+                            else '${{ runner.temp }}/factory-v2/public/')
+                self.assertEqual(STEPS[name][-1]['with']['path'], expected)
         self.assertIn('python3 -I - "$base/reports" "$base/public" <<\'PY\'', TEXTS['approve-policy-dev.yml'])
         self.assertIn('path: ${{ runner.temp }}/factory-v2/public/', TEXTS['approve-policy-dev.yml'])
 

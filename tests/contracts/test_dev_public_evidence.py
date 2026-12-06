@@ -51,8 +51,9 @@ class PublicEvidenceTests(unittest.TestCase):
         binaries = self.temp / "bin"
         binaries.mkdir()
         (binaries / "python3").symlink_to(sys.executable)
+        self.outputs = self.temp / "outputs"
         self.env = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}",
-                        RUNNER_TEMP=str(self.temp), GITHUB_WORKSPACE=str(ROOT))
+                        RUNNER_TEMP=str(self.temp), GITHUB_WORKSPACE=str(ROOT), GITHUB_OUTPUT=str(self.outputs))
 
     def project(self, workflow):
         prepare = next(step for step in steps(workflow) if step.get("id") == "public_reports")
@@ -70,6 +71,8 @@ class PublicEvidenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assert_private(result.stdout + result.stderr)
         self.assertEqual(file_bytes(source), blobs)
+        if workflow == "promote-dev":
+            self.assertEqual(self.outputs.read_text(), f"path={self.public}/\n")
         public = file_bytes(self.public)
         self.assertEqual(public.keys(), blobs.keys())
         for body in public.values():
@@ -136,6 +139,7 @@ class PublicEvidenceTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assert_private(result.stdout + result.stderr)
         self.assertFalse(self.public.exists())
+        self.assertFalse(self.outputs.exists())
 
     def test_no_partial_upload_if_an_operational_record_needs_redaction(self):
         source = self.base / "run"
@@ -162,8 +166,12 @@ class PublicEvidenceTests(unittest.TestCase):
                 prepare, upload = steps(workflow)[-2:]
                 self.assertEqual(prepare["if"], "always()")
                 self.assertEqual(prepare["id"], "public_reports")
-                self.assertEqual(upload["if"], "${{ always() && steps.public_reports.outcome == 'success' }}")
-                self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/factory-v2/public/")
+                if workflow == "promote-dev":
+                    self.assertEqual(upload["if"], "always()")
+                    self.assertEqual(upload["with"]["path"], "${{ steps.public_reports.outputs.path }}")
+                else:
+                    self.assertEqual(upload["if"], "${{ always() && steps.public_reports.outcome == 'success' }}")
+                    self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/factory-v2/public/")
                 for step in steps(workflow):
                     for name, expression in step.get("env", {}).items():
                         if isinstance(expression, str) and "vars.FACTORY_V2_DEV_" in expression:
@@ -173,6 +181,25 @@ class PublicEvidenceTests(unittest.TestCase):
                         if step["name"] == "Register the Release create-once and read it back")
         self.assertNotIn('cat "$base/run/register.json"', register["run"])
         self.assertIn('echo "register-release: exit status', register["run"])
+
+    def test_promotion_config_mismatch_is_refused_before_shared_preparation(self):
+        guard = next(step for step in steps("promote-dev") if step["name"] == "Check the dispatch inputs")
+        repository = guard["env"]["AUTHORIZED_REPOSITORY"]
+        ref = guard["env"]["AUTHORIZED_REF"]
+        workflow = guard["env"]["AUTHORIZED_WORKFLOW"]
+        for matches, expected in (("true", 0), ("false", 1)):
+            with self.subTest(matches=matches):
+                env = dict(self.env, AUTHORIZED_REPOSITORY=repository, AUTHORIZED_REF=ref,
+                           AUTHORIZED_WORKFLOW=workflow, GITHUB_REPOSITORY=repository, GITHUB_REF=ref,
+                           GITHUB_WORKFLOW_REF=f"{repository}/{workflow}@{ref}",
+                           GITHUB_EVENT_NAME="workflow_dispatch", DISPATCH_SHA="1" * 40,
+                           GITHUB_SHA="1" * 40, DISPATCH_RELEASE="r101-a1", DISPATCH_WINDOW="window-test",
+                           DISPATCH_CONFIG_SHA256="2" * 64, DISPATCH_RESUME="false",
+                           DEV_CONFIG_MATCHES=matches)
+                result = subprocess.run(["bash", "-c", guard["run"]], env=env, capture_output=True)
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(b"inputs accepted" in result.stdout, matches == "true")
+                self.assert_private(result.stdout + result.stderr)
 
     def test_cycle_hands_only_the_three_values_to_python_without_a_log_line(self):
         step = next(step for step in steps("cycle-dev") if step["name"] == "Run the cycle")

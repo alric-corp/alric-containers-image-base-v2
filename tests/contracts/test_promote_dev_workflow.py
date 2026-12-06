@@ -270,12 +270,15 @@ class PermissionTests(unittest.TestCase):
         self.assertTrue(legacy_name_in('x: Sample-Legacy-Role-1', digests))
         self.assertFalse(legacy_name_in('x: sample-legacy-rol', digests))
 
-    def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
+    def test_config_variables_are_compared_before_the_shared_preparation(self):
         # The config variables are only used in a boolean comparison. The actual values come in as
         # masked inputs, including the registry ID used for option-B pre-fetch.
         uses = [(step['name'], name) for step in STEPS for name in step.get('env', {})
                 if 'vars.' in str(step['env'][name])]
-        self.assertEqual(uses, [('Prepare the configuration and the profiles', 'DEV_CONFIG_MATCHES')])
+        self.assertEqual(uses, [('Check the dispatch inputs', 'DEV_CONFIG_MATCHES')])
+        guard = _step('Check the dispatch inputs')
+        self.assertIn('[ "$DEV_CONFIG_MATCHES" = true ] || fail', guard['run'])
+        self.assertNotIn('DEV_CONFIG_MATCHES', PREPARE)
         env = _step('Prepare the configuration and the profiles')['env']
         for variable, secret in (
             ('FACTORY_V2_DEV_ACCOUNT', 'DEV_CONFIG_ACCOUNT'),
@@ -283,7 +286,8 @@ class PermissionTests(unittest.TestCase):
             ('FACTORY_V2_DEV_RECORDS_BUCKET', 'DEV_CONFIG_BUCKET'),
         ):
             self.assertEqual(env[variable], '${{ secrets.' + secret + ' }}')
-            self.assertIn('secrets.' + secret + ' == vars.' + variable, env['DEV_CONFIG_MATCHES'])
+            self.assertIn('secrets.' + secret + ' == vars.' + variable,
+                          guard['env']['DEV_CONFIG_MATCHES'])
         prefetch = _step("Option B - pre-fetch each candidate's OCI layout by digest")['env']
         self.assertEqual(prefetch['FACTORY_V2_DEV_ACCOUNT'], '${{ secrets.DEV_CONFIG_ACCOUNT }}')
         self.assertEqual(TEXT.count('vars.FACTORY_V2_DEV_OPTION_B'), 3)
@@ -387,7 +391,7 @@ class OrderTests(unittest.TestCase):
             ('Option B - prove the no-network namespace has only loopback and no route', option_b),
             ("Option B - pre-fetch each candidate's OCI layout by digest", option_b),
             ('Prepare the public reports', 'always()'),
-            ('Upload the reports (retention RD-09)', "${{ always() && steps.public_reports.outcome == 'success' }}")])
+            ('Upload the reports (retention RD-09)', 'always()')])
         self.assertIs(STEPS[-1], _step('Upload the reports (retention RD-09)'))
         self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
         for function in ('cancelled()', 'failure()', 'success()'):
@@ -535,7 +539,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_the_upload_keeps_only_the_reports(self):
         upload = _step('Upload the reports (retention RD-09)')['with']
-        self.assertEqual(upload['path'], '${{ runner.temp }}/factory-v2/public/')
+        self.assertEqual(upload['path'], '${{ steps.public_reports.outputs.path }}')
         self.assertEqual(upload['retention-days'], 90)
         self.assertIs(upload['include-hidden-files'], False)
         self.assertIn('# RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json', TEXT)

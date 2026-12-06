@@ -352,7 +352,7 @@ PREFLIGHT_FILES = {
 RECOVERY_PREFLIGHT = {
     'register': 'cdccaf26b48170212b17a2ba5b30dcf18a76fe284c429434ad183aab4e7520f4',
     'approve': 'a7fb57ce436e84fe95eb75219b2ab7b5429c9c00271f4e18d7bff8f3d994a592',
-    'promote': 'ae05b83ae1576fd8ad83a1a87c7cfabd42629440fdd2a99fa1dc3331897eb4d9',
+    'promote': '5e0b87bb2616b16e4483a3c5ede92431705de19513ed142f84674f215980a67e',
 }
 # GitHub Actions permits a rerun within 30 days of creation and execution for up to 35 days including waits.
 # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
