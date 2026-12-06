@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = 'self-healing-detection-dev.yml'
 ORIGIN = 'alric-corp/alric-containers-image-base-v2'
 PREFIX = 'self-healing-detection-r'
+MONITOR_PREFIX = 'self-healing-wolfi-monitor-r'
 # the intent of the scheduled link of #215 only names the run; empty, the title is the one of before
 TITLE = "run-name: detecta DEV at ${{ github.sha }}${{ inputs.intent && format(' intent {0}', inputs.intent) || '' }}"
 
@@ -80,8 +81,24 @@ class DetectorWorkflowTest(unittest.TestCase):
                       self.steps['Record missing detection evidence']['run'])
         policy = json.loads((ROOT / '.github/artifact-retention.json').read_bytes())
         rows = [row for row in policy['artifacts'] if row['workflow'] == WORKFLOW]
-        self.assertEqual(rows, [{'workflow': WORKFLOW, 'name_prefix': PREFIX, 'retention_days': 90, 'basis': 'RD-09'}])
+        self.assertEqual(rows, [{'workflow': WORKFLOW, 'name_prefix': prefix, 'retention_days': 90, 'basis': 'RD-09'}
+                                for prefix in (PREFIX, MONITOR_PREFIX)])
         self.assertEqual(report['with']['retention-days'], rows[0]['retention_days'])
+
+    def test_monitor_publishes_its_own_report_and_provenance_after_the_detector(self):
+        scan = self.steps['Scan the SPDX and capture the detection']
+        self.assertEqual(scan['id'], 'detect')
+        self.assertIn('[ -f "$monitor/relatorio.json" ] && [ -f "$monitor/procedencia.json" ]', scan['run'])
+        self.assertIn("echo 'monitor_report=true' >> \"$GITHUB_OUTPUT\"", scan['run'])
+        upload = self.steps['Upload the Wolfi monitor evidence']
+        self.assertEqual(upload['if'], "${{ !cancelled() && steps.detect.outputs.monitor_report == 'true' }}")
+        self.assertEqual(upload['with']['name'], MONITOR_PREFIX + '${{ github.run_id }}-a${{ github.run_attempt }}')
+        self.assertEqual(upload['with']['path'].splitlines(), [
+            '${{ runner.temp }}/self-healing-monitor/relatorio.json',
+            '${{ runner.temp }}/self-healing-monitor/procedencia.json',
+        ])
+        self.assertEqual(upload['with']['retention-days'], 90)
+        self.assertEqual(upload['with']['if-no-files-found'], 'error')
 
 
 if __name__ == '__main__':
