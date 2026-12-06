@@ -16,7 +16,10 @@ Guards of the adapter, each with a mutant in its test:
   * ``read`` lists the destination's folder and refuses (``LeaseRecordInvalid``) a name outside the
     pattern or a hole in the sequence, instead of choosing among them; nothing is repaired;
   * a listed version that cannot be read is ``StoreIndeterminate``, not "absent";
-  * a bad ``expected_version`` is refused before any write;
+  * a bad ``expected_version`` is refused before any write, and so is one that is not in the chain
+    (``VersionMismatch``: writing seq n+1 over a missing n would leave a hole nothing can close);
+  * ``.`` and ``..`` are refused as destination and prefix segments; a non-text listed key is
+    ``LeaseRecordInvalid``;
   * a timeout or connection error of the port is ``StoreIndeterminate`` (unknown effect), never a
     conclusive answer; ``LeaseManager`` then re-reads before it believes anything;
   * a clock reading that is not a finite number is ``StoreIndeterminate``.
@@ -61,13 +64,15 @@ lease = _load_lease()
 _PREFIX = re.compile(r'[A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64}){0,3}')
 _VERSION = re.compile(r'[1-9][0-9]{0,11}')
 _UNKNOWN_ERRORS = (TimeoutError, ConnectionError)
+_DOTS = frozenset({'.', '..'})     # path segments that mean something to a file-system port
 
 
 class ObjectPort:
     """Port of create-only objects. There is deliberately no ``delete`` and no conditional replace.
 
-    ``get(key)`` returns bytes or None. ``list_prefix(prefix)`` returns the keys that start with
-    ``prefix``. ``put_if_absent(key, data)`` writes only if the key does not exist, atomically with the
+    ``get(key)`` returns bytes or None. ``list_prefix(prefix)`` returns ALL the keys that
+    start with ``prefix``: a truncated (paged) listing makes ``read`` see an old version. Writes stay safe
+    (they are create-only), but a real port must page to the end (a requirement of F1). ``put_if_absent(key, data)`` writes only if the key does not exist, atomically with the
     check: it raises ``AlreadyExists`` otherwise, and ``StoreIndeterminate`` (or a timeout or connection
     error) when the effect is unknown. ``server_time()`` is the store's clock.
     """
@@ -87,13 +92,14 @@ class ObjectPort:
 
 class CreateOnceChainLeaseStore(lease.LeaseStore):
     def __init__(self, objects, prefix):
-        if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix):
+        if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix) or _DOTS & set(prefix.split('/')):
             raise ValueError('invalid prefix')
         self._objects = objects
         self._prefix = prefix
 
     def _folder(self, destination):
-        if not isinstance(destination, str) or not lease._DESTINATION.fullmatch(destination):
+        if not isinstance(destination, str) or not lease._DESTINATION.fullmatch(destination) \
+                or destination in _DOTS:
             raise ValueError('invalid destination name')
         return f'{self._prefix}/{destination}/'
 
@@ -109,7 +115,7 @@ class CreateOnceChainLeaseStore(lease.LeaseStore):
         name = re.compile(re.escape(folder) + r'([0-9]{12})\.json')
         found = []
         for key in self._call(self._objects.list_prefix, folder):
-            match = name.fullmatch(key)
+            match = name.fullmatch(key) if isinstance(key, str) else None
             if match is None:
                 raise lease.LeaseRecordInvalid('an object in the lease folder is outside the pattern')
             found.append(int(match.group(1)))
@@ -140,6 +146,10 @@ class CreateOnceChainLeaseStore(lease.LeaseStore):
     def replace(self, key, data, expected_version):
         if not isinstance(expected_version, str) or not _VERSION.fullmatch(expected_version):
             raise ValueError('invalid expected version')
+        # The port cannot delete, so a version that exists stays; one that does not would leave a hole that
+        # no later call can close. Existence is monotonic: no race between this read and the write.
+        if self._call(self._objects.get, self._key(key, int(expected_version))) is None:
+            raise lease.VersionMismatch(key)
         try:
             self._write(key, int(expected_version) + 1, data)
         except lease.AlreadyExists as exc:
