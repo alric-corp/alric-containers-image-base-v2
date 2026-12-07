@@ -238,8 +238,8 @@ def problems(text, pat_job):
     job = jobs.get(pat_job, '')
     if re.search(r'^on:\n(?:  .*\n)*?  (pull_request|pull_request_target|push|schedule|workflow_run)\b', text, flags=re.M):
         out.append('unauthorized trigger')
-    if 'secrets.' in text or 'secrets:' in text:
-        out.append('a secret context is used')
+    if re.findall(r'secrets\.[A-Za-z0-9_]+', text) != ['secrets.DEV_CONFIG_ROLE'] * 4 or 'secrets:' in text:
+        out.append('a secret context is used')   # only the masked role of #413, four times; never the PAT
     if 'aws-access-key-id' in text or 'AWS_ACCESS_KEY_ID' in text:
         out.append('access key')
     for name, body in jobs.items():
@@ -260,7 +260,7 @@ def problems(text, pat_job):
             out.append(f'action not pinned or not admitted: {use}')
     if 'actions/checkout' in job or 'actions/cache' in text or 'upload-artifact' in job or 'GITHUB_ENV' in job:
         out.append('the PAT job checks out, caches, uploads or writes the environment')
-    if 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}' not in job or 'aws-region: us-east-1' not in job:
+    if 'role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}' not in job or 'aws-region: us-east-1' not in job:
         out.append('role or region')
     i_check, i_role, i_run = (job.find(s) for s in ('mechanical_update_pat.py" check-config', 'configure-aws-credentials@', 'mechanical_update_pat.py" run '))
     if not 0 < i_check < i_role < i_run:
@@ -286,11 +286,13 @@ class WorkflowTests(unittest.TestCase):
             for name, old, new, word in (
                     ('environment on the PAT job', '    timeout-minutes: 10\n    permissions:\n', '    timeout-minutes: 10\n    environment: factory-mechanical-update\n    permissions:\n', 'environment changes'),
                     ('isolated environment', '    timeout-minutes: 10\n    permissions:\n', '    timeout-minutes: 10\n    environment: factory-pat-read\n    permissions:\n', 'environment changes'),
-                    ('isolated role variable', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'superseded'),
+                    ('isolated role variable', 'role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'superseded'),
                     ('no id-token', '      id-token: write\n', '', 'permissions'),
                     ('secret context', 'vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2', 'secrets.X }}\n          FACTORY_V2', 'secret context'),
                     ('unpinned action', 'aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1', 'aws-actions/configure-aws-credentials@v4', 'not pinned'),
-                    ('another role source', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER }}', 'role or region'),
+                    ('another role source', 'role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.OTHER }}', 'role or region'),
+                    ('role from the variable, which prints it in the log', 'role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role or region'),
+                    ('a second secret', 'vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2', 'secrets.DEV_CONFIG_ROLE }}\n          FACTORY_V2', 'secret context'),
                     ('access key', 'role-duration-seconds: 900\n', 'role-duration-seconds: 900\n          aws-access-key-id: x\n', 'access key'),
                     ('PR trigger', '\non:\n', '\non:\n  pull_request:\n', 'trigger'),
                     ('id-token in another job', '    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    permissions:\n      id-token: write\n', 'touches'),
