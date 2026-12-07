@@ -10,7 +10,9 @@ the text that the rule must reject.
   workflow, ``publish`` needs ``build-scan`` and is the only job with ``id-token``;
 - T-5: the offline part of the partial publication: artifacts named by attempt, one evidence file per member, a register
   that wants a run that concluded success, and a runner that does not dispatch ``build``, ``publish`` or ``sign`` again by
-  reconciliation;
+  reconciliation. It also runs the real entry point of ``publish_ecr.py`` over a stub: a first index accepted with an
+  empty read-back leaves exit code 1 and zero evidence files (an effect the contract must call indeterminate, never
+  ``NOT_PUBLISHED``), and a refusal before any write leaves no write;
 - T-6: only the present state of the repetition of the signature (decision D-C pending): no read for an existing
   signature before the signing step, and the signature outside ``RECONCILE_BY_RERUN``. This test changes if the Owner
   decides C2 or C3;
@@ -25,7 +27,12 @@ unproven and is not claimed: a hosted run, the content of the IAM role, create-o
 No network, no AWS. Standard library only.
 """
 import ast
+import hashlib
+import importlib.util
+import json
 import re
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -210,6 +217,118 @@ def t6_failures(sign, runner):
         if re.search(r'cosign (verify|verify-attestation|tree|triangulate)\b', body):
             found.append(f'{item.get("name")}: reads an existing signature before signing')
     return found
+
+
+def publish_states_failures(text):
+    """§10: NOT_PUBLISHED only for a refusal proved before the write; the accepted write without evidence is indeterminate."""
+    found = []
+    row = next((line for line in text.splitlines() if line.startswith('| Publicação |')), '')
+    for state in ('NOT_PUBLISHED', 'PARTIALLY_PUBLISHED', 'EFEITO_INDETERMINADO', 'PUBLISHED'):
+        if f'`{state}`' not in row:
+            found.append(f'the publication row does not define {state}')
+    not_published = re.search(r'`NOT_PUBLISHED`: (.*?)\. `PARTIALLY_PUBLISHED`', row)
+    if not not_published or 'anterior' not in not_published.group(1) or 'zero' in not_published.group(1):
+        found.append('NOT_PUBLISHED is not reserved to a refusal proved before the write')
+    indeterminate = re.search(r'`EFEITO_INDETERMINADO`: (.*?)\. `PUBLISHED`', row)
+    if not indeterminate or 'zero arquivos' not in indeterminate.group(1) or 'leitura do destino' not in indeterminate.group(1):
+        found.append('the indeterminate effect with zero evidence files does not demand a read of the destination')
+    if 'EFEITO_INDETERMINADO' not in text.split('## 13. ')[1].split('## 14. ')[0]:
+        found.append('§13 does not place the indeterminate effect at the first member')
+    return found
+
+
+def decision_plane_failures(text):
+    """§2 item 1 and §5 item 1: the decided, the executed and the submitted are three planes, and D-B stays pending."""
+    found = []
+    two = text.split('## 2. ')[1].split('## 3. ')[0]
+    five = text.split('## 5. ')[1].split('## 6. ')[0]
+    for label in ('*Decidido', '*Executado hoje', '*Submetido e pendente'):
+        if label not in two:
+            found.append(f'§2 item 1 lacks {label}')
+    for label in ('*Decidido (D4 = A, D-R6;', '*Executado hoje (código).*', '*Substituição de premissa submetida, PENDENTE (D-B'):
+        if label not in five:
+            found.append(f'§5 item 1 lacks {label}')
+    if 'Por definição deste contrato' in text:
+        found.append('the contract defines the executor of the V2 by itself')
+    if 'D4 = A) com o próprio fluxo' in text:
+        found.append('D4 = A is tied to the own flow')
+    if 'seis pendências (D-A a D-F)' not in text.split('## 1. ')[0]:
+        found.append('the header does not count the six decisions')
+    return found
+
+
+# ---- publish_ecr.py over a stub (T-5, offline) --------------------------------------------------------------------
+
+def _publish_ecr():
+    scripts = ROOT / 'pipeline' / 'scripts'
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    spec = importlib.util.spec_from_file_location('publish_ecr_t5', scripts / 'publish_ecr.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _digest(data):
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def _blob(layout, data, media):
+    (layout / 'blobs' / 'sha256').mkdir(parents=True, exist_ok=True)
+    (layout / 'blobs' / 'sha256' / _digest(data).split(':')[1]).write_bytes(data)
+    return {'digest': _digest(data), 'size': len(data), 'mediaType': media}
+
+
+def tiny_layout(folder):
+    """A one-child OCI layout. Returns the layout and the index digest."""
+    manifest_media = 'application/vnd.oci.image.manifest.v1+json'
+    index_media = 'application/vnd.oci.image.index.v1+json'
+    layout = Path(folder) / 'member.oci'
+    layout.mkdir()
+    config = _blob(layout, b'{"architecture":"amd64","os":"linux"}', 'application/vnd.oci.image.config.v1+json')
+    layer = _blob(layout, b'layer', 'application/vnd.oci.image.layer.v1.tar+gzip')
+    child = _blob(layout, json.dumps({'schemaVersion': 2, 'mediaType': manifest_media, 'config': config,
+                                      'layers': [layer]}, sort_keys=True).encode(), manifest_media)
+    child['platform'] = {'os': 'linux', 'architecture': 'amd64'}
+    index = _blob(layout, json.dumps({'schemaVersion': 2, 'mediaType': index_media, 'manifests': [child]},
+                                     sort_keys=True).encode(), index_media)
+    (layout / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'mediaType': index_media, 'manifests': [index]}))
+    (layout / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
+    return layout, index['digest']
+
+
+class StubEcr:
+    """Every blob already available; every PutImage accepted; BatchGetImage answers ``images``."""
+
+    def __init__(self, images=()):
+        self.images, self.puts = list(images), []
+
+    def batch_check_layer_availability(self, layerDigests, **_):
+        return {'layers': [{'layerDigest': d, 'layerAvailability': 'AVAILABLE'} for d in layerDigests]}
+
+    def put_image(self, imageDigest, **_):
+        self.puts.append(imageDigest)
+        return {'image': {'imageId': {'imageDigest': imageDigest}}}
+
+    def batch_get_image(self, **_):
+        return {'images': self.images, 'failures': []}
+
+    def describe_images(self, imageIds, **_):
+        return {'imageDetails': [{'imageDigest': imageIds[0]['imageDigest']}]}
+
+
+def run_publish(expected=None, images_of=None):
+    """Runs the real ``main`` of publish_ecr.py. Returns (returncode, puts, evidence files, index digest)."""
+    module = _publish_ecr()
+    with tempfile.TemporaryDirectory(prefix='cl15-t5-') as folder:
+        layout, digest = tiny_layout(folder)
+        index_bytes = (layout / 'blobs' / 'sha256' / digest.split(':')[1]).read_bytes()
+        images = images_of(index_bytes) if images_of else []
+        stub = StubEcr(images)
+        evidence = Path(folder) / 'evidence.json'
+        code = module.main(['000000000000', 'us-east-1', 'image-base-x', str(layout), expected or digest,
+                            str(evidence)], client_factory=lambda region: stub)
+        return code, list(stub.puts), [p.name for p in Path(folder).glob('*.json')], digest
 
 
 # ---- C-1 ---------------------------------------------------------------------------------------------------------
@@ -432,6 +551,74 @@ class PartialPublicationTests(unittest.TestCase):  # T-5 and T-6
         text = path.read_text(encoding='utf-8')
         self.assertIn('ALREADY_PRESENT', text)
         self.assertIn('RecordConflict', text)
+
+
+class PublishEffectTests(unittest.TestCase):      # T-5, the first member accepted without evidence
+    def test_the_first_index_accepted_with_an_empty_read_back_leaves_no_evidence_file(self):
+        code, puts, files, digest = run_publish()
+        self.assertEqual(code, 1)
+        self.assertIn(digest, puts)                  # the write of the index was accepted before the read-back
+        self.assertEqual(files, [])                  # and no evidence file exists
+
+    def test_a_refusal_before_any_write_leaves_no_write(self):
+        code, puts, files, _ = run_publish(expected='sha256:' + '0' * 64)
+        self.assertEqual((code, puts, files), (1, [], []))
+
+    def test_a_confirmed_read_back_leaves_one_evidence_file(self):
+        def answer(index_bytes):
+            return [{'imageManifest': index_bytes.decode('utf-8'), 'imageId': {'imageDigest': _digest(index_bytes)}}]
+        code, puts, files, _ = run_publish(images_of=answer)
+        self.assertEqual((code, files), (0, ['evidence.json']))
+        self.assertTrue(puts)
+
+    def test_zero_files_alone_does_not_tell_the_two_failures_apart(self):
+        after_write = run_publish()
+        before_write = run_publish(expected='sha256:' + '0' * 64)
+        self.assertEqual((after_write[0], after_write[2]), (before_write[0], before_write[2]))   # same code, same files
+        self.assertNotEqual(after_write[1], before_write[1])                                       # only the writes differ
+
+    def test_the_contract_reserves_not_published_to_the_refusal_before_the_write(self):
+        self.assertEqual(publish_states_failures(contract()), [])
+
+    def test_not_published_by_zero_files_is_caught(self):
+        text = contract().replace('só quando a recusa é comprovadamente anterior a qualquer escrita',
+                                  'quando há zero arquivos de evidência', 1)
+        self.assertTrue(publish_states_failures(text))
+
+    def test_a_missing_indeterminate_state_is_caught(self):
+        self.assertTrue(publish_states_failures(contract().replace('`EFEITO_INDETERMINADO`: ', '`OUTRO`: ', 1)))
+
+    def test_an_indeterminate_state_without_the_read_is_caught(self):
+        self.assertTrue(publish_states_failures(contract().replace('exige leitura do destino (CL-12)', 'segue', 1)))
+
+    def test_the_first_member_row_removed_from_the_resumption_is_caught(self):
+        text = contract()
+        start = text.index('| `publish`, no primeiro membro')
+        end = text.index('| `publish`, no meio dos membros')
+        self.assertTrue(publish_states_failures(text[:start] + text[end:]))
+
+
+class DecisionPlaneTests(unittest.TestCase):      # §2 item 1 and §5 item 1 (D4, the code and D-B)
+    def test_the_three_planes_are_separated_and_d_b_stays_pending(self):
+        self.assertEqual(decision_plane_failures(contract()), [])
+
+    def test_the_executor_defined_by_the_contract_is_caught(self):
+        text = contract() + '\nPor definição deste contrato, o executor da V2 é o conjunto.\n'
+        self.assertTrue(decision_plane_failures(text))
+
+    def test_the_own_flow_tied_to_d4_is_caught(self):
+        self.assertTrue(decision_plane_failures(contract() + '\nD4 = A) com o próprio fluxo\n'))
+
+    def test_a_missing_plane_is_caught(self):
+        self.assertTrue(decision_plane_failures(contract().replace('*Executado hoje (código).*', '*Outro (código).*', 1)))
+
+    def test_a_wrong_count_in_the_header_is_caught(self):
+        self.assertTrue(decision_plane_failures(contract().replace('seis pendências (D-A a D-F)', 'cinco pendências', 1)))
+
+    def test_the_hosted_t7_is_not_listed_as_an_offline_test(self):
+        text = contract()
+        self.assertIn('| T-7 hospedado |', text)
+        self.assertIn('**não executado**', text.split('| T-7 hospedado |')[1].split('\n')[0])
 
 
 class IdentityStepTests(unittest.TestCase):       # T-8

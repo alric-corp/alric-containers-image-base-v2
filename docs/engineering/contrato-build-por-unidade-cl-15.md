@@ -5,10 +5,10 @@
 | Escopo | Recorte DEV: procedência dos insumos transplantados, independência da V1, paridade entre definições e catálogo, build e validação por run, lote, publicação por digest, assinatura e attestations, retomada de falha parcial, idempotência dos registros, identidade de publicação e fronteiras com CL-10, CL-12, CL-14 e CL-17. Não cobre HOM nem recovery. |
 | Autoria | Kiro Worker, por OWNER_DECISION A6 ([#23/7474600710](https://github.com/alric-corp/alric-containers-image-base-v2/issues/23#issuecomment-7474600710)), só para esta entrega. A revisão independente é do Codex. A designação não é aceite antecipado. |
 | Base | `develop` em `5a24cfc042e728ed38f8698df04e696e542f8f0b` |
-| Decisões que regem | D4 = A (`decisao-d4-build-por-unidade.md`); D-R2, D-R3 (em parte substituída, §14) e D-R6 do Owner (2026-10-31); DEC-35 (#10/6703600644, item 4); D11 (#211/6998956195); role única (#20/6631481817) e D53 (#36/7045737262). Este contrato não decide nenhuma delas. |
+| Decisões que regem | D4 = A, no que a decisão registra (`decisao-d4-build-por-unidade.md` §2 a §3, ver §2 item 1 e §5); D-R2, D-R3 (em parte substituída, §14) e D-R6 do Owner (2026-10-31); DEC-35 (#10/6703600644, item 4); D11 (#211/6998956195); role única (#20/6631481817) e D53 (#36/7045737262). Este contrato não decide nenhuma delas. |
 | Precedência | contratos > acordo de trabalho > `AGENTS.md` > brief |
 | Contratos vizinhos | CL-10 (identidade e permissões), CL-12 (registros e aprovação), CL-13 (registry ECR), CL-14 (verificação), CL-17 (empacotamento da CLI) |
-| Estado | Proposto. Nenhuma decisão do Owner está tomada por este texto: as cinco pendências estão no §19. |
+| Estado | Proposto. Nenhuma decisão do Owner está tomada por este texto: as seis pendências (D-A a D-F) estão no §19. |
 
 ## 1. Termos
 
@@ -22,7 +22,7 @@
 
 ## 2. Princípios e limites do contrato
 
-1. A V2 constrói por unidade completa (D4 = A) com o próprio fluxo, sem consumir código, workflow nem executor da V1 (§3 e §5).
+1. **Três planos, que este contrato não mistura (detalhe no §5).** (a) *Decidido*: D4 = A e D-R6 do Owner. A fonte da D4 (§2 e §3) registra em A a chamada ao executor compartilhado pinado por SHA completo, com a V2 dona de tudo depois do artefato validado, e separa em B o build próprio. A unidade completa por lote e a ausência de lote FULL também vêm daí. (b) *Executado hoje*: o código da V2 constrói e valida com fluxo próprio, sem consumir código, workflow nem executor da V1 (§3, §4 e §5 item 2), o que a D4 descreve na opção B e não na A. (c) *Submetido e pendente*: a substituição da premissa do executor é a decisão D-B (§19), que é do Owner. Este contrato preserva a construção por unidade completa e a independência observada da V1 (§3), e não afirma que D4 = A decidiu o fluxo próprio.
 2. Não há transação atômica entre push, assinatura, attestations e registro (D-R2). Cada etapa é observável e termina num estado nomeado (§10).
 3. O contrato não cria, altera nem lê IAM, não executa AWS e não decide DEC-09, DEC-22, DEC-30 nem a redação final do critério 7 da #23 (§19).
 4. **Mecanismo e limite.** Cada garantia abaixo nomeia o mecanismo (código ou teste) e o que ele não cobre. Onde o mecanismo é só leitura de código, o contrato diz isso e o §17 liga a garantia a um teste.
@@ -49,7 +49,10 @@
 
 ## 5. Validação por run e o "executor" da V2 (critério 3)
 
-1. **Premissa da #23.** A #23 pedia "uma chamada de validação por run" ao executor compartilhado da V1, com pin por SHA completo. A V2 não consome esse executor: `build-scan-publish-dev.yml` não tem `uses:` de workflow reutilizável da V1, monta apko e melange por digest e instala a CLI da V2 a partir de um wheel construído do commit despachado, com ferramentas de build travadas por hash (CL-17 §5). **Por definição deste contrato, o executor da V2 é o conjunto: o workflow no commit despachado, a CLI da V2 construída desse commit e as imagens de ferramenta por digest.** Esta definição depende da decisão D-B (§19) e não a antecipa.
+1. **Premissa da #23 e o que cada fonte diz.**
+   - *Decidido (D4 = A, D-R6; `decisao-d4-build-por-unidade.md` §2 a §3).* A opção A consome o executor compartilhado no contrato atual, pinado por SHA completo, e a V2 é dona do que vem depois do artefato validado. A opção B, build próprio, é outra opção da mesma fonte. A #23 repete a premissa: "uma chamada de validação por run" ao executor, com pin por SHA completo.
+   - *Executado hoje (código).* A V2 não consome esse executor: `build-scan-publish-dev.yml` não tem `uses:` de workflow reutilizável da V1, monta apko e melange por digest e instala a CLI da V2 a partir de um wheel construído do commit despachado, com ferramentas de build travadas por hash (CL-17 §5). O que o código faz corresponde ao fluxo próprio, não ao descrito em A.
+   - *Substituição de premissa submetida, PENDENTE (D-B, §19).* Chamar de "executor da V2" o conjunto formado pelo workflow no commit despachado, a CLI da V2 construída desse commit e as imagens de ferramenta por digest é a proposta B1 e **não é definição vigente**: só vale se o Owner a decidir. Até lá o critério 3 da #23 fica parcial (§16). Este contrato descreve o que o código executa e não decide D-A a D-F.
 2. **Uma resolução de seleção por run.** O job `build-scan` tem exatamente um passo `id: selection`, e só ele chama `catalog_unit.py`. Seu produto (arquivo de membros e saída `batch`) é a única fonte de membros dos demais passos, que leem esse arquivo e nunca uma lista literal. Mecanismo: teste T-2 (§17). **Não cobre:** os jobs `sign` e `register` refazem a resolução com o catálogo da CLI que eles próprios instalam; é conferência de consistência de outra etapa e não conta como segunda validação do build.
 3. **Lote só de unidades completas.** Uma seleção que não seja uma unidade completa, ou duas ou mais unidades completas, para antes de qualquer build. Mecanismo: `build_tests/test_catalog_unit.py` e `tests/contracts/test_build_scan_batch_workflow.py`.
 4. **Um run é uma release.** Um lote tem um commit, um `run_started_at` e uma release de build para todos os membros; nada é derivado por membro. Um novo run é outra release, mesmo com o mesmo lote.
@@ -91,14 +94,15 @@ Não há estado único gravado para a cadeia inteira. Os estados marcados **(con
 | Etapa | Mecanismo | Estado observável | Artefato ou registro | Efeito no destino |
 | --- | --- | --- | --- | --- |
 | Build e scan | job `build-scan` | conclusão do job; saída `digests` (código) | `oci-layouts-<t>`, `scan-evidence-<t>`, `sbom-and-build-inputs-<t>` | nenhum (sem AWS) |
-| Publicação | job `publish` | `NOT_PUBLISHED`: build ok e nenhum membro com evidência. `PARTIALLY_PUBLISHED`: job sem sucesso e ao menos um arquivo de evidência. `PUBLISHED`: job com sucesso e exatamente um arquivo por membro da seleção (contrato) | `publish-evidence-<t>/<membro>.json` | imagens por digest, sem tag, em `image-base-<membro>` |
+| Publicação | job `publish` | `NOT_PUBLISHED`: só quando a recusa é comprovadamente anterior a qualquer escrita, isto é, o passo `Publish each image by digest and read it back (signed ECR API)` não chegou a rodar (concluído como `skipped` ou ausente, por conclusão de passo na API do Actions). `PARTIALLY_PUBLISHED`: job sem sucesso e ao menos um arquivo de evidência. `EFEITO_INDETERMINADO`: job sem sucesso, o passo de publicação rodou e há zero arquivos de evidência; exige leitura do destino (CL-12) antes de qualquer conclusão. `PUBLISHED`: job com sucesso e exatamente um arquivo por membro da seleção (contrato) | `publish-evidence-<t>/<membro>.json` | imagens por digest, sem tag, em `image-base-<membro>` |
 | Assinatura | `sign-dev.yml`, job `sign` | por membro `PENDING`, `SIGNING`, `SIGNED`, `VERIFIED`, `INCOMPLETE`; por unidade `COMPLETE`, `INCOMPLETE`, `NOT_PROCESSED` (código: `pipeline/scripts/sign_selection.py:265-326`) | `signing-evidence-<t>` | referrers OCI no mesmo repositório; entradas públicas no Rekor |
 | Registro | `release-register-dev.yml`, `s3_releases.py` | `CREATED` ou `ALREADY_PRESENT` (código: `src/distroless_factory/lifecycle/ports.py:58-59`); conflito recusado como `RecordConflict` | registro de release create-once | um objeto de release, sem sobrescrita |
 | Verificação | gate `TRUST` (CL-14) | resultado do gate | relatório do run | só leitura |
 
 1. **Transições da assinatura.** `mark()` só aceita `PENDING→SIGNING→SIGNED→VERIFIED` (`sign_selection.py:269`), confere que a evidência do build não mudou antes de `SIGNED` e `VERIFIED` e que os bundles não mudaram entre assinar e reler. `finish()` roda com `if: ${{ !cancelled() }}` e converte tudo o que não é `PENDING` nem `VERIFIED` em `INCOMPLETE`.
-2. **O estado de publicação não prova o conteúdo do ECR.** O arquivo de evidência é gravado depois do read-back. Um membro cujo `PutImage` foi aceito e cujo read-back falhou pode estar no ECR sem arquivo. `PARTIALLY_PUBLISHED` significa "pode haver mais imagens no ECR do que a evidência diz". A leitura do destino é da etapa independente (CL-12).
+2. **O estado de publicação não prova o conteúdo do ECR.** O arquivo de evidência é gravado depois do read-back. Um membro cujo `PutImage` foi aceito e cujo read-back falhou pode estar no ECR sem arquivo, **inclusive o primeiro membro**: em `pipeline/scripts/publish_ecr.py` a escrita do índice (`publish`, `PutImage` do filho e do índice) precede o `read_back` e a emissão do JSON em `main`. Reproduzido offline com stub: primeiro índice aceito, `BatchGetImage` com zero imagens, código de saída 1 e zero arquivos de evidência (T-5). Zero arquivos, portanto, **não prova ausência de imagem**: com o passo de publicação executado, é `EFEITO_INDETERMINADO`, e `NOT_PUBLISHED` fica reservado ao caso do item 4. `PARTIALLY_PUBLISHED` significa "pode haver mais imagens no ECR do que a evidência diz". A leitura do destino é da etapa independente (CL-12).
 3. **Sem transação atômica.** Nenhuma etapa desfaz a anterior. Imagem publicada sem assinatura permanece por digest e sem tag até alguém removê-la por fora.
+4. **Quando a ausência é provada.** Só duas fontes provam que nada foi escrito: o passo de publicação não rodou (conclusão de passo), ou a leitura do destino por digest respondeu ausente. O código de saída 1 do script e o número de arquivos de evidência não provam. O runner lê conclusões, jobs e passos, nunca logs (§13 item 2), e por isso não distingue, dentro do passo, uma recusa anterior à escrita de uma recusa posterior a ela.
 
 ## 11. Assinatura e attestations (DEC-35)
 
@@ -124,8 +128,9 @@ Premissa: não há transação atômica (§2). A regra geral é **ler antes de e
 | Ponto da falha | Estado deixado | Retomada prevista | Mecanismo e limite |
 | --- | --- | --- | --- |
 | `build-scan` | nada publicado; artefatos de evidência do run | novo despacho; é outra release | `RETRY` só quando o efeito é provadamente `NONE`. Não cobre reprodutibilidade do digest |
+| `publish`, no primeiro membro, com o passo executado e zero arquivos de evidência | `EFEITO_INDETERMINADO`: a escrita do índice pode ter sido aceita antes do read-back (§10 item 2) | leitura do destino (CL-12) antes de qualquer outra decisão; depois, novo run completo | `NOT_PUBLISHED` só com o passo não executado (§10 item 4). Não cobre a distinção, sem leitura do ECR, entre recusa antes e depois da escrita (T-5) |
 | `publish`, no meio dos membros | `PARTIALLY_PUBLISHED`; membros já publicados ficam no ECR por digest e sem tag; o run não termina em `success`, e o registro recusa esse run | novo run completo. **Reexecutar só os jobs falhos do mesmo run não é caminho contratado** | os dois jobs nomeiam artefatos por `run_attempt`; a conclusão de que o layout da tentativa nova não existiria numa reexecução só dos falhos é **inferida do nome, não executada** (T-5). Digest já presente no índice é sucesso, sem prova hospedada |
-| `publish`, depois dos membros e antes da evidência | possível imagem no ECR sem arquivo (§10 item 2) | novo run; a leitura do destino é da CL-12 | o contrato não afirma ausência de imagem sem evidência |
+| `publish`, em qualquer membro, depois da escrita aceita e antes da evidência | possível imagem no ECR sem arquivo, do primeiro membro em diante (§10 item 2) | novo run; a leitura do destino é da CL-12 | o contrato não afirma ausência de imagem sem evidência |
 | `sign`, no meio | membros em `SIGNED`, `VERIFIED` ou `INCOMPLETE`; entradas já públicas no Rekor permanecem | **HOLD**: decisão humana; o runner não redespacha a assinatura | `RECONCILE_BY_RERUN = ('register', 'approve')`: a assinatura não lê antes de escrever e por isso não entra. Repetir cria referrers duplicados (D-C) |
 | `register` | nada gravado, ou registro idêntico presente | novo despacho do próprio registro | `REMEDIATE` com `RECONCILE`: lê o que existe e grava create-once |
 | `approve` | aprovação existente encerra sem gravar | novo despacho | idem; fora do recorte, citado só pelo limite do runner |
@@ -192,9 +197,10 @@ Todos em `tests/contracts/test_contrato_build_por_unidade_cl_15.py`, salvo onde 
 | T-2 | Exatamente uma resolução de seleção por run e nenhuma lista literal de membros | este arquivo |
 | T-3 | Ordem do Melange antes do `apko`; sem `continue-on-error`; `publish` depende de `build-scan` e só ele tem `id-token` | este arquivo |
 | T-4 | Integridade da procedência | integrado (#421) |
-| T-5 | Publicação parcial: artefatos por tentativa, um arquivo de evidência por membro, registro só de run em `success`, runner sem reexecução de `publish` nem de `sign` | este arquivo (parte offline) |
+| T-5 | Publicação parcial: artefatos por tentativa, um arquivo de evidência por membro, registro só de run em `success`, runner sem reexecução de `publish` nem de `sign`; primeiro índice aceito no stub com read-back vazio deixa código 1 e zero arquivos (efeito indeterminado, não `NOT_PUBLISHED`); recusa anterior à escrita não escreve; estados do §10 | este arquivo (parte offline) |
 | T-6 | Repetição da assinatura | só o **estado atual** (sem pré-checagem e fora de `RECONCILE_BY_RERUN`); o teste muda se o Owner decidir D-C diferente de C1 |
-| T-7 | Create-once repetido e divergente recusado | offline integrado (#420); **hospedado pendente**, janela e limite de Actions do Owner |
+| T-7 offline | Create-once repetido e divergente recusado, com stub | integrado (#420) |
+| T-7 hospedado | Create-once repetido e divergente recusado em run real | **não executado**; pendente de janela e limite de Actions do Owner; nenhum teste deste arquivo o cobre nem o simula |
 | T-8 | Um único passo OIDC por workflow de escrita desta CL, com a variável da role e sem ARN literal | este arquivo |
 | C-1 | Ligação contrato e código: âncoras do §18, caminhos citados, estados de assinatura e contagem de bundles, decisões pendentes, ausência de contagem de catálogo | este arquivo |
 
