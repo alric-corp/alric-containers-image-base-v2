@@ -570,6 +570,14 @@ class Producer(unittest.TestCase):
                 del other['hom']['independent'][field]
                 self.assertFalse(self.healthy(document, other))
 
+    def test_a_boolean_does_not_stand_for_the_run_one_of_the_hom_operation(self):
+        _, promoted = chain(operation='op-promote-r1-a1')
+        document, other = self.pair()
+        other['hom'].update(promoted)
+        self.assertTrue(self.healthy(document, other))      # the control: the real integer 1 binds
+        other['hom']['independent']['run'] = True
+        self.assertFalse(self.healthy(document, other))
+
     def test_every_field_of_the_dev_independent_read_is_bound(self):
         cases = (('workflow', '.github/workflows/promote-hom.yml'), ('workflow', 'independent-read-dev.yml'),
                  ('workflow', None), ('member', 'promotion.json'), ('member', None), ('members', {}), ('members', None),
@@ -590,7 +598,7 @@ class Producer(unittest.TestCase):
     def test_the_read_the_hom_used_must_be_the_one_of_the_dev_independent_evidence(self):
         other_digest = 'sha256:' + '9' * 64
         cases = (('digest', other_digest), ('member', 'other.json'), ('member', None), ('artifact_id', 9999),
-                 ('name', 'factory-v2-dev-independent-read-reports-r999-a1'), ('run_id', 999), ('attempt', 2),
+                 ('name', 'factory-v2-dev-independent-read-reports-r999-a1'), ('run_id', 999), ('attempt', 2), ('attempt', True),
                  ('operation', 'op-promote-r999-a1'), ('stable', {'java21': DIGESTS['java21']}), ('stable', None),
                  ('run_id', True))
         for field, value in cases:
