@@ -758,6 +758,21 @@ class SchemaTwoTests(unittest.TestCase):
                 call(two)['evidence']['scan'] = scan
                 self.assert_refused('H-1', two)
 
+    def test_x16_the_evidence_with_a_scan_stays_closed_to_other_keys(self):
+        # A valid ``scan`` beside an unknown key of the evidence itself is refused: the closed key set of the
+        # evidence must not grow with whatever the report carries (the keys outside ``scan``, not inside it).
+        severities = dict.fromkeys(('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN', 'OTHER'), 0)
+        classes = dict.fromkeys(('ANUNCIADA_INSTALAVEL', 'ANUNCIADA_NAO_INSTALAVEL', 'ANUNCIADA_SEM_PROVA',
+                                 'SEM_CORRECAO', 'EXCECAO_VIGENTE'), 0)
+        good = {'classes': classes, 'secrets': 0, 'severities': severities}
+        for name, scan in (('counts', good), ('null', None)):
+            for key, extra in (('findings', []), ('note', 'x'), ('scans', good)):
+                with self.subTest(scan=name, extra=key):
+                    two = verified(self.promote('H-1'))
+                    call(two)['evidence']['scan'] = scan
+                    call(two)['evidence'][key] = extra
+                    self.assert_refused('H-1', two)
+
     def test_malformed_verifier_sections(self):
         def gates(document, *items):
             call(document)['gates'] = [dict(item) for item in items]
