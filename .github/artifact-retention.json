@@ -12,6 +12,8 @@
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "oci-layouts-", "retention_days": 1, "basis": "handoff", "reason": "the OCI layouts the build-scan job hands to the publish job of the same run, not evidence (the answer to Q2 on #87, comment 6758682341)"},
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "dev-publish-preflight-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "build-scan-publish-dev.yml", "name_prefix": "publish-evidence-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "ci.yml", "name_prefix": "factory-v2-route-ci-leg-", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "ci.yml", "name_prefix": "factory-v2-route-ci-summary-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "coverage-capture.yml", "name_prefix": "coverage-capture-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "coverage-capture-proof.yml", "name_prefix": "coverage-capture-proof-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "cycle-dev.yml", "name_prefix": "cycle-dev-record-r", "retention_days": 90, "basis": "RD-09"},
@@ -50,6 +52,7 @@
     {"workflow": "release-register-dev.yml", "name_prefix": "factory-v2-dev-register-reports-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "resumo-diario.yml", "name_prefix": "resumo-diario-record-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "self-healing-detection-dev.yml", "name_prefix": "self-healing-detection-r", "retention_days": 90, "basis": "RD-09"},
+    {"workflow": "self-healing-detection-dev.yml", "name_prefix": "self-healing-wolfi-monitor-r", "retention_days": 90, "basis": "RD-09"},
     {"workflow": "sign-dev.yml", "name_prefix": "signing-evidence-", "retention_days": 90, "basis": "RD-09"}
   ]
 }

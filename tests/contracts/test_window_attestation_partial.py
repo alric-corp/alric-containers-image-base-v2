@@ -1149,11 +1149,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('if', closing_step)
         self.assertIn('"$base/reports" "$base/reports/attestation.json" || att=$?', closing_step['run'])
 
-    def test_the_upload_runs_whatever_the_verdict_and_sends_the_reports_folder(self):
+    def test_the_upload_runs_whatever_the_verdict_and_uses_only_the_public_path(self):
         names = [step['name'] for step in STEPS]
+        projection = _step('Prepare the public reports')
         upload = _step('Upload the reports (retention RD-09)')
-        self.assertEqual(names.index(upload['name']), names.index('Verdict') + 1)
-        self.assertEqual((upload['if'], upload['with']['path']), ('always()', '${{ runner.temp }}/factory-v2/reports/'))
+        self.assertEqual(names.index(projection['name']), names.index('Verdict') + 1)
+        self.assertEqual(names.index(upload['name']), names.index(projection['name']) + 1)
+        self.assertEqual((projection['if'], upload['if']), ('always()', 'always()'))
+        self.assertEqual(upload['with']['path'], '${{ steps.public_reports.outputs.path }}')
+        run = projection['run']
+        self.assertIn('set -euo pipefail', run)
+        self.assertLess(run.index('publish promote'), run.index('>> "$GITHUB_OUTPUT"'))
 
 
 if __name__ == '__main__':
