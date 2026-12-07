@@ -3,6 +3,7 @@
 Offline: o ``aws`` e o filho são simulados, nenhuma credencial é lida e a PAT real nunca aparece (só fixtures sem valor real).
 """
 import io
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 import mechanical_update_pat as pat  # noqa: E402
 
 TOKEN = 'ghp_' + 'F1xtureNotARealToken0123456789abcdefgh'  # 40 chars, fixture
+SECRET_STRING = json.dumps({'github_pat': TOKEN})
 SECRET_ID = 'fixture-prefix/github/mechanical-update'
 ROLE = 'arn:aws:iam::' + '0' * 12 + ':role/fixture-shared-role'
 ENV = {'MECHANICAL_UPDATE_PAT_SECRET_ID': SECRET_ID, 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE, 'PATH': '/usr/bin', 'AWS_ACCESS_KEY_ID': 'FIXTUREKEYID',
@@ -27,7 +29,7 @@ OPEN = ROOT / '.github/workflows/mechanical-update-open.yml'
 class Runner:
     """Replaces ``subprocess.run``: the first call (aws) answers as configured, the next (the child) records its environment."""
 
-    def __init__(self, stdout=TOKEN + '\n', stderr='', code=0, boom=None, child_code=0):
+    def __init__(self, stdout=SECRET_STRING + '\n', stderr='', code=0, boom=None, child_code=0):
         self.stdout, self.stderr, self.code, self.boom, self.child_code = stdout, stderr, code, boom, child_code
         self.calls = []
 
@@ -80,7 +82,7 @@ class ConfigTests(unittest.TestCase):
 class ReadTests(unittest.TestCase):
     def test_reads_awscurrent_in_us_east_1_with_one_read_action(self):
         runner = Runner()
-        self.assertEqual(pat.read_secret(ENV, runner), TOKEN)
+        self.assertEqual(pat.read_secret(ENV, runner), TOKEN)  # the JSON key github_pat, not the raw string
         command, kw = runner.calls[0]
         self.assertEqual(command[:3], ['aws', 'secretsmanager', 'get-secret-value'])
         self.assertEqual(command[command.index('--version-stage') + 1], 'AWSCURRENT')
@@ -92,8 +94,24 @@ class ReadTests(unittest.TestCase):
         self.assertNotIn('RUNNER_TEMP', kw['env'])
 
     def test_every_failure_is_closed_with_a_fixed_reason(self):
-        cases = (('empty', Runner(stdout=''), 'SECRET_EMPTY'), ('newline only', Runner(stdout='\n'), 'SECRET_EMPTY'), ('None text', Runner(stdout='None\n'), 'SECRET_EMPTY'),
-                 ('bad format', Runner(stdout='not-a-pat\n'), 'SECRET_FORMAT_INVALID'), ('inner newline', Runner(stdout=TOKEN + '\nx\n'), 'SECRET_FORMAT_INVALID'),
+        def secret(text):
+            return Runner(stdout=text + '\n')
+        cases = (('empty', Runner(stdout=''), 'SECRET_EMPTY'), ('newline only', Runner(stdout='\n'), 'SECRET_EMPTY'), ('None text (no SecretString)', Runner(stdout='None\n'), 'SECRET_EMPTY'),
+                 ('plain token, not JSON', secret(TOKEN), 'SECRET_JSON_INVALID'), ('invalid JSON', secret('{"github_pat": '), 'SECRET_JSON_INVALID'),
+                 ('two documents', secret(SECRET_STRING + SECRET_STRING), 'SECRET_JSON_INVALID'),
+                 ('array', secret(json.dumps([TOKEN])), 'SECRET_NOT_OBJECT'), ('string', secret(json.dumps(TOKEN)), 'SECRET_NOT_OBJECT'), ('null', secret('null'), 'SECRET_NOT_OBJECT'),
+                 ('empty object', secret('{}'), 'SECRET_KEY_MISSING'), ('other key only', secret(json.dumps({'token': TOKEN})), 'SECRET_KEY_MISSING'),
+                 ('case variant only', secret(json.dumps({'GITHUB_PAT': TOKEN})), 'SECRET_KEY_MISSING'), ('space variant only', secret(json.dumps({' github_pat': TOKEN})), 'SECRET_KEY_MISSING'),
+                 ('duplicate key', secret('{"github_pat": "' + TOKEN + '", "github_pat": "' + TOKEN + '"}'), 'SECRET_KEY_DUPLICATE'),
+                 ('duplicate key, last is empty', secret('{"github_pat": "' + TOKEN + '", "github_pat": ""}'), 'SECRET_KEY_DUPLICATE'),
+                 ('extra key', secret(json.dumps({'github_pat': TOKEN, 'other': 'x'})), 'SECRET_KEY_UNEXPECTED'),
+                 ('ambiguous case variant', secret(json.dumps({'github_pat': TOKEN, 'GITHUB_PAT': TOKEN})), 'SECRET_KEY_UNEXPECTED'),
+                 ('empty value', secret(json.dumps({'github_pat': ''})), 'SECRET_VALUE_INVALID'), ('blank value', secret(json.dumps({'github_pat': '  '})), 'SECRET_VALUE_INVALID'),
+                 ('null value', secret(json.dumps({'github_pat': None})), 'SECRET_VALUE_INVALID'), ('number value', secret(json.dumps({'github_pat': 12})), 'SECRET_VALUE_INVALID'),
+                 ('object value', secret(json.dumps({'github_pat': {'a': TOKEN}})), 'SECRET_VALUE_INVALID'), ('list value', secret(json.dumps({'github_pat': [TOKEN]})), 'SECRET_VALUE_INVALID'),
+                 ('bad format', secret(json.dumps({'github_pat': 'not-a-pat'})), 'SECRET_FORMAT_INVALID'),
+                 ('inner newline', secret(json.dumps({'github_pat': TOKEN + '\nx'})), 'SECRET_FORMAT_INVALID'),
+                 ('padded value', secret(json.dumps({'github_pat': ' ' + TOKEN})), 'SECRET_FORMAT_INVALID'),
                  ('AccessDenied', Runner(code=254, stderr='An error occurred (AccessDeniedException)'), 'ACCESS_DENIED'),
                  ('KMS', Runner(code=254, stderr='An error occurred (KMSInvalidStateException)'), 'KMS_ERROR'),
                  ('KMS access', Runner(code=254, stderr='AccessDeniedException: not authorized to perform kms:Decrypt'), 'KMS_ERROR'),
@@ -107,6 +125,20 @@ class ReadTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(pat.Refused) as caught:
                 pat.read_secret(ENV, runner)
             self.assertEqual((caught.exception.code, caught.exception.reason), (65, reason))
+
+    def test_reads_only_the_github_pat_key_in_both_token_forms(self):
+        fine = 'github_pat_' + 'A1' * 15
+        for value in (TOKEN, fine):
+            self.assertEqual(pat.pat_from(json.dumps({'github_pat': value})), value)
+        self.assertEqual(pat.pat_from(' {"github_pat":"' + TOKEN + '"}\n '), TOKEN)  # JSON whitespace around the object is not part of the value
+
+    def test_a_refused_secret_never_echoes_the_value(self):
+        for text in (json.dumps({'github_pat': TOKEN, 'other': 'x'}), '{"github_pat": "' + TOKEN + '", "github_pat": "' + TOKEN + '"}', json.dumps({'GITHUB_PAT': TOKEN}),
+                     json.dumps([TOKEN]), TOKEN, json.dumps({'github_pat': TOKEN + '!'})):
+            code, out, err = run_main(['run', '--child-stdout', '/nonexistent/x', '--', 'true'], Runner(stdout=text + '\n'))
+            self.assertEqual((code, out), (65, ''), text)
+            self.assertNotIn(TOKEN, err)
+            self.assertRegex(err, r'^::error::PAT read refused: SECRET_[A-Z_]+\n$')
 
     def test_the_value_never_reaches_a_refusal(self):
         runner = Runner(code=254, stderr=f'AccessDeniedException {TOKEN}')
@@ -138,6 +170,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual((code, out, err), (0, f'::add-mask::{TOKEN}\n', ''))
         self.assertEqual(files, ['result.json'])
         self.assertNotIn(TOKEN.encode(), data)
+        self.assertNotIn(b'github_pat', runner.calls[1][1]['env'].get('FACTORY_MECHANICAL_UPDATE_PAT', '').encode())  # the child gets the value, not the JSON
         command, kw = runner.calls[1]
         self.assertEqual(command, ['python3', 'child.py'])
         self.assertEqual(kw['env']['FACTORY_MECHANICAL_UPDATE_PAT'], TOKEN)

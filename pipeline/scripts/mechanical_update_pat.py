@@ -3,7 +3,7 @@
 Two subcommands, both fail closed (a refusal is a non-zero exit with a fixed code, never a value):
 
 * ``check-config`` validates the two repository variables before any AWS call.
-* ``run -- <command>`` reads ``AWSCURRENT`` of the secret, masks the value, and runs the command with the PAT only in the
+* ``run -- <command>`` reads ``AWSCURRENT`` of the secret (a JSON object with the single key ``github_pat``), masks the value, and runs the command with the PAT only in the
   environment of that one child. The child stdout goes to ``--child-stdout``; the stdout of this process carries only the
   ``::add-mask::`` line. The value is never written to a file, an output, an artifact or a cache, and never printed.
 
@@ -13,6 +13,7 @@ secret name: both come from the repository variables ``MECHANICAL_UPDATE_PAT_SEC
 shortcut: the PAT format check accepts only the classic (ghp_) and fine-grained (github_pat_) forms; widen it when the Owner changes the kind.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -22,6 +23,7 @@ REGION = 'us-east-1'
 SECRET_VAR = 'MECHANICAL_UPDATE_PAT_SECRET_ID'
 ROLE_VAR = 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN'
 CREDENTIAL_ENV = 'FACTORY_MECHANICAL_UPDATE_PAT'
+PAT_KEY = 'github_pat'
 SECRET_ID = re.compile(r'[A-Za-z0-9/_+=.@-]{1,512}|arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}')
 ROLE_ARN = re.compile(r'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}')
 PAT_FORMAT = re.compile(r'ghp_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}')
@@ -83,9 +85,39 @@ def read_secret(environ, runner=subprocess.run):
         raise Refused(EXIT_SECRET, 'AWS_CLI_UNAVAILABLE') from None
     if done.returncode != 0:
         raise Refused(EXIT_SECRET, classify(done.stderr))
-    value = done.stdout[:-1] if done.stdout.endswith('\n') else done.stdout
-    if not value.strip() or value.strip() == 'None':
+    return pat_from(done.stdout[:-1] if done.stdout.endswith('\n') else done.stdout)
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise Refused(EXIT_SECRET, 'SECRET_KEY_DUPLICATE')
+    return dict(pairs)
+
+
+def pat_from(text):
+    """The PAT of the ``SecretString``: a JSON object whose only key is exactly ``github_pat``; anything else is a refusal.
+
+    Decision: an extra key (including a case or whitespace variant such as ``GITHUB_PAT``) is ambiguous about which value is the PAT, so it is refused
+    like a duplicate key; the secret holds one key and nothing else. A value is never echoed, only a fixed reason.
+    """
+    if not text.strip() or text.strip() == 'None':
         raise Refused(EXIT_SECRET, 'SECRET_EMPTY')
+    try:
+        data = json.loads(text, object_pairs_hook=_no_duplicates)
+    except Refused:
+        raise
+    except (ValueError, RecursionError):
+        raise Refused(EXIT_SECRET, 'SECRET_JSON_INVALID') from None
+    if not isinstance(data, dict):
+        raise Refused(EXIT_SECRET, 'SECRET_NOT_OBJECT')
+    if PAT_KEY not in data:
+        raise Refused(EXIT_SECRET, 'SECRET_KEY_MISSING')
+    if len(data) != 1:
+        raise Refused(EXIT_SECRET, 'SECRET_KEY_UNEXPECTED')
+    value = data[PAT_KEY]
+    if not isinstance(value, str) or not value.strip():
+        raise Refused(EXIT_SECRET, 'SECRET_VALUE_INVALID')
     if not PAT_FORMAT.fullmatch(value):
         raise Refused(EXIT_SECRET, 'SECRET_FORMAT_INVALID')
     return value
