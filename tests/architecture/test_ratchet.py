@@ -294,16 +294,30 @@ def found_private_names():
     return found
 
 
+def driver_pairs(relative, tree, known):
+    """The (path, module) pairs of one outside source that reach a driver or the composition root."""
+    pairs = set()
+    for module, _ in references(tree, set(absolute_imports(tree)), known):
+        segments = module.split('.')
+        if len(segments) > 1 and segments[1] in ('drivers', 'composition'):
+            pairs.add((relative, module))
+    return pairs
+
+
 def found_outside_drivers():
     known = known_modules()
     found = set()
     for path, relative in outside_files():
-        tree = ast.parse(path.read_text())
-        for module, _ in references(tree, set(absolute_imports(tree)), known):
-            segments = module.split('.')
-            if len(segments) > 1 and segments[1] in ('drivers', 'composition'):
-                found.add((relative, module))
+        found |= driver_pairs(relative, ast.parse(path.read_text()), known)
     return found
+
+
+def not_inward(module, name):
+    """True when ``module`` of lifecycle imports ``name`` and the import does not go to a lower rank."""
+    segments = name.split('.')
+    if segments[:2] != [PACKAGE, 'lifecycle'] or len(segments) < 3 or segments[2] == module:
+        return False
+    return not LIFECYCLE_RANKS.get(segments[2], 99) < LIFECYCLE_RANKS.get(module, -1)
 
 
 def top_level_trees():
@@ -324,11 +338,8 @@ class RatchetTests(unittest.TestCase):
             with self.subTest(module=dotted(parts)):
                 self.assertIn(module, LIFECYCLE_RANKS, 'declare the rank of the new lifecycle module first')
             for name in imported_names(path, parts):
-                segments = name.split('.')
-                if segments[:2] != [PACKAGE, 'lifecycle'] or len(segments) < 3 or segments[2] == module:
-                    continue
                 with self.subTest(module=dotted(parts), imports=name):
-                    self.assertLess(LIFECYCLE_RANKS.get(segments[2], 99), LIFECYCLE_RANKS.get(module, -1))
+                    self.assertFalse(not_inward(module, name), 'an import goes to the same or a higher rank')
 
     def test_no_new_private_name_crosses_a_module(self):
         """A1: a private name of one module is used by another only as on 79872ae2."""
@@ -468,6 +479,22 @@ class DebtRegisterTests(unittest.TestCase):
                            ENTRY_EFFECTS['composition']['os.remove'])
         self.assertNotIn('os.remove', ENTRY_EFFECTS.get('cli', {}))
         self.assertTrue(stdlib_names(ast.parse('import socket\nfrom os import remove')) - ENTRY_STDLIB['cli'])
+
+    def test_the_scanners_see_the_composition_and_the_test_code(self):
+        known = known_modules()
+        tree = ast.parse(f'from {PACKAGE} import composition\nfrom {PACKAGE}.drivers import s3')
+        self.assertEqual({module for _, module in driver_pairs('pipeline/x.py', tree, known)},
+                         {f'{PACKAGE}.composition', f'{PACKAGE}.drivers', f'{PACKAGE}.drivers.s3'})
+        self.assertTrue(test_code('build_tests/test_x.py'))
+        self.assertTrue(test_code('hosted/s3_conformance/tests/test_x.py'))
+        self.assertFalse(test_code('pipeline/scripts/consumer_smoke_dev.py'))
+
+    def test_a_lifecycle_import_to_the_same_or_a_higher_rank_is_not_inward(self):
+        self.assertTrue(not_inward('rules', f'{PACKAGE}.lifecycle.ports'))
+        self.assertTrue(not_inward('model', f'{PACKAGE}.lifecycle.usecases.Run'))
+        self.assertTrue(not_inward('hom_retention', f'{PACKAGE}.lifecycle.new_unranked'))
+        self.assertFalse(not_inward('hom_retention', f'{PACKAGE}.lifecycle.hom_promotion.require'))
+        self.assertFalse(not_inward('usecases', f'{PACKAGE}.lifecycle.model.Gate'))
 
     def test_a_lifecycle_module_without_a_rank_is_not_declared(self):
         self.assertNotIn('new_policy', LIFECYCLE_RANKS)
