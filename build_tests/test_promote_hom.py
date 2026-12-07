@@ -788,6 +788,33 @@ class ComposedPromotionTests(unittest.TestCase):
             args.update(operation=replace(op, op_id=OperationId.parse('op-recover-r704-a1')), execution='r704-a1')
             self.assertEqual(self.runtime.recover(**args)[0].op_id, args['operation'].op_id)
 
+    def test_failed_recovery_with_a_changed_destination_stays_pending_and_never_aborts(self):
+        from distroless_factory.lifecycle import rules
+        from distroless_factory.lifecycle.model import OperationPhase
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, _, _ = self.interrupted_recovery(Path(folder), 'after')
+            endpoint, op, release = args['reader'], args['operation'], args['release']
+            endpoint.view.receipts.create(rules.receipt_for_failure(
+                op, release, release.units[0], OperationPhase.GATES, 'recovery failed', args['clock'].now()))
+            with self.assertRaisesRegex(PromotionHold, 'requires reconciliation'):
+                self.runtime.recover(**args, terminated=lambda prev: prev == 'r700-a1')
+            after = RetentionLedger(endpoint.transport).load()
+            self.assertEqual(after.pending(), {str(op.op_id)})
+            self.assertNotIn(str(op.op_id), after.aborted_ops)
+            self.assertEqual(str(op.op_id) in after.failed_recoveries, True)
+
+    def test_recovery_retry_with_another_reason_does_not_reuse_the_bound_intent(self):
+        from retention import RetentionLedger
+        with tempfile.TemporaryDirectory() as folder:
+            args, before, _ = self.interrupted_recovery(Path(folder), 'intent')
+            args['operation'] = replace(args['operation'], reason='another reason')
+            with self.assertRaisesRegex(PromotionHold, 'differs from the bound recovery intent'):
+                self.runtime.recover(**args, terminated=lambda prev: prev == 'r700-a1')
+            after = RetentionLedger(args['reader'].transport).load()
+            self.assertEqual(after.pending(), before.pending())
+            self.assertEqual(after.sequence, before.sequence)
+
     def test_retirement_refuses_a_changed_historical_bundle(self):
         from retention import RetentionLedger
         # Tamper with the projected record binding between completion and retirement.

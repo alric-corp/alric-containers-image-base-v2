@@ -244,8 +244,10 @@ class PermissionTests(unittest.TestCase):
         self.assertNotIn('environment', JOB)
         self.assertNotRegex(TEXT, r'(?m)^\s*environment:')
 
-    def test_no_secret_and_no_static_credential(self):
-        for forbidden in ('secrets.', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+    def test_only_masked_config_values_and_no_static_credential(self):
+        self.assertEqual(sorted(re.findall(r'\bsecrets\.(\w+)', TEXT)),
+                         ['DEV_CONFIG_ACCOUNT'] * 3 + ['DEV_CONFIG_BUCKET'] * 2 + ['DEV_CONFIG_ROLE'] * 2)
+        for forbidden in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
                           'aws-actions/', 'source_profile', 'credential_process', 'GITHUB_TOKEN'):
             self.assertNotIn(forbidden, TEXT, forbidden)
 
@@ -268,20 +270,28 @@ class PermissionTests(unittest.TestCase):
         self.assertTrue(legacy_name_in('x: Sample-Legacy-Role-1', digests))
         self.assertFalse(legacy_name_in('x: sample-legacy-rol', digests))
 
-    def test_the_variables_come_only_into_the_step_that_writes_the_configuration(self):
-        # The three config variables enter only the configuration step. The option-B pre-fetch step
-        # reads FACTORY_V2_DEV_ACCOUNT (the registry id for the signed ECR API). The option-B gate
-        # variable FACTORY_V2_DEV_OPTION_B appears only in the `if` of the option-B steps, never in
-        # a script or an env mapping.
+    def test_config_variables_are_compared_before_the_shared_preparation(self):
+        # The config variables are only used in a boolean comparison. The actual values come in as
+        # masked inputs, including the registry ID used for option-B pre-fetch.
         uses = [(step['name'], name) for step in STEPS for name in step.get('env', {})
                 if 'vars.' in str(step['env'][name])]
-        self.assertEqual(uses, [('Prepare the configuration and the profiles', name) for name in
-                                ('FACTORY_V2_DEV_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN',
-                                 'FACTORY_V2_DEV_RECORDS_BUCKET')]
-                         + [("Option B - pre-fetch each candidate's OCI layout by digest", 'FACTORY_V2_DEV_ACCOUNT')])
-        # 3 config vars (one env use each) + the prefetch's ACCOUNT + 3 option-B `if` gates.
+        self.assertEqual(uses, [('Check the dispatch inputs', 'DEV_CONFIG_MATCHES')])
+        guard = _step('Check the dispatch inputs')
+        self.assertIn('[ "$DEV_CONFIG_MATCHES" = true ] || fail', guard['run'])
+        self.assertNotIn('DEV_CONFIG_MATCHES', PREPARE)
+        env = _step('Prepare the configuration and the profiles')['env']
+        for variable, secret in (
+            ('FACTORY_V2_DEV_ACCOUNT', 'DEV_CONFIG_ACCOUNT'),
+            ('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'DEV_CONFIG_ROLE'),
+            ('FACTORY_V2_DEV_RECORDS_BUCKET', 'DEV_CONFIG_BUCKET'),
+        ):
+            self.assertEqual(env[variable], '${{ secrets.' + secret + ' }}')
+            self.assertIn('secrets.' + secret + ' == vars.' + variable,
+                          guard['env']['DEV_CONFIG_MATCHES'])
+        prefetch = _step("Option B - pre-fetch each candidate's OCI layout by digest")['env']
+        self.assertEqual(prefetch['FACTORY_V2_DEV_ACCOUNT'], '${{ secrets.DEV_CONFIG_ACCOUNT }}')
         self.assertEqual(TEXT.count('vars.FACTORY_V2_DEV_OPTION_B'), 3)
-        self.assertEqual(TEXT.count('vars.'), 7)
+        self.assertEqual(TEXT.count('vars.'), 6)
 
     def test_the_values_are_masked_only_after_their_formats_are_checked(self):
         mask = PREPARE.index('echo "::add-mask::${value}"')
@@ -373,15 +383,14 @@ class OrderTests(unittest.TestCase):
         self.assertIn('_build_info import REVISION', script)
         self.assertIn('"${v1#*+}" = "g${DISPATCH_SHA}"', script)
 
-    def test_only_the_upload_and_the_option_b_steps_have_a_condition(self):
-        # The upload runs always(); the three option-B steps are gated by the FACTORY_V2_DEV_OPTION_B
-        # variable, so they are inert for every alternative other than option B. No other condition.
+    def test_only_publication_and_the_option_b_steps_have_a_condition(self):
         option_b = "${{ vars.FACTORY_V2_DEV_OPTION_B == 'true' }}"
         conditions = [(step['name'], step['if']) for step in STEPS if 'if' in step]
         self.assertEqual(conditions, [
             ('Option B - install the pinned cosign and Trivy, the Trivy DB and the trusted root', option_b),
             ('Option B - prove the no-network namespace has only loopback and no route', option_b),
             ("Option B - pre-fetch each candidate's OCI layout by digest", option_b),
+            ('Prepare the public reports', 'always()'),
             ('Upload the reports (retention RD-09)', 'always()')])
         self.assertIs(STEPS[-1], _step('Upload the reports (retention RD-09)'))
         self.assertTrue(STEPS[-1]['uses'].startswith('actions/upload-artifact@'))
@@ -530,7 +539,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_the_upload_keeps_only_the_reports(self):
         upload = _step('Upload the reports (retention RD-09)')['with']
-        self.assertEqual(upload['path'], '${{ runner.temp }}/factory-v2/reports/')
+        self.assertEqual(upload['path'], '${{ steps.public_reports.outputs.path }}')
         self.assertEqual(upload['retention-days'], 90)
         self.assertIs(upload['include-hidden-files'], False)
         self.assertIn('# RD-09 (#36, owner decision D3): 90 days, declared in .github/artifact-retention.json', TEXT)

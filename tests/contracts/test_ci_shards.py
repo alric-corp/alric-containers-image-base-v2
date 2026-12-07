@@ -29,7 +29,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github' / 'workflows' / 'ci.yml'
 SCRIPT = ROOT / 'pipeline' / 'scripts' / 'ci_shard.py'
-TEXT = WORKFLOW.read_text(encoding='utf-8')
+FULL_TEXT = WORKFLOW.read_text(encoding='utf-8')
+# D36 (#217): the jobs of the alternative routes come after the aggregator, outside the required check, with their
+# own contract (tests/contracts/test_route_ci_job.py). This contract reads the workflow up to the first of them.
+ROUTE_JOBS = ('route-plan', 'route-build', 'route-summary')
+ROUTE_START = '\n  route-plan:\n'
+TEXT = FULL_TEXT.split(ROUTE_START, 1)[0]
 
 _spec = importlib.util.spec_from_file_location('ci_shard_under_test', SCRIPT)
 ci_shard = importlib.util.module_from_spec(_spec)
@@ -188,6 +193,13 @@ class WorkflowTests(unittest.TestCase):
     def test_the_jobs_of_the_workflow_and_the_jobs_the_aggregator_needs(self):
         self.assertEqual(tuple(jobs_of(TEXT)), JOBS)
         self.assertEqual(ci_shard.REQUIRED_JOBS, TEST_JOBS)
+
+    def test_the_route_jobs_of_d36_come_after_the_aggregator_and_nothing_else_does(self):
+        # The text this contract reads is the whole workflow up to the route jobs, and those are the only jobs after it.
+        self.assertEqual(tuple(jobs_of(FULL_TEXT)), JOBS + ROUTE_JOBS)
+        self.assertEqual(FULL_TEXT.count(ROUTE_START), 1)
+        self.assertTrue(FULL_TEXT.startswith(TEXT + ROUTE_START))
+        self.assertNotIn('route', TEXT)
 
     def test_the_hosted_packages_with_tests_are_the_hosted_suites(self):
         packages = sorted(path.parent.parent.name + '/' + path.parent.name for path in (ROOT / 'hosted').glob('*/tests') if path.is_dir())

@@ -1,0 +1,282 @@
+{
+ "continuity": {
+  "advances": [],
+  "build_sha": null,
+  "initial_sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "rule": {
+   "consumed_document": "docs/engineering/contrato-composicao-cli-cl-09.md",
+   "files_cut_at": 300,
+   "inert_directory": "docs/",
+   "inert_files": [
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "CONTRIBUTORS.md"
+   ],
+   "max_advances": 6,
+   "max_commits": 50
+  }
+ },
+ "cycle": {
+  "attempt": "1",
+  "config_sha256": "93fe82bd295bdc99f0e468200a4a5df43b6572b7a6f65b3cea8f68abc8325047",
+  "op_id": "op-cycle-r47595426890-a1",
+  "run_id": "47595426890",
+  "source_sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "units": [
+   "dotnet10"
+  ],
+  "window": "dev-v2-cycle-r47595426890"
+ },
+ "decisions": [],
+ "finops": {
+  "alert": null,
+  "configured": false,
+  "financial": false,
+  "limits": {
+   "max_attempts": 3,
+   "max_duration_seconds": 1800
+  },
+  "measurement": {
+   "architectures_not_measured": [
+    "x64",
+    "arm64"
+   ],
+   "billing_concepts": {
+    "billable_minutes": {
+     "codes": [
+      "SEM_JOB_LIDO"
+     ],
+     "origin": null,
+     "status": "INDISPONIVEL",
+     "unavailable_rounded_minutes": 0,
+     "value": null
+    },
+    "by_runner_kind": {},
+    "observed_charge": {
+     "code": "CUSTO_OBSERVADO_AUSENTE",
+     "status": "INDISPONIVEL",
+     "value": null
+    },
+    "policy": {
+     "note": "standard GitHub-hosted runners are free in public repositories; larger runners are billed; a private or internal repository draws from the included compute usage",
+     "source": "https://docs.github.com/en/billing/concepts/product-billing/github-actions"
+    },
+    "repository_visibility": {
+     "code": "VISIBILIDADE_DESCONHECIDA",
+     "status": "INDISPONIVEL",
+     "value": null
+    },
+    "rounded_minutes": {
+     "origin": "ESTIMADO",
+     "value": 0
+    },
+    "schema": 1,
+    "technical_seconds": {
+     "origin": "MEDIDO_API_RUNS",
+     "partial": true,
+     "value": 0
+    }
+   },
+   "by_arch": {},
+   "by_run": {},
+   "by_unit": {},
+   "by_workflow": {},
+   "complete": false,
+   "jobs_not_counted": {},
+   "not_covered": [
+    "a measured time is not an invoice: minutes are the per-job round-up and no rate is applied",
+    "a run that is still in progress is not counted: its job has not ended",
+    "other repositories, storage, the included quota and larger runners"
+   ],
+   "peak_concurrent_jobs": {
+    "origin": "MEDIDO_API_RUNS",
+    "value": 0
+   },
+   "problems": [
+    "RUN_IN_PROGRESS_NOT_COUNTED run=47595426890"
+   ],
+   "runs_read": 0,
+   "schema": 1,
+   "total": null
+  },
+  "preflights": []
+ },
+ "hold": {
+  "cause": "SCHEDULE_DESTINATION_NOT_FREE",
+  "code": "NOT_AUTHORIZED",
+  "detail": "the authorization did not hold immediately before the dispatch",
+  "evidence": {
+   "readings": [
+    {
+     "active_ids": [
+      47595426890
+     ],
+     "listings": [
+      {
+       "at": "2026-12-06T01:54:37Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4674,
+        "reset": 1796525527
+       },
+       "rows": 1,
+       "status": "in_progress",
+       "total_count": 2,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:37Z",
+       "http": 200,
+       "page": 2,
+       "rate": {
+        "remaining": 4673,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "in_progress",
+       "total_count": 2,
+       "without_path": 0
+      }
+     ],
+     "reason": "the listing was not read to its end",
+     "state": "UNKNOWN"
+    },
+    {
+     "active_ids": [
+      47595426890
+     ],
+     "listings": [
+      {
+       "at": "2026-12-06T01:54:38Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4672,
+        "reset": 1796525527
+       },
+       "rows": 1,
+       "status": "in_progress",
+       "total_count": 2,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:38Z",
+       "http": 200,
+       "page": 2,
+       "rate": {
+        "remaining": 4671,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "in_progress",
+       "total_count": 1,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:38Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4670,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "pending",
+       "total_count": 0,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:38Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4669,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "queued",
+       "total_count": 0,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:39Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4668,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "requested",
+       "total_count": 0,
+       "without_path": 0
+      },
+      {
+       "at": "2026-12-06T01:54:39Z",
+       "http": 200,
+       "page": 1,
+       "rate": {
+        "remaining": 4667,
+        "reset": 1796525527
+       },
+       "rows": 0,
+       "status": "waiting",
+       "total_count": 0,
+       "without_path": 0
+      }
+     ],
+     "reason": "the reported total changed between pages",
+     "state": "UNKNOWN"
+    }
+   ],
+   "reason": "the reported total changed between pages",
+   "state": "UNKNOWN"
+  },
+  "expected_title": "build-scan-publish DEV dotnet10 window dev-v2-cycle-r47595426890",
+  "observed_title": null,
+  "stage": "build",
+  "units": [
+   "dotnet10"
+  ]
+ },
+ "not_verified": [
+  "what a failed run left in the destination: the independent read and the policy judge the destination",
+  "that a push did not reach develop between the read of its head and the dispatch: the workflows compare sha with their own",
+  "that no stage consumes a path the continuity rule lists as inert but this reading of the repository did not find",
+  "TRUST, SCAN, coverage and the smoke result: they are judged inside the workflows and by the policy",
+  "that the adapter real reader and transport work against the real service: only simulated answers were used",
+  "what the destination holds: a resume reads runs and their evidence, the independent read is the stage that reads the destination"
+ ],
+ "outcome": "HOLD",
+ "record": "cycle-record",
+ "repository": "alric-corp/alric-containers-image-base-v2",
+ "schedule_decision": {
+  "decision": "r47595247276-a1.15964447954.40c5377b827bd083a30762ddbfe4d6afbf0607dfa7bc1658b2e0eb23b9e3a37e.783b896f99188d20598836dfb5871e033f81a0e2a216da8f3a3a5ec0732cd474",
+  "key": "783b896f99188d20598836dfb5871e033f81a0e2a216da8f3a3a5ec0732cd474",
+  "record": "cycle-schedule-dispatch-intent",
+  "repository": "alric-corp/alric-containers-image-base-v2",
+  "schema_version": 1,
+  "sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "unit": "dotnet10",
+  "window": "2026-12-06T00:00:00Z",
+  "workflow": "cycle-dev.yml"
+ },
+ "schema_version": 1,
+ "stages": [
+  {
+   "attempt": null,
+   "conclusion": null,
+   "dispatch_outcome": "NOT_AUTHORIZED",
+   "run_id": null,
+   "sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+   "stage": "build",
+   "step_sha256": "688ec3770d37029340d8c00569fc6f3fa9ec08a70fe1e32e930be6b9c045ce21",
+   "units": [
+    "dotnet10"
+   ],
+   "url": null,
+   "workflow": "build-scan-publish-dev.yml"
+  }
+ ]
+}
