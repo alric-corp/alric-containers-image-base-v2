@@ -1,0 +1,751 @@
+{
+  "schema": "catalog_support",
+  "schema_version": 1,
+  "repositories": {
+    "wolfi-publico": {
+      "url": "https://packages.wolfi.dev/os"
+    }
+  },
+  "units": [
+    {
+      "unit": "dotnet10",
+      "packages": [
+        "factory-aspnet-10"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://dotnet.microsoft.com/platform/support/policy/dotnet-core",
+              "read_at": "2026-12-07T07:25:56Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "69aca90b77bc523ad604062c5dce2d7ace720fbc25c02677f520edb8bc655989",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "SEM_EVIDENCIA",
+          "evidence": []
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "go1-25",
+      "packages": [
+        "go-1.25"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "ENCERRADA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://go.dev/doc/devel/release",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "516ce7d271d59f8246610d969ccd67261573a8a3f9cae4ea525f710f984345e5",
+              "result": "ended"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "RETIRADA_DO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/go-1.25.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 404,
+              "failure": null,
+              "sha256": "d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed",
+              "result": "absent"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "go1-26",
+      "packages": [
+        "go-1.26"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://go.dev/doc/devel/release",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "516ce7d271d59f8246610d969ccd67261573a8a3f9cae4ea525f710f984345e5",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/go-1.26.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "905322aec8cca034b5ab150d17817b16aba4f39e1fbca8dfd46fc4692d8cf096",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "go1-27",
+      "packages": [
+        "go-1.27"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://go.dev/doc/devel/release",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "516ce7d271d59f8246610d969ccd67261573a8a3f9cae4ea525f710f984345e5",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/go-1.27.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "ecdd2199677b4ca83e7da168931626d6f707ee70a2f85e3d533e8043c7d65ef3",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "java21",
+      "packages": [
+        "openjdk-21",
+        "openjdk-21-jre"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "SEM_EVIDENCIA",
+          "declared_end": null,
+          "evidence": []
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/openjdk-21.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "22c7ef3a2fd141984fc40707c7e1676467cc0b0dff09c98b56fc8c526255dd70",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "java25",
+      "packages": [
+        "openjdk-25",
+        "openjdk-25-jre"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "SEM_EVIDENCIA",
+          "declared_end": null,
+          "evidence": []
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/openjdk-25.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "3c90e561068be580c909ba8728fb495b5c602da44ca26115b2c3b46dc38a31e0",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "nodejs22",
+      "packages": [
+        "image-base-nodejs-22"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://raw.githubusercontent.com/nodejs/Release/main/schedule.json",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "50fe35a4df02398f741fdffbc666aceca323fcdb7f46d05af93145bf610d0049",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "RETIRADA_DO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/nodejs-22.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 404,
+              "failure": null,
+              "sha256": "d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed",
+              "result": "absent"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "nodejs24",
+      "packages": [
+        "nodejs-24"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://raw.githubusercontent.com/nodejs/Release/main/schedule.json",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "50fe35a4df02398f741fdffbc666aceca323fcdb7f46d05af93145bf610d0049",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "RETIRADA_DO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/nodejs-24.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 404,
+              "failure": null,
+              "sha256": "d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed",
+              "result": "absent"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "nodejs26",
+      "packages": [
+        "nodejs-26"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://raw.githubusercontent.com/nodejs/Release/main/schedule.json",
+              "read_at": "2026-12-07T07:25:53Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "50fe35a4df02398f741fdffbc666aceca323fcdb7f46d05af93145bf610d0049",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/nodejs-26.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "b80163bedae53bc090d5f5dfd108d199e1259b8f8874a802d444c85308d7ec19",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "python3-13",
+      "packages": [
+        "python-3.13"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://devguide.python.org/versions/",
+              "read_at": "2026-12-07T07:25:54Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "e606c196fef6cbf3edaf6ccdcb6a3a921f4dab3fe0d77f7f11887089c6a095de",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/python-3.13.yaml",
+              "read_at": "2026-12-07T07:25:57Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "3df88f0413494cc4d00e5a5e77c58d76ccc2010ab141b2f74b47cb602af2b356",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "python3-14",
+      "packages": [
+        "python-3.14"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://devguide.python.org/versions/",
+              "read_at": "2026-12-07T07:25:54Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "e606c196fef6cbf3edaf6ccdcb6a3a921f4dab3fe0d77f7f11887089c6a095de",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/python-3.14.yaml",
+              "read_at": "2026-12-07T07:25:58Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "08f5771232ddeb07db4d4713390e6a2713e2074a9ddc784d04ccb47ae331a02f",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "unit": "python3-15",
+      "packages": [
+        "python-3.15"
+      ],
+      "authorized_repositories": [
+        "wolfi-publico"
+      ],
+      "review_by": {
+        "owner": "Owner",
+        "due": "2027-01-06"
+      },
+      "review_decision": null,
+      "channels": {
+        "upstream_support": {
+          "state": "MANTIDA_PELO_UPSTREAM",
+          "declared_end": null,
+          "evidence": [
+            {
+              "kind": "upstream_policy",
+              "source": "https://devguide.python.org/versions/",
+              "read_at": "2026-12-07T07:25:54Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "e606c196fef6cbf3edaf6ccdcb6a3a921f4dab3fe0d77f7f11887089c6a095de",
+              "result": "maintained"
+            }
+          ]
+        },
+        "wolfi_public_channel": {
+          "state": "MANTIDA_NO_CANAL",
+          "evidence": [
+            {
+              "kind": "recipe",
+              "source": "https://raw.githubusercontent.com/wolfi-dev/os/main/python-3.15.yaml",
+              "read_at": "2026-12-07T07:25:58Z",
+              "http_status": 200,
+              "failure": null,
+              "sha256": "9313c0a90275fca9f9202b5b34c2115e1d5014cea1aac9bd24aefe6cb9a9f498",
+              "result": "present"
+            }
+          ]
+        },
+        "fix_available": {
+          "state": "SEM_EVIDENCIA",
+          "version": null,
+          "references": [],
+          "evidence": []
+        },
+        "fix_installable": {
+          "state": "SEM_EVIDENCIA",
+          "architectures": {
+            "aarch64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            },
+            "x86_64": {
+              "state": "SEM_EVIDENCIA",
+              "evidence": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}
