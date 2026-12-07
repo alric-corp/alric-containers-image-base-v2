@@ -185,7 +185,12 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((view['schema'], view['run']), (rc.SCHEMA, None))
         self.assertTrue(all(answer['verdict'] == 'NO_EVIDENCE' for answer in view['alternative']['units'].values()))
         text = (self.folder / 'view.md').read_text()
-        self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | Missing proofs |', text)
+        self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | D36 comparison | Missing proofs |',
+                      text)
+        # cut 1 of #217/7471730903: the legs of nodejs22 run, dotnet10 has none yet; neither is read before cut 2
+        self.assertEqual({unit: (row['d36']['verdict'], row['d36']['reason']) for unit, row in view['in_use']['units'].items()},
+                         {'dotnet10': ('NO_EVIDENCE', rc.IN_USE_COMPARISON[False]), 'nodejs22': ('NO_EVIDENCE', rc.IN_USE_COMPARISON[True])})
+        self.assertTrue(all(row['certified'] is False for row in view['in_use']['units'].values()))
         self.assertEqual(view['certified'], [])          # no run: nothing is certified
         self.assertIn('Not proved by this view:', text)
         self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['view.json', 'view.md'])

@@ -264,9 +264,15 @@ script é `pipeline/scripts/route_ci_build.py`.
 **Quais rotas.** Uma rota é uma receita `pipeline/melange/image-base-<família>-<n>[-<n>].yaml` de família conhecida
 (go, java, nodejs, python), com `pipeline/release/<unidade>/check-recipe-pins.sh`:
 - a unidade é a família seguida dos números (Go 1.26 é `go1-26`; Python 3.13 é `python3-13`);
-- ficam fora as unidades que `pipeline/route-origins.json` já declara na rota (`dotnet10` e `nodejs22`), que os
-  ciclos reais constroem;
 - uma rota nova de família conhecida entra sem mudar o job.
+
+**Rotas em uso** (#217/7471599173, corte 1 de #217/7471730903). As unidades que `pipeline/route-origins.json` já declara na rota
+também têm pernas, por `discover_in_use`, quando o nome é de família conhecida (hoje `nodejs22`; o `dotnet10` vem no corte 2).
+- **Os mesmos estágios, ao contrário.** A imagem da unidade como está, com o pacote da rota, é conferida contra a referência: a imagem com os pacotes do Wolfi que a rota substituiu.
+- **A referência.** É o framework com cada pacote da rota de volta ao pacote do Wolfi (a versão exata vai junto). Quando há `IMAGE_ENV`, as variáveis dele saem da referência.
+- **Âncoras, receita e frameworks** faltando falham fechado, como numa rota alternativa.
+- **Sem smoke declarado**, a perna da própria unidade falha no `smoke` (CONTRACT), e o plano das outras segue. A unidade fica ligada a todas as pastas de smoke, para replanejar quando uma a declarar.
+- **`discover` não lista rota em uso**, e por isso `route_readiness`, que o seletor lê, responde `NO_EVIDENCE` para ela mesmo com as pernas aprovadas (#217/7471787107). A visão de certificação mostra essa comparação como `NO_EVIDENCE`, com o motivo, até o leitor do corte 2.
 
 **Quando roda.**
 - No `push` da `develop`, todas as rotas.
@@ -331,6 +337,7 @@ A idade é do chamador: `max_age` não tem padrão. A evidência traz o fim da r
     - sem release real, sai `NO_REAL_RELEASE`;
     - com a evidência em HOLD, sai `EVIDENCE_HOLD`.
     Cada uma lista as provas que faltam: o SCAN que enxergue a carga da rota, a promoção HOM e a comparação de paridade e de API com o Wolfi.
+  - A coluna "D36 comparison" diz se o job tem pernas da rota em uso. Até o corte 2, ela sai sempre `NO_EVIDENCE`, com o motivo.
 
 Cada parte diz o que não prova: TRUST, SCAN e consumer smoke da promoção; o que o próprio leitor da evidência não confere; e o SCAN, que não enxerga a carga de uma rota da Fábrica. A visão escreve só os arquivos pedidos, não acessa a rede e não decide nada.
 

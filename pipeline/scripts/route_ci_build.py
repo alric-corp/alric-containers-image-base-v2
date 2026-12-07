@@ -4,9 +4,13 @@
 A route is a melange recipe ``pipeline/melange/image-base-<family>-<n>[-<n>].yaml`` of a known family (go, java,
 nodejs, python) with its vendor anchors in ``pipeline/release/<unit>/check-recipe-pins.sh``. The unit is the family
 followed by the numbers of the name joined by dashes: the recipe of Go 1.26 is unit go1-26, of Java 21 java21, of
-Node.js 24 nodejs24 and of Python 3.13 python3-13. The units that ``pipeline/route-origins.json`` already declares
-on a route are left out, because the real cycles build them. A new route of a known family enters without a change
-here.
+Node.js 24 nodejs24 and of Python 3.13 python3-13. A new route of a known family enters without a change here.
+
+The units that ``pipeline/route-origins.json`` already declares on a route are routes in use (``discover_in_use``,
+#217/7471599173). ``discover`` leaves them out, so the readers of the alternative routes (the selector, their readiness)
+never see them. Their legs run the same stages the other way round: the image of the unit as it is, with the route
+package, is checked against the reference, the image of the Wolfi packages the route replaced. A unit in use of another
+family (dotnet10) is not planned yet.
 
 Three operations:
 
@@ -349,13 +353,16 @@ def units_on_a_route(root):
     return set(units)
 
 
-def smoke_dir(root, unit):
+def smoke_dir(root, unit, optional=False):
+    """The one smoke folder that declares ``unit``; with ``optional``, None when no folder declares it."""
     found = []
     for units in sorted((root / 'tools/smoke').glob('*/units')):
         names = [line.strip() for line in units.read_text(encoding='utf-8').splitlines()
                  if line.strip() and not line.lstrip().startswith('#')]
         if unit in names:
             found.append(units.parent.name)
+    if optional and not found:
+        return None
     if len(found) != 1:
         raise Failure(CONTRACT, f'{unit}: {len(found)} smoke directories declare the unit, expected one')
     return found[0]
@@ -386,6 +393,34 @@ def discover(root):
     return routes
 
 
+IN_USE_UNIT = re.compile(r'(' + '|'.join(FAMILIES) + r')([0-9]+(?:-[0-9]+)*)')
+
+
+def discover_in_use(root):
+    """The routes in use, ``{unit: route}`` in name order with ``in_use`` True: each unit ``pipeline/route-origins.json``
+    declares on a route whose name is of a known family. Their recipe, anchors and frameworks fail closed as in
+    ``discover``. A unit that no smoke declares has ``smoke`` None: its own leg fails at the smoke (CONTRACT), so the gap
+    shows there and does not stop the plan of every other route."""
+    routes = {}
+    for unit in sorted(units_on_a_route(root)):
+        match = IN_USE_UNIT.fullmatch(unit)
+        if not match:
+            continue
+        family, numbers = match.group(1), match.group(2).split('-')
+        recipe = f'image-base-{family}-{"-".join(numbers)}.yaml'
+        if not (root / 'pipeline/melange' / recipe).is_file():
+            raise Failure(CONTRACT, f'{unit}: on a route in route-origins.json, but no pipeline/melange/{recipe}')
+        if not (root / 'pipeline/release' / unit / 'check-recipe-pins.sh').is_file():
+            raise Failure(CONTRACT, f'{recipe}: no pipeline/release/{unit}/check-recipe-pins.sh')
+        for member in (unit, unit + '-dev'):
+            if not (root / 'pipeline/frameworks' / f'{member}.yaml').is_file():
+                raise Failure(CONTRACT, f'{unit}: no pipeline/frameworks/{member}.yaml')
+        routes[unit] = {'unit': unit, 'family': family, 'numbers': numbers, 'recipe': recipe, 'anchors': f'pipeline/release/{unit}',
+                        'smoke': smoke_dir(root, unit, optional=True), 'frameworks': framework_files(root, unit),
+                        'swaps': swaps_of(family, numbers), 'in_use': True}
+    return routes
+
+
 def framework_files(root, unit):
     """The frameworks of the unit's two images and every apko include they reach, as repository paths."""
     found = []
@@ -407,9 +442,10 @@ def framework_files(root, unit):
 def route_paths(route):
     """What a route is made of, as ``(files, folders)``: its recipe and frameworks, and its release and smoke folders.
     The one definition of the inputs of a route: the plan re-runs a unit when one of them changes (``affected``), and
-    its readiness is bound to their bytes (``inputs_digest``)."""
-    return ((f'pipeline/melange/{route["recipe"]}', *route['frameworks']),
-            (f'{route["anchors"]}/', f'tools/smoke/{route["smoke"]}/'))
+    its readiness is bound to their bytes (``inputs_digest``). A route in use that no smoke declares yet is bound to every
+    smoke folder, so the change that declares it re-plans the unit."""
+    smoke = 'tools/smoke/' if route['smoke'] is None else f'tools/smoke/{route["smoke"]}/'
+    return ((f'pipeline/melange/{route["recipe"]}', *route['frameworks']), (f'{route["anchors"]}/', smoke))
 
 
 def affected(routes, changed):
@@ -459,7 +495,7 @@ def inputs_digest(root, route):
 
 
 def plan(root, event, changed):
-    routes = discover(root)
+    routes = {**discover(root), **discover_in_use(root)}
     if event == 'push':
         units = set(routes)
     elif event == 'pull_request':
@@ -483,6 +519,7 @@ class Leg:
         self.env = os.environ if env is None else env
         self.logs = report / 'logs'
         self.melange = root / 'pipeline/melange'
+        self.in_use = False  # set by the route stage (discover_in_use)
         family = next((name for name in FAMILIES if re.fullmatch(name + r'[0-9]+(?:-[0-9]+)*', unit)), None)
         # the family is known before the route stage, so a leg that fails there still names it (the summary binds it)
         self.facts = {'schema': SCHEMA, 'unit': unit, 'arch': arch, 'platform': ARCHES[arch]['platform'], 'family': family,
@@ -584,10 +621,11 @@ class Leg:
     # the stages ------------------------------------------------------------------------------------------
 
     def stage_route(self):
-        routes = discover(self.root)
+        routes = {**discover(self.root), **discover_in_use(self.root)}
         if self.unit not in routes:
             raise Failure(CONTRACT, f'{self.unit} is not a route of the repository')
         self.route = routes[self.unit]
+        self.in_use = self.facts['in_use'] = self.route.get('in_use', False)
         # the bytes of every input of the route, so its readiness is bound to them (route_readiness)
         self.facts['inputs_sha256'] = inputs_digest(self.root, self.route)
         self.recipe_path = self.melange / self.route['recipe']
@@ -606,13 +644,14 @@ class Leg:
                                 'package': self.recipe['name'], 'version': self.recipe['version'],
                                 'epoch': self.recipe['epoch']}
         self.facts['release'] = str(release.relative_to(self.root))
-        self.facts['smoke_dir'] = f'tools/smoke/{self.route["smoke"]}'
+        self.facts['smoke_dir'] = None if self.route['smoke'] is None else f'tools/smoke/{self.route["smoke"]}'
         self.facts['swaps'] = self.route['swaps']
         self.image_env = read_image_env(anchors / IMAGE_ENV)
         self.api_diff = read_api_diff(anchors / API_DIFF)
         self.facts['declared'] = {'image_env': self.image_env,
                                   'api_diff': {key: list(value) for key, value in sorted(self.api_diff.items())}}
-        return (f'{self.route["recipe"]}, release {self.facts["release"]}, smoke {self.facts["smoke_dir"]}, '
+        return (f'{"in use, against the Wolfi packages it replaced: " if self.in_use else ""}{self.route["recipe"]}, '
+                f'release {self.facts["release"]}, smoke {self.facts["smoke_dir"] or "none declared"}, '
                 f'{len(self.image_env)} image variable(s), {len(self.api_diff)} declared API difference(s)')
 
     def stage_pins(self):
@@ -732,6 +771,31 @@ class Leg:
                 text = text.rstrip('\n') + '\n\nenvironment:\n' + lines
         return text, replaced
 
+    def reference_config(self, member):
+        """For a route in use: the framework of ``member`` with each route package (and the exact version it may carry)
+        put back to the Wolfi package it replaced and, when it put one back, without the variables of IMAGE_ENV: the
+        image the unit would have on Wolfi, which the image of the unit as it is is checked against. Returns (text,
+        replaced) where replaced lists the Wolfi packages put back."""
+        text = (self.root / 'pipeline/frameworks' / f'{member}.yaml').read_text(encoding='utf-8')
+        replaced = []
+        for wolfi, route in self.route['swaps'].items():
+            text, count = re.subn(rf'^(\s+- ){re.escape(route)}(?:=\S+)?(\s*)$', rf'\g<1>{wolfi}\g<2>', text,
+                                  flags=re.MULTILINE)
+            replaced += [wolfi] * count
+        image_env = getattr(self, 'image_env', {})
+        if replaced and image_env:
+            kept, block = [], False
+            for line in text.splitlines(keepends=True):
+                if re.fullmatch(r'environment:[ \t]*\n?', line):
+                    block = True
+                elif block and not line[:1].isspace() and line.strip():
+                    block = False
+                name = re.match(r'[ \t]+([A-Z_][A-Z0-9_]*):', line) if block else None
+                if not (name and name.group(1) in image_env):
+                    kept.append(line)
+            text = re.sub(r'^environment:[ \t]*\n(?=\S|\Z)', '', ''.join(kept), flags=re.MULTILINE)  # left empty
+        return text, replaced
+
     def image(self, member, variant, config):
         tag = f'localhost/route-ci/{member}:{variant}'
         base = self.work / 'images' / f'{member}.{variant}'
@@ -755,16 +819,31 @@ class Leg:
         configs.mkdir(parents=True, exist_ok=True)
         self.images, swapped = {}, 0
         for member in (self.unit, self.unit + '-dev'):
-            text, replaced = self.route_config(member)
-            current = self.image(member, 'current', self.root / 'pipeline/frameworks' / f'{member}.yaml')
-            entry = {'replaced': replaced, 'current': current}
-            if replaced:
-                path = configs / f'{member}.yaml'
-                path.write_text(text, encoding='utf-8')
-                entry['route'] = self.image(member, 'route', path)
-                swapped += 1
+            framework = self.root / 'pipeline/frameworks' / f'{member}.yaml'
+            if self.in_use:
+                # The unit as it is holds the route; the reference ('current') is the image of the Wolfi packages.
+                text, replaced = self.reference_config(member)
+                route = self.image(member, 'route', framework)
+                entry = {'replaced': replaced, 'route': route}
+                if replaced:
+                    path = configs / f'{member}.yaml'
+                    path.write_text(text, encoding='utf-8')
+                    entry['current'] = self.image(member, 'current', path)
+                    swapped += 1
+                else:
+                    entry['current'] = route
+                current = entry['current']
             else:
-                entry['route'] = current
+                text, replaced = self.route_config(member)
+                current = self.image(member, 'current', framework)
+                entry = {'replaced': replaced, 'current': current}
+                if replaced:
+                    path = configs / f'{member}.yaml'
+                    path.write_text(text, encoding='utf-8')
+                    entry['route'] = self.image(member, 'route', path)
+                    swapped += 1
+                else:
+                    entry['route'] = current
             self.images[member] = entry
             self.facts['images'][member] = {
                 'replaced': replaced,
@@ -773,8 +852,10 @@ class Leg:
                             'versions': {wolfi: current['packages'].get(wolfi) for wolfi in replaced}},
                 'route': {'lock_sha256': entry['route']['lock_sha256'], 'image_sha256': sha256_file(entry['route']['tar'])}}
         if not swapped:
-            raise Failure(CONTRACT, f'no image of {self.unit} holds a package the route replaces')
-        return f'{swapped} member(s) with the route package in place of the Wolfi one'
+            raise Failure(CONTRACT, f'no image of {self.unit} holds a package the route replaces'
+                          if not self.in_use else f'no image of {self.unit} holds a route package to put back')
+        return (f'{swapped} member(s) as they are, against the Wolfi packages the route replaced' if self.in_use
+                else f'{swapped} member(s) with the route package in place of the Wolfi one')
 
     def stage_parity(self):
         release = f'{self.recipe["version"]}-r{self.recipe["epoch"]}'
@@ -1053,6 +1134,9 @@ class Leg:
                 'output': log.read_text(encoding='utf-8', errors='replace')[:OUTPUT_LIMIT]}
 
     def stage_smoke(self):
+        if self.route['smoke'] is None:
+            self.facts['smoke']['dir'] = None
+            raise Failure(CONTRACT, f'no tools/smoke/*/units declares {self.unit}: the consumer smoke of the unit cannot run')
         self.facts['smoke']['dir'] = f'tools/smoke/{self.route["smoke"]}'
         try:
             self.facts['smoke']['route'] = self.smoke('route')
