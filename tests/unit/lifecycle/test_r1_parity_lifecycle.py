@@ -186,7 +186,7 @@ class R1ParityLifecycleTests(unittest.TestCase):
             self.assertEqual(OperationId.parse(str(item)), item)
 
         # Internal retry inside one attempt: the failed create is reread, then the very same
-        # receipt, under the same op_id, is created once more. The attempt still ends on the error.
+        # receipt, under the same op_id, is created once more, and the unit is PROMOTED.
         world = World()
         candidate = world.publish(release(100))
         world.fail('TerminalReceipts.create', Indeterminate('create failed before its effect'))
