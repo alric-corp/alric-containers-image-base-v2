@@ -2104,5 +2104,319 @@ class CandidateMatrixPath(unittest.TestCase):
         self.assertNotIn('policies/identity', _SCRIPT.read_text(encoding='utf-8').replace('# Outside policies/', ''))
 
 
+# ---------------------------------------------------------------------------------------------------
+# A3 (#218): the one secretsmanager action the role may carry, the read of the merge credential secret.
+
+SECRET_ACTION = 'secretsmanager:GetSecretValue'
+MERGE_WORKFLOWS = ('mechanical-update.yml', 'mechanical-update-open.yml')
+
+
+def with_secret_class(matrix):
+    """The matrix with the class S-1 and the auto_merge need. A no-op when the matrix already has them, so the same
+    tests judge the step that lands the rules key and the step that lands the class."""
+    matrix = copy.deepcopy(matrix)
+    if not any(item['id'] == 'S-1' for item in matrix['role']['classes']):
+        matrix['role']['classes'].append({'id': 'S-1', 'sid': 'MergeCredentialSecretRead', 'resource_class': 'x',
+                                          'actions': [SECRET_ACTION]})
+    function(matrix, 'auto_merge')['needs'] = {'S-1': [SECRET_ACTION]}
+    return _with_workflow_flags(matrix, True)
+
+
+class SecretReadOnlyForTheMergeCredential(unittest.TestCase):
+    """The forbidden service secretsmanager stays forbidden. The one allowance is a map class -> exact actions read
+    from the base only (like the destructive exemption), and only auto_merge may use the class."""
+
+    def test_the_base_names_exactly_one_class_with_one_read_action(self):
+        self.assertEqual(MATRIX['rules']['secret_read_exempt_actions'], {'S-1': [SECRET_ACTION]})
+        self.assertIn('secretsmanager', MATRIX['rules']['forbidden_services'])
+
+    def test_the_class_with_the_exact_action_passes_with_the_base_map(self):
+        matrix = with_secret_class(MATRIX)
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1 '), [])
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-3'), [])
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-11'), [])
+
+    def test_any_other_secretsmanager_action_is_refused_even_in_the_exempt_class(self):
+        for action in ('secretsmanager:PutSecretValue', 'secretsmanager:ListSecrets', 'secretsmanager:DescribeSecret',
+                       'secretsmanager:BatchGetSecretValue', 'secretsmanager:*', 'ssm:GetParameter', 'kms:Decrypt'):
+            matrix = with_secret_class(MATRIX)
+            klass(matrix, 'S-1')['actions'].append(action)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-1'), action)
+
+    def test_the_same_action_in_another_class_is_refused(self):
+        for class_id in ('P-1', 'P-2', 'P-3', 'TE-3'):
+            matrix = with_secret_class(MATRIX)
+            klass(matrix, class_id)['actions'].append(SECRET_ACTION)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {class_id}: forbidden service'), class_id)
+
+    def test_a_class_outside_the_map_is_refused_whatever_its_name(self):
+        for name in ('S-2', 'S-9', 'P-9', 'TS-9'):
+            matrix = with_secret_class(MATRIX)
+            matrix['role']['classes'].append({'id': name, 'sid': 'New', 'resource_class': 'x', 'actions': [SECRET_ACTION]})
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-1 {name}: forbidden service'), name)
+
+    def test_only_auto_merge_may_use_the_class(self):
+        for other in ('build_publish', 'detection', 'conformance_tests', 'independent_read', 'sign'):
+            matrix = with_secret_class(MATRIX)
+            function(matrix, other)['needs']['S-1'] = [SECRET_ACTION]
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), f'V-4 {other}: uses the secret read class S-1'), other)
+        self.assertEqual(messages(ipc.verify(with_secret_class(MATRIX), MATRIX), 'V-4'), [])
+
+    def test_a_candidate_cannot_widen_the_map_and_the_base_map_is_applied(self):
+        matrix = with_secret_class(MATRIX)
+        matrix['role']['classes'].append({'id': 'S-2', 'sid': 'New', 'resource_class': 'x', 'actions': [SECRET_ACTION]})
+        matrix['rules']['secret_read_exempt_actions']['S-2'] = [SECRET_ACTION]
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-10 rules.secret_read_exempt_actions: candidate adds the class S-2'))
+        self.assertTrue(messages(found, 'V-1 S-2: forbidden service'))
+        matrix = with_secret_class(MATRIX)
+        matrix['rules']['secret_read_exempt_actions']['S-1'].append('secretsmanager:PutSecretValue')
+        klass(matrix, 'S-1')['actions'].append('secretsmanager:PutSecretValue')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, "V-10 rules.secret_read_exempt_actions S-1: candidate adds ['secretsmanager:PutSecretValue']"))
+        self.assertTrue(messages(found, 'V-1 S-1: forbidden service in secretsmanager:PutSecretValue'))
+
+    def test_a_base_without_the_key_exempts_nothing_so_the_key_lands_first(self):
+        old_base = mutant()
+        del old_base['rules']['secret_read_exempt_actions']
+        matrix = with_secret_class(MATRIX)
+        found = ipc.verify(matrix, old_base)
+        self.assertTrue(messages(found, 'V-10 rules.secret_read_exempt_actions: candidate adds the class S-1'))
+        self.assertTrue(messages(found, 'V-1 S-1: forbidden service'))
+        self.assertEqual(ipc.effective_rules(matrix['rules'], old_base['rules'], old_base)['secret_read_exempt_actions'], {})
+        # With no base there is no exemption either: the candidate's own key is never trusted by check_role alone.
+        self.assertEqual(ipc.secret_map({}), {})
+        self.assertTrue(messages(ipc.check_role(matrix, {**matrix['rules'], 'secret_read_exempt_actions': {}}), 'V-1 S-1'))
+
+    def test_the_candidate_dropping_the_key_does_not_remove_the_base_allowance(self):
+        matrix = with_secret_class(MATRIX)
+        del matrix['rules']['secret_read_exempt_actions']
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1 '), [])
+
+    def test_a_write_prefix_never_hides_in_the_read_class(self):
+        # GetSecretValue is a read, so auto_merge stays read-only (V-2); a write action added to the need is refused.
+        matrix = with_secret_class(MATRIX)
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-2'), [])
+        function(matrix, 'auto_merge')['needs']['S-1'].append('secretsmanager:PutSecretValue')
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue(messages(found, 'V-2 auto_merge'))
+        self.assertTrue(messages(found, 'V-3 auto_merge'))
+
+
+class SecretClassIsClosedToTheExactSetOfTheBase(unittest.TestCase):
+    """Codex A (#427, 7472568583): the class the base names holds the exact actions the base gives it, and nothing else."""
+
+    OUTSIDE = 'is outside the exact set of rules.secret_read_exempt_actions'
+
+    def judged(self, mutate, needs=None):
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'].extend(mutate)
+        if needs is not None:
+            function(matrix, 'auto_merge')['needs']['S-1'].extend(needs)
+        return ipc.verify(matrix, MATRIX)
+
+    def test_the_exact_set_alone_is_clean(self):
+        self.assertEqual(messages(self.judged([]), 'V-1'), [])
+
+    def test_a_read_of_an_allowed_service_is_refused_in_the_class_and_in_the_need(self):
+        found = self.judged(['s3:GetObject'], ['s3:GetObject'])
+        self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and 's3:GetObject' in item], found)
+
+    def test_a_write_of_an_allowed_service_is_refused_even_without_a_need(self):
+        found = self.judged(['s3:PutObject'])           # declared in the class and in no function need
+        self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and 's3:PutObject' in item], found)
+
+    def test_another_spelling_of_the_same_action_is_refused(self):
+        for spelling in ('SecretsManager:GetSecretValue', 'secretsmanager:getsecretvalue', 'SECRETSMANAGER:GetSecretValue'):
+            with self.subTest(spelling=spelling):
+                found = self.judged([spelling])
+                self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and spelling in item], found)
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'] = ['SecretsManager:GetSecretValue']        # in place of the exact action
+        self.assertTrue([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item])
+
+    def test_a_class_the_base_does_not_name_is_not_closed_by_this_rule(self):
+        # the rule closes only the class of the map; another class keeps its own checks (V-1, V-3, V-4 and the others)
+        matrix = copy.deepcopy(MATRIX)
+        klass(matrix, 'P-1')['actions'] = list(klass(matrix, 'P-1')['actions']) + ['s3:GetObject']
+        self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
+
+    def test_the_step_that_lands_the_key_has_no_class_to_close(self):
+        # PR-1 shape: the base gives the key and the matrix declares no S-1 yet, so nothing is declared and nothing is refused
+        matrix = copy.deepcopy(MATRIX)
+        matrix['role']['classes'] = [item for item in matrix['role']['classes'] if item['id'] != 'S-1']
+        function(matrix, 'auto_merge')['needs'].pop('S-1', None)
+        self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
+
+
+class SecretClassWorkflowsAreFixedByTheBase(unittest.TestCase):
+    """Claude C (#427, P3 2): a workflow that may use the secret read class is named by the base, like
+    ``pull_request_target_allowed``. A new one needs an earlier change, visible in review, that the base already has."""
+
+    NEW = 'new-merge-workflow.yml'
+
+    def bound(self, matrix, function_side=True, workflow_side=True):
+        if function_side:
+            function(matrix, 'auto_merge')['workflows'].append(self.NEW)
+        if workflow_side:
+            matrix['workflows'].append({'file': self.NEW, 'function': 'auto_merge', 'triggers': ['workflow_dispatch'],
+                                        'id_token': True, 'assumes_role': True})
+        return matrix
+
+    def refused(self, found):
+        return [item for item in found if item.startswith('V-4 auto_merge') and self.NEW in item
+                and 'rules.secret_read_exempt_workflows' in item]
+
+    def test_the_two_workflows_of_the_base_are_clean(self):
+        self.assertEqual(messages(ipc.verify(with_secret_class(MATRIX), MATRIX), 'V-4'), [])
+        self.assertEqual(sorted(MATRIX['rules']['secret_read_exempt_workflows']['S-1']),
+                         ['mechanical-update-open.yml', 'mechanical-update.yml'])
+
+    def test_a_new_workflow_bound_to_auto_merge_on_both_sides_is_refused(self):
+        self.assertTrue(self.refused(ipc.verify(self.bound(with_secret_class(MATRIX)), MATRIX)))
+
+    def test_a_new_workflow_bound_on_one_side_only_is_refused_too(self):
+        for function_side, workflow_side in ((True, False), (False, True)):
+            with self.subTest(function_side=function_side, workflow_side=workflow_side):
+                matrix = self.bound(with_secret_class(MATRIX), function_side, workflow_side)
+                self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+
+    def test_a_candidate_that_adds_it_to_the_list_is_still_refused_and_the_addition_is_inert(self):
+        matrix = self.bound(with_secret_class(MATRIX))
+        matrix['rules']['secret_read_exempt_workflows']['S-1'].append(self.NEW)
+        self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+        notes = ipc.inert_additions(matrix['rules'], ipc.effective_rules(matrix['rules'], MATRIX['rules'], MATRIX))
+        self.assertTrue([n for n in notes if 'secret_read_exempt_workflows' in n and self.NEW in n and 'inert' in n], notes)
+
+    def test_the_candidate_cannot_drop_the_list_to_loosen_it(self):
+        matrix = self.bound(with_secret_class(MATRIX))
+        del matrix['rules']['secret_read_exempt_workflows']
+        self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+
+    def test_a_base_without_the_list_lets_no_workflow_use_the_class(self):
+        old_base = copy.deepcopy(MATRIX)
+        del old_base['rules']['secret_read_exempt_workflows']
+        found = ipc.verify(with_secret_class(MATRIX), old_base)
+        for name in ('mechanical-update.yml', 'mechanical-update-open.yml'):
+            self.assertTrue([item for item in found if item.startswith('V-4 auto_merge') and name in item], (name, found))
+
+    def test_the_list_does_not_replace_the_one_function_rule(self):
+        matrix = with_secret_class(MATRIX)
+        function(matrix, 'detection')['needs']['S-1'] = ['secretsmanager:GetSecretValue']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue([item for item in found if item.startswith('V-4 detection') and 'only auto_merge may use' in item], found)
+
+    def test_the_step_that_binds_the_class_is_judged_by_the_base_that_already_has_the_list(self):
+        """Codex A (#428, 7474908301): the list and its reader land first, inert, so that the base the gate extracts for the
+        step that binds the class already governs it. The two nominal workflows pass; a third consumer is refused."""
+        base = copy.deepcopy(MATRIX)
+        self.assertFalse(any(item['id'] == 'S-1' for item in base['role']['classes']), 'this step does not bind the class')
+        self.assertEqual(messages(ipc.verify(with_secret_class(MATRIX), base), 'V-4'), [])
+        third = self.bound(with_secret_class(MATRIX))
+        self.assertTrue(self.refused(ipc.verify(third, base)))
+
+
+class ActionSpellingIsReadWithoutCase(unittest.TestCase):
+    """OP 1 and Claude C (#427, P3 1): IAM reads the service prefix and the action name without case, so the V-1 and V-2
+    lists cannot be compared literally. The prefix must be lowercase, and the lists and the write prefixes ignore case."""
+
+    def with_action(self, class_id, action, need_for='detection'):
+        matrix = copy.deepcopy(MATRIX)
+        klass(matrix, class_id)['actions'].append(action)
+        function(matrix, need_for)['needs'].setdefault(class_id, []).append(action)
+        return ipc.verify(matrix, MATRIX)
+
+    def test_a_service_prefix_that_is_not_lowercase_is_refused_in_any_class(self):
+        for action in ('SecretsManager:GetSecretValue', 'IAM:PassRole', 'Kms:Decrypt', 'S3:GetObject', 'ECR:DescribeImages'):
+            with self.subTest(action=action):
+                found = self.with_action('P-1', action)
+                self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'not lowercase' in item and action in item], found)
+
+    def test_a_forbidden_service_in_another_spelling_is_still_a_forbidden_service(self):
+        for action in ('SecretsManager:GetSecretValue', 'IAM:PassRole', 'KMS:Decrypt', 'Ssm:GetParameter'):
+            with self.subTest(action=action):
+                found = self.with_action('P-1', action)
+                self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'forbidden service' in item and action in item], found)
+
+    def test_the_forbidden_actions_ignore_case(self):
+        found = self.with_action('P-1', 'STS:AssumeRole')
+        self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'forbidden action' in item], found)
+
+    def test_a_destructive_action_in_another_spelling_is_still_destructive(self):
+        found = self.with_action('P-2', 's3:deleteobject')
+        self.assertTrue([item for item in found if item.startswith('V-1 P-2') and 'destructive action' in item], found)
+
+    def test_a_write_in_another_spelling_is_still_a_write_for_a_read_only_function(self):
+        for action in ('ecr:putimage', 'ecr:PUTIMAGE', 's3:deleteobject'):
+            with self.subTest(action=action):
+                found = self.with_action('P-4a' if action.startswith('ecr') else 'P-2', action)
+                self.assertTrue([item for item in found if item.startswith('V-2 detection')], found)
+
+    def test_the_lowercase_actions_of_the_matrix_are_unchanged(self):
+        self.assertEqual(messages(ipc.verify(MATRIX, MATRIX), 'V-1'), [])
+        self.assertTrue(ipc.is_write('ecr:PutImage', ['Put']) and ipc.is_write('ecr:putimage', ['Put']))
+        self.assertFalse(ipc.is_write('ecr:DescribeImages', ['Put']))
+
+
+class MergeCredentialWorkflowsStayUnderV5(unittest.TestCase):
+    """A3 gives the two workflows the shared role and the OIDC of today, with no Environment. V-5 is not relaxed."""
+
+    TEXT = ('name: x\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  merge:\n    permissions:\n'
+            '      contents: read\n      id-token: write\n{env}    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n'
+            '        with:\n          role-to-assume: ${{{{ vars.A_ROLE }}}}\n')
+
+    def judge(self, env, matrix):
+        texts = {name: self.TEXT.format(env=env) for name in MERGE_WORKFLOWS}
+        found = ipc.verify(matrix, MATRIX, {**{k: v for k, v in WORKFLOWS.items() if k not in MERGE_WORKFLOWS}, **texts})
+        return [item for item in found if any(name in item for name in MERGE_WORKFLOWS)]
+
+    def test_with_the_modeled_function_and_no_environment_nothing_is_reported(self):
+        self.assertEqual(self.judge('', with_secret_class(MATRIX)), [])
+
+    def test_an_environment_is_still_refused(self):
+        found = self.judge('    environment: factory-pat-read\n', with_secret_class(MATRIX))
+        self.assertEqual(sorted(item.split(':')[0] for item in found if 'declares an environment' in item),
+                         sorted(f'V-5 {name}' for name in MERGE_WORKFLOWS))
+
+    def test_a_function_with_no_need_cannot_assume_the_role(self):
+        matrix = with_secret_class(MATRIX)
+        function(matrix, 'auto_merge')['needs'] = {}
+        found = self.judge('', matrix)
+        self.assertEqual(len([item for item in found if 'function auto_merge needs nothing' in item]), 2)
+
+    def test_the_matrix_must_say_what_the_files_do(self):
+        found = self.judge('', _with_workflow_flags(with_secret_class(MATRIX), False))
+        self.assertEqual(len([item for item in found if 'id-token/role on disk differ from the matrix' in item]), 2)
+
+
+class ServiceCaseIsNotAWayAround(unittest.TestCase):
+    """IAM reads the service prefix without regard to case, so the verifier does too (V-1): a changed case of
+    ``secretsmanager`` or ``sts`` is the same grant and is refused the same way."""
+
+    def test_a_write_to_the_secret_with_another_case_of_the_service_is_refused(self):
+        for action in ('SecretsManager:PutSecretValue', 'SECRETSMANAGER:DeleteSecret', 'IAM:PassRole', 'KMS:Decrypt'):
+            matrix = with_secret_class(MATRIX)
+            klass(matrix, 'S-1')['actions'].append(action)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-1: forbidden service'), action)
+
+    def test_the_read_action_of_the_secret_is_refused_in_a_new_class_whatever_the_case(self):
+        for action in ('SecretsManager:GetSecretValue', 'secretsmanager:GetSecretValue'):
+            matrix = with_secret_class(MATRIX)
+            matrix['role']['classes'].append({'id': 'S-9', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-9: forbidden service'), action)
+
+    def test_a_forbidden_action_with_another_case_of_the_service_is_refused(self):
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'].append('STS:AssumeRole')
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-1: forbidden action'))
+
+
+def _with_workflow_flags(matrix, value):
+    for entry in matrix['workflows']:
+        if entry['file'] in MERGE_WORKFLOWS:
+            entry['id_token'] = entry['assumes_role'] = value
+    return matrix
+
+
 if __name__ == '__main__':
     unittest.main()

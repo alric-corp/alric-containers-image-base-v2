@@ -7,8 +7,8 @@ authenticated, its report names its one unit, and the newest of each unit is cho
 makes the whole automatic selection unavailable, so a superseded stable is never scanned in place of a newer one.
 
 The original build ZIP also supplies the apko lock and its binding to the Wolfi monitor's input manifest.
-Builds without that evidence retain their SPDX inputs and an explicit missing lock. The hosted monitor
-report itself is still unavailable (MONITOR_SEM_PRODUTOR).
+Builds without that evidence retain their SPDX inputs and an explicit missing lock. The public Wolfi
+monitor consumes that manifest and the detector binds the resulting report by SHA-256.
 """
 
 import argparse
@@ -43,7 +43,7 @@ try:
     from distroless_factory.catalog.units import canonical_units
     from distroless_factory.drivers.verifier_tools import TRIVY_PIN
     from distroless_factory.lifecycle.identity import BuildTag, OperationId, ProducerIdentity, ReleaseId
-    from tools.wolfi_monitor import captura, detecta_diaria, locks
+    from tools.wolfi_monitor import captura, detecta_diaria, locks, report as wolfi_report
 finally:
     sys.path[:] = original_path
 
@@ -57,12 +57,16 @@ MAX_AGE = timedelta(hours=24)
 AUTO = 'auto'
 AUTO_LOOKBACK = MAX_AGE + timedelta(hours=1)    # a read created a little before the window may have completed inside it
 AUTO_MAX_CANDIDATES = 60
-MONITOR_CODE = 'MONITOR_SEM_PRODUTOR'
 MAX_SPAN = re.compile(r'r[1-9][0-9]{0,17}-a[1-9][0-9]{0,2}')
 PLATFORMS = ('x86_64', 'aarch64')
 STAGED = 'stable.json'
 LOCK_MANIFEST = 'apko-locks.json'
 LOCK_BINDING_LIMIT = 64 * 1024
+MONITOR_DIRECTORY = 'self-healing-monitor'
+MONITOR_REPORT = 'relatorio.json'
+MONITOR_PROVENANCE = 'procedencia.json'
+MONITOR_COLLECT_TIMEOUT = 180
+MONITOR_VERIFY_TIMEOUT = 120  # The verifier also reads both complete signed APKINDEX files.
 REPORT = 'deteccao.json'
 TOOL = 'tools/wolfi_monitor/detecta_diaria'
 
@@ -480,6 +484,103 @@ def availability(state, **details):
             'source_sha': os.environ.get('GITHUB_SHA'), **details}
 
 
+def lock_manifest(staged):
+    return {'schema': locks.MANIFEST_SCHEMA, 'locks': [
+        member['lock_apko'] for unit in staged['unidades'] for member in unit['membros']
+    ]}
+
+
+def monitor_command(work, timeout, *args):
+    return subprocess.run([sys.executable, '-Es', '-B', '-m', 'tools.wolfi_monitor', *args],
+                          cwd=ROOT, env={'PATH': os.defpath, 'HOME': str(work), 'TZ': 'UTC'},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+                          check=False).returncode
+
+
+def monitor_report(report_file, manifest_sha, entries, verify_status, started):
+    raw = read_file(report_file)
+    document = strict_document(raw)
+    summary = document['lock_manifest']
+    read = sum(not entry.get('missing') for entry in entries)
+    require(document['schema'] == wolfi_report.REPORT_SCHEMA and document['tool'] == 'tools/wolfi_monitor'
+            and summary == {'sha256': manifest_sha, 'locks': len(entries), 'read': read},
+            'MONITOR_VINCULO_LOCK_DIVERGENTE')
+    observed = document['withdrawal']['per_lock']
+    require(isinstance(observed, list) and len(observed) == len(entries), 'MONITOR_VINCULO_LOCK_DIVERGENTE')
+    for entry, row in zip(entries, observed, strict=True):
+        expected = {key: entry[key] for key in ('image', 'variant', 'build')}
+        if entry.get('missing'):
+            expected.update(status='missing', reason=entry['reason'])
+        else:
+            expected.update(status='read', sha256=entry['expected_sha256'])
+        require(isinstance(row, dict) and all(row.get(key) == value for key, value in expected.items()),
+                'MONITOR_VINCULO_LOCK_DIVERGENTE')
+    window = document['source_window']
+    first, last, generated = map(instant, (window['observed_start'], window['observed_end'], document['generated_at']))
+    now = now_utc()
+    require(not window['declared'] and started <= first <= last <= generated <= now and now - first <= MAX_AGE,
+            'MONITOR_RELATORIO_OBSOLETO')
+    verdict = document['verdict']
+    require(wolfi_report.EXIT.get(verdict['overall']) == verify_status and isinstance(document['mapping']['rows'], list),
+            'MONITOR_RELATORIO_RECUSADO')
+    return raw, document
+
+
+def produce_monitor(inputs, staged, work, out):
+    try:
+        manifest_path = inputs / LOCK_MANIFEST
+        manifest = read_file(manifest_path, baseline.REPORT_LIMIT)
+        expected = lock_manifest(staged)
+        require(json.dumps(strict_document(manifest), sort_keys=True) == json.dumps(expected, sort_keys=True),
+                'MONITOR_MANIFESTO_LOCK_DIVERGENTE')
+        entries = expected['locks']
+        present = [entry for entry in entries if not entry.get('missing')]
+        require(present, 'MONITOR_SEM_LOCK_APKO_ADMITIDO')
+        for entry in present:
+            path = inputs / entry['image'] / f'{entry["build"]["member"]}.{apko.LOCK}'
+            require(Path(entry['path']) == path and path.resolve() == path
+                    and lock_proof(entry)['estado'] == 'DISPONIVEL', 'MONITOR_LOCK_DIVERGENTE')
+        started = now_utc()
+        require(all(inside_window(unit['procedencia']['leitura']['observada_em'], started)
+                    for unit in staged['unidades']), 'MONITOR_LEITURA_STABLE_OBSOLETA')
+        collection, inspected = work / 'coleta-wolfi', work / 'resultado-wolfi'
+        collect_status = monitor_command(work, MONITOR_COLLECT_TIMEOUT, 'coletar', '--saida', str(collection),
+                                         '--descobrir', '--indice', '--arvore')
+        require(collect_status in (0, 11), 'MONITOR_FONTES_INDISPONIVEIS')
+        key = ROOT / captura.CHAVE_FIXADA
+        verify_status = monitor_command(work, MONITOR_VERIFY_TIMEOUT, 'verificar', '--coleta', str(collection),
+                                        '--locks', str(manifest_path), '--saida', str(inspected),
+                                        '--chave', str(key), '--chave-sha256', sha256(read_file(key)))
+        require(verify_status in wolfi_report.EXIT.values(), 'MONITOR_RELATORIO_RECUSADO')
+        raw, report = monitor_report(inspected / MONITOR_REPORT, sha256(manifest), entries, verify_status, started)
+        if collect_status != 0:
+            state, code = 'INDISPONIVEL', 'MONITOR_FONTES_INDISPONIVEIS'
+        elif len(present) != len(entries) or wolfi_report.INCONCLUSIVE in report['verdict'].values():
+            state, code = 'PARCIAL', 'MONITOR_RESULTADO_INCONCLUSIVO'
+        else:
+            state, code = 'DISPONIVEL', None
+        proof = availability(
+            state, record='self-healing-wolfi-monitor', schema_version=1,
+            relatorio={'nome': MONITOR_REPORT, 'sha256': sha256(raw), 'gerado_em': report['generated_at']},
+            apko_locks=report['lock_manifest'], janela_fontes=report['source_window'], veredito=report['verdict'],
+            coleta_status=collect_status, verificacao_status=verify_status,
+            **({'codigo': code} if code else {}),
+        )
+        publication = work / MONITOR_DIRECTORY
+        publication.mkdir()
+        (publication / MONITOR_REPORT).write_bytes(raw)
+        write_json(publication / MONITOR_PROVENANCE, proof)
+        publication.rename(out)
+        return (out / MONITOR_REPORT if collect_status == 0 else None), proof
+    except Unavailable as error:
+        code = str(error)
+    except subprocess.TimeoutExpired:
+        code = 'MONITOR_PRAZO_EXCEDIDO'
+    except (KeyError, TypeError, OSError):
+        code = 'MONITOR_EVIDENCIA_INDISPONIVEL'
+    return None, {'estado': 'INDISPONIVEL', 'codigo': code}
+
+
 def unavailable(out, code, failed=None, selection_mode=None):
     # No unit array: even a consumer that ignores availability must refuse the document.
     out.mkdir(exist_ok=True)
@@ -487,22 +588,28 @@ def unavailable(out, code, failed=None, selection_mode=None):
         write_json(out / REPORT, {'esquema': 1, 'ferramenta': TOOL,
                                   'agora': stamp(now_utc()),
                                   'disponibilidade': availability('INDISPONIVEL', codigo=code, unidades=failed or {},
-                                                                  monitor='INDISPONIVEL', codigo_monitor=MONITOR_CODE,
+                                                                  monitor='INDISPONIVEL', codigo_monitor='MONITOR_SEM_AVALIACAO',
                                                                   **({'selecao': selection_mode} if selection_mode else {}))})
 
 
-def apply_availability(report, evidence, missing, database, selection_mode=None):
+def apply_availability(report, evidence, missing, database, selection_mode=None, *, monitor=None):
+    monitor = monitor or {'estado': 'INDISPONIVEL', 'codigo': 'MONITOR_SEM_AVALIACAO'}
+    # The daily summary distinguishes an admitted report from absent evidence. The report's
+    # partial verdict stays in the evidence and keeps the overall detection partial.
+    monitor_input = 'INDISPONIVEL' if monitor['estado'] == 'INDISPONIVEL' else 'DISPONIVEL'
+    # The classifier accounts for the evidence of each unit. The collection's monitor
+    # availability can also reflect gaps that affect other units.
     for row in report['unidades']:
         code = missing.get(row['unidade'])
         if code is not None:
             row.update(acao='INDETERMINADO', acoes={'INDETERMINADO': 1}, motivo=code, achados=[], gatilhos_seletor=[])
     report['resumo'] = {row['unidade']: row['acao'] for row in report['unidades']}
-    monitor = bool(report.get('fontes', {}).get('monitor'))
     report['disponibilidade'] = availability(
-        'PARCIAL' if missing or not monitor else 'DISPONIVEL',
+        'PARCIAL' if missing or monitor['estado'] != 'DISPONIVEL' else 'DISPONIVEL',
         unidades=missing, evidencias=evidence, banco_trivy=database,
-        monitor='DISPONIVEL' if monitor else 'INDISPONIVEL',
-        **({} if monitor else {'codigo_monitor': MONITOR_CODE}),
+        monitor=monitor_input,
+        **({'codigo_monitor': monitor['codigo']} if 'codigo' in monitor else {}),
+        **({'evidencia_monitor': monitor} if 'relatorio' in monitor else {}),
         **({'selecao': selection_mode} if selection_mode else {}),
     )
 
@@ -535,10 +642,11 @@ def detect(inputs, trivy, cache, out):
         unavailable(out, 'SEM_SCAN_SPDX_AUTENTICADO', missing, mode)
         return
     require(scanner_database(trivy, cache, work, now_utc()) == database, 'BANCO_TRIVY_MUDOU_NO_SCAN')
+    monitor_path, monitor = produce_monitor(inputs, staged, work, out.parent / MONITOR_DIRECTORY)
     capture = work / 'fontes'
     prepared = {'esquema': 1, 'trivy_versao': TRIVY_PIN, 'unidades': units}
     try:
-        status = captura.capturar(prepared, str(capture), str(ROOT))
+        status = captura.capturar(prepared, str(capture), str(ROOT), monitor=str(monitor_path) if monitor_path else None)
     except (captura.CapturaInvalida, OSError, ValueError):
         raise Unavailable('CAPTURA_OFICIAL_INDISPONIVEL') from None
     require(status in (0, 11), 'CAPTURA_OFICIAL_INDISPONIVEL')
@@ -550,7 +658,10 @@ def detect(inputs, trivy, cache, out):
                                 '--saida', str(result), '--chave-fixada', str(ROOT / captura.CHAVE_FIXADA)])
     require(status in (0, 11), 'DETECCAO_RECUSADA')
     document = strict_document(read_file(result / REPORT))
-    apply_availability(document, evidence, missing, database, mode)
+    if monitor_path:
+        require(document.get('fontes', {}).get('monitor', {}).get('sha256') == monitor['relatorio']['sha256'],
+                'MONITOR_RELATORIO_DIVERGENTE')
+    apply_availability(document, evidence, missing, database, mode, monitor=monitor)
     out.mkdir()
     write_json(out / REPORT, document)
 
@@ -573,9 +684,7 @@ def main(argv=None):
         github = GitHubEvidence(producer, os.environ['GITHUB_TOKEN'])
         units = {item.unit_id for item in canonical_units()}
         result = collect(github, args.read_runs, args.out.resolve(), units, now_utc())
-        write_json(args.out / LOCK_MANIFEST, {'schema': locks.MANIFEST_SCHEMA, 'locks': [
-            member['lock_apko'] for unit in result['unidades'] for member in unit['membros']
-        ]})
+        write_json(args.out / LOCK_MANIFEST, lock_manifest(result))
         write_json(args.out / STAGED, result)
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             print(f'available={str(bool(result["unidades"])).lower()}', file=output)
