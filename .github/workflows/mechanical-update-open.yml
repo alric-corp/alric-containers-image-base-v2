@@ -172,7 +172,7 @@ jobs:
           python3 -B trusted/pipeline/scripts/mechanical_update_produce.py --plan "$RUNNER_TEMP/request/plan.json" --trusted-dir trusted \
             --work-dir "$RUNNER_TEMP/work" --policy trusted/pipeline/mechanical-update/D19.json --base-sha "$TRUSTED_SHA" \
             --out-dir "$RUNNER_TEMP/package" | tee "$RUNNER_TEMP/produce-receipt.json" || true
-          python3 -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
+          python3 -I -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
             "$RUNNER_TEMP/produce-receipt.json" "$RUNNER_TEMP/package" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether this run may open (a refusal ends in a HOLD receipt and a failed run)
@@ -263,8 +263,8 @@ jobs:
           for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_receipt.py pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
-            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
-            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
+            want="$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -I -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
             got="$(git hash-object "$RUNNER_TEMP/fetched/${name}")"
             # the bytes reach the path a later step executes only after the object id agrees; a refused blob is deleted
             [ "$got" = "$want" ] || { rm -f "$RUNNER_TEMP/fetched/${name}"; echo "::error::${name} is not the object of the protected SHA"; exit 2; }

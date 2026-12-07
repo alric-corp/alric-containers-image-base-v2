@@ -162,7 +162,7 @@ jobs:
             --capture-run "$CAPTURE_RUN" --capture-attempt "$CAPTURE_ATTEMPT" --capture-digest "$CAPTURE_DIGEST" \
             --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || true
           [ -s "$RUNNER_TEMP/decision/decision.json" ] || { echo "::error::no decision was written"; exit 2; }
-          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
+          python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('result=' + d['decision']); print('decision=' + json.dumps(d, sort_keys=True, separators=(',', ':')))" \
             "$RUNNER_TEMP/decision/decision.json" >> "$GITHUB_OUTPUT"
           echo "decision_sha256=$(cat "$RUNNER_TEMP/decision/decision.sha256")" >> "$GITHUB_OUTPUT"
 
@@ -244,8 +244,8 @@ jobs:
           for f in pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_merge_receipt.py pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
-            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
-            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
+            want="$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -I -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
             got="$(git hash-object "$RUNNER_TEMP/fetched/${name}")"
             # the bytes reach the path a later step executes only after the object id agrees; a refused blob is deleted
             [ "$got" = "$want" ] || { rm -f "$RUNNER_TEMP/fetched/${name}"; echo "::error::${name} is not the object of the protected SHA"; exit 2; }
