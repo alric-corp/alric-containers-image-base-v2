@@ -4,12 +4,13 @@ Closed and offline. The lines the security of the opening rests on:
 
 - the only trigger is workflow_dispatch, with exactly the eight inputs of the contract of the #218 (the decision ZIP and the PIN
   request ZIP are two identities); no content trigger, no schedule, no workflow_run;
-- no id-token and nothing of AWS; no local action; every action is pinned by a commit SHA;
+- id-token only in ``open``, only to assume the shared OIDC role of the pipeline, named by the repository variable FACTORY_V2_DEV_OPERATOR_ROLE_ARN; no access
+  key, no ``secrets.*`` context, no account or ARN written here; no local action; every action is pinned by a commit SHA;
 - ``produce`` has contents and actions in read, **no secret** and no environment; the only checkout is the trusted code; every
   script it runs is under ``trusted/`` and the request ZIP is read as data;
 - ``open`` needs produce, runs only when MECHANICAL_UPDATE_ENABLED is exactly ``true``, from the develop and with a PRODUCED
-  package; it is in the Environment of the PAT, **uses no action and checks nothing out**, and holds FACTORY_MECHANICAL_UPDATE_PAT
-  once, in the environment of the single step that runs the opener; it fetches the opener, the eligibility module, the merge module and
+  package; it declares no Environment, **uses one action only (the pinned AWS credentials step) and checks nothing out**,
+  and reads the PAT from AWS Secrets Manager in the single step that runs the opener, through the wrapper; it fetches the opener, the eligibility module, the merge module and
   the policy from the protected SHA and compares each with its git object id;
 - ``record`` has no secret and no environment: it only uploads the receipt that ``open`` published as an output.
 """
@@ -26,7 +27,16 @@ TEXT = (ROOT / '.github/workflows/mechanical-update-open.yml').read_text(encodin
 PAT = 'FACTORY_MECHANICAL_UPDATE_PAT'
 INPUTS = {'unit', 'key', 'decision_run', 'decision_attempt', 'decision_artifact_id', 'decision_artifact_sha256', 'request_artifact_id',
           'request_artifact_sha256'}
-FORBIDDEN_TEXT = ('id-token', 'role-to-assume', 'OPERATOR_ROLE_ARN', 'AWS_', 'aws-actions', 'configure-aws-credentials', 'secrets: inherit',
+AWS_ACTION = 'aws-actions/configure-aws-credentials'
+WRAPPER = 'mechanical_update_pat.py'
+ID_SECRET = 'secrets.DEV_CONFIG_PAT_SECRET_ID'
+ROLE_SECRET = 'secrets.DEV_CONFIG_ROLE'   # the masked configuration of #413; the only secret context of the job
+ROLE_ENV = '${{ secrets.DEV_CONFIG_ROLE }}'
+ROLE_GUARD = '${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'
+ID_ENV = '${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}'   # the masked copy of the secret id: a vars context would print it in the step header of the public log
+ID_GUARD = '${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}'
+FORBIDDEN_TEXT = ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'pat-read', 'environment:', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id', 'aws-secret-access-key',
+                  'aws-session-token', 'arn:aws', 'secrets: inherit',
                   'continue-on-error', 'cron', 'pull_request_target', 'uses: ./', 'pip install', 'pip3 install', 'setup-python')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
 
@@ -57,14 +67,14 @@ def problems(text):
         if word in text:
             out.append(f'forbidden text: {word}')
     for use in re.findall(r'uses:\s*(\S+)', text):
-        if not re.fullmatch(r'actions/(checkout|upload-artifact)@[0-9a-f]{40}', use):
+        if not re.fullmatch(r'(actions/(checkout|upload-artifact)|aws-actions/configure-aws-credentials)@[0-9a-f]{40}', use):
             out.append(f'action not pinned by SHA or not allowed: {use}')
     produce, open_, record = (job_text(text, j) for j in ('produce', 'open', 'record'))
     jobs = doc['jobs']
     if jobs['produce'].get('permissions') != {'contents': 'read', 'actions': 'read'}:
         out.append('produce must have only contents and actions in read')
-    if 'secrets.' in produce or 'environment:' in produce or 'secrets:' in produce:
-        out.append('produce must not see any secret nor an environment')
+    if 'secrets.' in produce or 'environment:' in produce or 'secrets:' in produce or 'id-token' in produce or AWS_ACTION in produce or WRAPPER in produce:
+        out.append('produce must not see any secret nor an environment nor the cloud identity')
     if produce.count('actions/checkout@') != 1 or 'path: trusted' not in produce or produce.count('persist-credentials: false') != 1:
         out.append('produce must check out only the trusted code, without credentials')
     if re.findall(r'python3 -B (?!trusted/)', produce):
@@ -74,14 +84,35 @@ def problems(text):
     cond = jobs['open'].get('if', '')
     if not all(part in cond for part in ("vars.MECHANICAL_UPDATE_ENABLED == 'true'", "github.ref == 'refs/heads/develop'", "needs.produce.outputs.result == 'PRODUCED'")):
         out.append('open must run only when enabled, on the develop and with a produced package')
-    if jobs['open'].get('environment') != 'factory-mechanical-update' or jobs['open'].get('permissions') != {'contents': 'read'}:
-        out.append('open must be in the environment of the PAT with contents in read')
-    if 'uses:' in open_ or 'actions/checkout' in open_:
-        out.append('open must neither use any action nor check anything out')
-    if text.count(f'secrets.{PAT}') != 1 or f'secrets.{PAT}' not in open_ or not re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          {PAT}: \$\{{\{{ secrets\.{PAT} \}}\}}\n', open_):
-        out.append('the PAT must be once, in the environment of the step that runs the opener')
-    if f'GH_TOKEN: ${{{{ secrets.{PAT} }}}}' in text or f'GITHUB_TOKEN: ${{{{ secrets.{PAT} }}}}' in text:
-        out.append('the PAT must not be exported as a GitHub token')
+    if 'environment' in jobs['open'] or text.count('environment:') != 0:
+        out.append('open must declare no environment: it would change the OIDC subject the shared role trusts')
+    if jobs['open'].get('permissions') != {'contents': 'read', 'id-token': 'write'}:
+        out.append('open must have contents in read and id-token in write, and nothing else')
+    if text.count('id-token') != 1 or 'id-token' not in open_:
+        out.append('only the open job may have id-token, once')
+    open_uses = re.findall(r'uses:\s*(\S+)', open_)
+    if len(open_uses) != 1 or not re.fullmatch(re.escape(AWS_ACTION) + r'@[0-9a-f]{40}', open_uses[0]) or 'actions/checkout' in open_:
+        out.append('open must use no action but the pinned AWS credentials one, nor check anything out')
+    if 'role-to-assume: ' + ROLE_ENV not in open_ or 'aws-region: us-east-1' not in open_:
+        out.append('the AWS step must assume only the masked configuration role, in us-east-1')
+    secret_refs = re.findall(r'secrets\.[A-Za-z0-9_]+', text)
+    if sorted(secret_refs) != sorted([ROLE_SECRET] * 4 + [ID_SECRET] * 3) or 'secrets.' in produce or 'secrets.' in record or PAT in open_:
+        out.append('the only secret contexts are the masked role (four times) and the masked secret id (three), in the open job; the PAT comes from none and is named in no open step: the wrapper hands it to the opener')
+    check_step = re.search(r'      - name: Validate the PAT configuration \(fail closed\)\n(?:.*\n)*?        env:\n(?P<env>(?:          .*\n)+?)        run: \|\n(?P<run>(?:          .*\n)+)', open_)
+    expected_env = ('          MECHANICAL_UPDATE_PAT_SECRET_ID: ' + ID_ENV + '\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ' + ROLE_ENV
+                    + '\n          DEV_CONFIG_MATCHES: ' + ROLE_GUARD + '\n          PAT_CONFIG_MATCHES: ' + ID_GUARD + '\n')
+    if not check_step or check_step.group('env') != expected_env or '[ "$DEV_CONFIG_MATCHES" = true ] ||' not in check_step.group('run') \
+            or '[ "$PAT_CONFIG_MATCHES" = true ] ||' not in check_step.group('run'):
+        out.append('the configuration step must compare the masked role and the masked secret id with the repository variables before the check')
+    opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ secrets\.DEV_CONFIG_PAT_SECRET_ID \}}\}}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: \$\{{\{{ secrets\.DEV_CONFIG_ROLE \}}\}}\n', open_)
+    if open_.count(WRAPPER + '" run --child-stdout "$RUNNER_TEMP/exec/open-result.json" -- \\\n            python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py"') != 1 or not opener:
+        out.append('the PAT must be read once, in the step that runs the opener, through the wrapper, with the masked secret id')
+    open_steps = re.split(r'(?m)^      - name: ', open_)[1:]
+    if not open_steps or 'id: guard' not in open_steps[0] or any("steps.guard.outputs.enabled == 'true'" not in st.split('run:')[0].split('uses:')[0] for st in open_steps[1:]):
+        out.append('every step of open after the guard must run only when the guard output says so')
+    i_check, i_aws, i_run = (open_.find(x) for x in (WRAPPER + '" check-config', AWS_ACTION + '@', WRAPPER + '" run '))
+    if not 0 < i_check < i_aws < i_run:
+        out.append('open must validate the PAT configuration, then assume the role, then run the wrapper')
     if '"$RUNNER_TEMP/exec/mechanical_update_open.py"' not in open_ or 'trusted/' in open_:
         out.append('open must run only what it fetched from the protected SHA')
     if '[ "$got" = "$want" ]' not in open_ or 'git hash-object' not in open_ or 'contents/${f}?ref=${TRUSTED_SHA}' not in open_:
@@ -90,7 +121,7 @@ def problems(text):
     compare, promote = fetching.find('[ "$got" = "$want" ]'), fetching.find('mv "$RUNNER_TEMP/fetched/${name}" "$RUNNER_TEMP/exec/${name}"')
     if '> "$RUNNER_TEMP/fetched/${name}"' not in fetching or '> "$RUNNER_TEMP/exec/' in fetching or not 0 <= compare < promote or 'rm -f "$RUNNER_TEMP/fetched/${name}"' not in fetching:
         out.append('open must write a fetched file to a temporary path and promote it to the executed path only after the git object id agrees (git object id)')
-    for name in ('mechanical_update_open.py', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_receipt.py', 'D19.json'):
+    for name in ('mechanical_update_open.py', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_receipt.py', WRAPPER, 'D19.json'):
         if name not in open_.split('Write the package of this run')[0]:
             out.append(f'open must fetch {name}')
     if 'package: ${{ steps.produce.outputs.package }}' not in produce or 'PACKAGE: ${{ needs.produce.outputs.package }}' not in open_:
@@ -159,21 +190,57 @@ class OpenWorkflowContractTests(unittest.TestCase):
     def test_produce_has_no_secret_no_environment_and_runs_only_trusted_code(self):
         self.refused(self.mutated('          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n        run: |\n          set -eu\n          sha=',
                                   f'          GH_TOKEN: ${{{{ secrets.{PAT} }}}}\n          REPO: ${{{{ github.repository }}}}\n        run: |\n          set -eu\n          sha='), 'must not see any secret')
-        self.refused(self.mutated('  produce:\n    name: Produce\n', '  produce:\n    name: Produce\n    environment: factory-mechanical-update\n'), 'secret nor an environment')
+        self.refused(self.mutated('  produce:\n    name: Produce\n', '  produce:\n    name: Produce\n    environment: factory-pat-read\n'), 'secret nor an environment')
+        self.refused(self.mutated('      contents: read\n      actions: read\n    outputs:\n      result: ${{ steps.produce.outputs.result }}', '      contents: read\n      actions: read\n      id-token: write\n    outputs:\n      result: ${{ steps.produce.outputs.result }}'), 'secret nor an environment')
         self.refused(self.mutated('python3 -B trusted/pipeline/scripts/mechanical_update_produce.py', 'python3 -B candidate/pipeline/scripts/mechanical_update_produce.py'), 'trusted folder')
         self.refused(self.mutated('      actions: read\n', '      actions: write\n', 2), 'contents and actions in read')
         self.refused(self.mutated('          path: trusted\n', '          path: candidate\n'), 'only the trusted code')
 
-    def test_the_pat_is_in_open_once_and_in_the_step_of_the_opener(self):
+    def test_the_pat_is_read_in_open_once_through_the_wrapper_from_no_secret_context(self):
         other = '          PACKAGE: ${{ needs.produce.outputs.package }}\n'
-        self.refused(self.mutated(other, other + f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
-        self.refused(self.mutated(f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n', f'          {PAT}: ${{{{ secrets.{PAT} }}}}\n          GH_TOKEN: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
+        self.refused(self.mutated(other, other + f'          {PAT}: ${{{{ secrets.X }}}}\n'), 'PAT')
+        self.refused(self.mutated(other, other + f'          {PAT}: plain\n'), 'PAT')  # named in no open step, even with a plain value
         self.refused(self.mutated('  record:\n    name: Record\n', f'  record:\n    name: Record\n    env:\n      X: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          PACKAGE_SHA256',
+                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          PACKAGE_SHA256'), 'masked secret id')
+        self.refused(self.mutated('python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout', 'python3 -B "$RUNNER_TEMP/exec/other.py" run --child-stdout'), 'through the wrapper')
 
-    def test_open_uses_no_action_and_checks_nothing_out(self):
+    def test_open_has_the_identity_only_in_its_own_job_and_in_the_right_order(self):
+        anchor = '    timeout-minutes: 10\n    permissions:\n      contents: read\n      id-token: write\n'
+        for name in ('factory-pat-read', 'factory-mechanical-update', 'production'):
+            self.refused(self.mutated(anchor, f'    timeout-minutes: 10\n    environment: {name}\n    permissions:\n      contents: read\n      id-token: write\n'), 'declare no environment')
+        self.refused(self.mutated('      id-token: write\n', ''), 'id-token in write')
+        self.refused(self.mutated('      id-token: write\n', '      id-token: read\n'), 'id-token in write')
+        self.refused(self.mutated('      contents: read\n      actions: read\n    steps:\n      - name: Collect the receipt', '      contents: read\n      actions: read\n      id-token: write\n    steps:\n      - name: Collect the receipt'), 'only the open job may have id-token')
+        # the secret id reaches no step header in clear: the masked copy replaces the variable and is compared with it before anything uses it
+        pid = '          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DEV_CONFIG_MATCHES'
+        self.refused(self.mutated(pid, pid.replace('${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}', '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}')), 'masked secret id')   # the header of the validation step
+        pguard = '          [ "$PAT_CONFIG_MATCHES" = true ] || { echo "::error::the masked PAT secret id must match the admitted configuration"; exit 2; }\n'
+        self.refused(self.mutated(pguard, ''), 'compare the masked role and the masked secret id')   # absence and divergence both end here
+        self.refused(self.mutated('          PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n', ''), 'compare the masked role and the masked secret id')
+        self.refused(self.mutated('PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars', 'PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID != vars'), 'compare the masked role and the masked secret id')
+        self.refused(self.mutated('PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars', 'PAT_CONFIG_MATCHES: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID == vars'), 'compare the masked role and the masked secret id')
+        open_id = '          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          PACKAGE_SHA256'
+        self.refused(self.mutated(open_id, open_id.replace('${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}', '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}')), 'masked secret id')   # the header of the opening step
+        self.refused(self.mutated('role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
+        self.refused(self.mutated('role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'), 'AWS step')  # the identifier would reach the log
+        self.refused(self.mutated('aws-region: us-east-1', 'aws-region: us-west-2'), 'AWS step')
+        self.refused(self.mutated('          role-duration-seconds: 900\n', '          role-duration-seconds: 900\n          aws-access-key-id: x\n'), 'forbidden text')
+        self.refused(self.mutated('          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config\n', '          true\n'), 'validate the PAT configuration')
+        # the masked role is compared with the repository variable before anything uses it (the #413 guard)
+        guard = '          [ "$DEV_CONFIG_MATCHES" = true ] || { echo "::error::the masked DEV role must match the admitted configuration"; exit 2; }\n'
+        self.refused(self.mutated(guard, ''), 'compare the masked role')
+        self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n', ''), 'compare the masked role')
+        self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', '          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE != vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'), 'compare the masked role')
+        self.refused(self.mutated('          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DEV_CONFIG_MATCHES', '          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DEV_CONFIG_MATCHES'), 'compare the masked role')
+        self.refused(self.mutated("      - name: Validate the PAT configuration (fail closed)\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Validate the PAT configuration (fail closed)\n"), 'guard output says so')
+        self.refused(self.mutated("        id: open\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "        id: open\n"), 'guard output says so')
+
+    def test_open_uses_one_pinned_action_and_checks_nothing_out(self):
         step = '      - name: Write the package of this run\n'
         checkout = ('      - name: Check out\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n')
         self.refused(self.mutated(step, checkout + step), 'nor check anything out')
+        self.refused(self.mutated('aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1', 'aws-actions/configure-aws-credentials@v4'), 'not allowed')
 
     def test_open_runs_only_what_it_fetched_from_the_protected_sha_and_checks_it(self):
         self.refused(self.mutated('"$RUNNER_TEMP/exec/mechanical_update_open.py" --package', 'trusted/pipeline/scripts/mechanical_update_open.py --package'), 'fetched from the protected SHA')
@@ -351,7 +418,7 @@ class OpenWorkflowContractTests(unittest.TestCase):
             gh = root / 'bin' / 'gh'
             lines = ['#!/bin/sh', 'path="${2#repos/o/r/contents/}"', 'path="${path%%\\?ref=*}"', 'case "$path" in']
             for rel in ('pipeline/scripts/mechanical_update_open.py', 'pipeline/scripts/mechanical_update_eligibility.py', 'pipeline/scripts/mechanical_update_merge.py',
-                        'pipeline/scripts/mechanical_update_receipt.py', 'pipeline/mechanical-update/D19.json'):
+                        'pipeline/scripts/mechanical_update_receipt.py', 'pipeline/scripts/mechanical_update_pat.py', 'pipeline/mechanical-update/D19.json'):
                 data = (ROOT / rel).read_bytes()
                 sha = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True, check=True).stdout.decode().strip()
                 if rel.rsplit('/', 1)[1] in wrong:
@@ -368,8 +435,8 @@ class OpenWorkflowContractTests(unittest.TestCase):
     def test_the_fetch_puts_a_file_on_the_executed_path_only_after_its_object_id_agrees(self):
         proc, files = self.run_fetch()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_open.py', 'mechanical_update_receipt.py'])
-        for name in ('mechanical_update_receipt.py', 'mechanical_update_open.py', 'D19.json'):
+        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_open.py', 'mechanical_update_pat.py', 'mechanical_update_receipt.py'])
+        for name in ('mechanical_update_receipt.py', 'mechanical_update_open.py', 'mechanical_update_pat.py', 'D19.json'):
             with self.subTest(refused=name):
                 proc, files = self.run_fetch(wrong=(name,))
                 self.assertNotEqual(proc.returncode, 0)
@@ -379,7 +446,7 @@ class OpenWorkflowContractTests(unittest.TestCase):
     def test_record_only_uploads_the_receipt(self):
         self.refused(self.mutated('    needs: open\n    if: ${{ always() && !cancelled() }}', '    if: ${{ always() && !cancelled() }}'), 'whatever it did')
         self.refused(self.mutated('          name: factory-v2-mechanical-update-open-receipt-r${{ github.run_id }}-a${{ github.run_attempt }}\n', '          name: other-r${{ github.run_id }}\n'), 'uploads the receipt once')
-        self.refused(self.mutated('  record:\n    name: Record\n', '  record:\n    name: Record\n    environment: factory-mechanical-update\n'), 'record must')
+        self.refused(self.mutated('  record:\n    name: Record\n', '  record:\n    name: Record\n    environment: factory-pat-read\n'), 'record must')
 
 
 if __name__ == '__main__':
