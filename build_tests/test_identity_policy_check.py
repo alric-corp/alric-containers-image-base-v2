@@ -2119,7 +2119,7 @@ def with_secret_class(matrix):
         matrix['role']['classes'].append({'id': 'S-1', 'sid': 'MergeCredentialSecretRead', 'resource_class': 'x',
                                           'actions': [SECRET_ACTION]})
     function(matrix, 'auto_merge')['needs'] = {'S-1': [SECRET_ACTION]}
-    return matrix
+    return _with_workflow_flags(matrix, True)
 
 
 class SecretReadOnlyForTheMergeCredential(unittest.TestCase):
@@ -2132,8 +2132,9 @@ class SecretReadOnlyForTheMergeCredential(unittest.TestCase):
 
     def test_the_class_with_the_exact_action_passes_with_the_base_map(self):
         matrix = with_secret_class(MATRIX)
-        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1 '), [])
         self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-3'), [])
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-11'), [])
 
     def test_any_other_secretsmanager_action_is_refused_even_in_the_exempt_class(self):
         for action in ('secretsmanager:PutSecretValue', 'secretsmanager:ListSecrets', 'secretsmanager:DescribeSecret',
@@ -2190,7 +2191,7 @@ class SecretReadOnlyForTheMergeCredential(unittest.TestCase):
     def test_the_candidate_dropping_the_key_does_not_remove_the_base_allowance(self):
         matrix = with_secret_class(MATRIX)
         del matrix['rules']['secret_read_exempt_actions']
-        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1'), [])
+        self.assertEqual(messages(ipc.verify(matrix, MATRIX), 'V-1 '), [])
 
     def test_a_write_prefix_never_hides_in_the_read_class(self):
         # GetSecretValue is a read, so auto_merge stays read-only (V-2); a write action added to the need is refused.
@@ -2215,15 +2216,15 @@ class MergeCredentialWorkflowsStayUnderV5(unittest.TestCase):
         return [item for item in found if any(name in item for name in MERGE_WORKFLOWS)]
 
     def test_with_the_modeled_function_and_no_environment_nothing_is_reported(self):
-        self.assertEqual(self.judge('', with_secret_workflows(with_secret_class(MATRIX))), [])
+        self.assertEqual(self.judge('', with_secret_class(MATRIX)), [])
 
     def test_an_environment_is_still_refused(self):
-        found = self.judge('    environment: factory-pat-read\n', with_secret_workflows(with_secret_class(MATRIX)))
+        found = self.judge('    environment: factory-pat-read\n', with_secret_class(MATRIX))
         self.assertEqual(sorted(item.split(':')[0] for item in found if 'declares an environment' in item),
                          sorted(f'V-5 {name}' for name in MERGE_WORKFLOWS))
 
     def test_a_function_with_no_need_cannot_assume_the_role(self):
-        matrix = with_secret_workflows(with_secret_class(MATRIX))
+        matrix = with_secret_class(MATRIX)
         function(matrix, 'auto_merge')['needs'] = {}
         found = self.judge('', matrix)
         self.assertEqual(len([item for item in found if 'function auto_merge needs nothing' in item]), 2)
@@ -2238,10 +2239,6 @@ def _with_workflow_flags(matrix, value):
         if entry['file'] in MERGE_WORKFLOWS:
             entry['id_token'] = entry['assumes_role'] = value
     return matrix
-
-
-def with_secret_workflows(matrix):
-    return _with_workflow_flags(matrix, True)
 
 
 if __name__ == '__main__':
