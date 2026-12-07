@@ -523,6 +523,7 @@
             "pinned": "2.4.1",
             "source": "RUNNING_TOOL"
           },
+          "scan": null,
           "trivy": {
             "executed": "0.58.0",
             "pinned": "0.58.0",
@@ -566,6 +567,7 @@
             "pinned": "2.4.1",
             "source": "NOT_DETERMINED"
           },
+          "scan": null,
           "trivy": {
             "executed": "0.58.0",
             "pinned": "0.58.0",

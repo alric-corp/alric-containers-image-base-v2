@@ -21,15 +21,22 @@ import argparse
 import base64
 import json
 import os
+import re
+import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 import mechanical_update_contract as contract_mod
-from mechanical_update_eligibility import Hold, load_policy, sha256
+from mechanical_update_eligibility import Hold, SHA1, load_policy, sha256
 import mechanical_update_coverage as cov
 from mechanical_update_open import MAX_BYTES, PACKAGE_KEYS, validate_coverage_package
 
 RELEASE_NAMES = ('PINS', 'SHASUMS256.txt', 'SHASUMS256.txt.sig')
+ORIGIN_TRANSITION = 'origin_transition'
+ORIGIN_DECLARATION = 'pipeline/route-origins.json'
+DETECTOR_PIN_KEYS = {'run', 'tentativa', 'id', 'nome', 'digest', 'source_sha'}
 
 
 def package_sha256(package):
@@ -104,6 +111,113 @@ def build_coverage_package(capture_dir, unit, version, base_sha, policy_raw, cap
                'files': [{'path': p, 'sha256': sha256(d), 'content_b64': base64.b64encode(d).decode('ascii')} for p, d in sorted(files.items())]}
     validate_coverage_package(package, policy)
     return package
+
+
+def build_origin_transition_package(trusted_dir, policy_raw, base_sha, unit, detector_pin, github, now):
+    """Reproduz o plano autenticado e os bytes que a D36 usou para a rota. Prepara dados em HOLD."""
+    policy = load_policy(policy_raw)
+    spec = policy['contract']
+    if (not isinstance(unit, str) or re.fullmatch(r'nodejs[0-9]{2}', unit) is None
+            or spec['family'] != 'nodejs' or spec['frameworks_dir'] != 'pipeline/frameworks/'
+            or unit not in spec['units'] or unit in spec['route_active_units']):
+        raise Hold('ORIGIN_UNIT_OUTSIDE_POLICY', 'a política não admite a unidade como origem a trocar')
+    if not isinstance(base_sha, str) or SHA1.fullmatch(base_sha) is None:
+        raise Hold('ORIGIN_BASE_INVALID', 'base protegida fora do formato')
+    if not isinstance(detector_pin, dict) or set(detector_pin) != DETECTOR_PIN_KEYS or detector_pin['source_sha'] != base_sha:
+        raise Hold('ORIGIN_DETECTOR_PIN_INVALID', 'pin do detector ou vínculo à base divergente')
+    with tempfile.TemporaryDirectory(prefix='origin-transition-') as temporary:
+        directory = Path(temporary)
+        archive = directory / 'protected.tar'
+        root = directory / 'protected'
+        root.mkdir()
+        try:
+            subprocess.run(['git', '-C', str(trusted_dir), 'archive', '--format=tar', '-o', str(archive), base_sha],
+                           capture_output=True, timeout=120, check=True, env=cov.minimal_env())
+            with tarfile.open(archive) as snapshot:
+                snapshot.extractall(root, filter='data')
+        except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+            raise Hold('ORIGIN_PROTECTED_TREE_UNREADABLE', type(error).__name__) from None
+        return _prepare_origin_transition(root, policy, base_sha, unit, detector_pin, github, now)
+
+
+def _prepare_origin_transition(root, policy, base_sha, unit, detector_pin, github, now):
+    import route_ci_build as d36
+    import route_select as selector
+    import self_healing_route_inputs as planner
+
+    for script in (d36, selector, planner):
+        loaded = Path(script.__file__)
+        expected = read_regular(root / 'pipeline' / 'scripts' / loaded.name)
+        if not expected or read_regular(loaded) != expected:
+            raise Hold('ORIGIN_CODE_NOT_THE_BASE', loaded.name)
+    capture = {'run': detector_pin['run'], 'tentativa': detector_pin['tentativa'], 'source_sha': detector_pin['source_sha'],
+               'artifact_id': detector_pin['id'], 'zip_digest': detector_pin['digest']}
+    # TROCAR vem de um gatilho D21-R1, sem usar a contagem de SEM_CORRECAO da D49.
+    daily = planner.plan_daily(github, capture, root=root, revisao=base_sha, now=now, history=(None, None, ()))
+    matches = [row for row in daily['planos'] if row.get('unidade') == unit]
+    if len(matches) != 1:
+        raise Hold('ORIGIN_PLAN_UNAVAILABLE', 'a releitura não retornou um plano único para a unidade')
+    plan = matches[0]
+    proposal, decision, proof = plan.get('proposta'), plan.get('decisao'), plan['proveniencia']
+    if (plan.get('evidencia') != 'VALIDATED' or not isinstance(decision, dict) or decision.get('decisao') != 'TROCAR'
+            or not isinstance(proposal, dict) or proposal != {
+                'change_class': ORIGIN_TRANSITION, 'unidade': unit, 'base_sha': base_sha,
+                'origem': selector.WOLFI, 'destino': selector.ROTA, 'origens_sha256': proof.get('origens_sha256'),
+            } or proof.get('detector') != detector_pin or proof.get('revisao') != base_sha):
+        raise Hold('ORIGIN_SWITCH_NOT_PROVED', 'a releitura autenticada não confirmou TROCAR para a mesma origem e base')
+
+    declaration = selector.read_declaration(root / ORIGIN_DECLARATION)
+    if sha256(declaration) != proposal['origens_sha256']:
+        raise Hold('ORIGIN_DECLARATION_DIVERGED', 'a declaração do checkout diverge do plano')
+    declared = selector.parse_declaration(declaration)
+    if declared.get(unit, (selector.WOLFI,))[0] != selector.WOLFI:
+        raise Hold('ORIGIN_ALREADY_CHANGED', 'a declaração já colocou a unidade fora do Wolfi')
+
+    files, packages = {}, set()
+    # stage_route e route_config só leem. São os mesmos métodos que precedem o build D36.
+    work = root.parent / 'leg'
+    leg = d36.Leg(root, unit, next(iter(d36.ARCHES)), None, work, work, None, None, env={})
+    try:
+        leg.stage_route()
+        if leg.facts['inputs_sha256'] != proof.get('inputs_sha256'):
+            raise Hold('ORIGIN_D36_INPUTS_DIVERGED', 'os arquivos protegidos divergem dos inputs julgados pela D36')
+        for member in (unit, unit + '-dev'):
+            path = f'{policy["contract"]["frameworks_dir"]}{member}.yaml'
+            before = read_regular(root / path)
+            if not before:
+                raise Hold('ORIGIN_PAIR_UNREADABLE', path)
+            text, replaced = leg.route_config(member)
+            files[path] = (before, text.encode('utf-8'))
+            packages.update(leg.route['swaps'][name] for name in replaced)
+    except d36.Failure as error:
+        raise Hold('ORIGIN_D36_INPUTS_UNREADABLE', error.kind) from None
+    if not packages:
+        raise Hold('ORIGIN_PAIR_HAS_NO_SWAP', unit)
+    gated = set().union(*(gated for _, _, gated in selector.GATES))
+    if not packages <= gated:
+        raise Hold('ORIGIN_DESTINATION_GATE_MISSING', 'pacote de rota sem gate: ' + ', '.join(sorted(packages - gated)))
+
+    updated = selector.strict_json(declaration)
+    updated['units'][unit] = {'origin': selector.ROTA, 'packages': sorted(packages)}
+    target = (json.dumps(updated, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    selector.parse_declaration(target)
+    files[ORIGIN_DECLARATION] = (declaration, target)
+    if any(not data or len(data) > min(MAX_BYTES, policy['max_file_bytes'])
+           for pair in files.values() for data in pair):
+        raise Hold('PACKAGE_TOO_LARGE', 'arquivo da troca vazio ou acima do limite')
+
+    changed = sorted(path for path, (before, after) in files.items() if before != after)
+    if len(changed) > policy['max_files']:
+        raise Hold('ORIGIN_DIFF_OUTSIDE_POLICY', 'o diff excede o limite da política')
+    d36_evidence = {'run': proof['run_id'], 'attempt': proof['attempt'], 'source_sha': base_sha,
+                    'summary_sha256': proof['summary_sha256'], 'inputs_sha256': proof['inputs_sha256'],
+                    'artifacts': proof['d36_artifacts']}
+    return {'class': ORIGIN_TRANSITION, 'state': 'HOLD', 'unit': unit, 'base_sha': base_sha,
+            'origin': selector.WOLFI, 'destination': selector.ROTA, 'origins_sha256': sha256(declaration),
+            'detector': detector_pin, 'd36': d36_evidence, 'changed': changed,
+            'files': [{'path': path, 'before_sha256': sha256(before), 'sha256': sha256(after),
+                       'content_b64': base64.b64encode(after).decode('ascii')}
+                      for path, (before, after) in sorted(files.items())]}
 
 
 def main(argv=None, *, environ=None):
