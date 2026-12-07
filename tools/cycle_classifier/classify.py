@@ -66,6 +66,12 @@ STAGE_WORKFLOW = {'build': 'build-scan-publish-dev.yml', 'sign': 'sign-dev.yml',
                   'promote': 'promote-dev.yml', 'independent_read': 'independent-read-dev.yml'}
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+READ_MEMBER = 'independent-read.json'
+HOM_REPORT_MEMBER = 'promotion.json'
+# shortcut: the twelve runtimes of src/distroless_factory/catalog/units.py (members: the runtime and runtime + '-dev') at
+# develop d85224be; a unit added there is refused as unknown until it is added here (fail closed). Upgrade: read the catalog.
+CATALOG_RUNTIMES = frozenset({'dotnet10', 'go1-25', 'go1-26', 'go1-27', 'java21', 'java25', 'nodejs22', 'nodejs24',
+                              'nodejs26', 'python3-13', 'python3-14', 'python3-15'})
 HOM_KNOWN_EFFECTS = ('NONE', 'LOCK_ONLY', 'APPROVAL_ONLY')   # an effect read: the others are UNKNOWN or not a HOLD's
 HOM_CONCURRENCY = frozenset({'HOM_DESTINATION_PENDING', 'HOM_DESTINATION_LOCK_ACTIVE', 'HOM_OPERATION_ALREADY_SUBMITTED',
                              'HOM_APPROVAL_ALREADY_EXISTS'})
@@ -110,7 +116,15 @@ def _proof(value, name, run, attempt, sha):
     value = _obj(value)
     return (value.get('name') == name and _whole(value.get('id')) and isinstance(value.get('digest'), str)
             and DIGEST.fullmatch(value['digest']) is not None
-            and (run is None or (value.get('run') == run and value.get('attempt') == attempt and value.get('sha') == sha)))
+            and (run is None or (type(value.get('run')) is int and value['run'] == run
+                                 and type(value.get('attempt')) is int and value['attempt'] == attempt
+                                 and value.get('sha') == sha)))
+
+
+def _same(value, expected):
+    """The same keys and the same typed values (True is not 1)."""
+    value = _obj(value)
+    return set(value) == set(expected) and all(type(value[k]) is type(v) and value[k] == v for k, v in expected.items())
 
 
 def _bound(cycle_doc, hom_doc):
@@ -139,8 +153,9 @@ def _bound(cycle_doc, hom_doc):
     result, dev, promoted = _obj(cycle_doc.get('dev_result')), _obj(hom_doc.get('dev')), _obj(hom_doc.get('hom'))
     digests, release = result.get('digests'), result.get('release')
     build = by_stage['build']
-    if not (isinstance(digests, dict) and digests and all(DIGEST.fullmatch(v) if isinstance(v, str) else False
-                                                         for v in digests.values())
+    # the producer requires exactly the members of the unit in the catalog: a reduced map or a stray key is not that
+    if not (unit in CATALOG_RUNTIMES and isinstance(digests, dict) and set(digests) == {unit, unit + '-dev'}
+            and all(DIGEST.fullmatch(v) if isinstance(v, str) else False for v in digests.values())
             and release == f"r{build['run_id']}-a{build['attempt']}"
             and result.get('source_sha') == sha and result.get('units') == [unit]):
         return False
@@ -160,13 +175,24 @@ def _bound(cycle_doc, hom_doc):
     read_run = f'r{read[1]}-a{read[2]}'
     operation = promoted.get('operation')
     receipts = promoted.get('receipts')
-    return (dev.get('dev_operation') == dev_operation and dev.get('dev_read_run') == read_run
-            and _proof(dev.get('independent'), f'factory-v2-dev-independent-read-reports-{read_run}', read[1], read[2], sha)
-            and isinstance(operation, str) and re.fullmatch(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*', operation) is not None
-            and operation != dev_operation
-            and _proof(promoted.get('independent'), f"factory-v2-hom-promotion-reports-{operation[len('op-promote-'):]}",
-                       None, None, None)
-            and _hex64(_obj(promoted.get('independent')).get('member_sha256'))
+    read_name = f'factory-v2-dev-independent-read-reports-{read_run}'
+    proof, members = _obj(dev.get('independent')), _obj(_obj(dev.get('independent')).get('members'))
+    # what the HOM result carries of the DEV read is the very artifact the DEV record names in independent_evidence
+    if not (dev.get('dev_operation') == dev_operation and dev.get('dev_read_run') == read_run
+            and _proof(proof, read_name, read[1], read[2], sha)
+            and proof.get('workflow') == f".github/workflows/{STAGE_WORKFLOW['independent_read']}"
+            and proof.get('member') == READ_MEMBER and list(members) == [READ_MEMBER] and _hex64(members[READ_MEMBER])
+            and _same(result.get('independent_evidence'),
+                      {'artifact_id': proof['id'], 'name': read_name, 'digest': proof['digest'], 'member': READ_MEMBER,
+                       'run_id': read[1], 'attempt': read[2], 'operation': dev_operation, 'stable': digests})):
+        return False
+    hom_read = _obj(promoted.get('independent'))
+    hom_run = re.fullmatch(r'op-promote-r([1-9][0-9]*)-a([1-9][0-9]*)', operation) if isinstance(operation, str) else None
+    return (hom_run is not None and operation != dev_operation
+            and _proof(hom_read, f"factory-v2-hom-promotion-reports-{operation[len('op-promote-'):]}",
+                       int(hom_run[1]), int(hom_run[2]), sha)
+            and hom_read.get('workflow') == '.github/workflows/promote-hom.yml' and hom_read.get('member') == HOM_REPORT_MEMBER
+            and _hex64(hom_read.get('member_sha256'))
             and isinstance(receipts, dict) and list(receipts) == [unit] and _hex64(receipts[unit])
             and _hex64(promoted.get('plan_sha256'))
             and _whole(promoted.get('copy_job')) and _whole(promoted.get('independent_job'))
@@ -241,6 +267,11 @@ def _decision(doc):
         if any(not isinstance(p, list) or p for p in pins):
             # a pin request is remaining work: the report that says NO_CHANGE contradicts itself
             return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_PIN_UPDATES'), **notes)
+        pending = [key for key in ('deferred', 'eligible_not_actionable', 'holds')
+                   if key in verdict and (not isinstance(verdict[key], list) or verdict[key])]
+        if pending:
+            # a deferred unit, an eligible one that was not actionable or a hold is work or a stop that remains
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_PENDING_LISTS'), pending_lists=pending, **notes)
         proven = _obj(doc.get('admission')).get('state') == 'ADMITTED' and all(
             _obj(gates.get(name)).get('state') == 'OK' and _obj(gates.get(name)).get('code') is None
             for name in ('develop', 'ci', 'active_runs'))

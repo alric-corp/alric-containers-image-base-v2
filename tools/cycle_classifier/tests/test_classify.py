@@ -40,9 +40,10 @@ def decision(verdict='NO_CHANGE', units=None, **changes):
 
 
 SHA_A = 'a' * 40
-DIGESTS = {'java21': 'sha256:' + 'b' * 64}
+DIGESTS = {'java21': 'sha256:' + 'b' * 64, 'java21-dev': 'sha256:' + 'c' * 64}
 RELEASE = 'r100-a1'
 LATE = ('approve', 'promote', 'independent_read')
+READ_NAME = 'factory-v2-dev-independent-read-reports-r106-a1'
 
 
 def observed(name):
@@ -52,11 +53,17 @@ def observed(name):
 def chain(unit='java21', operation='op-promote-r777-a1'):
     """The promotion chain of a DEV record and of a HOM result, in the shape cycle_hom.py saves."""
     dev = {'dev_operation': 'op-promote-r105-a1', 'dev_read_run': 'r106-a1',
-           'independent': {'run': 106, 'attempt': 1, 'sha': SHA_A, 'id': 9001, 'digest': 'sha256:' + 'e' * 64,
+           'independent': {'run': 106, 'attempt': 1, 'workflow': '.github/workflows/independent-read-dev.yml',
+                           'sha': SHA_A, 'id': 9001, 'digest': 'sha256:' + 'e' * 64, 'member': 'independent-read.json',
+                           'members': {'independent-read.json': '4' * 64},
                            'name': 'factory-v2-dev-independent-read-reports-r106-a1'}}
+    found = re.search(r'r([0-9]+)-a([0-9]+)$', operation)
+    number, attempt = found.groups() if found else (777, 1)
     promoted = {'operation': operation, 'plan_sha256': 'f' * 64, 'receipts': {unit: '1' * 64}, 'copy_job': 11,
                 'independent_job': 12,
-                'independent': {'id': 9002, 'digest': 'sha256:' + '2' * 64, 'member_sha256': '3' * 64,
+                'independent': {'run': int(number), 'attempt': int(attempt), 'workflow': '.github/workflows/promote-hom.yml',
+                                'sha': SHA_A, 'id': 9002, 'digest': 'sha256:' + '2' * 64, 'member': 'promotion.json',
+                                'member_sha256': '3' * 64,
                                 'name': 'factory-v2-hom-promotion-reports-' + operation[len('op-promote-'):]}}
     return dev, promoted
 
@@ -193,7 +200,10 @@ def cycle(outcome='COMPLETE', hold=None, stages=None, run_id='47573910356', **ch
                 'stages': [stage(s) for s in c.STAGES] if stages is None else stages,
                 'schedule_decision': {'unit': 'java21'},
                 'dev_result': {'release': RELEASE, 'source_sha': SHA_A, 'units': ['java21'], 'digests': dict(DIGESTS),
-                               'stages': {name: observed(name) for name in LATE}}}
+                               'stages': {name: observed(name) for name in LATE},
+                               'independent_evidence': {'artifact_id': 9001, 'name': READ_NAME, 'digest': 'sha256:' + 'e' * 64,
+                                                        'member': 'independent-read.json', 'run_id': 106, 'attempt': 1,
+                                                        'operation': 'op-promote-r105-a1', 'stable': dict(DIGESTS)}}}
     document.update(changes)
     return document
 
@@ -278,7 +288,14 @@ def coherent(sha, unit):
     other['child']['head_sha'] = sha
     other['dev'].update(unit=unit, source_sha=sha)
     other['dev']['independent']['sha'] = sha
+    other['hom']['independent']['sha'] = sha
     other['hom']['receipts'] = {unit: '1' * 64}
+    if isinstance(unit, str):
+        digests = {unit: DIGESTS['java21'], unit + '-dev': DIGESTS['java21-dev']}
+        document['dev_result']['digests'] = digests
+        document['dev_result']['independent_evidence']['stable'] = dict(digests)
+        other['dev']['digests'] = dict(digests)
+        other['hom']['digests'] = dict(digests)
     for row in (*document['dev_result']['stages'].values(), *other['dev']['stages'].values()):
         row['head_sha'] = sha
     return document, other
@@ -416,7 +433,7 @@ class Binding(unittest.TestCase):
         self.assertFalse(self.healthy(document))
 
     def test_release_and_digests_must_match_the_dev_result_in_both_hom_members(self):
-        other = {'java21': 'sha256:' + 'd' * 64}
+        other = {'java21': 'sha256:' + 'd' * 64, 'java21-dev': 'sha256:' + 'c' * 64}
         for key in ('dev', 'hom'):
             for field, value in (('release', 'r999-a1'), ('digests', other)):
                 with self.subTest(key=key, field=field):
@@ -487,6 +504,161 @@ class Binding(unittest.TestCase):
                 stages = [stage(name) for name in c.STAGES]
                 stages[3].update(change)
                 self.assertFalse(self.healthy(cycle(stages=stages)))
+
+
+class Producer(unittest.TestCase):
+    """P2-1 of the review of ad073aa4: the exact members of the unit, and the whole metadata of the two independent reads."""
+
+    def healthy(self, dev, other):
+        return c.classify(dev, other)['healthy']
+
+    def pair(self, unit='java21'):
+        return coherent(SHA_A, unit)
+
+    def with_digests(self, digests, unit='java21', maps=('result', 'dev', 'hom', 'stable')):
+        document, other = self.pair(unit)
+        if 'result' in maps:
+            document['dev_result']['digests'] = dict(digests)
+        if 'stable' in maps:
+            document['dev_result']['independent_evidence']['stable'] = dict(digests)
+        if 'dev' in maps:
+            other['dev']['digests'] = dict(digests)
+        if 'hom' in maps:
+            other['hom']['digests'] = dict(digests)
+        return document, other
+
+    def test_the_control_with_the_exact_members_of_each_unit_is_healthy(self):
+        for unit in ('java21', 'nodejs24', 'go1-26'):
+            with self.subTest(unit):
+                self.assertTrue(self.healthy(*self.pair(unit)))
+
+    def test_a_map_reduced_to_one_member_or_with_a_stray_key_in_all_three_maps_is_not_healthy(self):
+        full = {'nodejs24': 'sha256:' + 'b' * 64, 'nodejs24-dev': 'sha256:' + 'c' * 64}
+        cases = (('only the runtime', {'nodejs24': full['nodejs24']}),
+                 ('only the dev member', {'nodejs24-dev': full['nodejs24-dev']}),
+                 ('only the key other', {'other': full['nodejs24']}),
+                 ('the key other in place of a member', {'nodejs24': full['nodejs24'], 'other': full['nodejs24-dev']}),
+                 ('a stray third key', dict(full, other='sha256:' + 'd' * 64)),
+                 ('the members of another unit', {'java21': full['nodejs24'], 'java21-dev': full['nodejs24-dev']}),
+                 ('empty', {}))
+        for name, digests in cases:
+            with self.subTest(name):
+                self.assertFalse(self.healthy(*self.with_digests(digests, 'nodejs24')))
+
+    def test_a_reduced_map_in_any_single_place_is_not_healthy(self):
+        for place in ('result', 'dev', 'hom', 'stable'):
+            with self.subTest(place):
+                self.assertFalse(self.healthy(*self.with_digests({'java21': DIGESTS['java21']}, maps=(place,))))
+                self.assertFalse(self.healthy(*self.with_digests({'other': DIGESTS['java21']}, maps=(place,))))
+
+    def test_a_unit_outside_the_catalog_is_not_healthy_even_with_its_two_members(self):
+        self.assertFalse(self.healthy(*self.pair('java99')))
+
+    def test_every_field_of_the_hom_independent_read_is_bound(self):
+        cases = (('run', 778), ('run', True), ('run', None), ('attempt', 2), ('attempt', True), ('sha', 'c' * 40),
+                 ('sha', None), ('workflow', '.github/workflows/other.yml'), ('workflow', 'promote-hom.yml'),
+                 ('workflow', None), ('member', 'independent-read.json'), ('member', None), ('member_sha256', None),
+                 ('member_sha256', 'AB' * 32), ('id', None), ('digest', None), ('name', None))
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                document, other = self.pair()
+                other['hom']['independent'][field] = value
+                self.assertFalse(self.healthy(document, other))
+        for field in ('run', 'attempt', 'sha', 'workflow', 'member', 'member_sha256'):
+            with self.subTest(missing=field):
+                document, other = self.pair()
+                del other['hom']['independent'][field]
+                self.assertFalse(self.healthy(document, other))
+
+    def test_every_field_of_the_dev_independent_read_is_bound(self):
+        cases = (('workflow', '.github/workflows/promote-hom.yml'), ('workflow', 'independent-read-dev.yml'),
+                 ('workflow', None), ('member', 'promotion.json'), ('member', None), ('members', {}), ('members', None),
+                 ('members', {'promotion.json': '4' * 64}), ('members', {'independent-read.json': 'zz'}),
+                 ('members', {'independent-read.json': '4' * 64, 'extra.json': '5' * 64}), ('run', True),
+                 ('attempt', True))
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                document, other = self.pair()
+                other['dev']['independent'][field] = value
+                self.assertFalse(self.healthy(document, other))
+        for field in ('workflow', 'member', 'members'):
+            with self.subTest(missing=field):
+                document, other = self.pair()
+                del other['dev']['independent'][field]
+                self.assertFalse(self.healthy(document, other))
+
+    def test_the_read_the_hom_used_must_be_the_one_of_the_dev_independent_evidence(self):
+        other_digest = 'sha256:' + '9' * 64
+        cases = (('digest', other_digest), ('member', 'other.json'), ('member', None), ('artifact_id', 9999),
+                 ('name', 'factory-v2-dev-independent-read-reports-r999-a1'), ('run_id', 999), ('attempt', 2),
+                 ('operation', 'op-promote-r999-a1'), ('stable', {'java21': DIGESTS['java21']}), ('stable', None),
+                 ('run_id', True))
+        for field, value in cases:
+            with self.subTest(evidence=field, value=value):
+                document, other = self.pair()
+                document['dev_result']['independent_evidence'][field] = value
+                self.assertFalse(self.healthy(document, other))
+        for field, value in (('digest', other_digest), ('member', 'other.json'), ('id', 9999)):
+            with self.subTest(dev_independent=field, value=value):
+                document, other = self.pair()
+                other['dev']['independent'][field] = value
+                self.assertFalse(self.healthy(document, other))
+
+    def test_the_dev_independent_evidence_is_required_and_has_exactly_the_producers_fields(self):
+        document, other = self.pair()
+        del document['dev_result']['independent_evidence']
+        self.assertFalse(self.healthy(document, other))
+        for bad in (None, [], {}):
+            document, other = self.pair()
+            document['dev_result']['independent_evidence'] = bad
+            self.assertFalse(self.healthy(document, other))
+        for field in ('artifact_id', 'name', 'digest', 'member', 'run_id', 'attempt', 'operation', 'stable'):
+            with self.subTest(missing=field):
+                document, other = self.pair()
+                del document['dev_result']['independent_evidence'][field]
+                self.assertFalse(self.healthy(document, other))
+        document, other = self.pair()
+        document['dev_result']['independent_evidence']['extra'] = 1
+        self.assertFalse(self.healthy(document, other))
+
+
+class PendingLists(unittest.TestCase):
+    """P2-2 of the review of ad073aa4: NO_CHANGE with a deferred, a not actionable or a hold listed is not NOTHING_TO_DO."""
+
+    ENTRY = {'unit': 'alpha', 'code': 'X'}
+
+    def verdict(self, **lists):
+        document = decision()
+        document['verdict'].update(lists)
+        return c.classify(document)
+
+    def test_the_control_with_every_list_empty_or_absent_is_nothing_to_do(self):
+        self.assertEqual(self.verdict()['class'], c.NOTHING_TO_DO)
+        self.assertEqual(self.verdict(deferred=[], eligible_not_actionable=[], holds=[])['class'], c.NOTHING_TO_DO)
+
+    def test_each_list_alone_refuses_nothing_to_do_with_a_structured_diagnostic(self):
+        for key in ('deferred', 'eligible_not_actionable', 'holds'):
+            with self.subTest(key):
+                result = self.verdict(**{key: [dict(self.ENTRY)]})
+                self.assertEqual((result['class'], result['healthy']), (c.OPERATIONAL_FAILURE, False))
+                self.assertEqual(result['reasons'], [[None, 'NO_CHANGE_WITH_PENDING_LISTS']])
+                self.assertEqual(result['documents'][0]['pending_lists'], [key])
+
+    def test_each_combination_of_lists_is_refused_and_names_them_all(self):
+        names = ('deferred', 'eligible_not_actionable', 'holds')
+        for first, second in ((names[0], names[1]), (names[1], names[2]), (names[0], names[2])):
+            with self.subTest((first, second)):
+                result = self.verdict(**{first: [dict(self.ENTRY)], second: [dict(self.ENTRY)]})
+                self.assertEqual(result['class'], c.OPERATIONAL_FAILURE)
+                self.assertEqual(result['documents'][0]['pending_lists'], [n for n in names if n in (first, second)])
+        result = self.verdict(**{name: ['alpha'] for name in names})
+        self.assertEqual((result['class'], result['documents'][0]['pending_lists']), (c.OPERATIONAL_FAILURE, list(names)))
+
+    def test_a_list_that_is_not_a_list_is_refused(self):
+        for key in ('deferred', 'eligible_not_actionable', 'holds'):
+            for bad in (None, {}, 'alpha', 0):
+                with self.subTest(key=key, bad=bad):
+                    self.assertEqual(self.verdict(**{key: bad})['class'], c.OPERATIONAL_FAILURE)
 
 
 class Chain(unittest.TestCase):
@@ -795,9 +967,15 @@ class HostedFixtures(unittest.TestCase):
         dev_chain.update(dev_operation=f"op-promote-r{by_stage['promote']['run_id']}-a1", dev_read_run=read_run)
         dev_chain['independent'].update(run=by_stage['independent_read']['run_id'], sha=sha,
                                         name=f'factory-v2-dev-independent-read-reports-{read_run}')
+        hom_chain['independent']['sha'] = sha
         release = f"r{by_stage['build']['run_id']}-a1"
         document['dev_result'] = {'release': release, 'source_sha': sha, 'units': ['java21'], 'digests': dict(DIGESTS),
-                                  'stages': {name: look[name] for name in LATE}}
+                                  'stages': {name: look[name] for name in LATE},
+                                  'independent_evidence': {
+                                      'artifact_id': 9001, 'name': f'factory-v2-dev-independent-read-reports-{read_run}',
+                                      'digest': dev_chain['independent']['digest'], 'member': 'independent-read.json',
+                                      'run_id': by_stage['independent_read']['run_id'], 'attempt': 1,
+                                      'operation': dev_chain['dev_operation'], 'stable': dict(DIGESTS)}}
         other = hom(sha=sha, child={'id': run, 'run_attempt': 1, 'head_sha': sha},
                     dev={'unit': 'java21', 'release': release, 'source_sha': sha, 'digests': dict(DIGESTS), 'stages': look,
                          **dev_chain},
