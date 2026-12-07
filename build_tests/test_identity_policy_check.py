@@ -2249,6 +2249,48 @@ class SecretClassIsClosedToTheExactSetOfTheBase(unittest.TestCase):
         self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
 
 
+class ActionSpellingIsReadWithoutCase(unittest.TestCase):
+    """OP 1 and Claude C (#427, P3 1): IAM reads the service prefix and the action name without case, so the V-1 and V-2
+    lists cannot be compared literally. The prefix must be lowercase, and the lists and the write prefixes ignore case."""
+
+    def with_action(self, class_id, action, need_for='detection'):
+        matrix = copy.deepcopy(MATRIX)
+        klass(matrix, class_id)['actions'].append(action)
+        function(matrix, need_for)['needs'].setdefault(class_id, []).append(action)
+        return ipc.verify(matrix, MATRIX)
+
+    def test_a_service_prefix_that_is_not_lowercase_is_refused_in_any_class(self):
+        for action in ('SecretsManager:GetSecretValue', 'IAM:PassRole', 'Kms:Decrypt', 'S3:GetObject', 'ECR:DescribeImages'):
+            with self.subTest(action=action):
+                found = self.with_action('P-1', action)
+                self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'not lowercase' in item and action in item], found)
+
+    def test_a_forbidden_service_in_another_spelling_is_still_a_forbidden_service(self):
+        for action in ('SecretsManager:GetSecretValue', 'IAM:PassRole', 'KMS:Decrypt', 'Ssm:GetParameter'):
+            with self.subTest(action=action):
+                found = self.with_action('P-1', action)
+                self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'forbidden service' in item and action in item], found)
+
+    def test_the_forbidden_actions_ignore_case(self):
+        found = self.with_action('P-1', 'STS:AssumeRole')
+        self.assertTrue([item for item in found if item.startswith('V-1 P-1') and 'forbidden action' in item], found)
+
+    def test_a_destructive_action_in_another_spelling_is_still_destructive(self):
+        found = self.with_action('P-2', 's3:deleteobject')
+        self.assertTrue([item for item in found if item.startswith('V-1 P-2') and 'destructive action' in item], found)
+
+    def test_a_write_in_another_spelling_is_still_a_write_for_a_read_only_function(self):
+        for action in ('ecr:putimage', 'ecr:PUTIMAGE', 's3:deleteobject'):
+            with self.subTest(action=action):
+                found = self.with_action('P-4a' if action.startswith('ecr') else 'P-2', action)
+                self.assertTrue([item for item in found if item.startswith('V-2 detection')], found)
+
+    def test_the_lowercase_actions_of_the_matrix_are_unchanged(self):
+        self.assertEqual(messages(ipc.verify(MATRIX, MATRIX), 'V-1'), [])
+        self.assertTrue(ipc.is_write('ecr:PutImage', ['Put']) and ipc.is_write('ecr:putimage', ['Put']))
+        self.assertFalse(ipc.is_write('ecr:DescribeImages', ['Put']))
+
+
 class MergeCredentialWorkflowsStayUnderV5(unittest.TestCase):
     """A3 gives the two workflows the shared role and the OIDC of today, with no Environment. V-5 is not relaxed."""
 

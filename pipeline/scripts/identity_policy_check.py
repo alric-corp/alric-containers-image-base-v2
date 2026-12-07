@@ -9,6 +9,8 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
        the one exception is the read of the merge credential secret (A3): ``rules.secret_read_exempt_actions`` names
        the class and the exact action, from the base only, the class holds exactly those actions and no other (any other action of any service, or
        another spelling of the same one, is refused), and only ``auto_merge`` may use the class (V-4);
+       the service prefix of every action is lowercase and the lists of forbidden services, actions and destructive actions,
+       like the write prefixes of V-2, are compared without case, because IAM reads a service prefix and an action name without it;
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
@@ -154,7 +156,8 @@ class InputError(Exception):
 
 def is_write(action, prefixes):
     name = action.split(':', 1)[1] if ':' in action else action
-    return any(name.startswith(prefix) for prefix in prefixes)
+    name = name.lower()          # IAM reads the action name without case, so ``putrolepolicy`` is the write ``PutRolePolicy``
+    return any(name.startswith(prefix.lower()) for prefix in prefixes)
 
 
 _HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -204,10 +207,16 @@ def check_role(matrix, rules):
             for action in item['actions']:
                 if '*' in action or ':' not in action:
                     findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
-                elif action.split(':', 1)[0] in rules['forbidden_services'] and action not in secret_map(rules).get(
-                        item['id'], frozenset()):
-                    findings.append(f"V-1 {item['id']}: forbidden service in {action}")
-                if action in rules['forbidden_actions']:
+                else:
+                    service = action.split(':', 1)[0]
+                    if service != service.lower():
+                        # IAM reads the service prefix without case: ``IAM:PassRole`` is ``iam:PassRole`` and must not
+                        # slip past a literal comparison with the lowercase list of forbidden services
+                        findings.append(f"V-1 {item['id']}: action {action!r} has a service prefix that is not lowercase")
+                    if service.lower() in {name.lower() for name in rules['forbidden_services']} and action not in secret_map(
+                            rules).get(item['id'], frozenset()):
+                        findings.append(f"V-1 {item['id']}: forbidden service in {action}")
+                if action.lower() in {name.lower() for name in rules['forbidden_actions']}:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
                 closed = secret_map(rules).get(item['id'])
                 if closed is not None and action not in closed:
@@ -216,7 +225,7 @@ def check_role(matrix, rules):
                     # without case, so a literal comparison against a permitted service is not enough)
                     findings.append(f"V-1 {item['id']}: action {action!r} is outside the exact set of "
                                     f"rules.secret_read_exempt_actions for this class")
-                if action in rules['forbidden_in_production']:
+                if action.lower() in {name.lower() for name in rules['forbidden_in_production']}:
                     allowed = exempt_map(rules).get(item['id'], frozenset())
                     if item['id'] in production or (item['id'] not in exempt_map(rules)) or (
                             allowed is not None and action not in allowed):
