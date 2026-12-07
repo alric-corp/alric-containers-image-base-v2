@@ -21,6 +21,7 @@ import importlib.util
 import io
 import json
 import re
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -44,6 +45,8 @@ ROLE_ARN = f'arn:aws:iam::{ACCOUNT}:role/{ROLE}'
 BUCKET = 'bucket-of-records-dev'
 ENVIRON = {'FACTORY_V2_DEV_ACCOUNT': ACCOUNT, 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE_ARN,
            'FACTORY_V2_DEV_RECORDS_BUCKET': BUCKET}
+CONFIG_SECRETS = {'FACTORY_V2_DEV_ACCOUNT': 'DEV_CONFIG_ACCOUNT', 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': 'DEV_CONFIG_ROLE',
+                  'FACTORY_V2_DEV_RECORDS_BUCKET': 'DEV_CONFIG_BUCKET'}
 PROOF_START, WINDOW_START, WINDOW_END = '2026-10-24T00:00:00Z', '2026-11-19T14:00:00Z', '2026-11-19T14:20:00Z'
 NOW = datetime(2026, 11, 21, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -88,13 +91,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn('config_sha256', DOC['on']['workflow_dispatch']['inputs'])
         self.assertNotIn('window', DOC['on']['workflow_dispatch']['inputs'])
 
-    def test_permissions_environment_and_secrets(self):
+    def test_permissions_environment_and_config_secrets(self):
         self.assertEqual(DOC['permissions'], {'contents': 'read'})
         self.assertEqual(JOB['permissions'], {'contents': 'read', 'id-token': 'write'})
         self.assertEqual(len(DOC['jobs']), 1)
         self.assertNotIn('environment', JOB)
-        self.assertNotIn('secrets.', TEXT)
-        self.assertNotIn('${{ secrets', TEXT)
+        holders = [step['name'] for step in STEPS if 'secrets.' in json.dumps(step)]
+        self.assertEqual(holders, ['Check the configuration'])
+        self.assertEqual(sorted(re.findall(r'\bsecrets\.(\w+)', TEXT)), sorted(list(CONFIG_SECRETS.values()) * 2))
 
     def test_own_group_never_cancelled(self):
         self.assertEqual(JOB['concurrency'], {'group': 'factory-v2-aws-readonly-proof', 'cancel-in-progress': False})
@@ -531,14 +535,31 @@ class WorkflowPinsTest(unittest.TestCase):
             self.assertNotIn(forbidden, run)
         self.assertEqual(sorted(re.findall(r'(?m)^\s+([0-9*])\) ', run)), ['*', '0', '1', '2'])
 
-    def test_the_repository_variables_reach_only_the_configuration_step(self):
+    def test_only_the_masked_config_and_the_parity_result_reach_the_header(self):
         step = _step('Check the configuration')
-        self.assertEqual(step['env'], {'FACTORY_V2_DEV_ACCOUNT': '${{ vars.FACTORY_V2_DEV_ACCOUNT }}',
-                                       'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': '${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}',
-                                       'FACTORY_V2_DEV_RECORDS_BUCKET': '${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}'})
+        expected = {variable: '${{ secrets.' + secret + ' }}' for variable, secret in CONFIG_SECRETS.items()}
+        comparisons = [f'secrets.{secret} == vars.{variable}' for variable, secret in CONFIG_SECRETS.items()]
+        expected['DEV_CONFIG_MATCHES'] = '${{ ' + ' && '.join(comparisons) + ' }}'
+        self.assertEqual(step['env'], expected)
         self.assertEqual(TEXT.count('vars.'), 3)
         self.assertNotIn('vars.', json.dumps(JOB['env']))
         self.assertNotIn('vars.', json.dumps([item for item in STEPS if item is not step]))
+
+    def test_divergent_masked_inputs_stop_before_configuration_files_are_created(self):
+        script = _step('Check the configuration')['run']
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(ENVIRON, DEV_CONFIG_MATCHES='false', RUNNER_TEMP=folder)
+            refused = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env,
+                                     capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(refused.stdout, '::error::the masked DEV config must match the admitted configuration\n')
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+            accepted = subprocess.run(['bash', '-euo', 'pipefail', '-c', script],
+                                      env={**env, 'DEV_CONFIG_MATCHES': 'true'}, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0)
+            self.assertIn(f'::add-mask::{ROLE}\n', accepted.stdout)
+            self.assertEqual((Path(folder) / 'aws-readonly-proof/config/bucket').read_text(), BUCKET)
 
     def test_the_sdk_is_the_hash_locked_one(self):
         run = _step('Install the pinned AWS SDK')['run']
