@@ -1165,7 +1165,7 @@ igual a `true`; essa variável não existe hoje, então a chamada automática es
   pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
   executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
   base decidido. O job assume por OIDC a role compartilhada, sem Environment (decisão A3 definitiva), e
-  só ele (com o `open`) lê a PAT no Secrets Manager, num passo próprio, entregue só ao ambiente do processo que mescla. O primeiro passo compara a ativação e a ref byte a
+  só ele (com o `open`) lê a PAT no Secrets Manager (versão `AWSCURRENT`; o segredo é um JSON com a chave `github_pat`), num passo próprio, entregue só ao ambiente do processo que mescla. O primeiro passo compara a ativação e a ref byte a
   byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
@@ -1211,7 +1211,7 @@ Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasc
   e o abridor responde `NOOP`; com outros bytes é `RELEASE_PRESENT_AND_DIFFERENT`. Toda recusa anterior ao `open` (pedido não selecionado, HOLD do
   `produce`, ou `MECHANICAL_UPDATE_DISABLED` quando a variável não é `true` na `develop`) escreve o recibo `HOLD` (`exit` `"2"`, a chave, as duas origens e os
   motivos, por `mechanical_update_receipt.py`), o sela no artifact do `produce` e termina o run em falha.
-- `open` (OIDC e a role compartilhada, sem Environment, mesma PAT do merge lida do Secrets Manager em um passo; `contents: read` e `id-token: write`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
+- `open` (OIDC e a role compartilhada, sem Environment, mesma PAT do merge lida do Secrets Manager (JSON com a chave `github_pat`, `AWSCURRENT`) em um passo; `contents: read` e `id-token: write`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
   `develop`, com pacote `PRODUCED`. Sem checkout e só com a action de credenciais AWS; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
   com o `git hash-object`; roda `mechanical_update_open.py`. Resultados: `OPENED`, `EXISTING`, `NOOP` (saída 0, run verde), `HOLD` (2) e `OPEN_INCOMPLETE` (3), vermelhos.
   O recibo vem do mesmo escritor (buscado do SHA confiável): uma resposta ausente depois que o abridor rodou, ou que discorda da própria saída, é

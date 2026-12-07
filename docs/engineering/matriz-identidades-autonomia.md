@@ -32,7 +32,7 @@ Fonte: a tabela de classes da CL-10 §4.7 e §4.8, reconciliada com o read-back 
 | P-4b | idem | `ecr:BatchCheckLayerAvailability`, `ecr:CompleteLayerUpload`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart` | sim |
 | P-4c | idem | `ecr:GetDownloadUrlForLayer` | não |
 | X-1 | sem tipo de recurso | `ecr:GetAuthorizationToken` | não, mas habilita a API HTTP do registry (CL-10 §4.7, "o que não cobre") |
-| S-1 | um único segredo do Secrets Manager (a credencial de merge, #218; decisão A3), só leitura do valor | `secretsmanager:GetSecretValue` | não (a única classe de serviço fora de S3 e ECR; só `auto_merge` a usa; ver G-9) |
+| S-1 | um único segredo do Secrets Manager (a credencial de merge, #218; decisão A3; JSON com a chave `github_pat`, versão `AWSCURRENT`, sem valor, ARN nem conta), só leitura do valor | `secretsmanager:GetSecretValue` | não (a única classe de serviço fora de S3 e ECR; só `auto_merge` a usa; ver G-9) |
 | TS-1, TS-2 | buckets de conformidade | leituras de configuração; leitura, escrita e exclusão de objetos sob `runs/` | sim, com exclusão |
 | TE-1, TE-2 | repositório de conformidade e nome ausente reservado | leituras; envio, `PutImage` e `BatchDeleteImage` só no repositório de conformidade | sim, com exclusão |
 | TE-3 | prefixo de repositórios de teste da KI-11 | 11 ações, inclusive `CreateRepository` e `DeleteRepository` | sim, com exclusão |
