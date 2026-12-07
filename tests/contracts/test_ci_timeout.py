@@ -20,7 +20,11 @@ import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / '.github' / 'workflows' / 'ci.yml'
-TEXT = WORKFLOW.read_text(encoding='utf-8')
+FULL_TEXT = WORKFLOW.read_text(encoding='utf-8')
+# D36 (#217): the jobs of the alternative routes come after the aggregator, outside the required check; their limits
+# are in their own contract (tests/contracts/test_route_ci_job.py). This contract reads the workflow up to them.
+ROUTE_JOBS = ['route-plan', 'route-build', 'route-summary']
+TEXT = FULL_TEXT.split('\n  route-plan:\n', 1)[0]
 MINIMUM = 20
 MAXIMUM = 30
 AGGREGATOR_MAXIMUM = 10
@@ -51,6 +55,10 @@ class CiTimeoutContract(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(int(found[0]), MINIMUM, 'below the measured worst case plus headroom')
                     self.assertLessEqual(int(found[0]), MAXIMUM, 'raising the limit needs a review')
+
+    def test_the_route_jobs_are_the_only_jobs_after_the_aggregator(self):
+        self.assertEqual(list(job_blocks(FULL_TEXT)), ['light', 'unit', 'build', 'tests'] + ROUTE_JOBS)
+        self.assertTrue(FULL_TEXT.startswith(TEXT + '\n  route-plan:\n'))
 
     def test_no_limit_in_the_file_undoes_the_job_limit(self):
         values = ANY_LIMIT.findall(TEXT)

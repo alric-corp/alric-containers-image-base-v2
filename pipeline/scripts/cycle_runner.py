@@ -435,8 +435,10 @@ class ListingNotes:
         self.active_ids = set()
         self.can_reread = True
         self._totals = {}
+        self._previous = {}          # the total of the page before, by status: a rise from it is never a run that ended
         self._status_rows = 0
         self.changed_total = False
+        self.total_rose = False      # a total larger than the first one read of its status: never a run that ended (#179)
         self.excess_rows = False
         self.count_gap = False       # a page 1 that gave fewer rows than its total, the total being of one page (#179)
         self.page_problem = None
@@ -476,6 +478,10 @@ class ListingNotes:
         page = query['page']
         if type(total) is int and self._totals.setdefault(query['status'], total) != total:
             self.changed_total = True
+        if type(total) is int:
+            if total > self._previous.get(query['status'], total) or total > self._totals[query['status']]:
+                self.total_rose = True       # compared with the page before and with the first one: 4, 3, 4 is a rise
+            self._previous[query['status']] = total
         limit = min(self.FILTERED_LIMIT, adapter.MAX_PAGES * adapter.PAGE_SIZE)
         if status != 200:
             self.page_problem = f'HTTP {status}' if type(status) is int and 100 <= status <= 599 else 'invalid HTTP status'
@@ -531,7 +537,9 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
 
     ``gap_waits`` (seconds, empty by default: the readers that do not give it keep the single immediate reread) adds, after the second
     scan, one more complete scan after each wait, but only while every reason to doubt is a count larger than the rows of its only page
-    (#179): no writer seen, no page problem, no changed total, no excess of rows and a rate limit that is not spent. A gap that is
+    (#179): no writer seen, no page problem, no changed total, no excess of rows and a rate limit that is not spent. A total that only
+    fell between pages (a run that ended during the reading, as the parent of the schedule ends its self-healing) waits the same way and
+    is accepted only by a later scan that is coherent; a total that rose, or a fall with more rows than the total, is not waited for. A gap that is
     still there after the last wait is the same UNKNOWN, with every reading in the evidence. ``before_wait`` runs before each wait (the
     caller's revalidation) and may raise; ``sleep`` is injected, ``time.sleep`` by default."""
     paths = set(paths)
@@ -541,12 +549,14 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
     excess_rows = 'one status returned more rows than its reported total'
     waits = list(gap_waits)
     attempt = 0
+    rose = False
     while True:
         notes = ListingNotes(reader, repository, clock, paths, except_child)
         state = adapter.destination_state(notes, repository, {'workflows': paths})
         # destination_state discards prior and partial pages when one listing fails.
         # An observed writer is still a reason to refuse, even if it disappears on another read.
         seen = notes.active_ids - {except_child}
+        rose = rose or notes.total_rose
         if notes.excess_rows:
             reason = notes.page_problem or (changed_total if notes.changed_total else excess_rows)
             state = {'state': 'UNKNOWN', 'active': [], 'reason': reason}
@@ -576,13 +586,19 @@ def read_active_destination(reader, repository, paths, *, clock=None, before_rer
             if before_reread is not None and before_reread() is False:
                 break
         else:
-            gap_only = state['reason'] == short_listing and notes.count_gap and not notes.changed_total and not notes.excess_rows
+            gap_only = (state['reason'] == short_listing and notes.count_gap and not notes.changed_total and not notes.excess_rows
+                        # a total that only fell between pages is a run that ended during the reading (the parent of the
+                        # schedule finishing its self-healing): it waits like the gap; only a later coherent scan is accepted
+                        or notes.changed_total and not rose and not notes.excess_rows)
             if not (waits and gap_only):
                 break
             if before_wait is not None:
                 before_wait()
             (time.sleep if sleep is None else sleep)(waits.pop(0))
         attempt += 1
+    if rose and state['state'] == 'FREE':
+        # a total that rose in any reading is a run that appeared, not one that ended: no later coherent scan frees the destination
+        state = {'state': 'UNKNOWN', 'active': [], 'reason': changed_total}
     return {**state, 'readings': readings}
 
 
