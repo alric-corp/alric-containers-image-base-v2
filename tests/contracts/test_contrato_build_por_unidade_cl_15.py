@@ -232,6 +232,14 @@ def publish_states_failures(text):
     indeterminate = re.search(r'`EFEITO_INDETERMINADO`: (.*?)\. `PUBLISHED`', row)
     if not indeterminate or 'zero arquivos' not in indeterminate.group(1) or 'leitura do destino' not in indeterminate.group(1):
         found.append('the indeterminate effect with zero evidence files does not demand a read of the destination')
+    item4 = re.search(r'(?m)^4\. \*\*Quando a ausência é provada\.\*\*(.*)$', text)
+    item4 = item4.group(1) if item4 else ''
+    if 'prova apenas a ausência desse índice naquele instante' not in item4 or 'e não zero escritas' not in item4:
+        found.append('§10 item 4 does not limit the read of an absent index to the absence of the index')
+    if 'só uma fonte prova' not in item4.lower() or 'a leitura do destino por digest respondeu ausente' in item4:
+        found.append('§10 item 4 still takes the read of the destination as proof of zero writes')
+    if 'filhos são gravados antes do índice' not in item4:
+        found.append('§10 item 4 does not name the order of the writes of the publisher')
     if 'EFEITO_INDETERMINADO' not in text.split('## 13. ')[1].split('## 14. ')[0]:
         found.append('§13 does not place the indeterminate effect at the first member')
     return found
@@ -329,6 +337,42 @@ def run_publish(expected=None, images_of=None):
         code = module.main(['000000000000', 'us-east-1', 'image-base-x', str(layout), expected or digest,
                             str(evidence)], client_factory=lambda region: stub)
         return code, list(stub.puts), [p.name for p in Path(folder).glob('*.json')], digest
+
+
+class IndexRefusingEcr(StubEcr):
+    """Accepts and keeps every child manifest; the PutImage of the index echoes another digest, so the index is refused."""
+
+    def __init__(self, index_digest):
+        super().__init__()
+        self.index_digest, self.kept = index_digest, {}
+
+    def put_image(self, imageDigest, imageManifest=None, **_):
+        self.puts.append(imageDigest)
+        if imageDigest == self.index_digest:
+            return {'image': {'imageId': {'imageDigest': 'sha256:' + '1' * 64}}}
+        self.kept[imageDigest] = imageManifest
+        return {'image': {'imageId': {'imageDigest': imageDigest}}}
+
+    def batch_get_image(self, imageIds, **_):
+        found = [{'imageManifest': self.kept[i['imageDigest']], 'imageId': i} for i in imageIds if i['imageDigest'] in self.kept]
+        return {'images': found, 'failures': []}
+
+
+def run_publish_with_index_refused():
+    """The real ``main`` with the index refused after the children were accepted, then a later read by digest.
+
+    Returns (returncode, evidence files, answer for the index, answer for the first child, accepted child digests)."""
+    module = _publish_ecr()
+    with tempfile.TemporaryDirectory(prefix='cl15-t5b-') as folder:
+        layout, digest = tiny_layout(folder)
+        stub = IndexRefusingEcr(digest)
+        code = module.main(['000000000000', 'us-east-1', 'image-base-x', str(layout), digest,
+                            str(Path(folder) / 'evidence.json')], client_factory=lambda region: stub)
+        files = [p.name for p in Path(folder).glob('*.json')]
+        later_index = stub.batch_get_image([{'imageDigest': digest}])['images']
+        children = list(stub.kept)
+        later_child = stub.batch_get_image([{'imageDigest': children[0]}])['images'] if children else []
+        return code, files, later_index, later_child, children
 
 
 # ---- C-1 ---------------------------------------------------------------------------------------------------------
@@ -577,8 +621,23 @@ class PublishEffectTests(unittest.TestCase):      # T-5, the first member accept
         self.assertEqual((after_write[0], after_write[2]), (before_write[0], before_write[2]))   # same code, same files
         self.assertNotEqual(after_write[1], before_write[1])                                       # only the writes differ
 
+    def test_an_absent_index_later_does_not_prove_zero_writes_when_a_child_was_accepted(self):
+        code, files, later_index, later_child, children = run_publish_with_index_refused()
+        self.assertEqual((code, files), (1, []))     # exit 1 and no evidence file
+        self.assertEqual(later_index, [])            # a later read answers: the index is absent
+        self.assertEqual(len(children), 1)           # and yet a child manifest was accepted by the destination
+        self.assertEqual(len(later_child), 1)        # and is preserved on the later read
+
     def test_the_contract_reserves_not_published_to_the_refusal_before_the_write(self):
         self.assertEqual(publish_states_failures(contract()), [])
+
+    def test_the_old_sentence_of_item_4_is_caught(self):
+        text = contract()
+        start = text.index('4. **Quando a ausência é provada.**')
+        end = text.index('\n', start)
+        old = ('4. **Quando a ausência é provada.** Só duas fontes provam que nada foi escrito: o passo de publicação não rodou '
+               '(conclusão de passo), ou a leitura do destino por digest respondeu ausente.')
+        self.assertTrue(publish_states_failures(text[:start] + old + text[end:]))
 
     def test_not_published_by_zero_files_is_caught(self):
         text = contract().replace('só quando a recusa é comprovadamente anterior a qualquer escrita',
