@@ -126,6 +126,14 @@ class ReadTests(unittest.TestCase):
                 pat.read_secret(ENV, runner)
             self.assertEqual((caught.exception.code, caught.exception.reason), (65, reason))
 
+    def test_the_format_length_floor_is_fixed_for_both_token_forms(self):
+        # body lengths after the prefix: ghp_ needs 36 or more, github_pat_ needs 22 or more
+        for prefix, floor in (('ghp_', 36), ('github_pat_', 22)):
+            self.assertIsNotNone(pat.PAT_FORMAT.fullmatch(prefix + 'a' * floor), prefix)
+            self.assertIsNotNone(pat.PAT_FORMAT.fullmatch(prefix + 'a' * (floor + 1)), prefix)
+            self.assertIsNone(pat.PAT_FORMAT.fullmatch(prefix + 'a' * (floor - 1)), prefix)
+            self.assertIsNone(pat.PAT_FORMAT.fullmatch(prefix), prefix)
+
     def test_reads_only_the_github_pat_key_in_both_token_forms(self):
         fine = 'github_pat_' + 'A1' * 15
         for value in (TOKEN, fine):
