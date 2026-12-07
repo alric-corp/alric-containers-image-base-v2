@@ -220,7 +220,7 @@ def check_role(matrix, rules):
                 findings.append(f"V-12 {item['id']}: class id declared twice")
             seen.add(item['id'])
             for action in item['actions']:
-                if '*' in action or ':' not in action:
+                if '*' in action or '?' in action or ':' not in action:
                     findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
                 else:
                     service = action.split(':', 1)[0]
