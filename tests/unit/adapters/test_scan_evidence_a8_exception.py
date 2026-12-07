@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import unittest
 
+from distroless_factory.adapters import health_classification as reader
 from distroless_factory.adapters.health_classification import render
 from distroless_factory.adapters.verifier import Conclusion
 from distroless_factory.adapters.verifier_report import SCAN_CLASSES, SCAN_SEVERITIES
@@ -95,6 +96,17 @@ class ReaderTests(unittest.TestCase):
                 document = verified(self.promote())
                 call(document)['evidence']['scan'] = scan
                 self.assert_refused(document)
+
+
+class ReaderTableTests(unittest.TestCase):
+    """The key tables of the KI-34 reader are the writer's set and the set before the exception."""
+
+    def test_the_reader_table_lists_scan_and_keeps_the_historical_set(self):
+        log = logged(verifier()[0])
+        log.verify(DEV, PRODUCER, IMAGE)
+        self.assertEqual(set(call_document(log)['evidence']), reader._EVIDENCE)
+        self.assertEqual(reader._EVIDENCE_BEFORE, BEFORE)
+        self.assertEqual(reader._EVIDENCE, BEFORE | {'scan'})
 
 
 class WriterTests(unittest.TestCase):

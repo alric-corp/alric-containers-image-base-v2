@@ -147,7 +147,8 @@ _CALL = {'environment', 'evidence', 'gates', 'image', 'op_id', 'result', 'sequen
 _IMAGE = {'artifact', 'build_tag', 'digest'}  # CL-09 §9.4, ImageCandidate
 _CALL_RESULTS = frozenset({'PASSED', 'FAILED', 'INDETERMINATE', 'ACCESS_DENIED', 'STOPPED', 'DEFECT'})
 _GATE = {'detail', 'gate', 'status'}
-_EVIDENCE = {'cause', 'cosign', 'trivy', 'vulnerability_db'}
+_EVIDENCE = {'cause', 'cosign', 'scan', 'trivy', 'vulnerability_db'}  # the keys the writer emits (CL-09 §9.8)
+_EVIDENCE_BEFORE = _EVIDENCE - {'scan'}  # the reports written before the A8 exception carry no ``scan``
 # X-16 (CL-14 §9.5): the ``scan`` counts are optional, so the reports written before them still read.
 _SCAN = {'classes', 'secrets', 'severities'}
 _SCAN_SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN', 'OTHER')
@@ -842,7 +843,7 @@ def _evidence(value, result):
     known pin kept), and read and different from the pin only with ``TOOL_VERSION_DIFFERS``; the
     base read with a version, or ``NOT_DETERMINED`` without one, and its instants in §9.4 format."""
     _check(type(value) is dict)
-    evidence = _object(value, _EVIDENCE | {'scan'} if 'scan' in value else _EVIDENCE)
+    evidence = _object(value, _EVIDENCE if 'scan' in value else _EVIDENCE_BEFORE)
     if evidence.get('scan') is not None:
         scan = _object(evidence['scan'], _SCAN)
         for key, names in (('severities', _SCAN_SEVERITIES), ('classes', _SCAN_CLASSES)):
