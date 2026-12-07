@@ -36,6 +36,9 @@
       "s3:PutObject@H-3": ["approve_hom", "promote_hom", "recover_hom"],
       "s3:PutObject@H-4": ["promote_hom", "recover_hom"]
     },
+    "secret_read_exempt_actions": {
+      "S-1": ["secretsmanager:GetSecretValue"]
+    },
     "production_classes": ["P-1", "P-2", "P-3", "P-4a", "P-4b", "P-4c", "X-1", "H-1", "H-2", "H-3", "H-4", "H-5", "H-6"]
   },
   "role": {

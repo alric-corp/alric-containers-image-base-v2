@@ -1,0 +1,239 @@
+"""Cycle leased write (#235): lease + decide_write + fenced write, all in memory, synthetic names.
+
+Nothing here proves a real store is atomic or that a real destination checks the token.
+"""
+import sys
+from pathlib import Path
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pipeline/scripts'))
+import cycle_destination_lease as ls  # noqa: E402
+import cycle_leased_write as lw  # noqa: E402
+import cycle_retry_policy as policy  # noqa: E402
+
+DEST, KEY, TTL = 'destination-dev', 'record', 100
+REQ = policy.WriteRequest('op-1', 'base', 'target-1')
+
+
+class Destination(ls.InMemoryFencedDestination):
+    """Fenced destination whose current state can be read back."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_after_write = False
+
+    def write(self, destination, key, payload, token):
+        super().write(destination, key, payload, token)
+        if self.fail_after_write:
+            raise TimeoutError('response lost after the write')
+
+    def read(self):
+        return policy.Observed(self.objects.get((DEST, KEY), 'base'), True)
+
+
+def setup(start=0.0):
+    store = ls.InMemoryLeaseStore(start)
+    return store, ls.LeaseManager(store, TTL), Destination()
+
+
+def run(manager, dest, holder, request=REQ, payload=None, read=None, record=None):
+    return lw.leased_write(manager, dest, read or dest.read, DEST, holder, request, KEY,
+                           payload or request.target, record)
+
+
+class ExclusivityTest(unittest.TestCase):
+    def test_second_cycle_on_the_same_destination_writes_nothing(self):
+        store, manager, dest = setup()
+        seen = []
+
+        def read_while_first_holds():
+            seen.append(run(manager, dest, 'cycle-b', policy.WriteRequest('op-b', 'base', 'target-b')))
+            return dest.read()
+
+        first = run(manager, dest, 'cycle-a', read=read_while_first_holds)
+        self.assertEqual((seen[0].outcome, seen[0].reason), (lw.HOLD, 'HOLD_PRESENT'))
+        self.assertEqual(first.outcome, lw.WRITTEN)
+        self.assertEqual([w[3] for w in dest.writes], [1])
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')
+
+    def test_lease_is_released_after_the_write(self):
+        store, manager, dest = setup()
+        run(manager, dest, 'cycle-a')
+        second = run(manager, dest, 'cycle-b', policy.WriteRequest('op-2', 'target-1', 'target-2'))
+        self.assertEqual((second.outcome, second.token), (lw.WRITTEN, 2))
+
+    def test_expired_lease_is_taken_over_with_a_higher_token(self):
+        store, manager, dest = setup()
+        manager.acquire(DEST, 'cycle-gone')            # holder that never came back
+        self.assertEqual(run(manager, dest, 'cycle-b').reason, 'HOLD_PRESENT')
+        store.advance(TTL)
+        result = run(manager, dest, 'cycle-b')
+        self.assertEqual((result.outcome, result.token), (lw.WRITTEN, 2))
+
+    def test_threads_with_the_same_op_id_write_once(self):
+        store, manager, dest = setup()
+        results = []
+
+        def go(i):
+            results.append(run(manager, dest, f'cycle-{i}').outcome)
+
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(dest.writes), 1)
+        self.assertEqual(results.count(lw.WRITTEN), 1)
+
+
+class FencingTest(unittest.TestCase):
+    def test_old_writer_is_refused_at_the_write_after_losing_the_lease(self):
+        store, manager, dest = setup()
+        other = policy.WriteRequest('op-b', 'base', 'target-b')
+        taken = []
+
+        def read_then_get_overtaken():
+            observed = dest.read()                      # old holder sees 'base', then is paused
+            store.advance(TTL)
+            taken.append(run(manager, dest, 'cycle-b', other))
+            return observed
+
+        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        self.assertEqual(taken[0].outcome, lw.WRITTEN)
+        self.assertEqual((old.outcome, old.reason, old.token), (lw.REFUSED, 'LEASE_FENCED', 1))
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-b')
+        self.assertEqual([w[3] for w in dest.writes], [2])
+        self.assertIn('LEASE_FENCED', policy.PERMANENT_CODES)
+
+    def test_destination_without_token_check_does_not_exclude_the_old_writer(self):
+        class Unfenced(Destination):
+            def write(self, destination, key, payload, token):
+                self.objects[(destination, key)] = payload
+                self.writes.append((destination, key, payload, token))
+
+        store, manager, _ = setup()
+        dest = Unfenced()
+
+        def read_then_get_overtaken():
+            observed = dest.read()
+            store.advance(TTL)
+            run(manager, dest, 'cycle-b', policy.WriteRequest('op-b', 'base', 'target-b'))
+            return observed
+
+        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        self.assertEqual(old.outcome, lw.WRITTEN)         # the limit the contract names: no fencing here
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')
+
+
+class IdempotencyTest(unittest.TestCase):
+    def test_retry_and_duplicate_event_of_the_same_op_id_write_once(self):
+        store, manager, dest = setup()
+        self.assertEqual(run(manager, dest, 'cycle-a').outcome, lw.WRITTEN)
+        again = run(manager, dest, 'cycle-a')
+        self.assertEqual((again.outcome, again.reason), (lw.ALREADY_APPLIED, 'TARGET_PRESENT'))
+        self.assertEqual(len(dest.writes), 1)
+
+    def test_retry_after_a_read_that_failed_writes_once_with_the_same_op_id(self):
+        store, manager, dest = setup()
+        blind = run(manager, dest, 'cycle-a', read=lambda: policy.Observed(None, False))
+        self.assertEqual((blind.outcome, blind.reason), (lw.HOLD, 'DESTINATION_NOT_READ'))
+        self.assertEqual(dest.writes, [])
+        self.assertEqual(run(manager, dest, 'cycle-a').outcome, lw.WRITTEN)
+        self.assertEqual(len(dest.writes), 1)
+
+    def test_destination_moved_by_someone_else_is_refused(self):
+        store, manager, dest = setup()
+        dest.objects[(DEST, KEY)] = 'elsewhere'
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'DESTINATION_MOVED'))
+        self.assertEqual(dest.writes, [])
+
+    def test_reused_op_id_with_another_plan_is_refused(self):
+        store, manager, dest = setup()
+        record = policy.OperationRecord(REQ, policy.STARTED)
+        result = run(manager, dest, 'cycle-a', policy.WriteRequest('op-1', 'base', 'other'), record=record)
+        self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'OPERATION_REUSED'))
+        self.assertEqual(dest.writes, [])
+
+    def test_partial_execution_is_reconciled_by_the_next_cycle(self):
+        store, manager, dest = setup()
+        dest.fail_after_write = True
+        with self.assertRaises(TimeoutError):               # effect known only by reading the destination
+            run(manager, dest, 'cycle-a')
+        dest.fail_after_write = False
+        self.assertEqual(policy.reconcile(REQ, policy.OperationRecord(REQ, policy.STARTED), dest.read()),
+                         policy.COMPLETED)
+        again = run(manager, dest, 'cycle-b')               # the lease was released in the finally
+        self.assertEqual((again.outcome, again.reason), (lw.ALREADY_APPLIED, 'TARGET_PRESENT'))
+        self.assertEqual(len(dest.writes), 1)
+
+
+class StoreFailureTest(unittest.TestCase):
+    def test_lost_response_after_acquisition_is_confirmed_and_writes_once(self):
+        store, manager, dest = setup()
+        store.lose_response_after_write = 1
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.token), (lw.WRITTEN, 1))
+        self.assertEqual(len(dest.writes), 1)
+
+    def test_store_that_cannot_answer_leaves_no_valid_authority(self):
+        store, manager, dest = setup()
+
+        def broken(key):
+            raise ls.StoreIndeterminate('down')
+
+        store.read = broken
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'LEASE_UNAVAILABLE'))
+        self.assertEqual(dest.writes, [])
+
+    def test_unreadable_record_is_never_overwritten_and_nothing_is_written(self):
+        store, manager, dest = setup()
+        store.create(DEST, b'not json')
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'LEASE_UNAVAILABLE'))
+        self.assertEqual(store.read(DEST)[0], b'not json')
+        self.assertEqual(dest.writes, [])
+
+    def test_release_that_finds_the_lease_lost_does_not_hide_the_result(self):
+        store, manager, dest = setup()
+
+        def read_then_lose():
+            observed = dest.read()
+            store.advance(TTL)
+            manager.acquire(DEST, 'cycle-b')
+            return observed
+
+        result = run(manager, dest, 'cycle-a', read=read_then_lose)
+        self.assertEqual(result.outcome, lw.WRITTEN)        # nobody had written a higher token yet
+        self.assertEqual(ls.decode_lease(store.read(DEST)[0]).holder, 'cycle-b')   # release did not touch it
+
+
+class ChainStoreTest(unittest.TestCase):
+    """The same protocol over the create-only chain adapter (F0), still in memory."""
+
+    def make(self):
+        import cycle_destination_lease_chain as chain
+        port = chain.InMemoryObjectPort()
+        return port, ls.LeaseManager(chain.CreateOnceChainLeaseStore(port, 'leases'), TTL), Destination()
+
+    def test_lost_response_and_timeout_over_the_chain(self):
+        port, manager, dest = self.make()
+        port.lose_response_after_write = 1
+        self.assertEqual(run(manager, dest, 'cycle-a').outcome, lw.WRITTEN)
+        port.advance(TTL)
+        port.fail_before_write = 1                       # the next acquisition times out, nothing written
+        result = run(manager, dest, 'cycle-b', policy.WriteRequest('op-2', 'target-1', 'target-2'))
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'HOLD_PRESENT'))
+        self.assertEqual(len(dest.writes), 1)
+
+    def test_two_cycles_over_the_chain_write_once(self):
+        port, manager, dest = self.make()
+        self.assertEqual(run(manager, dest, 'cycle-a').outcome, lw.WRITTEN)
+        self.assertEqual(run(manager, dest, 'cycle-b').outcome, lw.ALREADY_APPLIED)
+        self.assertEqual(len(dest.writes), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
