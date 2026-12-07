@@ -347,14 +347,23 @@ class SharedStepsTests(unittest.TestCase):
                 self.assertEqual((out / f'{file}.env').read_text(encoding='utf-8'), '')
 
     def test_the_expressions_the_shared_steps_need_are_given_by_the_steps_that_run_them(self):
-        pairs = (('prepare', 'Prepare the configuration, the profiles and the helpers (shared with promote-dev)'),
-                 ('prefetch', 'Option B - pre-fetch the layouts of the release (shared with promote-dev)'))
-        for file, mine in pairs:
-            theirs = {key: value for key, value in step(SHARED[file], PROMOTE_STEPS).get('env', {}).items()
+        masked = {
+            'FACTORY_V2_DEV_ACCOUNT': '${{ secrets.DEV_CONFIG_ACCOUNT }}',
+            'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': '${{ secrets.DEV_CONFIG_ROLE }}',
+            'FACTORY_V2_DEV_RECORDS_BUCKET': '${{ secrets.DEV_CONFIG_BUCKET }}',
+        }
+        pairs = (('prepare', 'Prepare the configuration, the profiles and the helpers (shared with promote-dev)',
+                  tuple(masked)),
+                 ('prefetch', 'Option B - pre-fetch the layouts of the release (shared with promote-dev)',
+                  ('FACTORY_V2_DEV_ACCOUNT',)))
+        for file, mine, inputs in pairs:
+            shared = step(SHARED[file], PROMOTE_STEPS)
+            theirs = {key: value for key, value in shared.get('env', {}).items()
                       if '${{' in str(value)}
             with self.subTest(file=file):
-                self.assertTrue(theirs)
-                self.assertEqual(step(mine)['env'], theirs)
+                self.assertEqual(theirs, {key: masked[key] for key in inputs})
+                self.assertEqual(step(mine)['env'], {key: '${{ vars.' + key + ' }}' for key in inputs})
+                self.assertNotIn('DEV_CONFIG_MATCHES', shared['run'])
 
     def test_a_missing_or_repeated_step_fails_the_extraction(self):
         name = SHARED['prefetch']
