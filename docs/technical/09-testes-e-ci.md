@@ -61,7 +61,7 @@ offline dele estão em `tests/unit/hosted/`), `tools/*/tests/`,
 | Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
 | Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
 | Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | sim (job `build`, no pacote fixado) |
-| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .` | não |
+| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .`; só `tools/projects_sync/tests` usa `-t tools`, porque o pacote importa como `projects_sync` (com `-t .` a descoberta falha com erro de importação) | não |
 | Terraform | `infra/bootstrap/tests`, `infra/dev/tests` | `terraform test` (provider simulado, `command = plan`) | não |
 
 **Contratos por workflow.** Cada workflow tem um teste de contrato em `tests/contracts/`,
@@ -321,6 +321,24 @@ O resumo dá o veredito por unidade e por família, que é o do par menos pronto
 - as entradas têm hoje os bytes da run.
 
 A idade é do chamador: `max_age` não tem padrão. A evidência traz o fim da run e os pacotes do Wolfi comparados: o lock da imagem atual e as versões dos pacotes trocados. O `IMAGE_ENV` provado pela D36 conta como configuração validada. O `API_DIFF` dá `DELIVERED_NOT_VALIDATED` e não autoriza troca.
+
+**A visão de certificação das rotas (#217).** `pipeline/scripts/route_certification.py` dá uma resposta por unidade de rota, de todas as famílias, sem leitura própria: só chama os leitores que já decidem.
+- **As rotas alternativas da D36:** `route_readiness`, sobre os artifacts de uma run e a run autenticada pelo chamador. Sem run, cada unidade sai `NO_EVIDENCE`.
+- **As rotas já em uso** (as unidades de `pipeline/route-origins.json` em `rota-alternativa`): `cycle_schedule.load_origins_evidence` e `evidence_summary`, chamados como em `_selection_origins`.
+  - Um problema do arquivo é o `Stop` do leitor, como está; um problema de uma unidade é o HOLD dela, com o código do leitor.
+  - "Certificada" tem um sentido só: `VALIDATED` pela D36. Uma rota em uso ainda não tem prova equivalente e **nunca** sai certificada aqui:
+    - com a evidência íntegra e uma release real, sai `REAL_RELEASE_CERTIFICATION_INCOMPLETE`;
+    - sem release real, sai `NO_REAL_RELEASE`;
+    - com a evidência em HOLD, sai `EVIDENCE_HOLD`.
+    Cada uma lista as provas que faltam: o SCAN que enxergue a carga da rota, a promoção HOM e a comparação de paridade e de API com o Wolfi.
+
+Cada parte diz o que não prova: TRUST, SCAN e consumer smoke da promoção; o que o próprio leitor da evidência não confere; e o SCAN, que não enxerga a carga de uma rota da Fábrica. A visão escreve só os arquivos pedidos, não acessa a rede e não decide nada.
+
+```sh
+python3 -I pipeline/scripts/route_certification.py --root . \
+  --evidence <pasta dos artifacts> --run <json da run pela API> --max-age-hours <horas|none> \
+  --out view.json --markdown view.md
+```
 
 **Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e
 saída do smoke) e os logs de cada comando. O artifact é `factory-v2-route-ci-leg-…-r<run>-a<tentativa>`.
