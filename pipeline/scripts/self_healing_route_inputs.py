@@ -38,14 +38,10 @@ rest); with no trigger it is the finding of Wolfi's fix or of no fix anywhere. A
 no fix is proven in any origin (a proven start, or the monitor's first sighting, which is an upper bound of the start); the
 elapsed seconds are then a lower bound of the real time, so the 30-day warning is never early. Without it the unit is ``HOLD``.
 
-Race on ``summary.json`` (R22 P2-1): the reader opens the file by itself, so the bytes it parses are not the ones hashed here.
-The module therefore looks at the file before and after the reader: the SHA-256 and the stat signature (device, inode, size,
-mtime and ctime) must be the same in both looks, otherwise the evidence is ``NO_EVIDENCE``. This reduces the window, it does not
-close it: a writer that replaces the bytes and puts them back inside the call is seen only through the stat signature, and that
-cannot tell a write from the original when the file system stamps times coarsely. The integrated reader takes a path, not bytes,
-so a full fix needs the reader to accept the verified bytes. The evidence folder must be the caller's own and not writable by
-anyone else during the call. The leg reports and readiness files are read by the reader only (the readiness ones are bound by the
-hashes in the summary).
+The verifier receives one immutable snapshot of the summary, leg reports and readiness files. The summary hash is
+checked on the same bytes the verifier parses. The path interface captures bounded regular-file bytes without following
+symlinks and refuses a file that changes while read. The Actions interface authenticates the ZIPs before capturing
+their members directly in memory.
 
 Nothing the files hold raises out of ``route_inputs``: a finding that cannot be read is ``HOLD`` and a route that cannot be read is
 ``NO_EVIDENCE`` or ``HOLD`` with its reason. Only a wrong argument of the caller (``max_age``, ``now``, ``unidade``, the digests,
@@ -59,8 +55,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import math
+import os
 from pathlib import Path
+import stat
 import sys
+from types import MappingProxyType
 
 NO_EVIDENCE = 'NO_EVIDENCE'
 VALIDATED = 'VALIDATED'
@@ -195,13 +194,55 @@ def _policy(items):
 
 
 # --- the evidence of the route ---------------------------------------------------------------------
-def _signature(path):
-    """What the file system says of a file: it changes when the file is written or replaced (ctime cannot be set by a writer)."""
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+def _signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, now):
+def _artifact_members(unidade, run):
+    rcb = _rcb()
+    suffix = f'r{run["id"]}-a{run["attempt"]}'
+    artifacts = {f'{rcb.SUMMARY_ARTIFACT}{suffix}': ('summary.json',)}
+    for arch in rcb.ARCHES:
+        leg = f'{unidade}-{arch}'
+        artifacts[f'{rcb.LEG_ARTIFACT}{leg}-{suffix}'] = (f'route-ci-{leg}.json', f'route-ci-readiness-{leg}.json')
+    return artifacts
+
+
+def _read_member(folder, name):
+    before = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    _require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= FILE_LIMIT,
+             f'{name} não é um arquivo regular dentro do limite')
+    expected = _signature(before)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(opened.st_mode) and _signature(opened) == expected,
+                 f'{name} mudou antes da leitura da evidência')
+        body = stream.read(FILE_LIMIT + 1)
+        _require(len(body) == before.st_size and _signature(os.fstat(stream.fileno())) == expected
+                 and _signature(os.stat(name, dir_fd=folder, follow_symlinks=False)) == expected,
+                 f'{name} mudou durante a leitura da evidência')
+    return body
+
+
+def _local_snapshot(evidence, artifacts):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root = os.open(evidence, flags)
+    captured = {}
+    try:
+        for artifact, names in artifacts.items():
+            folder = os.open(artifact, flags, dir_fd=root)
+            try:
+                for name in names:
+                    captured[f'{artifact}/{name}'] = _read_member(folder, name)
+            finally:
+                os.close(folder)
+    finally:
+        os.close(root)
+    return captured
+
+
+def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, now, snapshot):
     """``(readiness answer or None, reasons, provenance)``: the D36 reader called over files whose provenance was checked first."""
     rcb = _rcb()
     provenance = {'summary_sha256': summary_sha256, 'revisao': revisao}
@@ -210,30 +251,22 @@ def _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, no
         return None, ['o run autenticado não traz id e tentativa'], provenance
     if run.get('head_sha') != revisao:
         return None, ['o head_sha do run não é a revisão da árvore'], provenance
-    summary = Path(evidence) / f'{rcb.SUMMARY_ARTIFACT}r{run["id"]}-a{run["attempt"]}' / 'summary.json'
     try:
-        if summary.is_symlink() or not summary.is_file():
-            return None, ['o summary.json da execução não está lá'], provenance
-        before = _signature(summary)
-        if before[2] > FILE_LIMIT:
-            return None, ['o summary.json da execução não está lá'], provenance
-        digest = hashlib.sha256(summary.read_bytes()).hexdigest()
-    except OSError:
-        return None, ['o summary.json da execução não pôde ser lido'], provenance
-    if digest != summary_sha256:
-        return None, ['o SHA-256 do summary.json não é o autenticado'], provenance
-    try:
-        answer = rcb.route_readiness(Path(evidence), Path(root), unidade, run, max_age=max_age, now=now)
-        route = rcb.discover(Path(root)).get(unidade)
-        provenance['inputs_sha256'] = rcb.inputs_digest(Path(root), route) if route is not None else None
+        members = _artifact_members(unidade, run)
+        snapshot = MappingProxyType(_local_snapshot(evidence, members) if snapshot is None else dict(snapshot))
+        summary = snapshot.get(f'{next(iter(members))}/summary.json')
+        _require(isinstance(summary, bytes) and 0 < len(summary) <= FILE_LIMIT,
+                 'o summary.json da execução não está disponível dentro do limite')
+        _require(hashlib.sha256(summary).hexdigest() == summary_sha256,
+                 'o SHA-256 do summary.json não é o autenticado')
+        answer = rcb.route_readiness(None, Path(root), unidade, run, max_age=max_age, now=now, snapshot=snapshot)
+    except Hold as error:
+        return None, [str(error)], provenance
+    except FileNotFoundError:
+        return None, ['summary.json ou membro de perna ausente (FileNotFoundError)'], provenance
     except (OSError, ValueError, KeyError, TypeError, RecursionError, rcb.Failure) as error:
         return None, [f'a leitura da evidência falhou: {type(error).__name__}'], provenance
-    try:
-        unchanged = _signature(summary) == before and hashlib.sha256(summary.read_bytes()).hexdigest() == summary_sha256
-    except OSError:
-        unchanged = False
-    if not unchanged:
-        return None, ['o summary.json mudou durante a leitura da evidência'], provenance
+    provenance['inputs_sha256'] = answer.get('evidence', {}).get('inputs_sha256')
     provenance.update(run_id=run['id'], attempt=run['attempt'], event=run.get('event'), head_branch=run.get('head_branch'))
     return answer, list(answer.get('reasons', [])), provenance
 
@@ -251,11 +284,12 @@ def _validated(answer, unidade, run):
 
 
 def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, summary_sha256, revisao, max_age, now,
-                 sem_correcao_desde=None):
+                 sem_correcao_desde=None, snapshot=None):
     """The inputs of ``route_decision.decide`` for ``unidade`` (see the module docstring).
 
     ``detection``: the bytes of ``deteccao.json``; ``detection_sha256`` and ``summary_sha256``: the digests the caller authenticated.
-    ``evidence``: the folder where the artifacts of the D36 run were downloaded. ``root``: the checkout of the tree at ``revisao``.
+    ``evidence``: the folder of downloaded D36 artifacts, or None when ``snapshot`` carries their bytes.
+    ``root``: the checkout of the tree at ``revisao``.
     ``run``: the run as the caller authenticated it from the API (``path``, ``event``, ``head_branch``, ``head_sha``, ``id``,
     ``attempt``, ``completed_at``). ``max_age``: a positive ``timedelta``, required. ``now``: an aware instant."""
     rd = _rd()
@@ -280,7 +314,7 @@ def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, s
     except Hold as hold:
         result['razoes'].append(str(hold))
         return result
-    answer, reasons, provenance = _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, now)
+    answer, reasons, provenance = _evidence(unidade, evidence, root, run, summary_sha256, revisao, max_age, now, snapshot)
     validated = _validated(answer, unidade, run)
     if answer is not None and not validated and not reasons:
         reasons = ['a evidência não é VALIDATED para as duas arquiteturas']

@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -622,82 +621,103 @@ SUMMARY = 'factory-v2-route-ci-summary-r7-a2'
 DEEP = b'[' * 200000 + b']' * 200000       # nested past the recursion limit of the JSON parser
 
 
-class SummaryRaceTests(Link):
-    """R22 P2-1: the SHA-256 of ``summary.json`` is checked, the D36 reader reads the file again, and the file is checked again."""
+class SummarySnapshotTests(Link):
+    """The bytes authenticated by the link are the bytes the D36 verifier parses."""
 
-    def swapping_reader(self, restore):
+    def test_a_restored_swap_cannot_turn_the_authenticated_summary_into_a_valid_one(self):
+        self.build()
+        path = self.evidence / SUMMARY / 'summary.json'
+        valid = path.read_bytes()
+        document = json.loads(valid)
+        document['legs'][0]['result'] = 'FAIL'
+        original = json.dumps(document).encode()
+        path.write_bytes(original)
+        verifier = rcb.route_readiness
+
+        def swap(evidence, *args, snapshot, **kwargs):
+            self.assertIsNone(evidence)
+            self.assertEqual(snapshot[f'{SUMMARY}/summary.json'], original)
+            path.write_bytes(valid)
+            try:
+                return verifier(evidence, *args, snapshot=snapshot, **kwargs)
+            finally:
+                path.write_bytes(original)
+
+        with mock.patch.object(rcb, 'route_readiness', side_effect=swap):
+            found = self.inputs(detect('HIGH'), summary_sha=sha(original))
+        self.assertNoEvidence(found, 'does not say what the legs')
+        self.assertEqual(self.summary_sha(), sha(original))
+
+    def test_verification_does_not_reopen_the_summary_or_a_leg_after_capture(self):
+        self.build()
+        path = self.evidence / SUMMARY / 'summary.json'
+        authenticated = self.summary_sha()
+        leg = next(self.evidence.glob(f'factory-v2-route-ci-leg-{UNIT}-x86_64-r7-a2/route-ci-{UNIT}-x86_64.json'))
+        verifier = rcb.route_readiness
+
+        def remove(evidence, *args, snapshot, **kwargs):
+            self.assertIsNone(evidence)
+            self.assertEqual(sha(snapshot[f'{SUMMARY}/summary.json']), authenticated)
+            path.unlink()
+            leg.unlink()
+            return verifier(evidence, *args, snapshot=snapshot, **kwargs)
+
+        with mock.patch.object(rcb, 'route_readiness', side_effect=remove):
+            self.assertEqual(self.inputs(detect('HIGH'), summary_sha=authenticated)['evidencia'], 'VALIDATED')
+
+    def test_an_identical_replacement_between_stat_and_open_is_refused(self):
+        self.build()
+        path = self.evidence / SUMMARY / 'summary.json'
+        replacement = path.with_suffix('.replacement')
+        replacement.write_bytes(path.read_bytes())
+        real_open = os.open
+
+        def replace(name, flags, *args, **kwargs):
+            if name == 'summary.json':
+                replacement.replace(path)
+            return real_open(name, flags, *args, **kwargs)
+
+        with mock.patch.object(link.os, 'open', side_effect=replace):
+            self.assertNoEvidence(self.inputs(detect('HIGH')), 'mudou antes')
+
+    def test_a_write_during_capture_is_refused(self):
+        self.build()
+        path = self.evidence / SUMMARY / 'summary.json'
+        authenticated = self.summary_sha()
+        inode = path.stat().st_ino
+        real_fstat = os.fstat
+        checks = 0
+
+        def change(fd):
+            nonlocal checks
+            info = real_fstat(fd)
+            if info.st_ino == inode:
+                checks += 1
+                if checks == 2:
+                    path.write_bytes(path.read_bytes() + b' ')
+                    info = real_fstat(fd)
+            return info
+
+        with mock.patch.object(link.os, 'fstat', side_effect=change):
+            self.assertNoEvidence(self.inputs(detect('HIGH'), summary_sha=authenticated), 'mudou durante')
+
+    def test_a_missing_member_and_a_symlinked_artifact_directory_are_refused(self):
+        self.build()
         path = self.evidence / SUMMARY / 'summary.json'
         original = path.read_bytes()
-        real = link._rcb().route_readiness
+        path.unlink()
+        self.assertNoEvidence(self.inputs(detect('HIGH'), summary_sha=sha(original)), 'FileNotFoundError')
+        path.write_bytes(original)
+        real = path.parent.with_name('original')
+        path.parent.rename(real)
+        path.parent.symlink_to(real, target_is_directory=True)
+        self.assertNeverInvokesVerifier(sha(original))
 
-        def reader(*args, **kwargs):
-            time.sleep(0.05)                                                # past the granularity of the file system's clock
-            document = json.loads(original)
-            document['adulterated'] = True
-            path.write_bytes(json.dumps(document).encode())               # between the check and the reader's own read
-            try:
-                return real(*args, **kwargs)
-            finally:
-                if restore:
-                    path.write_bytes(original)
-        return reader
-
-    def test_a_summary_swapped_between_the_check_and_the_reader_is_no_evidence(self):
-        self.build()
-        authenticated = self.summary_sha()
-        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=False)):
+    def assertNeverInvokesVerifier(self, authenticated):
+        with mock.patch.object(rcb, 'route_readiness') as verify:
             found = self.inputs(detect('HIGH'), summary_sha=authenticated)
-        self.assertNoEvidence(found, 'mudou')
-        self.assertWarns_(self.decide(found), 'ROTA_NAO_VALIDADA', ['EVIDENCIA_DA_D36'])
-
-    def test_a_summary_swapped_and_put_back_is_seen_by_its_stat(self):
-        self.build()
-        authenticated = self.summary_sha()
-        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=True)):
-            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
-        self.assertNoEvidence(found, 'mudou')
-
-    def test_a_swap_is_seen_by_its_bytes_when_the_stat_cannot_tell(self):
-        self.build()
-        authenticated = self.summary_sha()
-        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=False)), \
-                mock.patch.object(link, '_signature', return_value=(0, 0, 0, 0, 0)):
-            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
-        self.assertNoEvidence(found, 'mudou')
-
-    def test_a_put_back_with_the_old_mtime_is_seen_by_the_ctime(self):
-        self.build()
-        authenticated = self.summary_sha()
-        path = self.evidence / SUMMARY / 'summary.json'
-        stamp = path.stat()
-        reader = self.swapping_reader(restore=True)
-
-        def reader_and_utime(*args, **kwargs):
-            try:
-                return reader(*args, **kwargs)
-            finally:
-                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        with mock.patch.object(link._rcb(), 'route_readiness', reader_and_utime):
-            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
-        self.assertEqual((path.stat().st_mtime_ns, self.summary_sha()), (stamp.st_mtime_ns, authenticated))
-        self.assertNoEvidence(found, 'mudou')
-
-    def test_the_documented_limit_a_swap_that_leaves_bytes_and_stat_as_they_were_is_not_seen(self):
-        """shortcut of the module: the check is before and after the reader, never during it. A writer that swaps the bytes and
-        puts them back inside the call, on a file system whose stat cannot tell it, is not detected (the reader parsed the swapped
-        bytes). The evidence folder must be the caller's own; a full fix needs the reader to take the verified bytes."""
-        self.build()
-        authenticated = self.summary_sha()
-        # a file system that stamps times coarsely gives the same signature to the file and to its rewrite (modelled by a fixed one)
-        with mock.patch.object(link._rcb(), 'route_readiness', self.swapping_reader(restore=True)), \
-                mock.patch.object(link, '_signature', return_value=(0, 0, 0, 0, 0)):
-            found = self.inputs(detect('HIGH'), summary_sha=authenticated)
-        self.assertEqual(found['evidencia'], 'VALIDATED')
-        self.assertEqual(self.summary_sha(), authenticated)            # what the file has afterwards is what was authenticated
-
-    def test_an_untouched_summary_still_validates(self):
-        self.build()
-        self.assertEqual(self.inputs(detect('HIGH'))['evidencia'], 'VALIDATED')
+        self.assertEqual(found['evidencia'], link.NO_EVIDENCE)
+        verify.assert_not_called()
 
 
 class NoEscapeTests(Link):
@@ -807,7 +827,7 @@ class BoundaryTests(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
         imported = {n.names[0].name.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import)}
         imported |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertFalse(imported & {'socket', 'subprocess', 'urllib', 'http', 'requests', 'boto3', 'os', 'time'}, imported)
+        self.assertFalse(imported & {'socket', 'subprocess', 'urllib', 'http', 'requests', 'boto3', 'time'}, imported)
         calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         for forbidden in ('datetime.now', 'datetime.utcnow', 'time.time', 'open'):
             self.assertNotIn(forbidden, calls)
@@ -816,7 +836,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_the_decision_and_the_d36_reader_are_called_not_copied(self):
         text = SOURCE.read_text(encoding='utf-8')
-        for name in ('route_readiness', 'estado_da_rota', 'inputs_digest'):
+        for name in ('route_readiness', 'estado_da_rota'):
             self.assertIn(name, text)
         self.assertNotIn('def decide', text)
         self.assertNotIn('def route_readiness', text)
