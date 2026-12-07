@@ -2380,6 +2380,28 @@ class MergeCredentialWorkflowsStayUnderV5(unittest.TestCase):
         self.assertEqual(len([item for item in found if 'id-token/role on disk differ from the matrix' in item]), 2)
 
 
+class ServiceCaseIsNotAWayAround(unittest.TestCase):
+    """IAM reads the service prefix without regard to case, so the verifier does too (V-1): a changed case of
+    ``secretsmanager`` or ``sts`` is the same grant and is refused the same way."""
+
+    def test_a_write_to_the_secret_with_another_case_of_the_service_is_refused(self):
+        for action in ('SecretsManager:PutSecretValue', 'SECRETSMANAGER:DeleteSecret', 'IAM:PassRole', 'KMS:Decrypt'):
+            matrix = with_secret_class(MATRIX)
+            klass(matrix, 'S-1')['actions'].append(action)
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-1: forbidden service'), action)
+
+    def test_the_read_action_of_the_secret_is_refused_in_a_new_class_whatever_the_case(self):
+        for action in ('SecretsManager:GetSecretValue', 'secretsmanager:GetSecretValue'):
+            matrix = with_secret_class(MATRIX)
+            matrix['role']['classes'].append({'id': 'S-9', 'sid': 'New', 'resource_class': 'x', 'actions': [action]})
+            self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-9: forbidden service'), action)
+
+    def test_a_forbidden_action_with_another_case_of_the_service_is_refused(self):
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'].append('STS:AssumeRole')
+        self.assertTrue(messages(ipc.verify(matrix, MATRIX), 'V-1 S-1: forbidden action'))
+
+
 def _with_workflow_flags(matrix, value):
     for entry in matrix['workflows']:
         if entry['file'] in MERGE_WORKFLOWS:
