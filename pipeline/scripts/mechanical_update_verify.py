@@ -391,6 +391,73 @@ def verify(api, number, policy_raw, trusted_dir, candidate_dir, expected_head_sh
                               'policy_sha256': sha256(policy_raw)}, expected_head_sha)
 
 
+def _origin_blob_sha256(api, revision, path):
+    entry = api.entry(revision, path)
+    if not entry or entry.get('type') != 'blob' or entry.get('mode') != '100644':
+        raise Hold('ORIGIN_FILE_NOT_REGULAR', path)
+    raw = api.blob(entry['sha'])
+    if hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest() != entry['sha']:
+        raise Hold('ORIGIN_BLOB_DIVERGED', path)
+    return sha256(raw)
+
+
+def verify_origin_transition(api, number, policy_raw, trusted_dir, expected_head_sha, *,
+                             package, expected_package_sha256, github, now, head_reader=candidate_head):
+    """Confere a proposta no D19 e o diff pelos objetos Git. A classe continua em HOLD."""
+    from mechanical_update_package import ORIGIN_TRANSITION, build_origin_transition_package, package_sha256
+
+    result = {'decision': 'HOLD', 'origin_prepared': False, 'policy_sha256': sha256(policy_raw)}
+    try:
+        if not isinstance(expected_head_sha, str) or EXPECTED.fullmatch(expected_head_sha) is None:
+            raise Hold('EXPECTED_HEAD_INVALID', 'head esperado fora do formato')
+        if not isinstance(package, dict) or package.get('class') != ORIGIN_TRANSITION:
+            raise Hold('ORIGIN_PACKAGE_INVALID', 'pacote fora da classe origin_transition')
+        digest = package_sha256(package)
+        if digest != expected_package_sha256:
+            raise Hold('PACKAGE_TAMPERED', 'o digest não é o do pacote de preparação')
+        policy = load_policy(policy_raw)
+        start = api.pull_details(number)
+        pr = {key: value for key, value in start.items() if key != 'body'}
+        pr['develop_sha'] = api.develop_sha()
+        elig.check_pr(policy, pr)
+        base, head = pr['base_sha'], pr['head_sha']
+        result['head_sha'] = head
+        if head != expected_head_sha:
+            raise Hold('EXPECTED_HEAD_DIVERGED', 'o PR está em outro head')
+        if base != package['base_sha'] or head_reader(trusted_dir) != base:
+            raise Hold('ORIGIN_BASE_DIVERGED', 'pacote, PR e checkout protegido precisam da mesma base')
+
+        reproduced = build_origin_transition_package(trusted_dir, policy_raw, base, package['unit'], package['detector'],
+                                                     github, now)
+        if package != reproduced:
+            raise Hold('ORIGIN_PACKAGE_NOT_REPRODUCED', 'o pacote diverge da releitura do plano e da D36')
+        changed = set(reproduced['changed'])
+        listing = api.pr_files(number)
+        if (len(listing) != len(changed) or pr['changed_files'] != len(changed)
+                or {row['path'] for row in listing} != changed
+                or any(row['status'] != 'modified' or row.get('previous') is not None for row in listing)):
+            raise Hold('ORIGIN_PR_DIFF_DIVERGED', 'a lista de arquivos do PR não é a troca reproduzida')
+        for item in reproduced['files']:
+            path = item['path']
+            if (_origin_blob_sha256(api, base, path) != item['before_sha256']
+                    or _origin_blob_sha256(api, head, path) != item['sha256']):
+                raise Hold('ORIGIN_PAIR_BYTES_DIVERGED', path)
+        elig.check_commits(policy, api.pr_commits(number, pr['commits']), pr['commits'], changed, head)
+        elig.check_checks(policy, api.check_runs(head), head)
+        end = api.pull_details(number)
+        if ({key: value for key, value in end.items() if key != 'body'}
+                != {key: value for key, value in start.items() if key != 'body'} or api.develop_sha() != base):
+            raise Hold('MOVED_DURING_VERIFICATION', 'o PR ou a base mudaram durante a releitura')
+
+        result.update(origin_prepared=True, package_sha256=digest, files=sorted(changed))
+        raise Hold('CHANGE_CLASS_NOT_SUPPORTED', ORIGIN_TRANSITION)
+    except Hold as hold:
+        result['reasons'] = [{'code': hold.code, 'detail': hold.detail}]
+    except Exception as error:
+        result['reasons'] = [{'code': 'UNEXPECTED_STATE', 'detail': type(error).__name__}]
+    return with_expected(result, expected_head_sha)
+
+
 def main(argv=None, *, environ=None, api_factory=ReadApi, generator=run_generator, head_reader=candidate_head, file_reader=candidate_file,
          recalculation=run_recalculation, loader_factory=capture_loader_for):
     environ = os.environ if environ is None else environ
