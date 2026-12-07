@@ -13,6 +13,7 @@ ALLOWED = {
     'apk_index.py': {'dataclasses', 'datetime', 're'},
     'scan_policy.py': {'collections.abc', 'dataclasses', 'datetime', 'enum', 're',
                        'distroless_factory.adapters.apk_index', 'distroless_factory.adapters.verifier',
+                       'distroless_factory.adapters.verifier_report',
                        'distroless_factory.lifecycle.model'},
 }
 FORBIDDEN_CALLS = {'open', 'print', 'eval', 'exec', 'compile', '__import__', 'input'}

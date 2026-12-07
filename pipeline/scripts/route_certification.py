@@ -41,6 +41,15 @@ NO_REAL_RELEASE = 'NO_REAL_RELEASE'
 EVIDENCE_HOLD = 'EVIDENCE_HOLD'
 IN_USE_NOT_PROVED = ('TRUST, SCAN and consumer smoke of the promotion, which keep their own gates',
                      'the content of the route payload by SCAN: the scanner does not see a package of the Factory (#217/7453289346)')
+# The D36 comparison of a route in use with the Wolfi packages it replaced (#217/7471599173). Cut 1 (#217/7471730903) runs
+# the legs; the reader that binds them to a run, as route_readiness does for the alternative routes, is cut 2
+# (#217/7471787107). Until then the view reads none of them and says so.
+IN_USE_COMPARISON = {
+    'planned': 'the D36 job runs the legs of this route in use against the Wolfi packages it replaced; the reader that binds '
+               'them to a run comes in the second cut (#217/7471787107)',
+    'no_smoke': 'no leg of the D36 job: no tools/smoke/*/units declares the unit, and a route in use is planned only once '
+                'one does (#217/7472482699)',
+    'other_family': 'no leg of the D36 job yet: a route in use of another family comes in the second cut (#217/7471730903)'}
 
 
 def _sibling(name, filename):
@@ -135,17 +144,37 @@ def routes_in_use(read):
             'does_not_prove': list(record['does_not_prove']) + list(IN_USE_NOT_PROVED)}
 
 
+def in_use_comparison(root, units):
+    """``{unit: {'verdict', 'reason'}}``: the D36 comparison of each route in use, which this cut does not read yet
+    (``NO_EVIDENCE``, with the reason: whether the job has a leg for the unit)."""
+    rcb = _route_ci_build()
+    try:
+        found = rcb.discover_in_use(Path(root))
+    except rcb.Failure as failure:
+        return {unit: {'verdict': NO_EVIDENCE, 'reason': f'the routes in use of the tree cannot be read: {failure.reason}'}
+                for unit in units}
+
+    def why(unit):
+        if unit not in found:
+            return IN_USE_COMPARISON['other_family']
+        return IN_USE_COMPARISON['no_smoke' if found[unit]['smoke'] is None else 'planned']
+    return {unit: {'verdict': NO_EVIDENCE, 'reason': why(unit)} for unit in units}
+
+
 def certification(root, evidence=None, run=None, *, max_age, now=None, read=None):
     """The whole view: the D36 routes and the routes in use. ``read`` is the reader of the checkout (``checkout_reader(root)``
     when not given)."""
     alternative = alternative_routes(root, evidence, run, max_age=max_age, now=now)
+    in_use = routes_in_use(read or checkout_reader(root))
+    for unit, answer in in_use_comparison(root, list(in_use['units'])).items():
+        in_use['units'][unit]['d36'] = answer
     return {'schema': SCHEMA, 'run': None if run is None else {key: run.get(key) for key in ('id', 'attempt', 'event', 'head_branch',
                                                                                             'head_sha')},
             # the one meaning of certified: VALIDATED by the D36 job; no route in use is in this list
             'certified': sorted(unit for unit, answer in alternative['units'].items()
                                 if answer['verdict'] == 'VALIDATED' and answer['validated'] is True),
             'alternative': alternative,
-            'in_use': routes_in_use(read or checkout_reader(root))}
+            'in_use': in_use}
 
 
 def markdown(view):
@@ -165,14 +194,16 @@ def markdown(view):
     if in_use['state'] == STOP:
         lines += [f'Routes in use: the evidence of the origins is not read ({in_use["code"]}): {in_use["reason"]}', '']
     else:
-        lines += ['| Route in use | Status | Certified | Evidence | Real release | Pinned versions | Missing proofs |',
-                  '| --- | --- | --- | --- | --- | --- | --- |']
+        lines += ['| Route in use | Status | Certified | Evidence | Real release | Pinned versions | D36 comparison | Missing proofs |',
+                  '| --- | --- | --- | --- | --- | --- | --- | --- |']
         for unit, row in in_use['units'].items():
             evidence = row['evidence_state'] if row['hold_code'] is None else f'{row["evidence_state"]} {row["hold_code"]}'
             release = row['real_release']['release'] if row['real_release'] else (row['real_release_absent'] or '-')
             versions = ', '.join(f'{name} {version}' for name, version in sorted(row['pinned_versions'].items()))
             missing = '; '.join(row['missing']).replace('|', '/')
-            lines.append(f'| {unit} | {row["status"]} | no | {evidence} | {release} | {versions} | {missing} |')
+            d36 = row.get('d36') or {'verdict': NO_EVIDENCE, 'reason': ''}
+            comparison = f'{d36["verdict"]}: {d36["reason"]}'.replace('|', '/')[:200]
+            lines.append(f'| {unit} | {row["status"]} | no | {evidence} | {release} | {versions} | {comparison} | {missing} |')
         lines.append('')
     not_proved = list(dict.fromkeys(alternative.get('does_not_prove', []) + in_use.get('does_not_prove', [])))
     lines += ['Not proved by this view:'] + [f'- {item}' for item in not_proved]
