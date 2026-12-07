@@ -135,6 +135,16 @@ class RoleMutants(unittest.TestCase):
         klass(matrix, 'P-1')['actions'].append('s3:*')
         self.assertIn('V-1', ids(ipc.verify(matrix, MATRIX)))
 
+    def test_single_character_wildcard_action(self):
+        """Claude C (#435, outside the delta): IAM reads ``?`` as a wildcard too, so ``ecr:BatchDeleteImag?`` is not an exact action."""
+        for role in ('role', 'role_hom'):
+            for action in ('ecr:BatchDeleteImag?', 's3:Get?bject', 'ecr:?'):
+                with self.subTest(role=role, action=action):
+                    matrix = mutant()
+                    matrix[role]['classes'][0]['actions'].append(action)
+                    found = ipc.verify(matrix, MATRIX)
+                    self.assertTrue([item for item in found if item.startswith('V-1') and 'wildcard' in item and action in item], found)
+
     def test_forbidden_service(self):
         matrix = mutant()
         klass(matrix, 'P-1')['actions'].append('iam:PassRole')
@@ -2306,14 +2316,39 @@ class SecretClassWorkflowsAreFixedByTheBase(unittest.TestCase):
         found = ipc.verify(matrix, MATRIX)
         self.assertTrue([item for item in found if item.startswith('V-4 detection') and 'only auto_merge may use' in item], found)
 
-    def test_the_step_that_binds_the_class_is_judged_by_the_base_that_already_has_the_list(self):
-        """Codex A (#428, 7474908301): the list and its reader land first, inert, so that the base the gate extracts for the
-        step that binds the class already governs it. The two nominal workflows pass; a third consumer is refused."""
+    def test_a_workflow_that_differs_from_a_listed_name_only_in_case_is_refused(self):
+        """Claude C (#435, P3 W6): the name is compared exactly. On a Linux runner ``Mechanical-Update.yml`` is another file."""
+        matrix = with_secret_class(MATRIX)
+        for listed in ('mechanical-update.yml', 'mechanical-update-open.yml'):
+            with self.subTest(listed=listed):
+                other = listed[0].upper() + listed[1:]
+                candidate = copy.deepcopy(matrix)
+                function(candidate, 'auto_merge')['workflows'].append(other)
+                candidate['workflows'].append({'file': other, 'function': 'auto_merge', 'triggers': ['workflow_dispatch'],
+                                               'id_token': True, 'assumes_role': True})
+                found = ipc.verify(candidate, MATRIX)
+                self.assertTrue([item for item in found if item.startswith('V-4 auto_merge') and other in item
+                                 and 'rules.secret_read_exempt_workflows' in item], found)
+
+    def test_a_base_value_that_is_not_a_list_is_not_a_list_of_one(self):
+        """Claude C (#435, P3 W7): a base that holds the text ``"mechanical-update.yml"`` allows no workflow."""
         base = copy.deepcopy(MATRIX)
-        self.assertFalse(any(item['id'] == 'S-1' for item in base['role']['classes']), 'this step does not bind the class')
-        self.assertEqual(messages(ipc.verify(with_secret_class(MATRIX), base), 'V-4'), [])
-        third = self.bound(with_secret_class(MATRIX))
-        self.assertTrue(self.refused(ipc.verify(third, base)))
+        base['rules']['secret_read_exempt_workflows'] = {'S-1': 'mechanical-update.yml'}
+        found = ipc.verify(with_secret_class(MATRIX), base)
+        for name in ('mechanical-update.yml', 'mechanical-update-open.yml'):
+            self.assertTrue([item for item in found if item.startswith('V-4 auto_merge') and name in item], (name, found))
+
+    def test_the_step_that_binds_the_class_is_judged_by_the_base_that_already_has_the_list(self):
+        """Codex A (#428, 7474908301): the base of this step (the list landed first, inert, with no class) already governs
+        it. The two nominal workflows pass; a third consumer is refused."""
+        base = copy.deepcopy(MATRIX)
+        base['role']['classes'] = [item for item in base['role']['classes'] if item['id'] != 'S-1']
+        function(base, 'auto_merge')['needs'] = {}
+        for item in base['workflows']:
+            if item['function'] == 'auto_merge':
+                item['id_token'] = item['assumes_role'] = False
+        self.assertEqual(messages(ipc.verify(MATRIX, base), 'V-4'), [])
+        self.assertTrue(self.refused(ipc.verify(self.bound(with_secret_class(MATRIX)), base)))
 
 
 class ActionSpellingIsReadWithoutCase(unittest.TestCase):

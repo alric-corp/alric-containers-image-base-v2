@@ -371,6 +371,26 @@ class EvidenceProvenanceTests(Link):
                 self.assertNoEvidence(found, 'push run of ci.yml on develop')
                 self.assertNeverSwitches(found)
 
+    def test_a_leg_that_states_no_direction_is_no_evidence_of_a_switch(self):
+        """#217/7490539779, the reviewer's counter-proof through the link and decide: a leg whose in_use is neither true nor false
+        (nor absent, as before the routes in use) is no evidence, so a HIGH finding warns and never switches. False and the
+        absent field are the controls that still switch."""
+        self.build()
+        unit = detect('HIGH')
+        report = self.evidence / f'factory-v2-route-ci-leg-{UNIT}-x86_64-r7-a2' / f'route-ci-{UNIT}-x86_64.json'
+        original = json.loads(report.read_text())
+        for value in (True, 'true', 1, 1.0, None):
+            with self.subTest(value=value):
+                report.write_text(json.dumps(dict(original, in_use=value)))
+                found = self.inputs(unit)
+                self.assertNoEvidence(found, 'x86_64: the leg compared the other way round' if value is True
+                                      else f'x86_64: the leg states no direction (in_use {value!r}')
+                self.assertNeverSwitches(found)
+        for data in (dict(original, in_use=False), {key: value for key, value in original.items() if key != 'in_use'}):
+            with self.subTest(control=data.get('in_use', 'absent')):
+                report.write_text(json.dumps(data))
+                self.assertSwitch(self.decide(self.inputs(unit)), 'CORRECAO_SO_NO_FORNECEDOR_HIGH', rd.IMEDIATA)
+
     def test_the_run_must_be_at_the_revision_of_the_tree(self):
         self.build()
         found = self.inputs(detect('CRITICAL'), revision='a' * 40)
