@@ -135,6 +135,16 @@ class RoleMutants(unittest.TestCase):
         klass(matrix, 'P-1')['actions'].append('s3:*')
         self.assertIn('V-1', ids(ipc.verify(matrix, MATRIX)))
 
+    def test_single_character_wildcard_action(self):
+        """Claude C (#435, outside the delta): IAM reads ``?`` as a wildcard too, so ``ecr:BatchDeleteImag?`` is not an exact action."""
+        for role in ('role', 'role_hom'):
+            for action in ('ecr:BatchDeleteImag?', 's3:Get?bject', 'ecr:?'):
+                with self.subTest(role=role, action=action):
+                    matrix = mutant()
+                    matrix[role]['classes'][0]['actions'].append(action)
+                    found = ipc.verify(matrix, MATRIX)
+                    self.assertTrue([item for item in found if item.startswith('V-1') and 'wildcard' in item and action in item], found)
+
     def test_forbidden_service(self):
         matrix = mutant()
         klass(matrix, 'P-1')['actions'].append('iam:PassRole')
