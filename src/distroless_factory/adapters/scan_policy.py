@@ -63,6 +63,7 @@ import re
 from distroless_factory.adapters.apk_index import (InstallabilityObservation, PLATFORM_ARCHITECTURE,
                                                    compare_versions, valid_version)
 from distroless_factory.adapters.verifier import Conclusion, PlatformScan, ScanFinding
+from distroless_factory.adapters.verifier_report import SCAN_CLASSES, SCAN_SEVERITIES, ScanEvidence
 from distroless_factory.lifecycle.model import Environment, ImageCandidate
 
 FAILABLE_SEVERITIES = ('CRITICAL', 'HIGH')
@@ -366,6 +367,9 @@ class DecScanJudge:
         for item in classified:
             counts[item.finding.severity if item.finding.severity in counts else 'OTHER'] += 1
             classes[item.finding_class] += 1
+        evidence = ScanEvidence(tuple((name, counts[name]) for name in SCAN_SEVERITIES),
+                                tuple((name, classes[name]) for name in SCAN_CLASSES),
+                                sum(len(scan.secrets) for scan in scans))
         secrets = [f'{scan.platform} {secret.severity} {secret.rule_id}' for scan in scans for secret in scan.secrets]
         fixable = sorted(item.describe() for item in classified if item.fails
                          and item.finding_class is not FindingClass.ANUNCIADA_NAO_INSTALAVEL)
@@ -391,8 +395,8 @@ class DecScanJudge:
             if secrets:
                 reasons.append('confirmed secrets: ' + '; '.join(sorted(secrets)))
             return Conclusion(False, 'FAILED by DEC-23 — ' + ' | '.join(reasons)
-                              + ' || ' + '; '.join(detail_parts))
+                              + ' || ' + '; '.join(detail_parts), evidence)
         # Nothing fails: MEDIUM/LOW, SEM_CORRECAO, EXCECAO_VIGENTE and, under (b), the announced
         # but not installable are recorded.
         return Conclusion(True, 'PASSED by DEC-23 (no fixable CRITICAL/HIGH, no secret) — '
-                          + '; '.join(detail_parts))
+                          + '; '.join(detail_parts), evidence)

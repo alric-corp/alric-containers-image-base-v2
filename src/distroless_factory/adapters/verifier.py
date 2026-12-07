@@ -110,7 +110,7 @@ import json
 import re
 from typing import Protocol, runtime_checkable
 
-from distroless_factory.adapters.verifier_report import Cause
+from distroless_factory.adapters.verifier_report import Cause, ScanEvidence, scan_formed
 from distroless_factory.lifecycle.identity import BuildTag, ProducerIdentity
 from distroless_factory.lifecycle.model import DIGEST, Environment, Gate, GateResult, GateStatus, ImageCandidate
 from distroless_factory.lifecycle.ports import (
@@ -362,6 +362,7 @@ class Conclusion:
 
     satisfied: bool
     detail: str = ''
+    scan: ScanEvidence | None = None    # X-16: the counts of the scan policy, for the report; never its text
 
 
 @runtime_checkable
@@ -592,6 +593,7 @@ class VerifierRecord:
     reason: str = ''                            # why it did not conclude; this module's text only
     build_tag: BuildTag | None = None           # of the image received: with artifact and digest, its identity
     cause: Cause | None = None                  # set if, and only if, verify raised Indeterminate
+    scan: ScanEvidence | None = None            # the counts the scan policy gave; none if it gave none
 
 
 _ENDINGS = ((AccessDenied, Ending.ACCESS_DENIED), (RecordConflict, Ending.RECORD_CONFLICT),
@@ -634,6 +636,7 @@ class _Call:
         self.trivy = self.trivy_after = ToolVersion(Tool.TRIVY, pins.trivy, NOT_REACHED)
         self.database = self.database_after = DATABASE_NOT_REACHED
         self.platforms = ()
+        self.scan = None
 
     def safe(self, text):
         """``text`` unless it contains a secret value of this call: a second barrier on own text."""
@@ -652,7 +655,7 @@ class _Call:
     def record(self, results, ending, reason, cause=None):
         return VerifierRecord(self.number, self.environment, self.image.artifact, self.image.digest, self.cosign,
                               self.trivy, self.database, self.trivy_after, self.database_after, self.platforms,
-                              results, ending, self.safe(reason), self.image.build_tag, cause)
+                              results, ending, self.safe(reason), self.image.build_tag, cause, self.scan)
 
 
 def _with_cause(error, cause):
@@ -876,7 +879,11 @@ class ToolsArtifactVerifier:
                                      Cause.TOOL_VERSION_DIFFERS if trivy_changed else Cause.INFRASTRUCTURE)
         call.trivy_after, call.database_after = after
         answer = _injected(call, 'scan policy', self._judge.judge, call.environment, call.image, tuple(scans))
-        return _satisfied(call, answer, 'scan policy')
+        satisfied = _satisfied(call, answer, 'scan policy')
+        if answer.scan is not None and not scan_formed(answer.scan):
+            raise call.indeterminate('the scan policy answered with counts of another form', Cause.INFRASTRUCTURE)
+        call.scan = answer.scan
+        return satisfied
 
     def _local_layout_path(self, call, platform):
         """The pre-fetched single-platform view path for ``platform`` (option B), or Indeterminate.
