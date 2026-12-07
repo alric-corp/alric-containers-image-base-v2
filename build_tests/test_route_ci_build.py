@@ -97,7 +97,7 @@ def write(root, files):
 
 def make_tree(root):
     write(root, {
-        'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {'nodejs22': {'origin': 'rota-alternativa'}}}),
+        'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}}),
         'pipeline/melange/image-base-go-1-26.yaml': RECIPE_GO,
         'pipeline/melange/image-base-java-21.yaml': RECIPE_JAVA,
         'pipeline/melange/image-base-nodejs-22.yaml': RECIPE_GO.replace('image-base-go-1-26', 'image-base-nodejs-22'),
@@ -179,9 +179,42 @@ class DiscoveryTests(TreeCase):
         write(self.root, {'pipeline/frameworks/go1-26.yaml': 'include: distroless/missing.yaml\n'})
         self.assertFailure(rcb.CONTRACT, 'does not exist', rcb.discover, self.root)
 
-    def test_route_origins_must_be_a_map_of_units(self):
-        write(self.root, {'pipeline/route-origins.json': json.dumps({'units': ['nodejs22']})})
-        self.assertFailure(rcb.CONTRACT, 'no units map', rcb.discover, self.root)
+    def test_route_origins_out_of_the_canonical_contract_fail_closed(self):
+        """The declaration is read by the canonical parser of D42 (route_select): what it refuses, the job refuses."""
+        for units, fragment in ((['nodejs22'], 'route-origins.json: declaração fora do contrato'),
+                                ({'nodejs22': {}}, 'nodejs22: entrada sem origem'),
+                                ({'nodejs22': {'origin': 'rota'}}, "origem desconhecida 'rota'"),
+                                ({'go1-26': {'origin': 'wolfi', 'packages': ['x']}}, 'unidade wolfi não declara pacotes'),
+                                ({'nodejs22': {'origin': 'rota-alternativa'}}, 'rota sem lista válida de pacotes')):
+            with self.subTest(units=units):
+                write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': units})})
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.discover, self.root)
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.discover_in_use, self.root)
+        # the parser's own reader: a link is refused like a missing file
+        write(self.root, {'elsewhere.json': json.dumps({'schema_version': 1, 'units': {}})})
+        (self.root / 'pipeline/route-origins.json').unlink()
+        (self.root / 'pipeline/route-origins.json').symlink_to(self.root / 'elsewhere.json')
+        self.assertFailure(rcb.CONTRACT, 'declaração de origem ausente ou não regular', rcb.discover_in_use, self.root)
+        (self.root / 'pipeline/route-origins.json').unlink()
+        self.assertFailure(rcb.CONTRACT, 'declaração de origem ausente', rcb.discover_in_use, self.root)
+
+    def test_a_unit_declared_wolfi_is_an_alternative_route_like_one_left_out_never_a_route_in_use(self):
+        """Codex C, #217/7474689073: only the effective origin rota-alternativa makes a route in use. An explicit wolfi
+        is the same as no entry: the unit stays in discover, with its legs the right way round, and no reverse leg."""
+        before = rcb.discover(self.root)
+        legs_before = rcb.plan(self.root, 'push', [])['include']
+        write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {
+            'go1-26': {'origin': 'wolfi'}, 'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}})})
+        self.assertEqual(rcb.units_on_a_route(self.root), {'nodejs22'})
+        self.assertEqual(list(rcb.discover_in_use(self.root)), ['nodejs22'])
+        self.assertEqual(rcb.discover(self.root), before)
+        self.assertIn('go1-26', before)
+        self.assertEqual(rcb.plan(self.root, 'push', [])['include'], legs_before)
+        leg = rcb.Leg(self.root, 'go1-26', 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report', 'm', 'a',
+                      env=dict(ENV))
+        leg.stage_route()
+        self.assertFalse(leg.in_use)
+        self.assertFalse(leg.facts['in_use'])
 
 
 class RealTreeTests(unittest.TestCase):
@@ -273,6 +306,8 @@ class PlanTests(TreeCase):
             ('.github/workflows/ci.yml',): ['go1-26', 'java21'],
             ('pipeline/scripts/route_ci_build.py',): ['go1-26', 'java21'],
             ('pipeline/route-origins.json',): ['go1-26', 'java21'],
+            # the canonical reader of the declaration decides which units are routes in use (#217/7474689073)
+            ('pipeline/scripts/route_select.py',): ['go1-26', 'java21'],
         }
         for changed, units in cases.items():
             with self.subTest(changed=changed):
@@ -1419,7 +1454,9 @@ class InUseTests(TreeCase):
         self.assertNotIn('nodejs22', rcb.discover(self.root))
         self.assertNotIn('in_use', rcb.discover(self.root)['go1-26'])
         # a unit in use of no known family is left for its own cut
-        write(self.root, {'pipeline/route-origins.json': json.dumps({'units': {'nodejs22': {}, 'dotnet10': {}}})})
+        write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {
+            'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']},
+            'dotnet10': {'origin': 'rota-alternativa', 'packages': ['factory-aspnet-10', 'factory-dotnet-10-sdk']}}})})
         self.assertEqual(list(rcb.discover_in_use(self.root)), ['nodejs22'])
         # one smoke folder is the smoke of the unit; two still fail closed
         write(self.root, {'tools/smoke/nodejs22/units': 'nodejs22\n'})

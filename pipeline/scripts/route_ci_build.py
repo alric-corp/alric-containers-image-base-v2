@@ -6,8 +6,9 @@ nodejs, python) with its vendor anchors in ``pipeline/release/<unit>/check-recip
 followed by the numbers of the name joined by dashes: the recipe of Go 1.26 is unit go1-26, of Java 21 java21, of
 Node.js 24 nodejs24 and of Python 3.13 python3-13. A new route of a known family enters without a change here.
 
-The units that ``pipeline/route-origins.json`` already declares on a route are routes in use (``discover_in_use``,
-#217/7471599173). ``discover`` leaves them out, so the readers of the alternative routes (the selector, their readiness)
+The units whose effective origin in ``pipeline/route-origins.json`` is the route (``rota-alternativa``, read by the
+canonical parser ``route_select.parse_declaration`` of D42) are routes in use (``discover_in_use``, #217/7471599173); a unit
+declared ``wolfi``, like one left out of the declaration, is on Wolfi (Codex C, #217/7474689073). ``discover`` leaves them out, so the readers of the alternative routes (the selector, their readiness)
 never see them. Their legs run the same stages the other way round: the image of the unit as it is, with the route
 package, is checked against the reference, the image of the Wolfi packages the route replaced. A unit in use is planned
 only once a smoke declares it (#217/7472482699): its consumer smoke is a decision of its own (nodejs22, B4 of the Owner).
@@ -48,6 +49,7 @@ Standard library only.
 import argparse
 from datetime import datetime, timedelta
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -78,7 +80,7 @@ VALIDATED, NOT_VALIDATED, FAILED = 'VALIDATED', 'DELIVERED_NOT_VALIDATED', 'FAIL
 # includes of a unit's frameworks touch the units that include them (``framework_files``).
 SHARED = ('.github/workflows/ci.yml', 'pipeline/scripts/route_ci_build.py',
           'pipeline/melange/image-base-ca-certificates.yaml', 'pipeline/melange/certificates/',
-          'pipeline/melange/keys/', 'pipeline/route-origins.json')
+          'pipeline/melange/keys/', 'pipeline/route-origins.json', 'pipeline/scripts/route_select.py')
 WOLFI_INDEX = 'https://packages.wolfi.dev/os/{arch}/APKINDEX.tar.gz'
 SIGSTORE_TUF = 'https://tuf-repo-cdn.sigstore.dev/timestamp.json'
 # A failed melange or apko whose log carries one of these failed on the network, not on the recipe or the route.
@@ -346,12 +348,30 @@ def swaps_of(family, numbers):
     return {f'python-{dotted}': route}
 
 
+def route_select():
+    """The canonical reader of ``pipeline/route-origins.json`` (D42), loaded by file so ``python -I`` needs no import path."""
+    if 'route_select' not in sys.modules:
+        spec = importlib.util.spec_from_file_location('route_select', Path(__file__).with_name('route_select.py'))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules['route_select'] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules['route_select']
+            raise
+    return sys.modules['route_select']
+
+
 def units_on_a_route(root):
-    data = strict_json((root / 'pipeline/route-origins.json').read_text(encoding='utf-8'), 'route-origins.json')
-    units = data.get('units') if isinstance(data, dict) else None
-    if not isinstance(units, dict):
-        raise Failure(CONTRACT, 'route-origins.json has no units map')
-    return set(units)
+    """The units whose effective origin is the route, as the canonical parser reads ``pipeline/route-origins.json``. A
+    unit declared ``wolfi`` is on Wolfi, as is one left out (#217/7474689073); a declaration the parser refuses fails
+    closed (CONTRACT)."""
+    selector = route_select()
+    try:
+        declaration = selector.load_declaration(root / 'pipeline/route-origins.json')
+    except selector.Refused as exc:
+        raise Failure(CONTRACT, f'route-origins.json: {exc}') from None
+    return {unit for unit, (origin, _) in declaration.items() if origin == selector.ROTA}
 
 
 def smoke_dir(root, unit, optional=False):
