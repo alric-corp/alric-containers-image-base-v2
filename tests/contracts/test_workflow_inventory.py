@@ -268,7 +268,7 @@ class WorkflowInventoryTests(unittest.TestCase):
         jobs = {job for jobs in writers.values() for job in jobs}
         expected = {'promote-dev', 'register-release', 'sign', 'publish', 'approve-policy-dev', 'conformance',
                     'inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev', 'smoke',
-                    'verify', 'readonly-proof'}
+                    'verify', 'readonly-proof', 'merge', 'open'}
         if installed:
             expected.update({'approve', 'copy', 'recover', 'read-back'})
         self.assertEqual(jobs, expected)
