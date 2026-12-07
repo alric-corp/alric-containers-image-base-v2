@@ -25,8 +25,9 @@ def load(name):
 
 
 def decision(verdict='NO_CHANGE', units=None, **changes):
-    """A synthetic evaluation: every unit NO_CHANGE unless the test says otherwise."""
-    units = units if units is not None else [{'unit': 'alpha', 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}}]
+    """A synthetic evaluation: every unit of the catalog NO_CHANGE unless the test says otherwise."""
+    units = units if units is not None else [{'unit': name, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}}
+                                             for name in sorted(c.CATALOG_RUNTIMES)]
     counts = {name: len([u for u in units if u['decision'] == name]) for name in ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')}
     document = {'record': c.DECISION, 'schema_version': 1, 'mode': 'evaluate', 'admission': {'state': 'ADMITTED'},
                 'gates': {'develop': {'state': 'OK', 'code': None}, 'ci': {'state': 'OK', 'code': None},
@@ -34,7 +35,7 @@ def decision(verdict='NO_CHANGE', units=None, **changes):
                 'schedule': {'state': 'OK', 'code': None}, 'trigger': {'event': 'schedule', 'late_start': False},
                 'units': units, 'writes': {'performed': False, 'dispatches': 0},
                 'verdict': {'decision': verdict, 'counts': counts, 'eligible': [], 'structural': [], 'indeterminate': [],
-                            'eligible_not_actionable': []}}
+                            'eligible_not_actionable': [], 'structural_not_evaluated': []}}
     document.update(changes)
     return document
 
@@ -733,6 +734,139 @@ class PendingLists(unittest.TestCase):
             for bad in (None, {}, 'alpha', 0):
                 with self.subTest(key=key, bad=bad):
                     self.assertEqual(self.verdict(**{key: bad})['class'], c.OPERATIONAL_FAILURE)
+
+
+class WholeCatalog(unittest.TestCase):
+    """P2-2 residual of the review of f2cd8165 (#52/7493051628): NO_CHANGE is NOTHING_TO_DO only for the whole catalog."""
+
+    CATALOG = sorted(c.CATALOG_RUNTIMES)
+
+    @staticmethod
+    def rows(names, state='NO_CHANGE'):
+        return [{'unit': name, 'decision': state, 'code': state, 'data': {}} for name in names]
+
+    def classify(self, names=None, counts=None, **verdict):
+        document = decision(units=self.rows(self.CATALOG if names is None else names))
+        if counts is not None:
+            document['verdict']['counts'] = counts
+        document['verdict'].update(verdict)
+        return c.classify(document)
+
+    def refused(self, result, reason, klass):
+        self.assertEqual((result['class'], result['healthy'], result['reasons']), (klass, False, [[None, reason]]))
+
+    def test_the_control_with_the_whole_catalog_is_nothing_to_do(self):
+        self.assertEqual(self.classify()['class'], c.NOTHING_TO_DO)
+
+    def test_review_case_1_a_subset_with_the_omitted_unit_declared_not_evaluated(self):
+        omitted = self.CATALOG[-1]
+        result = self.classify(self.CATALOG[:-1], counts={'NO_CHANGE': len(self.CATALOG) - 1, 'ELIGIBLE': 0,
+                                                          'DEFERRED': 0, 'HOLD': 0},
+                               structural_not_evaluated=[{'unit': omitted, 'code': 'NO_BASELINE'}])
+        self.refused(result, 'NO_CHANGE_WITH_UNITS_NOT_EVALUATED', c.INCONCLUSIVE)
+
+    def test_review_case_2_counts_that_say_hold_over_rows_that_say_no_change(self):
+        size = len(self.CATALOG)
+        result = self.classify(counts={'NO_CHANGE': size - 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 1})
+        self.refused(result, 'NO_CHANGE_COUNTS_DISAGREE_WITH_ROWS', c.OPERATIONAL_FAILURE)
+
+    def test_review_case_3_a_duplicate_unit_in_place_of_another(self):
+        names = self.CATALOG[:-1] + [self.CATALOG[0]]
+        self.assertEqual(len(names), len(self.CATALOG))
+        self.refused(self.classify(names), 'NO_CHANGE_UNITS_NOT_IN_THE_CATALOG', c.OPERATIONAL_FAILURE)
+
+    def test_a_subset_with_matching_counts_is_inconclusive_and_names_what_is_missing(self):
+        result = self.classify(self.CATALOG[:-1], counts={'NO_CHANGE': len(self.CATALOG) - 1, 'ELIGIBLE': 0,
+                                                          'DEFERRED': 0, 'HOLD': 0})
+        self.refused(result, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG', c.INCONCLUSIVE)
+        self.assertEqual(result['documents'][0]['missing'], [self.CATALOG[-1]])
+
+    def test_one_unit_alone_is_inconclusive_and_the_empty_catalog_is_not_nothing_to_do(self):
+        one = self.classify(self.CATALOG[:1], counts={'NO_CHANGE': 1, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0})
+        self.assertEqual(one['class'], c.INCONCLUSIVE)
+        empty = self.classify([], counts={'NO_CHANGE': 0, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0})
+        self.assertEqual((empty['class'], empty['healthy']), (c.OPERATIONAL_FAILURE, False))
+
+    def test_a_unit_outside_the_catalog_or_not_text_is_refused(self):
+        for bad in ('alpha', 'JAVA21', '', None, 7, ['java21'], {}):
+            with self.subTest(bad=bad):
+                names = self.CATALOG[:-1] + [bad]
+                try:
+                    result = self.classify(names)
+                except TypeError:
+                    self.fail('an unhashable unit name must be a diagnostic, not a crash')
+                self.refused(result, 'NO_CHANGE_UNITS_NOT_IN_THE_CATALOG', c.OPERATIONAL_FAILURE)
+
+    def test_a_catalog_with_an_extra_foreign_unit_is_refused(self):
+        names = self.CATALOG + ['alpha']
+        counts = {'NO_CHANGE': len(names), 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}
+        self.refused(self.classify(names, counts=counts), 'NO_CHANGE_UNITS_NOT_IN_THE_CATALOG', c.OPERATIONAL_FAILURE)
+
+    def test_counts_that_are_absent_negative_not_whole_or_incomplete_are_refused(self):
+        size = len(self.CATALOG)
+        good = {'NO_CHANGE': size, 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}
+        cases = {'absent': None, 'list': [size], 'text': 'x', 'null': 'NULL',
+                 'negative': {**good, 'NO_CHANGE': size + 1, 'HOLD': -1},
+                 'float': {**good, 'NO_CHANGE': float(size)}, 'text number': {**good, 'NO_CHANGE': str(size)},
+                 'bool zero': {**good, 'HOLD': False}, 'bool one': {**good, 'NO_CHANGE': size, 'ELIGIBLE': True},
+                 'missing key': {k: v for k, v in good.items() if k != 'HOLD'}, 'extra key': {**good, 'OTHER': 0},
+                 'too high': {**good, 'NO_CHANGE': size + 1}, 'too low': {**good, 'NO_CHANGE': size - 1},
+                 'moved to eligible': {**good, 'NO_CHANGE': size - 1, 'ELIGIBLE': 1},
+                 'one more hold': {**good, 'HOLD': 1}, 'one more eligible': {**good, 'ELIGIBLE': 1},
+                 'one more deferred': {**good, 'DEFERRED': 1}}
+        for label, counts in cases.items():
+            with self.subTest(label):
+                document = decision()
+                if label == 'absent':
+                    del document['verdict']['counts']
+                elif label == 'null':
+                    document['verdict']['counts'] = None
+                else:
+                    document['verdict']['counts'] = counts
+                self.refused(c.classify(document), 'NO_CHANGE_COUNTS_DISAGREE_WITH_ROWS', c.OPERATIONAL_FAILURE)
+
+    def test_work_outside_the_evaluation_is_never_nothing_to_do(self):
+        for label, value in (('one entry', [{'unit': 'java21', 'code': 'NO_BASELINE'}]), ('text', 'x'), ('null', None),
+                             ('object', {}), ('absent', 'ABSENT')):
+            with self.subTest(label):
+                document = decision()
+                if value == 'ABSENT':
+                    del document['verdict']['structural_not_evaluated']
+                else:
+                    document['verdict']['structural_not_evaluated'] = value
+                self.refused(c.classify(document), 'NO_CHANGE_WITH_UNITS_NOT_EVALUATED', c.INCONCLUSIVE)
+
+    def test_no_change_with_a_hold_in_the_verdict_or_in_a_row_is_still_refused(self):
+        document = decision()
+        document['verdict']['indeterminate'] = [{'unit': 'java21', 'code': 'X'}]
+        self.assertNotEqual(c.classify(document)['class'], c.NOTHING_TO_DO)
+        rows = self.rows(self.CATALOG[:-1]) + self.rows(self.CATALOG[-1:], 'HOLD')
+        self.assertEqual(c.classify(decision('NO_CHANGE', rows))['class'], c.OPERATIONAL_FAILURE)
+
+    def test_the_lists_that_were_refused_before_are_still_refused_on_the_whole_catalog(self):
+        for key in ('deferred', 'eligible_not_actionable', 'holds', 'pin_updates', 'pin_updates_not_actionable'):
+            with self.subTest(key):
+                self.assertEqual(self.classify(**{key: [{'unit': 'java21', 'code': 'X'}]})['class'],
+                                 c.OPERATIONAL_FAILURE)
+
+    def test_the_real_producer_verdict_on_the_whole_catalog_is_nothing_to_do_and_on_a_subset_is_not(self):
+        from pipeline.scripts import cycle_schedule as producer
+        verdict_of = producer.Evaluation._verdict
+
+        def produce(names):
+            units = [{'unit': n, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}} for n in names]
+            document = decision(units=units)
+            document['verdict'] = verdict_of(units, [], table={(self.CATALOG[-1], 'NO_BASELINE')})
+            return document
+
+        whole = produce(self.CATALOG)
+        self.assertEqual(whole['verdict']['decision'], 'NO_CHANGE')
+        self.assertEqual(whole['verdict']['structural_not_evaluated'], [])
+        self.assertEqual(c.classify(whole)['class'], c.NOTHING_TO_DO)
+        part = produce(self.CATALOG[:-1])
+        self.assertEqual(part['verdict']['decision'], 'NO_CHANGE')
+        self.assertEqual(part['verdict']['structural_not_evaluated'], [{'unit': self.CATALOG[-1], 'code': 'NO_BASELINE'}])
+        self.assertEqual(c.classify(part)['class'], c.INCONCLUSIVE)
 
 
 class Chain(unittest.TestCase):

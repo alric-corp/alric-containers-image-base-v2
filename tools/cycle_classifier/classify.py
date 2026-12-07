@@ -288,9 +288,26 @@ def _decision(doc):
             return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_WITHOUT_PROVEN_GATES'), **notes)
         every = bool(units) and all(_obj(u).get('decision') == 'NO_CHANGE' for u in units) \
             and not verdict.get('eligible') and not verdict.get('structural')
-        if every:
-            return _verdict(NOTHING_TO_DO, 'NO_CHANGE', **notes)
-        return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_OTHER_UNIT_DECISIONS'), **notes)
+        if not every:
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_OTHER_UNIT_DECISIONS'), **notes)
+        # NO_CHANGE is a conclusion about the whole catalog: the verdict must agree with its own rows and name every unit once
+        counts = verdict.get('counts')
+        expected = {name: 0 for name in ('NO_CHANGE', 'ELIGIBLE', 'DEFERRED', 'HOLD')} | {'NO_CHANGE': len(units)}
+        if not (isinstance(counts, dict) and set(counts) == set(expected)
+                and all(type(counts[name]) is int and counts[name] == expected[name] for name in expected)):
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_COUNTS_DISAGREE_WITH_ROWS'), **notes)
+        names = [_obj(u).get('unit') for u in units]
+        if not all(isinstance(n, str) and n in CATALOG_RUNTIMES for n in names) or len(set(names)) != len(names):
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_UNITS_NOT_IN_THE_CATALOG'), **notes)
+        if verdict.get('structural_not_evaluated') != []:
+            # a known block of a unit the evaluation did not reach is work outside it (the producer always writes the list,
+            # so a missing or malformed one proves nothing): the report cannot call the cycle idle
+            return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_WITH_UNITS_NOT_EVALUATED'), **notes)
+        if set(names) != CATALOG_RUNTIMES:
+            # a subset keeps its local NO_CHANGE, but it proves nothing about the units left out
+            return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG'),
+                            missing=sorted(CATALOG_RUNTIMES - set(names)), **notes)
+        return _verdict(NOTHING_TO_DO, 'NO_CHANGE', **notes)
     return _verdict(INCONCLUSIVE, (None, f'EVALUATION_{decision}_IS_NOT_A_FINISHED_CYCLE'), **notes)
 
 
