@@ -351,3 +351,56 @@ Pins SHA-256 dos insumos preservados no pacote de evidências:
 - `PROPOSTA_INTEGRACAO.md`: `ddf25994b2776e1ce3731456dfd6cfcba4d45551fdc906b350802f24ff196993`.
 
 Os 29 testes relatados pelo spike são históricos, não resultados deste incremento. `test_collect_upstream.py` verifica os corpos pinados, produtos independentes e Java, origem oficial/secundária com os dois brutos, precisão e transição, falhas HTTP/sem resposta/conteúdo, validade/tempo, canais preservados e CLI positiva/negativa com o validador real. Variações de resposta e extrações oficiais são sintéticas e identificadas como tal. A lista exata de módulos de `test_rede` inclui o coletor; todas as proibições de rede, processo, relógio e dependências continuam iguais.
+
+## 12. Fatia 2: a política real das unidades
+
+Origem: [#31](https://github.com/alric-corp/alric-containers-image-base-v2/issues/31), OWNER_DECISION 02 e a admissão de 2026-12-07. O esquema (`schema.py`), o validador e o coletor `upstream_support` ficam como estão: nenhum contrato muda.
+
+### 12.1 O arquivo
+
+`tools/catalog_support/politica-unidades.json` é um documento v1 com as 12 unidades do catálogo (`src/distroless_factory/catalog/units.py`), na ordem canônica. `test_politica_real` confere que os nomes são exatamente os do catálogo, lidos pela árvore sintática.
+
+```text
+python -m tools.catalog_support validar tools/catalog_support/politica-unidades.json --data-referencia 2026-12-07
+```
+
+A política distingue, por unidade e por leitura datada, quatro coisas que não se confundem: o suporte oficial do upstream (`upstream_support`), a manutenção da linha no canal público do Wolfi (`wolfi_public_channel`), a correção anunciada (`fix_available`) e a correção instalável por arquitetura (`fix_installable`). Cada estado conclusivo cita a leitura que o sustenta, com URL, instante UTC do fim da leitura, status HTTP e SHA-256 dos bytes lidos. Todas as leituras são de 2026-12-07. O único repositório autorizado é o canal público do Wolfi, então a guarda da fatia 1b (§5.2) não se aplica.
+
+### 12.2 O que o arquivo diz
+
+| Unidade | Suporte upstream | Canal público do Wolfi |
+| --- | --- | --- |
+| `dotnet10` | `MANTIDA_PELO_UPSTREAM` | `SEM_EVIDENCIA` (rota A, sem linha no canal) |
+| `go1-25` | `ENCERRADA_PELO_UPSTREAM` | `RETIRADA_DO_CANAL` |
+| `go1-26`, `go1-27` | `MANTIDA_PELO_UPSTREAM` | `MANTIDA_NO_CANAL` |
+| `java21`, `java25` | `SEM_EVIDENCIA` | `MANTIDA_NO_CANAL` |
+| `nodejs22` | `MANTIDA_PELO_UPSTREAM` | `RETIRADA_DO_CANAL` |
+| `nodejs24` | `MANTIDA_PELO_UPSTREAM` | `RETIRADA_DO_CANAL` |
+| `nodejs26` | `MANTIDA_PELO_UPSTREAM` | `MANTIDA_NO_CANAL` |
+| `python3-13`, `python3-14`, `python3-15` | `MANTIDA_PELO_UPSTREAM` | `MANTIDA_NO_CANAL` |
+
+Todas as 12 unidades têm `fix_available` e `fix_installable` em `SEM_EVIDENCIA`, nas duas arquiteturas. A correção é por evento (uma CVE, uma versão-alvo): sem versão-alvo nada conta em `fix_installable` (§5.2), e a política não inventa um anúncio nem uma instalação. Quem produzir a leitura de um evento acrescenta a evidência e muda o estado, e o validador confere.
+
+Fontes lidas: a página oficial de lançamentos do Go, a agenda oficial do Node.js (`nodejs/Release`), o guia de versões do Python, a política de suporte do .NET e a presença do arquivo de receita `<origem>.yaml` na árvore principal de `wolfi-dev/os`.
+
+### 12.3 Limites declarados (lição 4)
+
+- **`declared_end` é sempre `null`.** As páginas dão datas de fim com precisão de mês ou sem a semântica de "último dia inclusivo". Sem semântica comprovada, o arquivo não declara um fim.
+- **Receita ausente é só o canal público do Wolfi.** `nodejs22` usa o pacote próprio `image-base-nodejs-22` (rota A), e `RETIRADA_DO_CANAL` descreve a linha `nodejs-22` do Wolfi, não esse pacote. O mesmo vale para `nodejs24`, cuja receita saiu do `os` para o canal enterprise em 2026-11-24, e para `go1-25`. O esquema não tem um canal para o repositório da rota A (§7, pressuposto da DEC-22). `dotnet10` não tem linha no canal, e o arquivo não a chama de retirada.
+- **`packages` só traz a origem de uma versão (§8).** `dotnet10` lista `factory-aspnet-10`, sem o pacote do SDK, que tem outra versão. As unidades Go, Node e Python listam a origem da linha, sem `npm` nem `pip`, que são outras origens.
+- **Java sem fonte de suporte.** Nenhum fornecedor foi comprovado como autoridade de suporte (§11.3), então o suporte upstream de `java21` e `java25` fica em `SEM_EVIDENCIA`.
+- **O SHA-256 identifica o que foi lido, mas os bytes não estão aqui (§8).** O pacote de evidências da coleta os guarda à parte. Nenhum teste refaz a leitura.
+- **`review_by`.** Dono `Owner` e prazo 2027-01-06 (30 dias após a leitura) são o valor inicial desta fatia, não uma decisão de cadência. O prazo de uma exceção de CVE não é este prazo (§7).
+- **Sem idade máxima de evidência (§8).** A atualização é governada pelo `review_by`.
+- **O arquivo não carrega exceção, VEX nem escolha de rota.** A DEC-23 vive em `policies/scan-exceptions/` (D23) e a saída de `go1-25` e `nodejs22` é da D32. Nada aqui retira runtime nem muda a política de vulnerabilidades.
+
+### 12.4 Testes da fatia 2
+
+`tests/test_politica_real.py`. Toda data de referência é passada explicitamente; o teste do arquivo real não lê o relógio (a lição da CL-08). A data efetiva é 2026-12-07, o prazo vence depois de 2027-01-06, e a contraprova roda em 2027-01-07.
+
+- `review_by` vencido: recusado em 2027-01-07 nas 12 unidades, aceito no próprio dia do prazo, coberto por decisão registrada no prazo ou depois, não coberto por decisão anterior, e descoberto de novo quando o prazo é renovado.
+- Estado sem evidência: esvaziar a evidência de cada canal com leitura é recusado nas 21 leituras do arquivo; declarar estado sem leitura em Java e em `dotnet10` é recusado; correção anunciada ou instalável sem leitura é recusada.
+- Evidência ausente ou vencida: leitura depois do dia de referência é recusada (referência 2026-12-06), leitura no próprio dia é aceita, leitura com falha não sustenta estado conclusivo, e um 503 registrado como ausência é recusado.
+- Contraprovas: inverter o estado de `go1-25`, `go1-26`, `nodejs22`, `nodejs24` e `nodejs26` é recusado.
+
+Mutantes do arquivo (um por vez, nas duas versões do Python): 16 de 17 mortos. Sobrevive a troca do último dígito hexadecimal de um SHA-256, porque os bytes lidos não estão no repositório.
