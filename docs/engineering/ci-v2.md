@@ -134,3 +134,14 @@ cd <diretório fora da raiz>
 
   Os workflows operacionais ficam com a M4-01.
 - Até o primeiro run no remoto, nada está provado sobre o comportamento hospedado: a resolução das actions, a imagem do runner e as permissões efetivas.
+
+## 6. Jobs das rotas alternativas (D36, #217)
+
+Depois do agregador, o `ci.yml` tem três jobs que constroem e verificam as rotas alternativas:
+- `route-plan`;
+- `route-build`, um par de unidade e arquitetura por runner nativo;
+- `route-summary`.
+
+Eles não entram na verificação exigida e não mudam nada do que as seções acima descrevem para os jobs de teste. O
+desenho, as classes de falha (INFRA, RECIPE, CONTRACT) e os contratos estão em
+[`docs/technical/09-testes-e-ci.md`](../technical/09-testes-e-ci.md), seção 9.9.

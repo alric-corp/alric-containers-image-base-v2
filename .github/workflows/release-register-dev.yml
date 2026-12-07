@@ -364,24 +364,25 @@ jobs:
       - name: Prepare the configuration and the identity profile
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           account="$FACTORY_V2_DEV_ACCOUNT"
           role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
           bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"
-          [ -n "$account" ] && [ -n "$role_arn" ] && [ -n "$bucket" ] \
-            || fail "the repository variables FACTORY_V2_DEV_ACCOUNT, FACTORY_V2_DEV_OPERATOR_ROLE_ARN and FACTORY_V2_DEV_RECORDS_BUCKET must be set"
+          [ "$DEV_CONFIG_MATCHES" = true ] || fail "the masked DEV config must match the admitted configuration"
           [[ "$account" =~ ^[0-9]{12}$ ]] || fail "FACTORY_V2_DEV_ACCOUNT is not 12 digits"
           [[ "$role_arn" =~ ^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]{1,64})$ ]] \
             || fail "FACTORY_V2_DEV_OPERATOR_ROLE_ARN is not an IAM role ARN without a path"
           [ "${BASH_REMATCH[1]}" = "$account" ] || fail "the role ARN is not in FACTORY_V2_DEV_ACCOUNT"
+          role_name="${BASH_REMATCH[2]}"
           [[ "$bucket" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ && "$bucket" != *--* ]] \
             || fail "FACTORY_V2_DEV_RECORDS_BUCKET is not a bucket name of CL-09 §3.2"
-          for value in "$account" "$role_arn" "$bucket"; do echo "::add-mask::${value}"; done
+          for value in "$account" "$role_arn" "$role_name" "$bucket"; do echo "::add-mask::${value}"; done
           umask 077
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/config" "$base/run" "$base/identity/register"
@@ -586,7 +587,7 @@ jobs:
       - name: Confirm the member digests against the evidence and the DEV ECR
         timeout-minutes: 15
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"
@@ -677,17 +678,28 @@ jobs:
             --record "$base/run/record.json" > "$base/run/register.json" 2> "$base/run/register.stderr.txt" || rc=$?
           rm -f -- "$base/identity/register/oidc-token"
           echo "$rc" > "$base/run/register.exit"
-          cat "$base/run/register.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "register-release: exit status ${rc}" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$rc" = 0 ] || { echo "::error::register-release ended with exit ${rc}"; exit "$rc"; }
           echo "Release registered and read back"
 
-      - name: Upload the reports
+      - name: Prepare the public reports
+        id: public_reports
         if: always()
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/factory-v2"
+          [ -e "$base/run" ] || exit 0
+          python3 -I -B "$GITHUB_WORKSPACE/pipeline/scripts/dev_public_evidence.py" publish register \
+            "$base/run" "$base/public" "$base/config/dev.toml"
+
+      - name: Upload the reports
+        if: ${{ always() && steps.public_reports.outcome == 'success' }}
         timeout-minutes: 10
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: factory-v2-dev-register-reports-r${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/factory-v2/run/
+          path: ${{ runner.temp }}/factory-v2/public/
           if-no-files-found: warn
           include-hidden-files: false
           retention-days: 90
