@@ -6,6 +6,8 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
   V-1  the role grants no wildcard action, no forbidden service or action, and a destructive action
        (``forbidden_in_production``) appears only in a class that ``rules.destructive_exempt_actions`` names, and
        only for the actions it names (the conformance test classes of CL-10 4.8); no name pattern exempts a class;
+       the one exception is the read of the merge credential secret (A3): ``rules.secret_read_exempt_actions`` names
+       the class and the exact action, from the base only, and only ``auto_merge`` may use the class (V-4);
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
@@ -107,6 +109,10 @@ RECOVERY_WRITES = {
 # pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
 TEST_CLASS = re.compile(r'^T[SE]-')
 EXEMPT_USER = 'conformance_tests'
+# The only forbidden-service action the role may carry is the read of the one secret the merge credential lives in
+# (A3): ``rules.secret_read_exempt_actions`` maps the class to the exact actions, from the base only, and only
+# ``auto_merge`` may use the class.
+SECRET_USER = 'auto_merge'
 # Context a pull_request_target file may not touch: the head of the PR is data, never a ref to check out or a value to run.
 GATE_FORBIDDEN = (('secrets.', 'a secret'), ('actions/cache', 'a cache'), ('github.head_ref', 'the head ref of the PR'),
                   ('pull_request.head', 'the head of the PR'), ('refs/pull/', 'a pull request ref'))
@@ -118,6 +124,14 @@ def exempt_map(rules):
     if isinstance(rules.get('destructive_exempt_actions'), dict):
         return {key: frozenset(value) for key, value in rules['destructive_exempt_actions'].items()}
     return {key: None for key in rules.get('destructive_exempt_classes') or []}
+
+
+def secret_map(rules):
+    """Class id -> the forbidden-service actions allowed in it (a frozenset), from ``secret_read_exempt_actions``."""
+    value = rules.get('secret_read_exempt_actions')
+    if not isinstance(value, dict):
+        return {}
+    return {key: frozenset(actions) for key, actions in value.items()}
 
 
 def allowed_gate_map(rules):
@@ -189,7 +203,8 @@ def check_role(matrix, rules):
             for action in item['actions']:
                 if '*' in action or ':' not in action:
                     findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
-                elif action.split(':', 1)[0] in rules['forbidden_services']:
+                elif action.split(':', 1)[0] in rules['forbidden_services'] and action not in secret_map(rules).get(
+                        item['id'], frozenset()):
                     findings.append(f"V-1 {item['id']}: forbidden service in {action}")
                 if action in rules['forbidden_actions']:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
@@ -239,6 +254,9 @@ def check_functions(matrix, rules):
                         findings.append(f"V-12 {function['id']}: DEV function needs the HOM class {class_id}")
                     if function['env'] == HOM and class_env[class_id] != HOM and is_write(action, prefixes):
                         findings.append(f"V-12 {function['id']}: HOM function writes {action}@{class_id} in another environment")
+                    if class_id in secret_map(rules) and function['id'] != SECRET_USER:
+                        findings.append(f"V-4 {function['id']}: uses the secret read class {class_id}, "
+                                        f"which only {SECRET_USER} may use")
                     if class_id in exempt_map(rules) and function['id'] != EXEMPT_USER:
                         findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
                                         f"which only {EXEMPT_USER} may use")
@@ -925,6 +943,7 @@ def effective_rules(candidate, base, base_matrix=None):
     rules['destructive_exempt_actions'] = exempt
     rules['destructive_exempt_classes'] = sorted(exempt)
     rules['pull_request_target_allowed'] = {name: sorted(digests) for name, digests in allowed_gate_map(base).items()}
+    rules['secret_read_exempt_actions'] = {key: sorted(value) for key, value in secret_map(base).items()}
     return rules
 
 
@@ -938,6 +957,13 @@ def exemption_widening(candidate_rules, effective):
         elif base_map[class_id] is not None and (actions is None or not actions <= base_map[class_id]):
             extra = sorted(actions - base_map[class_id]) if actions is not None else ['the whole class']
             findings.append(f'V-10 rules.destructive_exempt_actions {class_id}: candidate adds {extra}')
+    base_secret = secret_map(effective)
+    for class_id, actions in sorted(secret_map(candidate_rules).items()):
+        if class_id not in base_secret:
+            findings.append(f'V-10 rules.secret_read_exempt_actions: candidate adds the class {class_id}')
+        elif not actions <= base_secret[class_id]:
+            findings.append(f'V-10 rules.secret_read_exempt_actions {class_id}: candidate adds '
+                            f'{sorted(actions - base_secret[class_id])}')
     return findings
 
 
