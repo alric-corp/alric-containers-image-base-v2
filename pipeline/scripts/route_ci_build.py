@@ -1331,7 +1331,7 @@ def stages_of(data):
         isinstance(stage, dict) for stage in stages) else []
 
 
-def collect_reports(reports, env, problems):
+def collect_reports(reports, env, problems, *, snapshot=None):
     """The leg reports and readiness files under ``reports``, each bound to the artifact of its own leg of this
     run and attempt: ``(found, ready_files, unreadable)`` by ``(unit, arch)``; what cannot be admitted goes to
     ``problems``. Shared by the summary and by ``route_readiness``."""
@@ -1339,7 +1339,12 @@ def collect_reports(reports, env, problems):
 
     def artifact_of(key):
         return f'{LEG_ARTIFACT}{key[0]}-{key[1]}-r{env.get("GITHUB_RUN_ID")}-a{env.get("GITHUB_RUN_ATTEMPT")}'
-    for path in sorted(reports.rglob('route-ci-*.json')) if reports.is_dir() else []:
+    if snapshot is None:
+        entries = ((path.relative_to(reports), path)
+                   for path in sorted(reports.rglob('route-ci-*.json'))) if reports.is_dir() else ()
+    else:
+        entries = ((Path(name), raw) for name, raw in sorted(snapshot.items()) if Path(name).match('route-ci-*.json'))
+    for path, content in entries:
         named = READINESS_FILE.fullmatch(path.name) or LEG_REPORT.fullmatch(path.name)
         if not named:
             problems.append(f'{path.name} is not the report of a leg')
@@ -1347,16 +1352,17 @@ def collect_reports(reports, env, problems):
         key = named.groups()
         # Each file is bound to the artifact of its own leg (Codex B, #217/7452528021): the folder that download-artifact
         # makes for it is named after the unit, the architecture, the run and the attempt.
-        if path.parent.name != artifact_of(key) or path.parent.parent != reports:
+        if path.parent != Path(artifact_of(key)):
             problems.append(f'{path.name} is not in the artifact of its leg ({artifact_of(key)})')
             continue
+        raw = content.read_bytes() if snapshot is None else content
         if READINESS_FILE.fullmatch(path.name):  # the readiness file of a leg, never a report (#406, run 47566177794)
             if key in ready_files:
                 problems.append(f'two readiness files for {key}')
-            ready_files[key] = path.read_bytes()
+            ready_files[key] = raw
             continue
         try:
-            data = strict_json(path.read_text(encoding='utf-8'), path.name)
+            data = strict_json(raw.decode('utf-8'), path.name)
         except (UnicodeDecodeError, ValueError):
             data = None
         if not isinstance(data, dict):  # [] or a string is JSON, not a report (Codex B, #217/7453073409)
@@ -1434,10 +1440,12 @@ SUMMARY_ARTIFACT = 'factory-v2-route-ci-summary-'
 NO_EVIDENCE = 'NO_EVIDENCE'
 
 
-def route_readiness(evidence, root, unit, run, *, max_age, now=None):
+def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=None):
     """Whether the D36 job proved ``unit`` ready for the tree at ``root``, read from the artifacts of one run of it
     (``evidence``: the folder where they were downloaded) and its ``run`` as the caller authenticated it from the API
     (``path``, ``event``, ``head_branch``, ``head_sha``, ``id``, ``attempt`` and ``completed_at``, an aware datetime).
+    Callers that authenticated the artifacts in memory pass ``snapshot``, a mapping of artifact-relative paths to bytes.
+    In that case the verifier reads all evidence from that mapping without opening the artifact directory.
 
     Returns ``{unit, verdict, validated, evidence, reasons}``. ``verdict`` is VALIDATED, DELIVERED_NOT_VALIDATED,
     FAILED or NO_EVIDENCE, and ``validated`` is True only for VALIDATED: both architectures passed in a push run of
@@ -1472,7 +1480,15 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None):
     route = routes[unit]
     env = {'GITHUB_SHA': run['head_sha'], 'GITHUB_RUN_ID': str(run['id']), 'GITHUB_RUN_ATTEMPT': str(run['attempt'])}
     problems = []
-    found, ready_files, unreadable = collect_reports(Path(evidence), env, problems)
+    reports = Path(evidence) if snapshot is None else None
+    if snapshot is not None:
+        try:
+            snapshot = dict(snapshot)
+        except (TypeError, ValueError):
+            return without('the snapshot must contain paths and immutable bytes')
+        if not all(isinstance(name, str) and isinstance(raw, bytes) for name, raw in snapshot.items()):
+            return without('the snapshot must contain paths and immutable bytes')
+    found, ready_files, unreadable = collect_reports(reports, env, problems, snapshot=snapshot)
     own = [name for arch in ARCHES for name in (f'route-ci-{unit}-{arch}.json', f'route-ci-readiness-{unit}-{arch}.json')]
     mine = [problem for problem in problems if any(name in problem for name in own)
             or any(repr((unit, arch)) in problem for arch in ARCHES)]
@@ -1482,9 +1498,10 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None):
     rows = {arch: judge_leg({'unit': unit, 'family': route['family'], 'arch': arch}, found, ready_files, unreadable, env)
             for arch in ARCHES}
     try:
-        summary = strict_json((Path(evidence) / f'{SUMMARY_ARTIFACT}r{run["id"]}-a{run["attempt"]}' / 'summary.json')
-                              .read_text(encoding='utf-8'), 'summary')
-    except (OSError, UnicodeDecodeError, ValueError):
+        name = f'{SUMMARY_ARTIFACT}r{run["id"]}-a{run["attempt"]}/summary.json'
+        raw = (reports / name).read_bytes() if snapshot is None else snapshot[name]
+        summary = strict_json(raw.decode('utf-8'), 'summary')
+    except (KeyError, OSError, UnicodeDecodeError, ValueError):
         return without('the summary of the run is not there or not readable')
     listed = {row.get('arch'): row for row in summary.get('legs', []) if isinstance(row, dict) and row.get('unit') == unit} \
         if isinstance(summary, dict) and isinstance(summary.get('legs'), list) else {}
@@ -1512,6 +1529,7 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None):
             return without(f'{arch}: {row["detail"]}')
     result['evidence']['legs'] = {arch: {'readiness_sha256': row['readiness_sha256'], 'result': row['result'],
                                          'class': row['class'], 'stage': row['stage']} for arch, row in rows.items()}
+    result['evidence']['inputs_sha256'] = digest
     result['evidence']['wolfi'] = {arch: wolfi_compared(reports_of[arch]) for arch in ARCHES}
     if failed:
         result['verdict'] = FAILED
