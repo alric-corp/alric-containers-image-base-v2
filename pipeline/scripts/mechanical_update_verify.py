@@ -429,7 +429,8 @@ def verify_origin_transition(api, number, policy_raw, trusted_dir, expected_head
 
         reproduced = build_origin_transition_package(trusted_dir, policy_raw, base, package['unit'], package['detector'],
                                                      github, now)
-        if package != reproduced:
+        # O digest da representação canônica distingue inteiros, booleanos e valores de ponto flutuante.
+        if package_sha256(reproduced) != digest:
             raise Hold('ORIGIN_PACKAGE_NOT_REPRODUCED', 'o pacote diverge da releitura do plano e da D36')
         changed = set(reproduced['changed'])
         listing = api.pr_files(number)

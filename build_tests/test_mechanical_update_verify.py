@@ -770,6 +770,15 @@ class OriginVerifyTests(unittest.TestCase):
         tampered['d36']['artifacts'][1]['digest'] = 'sha256:' + '0' * 64
         self.assertHeld(self.check(tampered), 'ORIGIN_PACKAGE_NOT_REPRODUCED')
 
+    def test_rehashed_d36_attempt_with_a_different_json_type_is_held(self):
+        for attempt in (True, 1.0):
+            with self.subTest(attempt=attempt):
+                tampered = copy.deepcopy(self.package)
+                tampered['d36']['attempt'] = attempt
+                result = self.check(tampered)
+                self.assertHeld(result, 'ORIGIN_PACKAGE_NOT_REPRODUCED')
+                self.assertNotIn('package_sha256', result)
+
     def test_a_package_hash_that_disagrees_with_the_consumer_pin_is_held_before_replay(self):
         self.assertHeld(self.check(digest='d' * 64), 'PACKAGE_TAMPERED')
         self.replay.assert_not_called()
