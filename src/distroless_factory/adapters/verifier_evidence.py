@@ -14,6 +14,8 @@ of CL-14 §4.3 to §4.5 (text of the session D, ``4c56bc2``):
 - ``vulnerability_db``: ``source`` follows the version (``VulnerabilityDB.Version`` as text);
   ``updated_at`` and ``downloaded_at`` as below, or null when not read; ``digest`` always null,
   since Trivy prints none and the workflow's own download record is not a read of the verifier;
+- ``scan``: the counts by severity and by class the scan policy gave (X-16, CL-14 §9.5), or null
+  when it gave none; counts only, no finding and no text;
 - ``cause``: the record's, decided where the verifier raised (CL-14 §4.4); the ``result`` is
   not projected, the decorator derives it from the call.
 
@@ -50,7 +52,7 @@ def evidence(record: VerifierRecord) -> VerificationEvidence:
     """The evidence of one call (CL-14 §4.3)."""
     return VerificationEvidence(record.environment, ImageCandidate(record.artifact, record.digest, record.build_tag),
                                 record.cause, _tool(record.cosign), _tool(record.trivy),
-                                _database(record.vulnerability_db))
+                                _database(record.vulnerability_db), record.scan)
 
 
 def _tool(version: ToolVersion) -> ToolEvidence:
