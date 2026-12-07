@@ -200,6 +200,30 @@ class HostedChainTests(fixtures.Link):
         refused = json.loads((out / 'held' / 'record.json').read_bytes())['plano_rota']['planos'][0]
         self.assertEqual((refused['estado'], refused['decisao'], refused['proposta']), (link.HOLD, None, None))
 
+    def test_unexpected_planner_exception_preserves_daily_summary(self):
+        self.pin_detection(self.document(fixtures.detect('HIGH')))
+        out = Path(self._dir.name)
+        args = dict(first_run=True, detection_run=DETECTION_RUN, detection_attempt=DETECTION_ATTEMPT,
+                    detection_digest=self.pin, repo_root=self.root)
+        cadence = {'estado': 'INDISPONIVEL', 'slot_devido': publication.latest_slot(NOW)}
+        with mock.patch.object(publication, 'read_chain_runs', return_value=[]), \
+                mock.patch.object(publication, 'read_schedule', return_value=(cadence, [], [])):
+            baseline = publication.build(self.github, NOW, out_dir=out / 'baseline', **args)
+            planner = mock.Mock()
+            planner.plan_daily.side_effect = RuntimeError('private planner details')
+            with mock.patch.object(publication, '_sibling', return_value=planner):
+                result = publication.build(self.github, NOW, out_dir=out / 'planner-error', plan_routes=True, **args)
+
+        planner.plan_daily.assert_called_once()
+        self.assertTrue(result['publicar'])
+        self.assertEqual(result, baseline)
+        for name in ('body.md', 'plan.json'):
+            self.assertEqual((out / 'planner-error' / name).read_bytes(), (out / 'baseline' / name).read_bytes())
+        record = json.loads((out / 'planner-error' / 'record.json').read_bytes())
+        self.assertEqual(record.pop('plano_rota'), {'estado': 'HOLD', 'codigo': 'PLANEJADOR_FALHOU',
+                                                   'planos': [], 'razoes': ['RuntimeError']})
+        self.assertEqual(record, json.loads((out / 'baseline' / 'record.json').read_bytes()))
+
     def test_medium_without_a_proven_start_only_warns(self):
         unit = fixtures.detect('MEDIUM', released=None)
         trigger = unit['gatilhos_seletor'][0]

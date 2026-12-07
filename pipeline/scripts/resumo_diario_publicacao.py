@@ -809,10 +809,14 @@ def build(github, now, *, first_run=False, detection_run=None, detection_attempt
         elif detection_digest is None:
             record['plano_rota'] = {'estado': 'HOLD', 'codigo': 'PIN_DETECCAO_AUSENTE', 'planos': []}
         else:
-            planner = _sibling('self_healing_route_inputs')
-            record['plano_rota'] = planner.plan_daily(github, capture, root=repo_root or HERE.parents[1],
-                                                    revisao=capture.get('source_sha'),
-                                                    now=now, history=(previous, newest, invalid))
+            try:
+                planner = _sibling('self_healing_route_inputs')
+                record['plano_rota'] = planner.plan_daily(github, capture, root=repo_root or HERE.parents[1],
+                                                        revisao=capture.get('source_sha'),
+                                                        now=now, history=(previous, newest, invalid))
+            except Exception as error:
+                record['plano_rota'] = {'estado': 'HOLD', 'codigo': 'PLANEJADOR_FALHOU', 'planos': [],
+                                       'razoes': [type(error).__name__]}
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     if plan['publicar']:
