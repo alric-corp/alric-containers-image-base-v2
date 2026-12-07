@@ -28,7 +28,7 @@ class World:
         self.dest = ld.CasFencedDestination(self.objects, 'fence')
 
     def accepted_puts(self):
-        return [key for key, accepted in self.objects.puts if accepted]
+        return [key for key, accepted in self.objects.puts if accepted and not key.endswith('/#fence')]
 
     def observe(self, destination):
         envelope = self.dest.read(destination, KEY)

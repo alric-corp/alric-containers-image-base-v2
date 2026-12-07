@@ -15,6 +15,12 @@ import cycle_retry_policy as policy  # noqa: E402
 
 DEST, KEY, PREFIX = 'destination-dev', 'record', 'fence/area'
 OBJECT_KEY = f'{PREFIX}/{DEST}/{KEY}'
+FENCE_KEY = f'{PREFIX}/{DEST}/#fence'
+
+
+def data_puts(port):
+    """Put attempts on record keys only; the destination fence object has its own."""
+    return [(key, accepted) for key, accepted in port.puts if not key.endswith('/#fence')]
 
 
 def setup():
@@ -32,7 +38,8 @@ class FenceTest(unittest.TestCase):
         port, dest = setup()
         dest.write(DEST, KEY, 'one', 3)
         self.assertEqual(stored(dest), ('one', 3))
-        self.assertEqual(port.puts, [(OBJECT_KEY, True)])
+        self.assertEqual(data_puts(port), [(OBJECT_KEY, True)])
+        self.assertEqual(port.puts, [(FENCE_KEY, True), (OBJECT_KEY, True)])
 
     def test_higher_and_equal_tokens_overwrite(self):
         _, dest = setup()
@@ -68,16 +75,82 @@ class FenceTest(unittest.TestCase):
         self.assertEqual(port.puts, [])
 
 
+class DestinationFenceTest(unittest.TestCase):
+    """P2-1: the fence is per destination, not per key."""
+
+    def test_expired_holder_is_refused_on_the_written_key_and_on_a_sibling_key(self):
+        port, dest = setup()
+        dest.write(DEST, 'key-1', 'a1', 1)           # A holds token 1, then expires
+        dest.write(DEST, 'key-1', 'b1', 2)           # B, token 2, writes key 1
+        before = list(port.puts)
+        for key in ('key-1', 'key-2'):
+            with self.assertRaises(ls.StaleToken):
+                dest.write(DEST, key, 'a-late', 1)
+        self.assertEqual(port.puts, before)
+        self.assertIsNone(dest.read(DEST, 'key-2'))
+
+    def test_distinct_destinations_stay_independent(self):
+        _, dest = setup()
+        dest.write(DEST, KEY, 'x', 5)
+        dest.write('destination-hom', KEY, 'y', 1)
+        self.assertEqual(dest.read('destination-hom', KEY).token, 1)
+
+    def test_a_key_cannot_name_the_fence_object(self):
+        _, dest = setup()
+        with self.assertRaises(ValueError):
+            dest.write(DEST, '#fence', 'x', 1)
+
+    def test_fence_raised_during_the_write_is_detected(self):
+        port, dest = setup()
+        other = ld.CasFencedDestination(port, PREFIX)
+        port.before_put = lambda: other.write(DEST, 'key-1', 'newer', 3)
+        with self.assertRaises(ls.StaleToken):
+            dest.write(DEST, 'key-2', 'late', 2)     # detected after the fact, the write had landed
+
+    def test_unreadable_fence_is_never_overwritten(self):
+        port, dest = setup()
+        port.objects[FENCE_KEY] = (b'garbage', 'planted')
+        with self.assertRaises(ls.LeaseRecordInvalid):
+            dest.write(DEST, KEY, 'x', 9)
+        self.assertEqual(port.puts, [])
+
+    def test_fence_race_loses_by_the_condition_and_is_decided_again(self):
+        port, dest = setup()
+        other = ld.CasFencedDestination(port, PREFIX)
+        port.before_fence_put = lambda: other.write(DEST, 'key-9', 'rival', 4)
+        with self.assertRaises(ls.StaleToken):
+            dest.write(DEST, KEY, 'mine', 2)
+        self.assertIsNone(dest.read(DEST, KEY))
+
+
+class DuplicateFieldTest(unittest.TestCase):
+    """P2-2: a repeated field is an invalid record, preserved, with zero puts."""
+
+    def test_duplicate_token_is_invalid_and_preserved(self):
+        port, dest = setup()
+        good = ld.encode_envelope(ld.Envelope(DEST, KEY, 5, 'x'))
+        for data in (good.replace(b'"token":5', b'"token":9,"token":5'),
+                     good.replace(b'"token":5', b'"token":5,"token":9'),
+                     good[:-1] + b',"payload":"x"}',
+                     good.replace(b'"key":"record"', b'"key":"record","key":"record"')):
+            port.objects[OBJECT_KEY] = (data, 'planted')
+            port.puts.clear()
+            with self.assertRaises(ls.LeaseRecordInvalid):
+                dest.write(DEST, KEY, 'mine', 99)
+            self.assertEqual(port.objects[OBJECT_KEY], (data, 'planted'))
+            self.assertEqual(port.puts, [])
+
+
 class ConcurrentWriteTest(unittest.TestCase):
     def test_write_between_read_and_put_loses_by_etag_and_is_decided_again(self):
         port, dest = setup()
         dest.write(DEST, KEY, 'base', 1)
         other = ld.CasFencedDestination(port, PREFIX)
-        port.before_put = lambda: other.write(DEST, KEY, 'rival', 1)
+        port.before_put = lambda: other.write(DEST, KEY, 'rival', 2)
         dest.write(DEST, KEY, 'mine', 2)
         self.assertEqual(stored(dest), ('mine', 2))
         # the first conditional put failed on the changed ETag, the second one won
-        self.assertEqual([accepted for _, accepted in port.puts], [True, True, False, True])
+        self.assertEqual([accepted for _, accepted in data_puts(port)], [True, True, False, True])
 
     def test_higher_token_landing_between_read_and_put_stops_the_stale_writer(self):
         port, dest = setup()
@@ -104,13 +177,16 @@ class ConcurrentWriteTest(unittest.TestCase):
 
         def interleave():
             counter[0] += 1
-            other.write(DEST, KEY, f'rival-{counter[0]}', 1)
+            other.write(DEST, KEY, f'rival-{counter[0]}', 2)
             port.before_put = interleave
 
         port.before_put = interleave
         with self.assertRaises(ld.DestinationContended):
             dest.write(DEST, KEY, 'mine', 2)
         self.assertNotEqual(stored(dest)[0], 'mine')
+        # exactly MAX_ATTEMPTS refused data puts, none accepted for us
+        self.assertEqual(ld.MAX_ATTEMPTS, 3)
+        self.assertEqual([a for _, a in data_puts(port)].count(False), ld.MAX_ATTEMPTS)
 
 
 class FailClosedTest(unittest.TestCase):
@@ -158,7 +234,11 @@ class FailClosedTest(unittest.TestCase):
         port, dest = setup()
         rival = ld.encode_envelope(ld.Envelope(DEST, KEY, 9, 'rival'))
 
+        original = port.put_if_absent
+
         def rival_lands_and_response_is_lost(key, data):
+            if key.endswith('/#fence'):
+                return original(key, data)
             port.objects[key] = (rival, 'e-rival')
             raise ls.StoreIndeterminate('lost')
         port.put_if_absent = rival_lands_and_response_is_lost
@@ -166,15 +246,50 @@ class FailClosedTest(unittest.TestCase):
             dest.write(DEST, KEY, 'mine', 1)
         self.assertEqual(stored(dest), ('rival', 9))
 
+    def test_lost_response_with_a_same_size_rival_is_not_confirmed(self):
+        port, dest = setup()
+        mine = ld.encode_envelope(ld.Envelope(DEST, KEY, 1, 'mine'))
+        rival = mine.replace(b'mine', b'mind')
+        self.assertEqual((len(mine), mine == rival), (len(rival), False))
+        original = port.put_if_absent
+
+        def rival_lands(key, data):
+            if key.endswith('/#fence'):
+                return original(key, data)
+            port.objects[key] = (rival, 'e-rival')
+            raise ls.StoreIndeterminate('lost')
+        port.put_if_absent = rival_lands
+        with self.assertRaises(ls.StoreIndeterminate):
+            dest.write(DEST, KEY, 'mine', 1)
+
+    def test_connection_error_is_indeterminate_on_get_and_on_put(self):
+        for error in (ConnectionError('reset'), TimeoutError('slow')):
+            port, dest = setup()
+
+            def boom(*args, error=error):
+                raise error
+            port.get = boom
+            with self.assertRaises(ls.StoreIndeterminate):
+                dest.write(DEST, KEY, 'x', 1)
+            port, dest = setup()
+            port.put_if_absent = boom
+            with self.assertRaises(ls.StoreIndeterminate):
+                dest.write(DEST, KEY, 'x', 1)
+            self.assertNotIn(OBJECT_KEY, port.objects)
+
     def test_lost_response_where_the_write_did_not_take_effect_is_indeterminate(self):
         port, dest = setup()
 
+        original = port.put_if_absent
+
         def lose(key, data):
+            if key.endswith('/#fence'):
+                return original(key, data)
             raise ls.StoreIndeterminate('lost, nothing written')
         port.put_if_absent = lose
         with self.assertRaises(ls.StoreIndeterminate):
             dest.write(DEST, KEY, 'mine', 1)
-        self.assertEqual(port.objects, {})
+        self.assertNotIn(OBJECT_KEY, port.objects)
 
 
 class TagModelTest(unittest.TestCase):

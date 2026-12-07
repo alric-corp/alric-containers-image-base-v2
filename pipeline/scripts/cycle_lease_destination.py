@@ -11,13 +11,21 @@ that checks the token itself.
    reads again and decides again. So the token is validated AT the destination, atomically with the
    write, provided the real store makes the condition atomic (S3 ``If-None-Match`` and ``If-Match``).
    An equal token is accepted (the same holder rewriting); a lower one never is.
+   The fence is per DESTINATION: one extra object (``prefix/destination/#fence``) holds the highest token
+   accepted for any key of the destination, moved by the same ETag conditions, and it is raised BEFORE the
+   key is written. A lower token is refused on every sibling key; distinct destinations stay independent.
    Guarantees and mechanism:
-     * lower token refused: the stored envelope is compared before every write, and the write is
-       conditional on the version that was compared;
+     * lower token refused: the destination's fence and the key's envelope are compared before every write,
+       and each write is conditional on the version that was compared;
+     * a record with a repeated field is an invalid record, preserved and never overwritten;
      * no lost update between read and write: ``put_if_match`` fails on a changed ETag;
      * an unreadable or foreign record is never overwritten (``LeaseRecordInvalid``), and a read that
        gives no answer writes nothing (fail-closed).
-   Does NOT cover: the real atomicity of the conditions (only the double is atomic, by a lock), the clock,
+   Does NOT cover: atomicity ACROSS keys. The fence object and the key object are two objects, so a higher
+   token accepted for the destination between this writer's fence check and its key write is DETECTED (a
+   re-read of the fence after the write raises ``StaleToken``) and not excluded: that stale write has
+   landed on its own key. Excluding it needs one object per destination, which changes the port's
+   granularity and is a decision, not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a lock), the clock,
    an object written by something that ignores the envelope, or retries beyond ``MAX_ATTEMPTS`` under
    sustained contention (``DestinationContended``, nothing written).
 
@@ -45,6 +53,7 @@ MAX_ATTEMPTS = 3
 _PREFIX = re.compile(r'[A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64}){0,3}')
 _KEY = re.compile(r'[A-Za-z0-9._-]{1,128}')
 _DOTS = frozenset({'.', '..'})
+_FENCE_KEY = '#fence'   # '#' is outside _KEY, so no caller key can name the fence object
 _UNKNOWN_ERRORS = (TimeoutError, ConnectionError, lease.StoreIndeterminate)
 
 
@@ -85,10 +94,18 @@ def encode_envelope(envelope):
                       sort_keys=True, separators=(',', ':')).encode()
 
 
+def _no_duplicates(pairs):
+    """``json`` keeps the last of two equal names; a record with a repeated field is not a record we wrote."""
+    names = [name for name, _ in pairs]
+    if len(names) != len(set(names)):
+        raise ValueError('duplicate field')
+    return dict(pairs)
+
+
 def decode_envelope(data):
     """Strict reader. Any deviation raises ``LeaseRecordInvalid``; nothing is repaired."""
     try:
-        doc = json.loads(data)
+        doc = json.loads(data, object_pairs_hook=_no_duplicates)
     except (ValueError, TypeError) as exc:
         raise lease.LeaseRecordInvalid('not JSON') from exc
     names = {'schema_version', 'destination', 'key', 'token', 'payload'}
@@ -115,6 +132,9 @@ class CasFencedDestination(lease.FencedDestination):
         if not isinstance(key, str) or not _KEY.fullmatch(key) or key in _DOTS:
             raise ValueError('invalid key')
         return f'{self._prefix}/{destination}/{key}'
+
+    def _fence_key(self, destination):
+        return self._object_key(destination, 'x').rsplit('/', 1)[0] + '/' + _FENCE_KEY
 
     def _call(self, function, *args):
         try:
@@ -143,6 +163,10 @@ class CasFencedDestination(lease.FencedDestination):
             raise ValueError('token must be an integer >= 1 and payload a string')
         object_key = self._object_key(destination, key)
         data = encode_envelope(Envelope(destination, key, token, payload))
+        current = self._read(destination, key)       # an invalid record stops here, before any put
+        if current is not None and token < current[0].token:
+            raise lease.StaleToken(f'token {token} < {current[0].token}')
+        self._raise_fence(destination, token)
         for _ in range(MAX_ATTEMPTS):
             found = self._read(destination, key)
             if found is not None and token < found[0].token:
@@ -152,13 +176,52 @@ class CasFencedDestination(lease.FencedDestination):
                     self._call(self._objects.put_if_absent, object_key, data)
                 else:
                     self._call(self._objects.put_if_match, object_key, data, found[1])
-                return
+                break
             except (lease.AlreadyExists, lease.VersionMismatch):
                 continue      # someone wrote between our read and our write: read again, decide again
             except lease.StoreIndeterminate:
                 self._confirm(object_key, data)
+                break
+        else:
+            raise DestinationContended(object_key)
+        fence = self._read_fence(destination)
+        if fence is not None and token < fence[0].token:
+            # a higher token was accepted for the destination while this write was in flight
+            raise lease.StaleToken(f'token {token} < {fence[0].token} (fence raised during the write)')
+
+    def _read_fence(self, destination):
+        """(Envelope, etag) of the destination's highest accepted token, or None."""
+        found = self._call(self._objects.get, self._fence_key(destination))
+        if found is None:
+            return None
+        envelope = decode_envelope(found[0])
+        if envelope.destination != destination or envelope.key != _FENCE_KEY:
+            raise lease.LeaseRecordInvalid('fence record names another destination')
+        return envelope, found[1]
+
+    def _raise_fence(self, destination, token):
+        """Record ``token`` as the highest accepted for the destination (every key of it), or refuse it.
+        The fence is one object per destination, moved by the same ETag conditions as the keys."""
+        fence_key = self._fence_key(destination)
+        data = encode_envelope(Envelope(destination, _FENCE_KEY, token, ''))
+        for _ in range(MAX_ATTEMPTS):
+            found = self._read_fence(destination)
+            if found is not None and token < found[0].token:
+                raise lease.StaleToken(f'token {token} < {found[0].token}')
+            if found is not None and token == found[0].token:
                 return
-        raise DestinationContended(object_key)
+            try:
+                if found is None:
+                    self._call(self._objects.put_if_absent, fence_key, data)
+                else:
+                    self._call(self._objects.put_if_match, fence_key, data, found[1])
+                return
+            except (lease.AlreadyExists, lease.VersionMismatch):
+                continue
+            except lease.StoreIndeterminate:
+                self._confirm(fence_key, data)
+                return
+        raise DestinationContended(fence_key)
 
     def _confirm(self, object_key, data):
         """After a lost response the write took effect only if the stored bytes are exactly ours."""
@@ -203,14 +266,15 @@ def guarded_tag_write(request, read_tag, write_tag, record=None):
 
 class InMemoryVersionedObjectPort(VersionedObjectPort):
     """Atomic conditional objects, by a lock. ``before_put`` runs once before the next put, outside the
-    lock, to interleave a writer between the caller's read and its write."""
+    lock, to interleave a writer between the caller's read and its write. The fence object has its own hook."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._counter = 0
         self.objects = {}
         self.puts = []                       # (key, accepted) for every put attempt
-        self.before_put = None
+        self.before_put = None               # runs once before the next put to a key
+        self.before_fence_put = None         # runs once before the next put to a destination fence
         self.lose_response_after_write = 0   # the next N accepted writes take effect, then raise
         self.fail_before_write = 0           # the next N puts raise a timeout and take no effect
         self.fail_get = 0                    # the next N gets raise a timeout
@@ -223,7 +287,10 @@ class InMemoryVersionedObjectPort(VersionedObjectPort):
             return self.objects.get(key)
 
     def _put(self, key, data, check):
-        hook, self.before_put = self.before_put, None
+        if key.endswith('/' + _FENCE_KEY):
+            hook, self.before_fence_put = self.before_fence_put, None
+        else:
+            hook, self.before_put = self.before_put, None
         if hook:
             hook()
         with self._lock:
