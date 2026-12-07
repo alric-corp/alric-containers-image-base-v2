@@ -575,6 +575,36 @@ class Chain(unittest.TestCase):
         other['dev']['stages']['build']['head_sha'] = 'c' * 40
         self.assertFalse(self.healthy(cycle(stages=stages), other))
 
+    def test_a_workflow_that_is_not_the_stage_s_own_does_not_bind_even_if_every_side_agrees(self):
+        for name in c.STAGES:
+            with self.subTest(name):
+                stages = [stage(n) for n in c.STAGES]
+                stages[c.STAGES.index(name)]['workflow'] = 'other.yml'
+                document, other = cycle(stages=stages), hom()
+                other['dev']['stages'][name]['workflow'] = 'other.yml'
+                if name in LATE:
+                    document['dev_result']['stages'][name]['workflow'] = 'other.yml'
+                self.assertFalse(self.healthy(document, other))
+
+    def test_a_head_sha_on_a_cycle_row_must_be_the_rows_sha(self):
+        stages = [stage(n) for n in c.STAGES]
+        stages[2]['head_sha'] = 'c' * 40
+        self.assertFalse(self.healthy(cycle(stages=stages)))
+        stages[2]['head_sha'] = SHA_A
+        self.assertTrue(self.healthy(cycle(stages=stages)))
+
+    def test_the_hom_operation_must_be_the_shape_of_a_promotion_and_not_the_dev_one(self):
+        for operation in ('op-promote-rx-a1', 'op-promote-r5', 'x-op-promote-r5-a1', 'op-promote-r105-a1'):
+            with self.subTest(operation=operation):
+                _, promoted = chain(operation=operation)
+                other = hom()
+                other['hom'].update(promoted)
+                self.assertFalse(self.healthy(other=other))
+        _, promoted = chain(operation='op-promote-r778-a1')
+        other = hom()
+        other['hom'].update(promoted)
+        self.assertTrue(self.healthy(other=other))
+
     def test_a_stage_set_that_is_not_the_exact_one_does_not_bind(self):
         other = hom()
         other['dev']['stages']['extra'] = observed('build')
