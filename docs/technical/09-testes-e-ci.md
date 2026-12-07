@@ -61,7 +61,7 @@ offline dele estão em `tests/unit/hosted/`), `tools/*/tests/`,
 | Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
 | Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
 | Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | sim (job `build`, no pacote fixado) |
-| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .` | não |
+| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .`; só `tools/projects_sync/tests` usa `-t tools`, porque o pacote importa como `projects_sync` (com `-t .` a descoberta falha com erro de importação) | não |
 | Terraform | `infra/bootstrap/tests`, `infra/dev/tests` | `terraform test` (provider simulado, `command = plan`) | não |
 
 **Contratos por workflow.** Cada workflow tem um teste de contrato em `tests/contracts/`,
