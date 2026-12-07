@@ -137,6 +137,21 @@ def secret_map(rules):
     return {key: frozenset(actions) for key, actions in value.items()}
 
 
+def secret_workflow_map(rules):
+    """Class id -> the workflow files allowed to use it (a frozenset), from ``secret_read_exempt_workflows``; {} when absent."""
+    value = rules.get('secret_read_exempt_workflows')
+    if not isinstance(value, dict):
+        return {}
+    return {key: frozenset(names) for key, names in value.items() if isinstance(names, list) and all(isinstance(n, str) for n in names)}
+
+
+def _function_workflows(matrix, function):
+    """The workflow files bound to a function from both sides of the matrix: the function's own list and the workflows that name it."""
+    names = {name for name in function.get('workflows', []) if isinstance(name, str)}
+    names |= {entry['file'] for entry in matrix.get('workflows', []) if entry.get('function') == function['id']}
+    return names
+
+
 def allowed_gate_map(rules):
     """``pull_request_target_allowed``: file name -> the SHA-256 of the exact content the base pins for it.
 
@@ -274,6 +289,13 @@ def check_functions(matrix, rules):
                     if class_id in secret_map(rules) and function['id'] != SECRET_USER:
                         findings.append(f"V-4 {function['id']}: uses the secret read class {class_id}, "
                                         f"which only {SECRET_USER} may use")
+                    if class_id in secret_map(rules):
+                        allowed_files = secret_workflow_map(rules).get(class_id, frozenset())
+                        for name in sorted(_function_workflows(matrix, function) - allowed_files):
+                            message = (f"V-4 {function['id']}: workflow {name} is not one the base lets use the secret read "
+                                       f"class {class_id} (rules.secret_read_exempt_workflows)")
+                            if message not in findings:
+                                findings.append(message)
                     if class_id in exempt_map(rules) and function['id'] != EXEMPT_USER:
                         findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
                                         f"which only {EXEMPT_USER} may use")
@@ -961,6 +983,7 @@ def effective_rules(candidate, base, base_matrix=None):
     rules['destructive_exempt_classes'] = sorted(exempt)
     rules['pull_request_target_allowed'] = {name: sorted(digests) for name, digests in allowed_gate_map(base).items()}
     rules['secret_read_exempt_actions'] = {key: sorted(value) for key, value in secret_map(base).items()}
+    rules['secret_read_exempt_workflows'] = {key: sorted(value) for key, value in secret_workflow_map(base).items()}
     return rules
 
 
@@ -993,6 +1016,11 @@ def inert_additions(candidate_rules, effective):
         added = sorted(digests - base_map.get(name, set())) if name in base_map else ['the name']
         if added:
             notes.append(f'rules.pull_request_target_allowed {name}: candidate adds {added}, inert until the base has it')
+    base_secret = secret_workflow_map(effective)
+    for class_id, names in sorted(secret_workflow_map(candidate_rules).items()):
+        added = sorted(names - base_secret.get(class_id, frozenset()))
+        if added:
+            notes.append(f'rules.secret_read_exempt_workflows {class_id}: candidate adds {added}, inert until the base has it')
     return notes
 
 

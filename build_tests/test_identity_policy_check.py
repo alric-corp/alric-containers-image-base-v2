@@ -2249,6 +2249,64 @@ class SecretClassIsClosedToTheExactSetOfTheBase(unittest.TestCase):
         self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
 
 
+class SecretClassWorkflowsAreFixedByTheBase(unittest.TestCase):
+    """Claude C (#427, P3 2): a workflow that may use the secret read class is named by the base, like
+    ``pull_request_target_allowed``. A new one needs an earlier change, visible in review, that the base already has."""
+
+    NEW = 'new-merge-workflow.yml'
+
+    def bound(self, matrix, function_side=True, workflow_side=True):
+        if function_side:
+            function(matrix, 'auto_merge')['workflows'].append(self.NEW)
+        if workflow_side:
+            matrix['workflows'].append({'file': self.NEW, 'function': 'auto_merge', 'triggers': ['workflow_dispatch'],
+                                        'id_token': True, 'assumes_role': True})
+        return matrix
+
+    def refused(self, found):
+        return [item for item in found if item.startswith('V-4 auto_merge') and self.NEW in item
+                and 'rules.secret_read_exempt_workflows' in item]
+
+    def test_the_two_workflows_of_the_base_are_clean(self):
+        self.assertEqual(messages(ipc.verify(MATRIX, MATRIX), 'V-4'), [])
+        self.assertEqual(sorted(MATRIX['rules']['secret_read_exempt_workflows']['S-1']),
+                         ['mechanical-update-open.yml', 'mechanical-update.yml'])
+
+    def test_a_new_workflow_bound_to_auto_merge_on_both_sides_is_refused(self):
+        self.assertTrue(self.refused(ipc.verify(self.bound(copy.deepcopy(MATRIX)), MATRIX)))
+
+    def test_a_new_workflow_bound_on_one_side_only_is_refused_too(self):
+        for function_side, workflow_side in ((True, False), (False, True)):
+            with self.subTest(function_side=function_side, workflow_side=workflow_side):
+                matrix = self.bound(copy.deepcopy(MATRIX), function_side, workflow_side)
+                self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+
+    def test_a_candidate_that_adds_it_to_the_list_is_still_refused_and_the_addition_is_inert(self):
+        matrix = self.bound(copy.deepcopy(MATRIX))
+        matrix['rules']['secret_read_exempt_workflows']['S-1'].append(self.NEW)
+        self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+        notes = ipc.inert_additions(matrix['rules'], ipc.effective_rules(matrix['rules'], MATRIX['rules'], MATRIX))
+        self.assertTrue([n for n in notes if 'secret_read_exempt_workflows' in n and self.NEW in n and 'inert' in n], notes)
+
+    def test_the_candidate_cannot_drop_the_list_to_loosen_it(self):
+        matrix = self.bound(copy.deepcopy(MATRIX))
+        del matrix['rules']['secret_read_exempt_workflows']
+        self.assertTrue(self.refused(ipc.verify(matrix, MATRIX)))
+
+    def test_a_base_without_the_list_lets_no_workflow_use_the_class(self):
+        old_base = copy.deepcopy(MATRIX)
+        del old_base['rules']['secret_read_exempt_workflows']
+        found = ipc.verify(copy.deepcopy(MATRIX), old_base)
+        for name in ('mechanical-update.yml', 'mechanical-update-open.yml'):
+            self.assertTrue([item for item in found if item.startswith('V-4 auto_merge') and name in item], (name, found))
+
+    def test_the_list_does_not_replace_the_one_function_rule(self):
+        matrix = copy.deepcopy(MATRIX)
+        function(matrix, 'detection')['needs']['S-1'] = ['secretsmanager:GetSecretValue']
+        found = ipc.verify(matrix, MATRIX)
+        self.assertTrue([item for item in found if item.startswith('V-4 detection') and 'only auto_merge may use' in item], found)
+
+
 class ActionSpellingIsReadWithoutCase(unittest.TestCase):
     """OP 1 and Claude C (#427, P3 1): IAM reads the service prefix and the action name without case, so the V-1 and V-2
     lists cannot be compared literally. The prefix must be lowercase, and the lists and the write prefixes ignore case."""
