@@ -46,16 +46,29 @@ LATE = ('approve', 'promote', 'independent_read')
 
 
 def observed(name):
-    return {'run_id': 100 + c.STAGES.index(name), 'attempt': 1, 'head_sha': SHA_A}
+    return {'workflow': c.STAGE_WORKFLOW[name], 'run_id': 100 + c.STAGES.index(name), 'attempt': 1, 'head_sha': SHA_A}
+
+
+def chain(unit='java21', operation='op-promote-r777-a1'):
+    """The promotion chain of a DEV record and of a HOM result, in the shape cycle_hom.py saves."""
+    dev = {'dev_operation': 'op-promote-r105-a1', 'dev_read_run': 'r106-a1',
+           'independent': {'run': 106, 'attempt': 1, 'sha': SHA_A, 'id': 9001, 'digest': 'sha256:' + 'e' * 64,
+                           'name': 'factory-v2-dev-independent-read-reports-r106-a1'}}
+    promoted = {'operation': operation, 'plan_sha256': 'f' * 64, 'receipts': {unit: '1' * 64}, 'copy_job': 11,
+                'independent_job': 12,
+                'independent': {'id': 9002, 'digest': 'sha256:' + '2' * 64, 'member_sha256': '3' * 64,
+                                'name': 'factory-v2-hom-promotion-reports-' + operation[len('op-promote-'):]}}
+    return dev, promoted
 
 
 def hom(**changes):
+    dev_chain, hom_chain = chain()
     document = {'record': c.HOM, 'schema_version': 1, 'sha': SHA_A, 'unit': 'java21', 'cycle': 'r9-a1',
                 'outcome': 'PROMOTED', 'code': None, 'dispatches': [], 'effect': 'CONFIRMED',
                 'child': {'id': 47573910356, 'run_attempt': 1, 'head_sha': SHA_A},
                 'dev': {'unit': 'java21', 'release': RELEASE, 'source_sha': SHA_A, 'digests': dict(DIGESTS),
-                        'stages': {name: observed(name) for name in c.STAGES}},
-                'hom': {'release': RELEASE, 'digests': dict(DIGESTS)}}
+                        'stages': {name: observed(name) for name in c.STAGES}, **dev_chain},
+                'hom': {'release': RELEASE, 'digests': dict(DIGESTS), **hom_chain}}
     document.update(changes)
     return document
 
@@ -170,8 +183,8 @@ class Evaluation(unittest.TestCase):
 
 def stage(name, conclusion='success', run=None):
     run = 100 + c.STAGES.index(name) if run is None else run
-    return {'stage': name, 'conclusion': conclusion, 'run_id': run, 'attempt': 1, 'sha': SHA_A, 'units': ['java21'],
-            'dispatch_outcome': 'DISPATCHED'}
+    return {'stage': name, 'workflow': c.STAGE_WORKFLOW[name], 'conclusion': conclusion, 'run_id': run, 'attempt': 1,
+            'sha': SHA_A, 'units': ['java21'], 'dispatch_outcome': 'DISPATCHED'}
 
 
 def cycle(outcome='COMPLETE', hold=None, stages=None, run_id='47573910356', **changes):
@@ -264,6 +277,8 @@ def coherent(sha, unit):
     other.update(sha=sha, unit=unit)
     other['child']['head_sha'] = sha
     other['dev'].update(unit=unit, source_sha=sha)
+    other['dev']['independent']['sha'] = sha
+    other['hom']['receipts'] = {unit: '1' * 64}
     for row in (*document['dev_result']['stages'].values(), *other['dev']['stages'].values()):
         row['head_sha'] = sha
     return document, other
@@ -474,6 +489,118 @@ class Binding(unittest.TestCase):
                 self.assertFalse(self.healthy(cycle(stages=stages)))
 
 
+class Chain(unittest.TestCase):
+    """P2 1 of the review of a08e808a: the HOM chain and every crossed reference are complete, typed and the unit's own."""
+
+    def healthy(self, dev=None, other=None):
+        return c.classify(dev or cycle(), other or hom())['healthy']
+
+    def broken(self, mutate):
+        document = hom()
+        mutate(document)
+        return document
+
+    def test_hom_without_the_operation_the_copy_or_the_independent_read_is_not_healthy(self):
+        for key in ('operation', 'copy_job', 'independent_job', 'independent', 'plan_sha256', 'receipts'):
+            with self.subTest(key=key):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom'].pop(key))))
+        for key in ('dev_operation', 'dev_read_run', 'independent'):
+            with self.subTest(dev=key):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev'].pop(key))))
+
+    def test_references_from_the_runtime_index_only_do_not_bind(self):
+        for value in ({'run': 106, 'attempt': 1}, {'id': 9002}, {}, None, 'r106-a1', []):
+            with self.subTest(hom_independent=value):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom'].update(independent=value))))
+            with self.subTest(dev_independent=value):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev'].update(independent=value))))
+        for field, value in (('dev_operation', 'r105-a1'), ('dev_read_run', 'op-promote-r106-a1'),
+                             ('dev_operation', None), ('dev_read_run', 106)):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev'].update({field: value}))))
+
+    def test_a_reference_to_another_run_does_not_bind(self):
+        for field, value in (('dev_operation', 'op-promote-r999-a1'), ('dev_operation', 'op-promote-r105-a2'),
+                             ('dev_read_run', 'r999-a1')):
+            with self.subTest(field=field):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev'].update({field: value}))))
+        for field, value in (('run', 999), ('attempt', 2), ('sha', 'c' * 40), ('name', 'x'), ('id', True), ('id', 0),
+                             ('digest', 'sha256:zz')):
+            with self.subTest(dev_independent=field):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev']['independent'].update({field: value}))))
+
+    def test_hom_operation_and_its_report_must_be_one_chain(self):
+        for operation in ('op-promote-r105-a1', 'op-promote-rx-a1', 'promote-r5-a1', None, 5, 'op-promote-r5-a0'):
+            with self.subTest(operation=operation):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom'].update(operation=operation))))
+        for field, value in (('name', 'factory-v2-hom-promotion-reports-r5-a1'), ('id', 0), ('digest', 'sha256:q'),
+                             ('member_sha256', 'zz'), ('member_sha256', None)):
+            with self.subTest(report=field):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom']['independent'].update({field: value}))))
+
+    def test_copy_and_read_back_must_be_two_real_jobs(self):
+        for copy_job, read_job in ((11, 11), (True, 12), (11, 0), (11.0, 12), ('11', 12), (None, 12)):
+            with self.subTest(copy_job=copy_job, read_job=read_job):
+                self.assertFalse(self.healthy(other=self.broken(
+                    lambda d: d['hom'].update(copy_job=copy_job, independent_job=read_job))))
+
+    def test_receipt_and_digest_of_another_unit_do_not_bind(self):
+        for receipts in ({'go1-26': '1' * 64}, {'java21': '1' * 64, 'go1-26': '1' * 64}, {}, {'java21': 'sha256:zz'},
+                         {'java21': None}, [], None):
+            with self.subTest(receipts=receipts):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom'].update(receipts=receipts))))
+        self.assertFalse(self.healthy(other=self.broken(lambda d: d['hom'].update(plan_sha256='x'))))
+
+    def test_a_workflow_swapped_in_any_stage_result_does_not_bind(self):
+        for name in c.STAGES:
+            with self.subTest(dev_stage=name):
+                self.assertFalse(self.healthy(other=self.broken(
+                    lambda d: d['dev']['stages'][name].update(workflow='other.yml'))))
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev']['stages'][name].pop('workflow'))))
+        for name in LATE:
+            with self.subTest(result_stage=name):
+                document = cycle()
+                document['dev_result']['stages'][name]['workflow'] = c.STAGE_WORKFLOW['build']
+                self.assertFalse(self.healthy(document))
+        for name in c.STAGES:
+            with self.subTest(cycle_row=name):
+                stages = [stage(n) for n in c.STAGES]
+                stages[c.STAGES.index(name)]['workflow'] = 'other.yml'
+                self.assertFalse(self.healthy(cycle(stages=stages)))
+
+    def test_a_head_sha_added_to_a_cycle_row_cannot_replace_its_sha(self):
+        stages = [stage(n) for n in c.STAGES]
+        stages[0]['head_sha'] = 'c' * 40
+        other = hom()
+        other['dev']['stages']['build']['head_sha'] = 'c' * 40
+        self.assertFalse(self.healthy(cycle(stages=stages), other))
+
+    def test_a_stage_set_that_is_not_the_exact_one_does_not_bind(self):
+        other = hom()
+        other['dev']['stages']['extra'] = observed('build')
+        self.assertFalse(self.healthy(other=other))
+        other = hom()
+        del other['dev']['stages']['sign']
+        self.assertFalse(self.healthy(other=other))
+        document = cycle()
+        document['dev_result']['stages']['sign'] = observed('sign')
+        self.assertFalse(self.healthy(document))
+
+    def test_booleans_and_floats_are_not_run_ids_or_attempts_in_crossed_links(self):
+        for key, value in (('attempt', True), ('run_id', 101.0), ('run_id', True), ('attempt', 1.0), ('run_id', '101')):
+            with self.subTest(dev=key, value=value):
+                self.assertFalse(self.healthy(other=self.broken(lambda d: d['dev']['stages']['sign'].update({key: value}))))
+            with self.subTest(result=key, value=value):
+                document = cycle()
+                document['dev_result']['stages']['promote'].update({key: value})
+                self.assertFalse(self.healthy(document))
+        for field, value in (('run_attempt', True), ('run_attempt', 1.0), ('id', 47573910356.0)):
+            with self.subTest(child=field):
+                child = dict(hom()['child'], **{field: value})
+                self.assertFalse(self.healthy(other=hom(child=child)))
+        self.assertTrue(self.healthy())
+
+
 class InvalidAndUnknown(unittest.TestCase):
     """P2-2 of the review of f9461be6."""
 
@@ -510,6 +637,77 @@ class InvalidAndUnknown(unittest.TestCase):
         document = decision()
         document['verdict'].update(pin_updates=[], pin_updates_not_actionable=[])
         self.assertEqual(c.classify(document)['class'], c.NOTHING_TO_DO)
+
+    def test_a_concurrency_code_needs_a_known_effect(self):
+        for code in sorted(c.HOM_CONCURRENCY):
+            for effect in ('MISSING', None, '', 'CONFIRMED', 'other', 'none', ['NONE'], {}, 3):
+                with self.subTest(code=code, effect=effect):
+                    document = hom(outcome='HOLD', code=code)
+                    if effect == 'MISSING':
+                        del document['effect']
+                    else:
+                        document['effect'] = effect
+                    for result in (c.classify(document), c.classify(cycle(), document)):
+                        self.assertNotEqual(result['class'], c.MANUAL_CONCURRENCY)
+                        self.assertFalse(result['healthy'])
+            for effect in ('NONE', 'LOCK_ONLY', 'APPROVAL_ONLY'):
+                with self.subTest(code=code, known=effect):
+                    self.assertEqual(c.classify(hom(outcome='HOLD', code=code, effect=effect))['class'],
+                                     c.MANUAL_CONCURRENCY)
+
+    def test_the_fields_of_a_hom_result_must_be_text_before_they_are_compared(self):
+        for field, value in (('code', ['HOM_OPERATION_ALREADY_SUBMITTED']), ('effect', ['NONE']), ('outcome', ['HOLD']),
+                             ('code', {}), ('effect', 1)):
+            with self.subTest(field=field):
+                document = hom(outcome='HOLD', code='HOM_OPERATION_ALREADY_SUBMITTED', effect='NONE')
+                document[field] = value
+                result = c.classify(document)
+                self.assertEqual((result['class'], result['reasons']), (c.OPERATIONAL_FAILURE, ['REPORT_INVALID']))
+
+    def test_no_change_needs_the_readings_that_prove_it(self):
+        def without(mutate):
+            document = decision()
+            mutate(document)
+            return c.classify(document)
+
+        for label, mutate in (('gates list', lambda d: d.update(gates=[])), ('gates text', lambda d: d.update(gates='x')),
+                              ('gates null', lambda d: d.update(gates=None))):
+            with self.subTest(label):
+                result = without(mutate)
+                self.assertEqual((result['class'], result['reasons']), (c.OPERATIONAL_FAILURE, ['REPORT_INVALID']))
+        for label, mutate in (('gates empty', lambda d: d.update(gates={})),
+                              ('no ci', lambda d: d['gates'].pop('ci')),
+                              ('no develop', lambda d: d['gates'].pop('develop')),
+                              ('no active_runs', lambda d: d['gates'].pop('active_runs')),
+                              ('gate not an object', lambda d: d['gates'].update(ci='OK')),
+                              ('gate without state', lambda d: d['gates'].update(ci={'code': None})),
+                              ('gate with a code', lambda d: d['gates'].update(ci={'state': 'OK', 'code': 'X'})),
+                              ('no admission', lambda d: d.pop('admission')),
+                              ('not admitted', lambda d: d.update(admission={'state': 'ADMITTED?'}))):
+            with self.subTest(label):
+                result = without(mutate)
+                self.assertNotEqual(result['class'], c.NOTHING_TO_DO)
+                # a gate with no readable state is already a failure of the reading; a missing one proves nothing
+                self.assertIn(result['class'], (c.INCONCLUSIVE, c.OPERATIONAL_FAILURE))
+                if not label.startswith('gate '):
+                    self.assertEqual(result['class'], c.INCONCLUSIVE)
+
+    def test_no_change_with_dispatches_that_are_not_the_count_zero_is_not_nothing_to_do(self):
+        for value in (False, 0.0, None, '0', [], 1, True):
+            with self.subTest(value=value):
+                document = decision()
+                document['writes']['dispatches'] = value
+                self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+        document = decision()
+        document['writes']['performed'] = 0
+        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+        self.assertEqual(c.classify(decision())['class'], c.NOTHING_TO_DO)
+
+    def test_a_verdict_decision_that_is_not_text_is_a_diagnostic(self):
+        document = decision()
+        document['verdict']['decision'] = ['NO_CHANGE']
+        result = c.classify(document)
+        self.assertEqual((result['class'], result['reasons']), (c.OPERATIONAL_FAILURE, ['REPORT_INVALID']))
 
     def test_unhashable_record_reaches_a_structured_diagnostic(self):
         for record in ([], ['cycle-record'], {'a': 1}):
@@ -560,14 +758,20 @@ class HostedFixtures(unittest.TestCase):
         document = load('cycle_complete_r47573910356.json')
         sha, run = document['cycle']['source_sha'], int(document['cycle']['run_id'])
         by_stage = {s['stage']: s for s in document['stages']}
-        look = {name: {'run_id': row['run_id'], 'attempt': row['attempt'], 'head_sha': sha}
+        look = {name: {'workflow': row['workflow'], 'run_id': row['run_id'], 'attempt': row['attempt'], 'head_sha': sha}
                 for name, row in by_stage.items()}
+        dev_chain, hom_chain = chain()
+        read_run = f"r{by_stage['independent_read']['run_id']}-a1"
+        dev_chain.update(dev_operation=f"op-promote-r{by_stage['promote']['run_id']}-a1", dev_read_run=read_run)
+        dev_chain['independent'].update(run=by_stage['independent_read']['run_id'], sha=sha,
+                                        name=f'factory-v2-dev-independent-read-reports-{read_run}')
         release = f"r{by_stage['build']['run_id']}-a1"
         document['dev_result'] = {'release': release, 'source_sha': sha, 'units': ['java21'], 'digests': dict(DIGESTS),
                                   'stages': {name: look[name] for name in LATE}}
         other = hom(sha=sha, child={'id': run, 'run_attempt': 1, 'head_sha': sha},
-                    dev={'unit': 'java21', 'release': release, 'source_sha': sha, 'digests': dict(DIGESTS), 'stages': look},
-                    hom={'release': release, 'digests': dict(DIGESTS)})
+                    dev={'unit': 'java21', 'release': release, 'source_sha': sha, 'digests': dict(DIGESTS), 'stages': look,
+                         **dev_chain},
+                    hom={'release': release, 'digests': dict(DIGESTS), **hom_chain})
         self.assertEqual(c.classify(document, other)['class'], c.HEALTHY_DEV_HOM)
         other['child']['run_attempt'] = 2
         self.assertEqual(c.classify(document, other)['class'], c.OPERATIONAL_FAILURE)

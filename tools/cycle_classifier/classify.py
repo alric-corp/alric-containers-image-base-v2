@@ -60,8 +60,13 @@ FAILED_RUN = frozenset({'failure', 'cancelled', 'timed_out', 'startup_failure', 
 HOM_LEGITIMATE = frozenset({'HOM_APPROVAL_PENDING', 'HOM_PROMOTION_PENDING', 'HOM_ORIGIN_REFUSED'})
 # cycle_hom.py saves outcome REFUSED (neutral, exit 0, before any effect) for these two codes.
 HOM_NEUTRAL_REFUSALS = frozenset({'HOM_NOT_SCHEDULE_ORIGIN', 'HOM_UNIT_OUTSIDE_POLICY'})
+# cycle_runner.py STAGE_WORKFLOW: the workflow each stage run must belong to.
+STAGE_WORKFLOW = {'build': 'build-scan-publish-dev.yml', 'sign': 'sign-dev.yml', 'register': 'release-register-dev.yml',
+                  'consumer_smoke': 'consumer-smoke-dev.yml', 'approve': 'approve-policy-dev.yml',
+                  'promote': 'promote-dev.yml', 'independent_read': 'independent-read-dev.yml'}
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+HOM_KNOWN_EFFECTS = ('NONE', 'LOCK_ONLY', 'APPROVAL_ONLY')   # an effect read: the others are UNKNOWN or not a HOLD's
 HOM_CONCURRENCY = frozenset({'HOM_DESTINATION_PENDING', 'HOM_DESTINATION_LOCK_ACTIVE', 'HOM_OPERATION_ALREADY_SUBMITTED',
                              'HOM_APPROVAL_ALREADY_EXISTS'})
 
@@ -86,10 +91,34 @@ def _chain(stages):
             and len({r['run_id'] for r in rows}) == len(rows))
 
 
-def _bound(cycle_doc, hom_doc):
-    """HOM result bound to the DEV record by identity, attempt, checkout, release, digests and stage runs.
+def _hex64(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
-    Both sides must hold real values before they are compared: None == None never binds.
+
+def _look(row, sha_key):
+    """What a stage run says about itself, or None when any part is not a real value (None never equals None)."""
+    row = _obj(row)
+    workflow, sha = row.get('workflow'), row.get(sha_key)
+    if not (isinstance(workflow, str) and _whole(row.get('run_id')) and _whole(row.get('attempt'))
+            and isinstance(sha, str) and SHA.fullmatch(sha)):
+        return None
+    return workflow, row['run_id'], row['attempt'], sha
+
+
+def _proof(value, name, run, attempt, sha):
+    """An artifact proof (as cycle_hom.py saves it): the report of that very run, with a real id and digest."""
+    value = _obj(value)
+    return (value.get('name') == name and _whole(value.get('id')) and isinstance(value.get('digest'), str)
+            and DIGEST.fullmatch(value['digest']) is not None
+            and (run is None or (value.get('run') == run and value.get('attempt') == attempt and value.get('sha') == sha)))
+
+
+def _bound(cycle_doc, hom_doc):
+    """HOM result bound to the DEV record by identity, attempt, checkout, release, digests, stage runs and HOM chain.
+
+    Both sides must hold real values before they are compared: None == None never binds, and a bool or a float never
+    stands for a run id or an attempt. The HOM side must carry the whole promotion chain the producer writes (operation,
+    copy, independent read, receipt of this unit), each tied to the run it names.
     """
     cyc, stages = _obj(cycle_doc.get('cycle')), cycle_doc.get('stages')
     sha, unit, child = hom_doc.get('sha'), hom_doc.get('unit'), _obj(hom_doc.get('child'))
@@ -99,11 +128,13 @@ def _bound(cycle_doc, hom_doc):
         return False
     attempt = cyc.get('attempt')
     if not (isinstance(attempt, str) and attempt.isdigit() and int(attempt) > 0
-            and child.get('id') == int(cyc['run_id']) and child.get('run_attempt') == int(attempt)
+            and _whole(child.get('id')) and child['id'] == int(cyc['run_id'])
+            and _whole(child.get('run_attempt')) and child['run_attempt'] == int(attempt)
             and child.get('head_sha') == sha):
         return False
     by_stage = {r['stage']: r for r in map(_obj, stages)}
-    if not all(r.get('sha') == sha and r.get('units') == [unit] for r in by_stage.values()):
+    if not all(r.get('sha') == sha and r.get('units') == [unit] and r.get('head_sha', sha) == sha
+               and r.get('workflow') == STAGE_WORKFLOW[name] for name, r in by_stage.items()):
         return False
     result, dev, promoted = _obj(cycle_doc.get('dev_result')), _obj(hom_doc.get('dev')), _obj(hom_doc.get('hom'))
     digests, release = result.get('digests'), result.get('release')
@@ -113,16 +144,33 @@ def _bound(cycle_doc, hom_doc):
             and release == f"r{build['run_id']}-a{build['attempt']}"
             and result.get('source_sha') == sha and result.get('units') == [unit]):
         return False
+    expected = {name: _look(by_stage[name], 'sha') for name in STAGES}
 
-    def seen(row):
-        return {key: row.get(key) for key in ('run_id', 'attempt')} | {'head_sha': row.get('head_sha', row.get('sha'))}
+    def seen(rows, names):
+        rows = _obj(rows)
+        return set(rows) == set(names) and all(_look(rows[n], 'head_sha') == expected[n] is not None for n in names)
 
-    expected = {name: seen(by_stage[name]) for name in STAGES}
-    return (dev.get('unit') == unit and dev.get('source_sha') == sha and dev.get('release') == release
+    late = ('approve', 'promote', 'independent_read')
+    if not (dev.get('unit') == unit and dev.get('source_sha') == sha and dev.get('release') == release
             and dev.get('digests') == digests and promoted.get('release') == release and promoted.get('digests') == digests
-            and {n: seen(_obj(r)) for n, r in _obj(result.get('stages')).items()}
-            == {n: expected[n] for n in ('approve', 'promote', 'independent_read')}
-            and {n: seen(_obj(r)) for n, r in _obj(dev.get('stages')).items()} == expected)
+            and seen(result.get('stages'), late) and seen(dev.get('stages'), STAGES)):
+        return False
+    promote, read = expected['promote'], expected['independent_read']
+    dev_operation = f'op-promote-r{promote[1]}-a{promote[2]}'
+    read_run = f'r{read[1]}-a{read[2]}'
+    operation = promoted.get('operation')
+    receipts = promoted.get('receipts')
+    return (dev.get('dev_operation') == dev_operation and dev.get('dev_read_run') == read_run
+            and _proof(dev.get('independent'), f'factory-v2-dev-independent-read-reports-{read_run}', read[1], read[2], sha)
+            and isinstance(operation, str) and re.fullmatch(r'op-promote-r[1-9][0-9]*-a[1-9][0-9]*', operation) is not None
+            and operation != dev_operation
+            and _proof(promoted.get('independent'), f"factory-v2-hom-promotion-reports-{operation[len('op-promote-'):]}",
+                       None, None, None)
+            and _hex64(_obj(promoted.get('independent')).get('member_sha256'))
+            and isinstance(receipts, dict) and list(receipts) == [unit] and _hex64(receipts[unit])
+            and _hex64(promoted.get('plan_sha256'))
+            and _whole(promoted.get('copy_job')) and _whole(promoted.get('independent_job'))
+            and promoted['copy_job'] != promoted['independent_job'])
 
 
 def _foreign_runs(evidence, own):
@@ -138,10 +186,12 @@ def _foreign_runs(evidence, own):
 
 
 def _decision(doc):
-    verdict, writes, gates, units = (_obj(doc.get('verdict')), _obj(doc.get('writes')), _obj(doc.get('gates')),
+    verdict, writes, gates, units = (_obj(doc.get('verdict')), _obj(doc.get('writes')), doc.get('gates'),
                                      doc.get('units'))
-    if verdict.get('decision') not in VERDICTS or not isinstance(units, list) or 'performed' not in writes \
-            or not isinstance(gates, dict) or not isinstance(verdict.get('indeterminate'), list):
+    # the types are checked on the raw values: a list is not an empty object, and False is not the count 0
+    if not isinstance(verdict.get('decision'), str) or verdict['decision'] not in VERDICTS or not isinstance(units, list) \
+            or 'performed' not in writes or not isinstance(gates, dict) \
+            or not isinstance(verdict.get('indeterminate'), list):
         return _verdict(OPERATIONAL_FAILURE, 'REPORT_INVALID')
     operational, concurrency, legitimate = [], [], []
 
@@ -170,7 +220,7 @@ def _decision(doc):
         operational.append((None, str(schedule.get('code') or 'SCHEDULE_NOT_OK')))
     for hold in verdict['indeterminate']:
         file(_obj(hold).get('unit'), str(_obj(hold).get('code')))
-    if writes.get('performed') is not False or writes.get('dispatches') != 0:
+    if writes.get('performed') is not False or type(writes.get('dispatches')) is not int or writes['dispatches'] != 0:
         operational.append((None, 'WRITES_IN_AN_EVALUATION'))
     decision = verdict['decision']
     if decision == 'HOLD' and not (operational or concurrency or legitimate):
@@ -191,6 +241,12 @@ def _decision(doc):
         if any(not isinstance(p, list) or p for p in pins):
             # a pin request is remaining work: the report that says NO_CHANGE contradicts itself
             return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_PIN_UPDATES'), **notes)
+        proven = _obj(doc.get('admission')).get('state') == 'ADMITTED' and all(
+            _obj(gates.get(name)).get('state') == 'OK' and _obj(gates.get(name)).get('code') is None
+            for name in ('develop', 'ci', 'active_runs'))
+        if not proven:
+            # nothing to do is a conclusion about the state of develop, CI and the runs: it needs those readings
+            return _verdict(INCONCLUSIVE, (None, 'NO_CHANGE_WITHOUT_PROVEN_GATES'), **notes)
         every = bool(units) and all(_obj(u).get('decision') == 'NO_CHANGE' for u in units) \
             and not verdict.get('eligible') and not verdict.get('structural')
         if every:
@@ -240,6 +296,8 @@ def _cycle(doc):
 def _hom(doc):
     outcome, code, effect = doc.get('outcome'), doc.get('code'), doc.get('effect')
     child = _obj(doc.get('child'))
+    if not all(x is None or isinstance(x, str) for x in (outcome, code, effect)):
+        return _verdict(OPERATIONAL_FAILURE, 'REPORT_INVALID')
     notes = {'unit': doc.get('unit'), 'sha': doc.get('sha'), 'dev_run': child.get('id')}
     if outcome == 'PROMOTED':
         if effect != 'CONFIRMED' or code is not None or type(child.get('id')) is not int:
@@ -251,6 +309,9 @@ def _hom(doc):
         # an effect that was not read proves neither a conflict nor that nothing was written
         return _verdict(INCONCLUSIVE, (None, code), effect=effect, effect_unknown=True, **notes)
     if outcome == 'HOLD' and code in HOM_CONCURRENCY:
+        if effect not in HOM_KNOWN_EFFECTS:
+            # an effect that is absent or outside the producer's list proves no conflict either
+            return _verdict(OPERATIONAL_FAILURE, (None, 'HOM_EFFECT_NOT_PROVEN'), hold=code, effect=effect, **notes)
         return _verdict(MANUAL_CONCURRENCY, (None, code), basis='CODE', effect=effect, **notes)
     if outcome == 'HOLD' and code in HOM_LEGITIMATE and effect in ('NONE', 'APPROVAL_ONLY'):
         return _verdict(LEGITIMATE_HOLD, (None, code), effect=effect, **notes)
