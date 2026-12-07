@@ -50,7 +50,7 @@ class ReceiptWorkflowTests(unittest.TestCase):
             gh = root / 'bin' / 'gh'
             lines = ['#!/bin/sh', 'path="${2#repos/o/r/contents/}"', 'path="${path%%\\?ref=*}"', 'case "$path" in']
             for rel in ('pipeline/scripts/mechanical_update_eligibility.py', 'pipeline/scripts/mechanical_update_merge.py',
-                        'pipeline/scripts/mechanical_update_merge_receipt.py', 'pipeline/mechanical-update/D19.json'):
+                        'pipeline/scripts/mechanical_update_merge_receipt.py', 'pipeline/scripts/mechanical_update_pat.py', 'pipeline/mechanical-update/D19.json'):
                 data = (ROOT / rel).read_bytes()
                 sha = subprocess.run(['git', 'hash-object', '--stdin'], input=data, capture_output=True, check=True).stdout.decode().strip()
                 if rel.rsplit('/', 1)[1] in wrong:
@@ -67,8 +67,8 @@ class ReceiptWorkflowTests(unittest.TestCase):
     def test_the_fetch_puts_a_file_on_the_executed_path_only_after_its_object_id_agrees(self):
         proc, files = self.run_fetch()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_merge_receipt.py'])
-        for name in ('mechanical_update_merge_receipt.py', 'mechanical_update_merge.py', 'D19.json'):
+        self.assertEqual(files, ['D19.json', 'mechanical_update_eligibility.py', 'mechanical_update_merge.py', 'mechanical_update_merge_receipt.py', 'mechanical_update_pat.py'])
+        for name in ('mechanical_update_merge_receipt.py', 'mechanical_update_merge.py', 'mechanical_update_pat.py', 'D19.json'):
             with self.subTest(refused=name):
                 proc, files = self.run_fetch(wrong=(name,))
                 self.assertNotEqual(proc.returncode, 0)
@@ -96,7 +96,7 @@ class ReceiptWorkflowTests(unittest.TestCase):
         self.refused(self.mutated('--exit-code "$EXIT_CODE"', '--exit-code 0'), 'fetched writer')
         self.refused(self.mutated('          [ "$rc" -eq 0 ] || { echo "::error::the receipt is not a success (HOLD = 2, MERGED_UNVERIFIED = 3, MERGE_OUTCOME_UNKNOWN = 4): the run fails"; exit 1; }\n',
                                   '          exit 0\n'), 'fetched writer')
-        self.refused(self.mutated('pipeline/scripts/mechanical_update_merge_receipt.py pipeline/mechanical-update/D19.json', 'pipeline/mechanical-update/D19.json'), 'receipt writer')
+        self.refused(self.mutated('pipeline/scripts/mechanical_update_merge_receipt.py pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json', 'pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json'), 'receipt writer')
 
     def test_record_runs_after_merge_whatever_it_did_and_uploads_once(self):
         self.refused(self.mutated("    if: ${{ always() && !cancelled() }}\n", "    if: ${{ success() }}\n"), 'whatever it did')
