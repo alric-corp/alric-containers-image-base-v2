@@ -4,8 +4,8 @@ The contract is closed and offline. It holds the lines that the security of the 
 
 - the only trigger is workflow_dispatch: no pull_request, pull_request_target, push, schedule, workflow_run or
   workflow_call, so no content of a pull request starts a run;
-- only the merge job has id-token (write), only to assume the isolated PAT reader role named by the repository variable
-  MECHANICAL_UPDATE_AWS_ROLE_ARN; no other job has it, no access key exists, and no account, ARN or role is written here;
+- only the merge job has id-token (write), only to assume the shared OIDC role of the pipeline, named by the repository variable
+  FACTORY_V2_DEV_OPERATOR_ROLE_ARN; no other job has it, no access key exists, and no account, ARN or role is written here;
 - verify has only contents, pull-requests, checks and actions in read, and **no secret** in the whole job, nor
   ``secrets: inherit``; the pull request tree is checked out only as data, in the folder ``candidate``, and no
   step runs, imports or installs anything from it; the code that runs is under ``trusted``;
@@ -34,10 +34,9 @@ TEXT = WORKFLOW.read_text(encoding='utf-8')
 PAT = 'FACTORY_MECHANICAL_UPDATE_PAT'
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/upload-artifact')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
-ENVIRONMENT = 'factory-pat-read'
 AWS_ACTION = 'aws-actions/configure-aws-credentials'
 WRAPPER = 'mechanical_update_pat.py'
-FORBIDDEN_TEXT = ('OPERATOR_ROLE_ARN', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id',
+FORBIDDEN_TEXT = ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'pat-read', 'environment:', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id',
                   'aws-secret-access-key', 'aws-session-token', 'arn:aws', 'secrets.', 'secrets: inherit', 'continue-on-error', 'cron', 'pull_request_target', 'uses: ./',
                   'pip install', 'pip3 install', 'setup-python')
 
@@ -93,7 +92,7 @@ def problems(text):
     if len(merge_uses) != 1 or not re.fullmatch(re.escape(AWS_ACTION) + r'@[0-9a-f]{40}( .*)?', merge_uses[0]):
         out.append('merge must not check anything out nor use any action but the pinned AWS credentials one')
     aws_step = next((step for step in steps(merge) if str(step.get('uses', '')).startswith(AWS_ACTION)), None)
-    if aws_step is None or aws_step.get('with', {}).get('role-to-assume') != '${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}' \
+    if aws_step is None or aws_step.get('with', {}).get('role-to-assume') != '${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}' \
             or aws_step['with'].get('aws-region') != 'us-east-1' or set(aws_step['with']) - {'role-to-assume', 'aws-region', 'role-duration-seconds', 'mask-aws-account-id'}:
         out.append('the AWS step must assume only the role of the repository variable, in us-east-1, with no access key')
     if 'artifact' in merge_text.replace('upload-artifact', ''):
@@ -107,7 +106,7 @@ def problems(text):
     else:
         env = pat_steps[0].get('env', {})
         if env.get('MECHANICAL_UPDATE_PAT_SECRET_ID') != '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}' \
-                or env.get('MECHANICAL_UPDATE_AWS_ROLE_ARN') != '${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}':
+                or env.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN') != '${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}':
             out.append('the PAT step must take the secret id and the role from the repository variables')
     names_of_merge = [s.get('name', '') for s in steps(merge)]
     check = next((s for s in steps(merge) if WRAPPER + '" check-config' in s.get('run', '')), None)
@@ -157,8 +156,8 @@ def problems(text):
     decide_step = next((s for s in steps(verify) if s.get('id') == 'decide'), None)
     if decide_step is None or not all(flag in decide_step.get('run', '') for flag in ('--run-id', '--run-attempt', '--workflow-ref', '--trusted-sha')):
         out.append('verify must write the run, the attempt, the workflow and the trusted SHA into the decision')
-    if verify.get('environment') is not None or merge.get('environment') != ENVIRONMENT or text.count('environment:') != 1:
-        out.append('only the merge job declares an environment, the dedicated one, and only once')
+    if 'environment' in verify or 'environment' in merge or 'environment' in record or text.count('environment:') != 0:
+        out.append('no job declares an environment: it would change the OIDC subject the shared role trusts')
     guard = next((st for st in steps(merge) if st.get('id') == 'guard'), None)
     if guard is None or steps(merge)[0] is not guard or 'if' in guard:
         out.append('the first step of merge must be the unconditional activation guard')
@@ -260,16 +259,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated(other, extra), 'PAT')
         plain = other.replace('DECISION:', f'{PAT}: x\n          DECISION:', 1)
         self.refused(self.mutated(other, plain), 'PAT')  # even a plain value: the PAT is named in no merge step
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}\n          DECISION_SHA256',
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DECISION_SHA256',
                                   '          GH_TOKEN: ${{ secrets.OTHER }}\n          DECISION_SHA256'), 'PAT')
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}\n          DECISION_SHA256',
-                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}\n          DECISION_SHA256'), 'repository variables')
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DECISION_SHA256',
+                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DECISION_SHA256'), 'repository variables')
         self.refused(self.mutated('python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout', 'python3 -B "$RUNNER_TEMP/exec/other.py" run --child-stdout'), 'through the wrapper')
 
     def test_the_pat_configuration_is_checked_before_the_role_is_assumed_and_the_role_comes_from_the_variable(self):
         step = "      - name: Validate the PAT configuration (fail closed)\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n"
         self.refused(self.mutated(step, "      - name: Validate the PAT configuration (fail closed)\n"), 'guard output')
-        self.refused(self.mutated('role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
+        self.refused(self.mutated('role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
         self.refused(self.mutated('aws-region: us-east-1', 'aws-region: us-west-2'), 'AWS step')
         self.refused(self.mutated('          role-duration-seconds: 900\n', '          role-duration-seconds: 900\n          aws-access-key-id: x\n'), 'AWS step')
         self.refused(self.mutated('run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config', 'run: "true"'), 'validate the PAT configuration')
@@ -406,11 +405,12 @@ class WorkflowContractTests(unittest.TestCase):
                     said = 'the trusted SHA is not a commit' in done.stdout + done.stderr
                     self.assertEqual((done.returncode == 2 and said), refused, (done.returncode, done.stdout, done.stderr))
 
-    def test_the_environment_is_the_dedicated_one_and_only_in_the_merge_job(self):
-        self.refused(self.mutated('    environment: factory-pat-read\n', ''), 'environment')
-        self.refused(self.mutated('    environment: factory-pat-read\n', '    environment: production\n'), 'environment')
-        self.refused(self.mutated('    environment: factory-pat-read\n', '    environment: factory-mechanical-update\n'), 'environment')
-        self.refused(self.mutated('  verify:\n    name: Verify\n', '  verify:\n    name: Verify\n    environment: factory-pat-read\n'), 'environment')
+    def test_no_job_declares_an_environment(self):
+        anchor = '    timeout-minutes: 10\n    permissions:\n      contents: read\n      id-token: write\n'
+        for name in ('factory-pat-read', 'production', 'factory-mechanical-update'):
+            self.refused(self.mutated(anchor, f'    timeout-minutes: 10\n    environment: {name}\n    permissions:\n      contents: read\n      id-token: write\n'), 'no job declares an environment')
+        self.refused(self.mutated('  verify:\n    name: Verify\n', '  verify:\n    name: Verify\n    environment: factory-pat-read\n'), 'no job declares an environment')
+        self.refused(self.mutated('  record:\n    name: Record\n', '  record:\n    name: Record\n    environment: production\n'), 'no job declares an environment')
 
     def test_every_merge_step_after_the_guard_waits_for_it(self):
         self.refused(self.mutated("        if: ${{ steps.guard.outputs.enabled == 'true' }}\n        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA", "        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          TRUSTED_SHA"), 'guard output')

@@ -3,7 +3,7 @@
 # dispatches this workflow with the identities below) or, as the recovery path, a person with the very same inputs.
 # It has no AWS, no OIDC token and no role.
 #
-# Two jobs, one credential, never mixed (a third, without any credential, only uploads the receipt) (decision 7270493726 of the #218: the same PAT and the same Environment as the merge,
+# Two jobs, one credential, never mixed (a third, without any credential, only uploads the receipt) (decision 7270493726 of the #218: the same PAT as the merge, no Environment,
 # two separate jobs):
 #   produce  reads only: contents and actions, with the token of this run. It receives no secret. It checks out the develop at
 #            the SHA the API shows (the code of the producer, the generator, the policy and the package builder), downloads the
@@ -229,7 +229,6 @@ jobs:
     if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.produce.outputs.result == 'PRODUCED' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: factory-pat-read
     permissions:
       contents: read
       id-token: write
@@ -284,14 +283,14 @@ jobs:
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
-          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
         run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
 
-      - name: Assume the isolated PAT reader role by OIDC (no access key)
+      - name: Assume the shared OIDC role (no access key)
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
         with:
-          role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
           aws-region: us-east-1
           role-duration-seconds: 900
           mask-aws-account-id: true
@@ -301,7 +300,7 @@ jobs:
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
-          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
           PACKAGE_SHA256: ${{ needs.produce.outputs.package_sha256 }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}

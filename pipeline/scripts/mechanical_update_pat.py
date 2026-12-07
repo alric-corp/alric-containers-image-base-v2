@@ -7,9 +7,9 @@ Two subcommands, both fail closed (a refusal is a non-zero exit with a fixed cod
   environment of that one child. The child stdout goes to ``--child-stdout``; the stdout of this process carries only the
   ``::add-mask::`` line. The value is never written to a file, an output, an artifact or a cache, and never printed.
 
-The AWS credentials come from the OIDC step of the job (the isolated role of the Environment ``factory-pat-read``); no access key is
+The AWS credentials come from the OIDC step of the job (the shared OIDC role of the pipeline, from the repository variable ``FACTORY_V2_DEV_OPERATOR_ROLE_ARN``); no access key is
 read or accepted here. The child does not receive the AWS credentials or the secret id. The module holds no account number, no ARN and no
-secret name: both come from the repository variables ``MECHANICAL_UPDATE_PAT_SECRET_ID`` and ``MECHANICAL_UPDATE_AWS_ROLE_ARN``.
+secret name: both come from the repository variables ``MECHANICAL_UPDATE_PAT_SECRET_ID`` and ``FACTORY_V2_DEV_OPERATOR_ROLE_ARN`` (the second already exists for the other workflows).
 shortcut: the PAT format check accepts only the classic (ghp_) and fine-grained (github_pat_) forms; widen it when the Owner changes the kind.
 """
 import argparse
@@ -20,7 +20,7 @@ import sys
 
 REGION = 'us-east-1'
 SECRET_VAR = 'MECHANICAL_UPDATE_PAT_SECRET_ID'
-ROLE_VAR = 'MECHANICAL_UPDATE_AWS_ROLE_ARN'
+ROLE_VAR = 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN'
 CREDENTIAL_ENV = 'FACTORY_MECHANICAL_UPDATE_PAT'
 SECRET_ID = re.compile(r'[A-Za-z0-9/_+=.@-]{1,512}|arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}')
 ROLE_ARN = re.compile(r'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}')

@@ -4,12 +4,12 @@ Closed and offline. The lines the security of the opening rests on:
 
 - the only trigger is workflow_dispatch, with exactly the eight inputs of the contract of the #218 (the decision ZIP and the PIN
   request ZIP are two identities); no content trigger, no schedule, no workflow_run;
-- id-token only in ``open``, only to assume the isolated PAT reader role of the repository variable MECHANICAL_UPDATE_AWS_ROLE_ARN; no access
+- id-token only in ``open``, only to assume the shared OIDC role of the pipeline, named by the repository variable FACTORY_V2_DEV_OPERATOR_ROLE_ARN; no access
   key, no ``secrets.*`` context, no account or ARN written here; no local action; every action is pinned by a commit SHA;
 - ``produce`` has contents and actions in read, **no secret** and no environment; the only checkout is the trusted code; every
   script it runs is under ``trusted/`` and the request ZIP is read as data;
 - ``open`` needs produce, runs only when MECHANICAL_UPDATE_ENABLED is exactly ``true``, from the develop and with a PRODUCED
-  package; it is in the Environment factory-pat-read, **uses one action only (the pinned AWS credentials step) and checks nothing out**,
+  package; it declares no Environment, **uses one action only (the pinned AWS credentials step) and checks nothing out**,
   and reads the PAT from AWS Secrets Manager in the single step that runs the opener, through the wrapper; it fetches the opener, the eligibility module, the merge module and
   the policy from the protected SHA and compares each with its git object id;
 - ``record`` has no secret and no environment: it only uploads the receipt that ``open`` published as an output.
@@ -29,7 +29,7 @@ INPUTS = {'unit', 'key', 'decision_run', 'decision_attempt', 'decision_artifact_
           'request_artifact_sha256'}
 AWS_ACTION = 'aws-actions/configure-aws-credentials'
 WRAPPER = 'mechanical_update_pat.py'
-FORBIDDEN_TEXT = ('OPERATOR_ROLE_ARN', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id', 'aws-secret-access-key',
+FORBIDDEN_TEXT = ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'pat-read', 'environment:', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id', 'aws-secret-access-key',
                   'aws-session-token', 'arn:aws', 'secrets.', 'secrets: inherit',
                   'continue-on-error', 'cron', 'pull_request_target', 'uses: ./', 'pip install', 'pip3 install', 'setup-python')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
@@ -78,18 +78,20 @@ def problems(text):
     cond = jobs['open'].get('if', '')
     if not all(part in cond for part in ("vars.MECHANICAL_UPDATE_ENABLED == 'true'", "github.ref == 'refs/heads/develop'", "needs.produce.outputs.result == 'PRODUCED'")):
         out.append('open must run only when enabled, on the develop and with a produced package')
-    if jobs['open'].get('environment') != 'factory-pat-read' or jobs['open'].get('permissions') != {'contents': 'read', 'id-token': 'write'}:
-        out.append('open must be in the environment factory-pat-read with contents in read and id-token in write, and nothing else')
+    if 'environment' in jobs['open'] or text.count('environment:') != 0:
+        out.append('open must declare no environment: it would change the OIDC subject the shared role trusts')
+    if jobs['open'].get('permissions') != {'contents': 'read', 'id-token': 'write'}:
+        out.append('open must have contents in read and id-token in write, and nothing else')
     if text.count('id-token') != 1 or 'id-token' not in open_:
         out.append('only the open job may have id-token, once')
     open_uses = re.findall(r'uses:\s*(\S+)', open_)
     if len(open_uses) != 1 or not re.fullmatch(re.escape(AWS_ACTION) + r'@[0-9a-f]{40}', open_uses[0]) or 'actions/checkout' in open_:
         out.append('open must use no action but the pinned AWS credentials one, nor check anything out')
-    if 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}' not in open_ or 'aws-region: us-east-1' not in open_:
+    if 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}' not in open_ or 'aws-region: us-east-1' not in open_:
         out.append('the AWS step must assume only the role of the repository variable, in us-east-1')
     if 'secrets.' in text or PAT in open_:
         out.append('the PAT must come from no secret context and be named in no open step: the wrapper hands it to the opener')
-    opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ vars\.MECHANICAL_UPDATE_PAT_SECRET_ID \}}\}}\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: \$\{{\{{ vars\.MECHANICAL_UPDATE_AWS_ROLE_ARN \}}\}}\n', open_)
+    opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ vars\.MECHANICAL_UPDATE_PAT_SECRET_ID \}}\}}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: \$\{{\{{ vars\.FACTORY_V2_DEV_OPERATOR_ROLE_ARN \}}\}}\n', open_)
     if open_.count(WRAPPER + '" run --child-stdout "$RUNNER_TEMP/exec/open-result.json" -- \\\n            python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py"') != 1 or not opener:
         out.append('the PAT must be read once, in the step that runs the opener, through the wrapper and from the repository variables')
     open_steps = re.split(r'(?m)^      - name: ', open_)[1:]
@@ -186,17 +188,18 @@ class OpenWorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated(other, other + f'          {PAT}: ${{{{ secrets.X }}}}\n'), 'PAT')
         self.refused(self.mutated(other, other + f'          {PAT}: plain\n'), 'PAT')  # named in no open step, even with a plain value
         self.refused(self.mutated('  record:\n    name: Record\n', f'  record:\n    name: Record\n    env:\n      X: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}\n          PACKAGE_SHA256',
-                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}\n          PACKAGE_SHA256'), 'repository variables')
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          PACKAGE_SHA256',
+                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          PACKAGE_SHA256'), 'repository variables')
         self.refused(self.mutated('python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout', 'python3 -B "$RUNNER_TEMP/exec/other.py" run --child-stdout'), 'through the wrapper')
 
     def test_open_has_the_identity_only_in_its_own_job_and_in_the_right_order(self):
-        self.refused(self.mutated('    environment: factory-pat-read\n', ''), 'environment factory-pat-read')
-        self.refused(self.mutated('    environment: factory-pat-read\n', '    environment: factory-mechanical-update\n'), 'environment factory-pat-read')
-        self.refused(self.mutated('      id-token: write\n', ''), 'environment factory-pat-read')
-        self.refused(self.mutated('      id-token: write\n', '      id-token: read\n'), 'environment factory-pat-read')
+        anchor = '    timeout-minutes: 10\n    permissions:\n      contents: read\n      id-token: write\n'
+        for name in ('factory-pat-read', 'factory-mechanical-update', 'production'):
+            self.refused(self.mutated(anchor, f'    timeout-minutes: 10\n    environment: {name}\n    permissions:\n      contents: read\n      id-token: write\n'), 'declare no environment')
+        self.refused(self.mutated('      id-token: write\n', ''), 'id-token in write')
+        self.refused(self.mutated('      id-token: write\n', '      id-token: read\n'), 'id-token in write')
         self.refused(self.mutated('      contents: read\n      actions: read\n    steps:\n      - name: Collect the receipt', '      contents: read\n      actions: read\n      id-token: write\n    steps:\n      - name: Collect the receipt'), 'only the open job may have id-token')
-        self.refused(self.mutated('role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
+        self.refused(self.mutated('role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
         self.refused(self.mutated('aws-region: us-east-1', 'aws-region: us-west-2'), 'AWS step')
         self.refused(self.mutated('          role-duration-seconds: 900\n', '          role-duration-seconds: 900\n          aws-access-key-id: x\n'), 'forbidden text')
         self.refused(self.mutated('run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config', 'run: "true"'), 'validate the PAT configuration')

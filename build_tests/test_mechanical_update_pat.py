@@ -16,8 +16,8 @@ import mechanical_update_pat as pat  # noqa: E402
 
 TOKEN = 'ghp_' + 'F1xtureNotARealToken0123456789abcdefgh'  # 40 chars, fixture
 SECRET_ID = 'fixture-prefix/github/mechanical-update'
-ROLE = 'arn:aws:iam::' + '0' * 12 + ':role/fixture-pat-reader'
-ENV = {'MECHANICAL_UPDATE_PAT_SECRET_ID': SECRET_ID, 'MECHANICAL_UPDATE_AWS_ROLE_ARN': ROLE, 'PATH': '/usr/bin', 'AWS_ACCESS_KEY_ID': 'FIXTUREKEYID',
+ROLE = 'arn:aws:iam::' + '0' * 12 + ':role/fixture-shared-role'
+ENV = {'MECHANICAL_UPDATE_PAT_SECRET_ID': SECRET_ID, 'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE, 'PATH': '/usr/bin', 'AWS_ACCESS_KEY_ID': 'FIXTUREKEYID',
        'AWS_SECRET_ACCESS_KEY': 'fixture-secret', 'AWS_SESSION_TOKEN': 'fixture-session', 'ACTIONS_ID_TOKEN_REQUEST_URL': 'https://fixture.invalid',
        'RUNNER_TEMP': '/tmp/fixture'}
 MERGE = ROOT / '.github/workflows/mechanical-update.yml'
@@ -54,9 +54,9 @@ class ConfigTests(unittest.TestCase):
     def test_absent_empty_blank_or_malformed_variables_refuse(self):
         for var, value, reason in (('MECHANICAL_UPDATE_PAT_SECRET_ID', None, 'SECRET_ID_MISSING'), ('MECHANICAL_UPDATE_PAT_SECRET_ID', '', 'SECRET_ID_MISSING'),
                                    ('MECHANICAL_UPDATE_PAT_SECRET_ID', '  ', 'SECRET_ID_MISSING'), ('MECHANICAL_UPDATE_PAT_SECRET_ID', 'a/*', 'SECRET_ID_INVALID'),
-                                   ('MECHANICAL_UPDATE_PAT_SECRET_ID', 'a b', 'SECRET_ID_INVALID'), ('MECHANICAL_UPDATE_AWS_ROLE_ARN', None, 'ROLE_ARN_MISSING'),
-                                   ('MECHANICAL_UPDATE_AWS_ROLE_ARN', '', 'ROLE_ARN_MISSING'), ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'arn:aws:iam::1:role/x', 'ROLE_ARN_INVALID'),
-                                   ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'arn:aws:iam::' + '0' * 12 + ':role/*', 'ROLE_ARN_INVALID')):
+                                   ('MECHANICAL_UPDATE_PAT_SECRET_ID', 'a b', 'SECRET_ID_INVALID'), ('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', None, 'ROLE_ARN_MISSING'),
+                                   ('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', '', 'ROLE_ARN_MISSING'), ('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'arn:aws:iam::1:role/x', 'ROLE_ARN_INVALID'),
+                                   ('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', 'arn:aws:iam::' + '0' * 12 + ':role/*', 'ROLE_ARN_INVALID')):
             env = dict(ENV)
             if value is None:
                 del env[var]
@@ -70,7 +70,7 @@ class ConfigTests(unittest.TestCase):
         runner = Runner()
         self.assertEqual(run_main(['check-config'], runner)[0], 0)
         env = dict(ENV)
-        env['MECHANICAL_UPDATE_AWS_ROLE_ARN'] = ''
+        env['FACTORY_V2_DEV_OPERATOR_ROLE_ARN'] = ''
         code, out, err = run_main(['check-config'], runner, env)
         self.assertEqual(code, 64)
         self.assertIn('ROLE_ARN_MISSING', err)
@@ -144,7 +144,7 @@ class RunTests(unittest.TestCase):
         for name in kw['env']:
             self.assertFalse(name.startswith(('AWS_', 'ACTIONS_ID_TOKEN')), name)
         self.assertNotIn('MECHANICAL_UPDATE_PAT_SECRET_ID', kw['env'])
-        self.assertNotIn('MECHANICAL_UPDATE_AWS_ROLE_ARN', kw['env'])
+        self.assertNotIn('FACTORY_V2_DEV_OPERATOR_ROLE_ARN', kw['env'])
         self.assertNotIn('stdout', runner.calls[0][1])  # the aws answer is captured, not streamed to the log
 
     def test_the_exit_of_the_child_is_the_exit(self):
@@ -204,8 +204,10 @@ def problems(text, pat_job):
     for name, body in jobs.items():
         if name != pat_job and ('id-token' in body or 'environment:' in body or 'configure-aws-credentials' in body or 'mechanical_update_pat' in body):
             out.append(f'{name} touches OIDC, the environment or the PAT')
-    if '    environment: factory-pat-read\n' not in job:
-        out.append('environment')
+    if 'environment:' in text:
+        out.append('an environment changes the OIDC subject; the shared role trusts the ref')
+    if 'MECHANICAL_UPDATE_AWS_ROLE_ARN' in text or 'pat-read' in text or 'pat-reader' in text:
+        out.append('the isolated role or environment of the superseded design')
     if '      id-token: write\n' not in job or '      contents: read\n' not in job:
         out.append('permissions')
     if f"    if: ${{{{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && " not in job or '.result ==' not in job.split('runs-on')[0]:
@@ -217,7 +219,7 @@ def problems(text, pat_job):
             out.append(f'action not pinned or not admitted: {use}')
     if 'actions/checkout' in job or 'actions/cache' in text or 'upload-artifact' in job or 'GITHUB_ENV' in job:
         out.append('the PAT job checks out, caches, uploads or writes the environment')
-    if 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}' not in job or 'aws-region: us-east-1' not in job:
+    if 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}' not in job or 'aws-region: us-east-1' not in job:
         out.append('role or region')
     i_check, i_role, i_run = (job.find(s) for s in ('mechanical_update_pat.py" check-config', 'configure-aws-credentials@', 'mechanical_update_pat.py" run '))
     if not 0 < i_check < i_role < i_run:
@@ -241,12 +243,13 @@ class WorkflowTests(unittest.TestCase):
     def test_unauthorized_workflow_shapes_are_refused(self):
         for path, job in self.CASES:
             for name, old, new, word in (
-                    ('no environment', '    environment: factory-pat-read\n', '', 'environment'),
-                    ('shared environment', '    environment: factory-pat-read\n', '    environment: factory-mechanical-update\n', 'environment'),
+                    ('environment on the PAT job', '    timeout-minutes: 10\n    permissions:\n', '    timeout-minutes: 10\n    environment: factory-mechanical-update\n    permissions:\n', 'environment changes'),
+                    ('isolated environment', '    timeout-minutes: 10\n    permissions:\n', '    timeout-minutes: 10\n    environment: factory-pat-read\n    permissions:\n', 'environment changes'),
+                    ('isolated role variable', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'superseded'),
                     ('no id-token', '      id-token: write\n', '', 'permissions'),
-                    ('secret context', 'vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          MECHANICAL', 'secrets.X }}\n          MECHANICAL', 'secret context'),
+                    ('secret context', 'vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2', 'secrets.X }}\n          FACTORY_V2', 'secret context'),
                     ('unpinned action', 'aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1', 'aws-actions/configure-aws-credentials@v4', 'not pinned'),
-                    ('another role source', 'role-to-assume: ${{ vars.MECHANICAL_UPDATE_AWS_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER }}', 'role or region'),
+                    ('another role source', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER }}', 'role or region'),
                     ('access key', 'role-duration-seconds: 900\n', 'role-duration-seconds: 900\n          aws-access-key-id: x\n', 'access key'),
                     ('PR trigger', '\non:\n', '\non:\n  pull_request:\n', 'trigger'),
                     ('id-token in another job', '    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    permissions:\n      id-token: write\n', 'touches'),
@@ -273,7 +276,7 @@ class WorkflowTests(unittest.TestCase):
         for path, job in self.CASES:
             text = path.read_text(encoding='utf-8')
             self.assertEqual(text.count('id-token'), 1)
-            self.assertEqual(text.count('environment:'), 1)
+            self.assertEqual(text.count('environment:'), 0)
             self.assertEqual(text.count('configure-aws-credentials@'), 1)
 
 
