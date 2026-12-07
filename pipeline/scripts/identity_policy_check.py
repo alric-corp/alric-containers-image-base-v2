@@ -7,7 +7,8 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
        (``forbidden_in_production``) appears only in a class that ``rules.destructive_exempt_actions`` names, and
        only for the actions it names (the conformance test classes of CL-10 4.8); no name pattern exempts a class;
        the one exception is the read of the merge credential secret (A3): ``rules.secret_read_exempt_actions`` names
-       the class and the exact action, from the base only, and only ``auto_merge`` may use the class (V-4);
+       the class and the exact action, from the base only, the class holds exactly those actions and no other (any other action of any service, or
+       another spelling of the same one, is refused), and only ``auto_merge`` may use the class (V-4);
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
@@ -208,6 +209,13 @@ def check_role(matrix, rules):
                     findings.append(f"V-1 {item['id']}: forbidden service in {action}")
                 if action in rules['forbidden_actions']:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
+                closed = secret_map(rules).get(item['id'])
+                if closed is not None and action not in closed:
+                    # the class the base names is closed to the exact set the base gives it: any other action of any
+                    # service, and any other spelling of the same action, is refused (IAM reads the service prefix
+                    # without case, so a literal comparison against a permitted service is not enough)
+                    findings.append(f"V-1 {item['id']}: action {action!r} is outside the exact set of "
+                                    f"rules.secret_read_exempt_actions for this class")
                 if action in rules['forbidden_in_production']:
                     allowed = exempt_map(rules).get(item['id'], frozenset())
                     if item['id'] in production or (item['id'] not in exempt_map(rules)) or (
