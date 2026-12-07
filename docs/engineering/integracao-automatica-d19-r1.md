@@ -17,7 +17,7 @@ Os três papéis da D19-R1 §3 são separados por código e por credencial. Este
 | --- | --- | --- | --- |
 | Gerador do PR | #255/#257 e o detector (#215), fora deste item | abre o PR com versão, hashes e pins | a do gerador, sem permissão de merge |
 | Verificador independente | `mechanical_update_eligibility.decide` | decide ELIGIBLE ou HOLD, só com dados | só leitura |
-| Executor de merge | `mechanical_update_merge.execute` | relê o PR vivo, confere e mescla | a única com escrita na `develop`: a Fine-grained PAT `FACTORY_MECHANICAL_UPDATE_PAT` (decisão definitiva do Owner; sem GitHub App), nunca administradora nem com bypass |
+| Executor de merge | `mechanical_update_merge.execute` | relê o PR vivo, confere e mescla | a única com escrita na `develop`: a Fine-grained PAT da automação (decisão definitiva do Owner; sem GitHub App), guardada só no Secrets Manager e lida pela role compartilhada por OIDC (decisão A3), nunca administradora nem com bypass |
 
 O corte 2 acrescenta os dois workflows e as linhas deles nos arquivos compartilhados (matriz de identidades, inventário, dependências, retenção de artefatos e `docs/technical/03-workflows.md`). Fica de fora por pedido da transferência: só linhas próprias, em commits separados.
 
@@ -82,7 +82,7 @@ Uma leitura imediatamente antes do merge **não** elimina a corrida da base: a `
 
 ## Credencial: Fine-grained PAT
 
-Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escrita é uma Fine-grained PAT, no segredo `FACTORY_MECHANICAL_UPDATE_PAT`, criada pelo Owner e guardada **só** no Environment dedicado `factory-mechanical-update` (nunca como segredo de repositório, que qualquer workflow de qualquer branch pode ler). O corte 2 a entrega só ao job `merge`, que declara esse Environment; o job `verify` usa o token de leitura do run e nunca a recebe. Ausente, inválida ou expirada, a credencial resulta em HOLD (`CREDENTIAL_ABSENT`, `CREDENTIAL_REJECTED`), sem caminho alternativo. A PAT autentica o merge, então o merge dispara a CI de push e a continuação da Factory (o `GITHUB_TOKEN` não dispara novos workflows).
+Decisão definitiva do Owner: **não haverá GitHub App**. A credencial de escrita é uma Fine-grained PAT, criada pelo Owner e guardada **só** no AWS Secrets Manager, sem cópia permanente nos segredos do GitHub Actions (decisão A3 definitiva do Owner, que substitui o Environment Secret). Os jobs `merge` e `open` obtêm o token OIDC, assumem a role compartilhada existente, sem Environment e sem role isolada, leem o valor do único segredo (classe S-1 da matriz de identidades, só `secretsmanager:GetSecretValue`) num passo próprio e o entregam só ao ambiente do processo que mescla ou abre o PR, com o valor mascarado. O Owner gera a PAT no GitHub e a insere no Secrets Manager; nenhum agente a lê, pede ou recebe. O job `verify` usa o token de leitura do run e nunca a recebe. Limite: a trust da role não distingue workflow nem Environment, então qualquer job que assuma a role poderia ler o mesmo segredo (lacuna G-9 da matriz de identidades); o que o limita é a matriz e o verificador de identidade, não o IAM. Ausente, inválida ou expirada, a credencial resulta em HOLD (`CREDENTIAL_ABSENT`, `CREDENTIAL_REJECTED`), sem caminho alternativo. A PAT autentica o merge, então o merge dispara a CI de push e a continuação da Factory (o `GITHUB_TOKEN` não dispara novos workflows).
 
 ## O que a garantia não cobre
 
@@ -136,10 +136,10 @@ Os seis cenários são provados em execução real, depois da revisão e de auto
 ## Configuração que o Owner precisa fazer (nada foi alterado por este corte)
 
 1. Criar uma **Fine-grained PAT** de uma conta que **não** seja administradora do repositório e não esteja em lista de bypass, restrita a este repositório, com o mínimo para mesclar: Contents (escrita), Pull requests (escrita), Checks e Metadata (leitura). Sem permissão de administração.
-2. Criar o **Environment** `factory-mechanical-update`, com regra de implantação restrita à branch `develop` ("Selected branches": só `develop`), e guardar a PAT nele como `FACTORY_MECHANICAL_UPDATE_PAT`. **Não** a guarde como segredo de repositório: um workflow de qualquer branch a leria. Sem revisores obrigatórios, para não exigir humano por execução saudável.
+2. Inserir a PAT, gerada por ele, no segredo do Secrets Manager criado para esse fim (decisão A3 definitiva). **Não** a guarde como segredo de repositório nem de Environment do GitHub: a PAT não tem cópia permanente nos segredos do GitHub Actions. A role compartilhada precisa da permissão de leitura desse único segredo (a mudança de IAM é do Owner). Sem revisores obrigatórios, para não exigir humano por execução saudável.
 3. **Ou** ligar `enforce_admins` na proteção da `develop`. Sem um dos dois (conta sem bypass, ou `enforce_admins` ligado), a proteção não barra uma credencial que a contorna, e a garantia da base cai para o read-back.
 4. Informar o id numérico da conta da automação para a lista `authors` de `pipeline/mechanical-update/D19.json` (a coordenação o registra por PR revisado).
-5. **Precondição da ativação, antes do item 6:** o corte 2b (a seção acima, em código) integrado, e a **prova hospedada dos seis cenários** (a seção anterior), inclusive a recusa da PAT ao mesclar sem os checks exigidos (D19-R2). Sem as duas, a variável não se define. O Environment e a PAT dos itens 1 e 2 são a condição para essa prova existir.
+5. **Precondição da ativação, antes do item 6:** o corte 2b (a seção acima, em código) integrado, e a **prova hospedada dos seis cenários** (a seção anterior), inclusive a recusa da PAT ao mesclar sem os checks exigidos (D19-R2). Sem as duas, a variável não se define. A PAT dos itens 1 e 2 no Secrets Manager e a leitura permitida à role são a condição para essa prova existir.
 6. Só quando decidir ativar: definir a variável `MECHANICAL_UPDATE_ENABLED` com o valor exato `true` (minúsculas: a ativação é conferida byte a byte num passo, e `TRUE` não liga). Este corte não a define.
 
 ## Contrato do gerador consumido (v3) e como o PR é conferido contra a pasta candidata

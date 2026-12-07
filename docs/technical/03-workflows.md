@@ -1160,12 +1160,12 @@ igual a `true`; essa variável não existe hoje, então a chamada automática es
   dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
   token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
   workflow e o SHA do código confiável que a escreveram.
-- `merge` (`needs: verify`; só `contents` em leitura): **não usa nenhuma action, não faz checkout e não executa artefato**.
+- `merge` (`needs: verify`; `contents` em leitura e `id-token: write`): a única action é a de credenciais AWS (fixada por SHA), **não faz checkout e não executa artefato**.
   Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
   pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
   executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
-  base decidido. O job declara o Environment dedicado `factory-mechanical-update`, com regra de branch só para a `develop`, e
-  só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. O primeiro passo compara a ativação e a ref byte a
+  base decidido. O job assume por OIDC a role compartilhada, sem Environment (decisão A3 definitiva), e
+  só ele (com o `open`) lê a PAT no Secrets Manager, num passo próprio, entregue só ao ambiente do processo que mescla. O primeiro passo compara a ativação e a ref byte a
   byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
@@ -1211,8 +1211,8 @@ Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasc
   e o abridor responde `NOOP`; com outros bytes é `RELEASE_PRESENT_AND_DIFFERENT`. Toda recusa anterior ao `open` (pedido não selecionado, HOLD do
   `produce`, ou `MECHANICAL_UPDATE_DISABLED` quando a variável não é `true` na `develop`) escreve o recibo `HOLD` (`exit` `"2"`, a chave, as duas origens e os
   motivos, por `mechanical_update_receipt.py`), o sela no artifact do `produce` e termina o run em falha.
-- `open` (Environment `factory-mechanical-update`, mesma PAT do merge, em um passo; `contents: read`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
-  `develop`, com pacote `PRODUCED`. Sem action e sem checkout; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
+- `open` (OIDC e a role compartilhada, sem Environment, mesma PAT do merge lida do Secrets Manager em um passo; `contents: read` e `id-token: write`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
+  `develop`, com pacote `PRODUCED`. Sem checkout e só com a action de credenciais AWS; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
   com o `git hash-object`; roda `mechanical_update_open.py`. Resultados: `OPENED`, `EXISTING`, `NOOP` (saída 0, run verde), `HOLD` (2) e `OPEN_INCOMPLETE` (3), vermelhos.
   O recibo vem do mesmo escritor (buscado do SHA confiável): uma resposta ausente depois que o abridor rodou, ou que discorda da própria saída, é
   `OPEN_INCOMPLETE` (3), nunca run verde; um abridor que nem rodou é `HOLD`.

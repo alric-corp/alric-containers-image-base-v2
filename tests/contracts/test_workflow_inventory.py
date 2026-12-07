@@ -75,9 +75,12 @@ NAMES = re.compile(r'`[a-z0-9][a-z0-9-]*`(?:(?:, | e )`[a-z0-9][a-z0-9-]*`)*')
 # The amendment of 2026-11-19 (#210, D15) adds the readers outside the group: consumer-smoke-dev.
 # The amendment of 2026-11-20 (#219, D20 and D51) adds a writer: approve-policy-dev.
 # The retirement of 2026-11-23 (#219, slice 1b-2) takes a writer out: approve-dev, the approval given by a person.
+# The decision A3 of 2026-12-06 (#218) adds two workflows outside the group: mechanical-update and
+# mechanical-update-open read one secret through the shared role (class S-1) and touch no destination.
 STATED = ('factory-v2-destination-DEV',
           ('promote-dev', 'release-register-dev', 'sign-dev', 'build-scan-publish-dev', 'approve-policy-dev'),
-          ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance'),
+          ('ki08-s3-conformance', 'ki10-ecr-conformance', 'ki11-ecr-model-conformance', 'mechanical-update',
+           'mechanical-update-open'),
           ('inspect-dev', 'health-collect-dev', 'independent-read-dev', 'cycle-observe-dev'),
           ('aws-readonly-proof', 'consumer-smoke-dev'))
 
