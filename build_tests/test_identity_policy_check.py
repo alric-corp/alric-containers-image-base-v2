@@ -2203,6 +2203,52 @@ class SecretReadOnlyForTheMergeCredential(unittest.TestCase):
         self.assertTrue(messages(found, 'V-3 auto_merge'))
 
 
+class SecretClassIsClosedToTheExactSetOfTheBase(unittest.TestCase):
+    """Codex A (#427, 7472568583): the class the base names holds the exact actions the base gives it, and nothing else."""
+
+    OUTSIDE = 'is outside the exact set of rules.secret_read_exempt_actions'
+
+    def judged(self, mutate, needs=None):
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'].extend(mutate)
+        if needs is not None:
+            function(matrix, 'auto_merge')['needs']['S-1'].extend(needs)
+        return ipc.verify(matrix, MATRIX)
+
+    def test_the_exact_set_alone_is_clean(self):
+        self.assertEqual(messages(self.judged([]), 'V-1'), [])
+
+    def test_a_read_of_an_allowed_service_is_refused_in_the_class_and_in_the_need(self):
+        found = self.judged(['s3:GetObject'], ['s3:GetObject'])
+        self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and 's3:GetObject' in item], found)
+
+    def test_a_write_of_an_allowed_service_is_refused_even_without_a_need(self):
+        found = self.judged(['s3:PutObject'])           # declared in the class and in no function need
+        self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and 's3:PutObject' in item], found)
+
+    def test_another_spelling_of_the_same_action_is_refused(self):
+        for spelling in ('SecretsManager:GetSecretValue', 'secretsmanager:getsecretvalue', 'SECRETSMANAGER:GetSecretValue'):
+            with self.subTest(spelling=spelling):
+                found = self.judged([spelling])
+                self.assertTrue([item for item in found if item.startswith('V-1 S-1') and self.OUTSIDE in item and spelling in item], found)
+        matrix = with_secret_class(MATRIX)
+        klass(matrix, 'S-1')['actions'] = ['SecretsManager:GetSecretValue']        # in place of the exact action
+        self.assertTrue([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item])
+
+    def test_a_class_the_base_does_not_name_is_not_closed_by_this_rule(self):
+        # the rule closes only the class of the map; another class keeps its own checks (V-1, V-3, V-4 and the others)
+        matrix = copy.deepcopy(MATRIX)
+        klass(matrix, 'P-1')['actions'] = list(klass(matrix, 'P-1')['actions']) + ['s3:GetObject']
+        self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
+
+    def test_the_step_that_lands_the_key_has_no_class_to_close(self):
+        # PR-1 shape: the base gives the key and the matrix declares no S-1 yet, so nothing is declared and nothing is refused
+        matrix = copy.deepcopy(MATRIX)
+        matrix['role']['classes'] = [item for item in matrix['role']['classes'] if item['id'] != 'S-1']
+        function(matrix, 'auto_merge')['needs'].pop('S-1', None)
+        self.assertEqual([item for item in ipc.verify(matrix, MATRIX) if self.OUTSIDE in item], [])
+
+
 class MergeCredentialWorkflowsStayUnderV5(unittest.TestCase):
     """A3 gives the two workflows the shared role and the OIDC of today, with no Environment. V-5 is not relaxed."""
 
