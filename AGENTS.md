@@ -27,9 +27,12 @@ nem os contratos (`contrato-*.md`).
   2026-11-01).
 - **GitHub Copilot** é autor da arquitetura, dos contratos e das especificações das
   tarefas atribuídas a ele: a CL-17 (#61) e a CL-18 (#62), e a autoria futura da
-  CL-12 (#24), da CL-14 (#25) e da CL-15 (#23). A revisão independente dessas
-  entregas é do Codex; nenhum implementador aprova a própria entrega (acordo §1 —
-  distribuição operacional de 2026-11-01, decisão do owner).
+  CL-12 (#24) e da CL-14 (#25). A revisão independente dessas entregas é do Codex;
+  nenhum implementador aprova a própria entrega (acordo §1 — distribuição
+  operacional de 2026-11-01, decisão do owner).
+- **Kiro** é autor da CL-15 (#23), no lugar do GitHub Copilot, só para essa entrega
+  (decisão do owner A6 de 2026-12-07, #23/7474600710). A revisão independente é do
+  Codex, e os critérios de aceite e os testes T-2 a T-8 da CL-15 não mudam.
 
 ## 2. Escrita restrita à worktree e à allowlist
 
