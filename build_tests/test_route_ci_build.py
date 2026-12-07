@@ -1640,6 +1640,31 @@ class InUseReadinessTests(TreeCase):
         report.write_text(json.dumps(data))
         self.assertNotIn('other way round', ' '.join(self.read('go1-26')['reasons']))
 
+    def test_a_direction_that_is_not_true_or_false_is_evidence_of_neither(self):
+        """#217/7490539779: a leg states its direction as true or false, or not at all (a report from before the routes in use,
+        an alternative route's). Any other value states none, so neither reader takes the leg, whichever way it was asked."""
+        for unit, family, kwargs, good in (('go1-26', 'go', {}, False), ('nodejs22', 'nodejs', {'in_use': True}, True)):
+            self.build(unit, family)  # the summary of the run is this unit's
+            self.assertTrue(self.read(unit, **kwargs)['validated'])
+            for value in ('true', 'false', 1, 0, 1.0, None, [], {}):
+                with self.subTest(value=value, unit=unit):
+                    self.flip(unit, 'x86_64', value)
+                    found = self.read(unit, **kwargs)
+                    self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+                    self.assertEqual(found['reasons'], [f'x86_64: the leg states no direction (in_use {value!r} is not true or false)'])
+                    self.flip(unit, 'x86_64', good)
+                    self.assertTrue(self.read(unit, **kwargs)['validated'])
+            # the control: the absent field is an alternative route's leg, and only that
+            report = self.evidence / f'factory-v2-route-ci-leg-{unit}-x86_64-r7-a2' / f'route-ci-{unit}-x86_64.json'
+            data = json.loads(report.read_text())
+            del data['in_use']
+            report.write_text(json.dumps(data))
+            found = self.read(unit, **kwargs)
+            if good:
+                self.assertEqual(found['reasons'], ['x86_64: the leg compared the other way round (in_use False)'])
+            else:
+                self.assertEqual((found['verdict'], found['validated'], found['reasons']), ('VALIDATED', True, []))
+
     def test_only_the_certification_view_passes_in_use(self):
         """#217/7471787107: only route_certification.py passes in_use; the selector, the decision and the self-healing
         planner read route_readiness with the default, so a unit in use never reaches decide as evidence of a switch."""

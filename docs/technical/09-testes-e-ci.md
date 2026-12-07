@@ -276,6 +276,7 @@ também têm pernas, por `discover_in_use`, quando o nome é de família conheci
 - **`discover` não lista rota em uso.** Por isso `route_readiness`, que o seletor lê, responde `NO_EVIDENCE` para ela mesmo com as pernas aprovadas (#217/7471787107).
 - **O corte 2 lê essas pernas.** `route_readiness(..., in_use=True)` lê de `discover_in_use`, com o mesmo vínculo à run, ao resumo, à idade e aos `inputs_sha256`. Só a visão de certificação passa `in_use=True`, e um teste fixa isso.
   - **A direção conta.** Um relatório de perna vale só para a direção pedida: uma perna reversa nunca é evidência de troca, e uma perna de rota alternativa nunca é comparação de rota em uso.
+  - **A direção é `true` ou `false`.** Um relatório anterior às rotas em uso, sem `in_use`, é de rota alternativa. Qualquer outro valor (`"true"`, `1`, `1.0`, `null`) não declara direção e não é evidência em nenhum dos dois sentidos (#217/7490539779).
   - **Sem smoke,** uma rota em uso responde `NO_EVIDENCE`, com o motivo.
 
 **Quando roda.**

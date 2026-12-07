@@ -1477,7 +1477,8 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=No
     ``in_use`` (keyword only, cut 2 of #217/7471787107) reads a route in use instead (``discover_in_use``): the same binding to
     the run, its summary and the inputs, over the legs that ran the other way round, the unit as it is against the Wolfi
     packages its route replaced. Only ``route_certification`` passes it. With the default, a unit in use is no route of the job,
-    so its legs are never evidence of a switch; and a report counts only for the direction it was asked for."""
+    so its legs are never evidence of a switch; and a report counts only for the direction it was asked for, stated as true or
+    false (a report from before the routes in use states none and is an alternative route's)."""
     result = {'unit': unit, 'verdict': NO_EVIDENCE, 'validated': False, 'evidence': {}, 'reasons': []}
 
     def without(reason):
@@ -1525,9 +1526,16 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=No
         return without('; '.join(mine))
     reports_of = {arch: found.get((unit, arch)) for arch in ARCHES}  # judge_leg takes them out of found
     for arch, report in reports_of.items():
-        # the direction of the comparison is the one asked for: a reverse leg is never evidence of a switch, nor the other way
-        if isinstance(report, dict) and (report.get('in_use') is True) is not in_use:
-            return without(f'{arch}: the leg compared the other way round (in_use {report.get("in_use")!r})')
+        # the direction of the comparison is the one asked for: a reverse leg is never evidence of a switch, nor the other way.
+        # A report from before the routes in use has no in_use and is an alternative route's; any other value than true or
+        # false states no direction, so it is evidence of neither (#217/7490539779)
+        if not isinstance(report, dict):
+            continue
+        direction = report.get('in_use', False)
+        if type(direction) is not bool:
+            return without(f'{arch}: the leg states no direction (in_use {direction!r} is not true or false)')
+        if direction is not in_use:
+            return without(f'{arch}: the leg compared the other way round (in_use {direction!r})')
     rows = {arch: judge_leg({'unit': unit, 'family': route['family'], 'arch': arch}, found, ready_files, unreadable, env)
             for arch in ARCHES}
     try:
