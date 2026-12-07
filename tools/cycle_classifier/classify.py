@@ -67,6 +67,11 @@ STAGE_WORKFLOW = {'build': 'build-scan-publish-dev.yml', 'sign': 'sign-dev.yml',
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 READ_MEMBER = 'independent-read.json'
+# the exact keys the producer saves: _hold_artifact (cycle_runner.py) and then _hold_member's member_sha256 for a HOM
+# report, artifact_members' members (cycle_hom.py) for the DEV read, at develop d85224be
+PROOF_KEYS = frozenset({'run', 'attempt', 'workflow', 'sha', 'id', 'name', 'digest', 'member'})
+DEV_PROOF_KEYS = PROOF_KEYS | {'members'}
+HOM_PROOF_KEYS = PROOF_KEYS | {'member_sha256'}
 HOM_REPORT_MEMBER = 'promotion.json'
 # shortcut: the twelve runtimes of src/distroless_factory/catalog/units.py (members: the runtime and runtime + '-dev') at
 # develop d85224be; a unit added there is refused as unknown until it is added here (fail closed). Upgrade: read the catalog.
@@ -177,6 +182,8 @@ def _bound(cycle_doc, hom_doc):
     receipts = promoted.get('receipts')
     read_name = f'factory-v2-dev-independent-read-reports-{read_run}'
     proof, members = _obj(dev.get('independent')), _obj(_obj(dev.get('independent')).get('members'))
+    if set(proof) != DEV_PROOF_KEYS:
+        return False
     # what the HOM result carries of the DEV read is the very artifact the DEV record names in independent_evidence
     if not (dev.get('dev_operation') == dev_operation and dev.get('dev_read_run') == read_run
             and _proof(proof, read_name, read[1], read[2], sha)
@@ -187,10 +194,11 @@ def _bound(cycle_doc, hom_doc):
                        'run_id': read[1], 'attempt': read[2], 'operation': dev_operation, 'stable': digests})):
         return False
     hom_read = _obj(promoted.get('independent'))
-    hom_run = re.fullmatch(r'op-promote-r([1-9][0-9]*)-a([1-9][0-9]*)', operation) if isinstance(operation, str) else None
-    return (hom_run is not None and operation != dev_operation
+    # the producer names the HOM promotion with run_name(run['id']), which is always attempt 1, and refuses another attempt
+    hom_run = re.fullmatch(r'op-promote-r([1-9][0-9]*)-a1', operation) if isinstance(operation, str) else None
+    return (hom_run is not None and operation != dev_operation and set(hom_read) == HOM_PROOF_KEYS
             and _proof(hom_read, f"factory-v2-hom-promotion-reports-{operation[len('op-promote-'):]}",
-                       int(hom_run[1]), int(hom_run[2]), sha)
+                       int(hom_run[1]), 1, sha)
             and hom_read.get('workflow') == '.github/workflows/promote-hom.yml' and hom_read.get('member') == HOM_REPORT_MEMBER
             and _hex64(hom_read.get('member_sha256'))
             and isinstance(receipts, dict) and list(receipts) == [unit] and _hex64(receipts[unit])

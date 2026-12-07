@@ -629,6 +629,72 @@ class Producer(unittest.TestCase):
         document['dev_result']['independent_evidence']['extra'] = 1
         self.assertFalse(self.healthy(document, other))
 
+    def test_the_independent_reads_have_exactly_the_keys_the_producer_saves(self):
+        hom_keys = {'run', 'attempt', 'workflow', 'sha', 'id', 'name', 'digest', 'member', 'member_sha256'}
+        dev_keys = {'run', 'attempt', 'workflow', 'sha', 'id', 'name', 'digest', 'member', 'members'}
+        document, other = self.pair()
+        self.assertEqual((set(other['hom']['independent']), set(other['dev']['independent'])), (hom_keys, dev_keys))
+        for side, keys in (('hom', hom_keys), ('dev', dev_keys)):
+            with self.subTest(side=side, extra=True):
+                document, other = self.pair()
+                other[side]['independent']['extra'] = 1
+                self.assertFalse(self.healthy(document, other))
+            for key in sorted(keys):
+                with self.subTest(side=side, missing=key):
+                    document, other = self.pair()
+                    del other[side]['independent'][key]
+                    self.assertFalse(self.healthy(document, other))
+        # the key of the other kind is a stray key here
+        document, other = self.pair()
+        other['hom']['independent']['members'] = {'promotion.json': '3' * 64}
+        self.assertFalse(self.healthy(document, other))
+        document, other = self.pair()
+        other['dev']['independent']['member_sha256'] = '4' * 64
+        self.assertFalse(self.healthy(document, other))
+
+    def test_the_hom_promotion_is_attempt_one_as_the_producer_names_it(self):
+        # cycle_hom.hom_promotion names the operation and the report with run_name(run['id']), which is always -a1
+        for attempt in (2, 3):
+            with self.subTest(attempt=attempt):
+                _, promoted = chain(operation=f'op-promote-r778-a{attempt}')
+                document, other = self.pair()
+                other['hom'].update(promoted)
+                self.assertFalse(self.healthy(document, other))
+                other['hom']['independent']['attempt'] = 1      # the name says a2 and the saved attempt says 1
+                self.assertFalse(self.healthy(document, other))
+        _, promoted = chain(operation='op-promote-r778-a1')
+        document, other = self.pair()
+        other['hom'].update(promoted)
+        self.assertTrue(self.healthy(document, other))      # the control: the same shape with -a1 binds
+
+    def test_a_malformed_digest_value_is_not_healthy_even_when_every_copy_agrees(self):
+        bad = ('sha256:zz', 'sha256:' + 'B' * 64, 'sha256:' + 'b' * 63, 'sha256:' + 'b' * 65, 'sha1:' + 'b' * 40, '', None, 5)
+        for value in bad:
+            with self.subTest(value=value):
+                digests = {'java21': value, 'java21-dev': DIGESTS['java21-dev']}
+                self.assertFalse(self.healthy(*self.with_digests(digests)))
+                digests = {'java21': DIGESTS['java21'], 'java21-dev': value}
+                self.assertFalse(self.healthy(*self.with_digests(digests)))
+
+    def test_the_runtimes_of_the_classifier_are_the_ones_of_the_canonical_catalog(self):
+        from distroless_factory.catalog.units import canonical_units
+        self.assertEqual(c.CATALOG_RUNTIMES, frozenset(unit.runtime for unit in canonical_units()))
+        for unit in canonical_units():
+            with self.subTest(unit.runtime):
+                self.assertTrue(self.healthy(*self.pair(unit.runtime)))
+
+    def test_an_artifact_id_that_is_not_a_real_positive_integer_is_not_healthy(self):
+        for value in (0, -1, True, False, None, 1.0, '9001'):
+            with self.subTest(hom_id=value):
+                document, other = self.pair()
+                other['hom']['independent']['id'] = value
+                self.assertFalse(self.healthy(document, other))
+            with self.subTest(dev_id=value):      # the evidence names the same value, so only the id itself can refuse it
+                document, other = self.pair()
+                other['dev']['independent']['id'] = value
+                document['dev_result']['independent_evidence']['artifact_id'] = value
+                self.assertFalse(self.healthy(document, other))
+
 
 class PendingLists(unittest.TestCase):
     """P2-2 of the review of ad073aa4: NO_CHANGE with a deferred, a not actionable or a hold listed is not NOTHING_TO_DO."""
