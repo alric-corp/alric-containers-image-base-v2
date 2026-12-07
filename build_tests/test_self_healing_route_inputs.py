@@ -347,7 +347,7 @@ class ScenariosTests(Link):
         for seconds, decision, reason in ((0, rd.MANTER, 'SEM_CORRECAO'), (30 * DAY, rd.MANTER, 'SEM_CORRECAO'),
                                           (30 * DAY + 1, rd.AVISAR, 'SEM_CORRECAO_ALEM_DE_30_DIAS')):
             with self.subTest(seconds=seconds):
-                found = self.inputs(unit, sem_correcao_desde=NOW - timedelta(seconds=seconds))
+                found = self.inputs(unit, sem_correcao_desde=AGORA - timedelta(seconds=seconds))
                 self.assertEqual(found['entradas']['achado']['segundos_sem_correcao'], seconds)
                 answer = self.decide(found)
                 self.assertEqual((answer['decisao'], answer['motivo'], answer['registrar']), (decision, reason, True))
@@ -827,7 +827,7 @@ class BoundaryTests(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
         imported = {n.names[0].name.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import)}
         imported |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertFalse(imported & {'socket', 'subprocess', 'urllib', 'http', 'requests', 'boto3', 'time'}, imported)
+        self.assertFalse(imported & {'socket', 'subprocess', 'urllib', 'requests', 'boto3', 'time'}, imported)
         calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         for forbidden in ('datetime.now', 'datetime.utcnow', 'time.time', 'open'):
             self.assertNotIn(forbidden, calls)

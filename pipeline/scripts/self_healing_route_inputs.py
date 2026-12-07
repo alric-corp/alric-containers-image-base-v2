@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""The link of the self-healing (#214, #216): the finding of a unit and the evidence of its route, as the inputs of ``decide``.
+"""Plan a self-healing decision from authenticated detector and D36 evidence (#214, #216).
 
 ``route_decision.decide(unidade, origem, achado, rota)`` takes a finding and a boolean (``rota['evidencia_validacao']``) and
-trusts both. This module is the one that produces them from files that the caller already downloaded and authenticated, and it
-delivers evidence only when its provenance can be checked. It is pure and deterministic: it reads files, never reaches the
-network, writes nothing and reads no clock (``now`` is the caller's). It decides nothing: it is not a selector and not a second
-D36 verifier. The D36 verdict is ``route_ci_build.route_readiness`` and the state of the route folder is
+trusts both. ``route_inputs`` produces them from bytes that its caller already authenticated. Its only effects are local
+reads and it takes ``now`` from its caller. ``plan_daily`` uses the existing GitHub evidence readers and
+returns a read-only plan. The D36 verdict is ``route_ci_build.route_readiness`` and the state of the route folder is
 ``route_decision.estado_da_rota``; both are called, none is copied.
 
 ``route_inputs(...)`` answers ``{'estado', 'unidade', 'entradas', 'evidencia', 'razoes', 'proveniencia'}``:
@@ -34,9 +33,8 @@ trigger of the unit (a removed recipe or a CRITICAL/HIGH fix at the vendor, then
 rest); with no trigger it is the finding of Wolfi's fix or of no fix anywhere. A unit whose action the link does not map
 (``INDETERMINADO``, an unknown action) is ``HOLD``, never "no finding".
 
-``sem_correcao_desde``: for the trigger ``SEM_CORRECAO`` the elapsed time needs a start. The caller gives the instant since which
-no fix is proven in any origin (a proven start, or the monitor's first sighting, which is an upper bound of the start); the
-elapsed seconds are then a lower bound of the real time, so the 30-day warning is never early. Without it the unit is ``HOLD``.
+``sem_correcao_desde``: the Actions planner obtains this from the existing D49 state and the current detection.
+The elapsed time ends at the confirmed detection instant. Without an authenticated observation the unit is ``HOLD``.
 
 The verifier receives one immutable snapshot of the summary, leg reports and readiness files. The summary hash is
 checked on the same bytes the verifier parses. The path interface captures bounded regular-file bytes without following
@@ -47,13 +45,14 @@ Nothing the files hold raises out of ``route_inputs``: a finding that cannot be 
 ``NO_EVIDENCE`` or ``HOLD`` with its reason. Only a wrong argument of the caller (``max_age``, ``now``, ``unidade``, the digests,
 ``revisao``) raises ``ValueError``, and a programming error is not caught.
 
-What it does not prove: that the checkout at ``root`` is the commit ``revisao`` (the inputs digest binds the route's bytes, not
-the commit), that the caller authenticated the downloads, the ``severidade_nivel`` accepted by the Owner, the application of a
-switch, or any gate by family.
+The Actions planner is for a trusted checkout of the protected revision. D36 binds its route inputs to that tree.
+Applying an origin transition still requires admission by D19 and the operational gates.
 """
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+from http.client import HTTPException
 import math
 import os
 from pathlib import Path
@@ -89,6 +88,14 @@ def _rcb():
 
 def _rd():
     return _sibling('route_decision', 'route_decision.py')
+
+
+def _detector():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
+    try:
+        return _sibling('self_healing_detection_inputs', 'self_healing_detection_inputs.py')
+    finally:
+        sys.path.pop(0)
 
 
 class Hold(Exception):
@@ -131,7 +138,7 @@ def _read_detection(raw, expected_sha256, unidade, now, max_age):
     _require(_aware(instant) and timedelta(0) <= now - instant <= max_age, f'o relatório do detector não está dentro de {max_age}')
     own = [item for item in document['unidades'] if isinstance(item, dict) and item.get('unidade') == unidade]
     _require(len(own) == 1, f'o relatório não traz {unidade} exatamente uma vez')
-    return own[0], instant
+    return document, own[0], instant
 
 
 def _urgency(trigger):
@@ -144,9 +151,11 @@ def _urgency(trigger):
     return 3
 
 
-def _finding(unit, instant, now, sem_correcao_desde):
+def _finding(unit, instant, sem_correcao_desde):
     """The ``achado`` of ``decide`` from one unit of the detector, or None when the unit has nothing; Hold when it cannot be mapped."""
     rd = _rd()
+    _require(unit.get('acao') in ('NENHUMA', 'RELEASE_NOVA', 'REGISTRAR', 'SAIDA', 'ROTA_ALTERNATIVA'),
+             f'ação da unidade que o elo não mapeia: {unit.get("acao")!r}')
     triggers = unit.get('gatilhos_seletor')
     items = unit.get('achados')
     _require(isinstance(triggers, list) and isinstance(items, list) and all(isinstance(i, dict) for i in triggers + items),
@@ -175,9 +184,9 @@ def _finding(unit, instant, now, sem_correcao_desde):
             achado = {'gatilho': rd.WOLFI_CORRIGIU, 'severidade': _policy(fixed)}
         elif pending:
             achado = {'gatilho': rd.SEM_CORRECAO, 'severidade': _policy(pending)}
-            _require(_aware(sem_correcao_desde) and sem_correcao_desde <= now,
+            _require(_aware(sem_correcao_desde) and sem_correcao_desde <= instant,
                      'sem correção em nenhuma origem exige o instante de início (sem_correcao_desde)')
-            achado['segundos_sem_correcao'] = int((now - sem_correcao_desde).total_seconds())
+            achado['segundos_sem_correcao'] = int((instant - sem_correcao_desde).total_seconds())
     else:
         raise Hold(f'ação da unidade que o elo não mapeia: {unit.get("acao")!r}')
     if achado is not None and (supplier or {}).get('suportada') is False:
@@ -306,8 +315,8 @@ def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, s
     now = now.astimezone(timezone.utc)
     result = {'unidade': unidade, 'estado': HOLD, 'entradas': None, 'evidencia': NO_EVIDENCE, 'razoes': [], 'proveniencia': {}}
     try:
-        unit, instant = _read_detection(detection, detection_sha256, unidade, now, max_age)
-        achado = _finding(unit, instant, now, sem_correcao_desde.astimezone(timezone.utc) if _aware(sem_correcao_desde) else sem_correcao_desde)
+        _, unit, instant = _read_detection(detection, detection_sha256, unidade, now, max_age)
+        achado = _finding(unit, instant, sem_correcao_desde.astimezone(timezone.utc) if _aware(sem_correcao_desde) else sem_correcao_desde)
     except OverflowError:
         result['razoes'].append('sem_correcao_desde não cabe no calendário')
         return result
@@ -327,4 +336,216 @@ def route_inputs(unidade, *, detection, detection_sha256, evidence, root, run, s
         else NO_EVIDENCE
     result.update(estado=PRONTO, entradas={'achado': achado, 'rota': pasta}, evidencia=verdict, razoes=reasons,
                   proveniencia=dict(provenance, detection_sha256=detection_sha256, detection_at=instant.isoformat()))
+    return result
+
+
+def _actions_attempt(github, publication, run, attempt, workflow, events, source):
+    _require(type(run) is int and run > 0 and type(attempt) is int and attempt > 0,
+             f'{source}: identidade da tentativa inválida')
+    row = publication.factory_run(github.json('GET', f'/actions/runs/{run}/attempts/{attempt}'),
+                                  workflow, events, source)
+    _require((row['id'], row['run_attempt'], row.get('status')) == (run, attempt, 'completed'),
+             f'{source}: tentativa divergente ou não concluída')
+    return row
+
+
+def _no_fix_start(publication, document, unit, seen, now, history):
+    if unit['gatilhos_seletor'] or any(item.get('acao') == 'RELEASE_NOVA' for item in unit['achados']):
+        return None, None
+    pending = {item['id'] for item in unit['achados']
+               if item.get('acao') == 'REGISTRAR' and item.get('wolfi') == 'SEM_CORRECAO'}
+    if not pending:
+        return None, None
+    previous, comment, invalid = history
+    _require(not invalid, 'o estado publicado da contagem D49 não pôde ser autenticado')
+    summary = publication.rd.summarize(document, now=publication.rd._text(now), previous=previous)
+    candidates = [item for item in summary['contagens']
+                  if item['unidade'] == unit['unidade'] and item['achado'] in pending
+                  and item['estado'] == publication.rd.COUNT_CONFIRMED and _instant(item['confirmado_em']) == seen]
+    _require(candidates, 'a D49 não confirmou uma contagem para o achado atual')
+    count = min(candidates, key=lambda item: (_instant(item['desde']), item['achado']))
+    return _instant(count['desde']), {'issue': publication.ISSUE, 'comment': comment, 'achado': count['achado'],
+                                     'desde': count['desde'], 'confirmado_em': count['confirmado_em']}
+
+
+def _stable_proof(document, unit, seen, now, max_age, publication):
+    evidence = document['disponibilidade'].get('evidencias')
+    own = [item for item in evidence if isinstance(item, dict) and item.get('unidade') == unit['unidade']] \
+        if isinstance(evidence, list) else []
+    _require(len(own) == 1 and isinstance(unit.get('release'), str) and own[0].get('release') == unit['release'],
+             'o detector não vincula uma única leitura stable à release da unidade')
+    proof = own[0]
+    read = proof.get('leitura')
+    promotion = proof.get('promocao')
+    observed = _instant(read.get('observada_em')) if isinstance(read, dict) else None
+    _require(_aware(observed) and observed <= seen and now - observed <= max_age,
+             'a observação stable da unidade está ausente ou fora da janela')
+    _require(isinstance(promotion, dict) and isinstance(promotion.get('operacao'), str)
+             and _sha256(proof.get('registro_da_release_sha256')),
+             'a procedência da leitura, promoção ou registro da release está incompleta')
+    for item, member in ((read, 'independent-read.json'), (promotion, '3-promote.json')):
+        zipped = item.get('zip')
+        _require(item.get('membro') == member and _sha256(item.get('sha256'))
+                 and isinstance(item.get('sha'), str) and publication.COMMIT.fullmatch(item['sha'])
+                 and isinstance(zipped, dict) and type(zipped.get('id')) is int and zipped['id'] > 0
+                 and isinstance(zipped.get('digest'), str) and publication.ZIP_DIGEST.fullmatch(zipped['digest']),
+                 f'a procedência de {member} está incompleta')
+    return {'release': unit['release'], 'leitura': read, 'promocao': promotion,
+            'registro_da_release_sha256': proof['registro_da_release_sha256']}
+
+
+def _protected_declaration(github, selector, revisao):
+    remote = github.json('GET', '/contents/pipeline/route-origins.json', {'ref': revisao})
+    _require(isinstance(remote, dict) and remote.get('type') == 'file' and remote.get('encoding') == 'base64'
+             and remote.get('path') == 'pipeline/route-origins.json' and isinstance(remote.get('content'), str)
+             and type(remote.get('size')) is int and 0 < remote['size'] <= selector.DECLARATION_LIMIT,
+             'declaração protegida de origens indisponível')
+    raw = base64.b64decode(remote['content'].replace('\n', ''), validate=True)
+    _require(len(raw) == remote['size'], 'declaração protegida de origens incompleta')
+    return raw
+
+
+def _result(unidade, revisao):
+    return {'registro': 'self-healing-route-plan/v1', 'unidade': unidade, 'estado': HOLD, 'codigo': 'ENTRADAS_RECUSADAS',
+            'evidencia': NO_EVIDENCE, 'decisao': None, 'proposta': None, 'proveniencia': {'revisao': revisao}, 'razoes': []}
+
+
+def _check_revision(github, publication, revisao):
+    _require(isinstance(revisao, str) and publication.COMMIT.fullmatch(revisao), 'revisão protegida inválida')
+    ref = github.json('GET', '/git/ref/heads/develop')
+    _require(ref.get('ref') == 'refs/heads/develop' and ref.get('object', {}).get('sha') == revisao,
+             'a revisão não é a ponta protegida de develop')
+
+
+def _read_detector(github, artifacts, publication, producer, run, attempt, digest, now):
+    _require(isinstance(digest, str) and publication.ZIP_DIGEST.fullmatch(digest), 'digest do ZIP do detector obrigatório')
+    row = _actions_attempt(github, publication, run, attempt, publication.DETECTION_WORKFLOW,
+                           publication.ACCEPTED_EVENTS, 'DETECCAO')
+    name = f'{publication.DETECTION_ARTIFACT}{run}-a{attempt}'
+    archive, artifact = artifacts.artifact(row, name, 2 * publication.DETECTION_LIMIT)
+    _require(artifact['digest'] == digest, 'o ZIP do detector diverge do pin')
+    member = publication.DETECTION_MEMBER
+    raw = producer.zip_members(archive, (member,), publication.DETECTION_LIMIT)[member]
+    try:
+        document = _rcb().strict_json(raw.decode('utf-8'), 'detection')
+    except (UnicodeDecodeError, _rcb().Failure, ValueError, RecursionError):
+        raise Hold('o relatório do detector não é JSON estrito') from None
+    available = publication.detection_availability(document, row, now)
+    return raw, document, available, dict(publication.reference(row), **artifact)
+
+
+def _plan_unit(artifacts, publication, producer, origins, detection, row, root, now, unidade, revisao,
+               cache, history):
+    result = _result(unidade, revisao)
+    proof = result['proveniencia']
+    raw, document, available, proof['detector'] = detection
+    max_age = producer.MAX_AGE
+    try:
+        raw_sha = hashlib.sha256(raw).hexdigest()
+        _, unit, seen = _read_detection(raw, raw_sha, unidade, now, max_age)
+        _require(available['estado'] != 'INDISPONIVEL' and unidade not in available['unidades']
+                 and unit.get('acao') != 'INDETERMINADO', 'o detector não concluiu para esta unidade')
+        proof['stable'] = _stable_proof(document, unit, seen, now, max_age, publication)
+        start, clock = _no_fix_start(publication, document, unit, seen, now, history)
+        if clock is not None:
+            proof['contagem_d49'] = clock
+        certifier = _sibling('route_certification', 'route_certification.py')
+        run = certifier.run_of(row)
+        members = _artifact_members(unidade, run)
+        if unidade not in _rcb().discover(root):
+            # A unit without a D36 leg can still be kept or warned about by the selector.
+            summary_name = next(iter(members))
+            members = {summary_name: members[summary_name]}
+        snapshot = {}
+        proof['d36_artifacts'] = []
+        for name, expected in members.items():
+            if name not in cache:
+                archive, artifact = artifacts.artifact(row, name, FILE_LIMIT)
+                cache[name] = producer.zip_members(archive, expected, FILE_LIMIT), artifact
+            captured, artifact = cache[name]
+            snapshot.update({f'{name}/{key}': value for key, value in captured.items()})
+            proof['d36_artifacts'].append(artifact)
+        summary = snapshot[f'{next(iter(members))}/summary.json']
+        inputs = route_inputs(unidade, detection=raw, detection_sha256=raw_sha, evidence=None, root=root, run=run,
+                              summary_sha256=hashlib.sha256(summary).hexdigest(), revisao=revisao, max_age=max_age,
+                              now=now, sem_correcao_desde=start, snapshot=snapshot)
+        proof.update(inputs['proveniencia'])
+        result.update(evidencia=inputs['evidencia'], razoes=inputs['razoes'])
+        if inputs['estado'] == HOLD:
+            return result
+        rd = _rd()
+        declaration, declared_origins = origins
+        origin = rd.origem_de(declared_origins, unidade)
+        decision = rd.decide(unidade, origin, **inputs['entradas'])
+        result['decisao'] = decision
+        origins_sha = hashlib.sha256(declaration).hexdigest()
+        proof['origens_sha256'] = origins_sha
+        if decision['decisao'] == rd.TROCAR:
+            proposal = {'change_class': 'origin_transition', 'unidade': unidade, 'base_sha': revisao,
+                        'origem': origin, 'destino': decision['origem_destino'], 'origens_sha256': origins_sha}
+            result.update(codigo='CHANGE_CLASS_NOT_SUPPORTED', proposta=proposal)
+        elif decision['motivo'] not in ('ROTA_NAO_VALIDADA', 'SEM_ROTA'):
+            result.update(estado=PRONTO, codigo='SEM_ALTERACAO')
+        else:
+            result.update(codigo=decision['motivo'])
+    except (Hold, producer.Unavailable) as error:
+        result['razoes'].append(str(error))
+    except (publication.ReadFailed, publication.Refused, publication.rd.InvalidInput, HTTPException, OSError,
+            ValueError, KeyError, TypeError, AttributeError, RecursionError, _rcb().Failure) as error:
+        result['razoes'].append(getattr(error, 'code', type(error).__name__))
+    return result
+
+
+def _evidence_client(github, producer):
+    repo = github.json('GET', '')
+    owner = repo.get('owner')
+    _require(repo.get('full_name') == producer.REPOSITORY and type(repo.get('id')) is int and repo['id'] > 0
+             and isinstance(owner, dict) and type(owner.get('id')) is int and owner['id'] > 0,
+             'repositório de evidência divergente')
+    identity = producer.ProducerIdentity(producer.REPOSITORY, repo['id'], owner['id'])
+    return producer.GitHubEvidence(identity, github.transport.token)
+
+
+def plan_daily(github, capture, *, root, revisao, now, history):
+    """Compute the diagnostic plans before publishing the existing daily D49 state."""
+    result = {'estado': HOLD, 'codigo': 'ENTRADAS_RECUSADAS', 'planos': []}
+    if capture.get('estado') == 'INDISPONIVEL':
+        return dict(result, codigo=capture.get('codigo', 'DETECCAO_INDISPONIVEL'))
+    publication = _sibling('resumo_diario_publicacao', 'resumo_diario_publicacao.py')
+    producer = _detector()
+    selector = _sibling('route_select', 'route_select.py')
+    try:
+        _check_revision(github, publication, revisao)
+        listing = github.json('GET', '/actions/workflows/ci.yml/runs',
+                              {'head_sha': revisao, 'branch': 'develop', 'event': 'push', 'per_page': 2})
+        runs = listing.get('workflow_runs')
+        _require(type(listing.get('total_count')) is int and listing['total_count'] == 1
+                 and isinstance(runs, list) and len(runs) == 1, 'push da D36 ausente ou ambíguo na revisão')
+        found = publication.factory_run(runs[0], 'ci.yml', ('push',), 'D36')
+        row = _actions_attempt(github, publication, found['id'], found['run_attempt'], 'ci.yml', ('push',), 'D36')
+        _require(row['head_sha'] == revisao, 'o push da D36 diverge da revisão protegida')
+        completed = publication.run_instant(row.get('updated_at'), 'D36')
+        _require(timedelta(0) <= now - completed <= producer.MAX_AGE, 'o push da D36 está fora da janela')
+        artifacts = _evidence_client(github, producer)
+        detection = _read_detector(github, artifacts, publication, producer, capture['run'], capture['tentativa'],
+                                   capture['zip_digest'], now)
+        _require(detection[3]['id'] == capture['artifact_id'] and detection[3]['source_sha'] == capture['source_sha'],
+                 'a leitura do plano diverge do artifact consumido pelo resumo')
+        declaration = _protected_declaration(github, selector, revisao)
+        origins = (declaration, selector.parse_declaration(declaration))
+        cache = {}
+        units = detection[1]['unidades']
+        allowed = {item.unit_id for item in producer.canonical_units()}
+        _require(all(unit['unidade'] in allowed for unit in units), 'o detector contém unidade fora do catálogo')
+        result['planos'] = [_plan_unit(artifacts, publication, producer, origins, detection, row, root, now,
+                                      unit['unidade'], revisao, cache, history)
+                            for unit in units]
+        if all(row['estado'] == PRONTO for row in result['planos']):
+            result.update(estado=PRONTO, codigo='SEM_ALTERACAO')
+        else:
+            result['codigo'] = 'PLANOS_EM_HOLD'
+    except (Hold, producer.Unavailable, publication.ReadFailed, publication.Refused, HTTPException, OSError,
+            ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+        result['razoes'] = [str(error) if isinstance(error, (Hold, producer.Unavailable))
+                            else getattr(error, 'code', type(error).__name__)]
     return result

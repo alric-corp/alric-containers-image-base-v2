@@ -740,7 +740,7 @@ def _notice(error, default):
 
 
 def build(github, now, *, first_run=False, detection_run=None, detection_attempt=None, detection_digest=None,
-          declaration=None, out_dir):
+          declaration=None, out_dir, revisao=None, repo_root=None):
     """Read, summarize, and write ``body.md``, ``plan.json`` and ``record.json``; returns the plan."""
     comments = github.pages(f'/issues/{ISSUE}/comments', {})
     previous, newest, invalid = read_state(comments)
@@ -803,6 +803,13 @@ def build(github, now, *, first_run=False, detection_run=None, detection_attempt
         except rd.InvalidInput as error:
             raise Refused(f'the state cannot be carried: {error}') from None
     record.update(detection_run=capture.get('run'), deteccao=capture, agendamento=cadence)
+    if revisao is not None:
+        if plan['publicar']:
+            planner = _sibling('self_healing_route_inputs')
+            record['plano_rota'] = planner.plan_daily(github, capture, root=repo_root or HERE.parents[1], revisao=revisao,
+                                                    now=now, history=(previous, newest, invalid))
+        else:
+            record['plano_rota'] = {'estado': 'HOLD', 'codigo': 'DETECCAO_JA_PUBLICADA', 'planos': []}
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
     if plan['publicar']:
@@ -889,7 +896,8 @@ def main(argv=None, github=None, clock=None):
             declaration = route.load_declaration(Path(arguments.origins)) if arguments.origins else {}
             now = (clock or (lambda: datetime.now(timezone.utc)))().replace(microsecond=0)
             plan = build(github, now, first_run=arguments.first_run == 'true', detection_run=override,
-                         detection_attempt=attempt, detection_digest=digest, declaration=declaration, out_dir=arguments.out)
+                         detection_attempt=attempt, detection_digest=digest, declaration=declaration, out_dir=arguments.out,
+                         revisao=os.environ.get('GITHUB_SHA'))
             _output(publicar=plan['publicar'], comentario_anterior=plan['comentario_anterior'] or '',
                     body_sha256=plan.get('body_sha256', ''))
             print(json.dumps({key: value for key, value in plan.items()}, sort_keys=True))
