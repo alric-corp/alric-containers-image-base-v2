@@ -1554,5 +1554,109 @@ class InUseTests(TreeCase):
         self.assertIn('not a route of the D36 job', found['reasons'][0])
 
 
+
+class InUseReadinessTests(TreeCase):
+    """Cut 2 of #217/7471787107: ``route_readiness(..., in_use=True)`` reads the legs of a route in use bound to the run as it
+    binds an alternative route; only route_certification passes it, and with the default a unit in use stays no evidence."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.root, {'pipeline/release/nodejs22/PINS': f'version 1.26.11\ntarball node.tar.xz {GO_AMD}\n',
+                          'tools/smoke/nodejs22/units': 'nodejs22\n'})
+        self.evidence = Path(self._dir.name) / 'evidence'
+
+    def build(self, unit, family):
+        legs = [{'unit': unit, 'family': family, 'arch': arch, 'runner': spec['runner']} for arch, spec in rcb.ARCHES.items()]
+        with contextlib.ExitStack() as stack:
+            for name in rcb.STAGES[1:]:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', autospec=True, return_value='ok'))
+            for arch in rcb.ARCHES:
+                rcb.Leg(self.root, unit, arch, Path('/bin/false'), Path(self._dir.name) / 'w',
+                        self.evidence / f'factory-v2-route-ci-leg-{unit}-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
+        summary, _ = rcb.summarize(legs, None, {'route-build': {'result': 'success'}}, self.evidence, ENV)
+        folder = self.evidence / 'factory-v2-route-ci-summary-r7-a2'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'summary.json').write_text(json.dumps(summary))
+        return summary
+
+    def read(self, unit='nodejs22', **kwargs):
+        kwargs.setdefault('max_age', None)
+        return rcb.route_readiness(self.evidence, self.root, unit, RUN, **kwargs)
+
+    def flip(self, unit, arch, value):
+        report = self.evidence / f'factory-v2-route-ci-leg-{unit}-{arch}-r7-a2' / f'route-ci-{unit}-{arch}.json'
+        data = json.loads(report.read_text())
+        data['in_use'] = value
+        report.write_text(json.dumps(data))
+
+    def test_the_legs_of_a_route_in_use_are_read_with_in_use_and_never_by_the_default(self):
+        self.assertEqual(self.build('nodejs22', 'nodejs')['result'], 'PASS')
+        found = self.read(in_use=True)
+        self.assertEqual((found['verdict'], found['validated'], found['reasons']), ('VALIDATED', True, []))
+        self.assertEqual((found['evidence']['revision'], set(found['evidence']['legs'])), (ENV['GITHUB_SHA'], set(rcb.ARCHES)))
+        self.assertEqual(set(found['evidence']['wolfi']), set(rcb.ARCHES))
+        self.assertEqual(found['evidence']['inputs_sha256'], rcb.inputs_digest(self.root, rcb.discover_in_use(self.root)['nodejs22']))
+        # the counter-proof of #217/7471787107, now with the legs planned: the default (the selector's) stays no evidence
+        for kwargs in ({}, {'in_use': False}):
+            with self.subTest(kwargs=kwargs):
+                found = self.read(**kwargs)
+                self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+                self.assertIn('nodejs22 is not a route of the D36 job', found['reasons'][0])
+        # the same binding as an alternative route: a changed input after the run leaves no evidence
+        recipe = self.root / 'pipeline/melange/image-base-nodejs-22.yaml'
+        recipe.write_text(recipe.read_text() + '# changed\n')
+        self.assertIn('the inputs of the route changed since the run', self.read(in_use=True)['reasons'][0])
+
+    def test_in_use_reads_only_a_route_in_use_with_its_smoke(self):
+        self.build('go1-26', 'go')
+        self.assertTrue(self.read('go1-26')['validated'])
+        found = self.read('go1-26', in_use=True)
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('go1-26 is not a route in use of the D36 job', found['reasons'][0])
+        (self.root / 'tools/smoke/nodejs22/units').unlink()
+        found = self.read(in_use=True)
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('no tools/smoke/*/units declares nodejs22', found['reasons'][0])
+        for value in (1, 'true', None):
+            with self.subTest(in_use=value):
+                self.assertEqual(self.read(in_use=value)['reasons'], ['in_use is True or False'])
+
+    def test_a_report_counts_only_for_the_direction_it_was_asked_for(self):
+        self.build('nodejs22', 'nodejs')
+        self.build('go1-26', 'go')
+        self.flip('nodejs22', 'aarch64', False)
+        found = self.read(in_use=True)
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('aarch64: the leg compared the other way round', found['reasons'][0])
+        self.flip('go1-26', 'x86_64', True)
+        found = self.read('go1-26')
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('x86_64: the leg compared the other way round', found['reasons'][0])
+        # a report written before the routes in use has no in_use: it is an alternative route's, as it was
+        self.flip('go1-26', 'x86_64', None)
+        report = self.evidence / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        data = json.loads(report.read_text())
+        del data['in_use']
+        report.write_text(json.dumps(data))
+        self.assertNotIn('other way round', ' '.join(self.read('go1-26')['reasons']))
+
+    def test_only_the_certification_view_passes_in_use(self):
+        """#217/7471787107: only route_certification.py passes in_use; the selector, the decision and the self-healing
+        planner read route_readiness with the default, so a unit in use never reaches decide as evidence of a switch."""
+        callers = {}
+        for folder in ('pipeline', 'tools', '.github'):
+            for path in sorted((ROOT / folder).rglob('*')):
+                if path.suffix not in ('.py', '.yml', '.yaml', '.sh') or not path.is_file() or 'tests' in path.parts:
+                    continue
+                text = path.read_text(encoding='utf-8', errors='replace')
+                if 'route_readiness(' in text and path.name != 'route_ci_build.py':
+                    callers[str(path.relative_to(ROOT))] = 'in_use=' in text
+        self.assertIn('pipeline/scripts/route_certification.py', callers)
+        self.assertIn('pipeline/scripts/self_healing_route_inputs.py', callers)
+        self.assertEqual(sorted(name for name, passes in callers.items() if passes), ['pipeline/scripts/route_certification.py'])
+        calls = re.findall(r'rcb\.route_readiness\(([^\n]*)\)', (ROOT / 'pipeline/scripts/route_certification.py').read_text())
+        self.assertEqual(sorted('in_use=True' in call for call in calls), [False, True])
+
+
 if __name__ == '__main__':
     unittest.main()

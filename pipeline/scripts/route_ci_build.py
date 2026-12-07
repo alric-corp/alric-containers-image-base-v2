@@ -1460,7 +1460,7 @@ SUMMARY_ARTIFACT = 'factory-v2-route-ci-summary-'
 NO_EVIDENCE = 'NO_EVIDENCE'
 
 
-def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=None):
+def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=None, in_use=False):
     """Whether the D36 job proved ``unit`` ready for the tree at ``root``, read from the artifacts of one run of it
     (``evidence``: the folder where they were downloaded) and its ``run`` as the caller authenticated it from the API
     (``path``, ``event``, ``head_branch``, ``head_sha``, ``id``, ``attempt`` and ``completed_at``, an aware datetime).
@@ -1472,7 +1472,12 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=No
     ci.yml on develop, every report and readiness file is bound to its leg of that run and attempt and agrees with the
     summary of the run, and the inputs of the route (``route_inputs``) have the bytes they had in the run. It reads
     files only and decides no age by itself: ``max_age`` (a timedelta, or None for no limit) is the caller's, and
-    ``evidence`` always carries the end of the run and the Wolfi packages the route was compared with."""
+    ``evidence`` always carries the end of the run and the Wolfi packages the route was compared with.
+
+    ``in_use`` (keyword only, cut 2 of #217/7471787107) reads a route in use instead (``discover_in_use``): the same binding to
+    the run, its summary and the inputs, over the legs that ran the other way round, the unit as it is against the Wolfi
+    packages its route replaced. Only ``route_certification`` passes it. With the default, a unit in use is no route of the job,
+    so its legs are never evidence of a switch; and a report counts only for the direction it was asked for."""
     result = {'unit': unit, 'verdict': NO_EVIDENCE, 'validated': False, 'evidence': {}, 'reasons': []}
 
     def without(reason):
@@ -1491,13 +1496,17 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=No
                                     and isinstance(now, datetime) and now.tzinfo is not None
                                     and timedelta(0) <= now - completed <= max_age):
         return without(f'the run is not within the age the caller admits ({max_age})')
+    if type(in_use) is not bool:
+        return without('in_use is True or False')
     try:
-        routes = discover(root)
+        routes = discover_in_use(root) if in_use else discover(root)
     except Failure as exc:
         return without(f'the routes of the tree cannot be read: {exc.reason}')
     if unit not in routes:
-        return without(f'{unit} is not a route of the D36 job')
+        return without(f'{unit} is not a route in use of the D36 job' if in_use else f'{unit} is not a route of the D36 job')
     route = routes[unit]
+    if in_use and route['smoke'] is None:
+        return without(f'no tools/smoke/*/units declares {unit}: a route in use has no leg until one does (#217/7472482699)')
     env = {'GITHUB_SHA': run['head_sha'], 'GITHUB_RUN_ID': str(run['id']), 'GITHUB_RUN_ATTEMPT': str(run['attempt'])}
     problems = []
     reports = Path(evidence) if snapshot is None else None
@@ -1515,6 +1524,10 @@ def route_readiness(evidence, root, unit, run, *, max_age, now=None, snapshot=No
     if mine:
         return without('; '.join(mine))
     reports_of = {arch: found.get((unit, arch)) for arch in ARCHES}  # judge_leg takes them out of found
+    for arch, report in reports_of.items():
+        # the direction of the comparison is the one asked for: a reverse leg is never evidence of a switch, nor the other way
+        if isinstance(report, dict) and (report.get('in_use') is True) is not in_use:
+            return without(f'{arch}: the leg compared the other way round (in_use {report.get("in_use")!r})')
     rows = {arch: judge_leg({'unit': unit, 'family': route['family'], 'arch': arch}, found, ready_files, unreadable, env)
             for arch in ARCHES}
     try:
