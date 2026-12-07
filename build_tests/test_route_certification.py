@@ -187,9 +187,10 @@ class CommandLineTests(unittest.TestCase):
         text = (self.folder / 'view.md').read_text()
         self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | D36 comparison | Missing proofs |',
                       text)
-        # cut 1 of #217/7471730903: the legs of nodejs22 run, dotnet10 has none yet; neither is read before cut 2
+        # cut 1 of #217/7471730903: nodejs22 has no smoke, so no leg (#217/7472482699); dotnet10 is cut 2
         self.assertEqual({unit: (row['d36']['verdict'], row['d36']['reason']) for unit, row in view['in_use']['units'].items()},
-                         {'dotnet10': ('NO_EVIDENCE', rc.IN_USE_COMPARISON[False]), 'nodejs22': ('NO_EVIDENCE', rc.IN_USE_COMPARISON[True])})
+                         {'dotnet10': ('NO_EVIDENCE', rc.IN_USE_COMPARISON['other_family']),
+                          'nodejs22': ('NO_EVIDENCE', rc.IN_USE_COMPARISON['no_smoke'])})
         self.assertTrue(all(row['certified'] is False for row in view['in_use']['units'].values()))
         self.assertEqual(view['certified'], [])          # no run: nothing is certified
         self.assertIn('Not proved by this view:', text)

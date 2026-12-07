@@ -44,9 +44,12 @@ IN_USE_NOT_PROVED = ('TRUST, SCAN and consumer smoke of the promotion, which kee
 # The D36 comparison of a route in use with the Wolfi packages it replaced (#217/7471599173). Cut 1 (#217/7471730903) runs
 # the legs; the reader that binds them to a run, as route_readiness does for the alternative routes, is cut 2
 # (#217/7471787107). Until then the view reads none of them and says so.
-IN_USE_COMPARISON = {True: 'the D36 job runs the legs of this route in use against the Wolfi packages it replaced; the reader '
-                           'that binds them to a run comes in the second cut (#217/7471787107)',
-                     False: 'no leg of the D36 job yet: a route in use of another family comes in the second cut (#217/7471730903)'}
+IN_USE_COMPARISON = {
+    'planned': 'the D36 job runs the legs of this route in use against the Wolfi packages it replaced; the reader that binds '
+               'them to a run comes in the second cut (#217/7471787107)',
+    'no_smoke': 'no leg of the D36 job: no tools/smoke/*/units declares the unit, and a route in use is planned only once '
+                'one does (#217/7472482699)',
+    'other_family': 'no leg of the D36 job yet: a route in use of another family comes in the second cut (#217/7471730903)'}
 
 
 def _sibling(name, filename):
@@ -146,11 +149,16 @@ def in_use_comparison(root, units):
     (``NO_EVIDENCE``, with the reason: whether the job has a leg for the unit)."""
     rcb = _route_ci_build()
     try:
-        legs = set(rcb.discover_in_use(Path(root)))
+        found = rcb.discover_in_use(Path(root))
     except rcb.Failure as failure:
         return {unit: {'verdict': NO_EVIDENCE, 'reason': f'the routes in use of the tree cannot be read: {failure.reason}'}
                 for unit in units}
-    return {unit: {'verdict': NO_EVIDENCE, 'reason': IN_USE_COMPARISON[unit in legs]} for unit in units}
+
+    def why(unit):
+        if unit not in found:
+            return IN_USE_COMPARISON['other_family']
+        return IN_USE_COMPARISON['no_smoke' if found[unit]['smoke'] is None else 'planned']
+    return {unit: {'verdict': NO_EVIDENCE, 'reason': why(unit)} for unit in units}
 
 
 def certification(root, evidence=None, run=None, *, max_age, now=None, read=None):

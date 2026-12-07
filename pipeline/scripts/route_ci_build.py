@@ -9,8 +9,9 @@ Node.js 24 nodejs24 and of Python 3.13 python3-13. A new route of a known family
 The units that ``pipeline/route-origins.json`` already declares on a route are routes in use (``discover_in_use``,
 #217/7471599173). ``discover`` leaves them out, so the readers of the alternative routes (the selector, their readiness)
 never see them. Their legs run the same stages the other way round: the image of the unit as it is, with the route
-package, is checked against the reference, the image of the Wolfi packages the route replaced. A unit in use of another
-family (dotnet10) is not planned yet.
+package, is checked against the reference, the image of the Wolfi packages the route replaced. A unit in use is planned
+only once a smoke declares it (#217/7472482699): its consumer smoke is a decision of its own (nodejs22, B4 of the Owner).
+A unit in use of another family (dotnet10) is not planned yet.
 
 Three operations:
 
@@ -399,8 +400,8 @@ IN_USE_UNIT = re.compile(r'(' + '|'.join(FAMILIES) + r')([0-9]+(?:-[0-9]+)*)')
 def discover_in_use(root):
     """The routes in use, ``{unit: route}`` in name order with ``in_use`` True: each unit ``pipeline/route-origins.json``
     declares on a route whose name is of a known family. Their recipe, anchors and frameworks fail closed as in
-    ``discover``. A unit that no smoke declares has ``smoke`` None: its own leg fails at the smoke (CONTRACT), so the gap
-    shows there and does not stop the plan of every other route."""
+    ``discover``. A unit that no smoke declares has ``smoke`` None: ``plan`` leaves it out until one does
+    (#217/7472482699), and a leg run anyway fails at the smoke (CONTRACT)."""
     routes = {}
     for unit in sorted(units_on_a_route(root)):
         match = IN_USE_UNIT.fullmatch(unit)
@@ -495,7 +496,8 @@ def inputs_digest(root, route):
 
 
 def plan(root, event, changed):
-    routes = {**discover(root), **discover_in_use(root)}
+    # a route in use enters once a smoke declares it (#217/7472482699); until then the certification view says why
+    routes = {**discover(root), **{unit: route for unit, route in discover_in_use(root).items() if route['smoke'] is not None}}
     if event == 'push':
         units = set(routes)
     elif event == 'pull_request':

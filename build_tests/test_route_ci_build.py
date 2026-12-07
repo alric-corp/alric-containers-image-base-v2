@@ -196,8 +196,12 @@ class RealTreeTests(unittest.TestCase):
         # dotnet10 is of no known family yet: its leg comes in the second cut
         self.assertEqual(list(in_use), ['nodejs22'])
         self.assertEqual(in_use['nodejs22']['swaps'], {'nodejs-22': 'image-base-nodejs-22'})
+        # nodejs22 has no smoke (the D8 exclusion, B4 of the Owner), so it is not planned (#217/7472482699)
+        self.assertIsNone(in_use['nodejs22']['smoke'])
+        planned = [unit for unit, route in in_use.items() if route['smoke'] is not None]
         legs = rcb.plan(ROOT, 'push', [])['include']
-        self.assertEqual(len(legs), 2 * (len(routes) + len(in_use)))
+        self.assertEqual(len(legs), 2 * (len(routes) + len(planned)))
+        self.assertNotIn('nodejs22', {leg['unit'] for leg in legs})
 
     def test_the_swap_rule_meets_every_real_recipe_and_framework(self):
         for unit, route in rcb.discover(ROOT).items():
@@ -248,9 +252,8 @@ class PlanTests(TreeCase):
         legs = rcb.plan(self.root, 'push', [])['include']
         self.assertEqual([(leg['unit'], leg['arch'], leg['runner']) for leg in legs], [
             ('go1-26', 'x86_64', 'ubuntu-24.04'), ('go1-26', 'aarch64', 'ubuntu-24.04-arm'),
-            ('java21', 'x86_64', 'ubuntu-24.04'), ('java21', 'aarch64', 'ubuntu-24.04-arm'),
-            ('nodejs22', 'x86_64', 'ubuntu-24.04'), ('nodejs22', 'aarch64', 'ubuntu-24.04-arm')])
-        self.assertEqual({leg['family'] for leg in legs}, {'go', 'java', 'nodejs'})
+            ('java21', 'x86_64', 'ubuntu-24.04'), ('java21', 'aarch64', 'ubuntu-24.04-arm')])
+        self.assertEqual({leg['family'] for leg in legs}, {'go', 'java'})  # nodejs22, in use, has no smoke yet
 
     def test_a_pull_request_plans_the_routes_its_change_touches(self):
         cases = {
@@ -260,16 +263,16 @@ class PlanTests(TreeCase):
             ('pipeline/release/java21/PINS',): ['java21'],
             ('pipeline/frameworks/go1-26-dev.yaml',): ['go1-26'],
             ('pipeline/distroless/java.yaml',): ['java21'],
-            ('pipeline/distroless/image-base.yaml',): ['go1-26', 'java21', 'nodejs22'],
-            # the unit in use that no smoke declares is bound to every smoke folder
-            ('tools/smoke/java/Main.java',): ['java21', 'nodejs22'],
-            ('pipeline/frameworks/nodejs22-dev.yaml',): ['nodejs22'],
-            ('pipeline/release/nodejs22/v22.23.5/PINS',): ['nodejs22'],
-            ('pipeline/melange/image-base-ca-certificates.yaml',): ['go1-26', 'java21', 'nodejs22'],
-            ('pipeline/melange/keys/wolfi-signing.rsa.pub',): ['go1-26', 'java21', 'nodejs22'],
-            ('.github/workflows/ci.yml',): ['go1-26', 'java21', 'nodejs22'],
-            ('pipeline/scripts/route_ci_build.py',): ['go1-26', 'java21', 'nodejs22'],
-            ('pipeline/route-origins.json',): ['go1-26', 'java21', 'nodejs22'],
+            ('pipeline/distroless/image-base.yaml',): ['go1-26', 'java21'],
+            ('tools/smoke/java/Main.java',): ['java21'],
+            # the unit in use that no smoke declares is not planned, whatever of it changes
+            ('pipeline/frameworks/nodejs22-dev.yaml',): [],
+            ('pipeline/release/nodejs22/v22.23.5/PINS',): [],
+            ('pipeline/melange/image-base-ca-certificates.yaml',): ['go1-26', 'java21'],
+            ('pipeline/melange/keys/wolfi-signing.rsa.pub',): ['go1-26', 'java21'],
+            ('.github/workflows/ci.yml',): ['go1-26', 'java21'],
+            ('pipeline/scripts/route_ci_build.py',): ['go1-26', 'java21'],
+            ('pipeline/route-origins.json',): ['go1-26', 'java21'],
         }
         for changed, units in cases.items():
             with self.subTest(changed=changed):
@@ -1472,6 +1475,19 @@ class InUseTests(TreeCase):
         self.assertEqual(built[0][2], NODE22)
         self.assertEqual(built[1][2], NODE22.replace('image-base-nodejs-22', 'nodejs-22'))
         self.assertEqual(leg.facts['images']['nodejs22']['replaced'], ['nodejs-22'])
+
+    def test_a_unit_in_use_is_planned_only_once_a_smoke_declares_it(self):
+        """#217/7472482699: without a smoke the unit stays out of the plan; the change that declares one brings it in."""
+        self.assertNotIn('nodejs22', {leg['unit'] for leg in rcb.plan(self.root, 'push', [])['include']})
+        self.assertEqual(rcb.plan(self.root, 'pull_request', ['pipeline/frameworks/nodejs22.yaml'])['include'], [])
+        write(self.root, {'tools/smoke/nodejs22/units': 'nodejs22\n'})
+        legs = rcb.plan(self.root, 'push', [])['include']
+        self.assertEqual([(leg['unit'], leg['family']) for leg in legs if leg['unit'] == 'nodejs22'],
+                         [('nodejs22', 'nodejs'), ('nodejs22', 'nodejs')])
+        self.assertEqual({leg['unit'] for leg in rcb.plan(self.root, 'pull_request', ['tools/smoke/nodejs22/units'])['include']},
+                         {'nodejs22'})
+        self.assertEqual({leg['unit'] for leg in rcb.plan(self.root, 'pull_request', ['pipeline/frameworks/nodejs22-dev.yaml'])['include']},
+                         {'nodejs22'})
 
     def test_a_unit_in_use_that_no_smoke_declares_fails_at_its_own_smoke(self):
         leg = self.leg()
