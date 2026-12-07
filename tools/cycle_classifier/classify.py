@@ -61,6 +61,7 @@ HOM_LEGITIMATE = frozenset({'HOM_APPROVAL_PENDING', 'HOM_PROMOTION_PENDING', 'HO
 # cycle_hom.py saves outcome REFUSED (neutral, exit 0, before any effect) for these two codes.
 HOM_NEUTRAL_REFUSALS = frozenset({'HOM_NOT_SCHEDULE_ORIGIN', 'HOM_UNIT_OUTSIDE_POLICY'})
 SHA = re.compile(r'[0-9a-f]{40}')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 HOM_CONCURRENCY = frozenset({'HOM_DESTINATION_PENDING', 'HOM_DESTINATION_LOCK_ACTIVE', 'HOM_OPERATION_ALREADY_SUBMITTED',
                              'HOM_APPROVAL_ALREADY_EXISTS'})
 
@@ -71,6 +72,57 @@ def _verdict(cls, *reasons, **extra):
 
 def _obj(value):
     return value if isinstance(value, dict) else {}
+
+
+def _whole(value):
+    return type(value) is int and value > 0
+
+
+def _chain(stages):
+    """The legitimate DEV chain: the seven stages in order, each a success of a distinct, real run."""
+    rows = [_obj(s) for s in stages]
+    return ([r.get('stage') for r in rows] == list(STAGES) and all(r.get('conclusion') == 'success' for r in rows)
+            and all(_whole(r.get('run_id')) and _whole(r.get('attempt')) for r in rows)
+            and len({r['run_id'] for r in rows}) == len(rows))
+
+
+def _bound(cycle_doc, hom_doc):
+    """HOM result bound to the DEV record by identity, attempt, checkout, release, digests and stage runs.
+
+    Both sides must hold real values before they are compared: None == None never binds.
+    """
+    cyc, stages = _obj(cycle_doc.get('cycle')), cycle_doc.get('stages')
+    sha, unit, child = hom_doc.get('sha'), hom_doc.get('unit'), _obj(hom_doc.get('child'))
+    if not (isinstance(sha, str) and SHA.fullmatch(sha) and sha == cyc.get('source_sha')
+            and isinstance(unit, str) and unit != '' and cyc.get('units') == [unit]
+            and isinstance(stages, list) and _chain(stages)):
+        return False
+    attempt = cyc.get('attempt')
+    if not (isinstance(attempt, str) and attempt.isdigit() and int(attempt) > 0
+            and child.get('id') == int(cyc['run_id']) and child.get('run_attempt') == int(attempt)
+            and child.get('head_sha') == sha):
+        return False
+    by_stage = {r['stage']: r for r in map(_obj, stages)}
+    if not all(r.get('sha') == sha and r.get('units') == [unit] for r in by_stage.values()):
+        return False
+    result, dev, promoted = _obj(cycle_doc.get('dev_result')), _obj(hom_doc.get('dev')), _obj(hom_doc.get('hom'))
+    digests, release = result.get('digests'), result.get('release')
+    build = by_stage['build']
+    if not (isinstance(digests, dict) and digests and all(DIGEST.fullmatch(v) if isinstance(v, str) else False
+                                                         for v in digests.values())
+            and release == f"r{build['run_id']}-a{build['attempt']}"
+            and result.get('source_sha') == sha and result.get('units') == [unit]):
+        return False
+
+    def seen(row):
+        return {key: row.get(key) for key in ('run_id', 'attempt')} | {'head_sha': row.get('head_sha', row.get('sha'))}
+
+    expected = {name: seen(by_stage[name]) for name in STAGES}
+    return (dev.get('unit') == unit and dev.get('source_sha') == sha and dev.get('release') == release
+            and dev.get('digests') == digests and promoted.get('release') == release and promoted.get('digests') == digests
+            and {n: seen(_obj(r)) for n, r in _obj(result.get('stages')).items()}
+            == {n: expected[n] for n in ('approve', 'promote', 'independent_read')}
+            and {n: seen(_obj(r)) for n, r in _obj(dev.get('stages')).items()} == expected)
 
 
 def _foreign_runs(evidence, own):
@@ -135,6 +187,10 @@ def _decision(doc):
     if legitimate:
         return _verdict(LEGITIMATE_HOLD, *legitimate, **notes)
     if decision == 'NO_CHANGE':
+        pins = [verdict.get(key) for key in ('pin_updates', 'pin_updates_not_actionable') if key in verdict]
+        if any(not isinstance(p, list) or p for p in pins):
+            # a pin request is remaining work: the report that says NO_CHANGE contradicts itself
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_WITH_PIN_UPDATES'), **notes)
         every = bool(units) and all(_obj(u).get('decision') == 'NO_CHANGE' for u in units) \
             and not verdict.get('eligible') and not verdict.get('structural')
         if every:
@@ -156,7 +212,7 @@ def _cycle(doc):
     if outcome == 'COMPLETE':
         done = {s.get('stage'): s.get('conclusion') for s in map(_obj, stages)}
         missing = [s for s in STAGES if done.get(s) != 'success']
-        if hold is not None or failed or missing:
+        if hold is not None or failed or missing or not _chain(stages):
             return _verdict(OPERATIONAL_FAILURE, (None, 'COMPLETE_WITH_UNPROVEN_STAGES'), missing=missing, **notes)
         return _verdict(INCONCLUSIVE, (None, 'DEV_COMPLETE_HOM_RESULT_NOT_SUPPLIED'), dev_complete=True, **notes)
     hold = _obj(hold)
@@ -191,6 +247,9 @@ def _hom(doc):
         return _verdict(INCONCLUSIVE, (None, 'HOM_PROMOTED_DEV_RECORD_NOT_SUPPLIED'), hom_promoted=True, **notes)
     if outcome == 'REFUSED' and code in HOM_NEUTRAL_REFUSALS and effect == 'NONE':
         return _verdict(LEGITIMATE_HOLD, (None, code), effect=effect, neutral_refusal=True, **notes)
+    if outcome == 'HOLD' and code in HOM_CONCURRENCY and effect == 'UNKNOWN':
+        # an effect that was not read proves neither a conflict nor that nothing was written
+        return _verdict(INCONCLUSIVE, (None, code), effect=effect, effect_unknown=True, **notes)
     if outcome == 'HOLD' and code in HOM_CONCURRENCY:
         return _verdict(MANUAL_CONCURRENCY, (None, code), basis='CODE', effect=effect, **notes)
     if outcome == 'HOLD' and code in HOM_LEGITIMATE and effect in ('NONE', 'APPROVAL_ONLY'):
@@ -206,11 +265,16 @@ def classify(*documents):
     results, seen = [], {}
     for document in documents:
         kind = document.get('record') if isinstance(document, dict) else None
-        if kind not in HANDLERS or kind in seen:
-            results.append((kind, _verdict(OPERATIONAL_FAILURE, 'REPORT_UNKNOWN_OR_DUPLICATED')))
+        if not isinstance(kind, str) or kind not in HANDLERS or kind in seen:
+            results.append((kind if isinstance(kind, str) else None,
+                            _verdict(OPERATIONAL_FAILURE, 'REPORT_UNKNOWN_OR_DUPLICATED')))
             continue
         seen[kind] = document
-        results.append((kind, HANDLERS[kind](document)))
+        try:
+            results.append((kind, HANDLERS[kind](document)))
+        except (TypeError, KeyError, AttributeError, ValueError):
+            # a shape the handler did not foresee is a diagnostic, never a crash
+            results.append((kind, _verdict(OPERATIONAL_FAILURE, 'REPORT_INVALID')))
     if not results:
         results.append((None, _verdict(OPERATIONAL_FAILURE, 'NO_REPORT')))
     classes = [r['class'] for _, r in results]
@@ -221,12 +285,10 @@ def classify(*documents):
         by_kind = dict(results)
         cycle, hom = seen[CYCLE], seen[HOM]
         if by_kind[CYCLE].get('dev_complete') and by_kind[HOM].get('hom_promoted'):   # both shapes were checked
-            sha, unit = hom.get('sha'), hom.get('unit')
-            # both sides must be real values before they are compared: None == None never binds
-            bound = (isinstance(sha, str) and SHA.fullmatch(sha) is not None
-                     and sha == cycle['cycle'].get('source_sha')
-                     and isinstance(unit, str) and unit != '' and unit in cycle['cycle']['units']
-                     and _obj(hom.get('child')).get('id') == int(cycle['cycle']['run_id']))
+            try:
+                bound = _bound(cycle, hom)
+            except (TypeError, KeyError, AttributeError, ValueError):
+                bound = False
             if bound:
                 healthy, overall, reasons = True, HEALTHY_DEV_HOM, ['DEV_COMPLETE_AND_HOM_PROMOTED']
             else:
