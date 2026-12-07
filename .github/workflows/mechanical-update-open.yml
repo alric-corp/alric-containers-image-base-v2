@@ -1,16 +1,17 @@
 # Opening of the mechanical update of a route A recipe (#218, D19-R1), third cut. Dispatch only; no schedule.
 # The caller is the #179 cycle schedule (the "healthy automatic event": the evaluation that published a PIN_UPDATE_REQUEST
 # dispatches this workflow with the identities below) or, as the recovery path, a person with the very same inputs.
-# It has no AWS, no OIDC token and no role.
+# Only the `open` job has an OIDC token and assumes the shared role, to read the PAT from AWS Secrets Manager (#218, A3); the other jobs have no AWS, no OIDC token and no role.
 #
-# Two jobs, one credential, never mixed (a third, without any credential, only uploads the receipt) (decision 7270493726 of the #218: the same PAT and the same Environment as the merge,
+# Two jobs, one credential, never mixed (a third, without any credential, only uploads the receipt) (decision 7270493726 of the #218: the same PAT as the merge, no Environment,
 # two separate jobs):
 #   produce  reads only: contents and actions, with the token of this run. It receives no secret. It checks out the develop at
 #            the SHA the API shows (the code of the producer, the generator, the policy and the package builder), downloads the
 #            PIN request ZIP as DATA, binds it to the dispatch (the ZIP digest, the run and attempt of the evaluation, the ID and
 #            digest of the DECISION ZIP, which is another artifact), and runs the producer, the generator v3 and the builder
 #            from the trusted folder, in processes without any token. It publishes the closed package as an OUTPUT.
-#   open     the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), in the environment of one step. It uses no action and
+#   open     the only job that sees FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), read from AWS Secrets Manager (AWSCURRENT) by OIDC into the
+#            environment of one child process (mechanical_update_pat.py, #218 A3). It uses one action (the pinned AWS credentials step) and
 #            checks nothing out, and it runs no artifact: it takes the package from the OUTPUT of the produce job of the same
 #            run and gets the opener, the eligibility module, the merge module and the policy again from the protected SHA
 #            through the contents API, each one compared with its git object id. The opener writes with the Git data API only.
@@ -171,7 +172,7 @@ jobs:
           python3 -B trusted/pipeline/scripts/mechanical_update_produce.py --plan "$RUNNER_TEMP/request/plan.json" --trusted-dir trusted \
             --work-dir "$RUNNER_TEMP/work" --policy trusted/pipeline/mechanical-update/D19.json --base-sha "$TRUSTED_SHA" \
             --out-dir "$RUNNER_TEMP/package" | tee "$RUNNER_TEMP/produce-receipt.json" || true
-          python3 -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
+          python3 -I -c "import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print('result=' + r['result']); print('version=' + str(r.get('version', ''))); print('package_sha256=' + str(r.get('package_sha256', ''))); p=json.load(open(sys.argv[2] + '/package.json')) if r['result'] == 'PRODUCED' else ''; print('package=' + (json.dumps(p, sort_keys=True, separators=(',', ':')) if p else ''))" \
             "$RUNNER_TEMP/produce-receipt.json" "$RUNNER_TEMP/package" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether this run may open (a refusal ends in a HOLD receipt and a failed run)
@@ -228,9 +229,9 @@ jobs:
     if: ${{ vars.MECHANICAL_UPDATE_ENABLED == 'true' && github.ref == 'refs/heads/develop' && needs.produce.outputs.result == 'PRODUCED' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: factory-mechanical-update
     permissions:
       contents: read
+      id-token: write
     outputs:
       receipt: ${{ steps.receipt.outputs.receipt }}
     steps:
@@ -259,11 +260,11 @@ jobs:
           case "$TRUSTED_SHA" in *[!0123456789abcdef]*|'') echo "::error::the trusted SHA is not a commit"; exit 2;; esac
           [ "${#TRUSTED_SHA}" -eq 40 ] || { echo "::error::the trusted SHA is not a commit"; exit 2; }
           mkdir -p "$RUNNER_TEMP/exec" "$RUNNER_TEMP/fetched"
-          for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_receipt.py pipeline/mechanical-update/D19.json; do
+          for f in pipeline/scripts/mechanical_update_open.py pipeline/scripts/mechanical_update_eligibility.py pipeline/scripts/mechanical_update_merge.py pipeline/scripts/mechanical_update_receipt.py pipeline/scripts/mechanical_update_pat.py pipeline/mechanical-update/D19.json; do
             name="$(basename "$f")"
             gh api "repos/${REPO}/contents/${f}?ref=${TRUSTED_SHA}" > "$RUNNER_TEMP/meta.json"
-            want="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
-            python3 -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
+            want="$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['sha'])" "$RUNNER_TEMP/meta.json")"
+            python3 -I -c "import base64,json,sys; sys.stdout.buffer.write(base64.b64decode(json.load(open(sys.argv[1]))['content']))" "$RUNNER_TEMP/meta.json" > "$RUNNER_TEMP/fetched/${name}"
             got="$(git hash-object "$RUNNER_TEMP/fetched/${name}")"
             # the bytes reach the path a later step executes only after the object id agrees; a refused blob is deleted
             [ "$got" = "$want" ] || { rm -f "$RUNNER_TEMP/fetched/${name}"; echo "::error::${name} is not the object of the protected SHA"; exit 2; }
@@ -278,11 +279,34 @@ jobs:
           set -eu
           printf '%s' "$PACKAGE" > "$RUNNER_TEMP/exec/package.json"
 
+      - name: Validate the PAT configuration (fail closed)
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        env:
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
+        run: |
+          set -eu
+          [ "$DEV_CONFIG_MATCHES" = true ] || { echo "::error::the masked DEV role must match the admitted configuration"; exit 2; }
+          [ "$PAT_CONFIG_MATCHES" = true ] || { echo "::error::the masked PAT secret id must match the admitted configuration"; exit 2; }
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
+
+      - name: Assume the shared OIDC role (no access key)
+        if: ${{ steps.guard.outputs.enabled == 'true' }}
+        uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
+        with:
+          role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+
       - name: Open the pull request of the package
         id: open
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
-          FACTORY_MECHANICAL_UPDATE_PAT: ${{ secrets.FACTORY_MECHANICAL_UPDATE_PAT }}
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
           PACKAGE_SHA256: ${{ needs.produce.outputs.package_sha256 }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -292,9 +316,10 @@ jobs:
         run: |
           set -u
           rc=0
-          python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py" --package "$RUNNER_TEMP/exec/package.json" --package-sha256 "$PACKAGE_SHA256" \
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout "$RUNNER_TEMP/exec/open-result.json" -- \
+            python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py" --package "$RUNNER_TEMP/exec/package.json" --package-sha256 "$PACKAGE_SHA256" \
             --policy "$RUNNER_TEMP/exec/D19.json" --repository "$REPO" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
-            --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" > "$RUNNER_TEMP/exec/open-result.json" || rc=$?
+            --workflow-ref "$WORKFLOW_REF" --trusted-sha "$TRUSTED_SHA" || rc=$?
           echo "exit=${rc}" >> "$GITHUB_OUTPUT"
           exit 0
 
