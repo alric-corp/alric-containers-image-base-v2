@@ -8,7 +8,8 @@ One answer per route unit of every family, with no reading of its own: the view 
 * The routes in use (the units of ``pipeline/route-origins.json`` whose origin is the route): ``cycle_schedule.load_origins_evidence``
   and ``cycle_schedule.evidence_summary``, called exactly as ``cycle_schedule._selection_origins`` calls them (the declaration read by
   ``route.parse_declaration``, the SHA-256 of its bytes, the route units and their packages). ``route-origins-evidence.json`` is
-  read by nothing else here.
+  read by nothing else here. Their comparison with the Wolfi packages they replaced (D36, #217/7471599173) is
+  ``route_ci_build.route_readiness(..., in_use=True)`` over the same run (cut 2, #217/7471787107): this view is its only caller.
 
 "Certified" has one meaning (the Owner: no route is certified without the proofs that go with it): ``VALIDATED`` by the D36 job,
 whose proofs are the build, provenance, parity, trust, API and consumer smoke of the route against the current image. A route in
@@ -42,14 +43,15 @@ EVIDENCE_HOLD = 'EVIDENCE_HOLD'
 IN_USE_NOT_PROVED = ('TRUST, SCAN and consumer smoke of the promotion, which keep their own gates',
                      'the content of the route payload by SCAN: the scanner does not see a package of the Factory (#217/7453289346)')
 # The D36 comparison of a route in use with the Wolfi packages it replaced (#217/7471599173). Cut 1 (#217/7471730903) runs
-# the legs; the reader that binds them to a run, as route_readiness does for the alternative routes, is cut 2
-# (#217/7471787107). Until then the view reads none of them and says so.
+# the legs; cut 2 (#217/7471787107) reads them, bound to the run as route_readiness binds the alternative routes, with
+# ``in_use=True``. A unit with no leg says why.
 IN_USE_COMPARISON = {
-    'planned': 'the D36 job runs the legs of this route in use against the Wolfi packages it replaced; the reader that binds '
-               'them to a run comes in the second cut (#217/7471787107)',
+    'no_run': 'no run of the D36 job was given',
     'no_smoke': 'no leg of the D36 job: no tools/smoke/*/units declares the unit, and a route in use is planned only once '
                 'one does (#217/7472482699)',
-    'other_family': 'no leg of the D36 job yet: a route in use of another family comes in the second cut (#217/7471730903)'}
+    'other_family': 'no leg of the D36 job yet: the D36 job has no family for this route in use (#217/7471730903)'}
+# The proof of IN_USE_MISSING that a VALIDATED comparison gives (and only it): the other two stay missing.
+IN_USE_PARITY = IN_USE_MISSING[2]
 
 
 def _sibling(name, filename):
@@ -144,21 +146,31 @@ def routes_in_use(read):
             'does_not_prove': list(record['does_not_prove']) + list(IN_USE_NOT_PROVED)}
 
 
-def in_use_comparison(root, units):
-    """``{unit: {'verdict', 'reason'}}``: the D36 comparison of each route in use, which this cut does not read yet
-    (``NO_EVIDENCE``, with the reason: whether the job has a leg for the unit)."""
+def in_use_comparison(root, units, evidence=None, run=None, *, max_age, now=None):
+    """``{unit: {'verdict', 'validated', 'reason', 'evidence'}}``: the D36 comparison of each route in use against the Wolfi
+    packages it replaced, read by ``route_readiness(..., in_use=True)`` over the same run as the alternative routes. A unit
+    the job has no leg for, or no run, is ``NO_EVIDENCE`` with the reason."""
     rcb = _route_ci_build()
+
+    def without(reason):
+        return {'verdict': NO_EVIDENCE, 'validated': False, 'reason': reason, 'evidence': {}}
     try:
         found = rcb.discover_in_use(Path(root))
     except rcb.Failure as failure:
-        return {unit: {'verdict': NO_EVIDENCE, 'reason': f'the routes in use of the tree cannot be read: {failure.reason}'}
-                for unit in units}
-
-    def why(unit):
+        return {unit: without(f'the routes in use of the tree cannot be read: {failure.reason}') for unit in units}
+    answers = {}
+    for unit in units:
         if unit not in found:
-            return IN_USE_COMPARISON['other_family']
-        return IN_USE_COMPARISON['no_smoke' if found[unit]['smoke'] is None else 'planned']
-    return {unit: {'verdict': NO_EVIDENCE, 'reason': why(unit)} for unit in units}
+            answers[unit] = without(IN_USE_COMPARISON['other_family'])
+        elif found[unit]['smoke'] is None:
+            answers[unit] = without(IN_USE_COMPARISON['no_smoke'])
+        elif evidence is None or run is None:
+            answers[unit] = without(IN_USE_COMPARISON['no_run'])
+        else:
+            answer = rcb.route_readiness(Path(evidence), Path(root), unit, run, max_age=max_age, now=now, in_use=True)
+            answers[unit] = {'verdict': answer['verdict'], 'validated': answer['validated'],
+                             'reason': '; '.join(answer['reasons']), 'evidence': answer['evidence']}
+    return answers
 
 
 def certification(root, evidence=None, run=None, *, max_age, now=None, read=None):
@@ -166,8 +178,12 @@ def certification(root, evidence=None, run=None, *, max_age, now=None, read=None
     when not given)."""
     alternative = alternative_routes(root, evidence, run, max_age=max_age, now=now)
     in_use = routes_in_use(read or checkout_reader(root))
-    for unit, answer in in_use_comparison(root, list(in_use['units'])).items():
-        in_use['units'][unit]['d36'] = answer
+    for unit, answer in in_use_comparison(root, list(in_use['units']), evidence, run, max_age=max_age, now=now).items():
+        row = in_use['units'][unit]
+        row['d36'] = answer
+        if answer['verdict'] == 'VALIDATED' and answer['validated'] is True:
+            # the comparison with Wolfi is proved; SCAN of the payload and HOM still are not, so the row stays uncertified
+            row['missing'] = [item for item in row['missing'] if item != IN_USE_PARITY]
     return {'schema': SCHEMA, 'run': None if run is None else {key: run.get(key) for key in ('id', 'attempt', 'event', 'head_branch',
                                                                                             'head_sha')},
             # the one meaning of certified: VALIDATED by the D36 job; no route in use is in this list
@@ -202,7 +218,7 @@ def markdown(view):
             versions = ', '.join(f'{name} {version}' for name, version in sorted(row['pinned_versions'].items()))
             missing = '; '.join(row['missing']).replace('|', '/')
             d36 = row.get('d36') or {'verdict': NO_EVIDENCE, 'reason': ''}
-            comparison = f'{d36["verdict"]}: {d36["reason"]}'.replace('|', '/')[:200]
+            comparison = (d36['verdict'] + (f': {d36["reason"]}' if d36['reason'] else '')).replace('|', '/')[:200]
             lines.append(f'| {unit} | {row["status"]} | no | {evidence} | {release} | {versions} | {comparison} | {missing} |')
         lines.append('')
     not_proved = list(dict.fromkeys(alternative.get('does_not_prove', []) + in_use.get('does_not_prove', [])))
