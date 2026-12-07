@@ -254,6 +254,21 @@ class CycleRecord(unittest.TestCase):
                 self.assertEqual(c.classify(broken)['class'], c.OPERATIONAL_FAILURE)
 
 
+def coherent(sha, unit):
+    """A DEV record and a HOM result that agree on one checkout and one unit, whatever their values are."""
+    document, other = cycle(), hom()
+    document['cycle'].update(source_sha=sha, units=[unit])
+    for row in document['stages']:
+        row.update(sha=sha, units=[unit])
+    document['dev_result'].update(source_sha=sha, units=[unit])
+    other.update(sha=sha, unit=unit)
+    other['child']['head_sha'] = sha
+    other['dev'].update(unit=unit, source_sha=sha)
+    for row in (*document['dev_result']['stages'].values(), *other['dev']['stages'].values()):
+        row['head_sha'] = sha
+    return document, other
+
+
 class Continuation(unittest.TestCase):
     def test_dev_complete_and_hom_promoted_and_bound_is_healthy(self):
         result = c.classify(cycle(), hom())
@@ -276,19 +291,21 @@ class Continuation(unittest.TestCase):
         self.assertEqual(result['reasons'], ['HOM_NOT_BOUND_TO_THE_DEV_CYCLE'])
 
     def test_equal_sha_that_is_not_40_lowercase_hex_does_not_bind(self):
-        for bad in ('zz', 'A' * 40, 'a' * 39, 'a' * 41, '', 7):
+        self.assertTrue(c.classify(*coherent('b' * 40, 'java21'))['healthy'])      # the control: the same shape binds
+        for bad in ('zz', 'A' * 40, 'a' * 39, 'a' * 41, '', 7, None):
             with self.subTest(bad):
-                document = cycle()
-                document['cycle']['source_sha'] = bad
-                self.assertFalse(c.classify(document, hom(sha=bad))['healthy'])
+                self.assertFalse(c.classify(*coherent(bad, 'java21'))['healthy'])
 
     def test_missing_or_empty_unit_does_not_bind(self):
+        self.assertTrue(c.classify(*coherent(SHA_A, 'go1-26'))['healthy'])
         for bad in (None, '', 5):
             with self.subTest(bad):
-                document = cycle()
-                document['cycle']['units'] = [bad]
-                result = c.classify(document, hom(unit=bad))
-                self.assertFalse(result['healthy'])
+                self.assertFalse(c.classify(*coherent(SHA_A, bad))['healthy'])
+
+    def test_cycle_source_sha_must_be_the_one_of_the_whole_chain(self):
+        document, other = coherent('b' * 40, 'java21')
+        document['cycle']['source_sha'] = SHA_A
+        self.assertFalse(c.classify(document, other)['healthy'])
 
     def test_boolean_child_id_does_not_bind(self):
         document = cycle(run_id='1')
@@ -437,6 +454,7 @@ class Binding(unittest.TestCase):
                 stages = [stage(name) for name in c.STAGES]
                 stages[2]['run_id'] = bad
                 self.assertFalse(self.healthy(cycle(stages=stages)))
+                self.assertEqual(c.classify(cycle(stages=stages))['class'], c.OPERATIONAL_FAILURE)
         stages = [stage(name, run=100) for name in c.STAGES]
         self.assertEqual(c.classify(cycle(stages=stages))['class'], c.OPERATIONAL_FAILURE)
 
@@ -482,9 +500,11 @@ class InvalidAndUnknown(unittest.TestCase):
                                  (c.OPERATIONAL_FAILURE, [[None, 'NO_CHANGE_WITH_PIN_UPDATES']]))
 
     def test_no_change_with_a_malformed_pin_list_is_not_nothing_to_do(self):
-        document = decision()
-        document['verdict']['pin_updates'] = 'x'
-        self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
+        for bad in ('x', None, {}, 0, False):
+            with self.subTest(bad=bad):
+                document = decision()
+                document['verdict']['pin_updates'] = bad
+                self.assertEqual(c.classify(document)['class'], c.OPERATIONAL_FAILURE)
 
     def test_no_change_with_empty_pin_lists_is_still_nothing_to_do(self):
         document = decision()
