@@ -186,9 +186,9 @@ class HostedChainTests(fixtures.Link):
                 mock.patch.object(publication, 'read_chain_runs', return_value=[]), \
                 mock.patch.object(publication, 'read_schedule', return_value=(cadence, [], [])):
             before = publication.build(self.github, NOW, out_dir=out / 'before', **args)
-            after = publication.build(self.github, NOW, out_dir=out / 'after', revisao=REVISION, **args)
+            after = publication.build(self.github, NOW, out_dir=out / 'after', plan_routes=True, **args)
             self.rows[RUN['id']].pop()
-            held = publication.build(self.github, NOW, out_dir=out / 'held', revisao=REVISION, **args)
+            held = publication.build(self.github, NOW, out_dir=out / 'held', plan_routes=True, **args)
         self.assertEqual(before, after)
         self.assertEqual(after, held)
         self.assertEqual((out / 'before' / 'body.md').read_bytes(), (out / 'after' / 'body.md').read_bytes())
