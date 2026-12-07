@@ -28,6 +28,7 @@ SECRET_ID = re.compile(r'[A-Za-z0-9/_+=.@-]{1,512}|arn:aws:secretsmanager:[a-z0-
 ROLE_ARN = re.compile(r'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}')
 PAT_FORMAT = re.compile(r'ghp_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255}')
 
+SESSION_VARS = ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN')
 EXIT_CONFIG, EXIT_SECRET, EXIT_CHILD_START = 64, 65, 66
 AWS_COMMAND = ['aws', 'secretsmanager', 'get-secret-value', '--version-stage', 'AWSCURRENT', '--region', REGION,
                '--query', 'SecretString', '--output', 'text']
@@ -79,6 +80,8 @@ def aws_env(environ):
 def read_secret(environ, runner=subprocess.run):
     """The PAT from ``AWSCURRENT``; every failure mode is a ``Refused`` with a fixed reason."""
     secret_id, _ = config(environ)
+    if not all(environ.get(name, '').strip() for name in SESSION_VARS):
+        raise Refused(EXIT_SECRET, 'NO_CREDENTIALS')       # an incomplete session never reaches the CLI (Codex A, #428 P3)
     try:
         done = runner(AWS_COMMAND + ['--secret-id', secret_id], env=aws_env(environ), capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):

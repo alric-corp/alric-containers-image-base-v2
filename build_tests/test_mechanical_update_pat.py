@@ -93,6 +93,22 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(kw['env']['AWS_DEFAULT_REGION'], 'us-east-1')
         self.assertNotIn('RUNNER_TEMP', kw['env'])
 
+    def test_an_incomplete_aws_session_is_refused_before_the_cli(self):
+        """Codex A (#428, P3): without the three session variables the helper never calls the CLI."""
+        for missing in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN'):
+            for blank in (None, '', '  '):
+                with self.subTest(missing=missing, blank=blank):
+                    env = dict(ENV)
+                    if blank is None:
+                        del env[missing]
+                    else:
+                        env[missing] = blank
+                    runner = Runner()
+                    with self.assertRaises(pat.Refused) as raised:
+                        pat.read_secret(env, runner)
+                    self.assertEqual(raised.exception.reason, 'NO_CREDENTIALS')
+                    self.assertEqual(runner.calls, [])
+
     def test_every_failure_is_closed_with_a_fixed_reason(self):
         def secret(text):
             return Runner(stdout=text + '\n')
