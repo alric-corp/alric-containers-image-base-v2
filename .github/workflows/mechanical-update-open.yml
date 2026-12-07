@@ -282,12 +282,14 @@ jobs:
       - name: Validate the PAT configuration (fail closed)
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
-          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}
           FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
           DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
         run: |
           set -eu
           [ "$DEV_CONFIG_MATCHES" = true ] || { echo "::error::the masked DEV role must match the admitted configuration"; exit 2; }
+          [ "$PAT_CONFIG_MATCHES" = true ] || { echo "::error::the masked PAT secret id must match the admitted configuration"; exit 2; }
           python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
 
       - name: Assume the shared OIDC role (no access key)
@@ -303,7 +305,7 @@ jobs:
         id: open
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
-          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
+          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}
           FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
           PACKAGE_SHA256: ${{ needs.produce.outputs.package_sha256 }}
           REPO: ${{ github.repository }}

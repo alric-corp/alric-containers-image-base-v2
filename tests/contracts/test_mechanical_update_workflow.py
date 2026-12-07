@@ -32,9 +32,12 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/mechanical-update.yml'
 TEXT = WORKFLOW.read_text(encoding='utf-8')
 PAT = 'FACTORY_MECHANICAL_UPDATE_PAT'
+ID_SECRET = 'secrets.DEV_CONFIG_PAT_SECRET_ID'
 ROLE_SECRET = 'secrets.DEV_CONFIG_ROLE'   # the masked configuration of #413; the only secret context of the job
 ROLE_ENV = '${{ secrets.DEV_CONFIG_ROLE }}'
 ROLE_GUARD = '${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'
+ID_ENV = '${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}'   # the masked copy of the secret id: a vars context would print it in the step header of the public log
+ID_GUARD = '${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}'
 ALLOWED_ACTIONS = ('actions/checkout', 'actions/upload-artifact')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
 AWS_ACTION = 'aws-actions/configure-aws-credentials'
@@ -101,23 +104,23 @@ def problems(text):
     if 'artifact' in merge_text.replace('upload-artifact', ''):
         out.append('merge must not run an artifact')
     secret_refs = re.findall(r'secrets\.[A-Za-z0-9_]+', text)
-    if secret_refs != [ROLE_SECRET] * 4 or 'secrets.' in verify_text or 'secrets.' in record_text or PAT in merge_text:
-        out.append('the only secret context is the masked role, four times in the merge job; the PAT comes from none and is named in no merge step: the wrapper hands it to the child')
+    if sorted(secret_refs) != sorted([ROLE_SECRET] * 4 + [ID_SECRET] * 3) or 'secrets.' in verify_text or 'secrets.' in record_text or PAT in merge_text:
+        out.append('the only secret contexts are the masked role (four times) and the masked secret id (three), in the merge job; the PAT comes from none and is named in no merge step: the wrapper hands it to the child')
     pat_steps = [s for s in steps(merge) if WRAPPER + '" run ' in s.get('run', '')]
     if len(pat_steps) != 1 or 'mechanical_update_merge.py' not in pat_steps[0].get('run', '') \
             or '--child-stdout "$RUNNER_TEMP/exec/merge-result.json"' not in pat_steps[0]['run']:
         out.append('the PAT must be read in the one step that runs the executor, through the wrapper')
     else:
         env = pat_steps[0].get('env', {})
-        if env.get('MECHANICAL_UPDATE_PAT_SECRET_ID') != '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}' \
+        if env.get('MECHANICAL_UPDATE_PAT_SECRET_ID') != ID_ENV \
                 or env.get('FACTORY_V2_DEV_OPERATOR_ROLE_ARN') != ROLE_ENV:
-            out.append('the PAT step must take the secret id from the repository variable and the role from the masked configuration')
+            out.append('the PAT step must take the secret id and the role from the masked configuration')
     names_of_merge = [s.get('name', '') for s in steps(merge)]
     check = next((s for s in steps(merge) if WRAPPER + '" check-config' in s.get('run', '')), None)
-    if check is not None and (check.get('env') != {'MECHANICAL_UPDATE_PAT_SECRET_ID': '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}',
-                                                     'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE_ENV, 'DEV_CONFIG_MATCHES': ROLE_GUARD}
-                              or '[ "$DEV_CONFIG_MATCHES" = true ] ||' not in check['run']):
-        out.append('the configuration step must compare the masked role with the repository variable before the check')
+    if check is not None and (check.get('env') != {'MECHANICAL_UPDATE_PAT_SECRET_ID': ID_ENV,
+                                                     'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': ROLE_ENV, 'DEV_CONFIG_MATCHES': ROLE_GUARD, 'PAT_CONFIG_MATCHES': ID_GUARD}
+                              or '[ "$DEV_CONFIG_MATCHES" = true ] ||' not in check['run'] or '[ "$PAT_CONFIG_MATCHES" = true ] ||' not in check['run']):
+        out.append('the configuration step must compare the masked role and the masked secret id with the repository variables before the check')
     if check is None or aws_step is None or len(pat_steps) != 1 or not names_of_merge.index(check['name']) < names_of_merge.index(aws_step['name']) < names_of_merge.index(pat_steps[0]['name']):
         out.append('merge must validate the PAT configuration, then assume the role, then run the wrapper')
     for job_name, job in (('verify', verify), ('merge', merge), ('record', record)):
@@ -267,10 +270,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated(other, extra), 'PAT')
         plain = other.replace('DECISION:', f'{PAT}: x\n          DECISION:', 1)
         self.refused(self.mutated(other, plain), 'PAT')  # even a plain value: the PAT is named in no merge step
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256',
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256',
                                   '          GH_TOKEN: ${{ secrets.OTHER }}\n          DECISION_SHA256'), 'PAT')
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256',
-                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256'), 'repository variable')
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256',
+                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256'), 'secret id')
         self.refused(self.mutated('python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout', 'python3 -B "$RUNNER_TEMP/exec/other.py" run --child-stdout'), 'through the wrapper')
 
     def test_the_pat_configuration_is_checked_before_the_role_is_assumed_and_the_role_comes_from_the_variable(self):
@@ -287,6 +290,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n', ''), 'compare the masked role')
         self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', '          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE != vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'), 'compare the masked role')
         self.refused(self.mutated('          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DEV_CONFIG_MATCHES', '          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DEV_CONFIG_MATCHES'), 'compare the masked role')
+        # the secret id reaches no step header in clear: the masked copy replaces the variable and is compared with it before anything uses it
+        pid = '          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DEV_CONFIG_MATCHES'
+        self.refused(self.mutated(pid, pid.replace('${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}', '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}')), 'secret id')   # the header of the validation step
+        pguard = '          [ "$PAT_CONFIG_MATCHES" = true ] || { echo "::error::the masked PAT secret id must match the admitted configuration"; exit 2; }\n'
+        self.refused(self.mutated(pguard, ''), 'compare the masked role and the masked secret id')   # absence and divergence both end here
+        self.refused(self.mutated('          PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n', ''), 'compare the masked role and the masked secret id')
+        self.refused(self.mutated('PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars', 'PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID != vars'), 'compare the masked role and the masked secret id')
+        self.refused(self.mutated('PAT_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID == vars', 'PAT_CONFIG_MATCHES: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID == vars'), 'compare the masked role and the masked secret id')
+        merge_id = '          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DECISION_SHA256'
+        self.refused(self.mutated(merge_id, merge_id.replace('${{ secrets.DEV_CONFIG_PAT_SECRET_ID }}', '${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}')), 'secret id')   # the header of the merge step
         wrong = self.mutated('uses: aws-actions/configure-aws-credentials', 'uses: aws-actions/configure-aws-credentials-x')
         self.refused(wrong, 'AWS')
 
