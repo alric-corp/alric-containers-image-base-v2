@@ -3,10 +3,10 @@
 | Informação | Valor |
 | --- | --- |
 | Data | 2026-10-23 |
-| Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j continua pendente (§12, OD-1); declarar o extra não é aprová-la. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
+| Estado | **ALINHADO para publicação pelo integrador**, com as correções da revisão adversarial preservadas (§16) e os alinhamentos A, C, E e G incorporados. D8j decidida pelo owner em 2026-10-26 ([#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)) (§12, OD-1); o registro da decisão não autoriza janela, push nem execução AWS. Não se declara aqui nova implementação, validação ou execução AWS. A execução hospedada depende de uma janela autorizada (§11) |
 | Base | Referência técnica auditada: `30235dddb4be64682fad9c87d4f8176e09c02db6`, de `v2-00/claude-foundation`; a revisão anterior registrou 634 testes, 0 falhas e 0 skips (632 em `bd0a24d`; REV-01). São contagens históricas, não validação deste alinhamento. Portas, adapters, codecs e casos de uso citados são os dessa referência. A base da CO-06 será o SHA completo que publicar conjuntamente estes contratos, a fronteira por módulo e o extra com três pins (§13.1), informado no brief; uma branch móvel não substitui esse SHA |
 | Regras herdadas | [G2 §8.1](contrato-evidencias-g2.md): item 1 (tipos, exceções e regras do transporte), item 4 (páginas e cursores), item 5 (create-once), item 6 (matriz, relato, defeito que propaga), item 8 (modelo de teste) e item 9 (D8g a D8j). [CL-07 §A](contrato-adapters-s3-cl-07.md): A.1, A.4, A.5 e A.6. [Acordo](acordo-de-trabalho.md): §1, §2, §3, §8 e §11. A fronteira `drivers` e o extra `aws` do integrador (§2.2, §3). Decisões D-A1 a D-A13 e alinhamentos A, C, E e G do integrador (2026-10-23), com pendências do owner no §12 e a role de operação manual conforme decisão posterior do owner. O que este documento não diz vale como lá |
-| Responsáveis | contrato: Claude, historicamente; nesta rodada ausente, coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Driver S3 e testes offline (CO-06): Kiro, revisado pelo Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Essa atribuição do driver segue a decisão C1 do owner de 2026-10-26, que substitui a anterior (driver implementado pelo Codex e revisado pelo Kiro). Runner hospedado, autoteste e relatório (KI-08); revisão independente do driver no gate da CO-06 (KI-09): Codex. D8j, perfis, trust, janela e autorização: owner. A role única de pipeline (a operator existente) foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10; não há role de conformidade separada (emenda de 2026-11-04). |
+| Responsáveis | contrato: Claude, historicamente; nesta rodada ausente, coordenação pelo Conductor e integração local pelo Kiro Crew (acordo §1/§13, owner 2026-10-24). Driver S3 e testes offline (CO-06): Kiro, revisado pelo Codex; Terraform: Kiro, revisado pelo Codex (CL-10). Essa atribuição do driver segue a decisão C1 do owner de 2026-10-26, que substitui a anterior (driver implementado pelo Codex e revisado pelo Kiro). Runner hospedado, autoteste e relatório (KI-08): Kiro; revisão independente do driver no gate da CO-06 (KI-09): Codex. D8j, perfis, trust, janela e autorização: owner. A role única de pipeline (a operator existente) foi provisionada pelo Codex sob autorização do owner e segue a configuração da CL-10; não há role de conformidade separada (emenda de 2026-11-04). |
 | Gate de aceite | um gate único por entrega, na integração (§14): CO-06 (transporte, no mesmo gate da parte Terraform da CO-06, que segue a CL-10) e KI-08 (relatório hospedado); o M1-08 do roadmap fica pronto com o aceite do KI-08. Defeito material bloqueia; observação editorial vai para o backlog do [roadmap](roadmap-v2.md) §8, sem nova rodada |
 | Evidência | pesquisa offline de 2026-10-23 (`research-s3-boto3`, `research-infra`), sondas próprias do rascunho (`draft-cl11`, em especial `probes3`) e a revisão adversarial (`review-cl11`: a suíte em `bd0a24d` e em `30235dd`, a fronteira de `30235dd` com o driver de referência, as sondas do rascunho repetidas sobre `30235dd`, a fronteira em preparação na worktree e as sondas REV-02 a REV-07), todas sem rede para a AWS e sem credenciais; documentação pública e metadados do PyPI conferidos em 2026-10-23 (§15). Marcas: **[V]** verificado, **[P]** provável, **[N]** não verificado |
 
@@ -17,7 +17,7 @@ Consolidação preparada pelo Codex a pedido do owner, a partir dos rascunhos do
 1. A CO-06 entrega o driver e os recursos Terraform da CL-10 em um gate. Não cria role IAM por IaC: a **role única de pipeline** é externa/manual, com uma única policy inline de menor privilégio, e não há mais role de conformidade separada (emenda de 2026-11-04, CL-10).
 2. Não há sessão implícita: região e sessão são explícitas. CL-09 e runner também fixam na sessão subjacente as opções STS do provedor interno de `AssumeRole`.
 3. A fronteira é por módulo; a CO-06 não a altera. A concessão `urllib3` da CL-13 ao ECR não amplia o driver S3.
-4. O extra `aws` tem os três pins do §2.2, mas D8j continua pendente de resposta explícita do owner. Declarar metadados não aprova a dependência nem autoriza execução.
+4. O extra `aws` tem os três pins do §2.2, e a D8j foi decidida pelo owner em 2026-10-26 ([#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)). Declarar metadados nem a decisão autorizam execução.
 5. `S3CallGuard`/`S3CallScope` são as peças públicas reutilizáveis do §4.1. Configuração de bucket usa outro cliente exclusivo e somente `GetBucketVersioning`/`GetBucketPolicy`; `S3Transport` continua com suas três operações.
 6. Configuração de uma tentativa, guarda, veto e supressão do redirecionador impedem reenvio. O marcador `before-parse` distingue três falhas do analisador SDK de defeitos anteriores; não autoriza retry.
 7. `ClientError` ilegível da operação é `TransportDefect`; erro de outra operação propaga. `StorageError` e `ResponseLost` continuam em `adapters/s3_receipts.py` (CL-13 I-4); `s3_states.py` e os drivers os importam de lá, sem duplicar.
@@ -64,7 +64,7 @@ Toda decisão abaixo é do integrador, dentro das decisões D-A citadas; as que 
 | # | Decisão | Base |
 | --- | --- | --- |
 | C11-01 | Uma classe implementa os dois protocolos; nenhum adapter, porta ou caso de uso muda | D-A9; G2 §8.1 item 1; CL-07 A.1 |
-| C11-02 | Extra opcional `aws` com pins exatos de `boto3`, `botocore` e `urllib3`, publicados pelo integrador; T-05 confere todo pin, e T-29 trava o urllib3; núcleo sem dependência. D8j continua pendente (§2) | D-A9; alinhamento A; `30235dd`; REV-07; PUT-01, CKS-01, RTY-06, RTY-07, PKG-01; a dependência em si é OD-1 |
+| C11-02 | Extra opcional `aws` com pins exatos de `boto3`, `botocore` e `urllib3`, publicados pelo integrador; T-05 confere todo pin, e T-29 trava o urllib3; núcleo sem dependência. D8j decidida em 2026-10-26 (§2) | D-A9; alinhamento A; `30235dd`; REV-07; PUT-01, CKS-01, RTY-06, RTY-07, PKG-01; a dependência em si é OD-1 |
 | C11-03 | Capacidade `drivers/`, não pura, no teste de fronteira do integrador; a forma publicada é por módulo; as regras do §3 para o driver S3 são conferidas de novo no T-07, sem editar `tests/architecture/**` | D-A10; `30235dd`; REV-02, REV-07 |
 | C11-04 | Cliente injetado; `client_config()` e `new_s3_client(session, region)` como única forma de construí-lo; nenhuma sessão implícita | D-A7, D-A9; lição V1-17 |
 | C11-05 | O construtor recusa um cliente configurado de outro jeito em tudo o que é detectável, e o efeito do resto é conferido no envio | P-01, P-02 |
@@ -104,16 +104,16 @@ Toda decisão abaixo é do integrador, dentro das decisões D-A citadas; as que 
 | boto3 1.43.114 e botocore 1.43.114, com urllib3 2.8.0, se resolvem num venv Python 3.12.13 (s3transfer 0.19.3, jmespath 1.1.0, python-dateutil 2.9.0.post0, six 1.17.0) e estão instalados no Python 3.15.0 local; as sondas deram resultados idênticos nas duas versões | [V] | P-14; REV-03 |
 | Sem pin, o pip escolhe a versão mais nova do urllib3 dentro da faixa do botocore: em 2026-10-23, a 2.8.0 | [V] | W-03 |
 
-### 2.2 Decisão (pendente do owner: OD-1)
+### 2.2 Decisão (do owner, 2026-10-26: OD-1)
 
-O extra fica no `pyproject.toml`, arquivo central do integrador (acordo §2), com `dependencies = []` intocado. O alinhamento A fixa os três pins abaixo; a decisão D8j de adotar o SDK opcional continua pendente do owner:
+O extra fica no `pyproject.toml`, arquivo central do integrador (acordo §2), com `dependencies = []` intocado. O alinhamento A fixa os três pins abaixo; a decisão D8j de adotar o SDK opcional foi tomada pelo owner em 2026-10-26 ([#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)):
 
 ```toml
 [project.optional-dependencies]
 aws = ["boto3==1.43.114", "botocore==1.43.114", "urllib3==2.8.0"]
 ```
 
-- **Estado:** `30235dd` já declara o extra com `boto3==1.43.114` e `botocore==1.43.114`; o alinhamento A fixa também `urllib3==2.8.0`, publicado pelo integrador com esta CL. A CO-06 parte desse SHA consolidado. Declarar o extra não instala nada nem autoriza a CO-06: a D8j continua com o owner (OD-1). Se o owner a recusar, a CO-06 de transporte não começa, e o integrador retira o extra.
+- **Estado:** `30235dd` já declara o extra com `boto3==1.43.114` e `botocore==1.43.114`; o alinhamento A fixa também `urllib3==2.8.0`, publicado pelo integrador com esta CL. A CO-06 parte desse SHA consolidado. Declarar o extra não instala nada nem autoriza a CO-06: a D8j foi decidida pelo owner em 2026-10-26 (OD-1). Se o owner a tivesse recusado, a CO-06 de transporte não começaria, e o integrador retiraria o extra; o registro da decisão não autoriza janela nem execução.
 - **Por que pins exatos, e não uma faixa.** O piso técnico da API seria 1.36.0 (as opções de `Config` acima); o piso de `IfNoneMatch`, 1.35.2, não basta. Uma faixa como `>=1.36.0,<2` foi considerada e recusada: dentro da série 1.x o botocore muda o comportamento privado de que o driver depende (redirecionador, ordem dos ganchos, leitura de `False`), e os testes de regressão do §8 são o único detector. O pin exato transforma cada atualização numa mudança revisada. O teto abaixo de 2 fica implícito.
 - **`urllib3`.** O botocore 1.43.114 exige `urllib3!=2.2.0,<3,>=1.25.4` (`botocore-1.43.114.dist-info/METADATA:26`); sem pin, o pip escolhe a mais nova dessa faixa, a 2.8.0 em 2026-10-23 (W-03). O driver depende de duas coisas do urllib3 abaixo do guarda: `Retry(False)` sem repetição nem redirecionamento seguido (§7.4) e `urllib3.exceptions.HTTPError` como base dos erros crus (§6.1). O pin impede que uma versão nova entre no venv sem revisão; T-29, T-24 e T-25 travam o comportamento com ou sem pin, e o relatório do KI-08 registra a versão usada (§9.9).
 - **Regra de atualização:** os pins mudam juntos, num commit do integrador que roda a suíte completa em 3.12 e 3.15; T-21 a T-23 e T-29 (§8) têm de passar sem mudança; o quadro registra a troca.
@@ -123,8 +123,8 @@ aws = ["boto3==1.43.114", "botocore==1.43.114", "urllib3==2.8.0"]
 
 - Venv de cada frente, com caminhos absolutos (acordo §3): `python3.12 -m venv <worktree>/.venv` e `<worktree>/.venv/bin/python -m pip install -e '<worktree>[aws]'` (o mesmo em 3.15). Instalação normal: `<worktree>/.venv/bin/python -m pip install '<worktree>[aws]'`; a verificação do acordo com o pacote instalado e a suíte rodada fora da raiz continua igual, agora com o extra.
 - Comando da suíte: o mesmo do acordo §8 (`<worktree>/.venv/bin/python -m unittest discover -s <worktree>/tests -t <worktree>`), agora com o extra instalado. Sem ele, os módulos de teste do driver S3 em `tests/unit/drivers/` e os de `tests/unit/hosted/` falham na importação: **erro, nunca skip**; os testes de políticas e relógio da CL-08 na mesma pasta não importam o SDK. Nenhum teste usa `skipUnless` por disponibilidade do SDK.
-- `README.md` (integrador): registra o núcleo sem dependências, os três pins do extra `aws` e a D8j pendente; mostra a instalação só do núcleo e, depois da D8j, com `[aws]`; informa que os testes do driver S3 exigem o extra, usam as chaves de exemplo da documentação da AWS em ambiente sem credenciais reais e substituem o envio (conteúdo equivalente ao publicado).
-- Acordo §8 (integrador): núcleo sem dependências de runtime, extra `aws` com pins registrados e D8j explicitamente pendente antes da implementação dos drivers (conteúdo equivalente ao publicado).
+- `README.md` (integrador): registra o núcleo sem dependências, os três pins do extra `aws` e a D8j (decidida em 2026-10-26); mostra a instalação só do núcleo e, depois da D8j, com `[aws]`; informa que os testes do driver S3 exigem o extra, usam as chaves de exemplo da documentação da AWS em ambiente sem credenciais reais e substituem o envio (conteúdo equivalente ao publicado).
+- Acordo §8 (integrador): núcleo sem dependências de runtime, extra `aws` com pins registrados e a D8j registrada como decidida em 2026-10-26 antes da implementação dos drivers (conteúdo equivalente ao publicado).
 
 ## 3. Capacidade `drivers/` e fronteiras
 
@@ -710,7 +710,7 @@ region = us-east-1
 
 | # | Decisão | Recomendação | Bloqueia |
 | --- | --- | --- | --- |
-| OD-1 | D8j: adoção de boto3 como extra opcional `aws`, com os três pins do §2.2; núcleo sem dependência | aprovar. Alternativa recusada: faixa `>=1.36.0,<2` (§2.2). Declarar o extra não aprova a D8j; se recusada, o integrador retira o extra | CO-06, transporte |
+| OD-1 | D8j: adoção de boto3 como extra opcional `aws`, com os três pins do §2.2; núcleo sem dependência | **DECIDIDO** (owner, 2026-10-26, [#12 §10](https://github.com/alric-corp/alric-containers-image-base-v2/issues/12)): aprovar. Alternativa recusada: faixa `>=1.36.0,<2` (§2.2). Declarar o extra não aprova a D8j, mas a decisão já foi tomada; se tivesse sido recusada, o integrador retiraria o extra | CO-06, transporte |
 | OD-2 | Quem roda a suíte hospedada e quando | Kiro, sozinho, por job `workflow_dispatch` com a role única; depois do read-back PASS do KI-09 e pelo menos 15 minutos depois do apply; no máximo 2 horas; um único processo | M3-05 |
 | OD-3 | Texto exato da autorização | o texto do §11.2, assinado por janela | M3-05 |
 | OD-4 | Sonda de TLS por HTTP em claro (H-17) | não autorizar: o pedido assinado e o token de sessão trafegariam sem TLS; o Deny fica provado pela leitura da política no KI-09 | — |
@@ -727,7 +727,7 @@ Já em `30235dd`: `src/distroless_factory/drivers/__init__.py` (só a docstring)
 No SHA que publica esta CL, antes da CO-06:
 
 - `docs/engineering/contrato-transporte-s3-cl-11.md` (este documento, com o campo Base atualizado);
-- `pyproject.toml`: o extra `aws` com os três pins do §2.2, sem antecipar aprovação da D8j/OD-1;
+- `pyproject.toml`: o extra `aws` com os três pins do §2.2, sem antecipar, na redação, a aprovação da D8j/OD-1, que o owner deu em 2026-10-26;
 - `tests/architecture/test_boundaries.py`: forma por módulo do alinhamento A, com a concessão de biblioteca padrão e de terceiros da regra 1 do §3 (a parte de pacote fica no T-07), builtins proibidos, relógio e importadores restritos;
 - `README.md` (§2.3) e `docs/engineering/acordo-de-trabalho.md` §8 (§2.3);
 - `docs/engineering/tarefas-v2-00.md` e `roadmap-v2.md`: entradas da CO-06 (transporte) e do KI-08.

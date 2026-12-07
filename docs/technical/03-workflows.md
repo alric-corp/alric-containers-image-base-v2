@@ -29,8 +29,8 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates; com `CYCLE_HOM_ENABLED == 'true'`, o job `hom` despacha também `approve-policy-hom.yml` e `promote-hom.yml`, hoje desligado: seção 3.12) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (a cada duas horas, no minuto 17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | avaliação por leitura e despacho DEV em job separado, conforme a ativação |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
-| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
-| `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
+| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | sim (só o job `merge`) | não (job `verify` só leitura; job `merge`, desligado por padrão, lê a PAT do Secrets Manager pela role compartilhada, sem Environment; ver 3.15) |
+| `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | sim (só o job `open`) | não (job `produce` só leitura; job `open`, desligado por padrão, lê a mesma PAT do Secrets Manager pela role compartilhada, sem Environment; job `record` só envia o recibo; ver 3.16) |
 | `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke` ou `verify`) | leituras sob guarda, com smoke D8 ou verificação do consumidor (seção 3.17) |
 | `cycle-observe-dev.yml` | `Observe DEV cycle (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
 | `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
@@ -1151,7 +1151,7 @@ detecção é o `self-healing-detection-dev.yml` (seção 3.20), manual: sem um 
 
 **Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
 receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o chamador automático é o job `dispatch` do `cycle-schedule.yml` (seção 3.13), no `schedule`, só com `MECHANICAL_UPDATE_ENABLED`
-igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Só o job `merge` usa AWS, `id-token` e a role compartilhada, para ler a PAT do Secrets Manager (A3); os jobs `verify` e `record` não usam AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
 
 **Dois jobs, duas credenciais.**
 
@@ -1160,12 +1160,12 @@ igual a `true`; essa variável não existe hoje, então a chamada automática es
   dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
   token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
   workflow e o SHA do código confiável que a escreveram.
-- `merge` (`needs: verify`; só `contents` em leitura): **não usa nenhuma action, não faz checkout e não executa artefato**.
+- `merge` (`needs: verify`; `contents` em leitura e `id-token: write`): a única action é a de credenciais AWS (fixada por SHA), **não faz checkout e não executa artefato**.
   Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
   pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
   executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
-  base decidido. O job declara o Environment dedicado `factory-mechanical-update`, com regra de branch só para a `develop`, e
-  só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. O primeiro passo compara a ativação e a ref byte a
+  base decidido. O job assume por OIDC a role compartilhada, sem Environment (decisão A3 definitiva), e
+  só ele (com o `open`) lê a PAT no Secrets Manager (versão `AWSCURRENT`; o segredo é um JSON com a chave `github_pat`), num passo próprio, entregue só ao ambiente do processo que mescla. O primeiro passo compara a ativação e a ref byte a
   byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
@@ -1194,7 +1194,7 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
+Só `workflow_dispatch`, sem `schedule`; só o job `open` tem `id-token` e usa a role compartilhada (a PAT, A3), e os jobs `produce` e `record` não têm `id-token` nem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
@@ -1211,8 +1211,8 @@ Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasc
   e o abridor responde `NOOP`; com outros bytes é `RELEASE_PRESENT_AND_DIFFERENT`. Toda recusa anterior ao `open` (pedido não selecionado, HOLD do
   `produce`, ou `MECHANICAL_UPDATE_DISABLED` quando a variável não é `true` na `develop`) escreve o recibo `HOLD` (`exit` `"2"`, a chave, as duas origens e os
   motivos, por `mechanical_update_receipt.py`), o sela no artifact do `produce` e termina o run em falha.
-- `open` (Environment `factory-mechanical-update`, mesma PAT do merge, em um passo; `contents: read`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
-  `develop`, com pacote `PRODUCED`. Sem action e sem checkout; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
+- `open` (OIDC e a role compartilhada, sem Environment, mesma PAT do merge lida do Secrets Manager (JSON com a chave `github_pat`, `AWSCURRENT`) em um passo; `contents: read` e `id-token: write`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
+  `develop`, com pacote `PRODUCED`. Sem checkout e só com a action de credenciais AWS; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
   com o `git hash-object`; roda `mechanical_update_open.py`. Resultados: `OPENED`, `EXISTING`, `NOOP` (saída 0, run verde), `HOLD` (2) e `OPEN_INCOMPLETE` (3), vermelhos.
   O recibo vem do mesmo escritor (buscado do SHA confiável): uma resposta ausente depois que o abridor rodou, ou que discorda da própria saída, é
   `OPEN_INCOMPLETE` (3), nunca run verde; um abridor que nem rodou é `HOLD`.
