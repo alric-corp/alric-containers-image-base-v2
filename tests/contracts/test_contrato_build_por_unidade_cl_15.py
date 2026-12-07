@@ -232,12 +232,17 @@ def publish_states_failures(text):
     indeterminate = re.search(r'`EFEITO_INDETERMINADO`: (.*?)\. `PUBLISHED`', row)
     if not indeterminate or 'zero arquivos' not in indeterminate.group(1) or 'leitura do destino' not in indeterminate.group(1):
         found.append('the indeterminate effect with zero evidence files does not demand a read of the destination')
+    item2 = re.search(r'(?m)^2\. \*\*O estado de publicação não prova o conteúdo do ECR\.\*\*(.*)$', text)
+    if 'inclusive o primeiro membro' not in (item2.group(1) if item2 else ''):
+        found.append('§10 item 2 does not say that the first member is included')
     item4 = re.search(r'(?m)^4\. \*\*Quando a ausência é provada\.\*\*(.*)$', text)
     item4 = item4.group(1) if item4 else ''
     if 'prova apenas a ausência desse índice naquele instante' not in item4 or 'e não zero escritas' not in item4:
         found.append('§10 item 4 does not limit the read of an absent index to the absence of the index')
     if 'só uma fonte prova' not in item4.lower() or 'a leitura do destino por digest respondeu ausente' in item4:
         found.append('§10 item 4 still takes the read of the destination as proof of zero writes')
+    if 'também não provam' not in item4:
+        found.append('§10 item 4 takes the exit code or the evidence files as proof of zero writes')
     if 'filhos são gravados antes do índice' not in item4:
         found.append('§10 item 4 does not name the order of the writes of the publisher')
     if 'EFEITO_INDETERMINADO' not in text.split('## 13. ')[1].split('## 14. ')[0]:
@@ -256,6 +261,12 @@ def decision_plane_failures(text):
     for label in ('*Decidido (D4 = A, D-R6;', '*Executado hoje (código).*', '*Substituição de premissa submetida, PENDENTE (D-B'):
         if label not in five:
             found.append(f'§5 item 1 lacks {label}')
+    if 'não é definição vigente' not in five:
+        found.append('§5 item 1 does not say that B1 is not the standing definition')
+    if 'só vale se o Owner a decidir' not in five:
+        found.append('§5 item 1 does not make B1 depend on the decision of the Owner')
+    if re.search(r'(?<!não )é a definição vigente', five):
+        found.append('§5 item 1 calls B1 the standing definition')
     if 'Por definição deste contrato' in text:
         found.append('the contract defines the executor of the V2 by itself')
     if 'D4 = A) com o próprio fluxo' in text:
@@ -631,6 +642,14 @@ class PublishEffectTests(unittest.TestCase):      # T-5, the first member accept
     def test_the_contract_reserves_not_published_to_the_refusal_before_the_write(self):
         self.assertEqual(publish_states_failures(contract()), [])
 
+    def test_the_first_member_removed_from_item_2_is_caught(self):                         # N8
+        self.assertTrue(publish_states_failures(contract().replace('inclusive o primeiro membro', 'em algum membro', 1)))
+
+    def test_the_exit_code_taken_as_proof_in_item_4_is_caught(self):                       # N10
+        text = contract().replace('também não provam', 'também prova que nada foi escrito', 1)
+        self.assertNotEqual(text, contract())
+        self.assertTrue(publish_states_failures(text))
+
     def test_the_old_sentence_of_item_4_is_caught(self):
         text = contract()
         start = text.index('4. **Quando a ausência é provada.**')
@@ -660,6 +679,15 @@ class PublishEffectTests(unittest.TestCase):      # T-5, the first member accept
 class DecisionPlaneTests(unittest.TestCase):      # §2 item 1 and §5 item 1 (D4, the code and D-B)
     def test_the_three_planes_are_separated_and_d_b_stays_pending(self):
         self.assertEqual(decision_plane_failures(contract()), [])
+
+    def test_b1_called_the_standing_definition_is_caught(self):                             # N7
+        text = contract().replace('**não é definição vigente**: só vale se o Owner a decidir', '**é a definição vigente**', 1)
+        self.assertNotEqual(text, contract())
+        self.assertTrue(decision_plane_failures(text))
+
+    def test_b1_without_the_decision_of_the_owner_is_caught(self):
+        text = contract().replace('só vale se o Owner a decidir', 'vale', 1)
+        self.assertTrue(decision_plane_failures(text))
 
     def test_the_executor_defined_by_the_contract_is_caught(self):
         text = contract() + '\nPor definição deste contrato, o executor da V2 é o conjunto.\n'
