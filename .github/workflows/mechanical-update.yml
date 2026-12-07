@@ -1,5 +1,5 @@
 # Mechanical update of a route A recipe (#218, D19-R1), second cut. Manual dispatch of one pull request; no schedule.
-# The #179 orchestrator is the future caller. It has no AWS, no OIDC token and no role.
+# The #179 orchestrator is the future caller. Only the `merge` job has an OIDC token and assumes the shared role, to read the PAT from AWS Secrets Manager (#218, A3); the other jobs have no AWS, no OIDC token and no role.
 #
 # Two jobs, two credentials, never mixed:
 #   verify  reads only: contents, pull-requests, checks and actions (the run and the artifact of the single capture of the class
@@ -18,7 +18,7 @@
 # The merge is OFF by default: the job runs only when the repository variable MECHANICAL_UPDATE_ENABLED is exactly
 # `true`, and only from the develop. The comparison of the expression is case-insensitive, so the job guard is not
 # trusted alone: the first step compares the value and the ref byte by byte, and every later step needs its output.
-# The PAT lives only in AWS Secrets Manager. The job declares no Environment and uses the shared OIDC role the other workflows of the pipeline use, named by the repository variable FACTORY_V2_DEV_OPERATOR_ROLE_ARN (the secret id comes from MECHANICAL_UPDATE_PAT_SECRET_ID). The job runs only from the develop and only after the byte-by-byte guard, from a manual dispatch, with no code of a pull request. An absent variable, secret or access is a refusal that fails the run.
+# The PAT lives only in AWS Secrets Manager. The job declares no Environment and uses the shared OIDC role the other workflows of the pipeline use, taken from the masked configuration secret DEV_CONFIG_ROLE, after a guard that it equals the repository variable FACTORY_V2_DEV_OPERATOR_ROLE_ARN, so that the identifier does not reach the log (the secret id comes from MECHANICAL_UPDATE_PAT_SECRET_ID; the PAT itself comes from no secret context of GitHub). The job runs only from the develop and only after the byte-by-byte guard, from a manual dispatch, with no code of a pull request. An absent variable, secret or access is a refusal that fails the run.
 # The branch protection of the develop is the last barrier and holds only for a credential that does not bypass it
 # (docs/engineering/integracao-automatica-d19-r1.md, the configuration of the Owner).
 name: Factory - Atualização mecânica (manual)
@@ -264,14 +264,18 @@ jobs:
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-        run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+        run: |
+          set -eu
+          [ "$DEV_CONFIG_MATCHES" = true ] || { echo "::error::the masked DEV role must match the admitted configuration"; exit 2; }
+          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config
 
       - name: Assume the shared OIDC role (no access key)
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
         with:
-          role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}
           aws-region: us-east-1
           role-duration-seconds: 900
           mask-aws-account-id: true
@@ -281,7 +285,7 @@ jobs:
         if: ${{ steps.guard.outputs.enabled == 'true' }}
         env:
           MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
           DECISION_SHA256: ${{ needs.verify.outputs.decision_sha256 }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}

@@ -29,8 +29,11 @@ INPUTS = {'unit', 'key', 'decision_run', 'decision_attempt', 'decision_artifact_
           'request_artifact_sha256'}
 AWS_ACTION = 'aws-actions/configure-aws-credentials'
 WRAPPER = 'mechanical_update_pat.py'
+ROLE_SECRET = 'secrets.DEV_CONFIG_ROLE'   # the masked configuration of #413; the only secret context of the job
+ROLE_ENV = '${{ secrets.DEV_CONFIG_ROLE }}'
+ROLE_GUARD = '${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'
 FORBIDDEN_TEXT = ('MECHANICAL_UPDATE_AWS_ROLE_ARN', 'pat-read', 'environment:', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'aws-access-key-id', 'aws-secret-access-key',
-                  'aws-session-token', 'arn:aws', 'secrets.', 'secrets: inherit',
+                  'aws-session-token', 'arn:aws', 'secrets: inherit',
                   'continue-on-error', 'cron', 'pull_request_target', 'uses: ./', 'pip install', 'pip3 install', 'setup-python')
 FORBIDDEN_TRIGGERS = ('pull_request', 'pull_request_target', 'push', 'schedule', 'workflow_run', 'workflow_call', 'repository_dispatch')
 
@@ -87,13 +90,19 @@ def problems(text):
     open_uses = re.findall(r'uses:\s*(\S+)', open_)
     if len(open_uses) != 1 or not re.fullmatch(re.escape(AWS_ACTION) + r'@[0-9a-f]{40}', open_uses[0]) or 'actions/checkout' in open_:
         out.append('open must use no action but the pinned AWS credentials one, nor check anything out')
-    if 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}' not in open_ or 'aws-region: us-east-1' not in open_:
-        out.append('the AWS step must assume only the role of the repository variable, in us-east-1')
-    if 'secrets.' in text or PAT in open_:
-        out.append('the PAT must come from no secret context and be named in no open step: the wrapper hands it to the opener')
-    opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ vars\.MECHANICAL_UPDATE_PAT_SECRET_ID \}}\}}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: \$\{{\{{ vars\.FACTORY_V2_DEV_OPERATOR_ROLE_ARN \}}\}}\n', open_)
+    if 'role-to-assume: ' + ROLE_ENV not in open_ or 'aws-region: us-east-1' not in open_:
+        out.append('the AWS step must assume only the masked configuration role, in us-east-1')
+    secret_refs = re.findall(r'secrets\.[A-Za-z0-9_]+', text)
+    if secret_refs != [ROLE_SECRET] * 4 or 'secrets.' in produce or 'secrets.' in record or PAT in open_:
+        out.append('the only secret context is the masked role, four times in the open job; the PAT comes from none and is named in no open step: the wrapper hands it to the opener')
+    check_step = re.search(r'      - name: Validate the PAT configuration \(fail closed\)\n(?:.*\n)*?        env:\n(?P<env>(?:          .*\n)+?)        run: \|\n(?P<run>(?:          .*\n)+)', open_)
+    expected_env = ('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ' + ROLE_ENV
+                    + '\n          DEV_CONFIG_MATCHES: ' + ROLE_GUARD + '\n')
+    if not check_step or check_step.group('env') != expected_env or '[ "$DEV_CONFIG_MATCHES" = true ] ||' not in check_step.group('run'):
+        out.append('the configuration step must compare the masked role with the repository variable before the check')
+    opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ vars\.MECHANICAL_UPDATE_PAT_SECRET_ID \}}\}}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: \$\{{\{{ secrets\.DEV_CONFIG_ROLE \}}\}}\n', open_)
     if open_.count(WRAPPER + '" run --child-stdout "$RUNNER_TEMP/exec/open-result.json" -- \\\n            python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py"') != 1 or not opener:
-        out.append('the PAT must be read once, in the step that runs the opener, through the wrapper and from the repository variables')
+        out.append('the PAT must be read once, in the step that runs the opener, through the wrapper, with the secret id from the repository variable')
     open_steps = re.split(r'(?m)^      - name: ', open_)[1:]
     if not open_steps or 'id: guard' not in open_steps[0] or any("steps.guard.outputs.enabled == 'true'" not in st.split('run:')[0].split('uses:')[0] for st in open_steps[1:]):
         out.append('every step of open after the guard must run only when the guard output says so')
@@ -188,8 +197,8 @@ class OpenWorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated(other, other + f'          {PAT}: ${{{{ secrets.X }}}}\n'), 'PAT')
         self.refused(self.mutated(other, other + f'          {PAT}: plain\n'), 'PAT')  # named in no open step, even with a plain value
         self.refused(self.mutated('  record:\n    name: Record\n', f'  record:\n    name: Record\n    env:\n      X: ${{{{ secrets.{PAT} }}}}\n'), 'PAT')
-        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          PACKAGE_SHA256',
-                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          PACKAGE_SHA256'), 'repository variables')
+        self.refused(self.mutated('          MECHANICAL_UPDATE_PAT_SECRET_ID: ${{ vars.MECHANICAL_UPDATE_PAT_SECRET_ID }}\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          PACKAGE_SHA256',
+                                  '          MECHANICAL_UPDATE_PAT_SECRET_ID: fixed\n          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          PACKAGE_SHA256'), 'repository variable')
         self.refused(self.mutated('python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" run --child-stdout', 'python3 -B "$RUNNER_TEMP/exec/other.py" run --child-stdout'), 'through the wrapper')
 
     def test_open_has_the_identity_only_in_its_own_job_and_in_the_right_order(self):
@@ -199,10 +208,17 @@ class OpenWorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('      id-token: write\n', ''), 'id-token in write')
         self.refused(self.mutated('      id-token: write\n', '      id-token: read\n'), 'id-token in write')
         self.refused(self.mutated('      contents: read\n      actions: read\n    steps:\n      - name: Collect the receipt', '      contents: read\n      actions: read\n      id-token: write\n    steps:\n      - name: Collect the receipt'), 'only the open job may have id-token')
-        self.refused(self.mutated('role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
+        self.refused(self.mutated('role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.OTHER_ROLE }}'), 'AWS step')
+        self.refused(self.mutated('role-to-assume: ${{ secrets.DEV_CONFIG_ROLE }}', 'role-to-assume: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'), 'AWS step')  # the identifier would reach the log
         self.refused(self.mutated('aws-region: us-east-1', 'aws-region: us-west-2'), 'AWS step')
         self.refused(self.mutated('          role-duration-seconds: 900\n', '          role-duration-seconds: 900\n          aws-access-key-id: x\n'), 'forbidden text')
-        self.refused(self.mutated('run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config', 'run: "true"'), 'validate the PAT configuration')
+        self.refused(self.mutated('          python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config\n', '          true\n'), 'validate the PAT configuration')
+        # the masked role is compared with the repository variable before anything uses it (the #413 guard)
+        guard = '          [ "$DEV_CONFIG_MATCHES" = true ] || { echo "::error::the masked DEV role must match the admitted configuration"; exit 2; }\n'
+        self.refused(self.mutated(guard, ''), 'compare the masked role')
+        self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n', ''), 'compare the masked role')
+        self.refused(self.mutated('          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}', '          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ROLE != vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}'), 'compare the masked role')
+        self.refused(self.mutated('          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}\n          DEV_CONFIG_MATCHES', '          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}\n          DEV_CONFIG_MATCHES'), 'compare the masked role')
         self.refused(self.mutated("      - name: Validate the PAT configuration (fail closed)\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Validate the PAT configuration (fail closed)\n"), 'guard output says so')
         self.refused(self.mutated("        id: open\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "        id: open\n"), 'guard output says so')
 
