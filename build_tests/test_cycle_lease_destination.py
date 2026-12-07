@@ -114,6 +114,14 @@ class DestinationFenceTest(unittest.TestCase):
             dest.write(DEST, KEY, 'x', 9)
         self.assertEqual(port.puts, [])
 
+    def test_fence_naming_another_destination_is_never_overwritten(self):
+        port, dest = setup()
+        foreign = ld.encode_envelope(ld.Envelope('other', '#fence', 1, ''))
+        port.objects[FENCE_KEY] = (foreign, 'planted')
+        with self.assertRaises(ls.LeaseRecordInvalid):
+            dest.write(DEST, KEY, 'x', 9)
+        self.assertEqual(port.puts, [])
+
     def test_fence_race_loses_by_the_condition_and_is_decided_again(self):
         port, dest = setup()
         other = ld.CasFencedDestination(port, PREFIX)

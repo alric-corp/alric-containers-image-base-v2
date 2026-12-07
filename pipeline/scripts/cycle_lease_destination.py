@@ -163,9 +163,7 @@ class CasFencedDestination(lease.FencedDestination):
             raise ValueError('token must be an integer >= 1 and payload a string')
         object_key = self._object_key(destination, key)
         data = encode_envelope(Envelope(destination, key, token, payload))
-        current = self._read(destination, key)       # an invalid record stops here, before any put
-        if current is not None and token < current[0].token:
-            raise lease.StaleToken(f'token {token} < {current[0].token}')
+        self._read(destination, key)       # an invalid record stops here, before any put
         self._raise_fence(destination, token)
         for _ in range(MAX_ATTEMPTS):
             found = self._read(destination, key)
