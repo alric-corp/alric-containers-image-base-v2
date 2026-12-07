@@ -36,7 +36,7 @@ NAMES = (
     'Collect independent DEV reads', 'Sanitize the reports', 'Upload the sanitized reports (retention RD-09)')
 PREPARE = 'Prepare the configuration, the profiles and the helpers (shared with promote-dev)'
 SANITIZE = 'Sanitize the reports'
-MASKED_ENV = {
+MASKED_PREPARE_ENV = {
     'FACTORY_V2_DEV_ACCOUNT': '${{ secrets.DEV_CONFIG_ACCOUNT }}',
     'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': '${{ secrets.DEV_CONFIG_ROLE }}',
     'FACTORY_V2_DEV_RECORDS_BUCKET': '${{ secrets.DEV_CONFIG_BUCKET }}',
@@ -44,17 +44,17 @@ MASKED_ENV = {
                            'secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && '
                            'secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}'),
 }
+MASKED_SANITIZER_ENV = {
+    'FACTORY_V2_DEV_ACCOUNT':
+        "${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ACCOUNT || '' }}",
+    'FACTORY_V2_DEV_OPERATOR_ROLE_ARN':
+        "${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_ROLE || '' }}",
+    'FACTORY_V2_DEV_RECORDS_BUCKET':
+        "${{ secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET && secrets.DEV_CONFIG_BUCKET || '' }}",
+}
 PARITY_ERROR = 'the masked DEV config must match the admitted configuration'
-PARITY_GUARD = (
-    'if [ "${DEV_CONFIG_MATCHES:-}" != true ]; then\n'
-    f'  echo "::error::{PARITY_ERROR}"\n'
-    '  exit 1\n'
-    'fi\n'
-)
 SHARED_SANITIZER = next(s for s in SHARED if s['name'] == SANITIZE)
-MASKED_SANITIZER = {**SHARED_SANITIZER, 'env': MASKED_ENV,
-                    'run': SHARED_SANITIZER['run'].replace('set -euo pipefail\n',
-                                                          'set -euo pipefail\n' + PARITY_GUARD, 1)}
+MASKED_SANITIZER = {**SHARED_SANITIZER, 'env': MASKED_SANITIZER_ENV}
 CUSTOM_BLOCKS = {
     'Check the dispatch inputs': '354e417f069e3b0fdda1c74134616baaae7b1fb86215993f04e90bc698188ff1',
     PREPARE: 'f71febb2194e5b8035f73545c48e1daa4030bf1d4a039139ad4da5bb3dc10b9a',
@@ -89,7 +89,7 @@ def workflow_problems(text):
         name = s.get('name')
         if s.get('continue-on-error') or s.get('if') not in (None, 'always()'):
             problems.append('conditional/suppressed execution not admitted')
-        if name == PREPARE and s.get('env') != MASKED_ENV:
+        if name == PREPARE and s.get('env') != MASKED_PREPARE_ENV:
             problems.append('prepare must use the masked DEV configuration and parity guard')
         if name in CUSTOM_BLOCKS:
             digest = hashlib.sha256(s.get('run', '').encode()).hexdigest()
@@ -193,31 +193,39 @@ class ConfigurationParityTests(unittest.TestCase):
         self.raw.write_text(self.original)
         self.public = self.base / 'public/report.txt'
 
-    def run_step(self, name, parity):
+    def run_step(self, name, parity=None, **overrides):
         env = {'PATH': f'{Path(sys.executable).parent}:/usr/bin:/bin', 'RUNNER_TEMP': str(self.root),
                'GITHUB_WORKSPACE': str(self.workspace), 'FACTORY_V2_DEV_ACCOUNT': self.ACCOUNT,
                'FACTORY_V2_DEV_OPERATOR_ROLE_ARN': self.ROLE, 'FACTORY_V2_DEV_RECORDS_BUCKET': self.BUCKET}
         if parity is not None:
             env['DEV_CONFIG_MATCHES'] = parity
+        env.update(overrides)
         return subprocess.run(['bash', '--noprofile', '--norc', '-c', step(name)['run']],
                               env=env, capture_output=True, text=True)
 
-    def test_missing_or_divergent_copy_stops_both_steps_before_output(self):
-        for name in (PREPARE, SANITIZE):
-            for parity in (None, 'false'):
-                with self.subTest(step=name, parity=parity):
-                    done = self.run_step(name, parity)
-                    self.assertEqual(done.returncode, 1)
-                    self.assertIn(PARITY_ERROR, done.stdout)
-                    self.assertFalse((self.base / 'bin').exists())
-                    self.assertFalse(self.public.parent.exists())
-                    self.assertEqual(self.raw.read_text(), self.original)
+    def test_missing_or_divergent_copy_stops_preparation(self):
+        for parity in (None, 'false'):
+            with self.subTest(parity=parity):
+                done = self.run_step(PREPARE, parity)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(PARITY_ERROR, done.stdout)
+                self.assertFalse((self.base / 'bin').exists())
+
+    def test_sanitizer_writes_no_report_if_any_copy_is_withheld(self):
+        for key in MASKED_SANITIZER_ENV:
+            with self.subTest(key=key):
+                done = self.run_step(SANITIZE, **{key: ''})
+                self.assertEqual(done.returncode, 1)
+                self.assertIn('nothing is published', done.stderr)
+                self.assertFalse(self.public.exists())
+                self.assertEqual(self.raw.read_text(), self.original)
 
     def test_matching_copies_run_preparation_and_preserve_the_original_report(self):
-        for name in (PREPARE, SANITIZE):
-            done = self.run_step(name, 'true')
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        prepared = self.run_step(PREPARE, 'true')
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
         self.assertTrue((self.base / 'bin/independent_read_dev.py').is_file())
+        sanitized = self.run_step(SANITIZE)
+        self.assertEqual(sanitized.returncode, 0, sanitized.stdout + sanitized.stderr)
         self.assertEqual(self.raw.read_text(), self.original)
         self.assertEqual(self.public.read_text(), '<ACCOUNT> <ARN> <BUCKET>\n')
 

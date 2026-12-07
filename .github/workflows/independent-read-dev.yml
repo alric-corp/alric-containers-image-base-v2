@@ -247,16 +247,12 @@ jobs:
         if: always()
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
-          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          # The shared sanitizer refuses missing values. Withhold a copy if it fails parity.
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ACCOUNT || '' }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_ROLE || '' }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET && secrets.DEV_CONFIG_BUCKET || '' }}
         run: |
           set -euo pipefail
-          if [ "${DEV_CONFIG_MATCHES:-}" != true ]; then
-            echo "::error::the masked DEV config must match the admitted configuration"
-            exit 1
-          fi
           base="$RUNNER_TEMP/factory-v2"
           mkdir -p "$base/public"
           [ -d "$base/reports" ] || { echo "no reports to sanitize"; exit 0; }
