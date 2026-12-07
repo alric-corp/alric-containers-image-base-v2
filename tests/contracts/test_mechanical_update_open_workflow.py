@@ -92,6 +92,9 @@ def problems(text):
     opener = re.search(rf'      - name: Open the pull request of the package\n(?:.*\n)*?        env:\n          MECHANICAL_UPDATE_PAT_SECRET_ID: \$\{{\{{ vars\.MECHANICAL_UPDATE_PAT_SECRET_ID \}}\}}\n          MECHANICAL_UPDATE_AWS_ROLE_ARN: \$\{{\{{ vars\.MECHANICAL_UPDATE_AWS_ROLE_ARN \}}\}}\n', open_)
     if open_.count(WRAPPER + '" run --child-stdout "$RUNNER_TEMP/exec/open-result.json" -- \\\n            python3 -B "$RUNNER_TEMP/exec/mechanical_update_open.py"') != 1 or not opener:
         out.append('the PAT must be read once, in the step that runs the opener, through the wrapper and from the repository variables')
+    open_steps = re.split(r'(?m)^      - name: ', open_)[1:]
+    if not open_steps or 'id: guard' not in open_steps[0] or any("steps.guard.outputs.enabled == 'true'" not in st.split('run:')[0].split('uses:')[0] for st in open_steps[1:]):
+        out.append('every step of open after the guard must run only when the guard output says so')
     i_check, i_aws, i_run = (open_.find(x) for x in (WRAPPER + '" check-config', AWS_ACTION + '@', WRAPPER + '" run '))
     if not 0 < i_check < i_aws < i_run:
         out.append('open must validate the PAT configuration, then assume the role, then run the wrapper')
@@ -197,6 +200,8 @@ class OpenWorkflowContractTests(unittest.TestCase):
         self.refused(self.mutated('aws-region: us-east-1', 'aws-region: us-west-2'), 'AWS step')
         self.refused(self.mutated('          role-duration-seconds: 900\n', '          role-duration-seconds: 900\n          aws-access-key-id: x\n'), 'forbidden text')
         self.refused(self.mutated('run: python3 -B "$RUNNER_TEMP/exec/mechanical_update_pat.py" check-config', 'run: "true"'), 'validate the PAT configuration')
+        self.refused(self.mutated("      - name: Validate the PAT configuration (fail closed)\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "      - name: Validate the PAT configuration (fail closed)\n"), 'guard output says so')
+        self.refused(self.mutated("        id: open\n        if: ${{ steps.guard.outputs.enabled == 'true' }}\n", "        id: open\n"), 'guard output says so')
 
     def test_open_uses_one_pinned_action_and_checks_nothing_out(self):
         step = '      - name: Write the package of this run\n'
