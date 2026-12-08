@@ -121,14 +121,16 @@ jobs:
 
       - name: Check the configuration
         timeout-minutes: 2
-        # The only step that sees the repository variables. Every later step reads the values from files
-        # of the job, after the masks.
+        # GitHub masks the three config copies before logging the step header. Only the
+        # result of the comparison with the admitted variables reaches the header.
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
+          [ "$DEV_CONFIG_MATCHES" = true ] || fail "the masked DEV config must match the admitted configuration"
           account="$FACTORY_V2_DEV_ACCOUNT"
           role_arn="$FACTORY_V2_DEV_OPERATOR_ROLE_ARN"
           bucket="$FACTORY_V2_DEV_RECORDS_BUCKET"

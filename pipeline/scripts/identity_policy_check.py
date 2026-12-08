@@ -6,6 +6,11 @@ The Factory has ONE OIDC role. This check proves, from the matrix and the workfl
   V-1  the role grants no wildcard action, no forbidden service or action, and a destructive action
        (``forbidden_in_production``) appears only in a class that ``rules.destructive_exempt_actions`` names, and
        only for the actions it names (the conformance test classes of CL-10 4.8); no name pattern exempts a class;
+       the one exception is the read of the merge credential secret (A3): ``rules.secret_read_exempt_actions`` names
+       the class and the exact action, from the base only, the class holds exactly those actions and no other (any other action of any service, or
+       another spelling of the same one, is refused), and only ``auto_merge`` may use the class (V-4);
+       the service prefix of every action is lowercase and the lists of forbidden services, actions and destructive actions,
+       like the write prefixes of V-2, are compared without case, because IAM reads a service prefix and an action name without it;
   V-2  a function marked read-only requires no write action;
   V-3  every action a function requires is granted by the class the matrix names;
   V-4  no function aggregates the actions of another: a write action listed in
@@ -107,6 +112,10 @@ RECOVERY_WRITES = {
 # pattern below is NOT an exemption: it only derives the list from a base matrix that predates the key.
 TEST_CLASS = re.compile(r'^T[SE]-')
 EXEMPT_USER = 'conformance_tests'
+# The only forbidden-service action the role may carry is the read of the one secret the merge credential lives in
+# (A3): ``rules.secret_read_exempt_actions`` maps the class to the exact actions, from the base only, and only
+# ``auto_merge`` may use the class.
+SECRET_USER = 'auto_merge'
 # Context a pull_request_target file may not touch: the head of the PR is data, never a ref to check out or a value to run.
 GATE_FORBIDDEN = (('secrets.', 'a secret'), ('actions/cache', 'a cache'), ('github.head_ref', 'the head ref of the PR'),
                   ('pull_request.head', 'the head of the PR'), ('refs/pull/', 'a pull request ref'))
@@ -118,6 +127,29 @@ def exempt_map(rules):
     if isinstance(rules.get('destructive_exempt_actions'), dict):
         return {key: frozenset(value) for key, value in rules['destructive_exempt_actions'].items()}
     return {key: None for key in rules.get('destructive_exempt_classes') or []}
+
+
+def secret_map(rules):
+    """Class id -> the forbidden-service actions allowed in it (a frozenset), from ``secret_read_exempt_actions``."""
+    value = rules.get('secret_read_exempt_actions')
+    if not isinstance(value, dict):
+        return {}
+    return {key: frozenset(actions) for key, actions in value.items()}
+
+
+def secret_workflow_map(rules):
+    """Class id -> the workflow files allowed to use it (a frozenset), from ``secret_read_exempt_workflows``; {} when absent."""
+    value = rules.get('secret_read_exempt_workflows')
+    if not isinstance(value, dict):
+        return {}
+    return {key: frozenset(names) for key, names in value.items() if isinstance(names, list) and all(isinstance(n, str) for n in names)}
+
+
+def _function_workflows(matrix, function):
+    """The workflow files bound to a function from both sides of the matrix: the function's own list and the workflows that name it."""
+    names = {name for name in function.get('workflows', []) if isinstance(name, str)}
+    names |= {entry['file'] for entry in matrix.get('workflows', []) if entry.get('function') == function['id']}
+    return names
 
 
 def allowed_gate_map(rules):
@@ -139,7 +171,8 @@ class InputError(Exception):
 
 def is_write(action, prefixes):
     name = action.split(':', 1)[1] if ':' in action else action
-    return any(name.startswith(prefix) for prefix in prefixes)
+    name = name.lower()          # IAM reads the action name without case, so ``putrolepolicy`` is the write ``PutRolePolicy``
+    return any(name.startswith(prefix.lower()) for prefix in prefixes)
 
 
 _HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -187,13 +220,27 @@ def check_role(matrix, rules):
                 findings.append(f"V-12 {item['id']}: class id declared twice")
             seen.add(item['id'])
             for action in item['actions']:
-                if '*' in action or ':' not in action:
+                if '*' in action or '?' in action or ':' not in action:
                     findings.append(f"V-1 {item['id']}: action {action!r} is a wildcard or not service:Action")
-                elif action.split(':', 1)[0] in rules['forbidden_services']:
-                    findings.append(f"V-1 {item['id']}: forbidden service in {action}")
-                if action in rules['forbidden_actions']:
+                else:
+                    service = action.split(':', 1)[0]
+                    if service != service.lower():
+                        # IAM reads the service prefix without case: ``IAM:PassRole`` is ``iam:PassRole`` and must not
+                        # slip past a literal comparison with the lowercase list of forbidden services
+                        findings.append(f"V-1 {item['id']}: action {action!r} has a service prefix that is not lowercase")
+                    if service.lower() in {name.lower() for name in rules['forbidden_services']} and action not in secret_map(
+                            rules).get(item['id'], frozenset()):
+                        findings.append(f"V-1 {item['id']}: forbidden service in {action}")
+                if action.lower() in {name.lower() for name in rules['forbidden_actions']}:
                     findings.append(f"V-1 {item['id']}: forbidden action {action}")
-                if action in rules['forbidden_in_production']:
+                closed = secret_map(rules).get(item['id'])
+                if closed is not None and action not in closed:
+                    # the class the base names is closed to the exact set the base gives it: any other action of any
+                    # service, and any other spelling of the same action, is refused (IAM reads the service prefix
+                    # without case, so a literal comparison against a permitted service is not enough)
+                    findings.append(f"V-1 {item['id']}: action {action!r} is outside the exact set of "
+                                    f"rules.secret_read_exempt_actions for this class")
+                if action.lower() in {name.lower() for name in rules['forbidden_in_production']}:
                     allowed = exempt_map(rules).get(item['id'], frozenset())
                     if item['id'] in production or (item['id'] not in exempt_map(rules)) or (
                             allowed is not None and action not in allowed):
@@ -239,6 +286,16 @@ def check_functions(matrix, rules):
                         findings.append(f"V-12 {function['id']}: DEV function needs the HOM class {class_id}")
                     if function['env'] == HOM and class_env[class_id] != HOM and is_write(action, prefixes):
                         findings.append(f"V-12 {function['id']}: HOM function writes {action}@{class_id} in another environment")
+                    if class_id in secret_map(rules) and function['id'] != SECRET_USER:
+                        findings.append(f"V-4 {function['id']}: uses the secret read class {class_id}, "
+                                        f"which only {SECRET_USER} may use")
+                    if class_id in secret_map(rules):
+                        allowed_files = secret_workflow_map(rules).get(class_id, frozenset())
+                        for name in sorted(_function_workflows(matrix, function) - allowed_files):
+                            message = (f"V-4 {function['id']}: workflow {name} is not one the base lets use the secret read "
+                                       f"class {class_id} (rules.secret_read_exempt_workflows)")
+                            if message not in findings:
+                                findings.append(message)
                     if class_id in exempt_map(rules) and function['id'] != EXEMPT_USER:
                         findings.append(f"V-4 {function['id']}: uses the destructive test class {class_id}, "
                                         f"which only {EXEMPT_USER} may use")
@@ -925,6 +982,8 @@ def effective_rules(candidate, base, base_matrix=None):
     rules['destructive_exempt_actions'] = exempt
     rules['destructive_exempt_classes'] = sorted(exempt)
     rules['pull_request_target_allowed'] = {name: sorted(digests) for name, digests in allowed_gate_map(base).items()}
+    rules['secret_read_exempt_actions'] = {key: sorted(value) for key, value in secret_map(base).items()}
+    rules['secret_read_exempt_workflows'] = {key: sorted(value) for key, value in secret_workflow_map(base).items()}
     return rules
 
 
@@ -938,6 +997,13 @@ def exemption_widening(candidate_rules, effective):
         elif base_map[class_id] is not None and (actions is None or not actions <= base_map[class_id]):
             extra = sorted(actions - base_map[class_id]) if actions is not None else ['the whole class']
             findings.append(f'V-10 rules.destructive_exempt_actions {class_id}: candidate adds {extra}')
+    base_secret = secret_map(effective)
+    for class_id, actions in sorted(secret_map(candidate_rules).items()):
+        if class_id not in base_secret:
+            findings.append(f'V-10 rules.secret_read_exempt_actions: candidate adds the class {class_id}')
+        elif not actions <= base_secret[class_id]:
+            findings.append(f'V-10 rules.secret_read_exempt_actions {class_id}: candidate adds '
+                            f'{sorted(actions - base_secret[class_id])}')
     return findings
 
 
@@ -950,6 +1016,11 @@ def inert_additions(candidate_rules, effective):
         added = sorted(digests - base_map.get(name, set())) if name in base_map else ['the name']
         if added:
             notes.append(f'rules.pull_request_target_allowed {name}: candidate adds {added}, inert until the base has it')
+    base_secret = secret_workflow_map(effective)
+    for class_id, names in sorted(secret_workflow_map(candidate_rules).items()):
+        added = sorted(names - base_secret.get(class_id, frozenset()))
+        if added:
+            notes.append(f'rules.secret_read_exempt_workflows {class_id}: candidate adds {added}, inert until the base has it')
     return notes
 
 

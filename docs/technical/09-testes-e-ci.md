@@ -7,9 +7,10 @@ guia, no commit de base, em Python 3.15 (seção 9.3); a divisão em shards e a 
 
 ## 9.1 O que o CI faz
 
-`ci.yml` (nome visível `Factory - CI (automático)`) tem quatro jobs. Três rodam testes em paralelo e o
+`ci.yml` (nome visível `Factory - CI (automático)`) tem quatro jobs de teste. Três rodam testes em paralelo e o
 quarto, `Suite and architecture tests (Python 3.15)`, é a **verificação exigida** da `develop` (a proteção da
-branch não mudou) e só confere os outros:
+branch não mudou) e só confere os outros. Depois deles vêm os três jobs das rotas alternativas (D36), fora da
+verificação exigida (seção 9.9):
 
 | Job | O que faz | Limite |
 | --- | --- | --- |
@@ -60,7 +61,7 @@ offline dele estão em `tests/unit/hosted/`), `tools/*/tests/`,
 | Conformidade ECR (offline) | `hosted/ecr_conformance/tests/` | `python -m unittest discover -s hosted/ecr_conformance/tests -t .` | sim |
 | Conformidade do modelo ECR (offline) | `hosted/ecr_model_conformance/tests/` | idem | sim |
 | Scripts de build | `build_tests/` | `python -I -B -m unittest discover -s build_tests -t build_tests -v` | sim (job `build`, no pacote fixado) |
-| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .` | não |
+| Ferramentas | `tools/aws_dev_inventory/tests`, `tools/catalog_support/tests`, `tools/projects_sync/tests`, `tools/wolfi_monitor/tests` | `python -m unittest discover -s <pasta> -t .`; só `tools/projects_sync/tests` usa `-t tools`, porque o pacote importa como `projects_sync` (com `-t .` a descoberta falha com erro de importação) | não |
 | Terraform | `infra/bootstrap/tests`, `infra/dev/tests` | `terraform test` (provider simulado, `command = plan`) | não |
 
 **Contratos por workflow.** Cada workflow tem um teste de contrato em `tests/contracts/`,
@@ -253,3 +254,127 @@ runbooks; nenhum workflow roda `reconcile --mode repair`. `recover` não existe 
 
 **O que o CI não prova.** Estes testes provam o contrato e a lógica offline. Eles não provam uma execução hospedada; a
 primeira execução completa do ciclo DEV foi provada pelo run `47062837709`, fora do CI.
+
+## 9.9 Build e verificação das rotas alternativas (D36, #217)
+
+**O que faz.** Os jobs `route-plan`, `route-build` e `route-summary` do `ci.yml` constroem e verificam as rotas
+alternativas mesmo quando nenhuma imagem as usa. Assim, uma rota fica pronta para a troca que a D21-R1 pede. O
+script é `pipeline/scripts/route_ci_build.py`.
+
+**Quais rotas.** Uma rota é uma receita `pipeline/melange/image-base-<família>-<n>[-<n>].yaml` de família conhecida
+(go, java, nodejs, python), com `pipeline/release/<unidade>/check-recipe-pins.sh`:
+- a unidade é a família seguida dos números (Go 1.26 é `go1-26`; Python 3.13 é `python3-13`);
+- uma rota nova de família conhecida entra sem mudar o job.
+
+**Rotas em uso** (#217/7471599173, corte 1 de #217/7471730903). As unidades que `pipeline/route-origins.json` já declara na rota
+também têm pernas, por `discover_in_use`, quando o nome é de família conhecida e um smoke as declara. Hoje nenhuma tem: o `nodejs22` espera o smoke, e o `dotnet10` é de uma família que o job ainda não tem.
+- **Os mesmos estágios, ao contrário.** A imagem da unidade como está, com o pacote da rota, é conferida contra a referência: a imagem com os pacotes do Wolfi que a rota substituiu.
+- **A referência.** É o framework com cada pacote da rota de volta ao pacote do Wolfi (a versão exata vai junto). Quando há `IMAGE_ENV`, as variáveis dele saem da referência.
+- **Só a origem efetiva `rota-alternativa` faz uma rota em uso** (#217/7474689073). A declaração é lida pelo parser canônico da D42 (`route_select.load_declaration`), e o que ele recusa o job recusa (CONTRACT). Uma unidade declarada `wolfi` é igual a uma ausente: segue rota alternativa, com as pernas no sentido de sempre, e nunca tem perna reversa. Por isso uma mudança em `pipeline/scripts/route_select.py` toca todas as rotas.
+- **Âncoras, receita e frameworks** faltando falham fechado, como numa rota alternativa.
+- **Sem smoke declarado**, a unidade não entra no plano até um smoke a declarar (#217/7472482699). É o caso do `nodejs22`, cuja exclusão é da D8, no aceite B4 do Owner. Uma perna rodada mesmo assim falha no `smoke` (CONTRACT). A unidade fica ligada a todas as pastas de smoke, de modo que a mudança que a declara a traz ao plano.
+- **`discover` não lista rota em uso.** Por isso `route_readiness`, que o seletor lê, responde `NO_EVIDENCE` para ela mesmo com as pernas aprovadas (#217/7471787107).
+- **O corte 2 lê essas pernas.** `route_readiness(..., in_use=True)` lê de `discover_in_use`, com o mesmo vínculo à run, ao resumo, à idade e aos `inputs_sha256`. Só a visão de certificação passa `in_use=True`, e um teste fixa isso.
+  - **A direção conta.** Um relatório de perna vale só para a direção pedida: uma perna reversa nunca é evidência de troca, e uma perna de rota alternativa nunca é comparação de rota em uso.
+  - **A direção é `true` ou `false`.** Um relatório anterior às rotas em uso, sem `in_use`, é de rota alternativa. Qualquer outro valor (`"true"`, `1`, `1.0`, `null`) não declara direção e não é evidência em nenhum dos dois sentidos (#217/7490539779).
+  - **Sem smoke,** uma rota em uso responde `NO_EVIDENCE`, com o motivo.
+
+**Quando roda.**
+- No `push` da `develop`, todas as rotas.
+- No PR, as rotas que a mudança toca: a receita, as âncoras em `pipeline/release/<unidade>/`, os frameworks da
+  unidade e os includes do apko que eles alcançam, e o smoke da unidade.
+- Todas, quando muda um arquivo comum: o `ci.yml`, o script, o pacote de CA, `pipeline/melange/certificates/`,
+  `pipeline/melange/keys/` ou `pipeline/route-origins.json`.
+- Sem rota tocada, a matriz fica vazia e o resumo passa.
+
+**Um par (unidade, arquitetura) por runner nativo**: `ubuntu-24.04` para x86_64 e `ubuntu-24.04-arm` para aarch64,
+como o consumer smoke da D8. Os pins são os mesmos do `build-scan-publish-dev.yml`, conferidos pelo contrato:
+- os digests do melange e do apko;
+- a action de QEMU, que nenhum estágio usa, porque cada par roda na sua arquitetura.
+
+Os estágios, nesta ordem. A primeira falha para o par e recebe uma classe:
+
+| Estágio | O que confere | Falha |
+| --- | --- | --- |
+| `route` | a receita, a pasta de release (`PINS`), os frameworks, o smoke e os pacotes que a receita constrói | CONTRACT |
+| `pins` | `check-recipe-pins.sh RECEITA RELEASE` | CONTRACT |
+| `sources` | baixa as fontes da arquitetura para o cache do melange, pelo hash; para Java e Node, também os tarballs do `PINS` | rede ou 5xx: INFRA; 4xx ou hash errado: CONTRACT |
+| `provenance` | Java: `verify-release.sh` (GnuPG, chave da Adoptium); Node: `verify-release.sh` e `derive-binary-hash.sh`; Python: o cosign do `TOOL` e `verify-release.sh` (Sigstore); Go: o `PINS` do go.dev, que não publica assinatura | CONTRACT; ferramenta ausente ou TUF fora do ar: INFRA |
+| `packages` | melange com chave efêmera: o pacote de CA e a receita, na arquitetura do par | RECIPE; Wolfi fora do ar ou sinal de rede no log: INFRA |
+| `images` | apko `lock` e `build` da imagem atual e da variante de rota de `<unidade>` e `<unidade>-dev`, com o pacote do Wolfi trocado pelo da rota (`go-1.N`, `openjdk-N[-jre]`, `nodejs-N`, `python-3.N`) | CONTRACT; Wolfi fora do ar: INFRA |
+| `parity` | `Entrypoint`, `Cmd`, `WorkingDir` e `User` iguais; o `Env` da rota é o da imagem atual mais exatamente as variáveis do `IMAGE_ENV` (uma variável que a imagem atual já define é diferença); a imagem de rota tem o pacote da rota na versão da receita e não tem o do Wolfi; nenhum executável da imagem atual (diretórios do `PATH` e `JAVA_HOME/bin`) falta; o arquivo de configuração que o toolchain lê sozinho tem as mesmas linhas (no Go, `/usr/lib/go/go.env`: `GOTOOLCHAIN`, `GOAMD64`, `GOARM64`); ausente dos dois lados só vale num membro sem o toolchain, e um lado ilegível (link, outro tipo, acima de 64 KiB) ou ausente de um lado só é diferença | CONTRACT |
+| `trust` | Node e Python: handshake com um servidor local cujo certificado uma CA descartável, gerada no runner, assinou, em cada cenário (o bundle da imagem com a CA acrescentada; só o store do OpenSSL; no Node, só `NODE_EXTRA_CA_CERTS`); Java: as impressões SHA-256 de todo o `cacerts`, pelo `keytool`; Go: não se aplica (o toolchain não traz store). Só é veredito `TRUSTED` ou `REFUSED` com um código de emissor não confiável (X509_V_ERR 2, 18, 19, 20, 21 ou 27: por nome no Node, por número no Python); qualquer outra saída é indeterminada, ainda que igual nos dois lados. O controle tem de confiar na CA acrescentada ao próprio bundle e recusar o mesmo certificado no cenário `no-ca`, sem CA em nenhum store. O vetor da rota tem de ser igual ao da imagem atual | CONTRACT; controle indeterminado, que não distingue confiança de recusa ou cuja sonda não roda: INFRA; indeterminado só na rota: CONTRACT, porque a rota não é certificada |
+| `api` | a API pública da imagem atual existe na rota com o mesmo valor: Python, os nomes de `ssl`, `hashlib` e `socket` com o valor dos `bool` e `int`, e `hashlib.algorithms_available`; Node, `builtinModules`, `getHashes`, `getCiphers` e `getCurves`; Java, `--list-modules` e os provedores de segurança; Go, `go list std`. O que só a rota tem fica registrado. Cada falta ou mudança de cada membro (runtime e `-dev`, um por um) tem de estar no `API_DIFF`, e cada linha do `API_DIFF` tem de ser observada em algum membro | CONTRACT; a sonda não roda na imagem atual: INFRA |
+| `smoke` | o `tools/smoke/<dir>` da unidade, construído com as imagens de rota locais e rodado sem rede, com raiz só de leitura, `10000:10000` e sem capabilities | só na rota: CONTRACT; também nas imagens atuais: INFRA |
+
+**Declarações da titular das rotas** (`pipeline/release/<unidade>/`, #217/7442635758 e 7442864199), lidas de forma fechada:
+- `IMAGE_ENV`, uma linha `NOME valor` por variável: as variáveis de imagem que a troca exige. A variante de rota as recebe no `environment`;
+- `API_DIFF`, uma linha `atributo rota wolfi`: a API medida que a rota não tem ou muda (`absent`/`present` para nome ausente).
+
+Um link, outro tipo, uma linha fora do formato ou um nome repetido é CONTRACT.
+
+**Prontidão.** Cada par publica também `route-ci-readiness-<unidade>-<arch>.json`, determinístico (sem tempos), e o SHA-256 dele vai no relatório. Ele diz:
+- `build` (`packages`, `images`), `provenance` (`pins`, `sources`, `provenance`) e `compatibility` (`parity`, `trust`, `api`, `smoke`): cada um `PASS`, `FAIL` ou `NOT_RUN`;
+- `known_differences`, as diferenças de API declaradas e observadas, e `image_env`, as variáveis aplicadas;
+- o veredito:
+  - `VALIDATED`: tudo passou e não há diferença conhecida. É a rota pronta para uso, sujeita aos gates da promoção;
+  - `DELIVERED_NOT_VALIDATED`: tudo passou, mas há diferença de API declarada. A rota foi entregue e não é validada;
+  - `FAILED`: com a classe da primeira falha.
+
+O resumo dá o veredito por unidade e por família, que é o do par menos pronto, e recusa um relatório cujo veredito não decorre dos estágios. Cada arquivo tem de estar no artifact do próprio par (`factory-v2-route-ci-leg-<unidade>-<arch>-r<run>-a<tentativa>`), e o relatório tem de dizer a unidade, a arquitetura, a família e a plataforma do par planejado. Um relatório que não é objeto JSON, ou cujos campos lidos (`result`, `class`, `failed_stage` e o resultado e o detalhe de cada estágio) fogem da forma, falha a perna como INFRA, e o resumo continua sendo escrito.
+
+**A prontidão como evidência do seletor (#216).** A D36 é a única definição de rota validada (#216/7453397427). Cada push na `develop` roda todas as rotas. O arquivo de prontidão de cada perna guarda `inputs_sha256`, o SHA-256 dos bytes de cada entrada da rota. As entradas são exatamente o que replaneja a unidade (`route_paths`, a mesma definição de `affected`): receita, frameworks, `pipeline/release/<unidade>/`, a pasta do smoke e os arquivos compartilhados. Um arquivo nomeado que não existe entra como ausente, e um link falha.
+
+`route_readiness(evidence, root, unit, run, *, max_age, now)` lê os artifacts de uma run e devolve `VALIDATED`, `DELIVERED_NOT_VALIDATED`, `FAILED` ou `NO_EVIDENCE`. `validated` só é verdadeiro com todas estas condições:
+- a run é um push de `ci.yml` na `develop`;
+- as duas pernas estão ligadas a essa run e tentativa e são julgadas como no resumo (`judge_leg`);
+- o resumo da run concorda;
+- as entradas têm hoje os bytes da run.
+
+A idade é do chamador: `max_age` não tem padrão. A evidência traz o fim da run e os pacotes do Wolfi comparados: o lock da imagem atual e as versões dos pacotes trocados. O `IMAGE_ENV` provado pela D36 conta como configuração validada. O `API_DIFF` dá `DELIVERED_NOT_VALIDATED` e não autoriza troca.
+
+**A visão de certificação das rotas (#217).** `pipeline/scripts/route_certification.py` dá uma resposta por unidade de rota, de todas as famílias, sem leitura própria: só chama os leitores que já decidem.
+- **As rotas alternativas da D36:** `route_readiness`, sobre os artifacts de uma run e a run autenticada pelo chamador. Sem run, cada unidade sai `NO_EVIDENCE`.
+- **As rotas já em uso** (as unidades de `pipeline/route-origins.json` em `rota-alternativa`): `cycle_schedule.load_origins_evidence` e `evidence_summary`, chamados como em `_selection_origins`.
+  - Um problema do arquivo é o `Stop` do leitor, como está; um problema de uma unidade é o HOLD dela, com o código do leitor.
+  - "Certificada" tem um sentido só: `VALIDATED` pela D36. Uma rota em uso ainda não tem prova equivalente e **nunca** sai certificada aqui:
+    - com a evidência íntegra e uma release real, sai `REAL_RELEASE_CERTIFICATION_INCOMPLETE`;
+    - sem release real, sai `NO_REAL_RELEASE`;
+    - com a evidência em HOLD, sai `EVIDENCE_HOLD`.
+    Cada uma lista as provas que faltam: o SCAN que enxergue a carga da rota, a promoção HOM e a comparação de paridade e de API com o Wolfi.
+  - A coluna "D36 comparison" é a resposta de `route_readiness(..., in_use=True)` sobre a mesma run das rotas alternativas. Sem perna (sem smoke declarado, ou família que o job não tem) ou sem run, ela sai `NO_EVIDENCE`, com o motivo.
+  - Uma comparação `VALIDATED` tira da lista de faltas só a de paridade e API contra o Wolfi. O SCAN do payload da rota e a promoção HOM continuam faltando, e a rota em uso continua sem certificado.
+
+Cada parte diz o que não prova: TRUST, SCAN e consumer smoke da promoção; o que o próprio leitor da evidência não confere; e o SCAN, que não enxerga a carga de uma rota da Fábrica. A visão escreve só os arquivos pedidos, não acessa a rede e não decide nada.
+
+```sh
+python3 -I pipeline/scripts/route_certification.py --root . \
+  --evidence <pasta dos artifacts> --run <json da run pela API> --max-age-hours <horas|none> \
+  --out view.json --markdown view.md
+```
+
+**Evidência.** Cada par publica `route-ci-<unidade>-<arch>.json` (estágios, classe, fontes, APKs, locks, paridade e
+saída do smoke) e os logs de cada comando. O artifact é `factory-v2-route-ci-leg-…-r<run>-a<tentativa>`.
+
+**O resumo.**
+- Recalcula o plano pelo mesmo commit e evento.
+- Falha se o plano falhar, se o job de build não terminar em `success`, ou se algum par não deixou um relatório
+  aprovado deste commit, run e tentativa, com os oito estágios pelo nome e na ordem.
+- Publica a tabela por família no resumo do run e no artifact `factory-v2-route-ci-summary-r<run>-a<tentativa>`.
+- Retenção: RD-09, 90 dias.
+
+**O que o job não faz.**
+- Não publica, não assina, não empurra e não promove imagem.
+- Não usa AWS, token nem segredo; tem só `contents: read`.
+- Não muda framework do repositório nem a origem de imagem stable. As imagens de rota existem só no runner.
+- TRUST, SCAN e o consumer smoke da promoção continuam nos workflows de promoção.
+- O script não tem opção para pular estágio.
+- O check fica fora da verificação exigida. Torná-lo exigido é decisão do Owner.
+
+**Contratos:**
+- `tests/contracts/test_route_ci_job.py`: o texto dos três jobs, com um mutante por regra;
+- `build_tests/test_route_ci_build.py`: o comportamento do script, com servidor HTTP local, subprocessos reais e
+  arquivos `docker save` sintéticos;
+- `test_ci_shards.py`, `test_ci_timeout.py` e `test_workflow_dependencies.py`: leem o `ci.yml` até o primeiro job de rota;
+- `test_artifact_retention.py`: lê, um a um, os jobs que enviam artifact quando o arquivo inteiro está fora do
+  subconjunto de YAML.
