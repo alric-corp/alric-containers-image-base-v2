@@ -156,12 +156,23 @@ class FallbackTests(unittest.TestCase):
         self.assert_outcome(self.decide(replace(SNAPSHOT, at=EXPIRY), now=EXPIRY), 'HOLD', 'DELIVERY_EXPIRED')
         for status in ('NO_HEARTBEAT', 'NO_EMISSION', 'EMITTED', 'UNKNOWN'):
             with self.subTest(status=status):
-                receipt = self.decide(replace(SNAPSHOT, at=EXPIRY, emitter=status), delivery=None, now=EXPIRY)
+                receipt = self.decide(replace(SNAPSHOT, at=EXPIRY + 4, emitter=status), delivery=None, now=EXPIRY + 4)
                 self.assert_outcome(receipt, 'OBSERVED', 'CRON_AUSENTE')
                 self.assertEqual(receipt['emitter'], status)
-        receipt = self.decide(replace(SNAPSHOT, at=EXPIRY, native='REFUSED_BEFORE_ADMISSION'),
-                              delivery=None, now=EXPIRY)
+        receipt = self.decide(replace(SNAPSHOT, at=EXPIRY + 4, native='REFUSED_BEFORE_ADMISSION'),
+                              delivery=None, now=EXPIRY + 4)
         self.assert_outcome(receipt, 'OBSERVED', 'NATIVE_REFUSED_BEFORE_ADMISSION')
+
+    def test_absence_requires_collection_start_at_or_after_tolerance(self):
+        # The initial listing could have missed a native arrival during collection.
+        for collected_at, state, code in (
+                (EXPIRY, 'HOLD', 'OBSERVATION_BEFORE_TOLERANCE'),
+                (EXPIRY + 39, 'HOLD', 'OBSERVATION_BEFORE_TOLERANCE'),
+                (EXPIRY + 40, 'OBSERVED', 'CRON_AUSENTE'),
+                (EXPIRY + 41, 'OBSERVED', 'CRON_AUSENTE')):
+            with self.subTest(collected_at=collected_at):
+                snapshot = replace(SNAPSHOT, at=collected_at, seconds=40)
+                self.assert_outcome(self.decide(snapshot, delivery=None, now=collected_at), state, code)
 
     def test_one_local_create_once_under_concurrent_redelivery(self):
         count = 8

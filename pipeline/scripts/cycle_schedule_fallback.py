@@ -238,7 +238,7 @@ class Ledger:
             if now < nominal_at:
                 return _receipt('OBSERVED', 'BEFORE_SECOND_OPPORTUNITY', **context)
             if now >= expires_at:
-                if snapshot.at < expires_at:
+                if snapshot.at - snapshot.seconds < expires_at:
                     return _receipt('HOLD', 'OBSERVATION_BEFORE_TOLERANCE', **context)
                 code = 'CRON_AUSENTE' if snapshot.native == 'ABSENT' else 'NATIVE_REFUSED_BEFORE_ADMISSION'
                 return _receipt('OBSERVED', code, **context)

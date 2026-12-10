@@ -24,8 +24,10 @@ crons nativos permanecem em vigor.
 - A janela offline da segunda oportunidade vai de `HH:32Z` inclusive a
   `HH:47Z` exclusive, derivada da tolerância já usada pelo cron. A chegada
   nunca muda o horário nominal. Entrega vencida fica em HOLD. Só uma
-  leitura completa do slot capturada a partir de `HH:47Z` pode indicar
-  `CRON_AUSENTE`. Uma entrega tardia não abre fila de compensação.
+  leitura completa do slot iniciada a partir de `HH:47Z` pode indicar
+  `CRON_AUSENTE`. O início é o fim da observação menos sua duração
+  agregada, incluindo releitura. Uma coleta iniciada antes da tolerância
+  mantém HOLD. Uma entrega tardia não abre fila de compensação.
 
 ## Decisão e reconciliação
 
