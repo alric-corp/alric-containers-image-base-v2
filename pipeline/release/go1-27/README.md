@@ -4,7 +4,7 @@ Rota alternativa da D21 (#217): o toolchain oficial do go.dev, sem modificação
 (`pipeline/melange/image-base-go-1-27.yaml`). Nenhuma imagem usa este pacote:
 `pipeline/frameworks/go1-27-dev.yaml` continua com o `go-1.27` do Wolfi, e a troca da unidade é outra decisão.
 
-Versão fixada: 1.27.4, a mesma do `go-1.27 1.27.4-r0` da imagem stable do go1-27-dev (lida no SBOM do build `47405288572`) e a mais nova estável da linha 1.27 em `go.dev/dl` em 2026-12-05.
+Versão fixada: 1.27.5, a mesma do `go-1.27 1.27.5-r0` da imagem go1-27-dev do push CI `48576013210` da `develop` (lock do apko) e a mais nova estável da linha 1.27 em `go.dev/dl` em 2026-12-10. A 1.27.5 traz o pacote `internal/mediatype`, com a correção da CVE-2026-97048 (#217). A comparação com o Wolfi abaixo foi medida na 1.27.4; a CI de rotas mede de novo a paridade, a API e o smoke em cada PR que muda a rota.
 
 ## Âncora de confiança
 
@@ -21,7 +21,7 @@ Fixada aqui e no `PINS`. Muda só por PR revisado.
 ## Como conferir
 
 ```sh
-v=1.27.4
+v=1.27.5
 for p in amd64 arm64; do
   f="go$v.linux-$p.tar.gz"
   curl -fsSLO "https://dl.google.com/go/$f"

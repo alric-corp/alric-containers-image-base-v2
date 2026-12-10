@@ -1,8 +1,0 @@
-# The standard-library API that the go1-27 route does not have and the go-1.27 of Wolfi has (#217, D36). Cause: Wolfi moved go-1.27
-# from 1.27.4-r0 to 1.27.5-r0 between 2026-12-07 and 2026-12-10, and Go 1.27.5 adds the package internal/mediatype with the fix of
-# CVE-2026-97048 (MIME media type decoding, used by net/http and mime/multipart; upstream commit 96d7537b57). The route still pins
-# the official Go 1.27.4 (PINS), which has neither the package nor the fix. One "attribute route wolfi" per line, as measured by
-# "go list std" on the dev images of the route and of Wolfi in the push CI 48576013210/a1 (x86_64 and aarch64).
-# A bridge, not a decision: with this line the route is delivered and not validated, and no selector switches to it. The pin update
-# to 1.27.5 removes this file in the same change (#217/7591196236, step 2).
-go.std:internal/mediatype absent present
