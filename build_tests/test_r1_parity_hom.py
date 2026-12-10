@@ -117,7 +117,7 @@ class RecoveryTests(unittest.TestCase):
         self.fixture.setUp()
         self.runtime = self.fixture.runtime
         self.endpoint = self.fixture.endpoints[1]
-        _, (self.target, self.original), *_ = self.fixture.promote_series()
+        self.expired, (self.target, self.original), *_ = self.fixture.promote_series()
         self.prefix = self.endpoint.config.registry.repository_prefix
         self.fixture.destination.aliases = {self.prefix + image.artifact for image in self.target.images}
         self.operation = Operation(OperationId.parse('op-recover-r700-a1'), HOM, self.target.ref,
@@ -125,11 +125,12 @@ class RecoveryTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
 
-    def recover(self, name):
-        return self.runtime.recover(
+    def recover(self, name, **overrides):
+        arguments = dict(
             writer=self.endpoint, reader=self.endpoint, operation=self.operation, release=self.target,
             original_op=self.original, clock=self.fixture.opts['clock'], foundation=self.fixture.opts['foundation'],
             root=Path(self.folder.name) / name, authorize=lambda *_: True, execution='r700-a1')
+        return self.runtime.recover(**(arguments | overrides))
 
     def stable(self):
         return {image.artifact: self.endpoint.view.registry.read_stable(HOM, image.artifact).digest
@@ -192,6 +193,50 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
             self.assertEqual(len(self.recover('gates-pass')), len(self.target.units))
         self.assertEqual(write.call_count, len(self.target.images))
+
+    def test_lc_38_recovery_is_blocked_for_an_expired_release(self):
+        # The first release of the series left the retention window: its manifests are retired, so recovering it
+        # is refused before the first write of stable, and nothing changes in stable or in the ledger.
+        expired, original = self.expired
+        self.assertIn(self.runtime.release_identity(expired.ref), self.ledger().retired)
+        operation = Operation(OperationId.parse('op-recover-r701-a1'), HOM, expired.ref, expired.units, 'offline test')
+        before_stable, before_ledger = self.stable(), self.ledger()
+        write_stable = self.endpoint.view.registry.write_stable
+        with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
+            with self.assertRaisesRegex(PromotionHold, 'outside'):
+                self.recover('expired', operation=operation, release=expired, original_op=original)
+        self.assertEqual(write.call_count, 0)
+        self.assertEqual(self.stable(), before_stable)
+        self.assertEqual(self.ledger().pending(), set())
+        self.assertEqual(self.ledger().sequence, before_ledger.sequence)
+        self.assertFalse(self.ledger().recovered_ops)
+        # Control: the same call for the release that is still inside the window recovers it.
+        with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
+            receipts = self.recover('in-window')
+        self.assertEqual(write.call_count, len(self.target.images))
+        self.assertEqual(len(receipts), len(self.target.units))
+        self.assertEqual(self.stable(), {image.artifact: image.digest for image in self.target.images})
+
+    def test_lc_38_recovery_is_blocked_by_a_quarantined_digest(self):
+        # One digest of the retained closure is quarantined: recovery refuses before the first write of stable.
+        manifests = self.ledger().target(str(self.original)).manifests
+        digest = next(member for members in manifests.values() for member in members)
+        before_stable, before_ledger = self.stable(), self.ledger()
+        write_stable = self.endpoint.view.registry.write_stable
+        with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
+            with self.assertRaisesRegex(PromotionHold, 'quarantined digest'):
+                self.recover('quarantined', quarantined=frozenset({digest}))
+        self.assertEqual(write.call_count, 0)
+        self.assertEqual(self.stable(), before_stable)
+        self.assertEqual(self.ledger().pending(), set())
+        self.assertEqual(self.ledger().sequence, before_ledger.sequence)
+        self.assertFalse(self.ledger().recovered_ops)
+        # Control: the same call without the quarantine recovers the release and writes stable once per member.
+        with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
+            receipts = self.recover('not-quarantined')
+        self.assertEqual(write.call_count, len(self.target.images))
+        self.assertEqual(len(receipts), len(self.target.units))
+        self.assertEqual(self.stable(), {image.artifact: image.digest for image in self.target.images})
 
 
 if __name__ == '__main__':
