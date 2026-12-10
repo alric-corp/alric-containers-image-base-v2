@@ -41,7 +41,7 @@
 # pinned by SHA, tool images by digest, Trivy by version, and the AWS SDK by the [aws] pins.
 #
 # Provenance of every copied V1 input: pipeline/PROCEDENCIA.md.
-name: Build, scan and publish DEV (manual dispatch)
+name: Factory - Build e publicação DEV (manual)
 
 # Exactly one of unit and units is given, so the title shows the selection of the dispatch.
 run-name: build-scan-publish DEV ${{ inputs.unit }}${{ inputs.units }} window ${{ inputs.window }}
