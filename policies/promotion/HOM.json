@@ -5,6 +5,13 @@
   "enabled": true,
   "units": [
     {
+      "unit": "dotnet10",
+      "members": [
+        "dotnet10",
+        "dotnet10-dev"
+      ]
+    },
+    {
       "unit": "nodejs24",
       "members": [
         "nodejs24",

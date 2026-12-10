@@ -16,9 +16,12 @@ O que confere, e o que é HOLD:
 - a pasta produzida não tem outro arquivo de release além dos três.
 
 Os arquivos da candidata nunca entram: a pasta produzida vem do produtor protegido. Saída: o pacote em JSON e o seu SHA-256.
+
+O modo ``origin-from-summary`` relê o recibo D49 e prepara o pacote de troca com sua procedência em HOLD.
 """
 import argparse
 import base64
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -209,18 +212,137 @@ def _prepare_origin_transition(root, policy, base_sha, unit, detector_pin, githu
     changed = sorted(path for path, (before, after) in files.items() if before != after)
     if len(changed) > policy['max_files']:
         raise Hold('ORIGIN_DIFF_OUTSIDE_POLICY', 'o diff excede o limite da política')
-    d36_evidence = {'run': proof['run_id'], 'attempt': proof['attempt'], 'source_sha': base_sha,
-                    'summary_sha256': proof['summary_sha256'], 'inputs_sha256': proof['inputs_sha256'],
-                    'artifacts': proof['d36_artifacts']}
     return {'class': ORIGIN_TRANSITION, 'state': 'HOLD', 'unit': unit, 'base_sha': base_sha,
             'origin': selector.WOLFI, 'destination': selector.ROTA, 'origins_sha256': sha256(declaration),
-            'detector': detector_pin, 'd36': d36_evidence, 'changed': changed,
+            'detector': detector_pin, 'd36': _d36_evidence(proof, base_sha), 'changed': changed,
             'files': [{'path': path, 'before_sha256': sha256(before), 'sha256': sha256(after),
                        'content_b64': base64.b64encode(after).decode('ascii')}
                       for path, (before, after) in sorted(files.items())]}
 
 
+def _d36_evidence(proof, base_sha):
+    return {'run': proof['run_id'], 'attempt': proof['attempt'], 'source_sha': base_sha,
+            'summary_sha256': proof['summary_sha256'], 'inputs_sha256': proof['inputs_sha256'],
+            'artifacts': proof['d36_artifacts']}
+
+
+def _read_d49_record(github, base_sha, run_id, attempt, artifact_id, zip_digest):
+    import resumo_diario_publicacao as summary
+
+    if (not all(type(value) is int and value > 0 for value in (run_id, attempt, artifact_id))
+            or not isinstance(zip_digest, str) or not summary.ZIP_DIGEST.fullmatch(zip_digest)):
+        raise Hold('D49_SUMMARY_PIN_INVALID', 'run, tentativa, ID ou SHA-256 do ZIP inválido')
+    workflow, events, source = 'resumo-diario.yml', ('workflow_dispatch',), 'D49'
+    try:
+        row = summary.factory_run(github.json('GET', f'/actions/runs/{run_id}'), workflow, events, source)
+        if row['id'] != run_id or row['head_sha'] != base_sha:
+            raise Hold('D49_RUN_NOT_THE_BASE', 'o resumo não corresponde ao run fixado e à base protegida')
+        run = summary.read_attempt(github, row, workflow, events, source, attempt)
+        if (run.get('status'), run.get('conclusion')) != ('completed', 'success'):
+            raise Hold('D49_RUN_NOT_SUCCESSFUL', 'a tentativa fixada do resumo não concluiu com sucesso')
+        record, proof = summary.attempt_document(github, run, 'resumo-diario-record-r', 'record.json', source)
+    except summary.ReadFailed as error:
+        raise Hold('D49_SUMMARY_UNREADABLE', error.code) from None
+    except RecursionError:
+        raise Hold('D49_SUMMARY_UNREADABLE', 'JSON_ILEGIVEL') from None
+    if (proof['artifact_id'], proof['zip_digest']) != (artifact_id, zip_digest):
+        raise Hold('D49_SUMMARY_PIN_MISMATCH', 'o ZIP autenticado não corresponde ao pin solicitado')
+    return record, proof
+
+
+def build_origin_transition_from_summary(trusted_dir, base_sha, unit, github, now, *,
+                                         run_id, attempt, artifact_id, zip_digest):
+    """Confronta um TROCAR da D49 com o replay D36 já usado pelo verificador do pacote."""
+    from resumo_diario_publicacao import DETECTION_ARTIFACT, ZIP_DIGEST
+
+    if not isinstance(base_sha, str) or SHA1.fullmatch(base_sha) is None:
+        raise Hold('ORIGIN_BASE_INVALID', 'base protegida fora do formato')
+    record, summary_proof = _read_d49_record(github, base_sha, run_id, attempt, artifact_id, zip_digest)
+    daily = record.get('plano_rota') if isinstance(record, dict) else None
+    plans = daily.get('planos') if isinstance(daily, dict) else None
+    if not isinstance(plans, list) or not all(isinstance(row, dict) and isinstance(row.get('unidade'), str) for row in plans):
+        raise Hold('D49_PLAN_UNAVAILABLE', 'o recibo não contém os planos da D49')
+    matches = [row for row in plans if row['unidade'] == unit]
+    if len(matches) != 1:
+        raise Hold('D49_PLAN_NOT_UNIQUE', 'o recibo não contém um plano único para a unidade')
+    plan = matches[0]
+    decision, proposal, proof = plan.get('decisao'), plan.get('proposta'), plan.get('proveniencia')
+    if ((daily.get('estado'), daily.get('codigo')) != ('HOLD', 'PLANOS_EM_HOLD')
+            or plan.get('registro') != 'self-healing-route-plan/v1'
+            or plan.get('evidencia') != 'VALIDATED' or plan.get('estado') != 'HOLD'
+            or plan.get('codigo') != 'CHANGE_CLASS_NOT_SUPPORTED'
+            or not isinstance(decision, dict) or decision.get('decisao') != 'TROCAR'
+            or not isinstance(proposal, dict) or proposal.get('change_class') != ORIGIN_TRANSITION
+            or proposal.get('base_sha') != base_sha
+            or not isinstance(proof, dict) or proof.get('revisao') != base_sha):
+        raise Hold('D49_SWITCH_NOT_PROVED', 'o plano da unidade não fixa TROCAR na mesma base protegida')
+    capture, detector = record.get('deteccao'), proof.get('detector')
+    if (not isinstance(capture, dict) or capture.get('estado') not in ('DISPONIVEL', 'PARCIAL')
+            or capture.get('source_sha') != base_sha or not isinstance(detector, dict)):
+        raise Hold('D49_DETECTOR_PIN_MISMATCH', 'o recibo não tem uma captura admitida')
+    run, number, identifier, digest = (capture.get(key) for key in ('run', 'tentativa', 'artifact_id', 'zip_digest'))
+    if (not all(type(value) is int and value > 0 for value in (run, number, identifier))
+            or not isinstance(digest, str) or not ZIP_DIGEST.fullmatch(digest)):
+        raise Hold('D49_DETECTOR_PIN_MISMATCH', 'a captura do recibo não tem um pin válido')
+    expected = {'run': run, 'tentativa': number, 'source_sha': base_sha, 'id': identifier,
+                'nome': f'{DETECTION_ARTIFACT}{run}-a{number}', 'digest': digest}
+    if package_sha256(detector) != package_sha256(expected):
+        raise Hold('D49_DETECTOR_PIN_MISMATCH', 'o plano não usa o pin da captura no recibo')
+    try:
+        d36 = _d36_evidence(proof, base_sha)
+    except KeyError:
+        raise Hold('D49_D36_PIN_MISMATCH', 'o plano não contém os vínculos D36') from None
+    try:
+        policy = subprocess.run(['git', '-C', str(trusted_dir), 'show', f'{base_sha}:pipeline/mechanical-update/D19.json'],
+                                capture_output=True, check=True, timeout=30, env=cov.minimal_env()).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Hold('D49_POLICY_UNREADABLE', type(error).__name__) from None
+    package = build_origin_transition_package(trusted_dir, policy, base_sha, unit, detector, github, now)
+    expected_proposal = {'change_class': ORIGIN_TRANSITION, 'unidade': unit, 'base_sha': base_sha,
+                         'origem': package['origin'], 'destino': package['destination'],
+                         'origens_sha256': package['origins_sha256']}
+    if (package_sha256(proposal) != package_sha256(expected_proposal)
+            or proof.get('origens_sha256') != package['origins_sha256']
+            or (decision.get('unidade'), decision.get('origem_atual'), decision.get('origem_destino'))
+            != (unit, package['origin'], package['destination'])):
+        raise Hold('D49_SWITCH_MISMATCH', 'a proposta do resumo diverge da troca reproduzida')
+    if package_sha256(d36) != package_sha256(package['d36']):
+        raise Hold('D49_D36_PIN_MISMATCH', 'os vínculos D36 divergem do pacote reproduzido')
+    return {'result': 'HOLD', 'code': 'CHANGE_CLASS_NOT_SUPPORTED', 'summary': summary_proof,
+            'package_sha256': package_sha256(package), 'package': package}
+
+
+def _origin_from_summary_cli(argv):
+    import resumo_diario_publicacao as summary
+
+    parser = argparse.ArgumentParser(prog='mechanical_update_package.py origin-from-summary')
+    parser.add_argument('--trusted-dir', type=Path, required=True)
+    parser.add_argument('--base-sha', required=True)
+    parser.add_argument('--unit', required=True)
+    parser.add_argument('--summary-run', type=int, required=True)
+    parser.add_argument('--summary-attempt', type=int, required=True)
+    parser.add_argument('--summary-artifact-id', type=int, required=True)
+    parser.add_argument('--summary-zip-digest', required=True, help='sha256:<digest do ZIP>')
+    args = parser.parse_args(argv)
+    try:
+        out = build_origin_transition_from_summary(
+            args.trusted_dir, args.base_sha, args.unit, summary._github(), datetime.now(timezone.utc),
+            run_id=args.summary_run, attempt=args.summary_attempt, artifact_id=args.summary_artifact_id,
+            zip_digest=args.summary_zip_digest)
+    except Hold as hold:
+        out = {'result': 'HOLD', 'code': hold.code, 'detail': hold.detail}
+    except summary.Refused:
+        out = {'result': 'HOLD', 'code': 'D49_GITHUB_UNAVAILABLE'}
+    except Exception as error:  # falha fechada na fronteira da CLI
+        out = {'result': 'HOLD', 'code': 'UNEXPECTED_STATE', 'detail': type(error).__name__}
+    print(json.dumps(out, sort_keys=True))
+    return 2
+
+
 def main(argv=None, *, environ=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'origin-from-summary':
+        return _origin_from_summary_cli(argv[1:])
     parser = argparse.ArgumentParser()
     parser.add_argument('--contract', type=Path, required=True)
     parser.add_argument('--produced', type=Path, required=True)
