@@ -28,6 +28,11 @@ def setup():
     return port, ld.CasFencedDestination(port, PREFIX)
 
 
+def stored_at(dest, key):
+    envelope = dest.read(DEST, key)
+    return None if envelope is None else (envelope.payload, envelope.token)
+
+
 def stored(dest):
     envelope = dest.read(DEST, KEY)
     return None if envelope is None else (envelope.payload, envelope.token)
@@ -104,8 +109,14 @@ class DestinationFenceTest(unittest.TestCase):
         port, dest = setup()
         other = ld.CasFencedDestination(port, PREFIX)
         port.before_put = lambda: other.write(DEST, 'key-1', 'newer', 3)
-        with self.assertRaises(ls.StaleToken):
+        with self.assertRaises(ls.PersistedThenFenced) as caught:
             dest.write(DEST, 'key-2', 'late', 2)     # detected after the fact, the write had landed
+        self.assertNotIsInstance(caught.exception, ls.StaleToken)
+        self.assertEqual((caught.exception.destination, caught.exception.key, caught.exception.token),
+                         (DEST, 'key-2', 2))
+        self.assertEqual(stored_at(dest, 'key-2'), ('late', 2))      # the effect stays
+        self.assertTrue(dest.stale_effect(DEST, 'key-2'))
+        self.assertFalse(dest.stale_effect(DEST, 'key-1'))
 
     def test_unreadable_fence_is_never_overwritten(self):
         port, dest = setup()

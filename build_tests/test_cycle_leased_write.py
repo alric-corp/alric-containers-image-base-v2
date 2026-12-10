@@ -210,6 +210,35 @@ class StoreFailureTest(unittest.TestCase):
         self.assertEqual(ls.decode_lease(store.read(DEST)[0]).holder, 'cycle-b')   # release did not touch it
 
 
+class PersistedThenFencedTest(unittest.TestCase):
+    """A destination that can only notice afterwards reports PersistedThenFenced, never a refusal."""
+
+    def test_stored_then_detected_is_its_own_outcome(self):
+        class Late(Destination):
+            def write(self, destination, key, payload, token):
+                self.objects[(destination, key)] = payload
+                self.writes.append((destination, key, payload, token))
+                raise ls.PersistedThenFenced(destination, key, token, token + 1)
+
+        _, manager, _ = setup()
+        dest = Late()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.token, result.destination, result.key),
+                         (lw.PERSISTED_THEN_FENCED, 'EFFECT_PERSISTED_LEASE_LOST', 1, DEST, KEY))
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')           # the effect is not hidden
+        self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN))
+        self.assertFalse(issubclass(ls.PersistedThenFenced, ls.StaleToken))
+
+    def test_refusal_before_the_write_counts_zero_writes(self):
+        store, manager, dest = setup()
+        other = policy.WriteRequest('op-b', 'base', 'target-b')
+        dest.write(DEST, KEY, 'newer', 9)
+        before = list(dest.writes)
+        result = run(manager, dest, 'cycle-a', other, read=lambda: policy.Observed('base', True))
+        self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'LEASE_FENCED'))
+        self.assertEqual(dest.writes, before)
+
+
 class ChainStoreTest(unittest.TestCase):
     """The same protocol over the create-only chain adapter (F0), still in memory."""
 

@@ -23,8 +23,10 @@ that checks the token itself.
        gives no answer writes nothing (fail-closed).
    Does NOT cover: atomicity ACROSS keys. The fence object and the key object are two objects, so a higher
    token accepted for the destination between this writer's fence check and its key write is DETECTED (a
-   re-read of the fence after the write raises ``StaleToken``) and not excluded: that stale write has
-   landed on its own key. Excluding it needs one object per destination, which changes the port's
+   re-read of the fence after the write raises ``PersistedThenFenced``, never ``StaleToken``, which
+   means "refused, nothing stored") and not excluded: that stale write has landed on its own key and
+   stays there. ``stale_effect`` lets the next holder see it, so it is preserved and reconciled and
+   never read as applied. Excluding it needs one object per destination, which changes the port's
    granularity and is a decision, not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a lock), the clock,
    an object written by something that ignores the envelope, or retries beyond ``MAX_ATTEMPTS`` under
    sustained contention (``DestinationContended``, nothing written).
@@ -133,6 +135,15 @@ class CasFencedDestination(lease.FencedDestination):
             raise ValueError('invalid key')
         return f'{self._prefix}/{destination}/{key}'
 
+    def stale_effect(self, destination, key):
+        """True if the key holds a lower token than the destination's fence: an effect persisted by a
+        holder that had already lost the lease. Unreadable records raise; nothing is repaired."""
+        stored = self._read(destination, key)
+        if stored is None:
+            return False
+        fence = self._read_fence(destination)
+        return fence is not None and stored[0].token < fence[0].token
+
     def _fence_key(self, destination):
         return self._object_key(destination, 'x').rsplit('/', 1)[0] + '/' + _FENCE_KEY
 
@@ -185,7 +196,8 @@ class CasFencedDestination(lease.FencedDestination):
         fence = self._read_fence(destination)
         if fence is not None and token < fence[0].token:
             # a higher token was accepted for the destination while this write was in flight
-            raise lease.StaleToken(f'token {token} < {fence[0].token} (fence raised during the write)')
+            # the key now holds this token: the effect is stored and the loss is detected, not prevented
+            raise lease.PersistedThenFenced(destination, key, token, fence[0].token)
 
     def _read_fence(self, destination):
         """(Envelope, etag) of the destination's highest accepted token, or None."""

@@ -197,6 +197,77 @@ class RunnerLossTest(unittest.TestCase):
         self.assertEqual(world.stored('unit-a'), ('target-2', 2))
 
 
+class RefusedBeforeVersusDetectedAfterTest(unittest.TestCase):
+    """B-1 to B-5 (P14): a refusal before any effect and a detection after a stored effect are different
+    results, and a stored stale effect is preserved, never read as applied. The destination double has no
+    single lock around the fence and the key, which is the case Codex B reproduced."""
+
+    OTHER = 'other-key'
+
+    def test_refused_before_the_write_has_zero_puts_and_is_refused(self):
+        world = World()
+        world.dest.write('unit-a', self.OTHER, 'newer', 9)       # a higher token is already accepted
+        before = list(world.objects.puts)
+        result = world.run('unit-a', 'runner-a', request())
+        self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'LEASE_FENCED'))
+        self.assertEqual(world.objects.puts, before)             # zero puts, not even a fence put
+        self.assertIsNone(world.dest.read('unit-a', KEY))
+
+    def test_detected_after_the_write_is_not_refused_and_the_effect_stays(self):
+        world = World()
+        # B (token 2) is accepted on a sibling key between A's fence check and A's key put
+        world.objects.before_put = lambda: world.dest.write('unit-a', self.OTHER, 'b-wrote', 2)
+        result = world.run('unit-a', 'runner-a', request())
+        self.assertEqual(result.outcome, lw.PERSISTED_THEN_FENCED)
+        self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN, lw.ALREADY_APPLIED))
+        self.assertEqual((result.reason, result.token, result.destination, result.key),
+                         ('EFFECT_PERSISTED_LEASE_LOST', 1, 'unit-a', KEY))
+        self.assertEqual(world.stored('unit-a'), ('target-1', 1))   # stored, below the fence of 2
+        self.assertEqual(len(world.accepted_puts()), 2)             # B's key and A's key
+
+    def test_stale_effect_is_preserved_and_the_next_holder_does_not_read_it_as_applied(self):
+        world = World()
+        world.objects.before_put = lambda: world.dest.write('unit-a', self.OTHER, 'b-wrote', 2)
+        world.run('unit-a', 'runner-a', request())
+        puts = list(world.objects.puts)
+        again = world.run('unit-a', 'runner-b', request())
+        self.assertEqual((again.outcome, again.reason), (lw.HOLD, 'STALE_EFFECT_PRESERVED'))
+        self.assertEqual((again.destination, again.key), ('unit-a', KEY))
+        self.assertEqual(world.objects.puts, puts)                  # no second automatic write
+        self.assertEqual(world.stored('unit-a'), ('target-1', 1))   # preserved as found
+
+    def test_a_legitimate_earlier_write_is_still_already_applied(self):
+        world = World()
+        first = world.run('unit-a', 'runner-a', request())
+        self.assertEqual(first.outcome, lw.WRITTEN)
+        world.lease_port.advance(TTL + 1)
+        again = world.run('unit-a', 'runner-b', request())
+        self.assertEqual((again.outcome, again.reason), (lw.ALREADY_APPLIED, 'TARGET_PRESENT'))
+
+    def test_inspection_with_no_answer_gives_hold_not_applied(self):
+        world = World()
+        world.run('unit-a', 'runner-a', request())
+        world.objects.fail_get = 0
+        real = world.dest.stale_effect
+
+        def unreadable(destination, key):
+            raise ls.StoreIndeterminate('no answer')
+        world.dest.stale_effect = unreadable
+        result = world.run('unit-a', 'runner-b', request())
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_NOT_READ'))
+        world.dest.stale_effect = real
+
+    def test_destination_that_cannot_inspect_gives_hold_not_applied(self):
+        class Blind(ls.FencedDestination):
+            def write(self, destination, key, payload, token):
+                pass
+        world = World()
+        world.run('unit-a', 'runner-a', request())
+        result = lw.leased_write(world.manager, Blind(), lambda: world.observe('unit-a'), 'unit-a',
+                                 'runner-b', request(), KEY, 'target-1')
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'STALE_EFFECT_NOT_INSPECTABLE'))
+
+
 class NothingStartedAndLeaseUnavailableTest(unittest.TestCase):
     def test_no_record_and_target_absent_is_nothing_pending_and_the_write_runs(self):
         world = World()

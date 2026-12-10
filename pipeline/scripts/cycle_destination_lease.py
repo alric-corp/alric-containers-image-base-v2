@@ -13,10 +13,12 @@ What the lease guarantees, and its mechanism:
 What it does NOT guarantee:
   * An expired lease alone excludes nobody. Expiry only lets another holder take over. A holder
     that was paused or whose clock is skewed does not know it lost the lease and may still write.
-    Exclusion of the old holder exists only where the DESTINATION rejects a token lower than the
-    highest it has seen (``FencedDestination``). A destination with no such check (for example an
-    image push with no token check) is not protected by this lease: that case stays open and is
-    named in the contract document.
+    A destination can only REFUSE a token lower than the highest it has accepted BEFORE it writes
+    (``FencedDestination``, ``StaleToken``: nothing was written). A destination that can only notice
+    afterwards raises ``PersistedThenFenced``: the effect IS stored and the loss was DETECTED, not
+    prevented. Detection does not exclude the old holder and is not durable fencing or atomic
+    exclusion. A destination with no such check (for example an image push with no token check) is
+    not protected by this lease: that case stays open and is named in the contract document.
   * A local check "my lease is still valid" before a write is a hint, not a guarantee: the lease can
     be taken between the check and the write.
 Time is the store's (``server_time``), not the holder's.
@@ -49,6 +51,16 @@ class LeaseRecordInvalid(LeaseError):
 
 class StoreIndeterminate(LeaseError):
     """The store did not answer conclusively (a lost response). The effect is unknown."""
+
+
+class PersistedThenFenced(Exception):
+    """The write TOOK EFFECT at the destination and the destination then found that the token was no
+    longer the highest it had accepted. Not a refusal: the stale effect is stored. The caller must
+    preserve it and reconcile; it must not report success, report a refusal or write again."""
+
+    def __init__(self, destination, key, token, fence_token):
+        super().__init__(f'{destination}/{key}: token {token} persisted below the fence {fence_token}')
+        self.destination, self.key, self.token, self.fence_token = destination, key, token, fence_token
 
 
 class AlreadyExists(Exception):
@@ -143,10 +155,25 @@ class LeaseStore:
 
 
 class FencedDestination:
-    """Port. ``write`` must reject (StaleToken) a token lower than the highest accepted for the
-    destination, atomically with the write."""
+    """Port. ``write`` has two ways to report a token that is lower than the highest accepted for the
+    destination, and they are not interchangeable:
+
+    * ``StaleToken``: refused BEFORE any effect. Nothing of this call was stored.
+    * ``PersistedThenFenced``: the write took effect and the loss was detected afterwards. The effect
+      stays stored; the port does not undo it.
+
+    This port promises DETECTION. It does not promise atomic exclusion between the token check and
+    the write, and it is not durable fencing; an implementation that cannot refuse before writing must
+    raise ``PersistedThenFenced``, never ``StaleToken``.
+
+    ``stale_effect`` tells whether the value now stored at ``key`` carries a token lower than the
+    highest accepted for the destination (a persisted effect of a holder that had already lost the
+    lease). It raises on a record it cannot read, and ``NotImplementedError`` when not supported."""
 
     def write(self, destination, key, payload, token):
+        raise NotImplementedError
+
+    def stale_effect(self, destination, key):
         raise NotImplementedError
 
 
@@ -293,3 +320,6 @@ class InMemoryFencedDestination(FencedDestination):
             self._highest[destination] = token
             self.objects[(destination, key)] = payload
             self.writes.append((destination, key, payload, token))
+
+    def stale_effect(self, destination, key):
+        return False      # this double refuses before it writes, so it never stores a stale effect
