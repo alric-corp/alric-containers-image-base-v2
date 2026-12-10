@@ -1,0 +1,129 @@
+{
+ "cycle": {
+  "attempt": "1",
+  "config_sha256": "1e53de8be0d06081a433a6309413beb12d6b2b9b062bafaa1d27d533e8901393",
+  "op_id": "op-cycle-r47573910356-a1",
+  "run_id": "47573910356",
+  "source_sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+  "units": [
+   "java21"
+  ],
+  "window": "dev-v2-cycle-r47573910356"
+ },
+ "hold": null,
+ "outcome": "COMPLETE",
+ "record": "cycle-record",
+ "repository": "alric-corp/alric-containers-image-base-v2",
+ "schedule_decision": {
+  "decision": "r47573701114-a1.15954993459.22266fa1619e4763942c3b8a7aad8b672d52c313c8ed0a1ae83bf64846bb1240.03ec9ed3f1bb264147ec187e4f6202e7574619de0bb41b7a1e81515dd816d108",
+  "key": "03ec9ed3f1bb264147ec187e4f6202e7574619de0bb41b7a1e81515dd816d108",
+  "record": "cycle-schedule-dispatch-intent",
+  "repository": "alric-corp/alric-containers-image-base-v2",
+  "schema_version": 1,
+  "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+  "unit": "java21",
+  "window": "2026-12-05T00:00:00Z",
+  "workflow": "cycle-dev.yml"
+ },
+ "schema_version": 1,
+ "stages": [
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47573988679,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "build",
+   "step_sha256": "bdbca638528ea5d836cd321d96bac3ee3e2926ae5e58970b781b3207416a760f",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47573988679",
+   "workflow": "build-scan-publish-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47574309980,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "sign",
+   "step_sha256": "453fd392fecb633d269430f39a5f71b960870c7bba683a8612ab2222d7a6bbe6",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47574309980",
+   "workflow": "sign-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47574459650,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "register",
+   "step_sha256": "b49ad30510933ccfb478e462fc27fb29a65b44de0699cfa156c369f3c6448100",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47574459650",
+   "workflow": "release-register-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47574539418,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "consumer_smoke",
+   "step_sha256": "28df017356071d1837ab3af21f35f46c24d944f9c63e7c6b97552ae84718d3fb",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47574539418",
+   "workflow": "consumer-smoke-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47574667886,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "approve",
+   "step_sha256": "c3a4f8c1e2191da063c7de5675d910a7f503591b0ff5c8dd979370bef76dff8d",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47574667886",
+   "workflow": "approve-policy-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47574945439,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "promote",
+   "step_sha256": "b9d532191758284cccf94fc3128264ff00412f5fe2a803905de358b65df1354f",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47574945439",
+   "workflow": "promote-dev.yml"
+  },
+  {
+   "attempt": 1,
+   "conclusion": "success",
+   "dispatch_outcome": "DISPATCHED",
+   "run_id": 47575173633,
+   "sha": "11b603ab54a0e9baf714fd4ef9ce65ab5d104d17",
+   "stage": "independent_read",
+   "step_sha256": "f46db649de0d45fa14996dce147436c164654556fc71f90ebc12f123fb430644",
+   "units": [
+    "java21"
+   ],
+   "url": "https://github.com/alric-corp/alric-containers-image-base-v2/actions/runs/47575173633",
+   "workflow": "independent-read-dev.yml"
+  }
+ ]
+}
