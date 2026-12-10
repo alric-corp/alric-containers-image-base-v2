@@ -576,7 +576,7 @@ Toda regra da tabela que só depende dos argumentos (presença, `choices`, padr�
 
 Depois da composição, a CLI faz uma única chamada `ports.policies.accepted_producers()` (o snapshot da CL-08, sem I/O):
 - `<owner>/<name>@r<run>-a<attempt>`: exatamente um produtor aceito com esse `repository` dá a `ReleaseRef`; nenhum ou mais de um é saída 2 (`error.kind = "RELEASE"`);
-- `r<run>-a<attempt>`: exatamente um produtor aceito dá a `ReleaseRef`; senão, saída 2. Se o owner confirmar a proposta D5 de aceitar somente a V2 (`repository_id` 1424800881, `owner_id` 178685987), a forma curta resolverá nesse snapshot de políticas;
+- `r<run>-a<attempt>`: exatamente um produtor aceito dá a `ReleaseRef`; senão, saída 2. O owner confirmou a D5 em 2026-10-26, opção A (#12 §10), de aceitar somente a V2 (`repository_id` 1424800881, `owner_id` 178685987); a forma curta resolve nesse snapshot de políticas;
 - uma release inexistente não é assunto da resolução: o plano responde `BLOCKED` (`usecases.py` L136-146).
 
 ### 7.4 Fluxo de cada comando

@@ -71,7 +71,7 @@ IDs estáveis: `M1-xx` persistência, `M2-xx` execução, `M3-xx` AWS, `M4-xx` o
 | M1-05 | `Clock` do sistema e relógio fixo | fake | na CL-08 | — | Kiro (CO-05), rev. Codex | AWS-2 | relógio injetado, nunca lido nas capacidades puras |
 | M1-06 | `ImageRegistry` sobre o ECR (`read_stable`, `write_stable` com o índice original, `copy_image` depois) | fake; preparação do KI-07 (matriz E-01 a E-39, 17 hipóteses, 23 perguntas) | modelo de referência ECR (KI-07), contrato CL-13, adapter e transporte | M1-08 (boto3), M3-02 (repositórios) | Kiro (prep) → Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | `read_stable` e `write_stable` reais no ECR DEV da V2, com read-back |
 | M1-07 | `ArtifactVerifier` (cosign, attestations SPDX e provenance, Trivy, quarentena) | fake; G5 | contrato CL-14 + adapter por ferramentas pinadas | M2-04, M1-04, M3-11 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | verificação real de uma imagem da V2 |
-| M1-08 | Transporte S3 real (boto3) para os dois adapters | — | CL-11 → CO-06 | D8j (dependência) | Claude (contrato) → Kiro (impl), rev. Codex | AWS-1 | conformidade hospedada (M3-05) |
+| M1-08 | Transporte S3 real (boto3) para os dois adapters | — | CL-11 → CO-06 | D8j (dependência), decidida pelo owner em 2026-10-26 (#12 §10) | Claude (contrato) → Kiro (impl), rev. Codex | AWS-1 | conformidade hospedada (M3-05) |
 | M1-09 | Composição das portas por configuração (`LifecyclePorts` a partir de um arquivo de configuração: conta, região, bucket, prefixo, registry, políticas, relógio) | — | CL-09 → CO-07 | M1-04, M1-08 | Claude (contrato) → Kiro (impl), rev. Codex | AWS-2 | `compose(config)` testado com portas offline e reais |
 
 ### M2 — Factory executável de ponta a ponta
@@ -134,7 +134,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | --- | --- | --- |
 | 1 | CL-10 e CL-11 publicadas pelo Conductor (coordenação) nesta rodada | base completa congelada nos briefs; Claude preservado |
 | 2 | M3-01 inventário de ambiente limpo (Kiro, só leitura) | relatório entregue ao owner |
-| 3 | CO-06: Terraform pelo Kiro e driver S3 pelo Kiro, com testes offline (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26) | ambas as entregas e revisão independente do Codex; D8j só bloqueia driver |
+| 3 | CO-06: Terraform pelo Kiro e driver S3 pelo Kiro, com testes offline (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26) | ambas as entregas e revisão independente do Codex; D8j decidida pelo owner em 2026-10-26 (#12 §10), sem bloqueio pendente |
 | 4 | revisão independente Terraform pelo Codex e driver pelo Codex, gate único; depois apply pelo owner | read-back distingue 57 recursos DEV, 6 bootstrap e operator externa; recursos Terraform coletados pelo autor exigem conferência do outro agente |
 | 5 | M3-05 conformidade hospedada do S3 (Kiro), na janela autorizada | relatório hospedado; os dois adapters funcionam no bucket real e a política recusa o PUT sem condição |
 
@@ -157,8 +157,8 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | --- | --- | --- | --- |
 | Claude | fora desta rodada, worktree/branch preservadas | recebe a base publicada e os relatórios na retomada | contratos futuros conforme nova atribuição do owner |
 | Codex | revisar o Terraform/22 mutantes do Kiro; leitura AWS preliminar no escopo já autorizado | revisar o driver S3 do Kiro; revisão independente no gate da CO-06 (driver implementado pelo Kiro pela decisão C1 do owner de 2026-10-26) | CO-05 → CO-07 → CO-08, conforme dependências |
-| Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | implementar o driver S3 após D8j; KI-09 conforme identidade/janela e conferência cruzada (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26, com revisão do Codex) | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
-| Owner | confirmar D8j; D5 confirmada pelo owner em 2026-10-26, opção A (#12 §10); Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
+| Kiro | implementar os 48 caminhos Terraform CL-10 em branch nova da base publicada; preservar KI-07 | implementar o driver S3 (D8j decidida pelo owner em 2026-10-26, #12 §10); KI-09 conforme identidade/janela e conferência cruzada (driver passado ao Kiro pela decisão C1 do owner de 2026-10-26, com revisão do Codex) | KI-08 → M2-02 → KI-10, conforme bases e autorização própria |
+| Owner | D8j e D5 confirmadas pelo owner em 2026-10-26, a D5 na opção A (#12 §10); Python/soak antes da política operacional | controles da fundação, perfil de leitura, principals da conformance e apply | janelas S3/ECR, D4, aprovação DEV e push; a trust OIDC da operator já foi escolhida e aplicada |
 
 ## 7. Decisões do owner que bloqueiam
 
@@ -168,7 +168,7 @@ A fase offline da persistência terminou com a KI-06. A meta imediata do owner c
 | Principal da conformance e identidade/executor das janelas | CL-10 P-1, M3-03 | apply/conformidade; a operator já tem principal OIDC, IDs fixos e `refs/heads/*` escolhidos pelo owner. O nome do workflow, SHA e janela da demonstração ainda precisam ser registrados |
 | Apply da fundação DEV, com o perfil do owner (CL-10) | M3-02 | AWS-1, passo 4 |
 | Janela de conformidade hospedada: quem, com a role de conformidade, em quais buckets e prefixos (CL-11) | M3-05 | AWS-1, passo 5 |
-| D8j: boto3 como dependência opcional (`aws`); o núcleo continua sem dependência | M1-08, driver S3 da CO-06 | antes de implementar o driver; Terraform offline pode avançar |
+| D8j: boto3 como dependência opcional (`aws`); o núcleo continua sem dependência. Decidida pelo owner em 2026-10-26 (#12 §10); deixa de bloquear | M1-08, driver S3 da CO-06 | antes de implementar o driver; Terraform offline pode avançar |
 | D5: só a V2 como produtor aceito, confirmada pelo owner em 2026-10-26, opção A (#12 §10) | M1-04, M1-07 | início CO-05, como CL-08 §14; criação da role para o repositório não confirma a política de produtores por inferência |
 | Política DEV: `python3-14` e soak 0 (ampliada em 2026-11-10 para as nove unidades do catálogo, #122) | conteúdo inicial de promoção | antes da demonstração/política operacional; não são gate novo para implementar o loader da CO-05. Soak permanece mecanismo de espera; não descobre consumidores nem retira quarentena automaticamente |
 | Controles da fundação: retenção P-3, Object Lock, KMS, eventos de dados P-6, provider P-7, proteções extras P-5 e namespace P-8 | M3-02, M4-10 | apply; as recomendações da CL-10 continuam propostas até confirmação. Nenhum trecho de decisão ausente é presumido |
