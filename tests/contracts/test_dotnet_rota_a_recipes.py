@@ -55,7 +55,7 @@ class PinsTests(unittest.TestCase):
         x64 = next(f for f in x64 if f['arch'] == 'x86_64')['sha512']
         cases = {
             'tarball': text.replace(x64, x64[:-1] + ('0' if x64[-1] != '0' else '1')),
-            'version': text.replace('version: "10.0.15"', 'version: "10.0.16"'),
+            'version': text.replace('version: "10.0.16"', 'version: "10.0.17"'),
             'url': text.replace('aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-x64',
                                 'aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-musl-x64'),
             'extract': text.replace('      extract: false\n', '      extract: true\n', 1),

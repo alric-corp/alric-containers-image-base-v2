@@ -92,11 +92,11 @@
   "validity": "Exact bytes only. Any other runtime version, native library or System.IO.Compression.dll needs a new assessment, reviewed, before the gate lets the unit through.",
   "subjects": {
     "x86_64": {
-      "runtime_version": "10.0.15",
+      "runtime_version": "10.0.16",
       "native": {
-        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libSystem.IO.Compression.Native.so",
-        "sha256": "d8d58fa325ab2338728d90b2607afe2e6222388f908ec64f067b1370b4fc78f4",
-        "gnu_build_id": "71368243e20a1584df4fc9fb5c67fa18055fc5d2",
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.16/libSystem.IO.Compression.Native.so",
+        "sha256": "df031c7effbe87524152e9f1f213ed4603f5eff9474fecca6ded9681e6582a0b",
+        "gnu_build_id": "ff3fb5ea2836362d3875289565d4843bcfc6d77e",
         "exports": [
           "BrotliDecoderCreateInstance",
           "BrotliDecoderDecompress",
@@ -121,16 +121,16 @@
         ]
       },
       "managed": {
-        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/System.IO.Compression.dll",
-        "sha256": "843538b668f1abd44fd7d08f204cba507027099789a55926970029418a9ad9b7"
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.16/System.IO.Compression.dll",
+        "sha256": "743fd50d59317192f7e6bb4468caf99d4b2ba86795ec4efd5dcbb615f0d8df62"
       }
     },
     "aarch64": {
-      "runtime_version": "10.0.15",
+      "runtime_version": "10.0.16",
       "native": {
-        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/libSystem.IO.Compression.Native.so",
-        "sha256": "d9b41004bf7e589a83cf1fba6caff81b1f82e3d62c75b50ecedabd34bd53734c",
-        "gnu_build_id": "561d854c344d1054bc215bef553ae7a63ea3a9af",
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.16/libSystem.IO.Compression.Native.so",
+        "sha256": "2a8f12d6435f0322be4d1cf51b95448133e7975a28e83016b1fb71cb4c6d0ead",
+        "gnu_build_id": "85ad6a269be8b99970abd6b291914cd1d6f7aa01",
         "exports": [
           "BrotliDecoderCreateInstance",
           "BrotliDecoderDecompress",
@@ -155,8 +155,8 @@
         ]
       },
       "managed": {
-        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.15/System.IO.Compression.dll",
-        "sha256": "58d297fe802e138be25ff0e290866f86cdb01ae1b53f641712cf85b181ea6456"
+        "path": "usr/share/dotnet/shared/Microsoft.NETCore.App/10.0.16/System.IO.Compression.dll",
+        "sha256": "28873a866d7b787a64424585a16b23a8b59c549887f3c2c9c61bd867bd39ad08"
       }
     }
   }
