@@ -23,7 +23,7 @@
 # Rekor is public: the certificate carries the repository and workflow names, which the owner
 # accepted by choosing public Sigstore. Nothing else sensitive goes into the provenance (no local
 # path, no credential): build_provenance.py validates every field.
-name: Sign DEV (keyless, manual dispatch)
+name: Factory - Assinatura DEV (manual)
 
 run-name: sign DEV ${{ inputs.unit || inputs.units }} build ${{ inputs.build_run }}
 
