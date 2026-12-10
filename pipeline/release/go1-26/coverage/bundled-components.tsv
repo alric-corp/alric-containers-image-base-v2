@@ -1,4 +1,4 @@
-# Components the official Go toolchain of this route embeds (go1.26.11), and how each one is seen.
+# Components the official Go toolchain of this route embeds (go1.26.12), and how each one is seen.
 # Generated from assessment.json; the inventory comes from the build information of the executables and from
 # the modules.txt of src/vendor and src/cmd/vendor of the pinned tarballs (equal on amd64 and arm64).
 #
@@ -8,10 +8,10 @@
 # entries of the module alone are assessed one by one in assessment.json (vulndb.vendored_module_entries).
 #
 # component	version	vendored_in	embedded_in	image_scan	isolated_binary_scan	vulndb_evaluation
-stdlib	go1.26.11	-	every executable of the toolchain and every binary a consumer builds with it	NOT_SEEN	SEEN	SEEN
-toolchain	go1.26.11	-	go, gofmt and the executables of pkg/tool	NOT_SEEN	NOT_SEEN	SEEN
+stdlib	go1.26.12	-	every executable of the toolchain and every binary a consumer builds with it	NOT_SEEN	SEEN	SEEN
+toolchain	go1.26.12	-	go, gofmt and the executables of pkg/tool	NOT_SEEN	NOT_SEEN	SEEN
 golang.org/x/crypto	v0.46.1-0.20251210140736-7dacc380ba00	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
-golang.org/x/net	v0.47.1-0.20261008201845-026a91c07857	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
+golang.org/x/net	v0.47.1-0.20261201172126-b562e04da1c6	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
 golang.org/x/sys	v0.39.0	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
 golang.org/x/text	v0.32.0	src/vendor	standard library packages, so every consumer binary that imports them	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES
 github.com/google/pprof	v0.0.0-20251114195745-4902fdda35c8	src/cmd/vendor	the executables of the toolchain only	NOT_SEEN	NOT_SEEN	ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES

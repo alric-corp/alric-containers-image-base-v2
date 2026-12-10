@@ -344,7 +344,7 @@ PRE_PIN_SCHEDULE_SHA256 = '3306fb5c80cc793934ad74a9317643aa03d2ac1a81e6dabaefdac
 # #237, PR #312: reviewed first publish workflow and both implementations it extracts from GITHUB_SHA.
 # A cherry-pick with identical bytes is sufficient. Changing the gate requires reviewing its new content.
 PREFLIGHT_FILES = {
-    '.github/workflows/build-scan-publish-dev.yml': 'b9c3a68a171586b8d832277e2b93c39280c4b5e6f8a72ac88146fe044582da97',  # #384 (the lock of apko)
+    '.github/workflows/build-scan-publish-dev.yml': '1edb2cf2402f9e80996858242eeed3b8364188022cb1e9935c08e63b53f7ef19',  # #384 (the lock of apko)
     'pipeline/scripts/s3_records_preflight.py': '1a9175d32944bd3df1aabdbc497ca26aff3b4dd13a245197f724931b2a238b4c',
     'pipeline/scripts/s3_records_publish_preflight.py': 'e49b846977343bbe91b70c33bbc9919baa175c4cf2da15a819330f06252c3001',
 }
@@ -352,7 +352,7 @@ PREFLIGHT_FILES = {
 RECOVERY_PREFLIGHT = {
     'register': 'cdccaf26b48170212b17a2ba5b30dcf18a76fe284c429434ad183aab4e7520f4',
     'approve': 'a7fb57ce436e84fe95eb75219b2ab7b5429c9c00271f4e18d7bff8f3d994a592',
-    'promote': '5e0b87bb2616b16e4483a3c5ede92431705de19513ed142f84674f215980a67e',
+    'promote': '1d3011b3ef1d1698564e3034ed3d5cf1449199fc9746347e8c3b8087603ae5df',
 }
 # GitHub Actions permits a rerun within 30 days of creation and execution for up to 35 days including waits.
 # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs

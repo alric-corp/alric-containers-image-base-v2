@@ -25,7 +25,7 @@
 # the record, with the pinned cosign, under a short session of the same role narrowed by a session policy, and the
 # certification of the refusal on the same bytes (pipeline/scripts/consumer_verify_dev.py). It signs, attests,
 # pushes, tags and deletes nothing.
-name: Consumer smoke by digest (manual dispatch, DEV)
+name: Factory - Smoke de consumidor por digest DEV (manual)
 
 run-name: consumer smoke DEV ${{ inputs.unit }} ${{ inputs.release }}
 

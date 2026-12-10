@@ -7,7 +7,7 @@
 # contents:read checks out code; actions:read reads run attempts/jobs/artifact metadata;
 # id-token:write obtains web identity. Artifact upload is evidence output, not a Factory record write.
 # Complete/coherent collection does not mean the cycle or a promotion completed.
-name: Observe DEV cycle (manual dispatch)
+name: Factory - Observação do ciclo DEV (manual)
 
 run-name: observe DEV cycle ${{ inputs.release }}
 
