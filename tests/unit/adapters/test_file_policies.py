@@ -184,9 +184,9 @@ class MatrixSTests(unittest.TestCase):
         # Every invocation reads the exact policy bytes reviewed for the first HOM window in #42.
         published = (Path(__file__).resolve().parents[3] / 'policies' / HOM_FILE).read_bytes()
         self.assertEqual(hashlib.sha256(published).hexdigest(),
-                         '7d7f61f3a8aa86d1a5b4590973bca60473c2341aa8b9b9d15f80271f941914ae')
+                         '7d8ac452c3112f7e129feb1802f0454d4de5e6ec40f48fc16e460059c1c3d9cb')
         policy = decode_promotion(HOM_FILE, HOM, published)
-        self.assertEqual(policy, PromotionPolicy(HOM, True, (UnitId('nodejs24'),), timedelta(0)))
+        self.assertEqual(policy, PromotionPolicy(HOM, True, (UnitId('dotnet10'), UnitId('nodejs24')), timedelta(0)))
 
     def test_s04_the_snapshot_survives_an_emptied_source(self):
         policies, source = self.build(with_quarantine(DIGEST_A))
