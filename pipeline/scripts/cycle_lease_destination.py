@@ -6,14 +6,16 @@ that checks the token itself.
 
 1. ``CasFencedDestination`` implements ``FencedDestination`` over ``VersionedObjectPort`` (``get`` with
    an ETag, ``put_if_absent``, ``put_if_match``). The token is stored in the object's envelope. A write
-   reads the object, refuses (``StaleToken``) a token lower than the stored one, and writes with the ETag
-   it read as the condition. If anything wrote in between, the conditional write fails and the writer
-   reads again and decides again. So the token is validated AT the destination, atomically with the
-   write, provided the real store makes the condition atomic (S3 ``If-None-Match`` and ``If-Match``).
-   An equal token is accepted (the same holder rewriting); a lower one never is.
+   reads the object and the fence, refuses (``StaleToken``) a token lower than either, and writes with the
+   ETag it read as the condition. If anything wrote in between, the conditional write fails and the
+   writer reads again and decides again. The condition is on ONE object, so it is per-object detection,
+   not exclusion across objects: it holds where the real store makes the condition atomic (S3
+   ``If-None-Match`` and ``If-Match``). An equal token is accepted (the same holder rewriting); a lower
+   one never is.
    The fence is per DESTINATION: one extra object (``prefix/destination/#fence``) holds the highest token
-   accepted for any key of the destination, moved by the same ETag conditions, and it is raised BEFORE the
-   key is written. A lower token is refused on every sibling key; distinct destinations stay independent.
+   accepted for any key of the destination. It is raised AFTER the key is stored, so a refusal
+   (``StaleToken``) happens before the first put of the call and a refused call stores nothing, the fence
+   included. A lower token is refused before its put on a sibling key once the fence already shows the higher one.
    Guarantees and mechanism:
      * lower token refused: the destination's fence and the key's envelope are compared before every write,
        and each write is conditional on the version that was compared;
@@ -21,15 +23,18 @@ that checks the token itself.
      * no lost update between read and write: ``put_if_match`` fails on a changed ETag;
      * an unreadable or foreign record is never overwritten (``LeaseRecordInvalid``), and a read that
        gives no answer writes nothing (fail-closed).
-   Does NOT cover: atomicity ACROSS keys. The fence object and the key object are two objects, so a higher
-   token accepted for the destination between this writer's fence check and its key write is DETECTED (a
-   re-read of the fence after the write raises ``PersistedThenFenced``, never ``StaleToken``, which
-   means "refused, nothing stored") and not excluded: that stale write has landed on its own key and
-   stays there. ``stale_effect`` lets the next holder see it, so it is preserved and reconciled and
-   never read as applied. Excluding it needs one object per destination, which changes the port's
-   granularity and is a decision, not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a lock), the clock,
-   an object written by something that ignores the envelope, or retries beyond ``MAX_ATTEMPTS`` under
-   sustained contention (``DestinationContended``, nothing written).
+   Does NOT cover: atomicity ACROSS objects, and so it is offline detection between objects, not an atomic refusal of every sibling key write. The fence
+   object and the key object are two objects, so a higher token accepted for the destination between this
+   writer's checks and its key write, or before its fence raise, is DETECTED offline (the fence read after
+   the key put raises ``PersistedThenFenced``, never ``StaleToken``, which means "refused, nothing
+   stored") and not excluded: that stale write has landed on its own key and stays there. A key stored
+   whose fence raise a newer holder had not yet made is not seen by a sibling write of a lower token
+   in that window; the sibling is detected after its own put. ``stale_effect`` and ``inspect_effect`` let
+   the next holder see the stored effect, so it is preserved and reconciled and never read as applied.
+   Excluding it needs one object per destination, which changes the port's granularity and is a decision,
+   not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a
+   lock), the clock, an object written by something that ignores the envelope, or retries beyond
+   ``MAX_ATTEMPTS`` under sustained contention (``DestinationContended``, the key not written).
 
 2. ``guarded_tag_write`` is the model for a destination that has NO condition and NO token, such as an
    image tag pushed with ``PutImage``. It DETECTS and does not EXCLUDE: read the tag, decide, read it
@@ -144,6 +149,16 @@ class CasFencedDestination(lease.FencedDestination):
         fence = self._read_fence(destination)
         return fence is not None and stored[0].token < fence[0].token
 
+    def inspect_effect(self, destination, key):
+        """``StoredEffect`` from one read of the key and one of the fence: the value stored, its token and
+        whether that token is below the fence. Unreadable records raise; nothing is repaired."""
+        stored = self._read(destination, key)
+        if stored is None:
+            return lease.StoredEffect(None, None, False)
+        fence = self._read_fence(destination)
+        token = stored[0].token
+        return lease.StoredEffect(stored[0].payload, token, fence is not None and token < fence[0].token)
+
     def _fence_key(self, destination):
         return self._object_key(destination, 'x').rsplit('/', 1)[0] + '/' + _FENCE_KEY
 
@@ -174,12 +189,13 @@ class CasFencedDestination(lease.FencedDestination):
             raise ValueError('token must be an integer >= 1 and payload a string')
         object_key = self._object_key(destination, key)
         data = encode_envelope(Envelope(destination, key, token, payload))
-        self._read(destination, key)       # an invalid record stops here, before any put
-        self._raise_fence(destination, token)
         for _ in range(MAX_ATTEMPTS):
             found = self._read(destination, key)
+            fence = self._read_fence(destination)     # an invalid record stops here, before any put
             if found is not None and token < found[0].token:
                 raise lease.StaleToken(f'token {token} < {found[0].token}')
+            if fence is not None and token < fence[0].token:
+                raise lease.StaleToken(f'token {token} < {fence[0].token}')
             try:
                 if found is None:
                     self._call(self._objects.put_if_absent, object_key, data)
@@ -193,11 +209,7 @@ class CasFencedDestination(lease.FencedDestination):
                 break
         else:
             raise DestinationContended(object_key)
-        fence = self._read_fence(destination)
-        if fence is not None and token < fence[0].token:
-            # a higher token was accepted for the destination while this write was in flight
-            # the key now holds this token: the effect is stored and the loss is detected, not prevented
-            raise lease.PersistedThenFenced(destination, key, token, fence[0].token)
+        self._raise_fence(destination, key, token)
 
     def _read_fence(self, destination):
         """(Envelope, etag) of the destination's highest accepted token, or None."""
@@ -209,15 +221,17 @@ class CasFencedDestination(lease.FencedDestination):
             raise lease.LeaseRecordInvalid('fence record names another destination')
         return envelope, found[1]
 
-    def _raise_fence(self, destination, token):
-        """Record ``token`` as the highest accepted for the destination (every key of it), or refuse it.
-        The fence is one object per destination, moved by the same ETag conditions as the keys."""
+    def _raise_fence(self, destination, key, token):
+        """AFTER the key is stored, record ``token`` as the highest accepted for the destination. The fence is
+        one object per destination, moved by the same ETag conditions as the keys. A fence found above
+        ``token`` means the key now holds a stale effect: ``PersistedThenFenced``, never a refusal."""
         fence_key = self._fence_key(destination)
         data = encode_envelope(Envelope(destination, _FENCE_KEY, token, ''))
+        higher = token
         for _ in range(MAX_ATTEMPTS):
             found = self._read_fence(destination)
             if found is not None and token < found[0].token:
-                raise lease.StaleToken(f'token {token} < {found[0].token}')
+                raise lease.PersistedThenFenced(destination, key, token, found[0].token)
             if found is not None and token == found[0].token:
                 return
             try:
@@ -231,7 +245,8 @@ class CasFencedDestination(lease.FencedDestination):
             except lease.StoreIndeterminate:
                 self._confirm(fence_key, data)
                 return
-        raise DestinationContended(fence_key)
+        # the key is stored and the fence could not be moved: the effect is not confirmed as current
+        raise lease.PersistedThenFenced(destination, key, token, higher)
 
     def _confirm(self, object_key, data):
         """After a lost response the write took effect only if the stored bytes are exactly ours."""

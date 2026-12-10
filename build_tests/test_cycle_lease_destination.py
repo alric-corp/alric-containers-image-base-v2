@@ -44,7 +44,7 @@ class FenceTest(unittest.TestCase):
         dest.write(DEST, KEY, 'one', 3)
         self.assertEqual(stored(dest), ('one', 3))
         self.assertEqual(data_puts(port), [(OBJECT_KEY, True)])
-        self.assertEqual(port.puts, [(FENCE_KEY, True), (OBJECT_KEY, True)])
+        self.assertEqual(port.puts, [(OBJECT_KEY, True), (FENCE_KEY, True)])    # the key, then the fence
 
     def test_higher_and_equal_tokens_overwrite(self):
         _, dest = setup()
@@ -137,9 +137,34 @@ class DestinationFenceTest(unittest.TestCase):
         port, dest = setup()
         other = ld.CasFencedDestination(port, PREFIX)
         port.before_fence_put = lambda: other.write(DEST, 'key-9', 'rival', 4)
-        with self.assertRaises(ls.StaleToken):
+        with self.assertRaises(ls.PersistedThenFenced):      # the key is stored, then the fence shows 4
             dest.write(DEST, KEY, 'mine', 2)
-        self.assertIsNone(dest.read(DEST, KEY))
+        self.assertEqual(stored(dest), ('mine', 2))
+        self.assertTrue(dest.stale_effect(DEST, KEY))
+
+
+class RefusalStoresNothingTest(unittest.TestCase):
+    """B-2 (P14): a refused call has zero accepted puts, the fence object included."""
+
+    def test_holder_overtaken_before_its_first_put_stores_nothing(self):
+        alone, b_alone = setup()
+        b_alone.write(DEST, KEY, 'b', 2)
+        b_puts = [p for p in alone.puts if p[1]]                  # what B alone does: key and fence
+
+        port, dest = setup()
+        other = ld.CasFencedDestination(port, PREFIX)
+        port.before_put = lambda: other.write(DEST, KEY, 'b', 2)  # B takes over right before A's first put
+        with self.assertRaises(ls.StaleToken):
+            dest.write(DEST, KEY, 'a', 1)
+        self.assertEqual([p for p in port.puts if p[1]], b_puts)  # nothing accepted for A, not even #fence
+        self.assertEqual(stored(dest), ('b', 2))
+        self.assertEqual(dest.stale_effect(DEST, KEY), False)
+
+    def test_refusal_text_is_true_for_the_adapter_and_the_summary_names_detection(self):
+        self.assertNotIn('atomically with the write', ld.__doc__)
+        self.assertNotIn('on every sibling key', ld.__doc__)      # detection between objects, not exclusion
+        self.assertIn('offline detection between objects', ld.__doc__)
+        self.assertIn('Nothing of this call was stored', ls.FencedDestination.__doc__)
 
 
 class DuplicateFieldTest(unittest.TestCase):

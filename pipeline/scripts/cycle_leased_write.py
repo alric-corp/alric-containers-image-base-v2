@@ -8,8 +8,9 @@ reservation (see docs/engineering/contrato-retry-remediate-lease-autonomia.md, s
 Order, each step able to stop the write and none able to force it:
   1. acquire the lease. Held by another, an unreadable record, or a store that gives no conclusive
      answer: nothing is written (HOLD; there is no valid authority).
-  2. read the destination NOW and ask ``decide_write``. Target already there: no write (a retry of the
-     same ``op_id`` or a duplicate event does not duplicate). Destination moved or not read: no write.
+  2. read the destination NOW, ask ``decide_write`` and bind it to the stored record (below). Target
+     already there: no write (a retry of the same ``op_id`` or a duplicate event does not duplicate).
+     Destination moved, diverged or not read: no write.
   3. write with the lease token. The destination reports a token lower than the highest it accepted in
      one of two ways, and the result keeps them apart:
        * refused BEFORE any effect (``StaleToken``): ``REFUSED / LEASE_FENCED``, and nothing was stored;
@@ -20,11 +21,15 @@ Order, each step able to stop the write and none able to force it:
      atomic fencing or durable fencing.
   4. release the lease, whatever happened. A release that finds the lease already lost is ignored.
 
-A target already at the destination is ``ALREADY_APPLIED`` only if the destination says the stored
-value is not a stale effect (``stale_effect``). A stored value whose token is below the destination's
-fence is a persisted effect of a holder that lost the lease: it is preserved and the result is
-``HOLD / STALE_EFFECT_PRESERVED``, with no second write. The next holder decides from the record. A
-destination that cannot say gives ``HOLD / STALE_EFFECT_NOT_INSPECTABLE``.
+The observation ``decide_write`` acts on is bound to the record the destination holds (``inspect_effect``,
+one read of value, token and fence). A target is ``ALREADY_APPLIED``, and a plan is written, only if that
+record IS the observed value and is not below the fence. A stored value below the fence is a persisted
+effect of a holder that lost the lease: it is preserved, whether the plan wants to skip or to write over
+it, and the result is ``HOLD / STALE_EFFECT_PRESERVED`` with no put. A record that is not the observed
+value (the destination moved between the two reads), or a target that is not stored, is
+``HOLD / DESTINATION_DIVERGED``, before any put. The next holder decides from the record. A destination
+that cannot say gives ``HOLD / STALE_EFFECT_NOT_INSPECTABLE``. Limit: a holder that moves the key after
+this read is detected only by the destination's own token check (step 3), not here.
 
 What this does NOT do: prove that a real store makes the lease atomic, give fencing at a destination
 that does not check the token (an image push, a plain S3 record), persist the ``OperationRecord``
@@ -52,16 +57,30 @@ class LeasedWrite:
     key: str | None = None
 
 
-def _applied_or_stale(destination_port, destination, key, decision, held):
+def _guard(destination_port, destination, key, observed, decision, held):
+    """Bind the decision to the record the destination holds NOW. Returns a ``LeasedWrite`` to stop, or
+    None to go on. ``decision`` acts (WRITE or SKIP) only on what ``observed`` says; the destination is
+    read once more (``inspect_effect``) and both must be the same value:
+      * a stored value below the fence is a persisted effect of a holder that lost the lease. It is
+        preserved: no write over it and no ALREADY_APPLIED (HOLD / STALE_EFFECT_PRESERVED);
+      * a stored value that is not the observed one means the destination moved between the two
+        reads: HOLD / DESTINATION_DIVERGED, before any put and before declaring anything applied;
+      * a target observed but absent from the destination is not applied: the same HOLD."""
     try:
-        stale = destination_port.stale_effect(destination, key)
+        effect = destination_port.inspect_effect(destination, key)
     except NotImplementedError:
         return LeasedWrite(HOLD, 'STALE_EFFECT_NOT_INSPECTABLE', held.token, destination, key)
     except (lease.LeaseRecordInvalid, lease.StoreIndeterminate):
         return LeasedWrite(HOLD, 'DESTINATION_NOT_READ', held.token, destination, key)
-    if stale:
+    if effect.value is None:
+        if decision.action == policy.SKIP_ALREADY_APPLIED:
+            return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key)
+        return None                      # nothing stored under this key: planned_from is a baseline
+    if effect.value != observed.state:
+        return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key)
+    if effect.stale:
         return LeasedWrite(HOLD, 'STALE_EFFECT_PRESERVED', held.token, destination, key)
-    return LeasedWrite(ALREADY_APPLIED, decision.reason, held.token)
+    return None
 
 
 def leased_write(manager, destination_port, read_destination, destination, holder, request, key, payload,
@@ -74,12 +93,16 @@ def leased_write(manager, destination_port, read_destination, destination, holde
     except (lease.LeaseRecordInvalid, lease.StoreIndeterminate):
         return LeasedWrite(HOLD, 'LEASE_UNAVAILABLE')
     try:
-        decision = policy.decide_write(request, record, read_destination())
-        if decision.action == policy.SKIP_ALREADY_APPLIED:
-            return _applied_or_stale(destination_port, destination, key, decision, held)
-        if decision.action != policy.WRITE:
+        observed = read_destination()
+        decision = policy.decide_write(request, record, observed)
+        if decision.action not in (policy.SKIP_ALREADY_APPLIED, policy.WRITE):
             return LeasedWrite(HOLD if decision.action == policy.HOLD_UNKNOWN else REFUSED,
                                decision.reason, held.token)
+        stop = _guard(destination_port, destination, key, observed, decision, held)
+        if stop is not None:
+            return stop
+        if decision.action == policy.SKIP_ALREADY_APPLIED:
+            return LeasedWrite(ALREADY_APPLIED, decision.reason, held.token)
         try:
             lease.fenced_write(destination_port, held, key, payload)
         except lease.StaleToken:

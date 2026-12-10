@@ -31,6 +31,15 @@ class Destination(ls.InMemoryFencedDestination):
     def read(self):
         return policy.Observed(self.objects.get((DEST, KEY), 'base'), True)
 
+    after_inspect = None     # runs once after the guard's read of the record: the last moment before the put
+
+    def inspect_effect(self, destination, key):
+        effect = super().inspect_effect(destination, key)
+        hook, self.after_inspect = self.after_inspect, None
+        if hook:
+            hook()
+        return effect
+
 
 def setup(start=0.0):
     store = ls.InMemoryLeaseStore(start)
@@ -93,13 +102,12 @@ class FencingTest(unittest.TestCase):
         other = policy.WriteRequest('op-b', 'base', 'target-b')
         taken = []
 
-        def read_then_get_overtaken():
-            observed = dest.read()                      # old holder sees 'base', then is paused
+        def get_overtaken():                            # old holder reads, is guarded, then is paused
             store.advance(TTL)
             taken.append(run(manager, dest, 'cycle-b', other))
-            return observed
 
-        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        dest.after_inspect = get_overtaken
+        old = run(manager, dest, 'cycle-a')
         self.assertEqual(taken[0].outcome, lw.WRITTEN)
         self.assertEqual((old.outcome, old.reason, old.token), (lw.REFUSED, 'LEASE_FENCED', 1))
         self.assertEqual(dest.objects[(DEST, KEY)], 'target-b')
@@ -115,13 +123,12 @@ class FencingTest(unittest.TestCase):
         store, manager, _ = setup()
         dest = Unfenced()
 
-        def read_then_get_overtaken():
-            observed = dest.read()
+        def get_overtaken():
             store.advance(TTL)
             run(manager, dest, 'cycle-b', policy.WriteRequest('op-b', 'base', 'target-b'))
-            return observed
 
-        old = run(manager, dest, 'cycle-a', read=read_then_get_overtaken)
+        dest.after_inspect = get_overtaken
+        old = run(manager, dest, 'cycle-a')
         self.assertEqual(old.outcome, lw.WRITTEN)         # the limit the contract names: no fencing here
         self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')
 
@@ -231,10 +238,10 @@ class PersistedThenFencedTest(unittest.TestCase):
 
     def test_refusal_before_the_write_counts_zero_writes(self):
         store, manager, dest = setup()
-        other = policy.WriteRequest('op-b', 'base', 'target-b')
+        other = policy.WriteRequest('op-b', 'newer', 'target-b')
         dest.write(DEST, KEY, 'newer', 9)
         before = list(dest.writes)
-        result = run(manager, dest, 'cycle-a', other, read=lambda: policy.Observed('base', True))
+        result = run(manager, dest, 'cycle-a', other)
         self.assertEqual((result.outcome, result.reason), (lw.REFUSED, 'LEASE_FENCED'))
         self.assertEqual(dest.writes, before)
 

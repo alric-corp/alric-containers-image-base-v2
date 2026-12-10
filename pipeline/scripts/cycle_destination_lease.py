@@ -154,6 +154,15 @@ class LeaseStore:
         raise NotImplementedError
 
 
+@dataclass(frozen=True)
+class StoredEffect:
+    """What ONE read of a key and of the destination's fence found. ``value`` is None when the key holds
+    nothing. ``stale`` is decided from that same read: the stored token is below the fence."""
+    value: str | None
+    token: int | None
+    stale: bool
+
+
 class FencedDestination:
     """Port. ``write`` has two ways to report a token that is lower than the highest accepted for the
     destination, and they are not interchangeable:
@@ -168,9 +177,16 @@ class FencedDestination:
 
     ``stale_effect`` tells whether the value now stored at ``key`` carries a token lower than the
     highest accepted for the destination (a persisted effect of a holder that had already lost the
-    lease). It raises on a record it cannot read, and ``NotImplementedError`` when not supported."""
+    lease). It raises on a record it cannot read, and ``NotImplementedError`` when not supported.
+
+    ``inspect_effect`` returns a ``StoredEffect`` from one read: the value, its token and whether it is
+    stale. ``leased_write`` binds its decision to that value, so the observation it decides on and the
+    record it guards are the same one. Same errors as ``stale_effect``."""
 
     def write(self, destination, key, payload, token):
+        raise NotImplementedError
+
+    def inspect_effect(self, destination, key):
         raise NotImplementedError
 
     def stale_effect(self, destination, key):
@@ -310,6 +326,7 @@ class InMemoryFencedDestination(FencedDestination):
     def __init__(self):
         self._lock = threading.Lock()
         self._highest = {}
+        self._tokens = {}
         self.objects = {}
         self.writes = []
 
@@ -319,7 +336,12 @@ class InMemoryFencedDestination(FencedDestination):
                 raise StaleToken(f'token {token} < {self._highest[destination]}')
             self._highest[destination] = token
             self.objects[(destination, key)] = payload
+            self._tokens[(destination, key)] = token
             self.writes.append((destination, key, payload, token))
+
+    def inspect_effect(self, destination, key):
+        with self._lock:
+            return StoredEffect(self.objects.get((destination, key)), self._tokens.get((destination, key)), False)
 
     def stale_effect(self, destination, key):
         return False      # this double refuses before it writes, so it never stores a stale effect

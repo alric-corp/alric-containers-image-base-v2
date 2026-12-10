@@ -248,14 +248,14 @@ class RefusedBeforeVersusDetectedAfterTest(unittest.TestCase):
         world = World()
         world.run('unit-a', 'runner-a', request())
         world.objects.fail_get = 0
-        real = world.dest.stale_effect
+        real = world.dest.inspect_effect
 
         def unreadable(destination, key):
             raise ls.StoreIndeterminate('no answer')
-        world.dest.stale_effect = unreadable
+        world.dest.inspect_effect = unreadable
         result = world.run('unit-a', 'runner-b', request())
         self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_NOT_READ'))
-        world.dest.stale_effect = real
+        world.dest.inspect_effect = real
 
     def test_destination_that_cannot_inspect_gives_hold_not_applied(self):
         class Blind(ls.FencedDestination):
@@ -266,6 +266,76 @@ class RefusedBeforeVersusDetectedAfterTest(unittest.TestCase):
         result = lw.leased_write(world.manager, Blind(), lambda: world.observe('unit-a'), 'unit-a',
                                  'runner-b', request(), KEY, 'target-1')
         self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'STALE_EFFECT_NOT_INSPECTABLE'))
+
+
+class ObservationBoundToTheStoredRecordTest(unittest.TestCase):
+    """B-4 (P14): what ``decide_write`` acts on is the record the guard examined, not another read."""
+
+    OTHER = 'other-key'
+
+    def stale_world(self):
+        world = World()
+        world.objects.before_put = lambda: world.dest.write('unit-a', self.OTHER, 'b-wrote', 2)
+        world.run('unit-a', 'runner-a', request())           # stores target-1 at token 1, below the fence of 2
+        self.assertEqual(world.stored('unit-a'), ('target-1', 1))
+        return world
+
+    def test_a_plan_built_on_the_stale_value_does_not_write_over_the_effect(self):
+        world = self.stale_world()
+        puts = list(world.objects.puts)
+        plan = policy.WriteRequest('op-2', 'target-1', 'target-2')       # planned_from IS the stale value
+        result = world.run('unit-a', 'runner-b', plan)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'STALE_EFFECT_PRESERVED'))
+        self.assertEqual((result.destination, result.key), ('unit-a', KEY))
+        self.assertEqual(world.objects.puts, puts)                       # zero puts
+        self.assertEqual(world.stored('unit-a'), ('target-1', 1))        # the effect to reconcile is intact
+
+    def test_a_newer_holder_between_the_read_and_the_guard_is_not_read_as_applied(self):
+        world = self.stale_world()
+        seen = []
+
+        def read_then_a_newer_holder_diverges():
+            observed = world.observe('unit-a')                           # the stale target-1
+            world.dest.write('unit-a', KEY, 'diverged', 3)               # a newer holder, other value
+            seen.extend(world.objects.puts)
+            return observed
+
+        result = world.run('unit-a', 'runner-b', request(), read=read_then_a_newer_holder_diverges)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_DIVERGED'))
+        self.assertEqual(world.objects.puts, seen)                       # no put of the refused call
+        self.assertEqual(world.stored('unit-a'), ('diverged', 3))
+
+    def test_a_target_observed_but_not_stored_is_not_applied(self):
+        world = World()
+        result = world.run('unit-a', 'runner-a', request(), read=lambda: policy.Observed('target-1', True))
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_DIVERGED'))
+        self.assertEqual(world.objects.puts, [])
+
+    def test_a_write_from_a_value_that_moved_before_the_guard_stops_before_the_put(self):
+        world = World()
+        world.run('unit-a', 'runner-a', request())
+        seen = []
+
+        def read_then_it_moves():
+            observed = world.observe('unit-a')                           # target-1
+            world.dest.write('unit-a', KEY, 'moved', 5)
+            seen.extend(world.objects.puts)
+            return observed
+
+        plan = policy.WriteRequest('op-2', 'target-1', 'target-2')
+        result = world.run('unit-a', 'runner-b', plan, read=read_then_it_moves)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_DIVERGED'))
+        self.assertEqual(world.objects.puts, seen)
+
+    def test_control_a_legitimate_observation_still_writes_and_still_skips(self):
+        world = World()
+        world.run('unit-a', 'runner-a', request())
+        plan = policy.WriteRequest('op-2', 'target-1', 'target-2')       # planned_from is the stored value
+        moved = world.run('unit-a', 'runner-b', plan)
+        self.assertEqual((moved.outcome, moved.token), (lw.WRITTEN, 2))
+        self.assertEqual(world.stored('unit-a'), ('target-2', 2))
+        again = world.run('unit-a', 'runner-c', plan)
+        self.assertEqual((again.outcome, again.reason), (lw.ALREADY_APPLIED, 'TARGET_PRESENT'))
 
 
 class NothingStartedAndLeaseUnavailableTest(unittest.TestCase):
@@ -308,9 +378,10 @@ class UnitIsolationTest(unittest.TestCase):
     def test_a_corrupt_record_in_one_unit_does_not_touch_another(self):
         world = World()
         world.objects.objects['fence/unit-a/record'] = (b'garbage', 'planted')
-        with self.assertRaises(ls.LeaseRecordInvalid):
-            lw.leased_write(world.manager, world.dest, lambda: policy.Observed(BASE, True),
-                            'unit-a', 'cycle-1', request(), KEY, 'target-1')
+        stopped = lw.leased_write(world.manager, world.dest, lambda: policy.Observed(BASE, True),
+                                  'unit-a', 'cycle-1', request(), KEY, 'target-1')
+        self.assertEqual((stopped.outcome, stopped.reason), (lw.HOLD, 'DESTINATION_NOT_READ'))
+        self.assertEqual(world.objects.puts, [])               # an unreadable record stops before any put
         free = world.run('unit-b', 'cycle-1', request())
         self.assertEqual(free.outcome, lw.WRITTEN)
         self.assertEqual(world.objects.objects['fence/unit-a/record'], (b'garbage', 'planted'))
