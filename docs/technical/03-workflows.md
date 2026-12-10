@@ -1363,8 +1363,8 @@ coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem 
 
 **Estado.** Os três foram instalados em `.github/workflows/` pelo PR #357, a partir dos moldes de `pipeline/hom/`, e têm
 contrato testado offline (`tests/contracts/test_identity_matrix_workflow_binding.py`, `test_artifact_retention.py`
-e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada só para `nodejs24`
-(`policies/promotion/HOM.json`: `enabled: true`). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
+e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada para `dotnet10` e `nodejs24`
+(`policies/promotion/HOM.json`: `enabled: true`; a `dotnet10` entrou pelo #450). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
 (tentativa 1, sobre a `develop` `94cf467e`, success), com leitura independente `PROMOTED` e aceite no #42 (comentário
 7399010511). É uma promoção, de uma unidade; não prova recorrência nem operação contínua da HOM.
 
@@ -1381,7 +1381,7 @@ repositório, nunca do texto do repositório.
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
-exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
+exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450); para outra
 unidade, estes workflows recusam sem promover.
 
 **O job `admit` e os três inputs da via automática (#367).** `approve-policy-hom.yml` e `promote-hom.yml` ganharam

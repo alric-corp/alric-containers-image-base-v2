@@ -291,7 +291,7 @@ Está no ramo `develop` (testado por CI):
 - O registro de release e a aprovação para **várias unidades** (Issue #117, F-1), sobre o modelo
   de registros, com revisão independente PASS (comentário 6888396471).
 - Política de promoção DEV (`policies/promotion/DEV.json`) com as doze unidades. A política HOM
-  existe e está habilitada só para `nodejs24`.
+  existe e está habilitada para `dotnet10` e `nodejs24` (a `dotnet10` entrou pelo #450).
 - Roteiros e contratos em `docs/engineering/` e decisões em `docs/adr/`.
 
 ### 7.2 Validado offline
@@ -354,8 +354,8 @@ Não use como pronto:
 - **12/12 unidades em `stable`**: depende da `nodejs22` e da primeira cadeia de `go1-27`, `nodejs26` e
   `python3-15`, depois do apply dos seis repositórios (D17).
 - **HOM** (ambiente de homologação): a fundação está provisionada e o read-back D57 hospedado terminou em PASS (run
-  47057470873). Os três workflows de HOM estão instalados (PR #357) e a política de promoção HOM está habilitada só para
-  `nodejs24`. A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
+  47057470873). Os três workflows de HOM estão instalados (PR #357) e a política de promoção HOM está habilitada para
+  `dotnet10` e `nodejs24` (a `dotnet10` entrou pelo #450). A primeira promoção HOM foi executada e aceita (#42): run `promote-hom.yml` `47150577464`, `PROMOTED`
   na leitura independente (aceite no #42, comentário 7399010511). Isso vale para essa unidade e essa release; não use
   HOM como ambiente de consumo.
 - **Automação programada:** o avaliador agendado (`cycle-schedule.yml`) decide, registra e, com a variável
