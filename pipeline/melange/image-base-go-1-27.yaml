@@ -14,7 +14,7 @@
 # GOARM64=v8.0), not the upstream one (release/go1-27/README.md says what was measured).
 package:
   name: image-base-go-1-27
-  version: "1.27.4"
+  version: "1.27.5"
   epoch: 0
   description: Official Go 1.27 toolchain from go.dev, repackaged unmodified by the Factory. Not a Wolfi package.
   url: https://go.dev/dl/
@@ -28,7 +28,7 @@ package:
     provides:
       # Wolfi's go-1.NN packages provide the same name, so one image never holds both.
       - go=${{package.full-version}}
-    # No runtime dependency: Wolfi's go-1.27 1.27.4-r0 declares none.
+    # No runtime dependency: Wolfi's go-1.27 1.27.5-r0 declares none.
 
 environment:
   contents:
@@ -45,7 +45,7 @@ pipeline:
     uses: fetch
     with:
       uri: https://dl.google.com/go/go${{package.version}}.linux-amd64.tar.gz
-      expected-sha256: 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+      expected-sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
       purl-name: go
       purl-version: ${{package.version}}
 
@@ -53,7 +53,7 @@ pipeline:
     uses: fetch
     with:
       uri: https://dl.google.com/go/go${{package.version}}.linux-arm64.tar.gz
-      expected-sha256: 3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+      expected-sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
       purl-name: go
       purl-version: ${{package.version}}
 
@@ -62,8 +62,8 @@ pipeline:
       set -eu
       # The installed executables must be, byte for byte, bin/go and bin/gofmt of the checked tarball.
       case "${{build.arch}}" in
-        x86_64) go_sha=de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050 gofmt_sha=96d48ae3c8754e4a10e8f5ec2472d1344767d276e0ba6e94948c00cf8558e378 ;;
-        aarch64) go_sha=59c65090beeda377c09007eb8fae1c6aadf0a7b551e65ee13d461092d29e8005 gofmt_sha=3ca5e23c92e957338205edb7c8a19a0c4f211b2cf606e21171925f3001d12825 ;;
+        x86_64) go_sha=309fc42328fbde1e2e57f9f464c0114f7c2a87cd9096c054ea7fb258894168c9 gofmt_sha=f7aa8d469e56387fe3d19ade36082525ddef397d8063da6fd6c4fd97e86728e1 ;;
+        aarch64) go_sha=0aca13891532a4677713f842e174ec88a1021d201694a2ff7dea3ecebcad54a7 gofmt_sha=e985d99c3ed5243e3c36d4eff3cf1aaa16f98359841695ab001337ed761afdce ;;
         *) echo "unsupported architecture ${{build.arch}}" >&2; exit 1 ;;
       esac
       for pair in "bin/go ${go_sha}" "bin/gofmt ${gofmt_sha}"; do

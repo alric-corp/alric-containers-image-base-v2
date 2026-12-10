@@ -7,7 +7,7 @@
 # external writers can interleave and the report is sequential, never an atomic snapshot.
 # GitHub contents:read checks out code, actions:read reads exact run attempts and F-3 artifacts, id-token:write
 # obtains the AWS web identity. Artifact upload is evidence output, not a Factory record write.
-name: Independent DEV reads (manual dispatch)
+name: Factory - Leitura independente DEV (manual)
 
 run-name: independent DEV release ${{ inputs.release }}
 
