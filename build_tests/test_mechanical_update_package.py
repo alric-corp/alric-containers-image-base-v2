@@ -301,6 +301,7 @@ class D49OriginTests(unittest.TestCase):
         record = self.record(self.fixture)
         daily = record['plano_rota']
         plan = daily['planos'][0]
+        wrong_revision = dict(plan['proveniencia'], revisao='0' * 40)
         cases = [
             ({}, 'D49_PLAN_UNAVAILABLE'),
             (dict(record, plano_rota=dict(daily, planos=[])), 'D49_PLAN_NOT_UNIQUE'),
@@ -308,6 +309,8 @@ class D49OriginTests(unittest.TestCase):
             (dict(record, plano_rota=dict(daily, codigo='DETECCAO_JA_PUBLICADA')), 'D49_SWITCH_NOT_PROVED'),
             (dict(record, plano_rota=dict(daily, planos=[dict(plan, evidencia='NO_EVIDENCE')])), 'D49_SWITCH_NOT_PROVED'),
             (dict(record, plano_rota=dict(daily, planos=[dict(plan, decisao={'decisao': 'AVISAR'})])), 'D49_SWITCH_NOT_PROVED'),
+            (dict(record, plano_rota=dict(daily, planos=[dict(plan, estado='PRONTO')])), 'D49_SWITCH_NOT_PROVED'),
+            (dict(record, plano_rota=dict(daily, planos=[dict(plan, proveniencia=wrong_revision)])), 'D49_SWITCH_NOT_PROVED'),
         ]
         with self.fixture.replay() as replay:
             for value, code in cases:
@@ -332,6 +335,7 @@ class D49OriginTests(unittest.TestCase):
             ('proveniencia', 'attempt', 1.0, 'D49_D36_PIN_MISMATCH'),
             ('proveniencia', 'summary_sha256', '0' * 64, 'D49_D36_PIN_MISMATCH'),
             ('proveniencia', 'd36_artifacts', [], 'D49_D36_PIN_MISMATCH'),
+            ('proveniencia', 'origens_sha256', '0' * 64, 'D49_SWITCH_MISMATCH'),
             ('proposta', 'origens_sha256', '0' * 64, 'D49_SWITCH_MISMATCH'),
             ('decisao', 'origem_destino', 'wolfi', 'D49_SWITCH_MISMATCH'),
         ]
