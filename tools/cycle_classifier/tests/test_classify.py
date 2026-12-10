@@ -869,6 +869,86 @@ class WholeCatalog(unittest.TestCase):
         self.assertEqual(c.classify(part)['class'], c.INCONCLUSIVE)
 
 
+class IdleRows(unittest.TestCase):
+    """P2 of the reviews of 21a00e58 (#52/7590342089, #52/7590474113): an idle row says code NO_CHANGE and carries no work."""
+
+    CATALOG = sorted(c.CATALOG_RUNTIMES)
+    REASON = 'NO_CHANGE_ROW_CONTRADICTS_ITSELF'
+
+    def classify(self, change=None, index=0, names=None, **keys):
+        names = self.CATALOG if names is None else names
+        rows = [{'unit': n, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}} for n in names]
+        if change is not None:
+            change(rows[index])
+        document = decision(units=rows)
+        document['verdict']['counts'] = {'NO_CHANGE': len(rows), 'ELIGIBLE': 0, 'DEFERRED': 0, 'HOLD': 0}
+        document['verdict'].update(keys)
+        return c.classify(document)
+
+    def refused(self, result):
+        self.assertEqual((result['class'], result['healthy'], result['reasons']),
+                         (c.OPERATIONAL_FAILURE, False, [[None, self.REASON]]))
+
+    def test_the_controls_are_unchanged(self):
+        self.assertEqual(self.classify()['class'], c.NOTHING_TO_DO)
+        subset = self.classify(names=self.CATALOG[:-1], structural_not_evaluated=[])
+        self.assertEqual((subset['class'], subset['reasons']), (c.INCONCLUSIVE, [[None, 'NO_CHANGE_FOR_PART_OF_THE_CATALOG']]))
+
+    def test_review_case_1_a_row_with_the_code_of_an_open_hold(self):
+        self.refused(self.classify(lambda row: row.update(code='UNIT_OPEN_HOLD')))
+
+    def test_review_case_2_a_row_with_a_pin_update_request_and_its_pin_and_key(self):
+        self.refused(self.classify(lambda row: row.update(action='PIN_UPDATE_REQUEST', pin_update={'key': 'k', 'pins': []},
+                                                          dedup_key='k')))
+        self.refused(self.classify(lambda row: row.update(action='PIN_UPDATE_REQUEST')))
+
+    def test_review_case_3_a_row_with_a_cycle_action_and_key(self):
+        self.refused(self.classify(lambda row: row.update(action='CYCLE', dedup_key='k')))
+        self.refused(self.classify(lambda row: row.update(action='CYCLE')))
+
+    def test_the_code_must_be_exactly_no_change(self):
+        for label, change in (('absent', lambda row: row.pop('code')), ('null', lambda row: row.update(code=None)),
+                              ('other', lambda row: row.update(code='ELIGIBLE')), ('lower', lambda row: row.update(code='no_change')),
+                              ('list', lambda row: row.update(code=['NO_CHANGE'])), ('empty', lambda row: row.update(code=''))):
+            with self.subTest(label):
+                self.refused(self.classify(change))
+
+    def test_each_work_key_must_be_absent_or_null(self):
+        for key in ('action', 'pin_update', 'dedup_key'):
+            for value in ('x', '', 0, False, {}, [], {'a': 1}):
+                with self.subTest(key=key, value=value):
+                    self.refused(self.classify(lambda row: row.update({key: value})))
+            for label, change in (('null', lambda row: row.update({key: None})), ('absent', lambda row: row.pop(key, None))):
+                with self.subTest(key=key, how=label):
+                    self.assertEqual(self.classify(change)['class'], c.NOTHING_TO_DO)
+
+    def test_a_null_action_with_the_other_keys_null_is_idle(self):
+        result = self.classify(lambda row: row.update(action=None, pin_update=None, dedup_key=None))
+        self.assertEqual(result['class'], c.NOTHING_TO_DO)
+
+    def test_one_contradictory_row_among_all_of_them_is_enough_in_any_position(self):
+        for index in (0, 5, len(self.CATALOG) - 1):
+            with self.subTest(index=index):
+                self.refused(self.classify(lambda row: row.update(code='UNIT_OPEN_HOLD'), index=index))
+
+    def test_a_subset_with_a_contradictory_row_is_refused_and_not_inconclusive(self):
+        self.refused(self.classify(lambda row: row.update(action='CYCLE', dedup_key='k'), names=self.CATALOG[:-1]))
+
+    def test_a_row_that_is_not_an_object_is_refused_without_a_crash(self):
+        for bad in ('x', None, 7, []):
+            with self.subTest(bad=bad):
+                document = decision()
+                document['units'][0] = bad
+                self.assertNotEqual(c.classify(document)['class'], c.NOTHING_TO_DO)
+
+    def test_the_row_the_real_producer_writes_for_an_idle_unit_is_idle(self):
+        from pipeline.scripts import cycle_schedule as producer
+        units = [{'unit': n, 'decision': 'NO_CHANGE', 'code': 'NO_CHANGE', 'data': {}} for n in self.CATALOG]
+        document = decision(units=units)
+        document['verdict'] = producer.Evaluation._verdict(units, [], table=set())
+        self.assertEqual(c.classify(document)['class'], c.NOTHING_TO_DO)
+
+
 class Chain(unittest.TestCase):
     """P2 1 of the review of a08e808a: the HOM chain and every crossed reference are complete, typed and the unit's own."""
 

@@ -299,6 +299,12 @@ def _decision(doc):
         names = [_obj(u).get('unit') for u in units]
         if not all(isinstance(n, str) and n in CATALOG_RUNTIMES for n in names) or len(set(names)) != len(names):
             return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_UNITS_NOT_IN_THE_CATALOG'), **notes)
+        rows = [_obj(u) for u in units]
+        if any(row.get('code') != 'NO_CHANGE' or any(row.get(key) is not None for key in ('action', 'pin_update', 'dedup_key'))
+               for row in rows):
+            # the idle path of the producer writes code NO_CHANGE and no action, pin request or cycle key: a row that says a
+            # block or work remains contradicts its own decision, whatever the rest of the report says
+            return _verdict(OPERATIONAL_FAILURE, (None, 'NO_CHANGE_ROW_CONTRADICTS_ITSELF'), **notes)
         if verdict.get('structural_not_evaluated') != []:
             # a known block of a unit the evaluation did not reach is work outside it (the producer always writes the list,
             # so a missing or malformed one proves nothing): the report cannot call the cycle idle
