@@ -17,6 +17,10 @@ Order, each step able to stop the write and none able to force it:
        * stored and then detected (``PersistedThenFenced``): ``PERSISTED_THEN_FENCED``. The effect IS at
          the destination. It is never ``REFUSED``, ``WRITTEN`` or a success. It names destination, key
          and token, and means: preserve it, reconcile, do not write again.
+       * stored, but the destination could not raise its fence and saw no higher token
+         (``FenceNotRaised``): ``PERSISTED_UNCONFIRMED``. The effect IS at the destination and the loss of
+         the lease is NOT proven; reconcile inconclusively, do not write again, do not call it a loss;
+       * a retry after a lost conditional put finds the key holding an effect below the fence (``StaleEffectFound``): ``HOLD / STALE_EFFECT_PRESERVED``, no put.
      Detection is not exclusion: nothing here stops an old holder from writing, and nothing here is
      atomic fencing or durable fencing.
   4. release the lease, whatever happened. A release that finds the lease already lost is ignored.
@@ -46,6 +50,7 @@ import cycle_retry_policy as policy  # noqa: E402
 
 WRITTEN, ALREADY_APPLIED, REFUSED, HOLD = 'WRITTEN', 'ALREADY_APPLIED', 'REFUSED', 'HOLD'
 PERSISTED_THEN_FENCED = 'PERSISTED_THEN_FENCED'   # the write took effect, then the lease loss was detected
+PERSISTED_UNCONFIRMED = 'PERSISTED_UNCONFIRMED'   # the write took effect, the fence was not raised, no loss seen
 
 
 @dataclass(frozen=True)
@@ -107,8 +112,13 @@ def leased_write(manager, destination_port, read_destination, destination, holde
             lease.fenced_write(destination_port, held, key, payload)
         except lease.StaleToken:
             return LeasedWrite(REFUSED, 'LEASE_FENCED', held.token)      # refused before any effect
+        except lease.StaleEffectFound:
+            return LeasedWrite(HOLD, 'STALE_EFFECT_PRESERVED', held.token, destination, key)   # no put made
         except lease.PersistedThenFenced:
             return LeasedWrite(PERSISTED_THEN_FENCED, 'EFFECT_PERSISTED_LEASE_LOST', held.token,
+                               destination, key)
+        except lease.FenceNotRaised:
+            return LeasedWrite(PERSISTED_UNCONFIRMED, 'EFFECT_PERSISTED_FENCE_NOT_RAISED', held.token,
                                destination, key)
         return LeasedWrite(WRITTEN, decision.reason, held.token)
     finally:

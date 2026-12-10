@@ -236,6 +236,33 @@ class PersistedThenFencedTest(unittest.TestCase):
         self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN))
         self.assertFalse(issubclass(ls.PersistedThenFenced, ls.StaleToken))
 
+    def test_fence_not_raised_is_unconfirmed_and_never_a_confirmed_loss_or_a_success(self):
+        class Contended(Destination):
+            def write(self, destination, key, payload, token):
+                self.objects[(destination, key)] = payload
+                raise ls.FenceNotRaised(destination, key, token)
+
+        _, manager, _ = setup()
+        dest = Contended()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.token, result.destination, result.key),
+                         (lw.PERSISTED_UNCONFIRMED, 'EFFECT_PERSISTED_FENCE_NOT_RAISED', 1, DEST, KEY))
+        self.assertNotIn(result.outcome, (lw.REFUSED, lw.WRITTEN, lw.PERSISTED_THEN_FENCED))
+        self.assertEqual(dest.objects[(DEST, KEY)], 'target-1')           # the effect is not hidden
+        self.assertFalse(issubclass(ls.FenceNotRaised, ls.PersistedThenFenced))
+
+    def test_stale_effect_found_by_the_write_is_a_hold_with_nothing_stored(self):
+        class Found(Destination):
+            def write(self, destination, key, payload, token):
+                raise ls.StaleEffectFound(destination, key, token, token - 1)
+
+        _, manager, _ = setup()
+        dest = Found()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.destination, result.key),
+                         (lw.HOLD, 'STALE_EFFECT_PRESERVED', DEST, KEY))
+        self.assertEqual(dest.objects, {})
+
     def test_refusal_before_the_write_counts_zero_writes(self):
         store, manager, dest = setup()
         other = policy.WriteRequest('op-b', 'newer', 'target-b')

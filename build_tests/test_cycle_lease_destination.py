@@ -143,6 +143,55 @@ class DestinationFenceTest(unittest.TestCase):
         self.assertTrue(dest.stale_effect(DEST, KEY))
 
 
+class StaleEffectAndFenceContentionTest(unittest.TestCase):
+    """B-4 and B-1 at the adapter: a stale effect is never written over by a retry, and a fence that could
+    not be raised without any higher token seen is not a confirmed loss."""
+
+    def test_retry_after_a_lost_conditional_put_does_not_overwrite_a_stale_effect(self):
+        port, dest = setup()
+        dest.write(DEST, 'sibling', 'x', 3)                               # the fence is 3
+        stale = ld.encode_envelope(ld.Envelope(DEST, KEY, 2, 'stale-effect'))
+        port.before_put = lambda: port.objects.__setitem__(OBJECT_KEY, (stale, 'e-old'))
+        puts = list(port.puts)
+        with self.assertRaises(ls.StaleEffectFound) as caught:
+            dest.write(DEST, KEY, 'mine', 3)
+        self.assertEqual((caught.exception.key, caught.exception.token, caught.exception.stored_token),
+                         (KEY, 3, 2))
+        self.assertEqual(stored(dest), ('stale-effect', 2))
+        self.assertEqual([p for p in port.puts[len(puts):] if p[1]], [])    # the one put was refused
+
+    def test_fence_that_cannot_be_raised_without_a_higher_token_is_not_persisted_then_fenced(self):
+        port, dest = setup()
+        counter = [0]
+
+        def conflict():
+            counter[0] += 1
+            port.objects[FENCE_KEY] = (ld.encode_envelope(ld.Envelope(DEST, '#fence', 4, '')), f'x{counter[0]}')
+            port.before_fence_put = conflict
+        port.before_fence_put = conflict
+        with self.assertRaises(ls.FenceNotRaised) as caught:
+            dest.write(DEST, KEY, 'mine', 8)
+        self.assertNotIsInstance(caught.exception, ls.PersistedThenFenced)
+        self.assertEqual((caught.exception.destination, caught.exception.key, caught.exception.token),
+                         (DEST, KEY, 8))
+        self.assertEqual(stored(dest), ('mine', 8))
+        self.assertEqual(counter[0], ld.MAX_ATTEMPTS)
+
+    def test_fence_conflicts_that_end_above_the_token_stay_persisted_then_fenced(self):
+        port, dest = setup()
+        counter = [0]
+
+        def conflict():
+            counter[0] += 1
+            port.objects[FENCE_KEY] = (ld.encode_envelope(ld.Envelope(DEST, '#fence', 5 + counter[0], '')),
+                                       f'x{counter[0]}')
+            port.before_fence_put = conflict
+        port.before_fence_put = conflict
+        with self.assertRaises(ls.PersistedThenFenced) as caught:
+            dest.write(DEST, KEY, 'mine', 5)
+        self.assertGreater(caught.exception.fence_token, 5)
+
+
 class RefusalStoresNothingTest(unittest.TestCase):
     """B-2 (P14): a refused call has zero accepted puts, the fence object included."""
 

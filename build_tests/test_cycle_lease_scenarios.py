@@ -338,6 +338,67 @@ class ObservationBoundToTheStoredRecordTest(unittest.TestCase):
         self.assertEqual((again.outcome, again.reason), (lw.ALREADY_APPLIED, 'TARGET_PRESENT'))
 
 
+class CasRetryAndFenceContentionTest(unittest.TestCase):
+    """B-4 and B-1 (P14, third delta): the CAS retry does not write over an effect that arrived after the
+    guard, and a fence that could not be raised is not reported as a confirmed loss of the lease."""
+
+    def at_token(self, world, unit, token):
+        """Burn tokens (an abandoned holder each time) so that the next acquire is ``token``."""
+        for number in range(1, token):
+            world.manager.acquire(unit, f'burn-{number}')
+            world.lease_port.advance(TTL + 1)
+
+    def test_cas_retry_does_not_write_over_a_stale_effect_that_arrived_after_the_guard(self):
+        world = World()
+        self.at_token(world, 'unit-a', 3)
+        world.dest.write('unit-a', 'other-key', 'fence-at-3', 3)           # the destination fence is 3
+        object_key = 'fence/unit-a/' + KEY
+        stale = ld.encode_envelope(ld.Envelope('unit-a', KEY, 2, 'stale-effect'))
+
+        def old_holder_lands():                                            # token 2, accepted earlier, now visible
+            world.objects.objects[object_key] = (stale, 'e-old')
+        world.objects.before_put = old_holder_lands
+        before = list(world.objects.puts)
+        result = world.run('unit-a', 'runner-a', request())
+        self.assertEqual(result.token, 3)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'STALE_EFFECT_PRESERVED'))
+        self.assertEqual((result.destination, result.key), ('unit-a', KEY))
+        self.assertEqual(world.stored('unit-a'), ('stale-effect', 2))      # the effect to reconcile is intact
+        self.assertEqual([p for p in world.objects.puts[len(before):] if p[1]], [])   # no accepted put of ours
+
+    def test_cas_retry_after_a_non_stale_change_still_decides_again(self):
+        world = World()
+        world.run('unit-a', 'runner-a', request())                          # target-1 at token 1
+        world.lease_port.advance(TTL + 1)
+        other = ld.CasFencedDestination(world.objects, 'fence')
+        world.objects.before_put = lambda: other.write('unit-a', KEY, 'same-holder', 2)
+        plan = policy.WriteRequest('op-2', 'target-1', 'target-2')
+        result = world.run('unit-a', 'runner-b', plan)
+        self.assertEqual((result.outcome, result.token), (lw.WRITTEN, 2))
+        self.assertEqual(world.stored('unit-a'), ('target-2', 2))
+
+    def test_exhausted_fence_raise_without_evidence_of_loss_is_not_a_confirmed_loss(self):
+        world = World()
+        self.at_token(world, 'unit-a', 8)
+        fence_key = 'fence/unit-a/#fence'
+        counter = [0]
+
+        def fence_conflicts():                                             # fence 4 is observed, never above 8
+            counter[0] += 1
+            world.objects.objects[fence_key] = (ld.encode_envelope(ld.Envelope('unit-a', '#fence', 4, '')),
+                                                f'x{counter[0]}')
+            world.objects.before_fence_put = fence_conflicts
+        world.objects.before_fence_put = fence_conflicts
+        result = world.run('unit-a', 'runner-a', request())
+        self.assertEqual(result.token, 8)
+        self.assertNotEqual(result.outcome, lw.PERSISTED_THEN_FENCED)
+        self.assertEqual((result.outcome, result.reason),
+                         (lw.PERSISTED_UNCONFIRMED, 'EFFECT_PERSISTED_FENCE_NOT_RAISED'))
+        self.assertEqual((result.destination, result.key), ('unit-a', KEY))
+        self.assertEqual(world.stored('unit-a'), ('target-1', 8))          # the persisted effect is kept
+        self.assertFalse(world.dest.stale_effect('unit-a', KEY))           # and no inspection shows it stale
+
+
 class NothingStartedAndLeaseUnavailableTest(unittest.TestCase):
     def test_no_record_and_target_absent_is_nothing_pending_and_the_write_runs(self):
         world = World()

@@ -35,6 +35,10 @@ that checks the token itself.
    not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a
    lock), the clock, an object written by something that ignores the envelope, or retries beyond
    ``MAX_ATTEMPTS`` under sustained contention (``DestinationContended``, the key not written).
+   Two more results keep what they know: a key found holding a stale effect (token below the fence) by the
+   retry after a lost conditional put is never written over (``StaleEffectFound``, nothing
+   stored); and a fence that could not be raised in ``MAX_ATTEMPTS`` tries, with no higher token seen,
+   leaves the key stored and says so (``FenceNotRaised``), without claiming the lease was lost.
 
 2. ``guarded_tag_write`` is the model for a destination that has NO condition and NO token, such as an
    image tag pushed with ``PutImage``. It DETECTS and does not EXCLUDE: read the tag, decide, read it
@@ -189,13 +193,17 @@ class CasFencedDestination(lease.FencedDestination):
             raise ValueError('token must be an integer >= 1 and payload a string')
         object_key = self._object_key(destination, key)
         data = encode_envelope(Envelope(destination, key, token, payload))
-        for _ in range(MAX_ATTEMPTS):
+        for attempt in range(MAX_ATTEMPTS):
             found = self._read(destination, key)
             fence = self._read_fence(destination)     # an invalid record stops here, before any put
             if found is not None and token < found[0].token:
                 raise lease.StaleToken(f'token {token} < {found[0].token}')
             if fence is not None and token < fence[0].token:
                 raise lease.StaleToken(f'token {token} < {fence[0].token}')
+            if attempt and found is not None and fence is not None and found[0].token < fence[0].token:
+                # the first conditional put lost and the key now holds an effect of a holder that lost the
+                # lease: the retry never writes over it. The caller reconciles from it (no blind retry).
+                raise lease.StaleEffectFound(destination, key, token, found[0].token)
             try:
                 if found is None:
                     self._call(self._objects.put_if_absent, object_key, data)
@@ -227,7 +235,6 @@ class CasFencedDestination(lease.FencedDestination):
         ``token`` means the key now holds a stale effect: ``PersistedThenFenced``, never a refusal."""
         fence_key = self._fence_key(destination)
         data = encode_envelope(Envelope(destination, _FENCE_KEY, token, ''))
-        higher = token
         for _ in range(MAX_ATTEMPTS):
             found = self._read_fence(destination)
             if found is not None and token < found[0].token:
@@ -245,8 +252,9 @@ class CasFencedDestination(lease.FencedDestination):
             except lease.StoreIndeterminate:
                 self._confirm(fence_key, data)
                 return
-        # the key is stored and the fence could not be moved: the effect is not confirmed as current
-        raise lease.PersistedThenFenced(destination, key, token, higher)
+        # the key is stored and the fence could not be moved. Every fence read of the loop was below
+        # ``token`` (a higher one raises above), so there is no evidence of a loss: say that and no more.
+        raise lease.FenceNotRaised(destination, key, token)
 
     def _confirm(self, object_key, data):
         """After a lost response the write took effect only if the stored bytes are exactly ours."""

@@ -63,6 +63,27 @@ class PersistedThenFenced(Exception):
         self.destination, self.key, self.token, self.fence_token = destination, key, token, fence_token
 
 
+class FenceNotRaised(Exception):
+    """The write TOOK EFFECT at the destination and the destination could not raise its fence (the
+    conditional update kept losing), but it saw NO token above this one. Neither a refusal nor a
+    confirmed loss of the lease: the effect is stored and the loss is unproven. The caller must preserve
+    the effect and reconcile; it must not report success, report a loss or write again."""
+
+    def __init__(self, destination, key, token):
+        super().__init__(f'{destination}/{key}: token {token} persisted, the fence could not be raised')
+        self.destination, self.key, self.token = destination, key, token
+
+
+class StaleEffectFound(Exception):
+    """Before any put of this call, the key held an effect below the destination's fence (stored by a
+    holder that had lost the lease). Nothing of this call was stored and the effect is untouched: the
+    caller must preserve it and reconcile, and must not write over it."""
+
+    def __init__(self, destination, key, token, stored_token):
+        super().__init__(f'{destination}/{key}: stored token {stored_token} is below the fence')
+        self.destination, self.key, self.token, self.stored_token = destination, key, token, stored_token
+
+
 class AlreadyExists(Exception):
     pass
 
@@ -170,6 +191,11 @@ class FencedDestination:
     * ``StaleToken``: refused BEFORE any effect. Nothing of this call was stored.
     * ``PersistedThenFenced``: the write took effect and the loss was detected afterwards. The effect
       stays stored; the port does not undo it.
+
+    * ``FenceNotRaised``: the write took effect, the fence could not be raised and no higher token was
+      seen. The loss is NOT proven: preserve the effect and reconcile; it is not ``PersistedThenFenced``.
+    * ``StaleEffectFound``: refused BEFORE any put, because the key already held an effect below the
+      fence. Nothing of this call was stored and that effect stays as found.
 
     This port promises DETECTION. It does not promise atomic exclusion between the token check and
     the write, and it is not durable fencing; an implementation that cannot refuse before writing must
