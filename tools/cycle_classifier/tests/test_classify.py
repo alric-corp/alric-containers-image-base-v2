@@ -909,7 +909,9 @@ class IdleRows(unittest.TestCase):
     def test_the_code_must_be_exactly_no_change(self):
         for label, change in (('absent', lambda row: row.pop('code')), ('null', lambda row: row.update(code=None)),
                               ('other', lambda row: row.update(code='ELIGIBLE')), ('lower', lambda row: row.update(code='no_change')),
-                              ('list', lambda row: row.update(code=['NO_CHANGE'])), ('empty', lambda row: row.update(code=''))):
+                              ('list', lambda row: row.update(code=['NO_CHANGE'])), ('empty', lambda row: row.update(code='')),
+                              ('prefix', lambda row: row.update(code='NO')), ('suffix', lambda row: row.update(code='NO_CHANGE_X')),
+                              ('space', lambda row: row.update(code='NO_CHANGE '))):
             with self.subTest(label):
                 self.refused(self.classify(change))
 
@@ -933,6 +935,11 @@ class IdleRows(unittest.TestCase):
 
     def test_a_subset_with_a_contradictory_row_is_refused_and_not_inconclusive(self):
         self.refused(self.classify(lambda row: row.update(action='CYCLE', dedup_key='k'), names=self.CATALOG[:-1]))
+
+    def test_a_contradictory_row_wins_over_the_declared_units_not_evaluated(self):
+        result = self.classify(lambda row: row.update(code='UNIT_OPEN_HOLD'), names=self.CATALOG[:-1],
+                               structural_not_evaluated=[{'unit': self.CATALOG[-1], 'code': 'NO_BASELINE'}])
+        self.refused(result)
 
     def test_a_row_that_is_not_an_object_is_refused_without_a_crash(self):
         for bad in ('x', None, 7, []):
