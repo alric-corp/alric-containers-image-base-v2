@@ -8,6 +8,9 @@ and nothing here requires a soak (D51): the soak exercised elsewhere is the poli
 """
 from dataclasses import replace
 from itertools import product
+from pathlib import Path
+import json
+import re
 from unittest.mock import Mock
 import unittest
 
@@ -30,6 +33,22 @@ from distroless_factory.lifecycle.usecases import PlanStatus, UnitOutcome, execu
 from tests.unit.lifecycle.usecase_fakes import (
     DEV, HOM, NOW, OP, PRODUCER, World, context, digest, release,
 )
+
+REPO = Path(__file__).resolve().parents[3]
+SCRIPT = REPO / 'docs' / 'engineering' / 'aceite-demonstracao-dev.md'
+CATALOG = REPO / 'tests' / 'fixtures' / 'scenarios' / 'catalog.json'
+
+
+def cited_scenarios(text, catalog_ids):
+    """Scenario ids cited in ``text``, for the id families the catalog itself defines."""
+    families = sorted({re.sub(r'\d+$', '', scenario) for scenario in catalog_ids})
+    pattern = r'\b(?:' + '|'.join(re.escape(family) for family in families) + r')\d+\b'
+    return sorted(set(re.findall(pattern, text)))
+
+
+def missing_from_catalog(text, catalog_ids):
+    """Cited scenario ids that the catalog does not define, as a diagnostic list."""
+    return [scenario for scenario in cited_scenarios(text, catalog_ids) if scenario not in set(catalog_ids)]
 
 
 def release_of(names, run=100):
@@ -251,6 +270,27 @@ class R1ParityLifecycleTests(unittest.TestCase):
             self.assertEqual([(i.code, i.subject) for i in refused.exception.issues],
                              [(IssueCode.INCOMPLETE_UNIT, unit.unit_id)])
         self.assertEqual(validate_selection(list(names)).units, units)
+
+    # --- LC-44 -------------------------------------------------------------------------------
+    def test_lc_44_scenario_ids_cited_by_the_dev_script_exist_in_the_catalog(self):
+        catalog_ids = [entry['id'] for entry in json.loads(CATALOG.read_text('utf-8'))['scenarios']]
+        self.assertEqual(len(catalog_ids), len(set(catalog_ids)))
+        text = SCRIPT.read_text('utf-8')
+        cited = cited_scenarios(text, catalog_ids)
+        self.assertTrue(cited, 'the DEV acceptance script cites no catalog scenario id')
+        self.assertEqual(missing_from_catalog(text, catalog_ids), [],
+                         'scenario ids cited by docs/engineering/aceite-demonstracao-dev.md '
+                         'are absent from tests/fixtures/scenarios/catalog.json')
+
+    def test_lc_44_counter_proof_an_invalid_cited_id_is_detected(self):
+        catalog_ids = [entry['id'] for entry in json.loads(CATALOG.read_text('utf-8'))['scenarios']]
+        text = SCRIPT.read_text('utf-8')
+        invalid = 'LC-99'
+        self.assertNotIn(invalid, catalog_ids)
+        self.assertEqual(missing_from_catalog(text + ' ' + invalid, catalog_ids), [invalid])
+        # Removing a valid id from the catalog is detected the same way, naming that id.
+        victim = cited_scenarios(text, catalog_ids)[0]
+        self.assertEqual(missing_from_catalog(text, [i for i in catalog_ids if i != victim]), [victim])
 
 
 if __name__ == '__main__':
