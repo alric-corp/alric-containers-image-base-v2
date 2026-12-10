@@ -39,16 +39,23 @@ SCRIPT = REPO / 'docs' / 'engineering' / 'aceite-demonstracao-dev.md'
 CATALOG = REPO / 'tests' / 'fixtures' / 'scenarios' / 'catalog.json'
 
 
-def cited_scenarios(text, catalog_ids):
-    """Scenario ids cited in ``text``, for the id families the catalog itself defines."""
-    families = sorted({re.sub(r'\d+$', '', scenario) for scenario in catalog_ids})
-    pattern = r'\b(?:' + '|'.join(re.escape(family) for family in families) + r')\d+\b'
+# The id families the DEV script cites as catalog scenarios. They come from the script, not from the catalog:
+# a family that the catalog loses must still be read in the script and reported as missing.
+SCRIPT_FAMILIES = ('LC-', 'A2-')
+# The 15 scenario ids the script cites at the blob 58984b0f (8 of LC-, 7 of A2-).
+SCRIPT_IDS = ('A2-05', 'A2-07', 'A2-08', 'A2-09', 'A2-11', 'A2-13', 'A2-17',
+              'LC-11', 'LC-12', 'LC-18', 'LC-29', 'LC-32', 'LC-34', 'LC-35', 'LC-48')
+
+
+def cited_scenarios(text):
+    """Scenario ids cited in ``text``, for the fixed id families of the script (not the catalog's)."""
+    pattern = r'\b(?:' + '|'.join(re.escape(family) for family in SCRIPT_FAMILIES) + r')\d+\b'
     return sorted(set(re.findall(pattern, text)))
 
 
 def missing_from_catalog(text, catalog_ids):
     """Cited scenario ids that the catalog does not define, as a diagnostic list."""
-    return [scenario for scenario in cited_scenarios(text, catalog_ids) if scenario not in set(catalog_ids)]
+    return [scenario for scenario in cited_scenarios(text) if scenario not in set(catalog_ids)]
 
 
 def release_of(names, run=100):
@@ -276,8 +283,8 @@ class R1ParityLifecycleTests(unittest.TestCase):
         catalog_ids = [entry['id'] for entry in json.loads(CATALOG.read_text('utf-8'))['scenarios']]
         self.assertEqual(len(catalog_ids), len(set(catalog_ids)))
         text = SCRIPT.read_text('utf-8')
-        cited = cited_scenarios(text, catalog_ids)
-        self.assertTrue(cited, 'the DEV acceptance script cites no catalog scenario id')
+        cited = cited_scenarios(text)
+        self.assertEqual(cited, sorted(SCRIPT_IDS), 'the DEV acceptance script no longer cites the 15 expected ids')
         self.assertEqual(missing_from_catalog(text, catalog_ids), [],
                          'scenario ids cited by docs/engineering/aceite-demonstracao-dev.md '
                          'are absent from tests/fixtures/scenarios/catalog.json')
@@ -289,8 +296,18 @@ class R1ParityLifecycleTests(unittest.TestCase):
         self.assertNotIn(invalid, catalog_ids)
         self.assertEqual(missing_from_catalog(text + ' ' + invalid, catalog_ids), [invalid])
         # Removing a valid id from the catalog is detected the same way, naming that id.
-        victim = cited_scenarios(text, catalog_ids)[0]
+        victim = cited_scenarios(text)[0]
         self.assertEqual(missing_from_catalog(text, [i for i in catalog_ids if i != victim]), [victim])
+        # A whole family that the script still cites is lost by the catalog: every cited id of that family is
+        # named, and the catalog copy no longer defines the family, so the grammar must not follow the catalog.
+        for family in SCRIPT_FAMILIES:
+            with self.subTest(family=family):
+                kept = [i for i in catalog_ids if not i.startswith(family)]
+                self.assertLess(len(kept), len(catalog_ids))
+                lost = [i for i in SCRIPT_IDS if i.startswith(family)]
+                self.assertTrue(lost)
+                self.assertEqual(missing_from_catalog(text, kept), lost)
+        self.assertEqual(len(missing_from_catalog(text, [])), len(SCRIPT_IDS))
 
 
 if __name__ == '__main__':
