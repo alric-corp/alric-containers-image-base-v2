@@ -1,0 +1,225 @@
+{
+ "admission": {
+  "code": null,
+  "slot_key": "20261206T0217Z",
+  "state": "ADMITTED"
+ },
+ "evaluation": {
+  "attempt": "1",
+  "evaluated_at": "2026-12-06T03:14:14Z",
+  "run_id": "47602183878",
+  "sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "window": {
+   "id": "2026-12-06T00:00:00Z",
+   "seconds": 86400
+  }
+ },
+ "gates": {
+  "active_runs": {
+   "code": null,
+   "state": "OK",
+   "workflows_watched": 10
+  },
+  "ci": {
+   "code": null,
+   "run": 47590466206,
+   "state": "OK"
+  },
+  "develop": {
+   "code": null,
+   "head": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+   "state": "OK"
+  }
+ },
+ "mode": "evaluate",
+ "record": "cycle-schedule-decision",
+ "repository": "alric-corp/alric-containers-image-base-v2",
+ "schedule": {
+  "code": null,
+  "expected_interval_seconds": 7200,
+  "failed_since_last_success": 0,
+  "history_since": "2026-11-06T03:14:14Z",
+  "last_evaluation": {
+   "conclusion": "success",
+   "ended_at": "2026-12-06T01:54:33Z",
+   "run_id": 47595247276
+  },
+  "late": false,
+  "late_by_seconds": 0,
+  "missed_slots": 0,
+  "since_last_seconds": 4781,
+  "state": "OK"
+ },
+ "schema_version": 1,
+ "trigger": {
+  "event": "schedule",
+  "late_start": true,
+  "late_start_limit_seconds": 1800,
+  "start_delay_seconds": 3434
+ },
+ "units": [
+  {
+   "code": "UNIT_OPEN_HOLD",
+   "data": {
+    "attempts_used": 1,
+    "hold_code": "NOT_AUTHORIZED",
+    "max_attempts": 3,
+    "outcome": "HOLD",
+    "run": 47595426890,
+    "stage": "build"
+   },
+   "decision": "HOLD",
+   "unit": "dotnet10"
+  },
+  {
+   "code": "SUPPORT_DECISION_PENDING",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "go1-25"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "go1-26"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "go1-27"
+  },
+  {
+   "code": "NO_CHANGE",
+   "data": {},
+   "decision": "NO_CHANGE",
+   "unit": "java21"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "java25"
+  },
+  {
+   "code": "NO_BASELINE",
+   "data": {
+    "reason": "no cycle of the unit was ever listed: none COMPLETE, none expired"
+   },
+   "decision": "HOLD",
+   "unit": "nodejs22"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "nodejs24"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "nodejs26"
+  },
+  {
+   "code": "ELIGIBLE",
+   "data": {},
+   "decision": "ELIGIBLE",
+   "unit": "python3-13"
+  },
+  {
+   "code": "NO_CHANGE",
+   "data": {},
+   "decision": "NO_CHANGE",
+   "unit": "python3-14"
+  },
+  {
+   "code": "BUDGET_ACTIVE_UNITS",
+   "data": {},
+   "decision": "DEFERRED",
+   "unit": "python3-15"
+  }
+ ],
+ "verdict": {
+  "baselines_aging": [],
+  "baselines_expired": [],
+  "counts": {
+   "DEFERRED": 7,
+   "ELIGIBLE": 1,
+   "HOLD": 2,
+   "NO_CHANGE": 2
+  },
+  "decision": "HOLD",
+  "deferred": [
+   {
+    "code": "SUPPORT_DECISION_PENDING",
+    "unit": "go1-25"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "go1-26"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "go1-27"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "java25"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "nodejs24"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "nodejs26"
+   },
+   {
+    "code": "BUDGET_ACTIVE_UNITS",
+    "unit": "python3-15"
+   }
+  ],
+  "eligible": [
+   "python3-13"
+  ],
+  "eligible_not_actionable": [
+   "python3-13"
+  ],
+  "holds": [
+   {
+    "code": "UNIT_OPEN_HOLD",
+    "unit": "dotnet10"
+   },
+   {
+    "code": "NO_BASELINE",
+    "unit": "nodejs22"
+   }
+  ],
+  "indeterminate": [
+   {
+    "code": "UNIT_OPEN_HOLD",
+    "unit": "dotnet10"
+   }
+  ],
+  "pin_updates": [],
+  "pin_updates_not_actionable": [],
+  "structural": [
+   {
+    "code": "NO_BASELINE",
+    "unit": "nodejs22"
+   }
+  ],
+  "structural_cleared": [],
+  "structural_codes": [
+   "NO_BASELINE",
+   "BASELINE_EXPIRED",
+   "ROUTE_GATE_REFUSED"
+  ],
+  "structural_not_evaluated": []
+ },
+ "writes": {
+  "dispatches": 0,
+  "performed": false
+ }
+}
