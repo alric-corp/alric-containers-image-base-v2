@@ -210,12 +210,37 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.ledger().pending(), set())
         self.assertEqual(self.ledger().sequence, before_ledger.sequence)
         self.assertFalse(self.ledger().recovered_ops)
-        # Control: the same call for the release that is still inside the window recovers it.
+        # Control A: the release that is still inside the window recovers with its own operation.
         with patch.object(self.endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
             receipts = self.recover('in-window')
         self.assertEqual(write.call_count, len(self.target.images))
         self.assertEqual(len(receipts), len(self.target.units))
         self.assertEqual(self.stable(), {image.artifact: image.digest for image in self.target.images})
+        # Control B: a second fixture with three promotions keeps the first release inside the window. The same
+        # release, the same promotion of origin and the same operation r701 as the refused call recover there,
+        # so the only thing that differs from the refusal is the expiry condition.
+        other = fixtures.ComposedPromotionTests()
+        self.addCleanup(other.doCleanups)
+        other.setUp()
+        kept, kept_original = other.promote_series(total=3)[0]
+        self.assertEqual(kept.ref, expired.ref)
+        self.assertEqual(kept_original, original)
+        endpoint = other.endpoints[1]
+        from retention import RetentionLedger
+        self.assertNotIn(other.runtime.release_identity(kept.ref), RetentionLedger(endpoint.transport).load().retired)
+        prefix = endpoint.config.registry.repository_prefix
+        other.destination.aliases = {prefix + image.artifact for image in kept.images}
+        operation = Operation(OperationId.parse('op-recover-r701-a1'), HOM, kept.ref, kept.units, 'offline test')
+        write_stable = endpoint.view.registry.write_stable
+        with patch.object(endpoint.view.registry, 'write_stable', side_effect=write_stable) as write:
+            receipts = other.runtime.recover(
+                writer=endpoint, reader=endpoint, operation=operation, release=kept, original_op=kept_original,
+                clock=other.opts['clock'], foundation=other.opts['foundation'],
+                root=Path(self.folder.name) / 'retained', authorize=lambda *_: True, execution='r700-a1')
+        self.assertEqual(write.call_count, len(kept.images))
+        self.assertEqual(len(receipts), len(kept.units))
+        self.assertEqual({image.artifact: endpoint.view.registry.read_stable(HOM, image.artifact).digest
+                          for image in kept.images}, {image.artifact: image.digest for image in kept.images})
 
     def test_lc_38_recovery_is_blocked_by_a_quarantined_digest(self):
         # One digest of the retained closure is quarantined: recovery refuses before the first write of stable.
