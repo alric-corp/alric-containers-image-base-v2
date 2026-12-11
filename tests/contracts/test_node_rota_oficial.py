@@ -801,6 +801,15 @@ class UnitNotSwitchedTests(unittest.TestCase):
     def test_nothing_that_builds_an_image_names_the_route_packages(self):
         names = [package(unit) for unit in UNITS]
         route = {recipe_path(unit) for unit in UNITS}
+        # The gate tables are not files that build an image: since step 1 of the nodejs24 switch (#31, the gate cut
+        # #31/7608358918) the node gate entry of route_select GATES and the NODE_PACKAGES line of cycle_necessity name
+        # image-base-nodejs-24, so the switch finds its gate. Only these two exact lines are exempt; the name anywhere else,
+        # in these two files or in any other, still fails.
+        tables = {PIPELINE / 'scripts/route_select.py':
+                  "    ('node', 'node_gate.py', frozenset({'image-base-nodejs-22', 'image-base-nodejs-24'})),",
+                  PIPELINE / 'scripts/cycle_necessity.py':
+                  "NODE_PACKAGES = {'image-base-nodejs-22': (22, 'pipeline/release/nodejs22'), "
+                  "'image-base-nodejs-24': (24, 'pipeline/release/nodejs24')}"}
         found = []
         for folder in (PIPELINE, ROOT / '.github', ROOT / 'src'):
             for path in folder.rglob('*'):
@@ -811,7 +820,7 @@ class UnitNotSwitchedTests(unittest.TestCase):
                     text = path.read_text(encoding='utf-8')
                 except UnicodeDecodeError:
                     continue
-                if any(name in text for name in names):
+                if any(name in line for line in text.splitlines() if line != tables.get(path) for name in names):
                     found.append(str(path.relative_to(ROOT)))
         self.assertEqual(found, [])
 
