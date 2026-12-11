@@ -63,8 +63,9 @@ class LeasedWrite:
 
 
 def _guard(destination_port, destination, key, observed, decision, held):
-    """Bind the decision to the record the destination holds NOW. Returns a ``LeasedWrite`` to stop, or
-    None to go on. ``decision`` acts (WRITE or SKIP) only on what ``observed`` says; the destination is
+    """Bind the decision to the record the destination holds NOW. Returns ``(LeasedWrite, None)`` to stop,
+    or ``(None, effect)`` to go on, ``effect`` being the record examined, which the write is bound to.
+    ``decision`` acts (WRITE or SKIP) only on what ``observed`` says; the destination is
     read once more (``inspect_effect``) and both must be the same value:
       * a stored value below the fence is a persisted effect of a holder that lost the lease. It is
         preserved: no write over it and no ALREADY_APPLIED (HOLD / STALE_EFFECT_PRESERVED);
@@ -74,18 +75,18 @@ def _guard(destination_port, destination, key, observed, decision, held):
     try:
         effect = destination_port.inspect_effect(destination, key)
     except NotImplementedError:
-        return LeasedWrite(HOLD, 'STALE_EFFECT_NOT_INSPECTABLE', held.token, destination, key)
+        return LeasedWrite(HOLD, 'STALE_EFFECT_NOT_INSPECTABLE', held.token, destination, key), None
     except (lease.LeaseRecordInvalid, lease.StoreIndeterminate):
-        return LeasedWrite(HOLD, 'DESTINATION_NOT_READ', held.token, destination, key)
+        return LeasedWrite(HOLD, 'DESTINATION_NOT_READ', held.token, destination, key), None
     if effect.value is None:
         if decision.action == policy.SKIP_ALREADY_APPLIED:
-            return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key)
-        return None                      # nothing stored under this key: planned_from is a baseline
+            return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key), None
+        return None, effect              # nothing stored under this key: planned_from is a baseline
     if effect.value != observed.state:
-        return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key)
+        return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key), None
     if effect.stale:
-        return LeasedWrite(HOLD, 'STALE_EFFECT_PRESERVED', held.token, destination, key)
-    return None
+        return LeasedWrite(HOLD, 'STALE_EFFECT_PRESERVED', held.token, destination, key), None
+    return None, effect
 
 
 def leased_write(manager, destination_port, read_destination, destination, holder, request, key, payload,
@@ -103,15 +104,17 @@ def leased_write(manager, destination_port, read_destination, destination, holde
         if decision.action not in (policy.SKIP_ALREADY_APPLIED, policy.WRITE):
             return LeasedWrite(HOLD if decision.action == policy.HOLD_UNKNOWN else REFUSED,
                                decision.reason, held.token)
-        stop = _guard(destination_port, destination, key, observed, decision, held)
+        stop, examined = _guard(destination_port, destination, key, observed, decision, held)
         if stop is not None:
             return stop
         if decision.action == policy.SKIP_ALREADY_APPLIED:
             return LeasedWrite(ALREADY_APPLIED, decision.reason, held.token)
         try:
-            lease.fenced_write(destination_port, held, key, payload)
+            lease.fenced_write_bound(destination_port, held, key, payload, examined)
         except lease.StaleToken:
             return LeasedWrite(REFUSED, 'LEASE_FENCED', held.token)      # refused before any effect
+        except lease.DestinationMoved:
+            return LeasedWrite(HOLD, 'DESTINATION_DIVERGED', held.token, destination, key)   # no put made
         except lease.StaleEffectFound:
             return LeasedWrite(HOLD, 'STALE_EFFECT_PRESERVED', held.token, destination, key)   # no put made
         except lease.PersistedThenFenced:

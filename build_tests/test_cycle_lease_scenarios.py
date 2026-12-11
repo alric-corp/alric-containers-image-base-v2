@@ -366,6 +366,55 @@ class CasRetryAndFenceContentionTest(unittest.TestCase):
         self.assertEqual(world.stored('unit-a'), ('stale-effect', 2))      # the effect to reconcile is intact
         self.assertEqual([p for p in world.objects.puts[len(before):] if p[1]], [])   # no accepted put of ours
 
+    def test_stale_effect_that_arrives_after_the_guard_and_before_the_first_read_is_preserved(self):
+        """B-4 residual (R144): guard accepts the initial state, the expired holder's effect lands, and the
+        adapter's FIRST read already sees token 2 below the fence 3. No put may replace it."""
+        world = World()
+        self.at_token(world, 'unit-a', 3)
+        world.dest.write('unit-a', 'other-key', 'fence-at-3', 3)           # the destination fence is 3
+        object_key = 'fence/unit-a/' + KEY
+        stale = ld.encode_envelope(ld.Envelope('unit-a', KEY, 2, 'stale-effect'))
+        real = world.dest.inspect_effect
+        landed = []
+
+        def guard_sees_the_initial_state_then_the_old_holder_lands(destination, key):
+            effect = real(destination, key)                                # the guard accepts: nothing stored
+            world.objects.objects[object_key] = (stale, 'e-old')           # then the effect lands
+            landed.append(effect)
+            return effect
+        world.dest.inspect_effect = guard_sees_the_initial_state_then_the_old_holder_lands
+        before = list(world.objects.puts)
+        result = world.run('unit-a', 'runner-a', request())
+        self.assertEqual(len(landed), 1)
+        self.assertIsNone(landed[0].value)
+        self.assertEqual(result.token, 3)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'STALE_EFFECT_PRESERVED'))
+        self.assertEqual((result.destination, result.key), ('unit-a', KEY))
+        self.assertEqual(world.stored('unit-a'), ('stale-effect', 2))      # the effect to reconcile is intact
+        self.assertEqual(world.objects.puts, before)                       # zero puts of the refused call
+
+    def test_a_non_stale_change_between_the_guard_and_the_first_read_is_not_overwritten(self):
+        """The same window, with a change that is not below the fence: the decision was made on another
+        record, so it is not written over either (HOLD / DESTINATION_DIVERGED, no put of the refused call)."""
+        world = World()
+        world.run('unit-a', 'runner-a', request())                          # target-1 at token 1
+        world.lease_port.advance(TTL + 1)
+        real = world.dest.inspect_effect
+        mark = []
+
+        def guard_then_a_writer_of_the_same_token_moves_the_key(destination, key):
+            effect = real(destination, key)
+            world.dest.write('unit-a', KEY, 'moved', 2)                     # same token as ours: not stale
+            mark.append(len(world.objects.puts))
+            return effect
+        world.dest.inspect_effect = guard_then_a_writer_of_the_same_token_moves_the_key
+        plan = policy.WriteRequest('op-2', 'target-1', 'target-2')
+        result = world.run('unit-a', 'runner-b', plan)
+        self.assertEqual(result.token, 2)
+        self.assertEqual((result.outcome, result.reason), (lw.HOLD, 'DESTINATION_DIVERGED'))
+        self.assertEqual(world.stored('unit-a'), ('moved', 2))
+        self.assertEqual(len(world.objects.puts), mark[0])                  # no put after the interleaving
+
     def test_cas_retry_after_a_non_stale_change_still_decides_again(self):
         world = World()
         world.run('unit-a', 'runner-a', request())                          # target-1 at token 1
@@ -463,6 +512,14 @@ class ExpiryDuringWriteTest(unittest.TestCase):
                     taker = world.manager.acquire(destination, 'runner-b')
                     ls.fenced_write(world.dest, taker, key, 'target-by-b')
                 return super().write(destination, key, payload, token)
+
+            def write_bound(inner, destination, key, payload, token, examined):
+                if inner.slow:                       # leased_write writes through write_bound: same hook
+                    inner.slow = False
+                    world.lease_port.advance(TTL + 1)
+                    taker = world.manager.acquire(destination, 'runner-b')
+                    ls.fenced_write(world.dest, taker, key, 'target-by-b')
+                return super().write_bound(destination, key, payload, token, examined)
 
         slow = SlowDestination(world.objects, 'fence')
         result = lw.leased_write(world.manager, slow, lambda: world.observe('unit-a'), 'unit-a', 'runner-a',

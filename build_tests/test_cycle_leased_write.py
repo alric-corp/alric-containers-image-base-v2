@@ -263,6 +263,32 @@ class PersistedThenFencedTest(unittest.TestCase):
                          (lw.HOLD, 'STALE_EFFECT_PRESERVED', DEST, KEY))
         self.assertEqual(dest.objects, {})
 
+    def test_destination_moved_before_the_first_put_is_a_hold_with_nothing_stored(self):
+        class Moved(Destination):
+            def write_bound(self, destination, key, payload, token, examined):
+                raise ls.DestinationMoved(destination, key, token)
+
+        _, manager, _ = setup()
+        dest = Moved()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual((result.outcome, result.reason, result.destination, result.key),
+                         (lw.HOLD, 'DESTINATION_DIVERGED', DEST, KEY))
+        self.assertEqual(dest.objects, {})
+
+    def test_the_write_is_bound_to_the_record_the_guard_examined(self):
+        seen = []
+
+        class Spy(Destination):
+            def write_bound(self, destination, key, payload, token, examined):
+                seen.append(examined)
+                return super().write_bound(destination, key, payload, token, examined)
+
+        _, manager, _ = setup()
+        dest = Spy()
+        result = run(manager, dest, 'cycle-a')
+        self.assertEqual(result.outcome, lw.WRITTEN)
+        self.assertEqual(seen, [ls.StoredEffect(None, None, False)])
+
     def test_refusal_before_the_write_counts_zero_writes(self):
         store, manager, dest = setup()
         other = policy.WriteRequest('op-b', 'newer', 'target-b')

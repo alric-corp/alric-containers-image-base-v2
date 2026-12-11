@@ -35,9 +35,11 @@ that checks the token itself.
    not made here. Also not covered: the real atomicity of the conditions (only the double is atomic, by a
    lock), the clock, an object written by something that ignores the envelope, or retries beyond
    ``MAX_ATTEMPTS`` under sustained contention (``DestinationContended``, the key not written).
-   Two more results keep what they know: a key found holding a stale effect (token below the fence) by the
-   retry after a lost conditional put is never written over (``StaleEffectFound``, nothing
-   stored); and a fence that could not be raised in ``MAX_ATTEMPTS`` tries, with no higher token seen,
+   More results keep what they know: a key found holding a stale effect (token below the fence) is never
+   written over by the retry after a lost conditional put, nor, for a caller that decided on a record it
+   examined (``write_bound``), on the first read either (``StaleEffectFound``, nothing stored); a first
+   read that is not the examined record at all is ``DestinationMoved``, also nothing stored. A plain
+   ``write`` has no examined record and keeps only the first rule; and a fence that could not be raised in ``MAX_ATTEMPTS`` tries, with no higher token seen,
    leaves the key stored and says so (``FenceNotRaised``), without claiming the lease was lost.
 
 2. ``guarded_tag_write`` is the model for a destination that has NO condition and NO token, such as an
@@ -163,6 +165,14 @@ class CasFencedDestination(lease.FencedDestination):
         token = stored[0].token
         return lease.StoredEffect(stored[0].payload, token, fence is not None and token < fence[0].token)
 
+    @staticmethod
+    def _is_examined(found, examined):
+        """True if what was read is the record the caller examined: nothing, or the same value and token."""
+        if found is None:
+            return examined.value is None
+        return examined.value is not None and found[0].payload == examined.value \
+            and found[0].token == examined.token
+
     def _fence_key(self, destination):
         return self._object_key(destination, 'x').rsplit('/', 1)[0] + '/' + _FENCE_KEY
 
@@ -189,6 +199,16 @@ class CasFencedDestination(lease.FencedDestination):
         return None if found is None else found[0]
 
     def write(self, destination, key, payload, token):
+        return self._write(destination, key, payload, token, None)
+
+    def write_bound(self, destination, key, payload, token, examined):
+        """``write`` for a caller that decided on ``examined`` (a ``StoredEffect``). On the first read the
+        record must be that one; on every read a stored effect below the fence is never written over."""
+        if not isinstance(examined, lease.StoredEffect):
+            raise ValueError('examined must be the StoredEffect the decision was made on')
+        return self._write(destination, key, payload, token, examined)
+
+    def _write(self, destination, key, payload, token, examined):
         if not _is_int(token) or token < 1 or not isinstance(payload, str):
             raise ValueError('token must be an integer >= 1 and payload a string')
         object_key = self._object_key(destination, key)
@@ -200,10 +220,14 @@ class CasFencedDestination(lease.FencedDestination):
                 raise lease.StaleToken(f'token {token} < {found[0].token}')
             if fence is not None and token < fence[0].token:
                 raise lease.StaleToken(f'token {token} < {fence[0].token}')
-            if attempt and found is not None and fence is not None and found[0].token < fence[0].token:
-                # the first conditional put lost and the key now holds an effect of a holder that lost the
-                # lease: the retry never writes over it. The caller reconciles from it (no blind retry).
+            stale = found is not None and fence is not None and found[0].token < fence[0].token
+            if stale and (attempt or examined is not None):
+                # the key holds an effect of a holder that lost the lease: never written over, by a retry
+                # after a lost conditional put or by a caller whose decision was made on another record.
+                # The caller reconciles from it (no blind retry).
                 raise lease.StaleEffectFound(destination, key, token, found[0].token)
+            if examined is not None and not attempt and not self._is_examined(found, examined):
+                raise lease.DestinationMoved(destination, key, token)
             try:
                 if found is None:
                     self._call(self._objects.put_if_absent, object_key, data)

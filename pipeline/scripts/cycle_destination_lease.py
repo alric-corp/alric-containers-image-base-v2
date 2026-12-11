@@ -84,6 +84,17 @@ class StaleEffectFound(Exception):
         self.destination, self.key, self.token, self.stored_token = destination, key, token, stored_token
 
 
+class DestinationMoved(Exception):
+    """The caller decided on a record it had examined (``StoredEffect``) and, before the first put of this
+    call, the destination read a different one (other value or token, or a key that was absent and is
+    not, or the reverse). Nothing of this call was stored and the record found is untouched: the caller
+    must stop and decide again from the destination, not write over what it did not examine."""
+
+    def __init__(self, destination, key, token):
+        super().__init__(f'{destination}/{key}: the record is not the one the decision was made on')
+        self.destination, self.key, self.token = destination, key, token
+
+
 class AlreadyExists(Exception):
     pass
 
@@ -215,6 +226,14 @@ class FencedDestination:
     def inspect_effect(self, destination, key):
         raise NotImplementedError
 
+    def write_bound(self, destination, key, payload, token, examined):
+        """``write`` for a caller that decided on ``examined`` (the ``StoredEffect`` it inspected). A port
+        that can bind the write to it raises ``StaleEffectFound`` for a stored effect below the fence and
+        ``DestinationMoved`` for any other record than ``examined``, on every attempt that has not yet
+        been decided again by a lost conditional put, before its first put. This default only calls
+        ``write``: a port that does not override it gives no such binding."""
+        return self.write(destination, key, payload, token)
+
     def stale_effect(self, destination, key):
         raise NotImplementedError
 
@@ -303,6 +322,11 @@ class LeaseManager:
 def fenced_write(destination_port, lease, key, payload):
     """Write with the lease's token. No local validity check: the destination decides."""
     return destination_port.write(lease.destination, key, payload, lease.token)
+
+
+def fenced_write_bound(destination_port, lease, key, payload, examined):
+    """``fenced_write`` for a caller whose decision rests on the record ``examined``."""
+    return destination_port.write_bound(lease.destination, key, payload, lease.token, examined)
 
 
 # --- in-memory doubles (tests and dry runs only) -----------------------------------------------------

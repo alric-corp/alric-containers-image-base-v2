@@ -160,6 +160,49 @@ class StaleEffectAndFenceContentionTest(unittest.TestCase):
         self.assertEqual(stored(dest), ('stale-effect', 2))
         self.assertEqual([p for p in port.puts[len(puts):] if p[1]], [])    # the one put was refused
 
+    def test_bound_write_does_not_overwrite_a_stale_effect_on_the_first_read(self):
+        port, dest = setup()
+        dest.write(DEST, 'sibling', 'x', 3)                               # the fence is 3
+        port.objects[OBJECT_KEY] = (ld.encode_envelope(ld.Envelope(DEST, KEY, 2, 'stale-effect')), 'e-old')
+        puts = list(port.puts)
+        absent = ls.StoredEffect(None, None, False)                       # what the caller examined
+        with self.assertRaises(ls.StaleEffectFound) as caught:
+            dest.write_bound(DEST, KEY, 'mine', 3, absent)
+        self.assertEqual((caught.exception.key, caught.exception.token, caught.exception.stored_token),
+                         (KEY, 3, 2))
+        self.assertEqual(port.puts, puts)                                 # zero puts
+        self.assertEqual(stored(dest), ('stale-effect', 2))
+
+    def test_plain_write_has_no_examined_record_and_keeps_the_first_read_behaviour(self):
+        port, dest = setup()
+        dest.write(DEST, 'sibling', 'x', 3)
+        port.objects[OBJECT_KEY] = (ld.encode_envelope(ld.Envelope(DEST, KEY, 2, 'older')), 'e-old')
+        dest.write(DEST, KEY, 'mine', 3)                                  # a plain write is not bound
+        self.assertEqual(stored(dest), ('mine', 3))
+
+    def test_bound_write_refuses_any_record_that_is_not_the_examined_one(self):
+        for examined, planted in ((ls.StoredEffect('seen', 2, False), (2, 'other')),     # other value
+                                  (ls.StoredEffect('seen', 2, False), (3, 'seen')),      # other token
+                                  (ls.StoredEffect('seen', 2, False), None),             # gone
+                                  (ls.StoredEffect(None, None, False), (3, 'new'))):     # appeared
+            port, dest = setup()
+            if planted is not None:
+                port.objects[OBJECT_KEY] = (ld.encode_envelope(ld.Envelope(DEST, KEY, *planted)), 'e1')
+            puts = list(port.puts)
+            with self.assertRaises(ls.DestinationMoved):
+                dest.write_bound(DEST, KEY, 'mine', 3, examined)
+            self.assertEqual(port.puts, puts)
+
+    def test_bound_write_of_the_examined_record_writes_and_a_lost_cas_decides_again(self):
+        port, dest = setup()
+        dest.write(DEST, KEY, 'seen', 2)
+        other = ld.CasFencedDestination(port, PREFIX)
+        port.before_put = lambda: other.write(DEST, KEY, 'rival', 3)      # not stale, appears after the read
+        dest.write_bound(DEST, KEY, 'mine', 3, ls.StoredEffect('seen', 2, False))
+        self.assertEqual(stored(dest), ('mine', 3))
+        with self.assertRaises(ValueError):
+            dest.write_bound(DEST, KEY, 'x', 3, None)
+
     def test_fence_that_cannot_be_raised_without_a_higher_token_is_not_persisted_then_fenced(self):
         port, dest = setup()
         counter = [0]
