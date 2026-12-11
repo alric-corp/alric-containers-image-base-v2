@@ -315,9 +315,9 @@ A entrada precisa conter `python3-13`, além de todo o contexto obrigatório que
 | `go1-25`, `go1-26` | `go` / `1.25`, `1.26` | `https://go.dev/doc/devel/release` |
 | `nodejs22`, `nodejs24` | `nodejs` / `22`, `24` | `https://nodejs.org/en/about/previous-releases` |
 | `python3-13`, `python3-14` | `python` / `3.13`, `3.14` | `https://devguide.python.org/versions/` |
-| `java21`, `java25` | nenhuma distribuição correspondente comprovada | não substituída por Oracle, Temurin ou outro fornecedor |
+| `java21`, `java25` | nenhum endpoint secundário mapeado | OpenJDK JDK Updates, linhas 21u e 25u (§12.5) |
 
-O endpoint secundário é `https://endoflife.date/api/v1/products/<produto>/releases/<ciclo>/`. URLs solicitada/final e nome de ciclo da resposta precisam corresponder ao mapeamento. Produto inexistente, ciclo `latest` ou outro ciclo não provam suporte ou EOL. As unidades Java permanecem `SEM_EVIDENCIA`, com a ausência de correspondência registrada, sem retirar unidades do documento/catalogar fornecedores novos.
+O endpoint secundário é `https://endoflife.date/api/v1/products/<produto>/releases/<ciclo>/`. URLs solicitada/final e nome de ciclo da resposta precisam corresponder ao mapeamento. Produto inexistente, ciclo `latest` ou outro ciclo não provam suporte ou EOL. O coletor offline segue sem mapeamento Java. O catálogo registra suporte Java quando houver evidência oficial da linha registrada em `upstream_support`.
 
 endoflife.date é fonte secundária. Uma captura oficial correspondente e concluída prevalece: a conclusão oficial mais recente efetivamente decisiva é a comparação aplicada à secundária nova e histórica. Uma conclusão oficial superada não legitima a secundária posterior conflitante. Leituras secundárias conflitantes ficam no auxiliar, com os corpos fornecidos e a divergência, em vez de criar duas evidências opostas para obter um estado. Evidência secundária anterior contraditória da mesma URL identificada também é conservada integralmente no auxiliar; a história oficial permanece. As demais leituras anteriores são histórico, mantido pelo coletor. Não se altera a regra do validador “leitura concluída mais recente”; empate real entre conclusões oficiais opostas no instante decisivo continua recusado, inclusive diante de secundária posterior.
 
@@ -388,7 +388,7 @@ Fontes lidas: a página oficial de lançamentos do Go, a agenda oficial do Node.
 - **`declared_end` é sempre `null`.** As páginas dão datas de fim com precisão de mês ou sem a semântica de "último dia inclusivo". Sem semântica comprovada, o arquivo não declara um fim.
 - **Receita ausente é só o canal público do Wolfi.** `nodejs22` usa o pacote próprio `image-base-nodejs-22` (rota A), e `RETIRADA_DO_CANAL` descreve a linha `nodejs-22` do Wolfi, não esse pacote. O mesmo vale para `nodejs24`, cuja receita saiu do `os` para o canal enterprise em 2026-11-24, e para `go1-25`. O esquema não tem um canal para o repositório da rota A (§7, pressuposto da DEC-22). `dotnet10` não tem linha no canal, e o arquivo não a chama de retirada.
 - **`packages` só traz a origem de uma versão (§8).** `dotnet10` lista `factory-aspnet-10`, sem o pacote do SDK, que tem outra versão. As unidades Go, Node e Python listam a origem da linha, sem `npm` nem `pip`, que são outras origens.
-- **Java sem fonte de suporte.** Nenhum fornecedor foi comprovado como autoridade de suporte (§11.3), então o suporte upstream de `java21` e `java25` fica em `SEM_EVIDENCIA`.
+- **Java no retrato de 07/12.** O arquivo conserva `SEM_EVIDENCIA` no eixo upstream de `java21` e `java25` até o registro da evidência oficial por linha. A autoridade e a leitura posterior estão na §12.5.
 - **O SHA-256 identifica o que foi lido, mas os bytes não estão aqui (§8).** O pacote de evidências da coleta os guarda à parte. Nenhum teste refaz a leitura.
 - **`review_by`.** Dono `Owner` e prazo 2027-01-06 (30 dias após a leitura) são o valor inicial desta fatia, não uma decisão de cadência. O prazo de uma exceção de CVE não é este prazo (§7).
 - **Sem idade máxima de evidência (§8).** A atualização é governada pelo `review_by`.
@@ -404,3 +404,25 @@ Fontes lidas: a página oficial de lançamentos do Go, a agenda oficial do Node.
 - Contraprovas: inverter o estado de `go1-25`, `go1-26`, `nodejs22`, `nodejs24` e `nodejs26` é recusado.
 
 Mutantes do arquivo (um por vez, nas duas versões do Python): 16 de 17 mortos. Sobrevive a troca do último dígito hexadecimal de um SHA-256, porque os bytes lidos não estão no repositório.
+
+### 12.5 Política de suporte Java (P2.6)
+
+A OD-R143 §5.4 escolhe o [OpenJDK JDK Updates](https://openjdk.org/projects/jdk-updates/) como autoridade para a manutenção dos fontes das linhas 21 e 25. Na consulta de 11/12/2026, o projeto listava as duas linhas como ativas.
+
+| Unidade | Linha oficial | GA indicada como mais recente | Próxima GA prevista na consulta |
+| --- | --- | --- | --- |
+| `java21` | [JDK 21 Updates](https://wiki.openjdk.org/display/JDKUpdates/JDK+21u) | [21.0.13.1](https://github.com/openjdk/jdk21u/tree/jdk-21.0.13.1-ga), 17/11/2026 | 21.0.14, 19/01/2027 |
+| `java25` | [JDK 25 Updates](https://wiki.openjdk.org/display/JDKUpdates/JDK+25u) | [25.0.5.1](https://github.com/openjdk/jdk25u/tree/jdk-25.0.5.1-ga), 17/11/2026 | 25.0.6, 19/01/2027 |
+
+As datas futuras são previsões de lançamento. As fontes consultadas deixam em aberto o último dia inclusivo de suporte dessas linhas. `declared_end` fica `null`. O [calendário do Eclipse Temurin](https://adoptium.net/support/) se aplica aos binários do Adoptium na alternativa da D21. A fonte das receitas públicas de `java21` e `java25` é documentada pelo Wolfi. Os commits esperados das duas receitas conferiram com as tags GA do OpenJDK. [Receita 21](https://github.com/wolfi-dev/os/blob/d796d4557108edf0a55477bb6b4485ca6d24dd07/openjdk-21.yaml) · [Receita 25](https://github.com/wolfi-dev/os/blob/d796d4557108edf0a55477bb6b4485ca6d24dd07/openjdk-25.yaml)
+
+| Eixo | Evidência exigida |
+| --- | --- |
+| Suporte upstream | Leitura oficial datada da linha correspondente, com URL, status e SHA-256 do corpo. Registrar a conclusão por unidade em `upstream_support`. Uma data de fim requer o último dia inclusivo declarado por essa autoridade. |
+| Manutenção do canal público | Evidência do Wolfi para a receita da linha que fornece `openjdk-21` e `openjdk-21-jre`, ou `openjdk-25` e `openjdk-25-jre`. A presença da receita sustenta o eixo do canal. A publicação de um APK depende do índice correspondente. |
+| Correção disponível | Vincular a CVE à versão-alvo por release upstream publicada com a correção ou advisory autorizado que a anuncia, conforme §5. Uma aprovação de backport ou data prevista mantém a correção em acompanhamento até surgir uma dessas evidências. |
+| Correção instalável | No único repositório autorizado, comprovar índice, download e instalação de todos os pacotes da versão-alvo em `x86_64` e `aarch64`, conforme §5.2. |
+| Compatibilidade da unidade | Validar as definições e os testes de paridade e smoke aplicáveis ao runtime e à variante DEV nas duas arquiteturas. Registrar unidade, versão e origem efetivamente usadas. |
+| Cobertura efetiva | Vincular a evidência da correção ao componente e à versão que aparecem no SBOM ou na inspeção da imagem resultante, por arquitetura e digest. Aplicar os gates de vulnerabilidades e de cobertura vigentes. |
+
+Cada conclusão usa a evidência de seu eixo. O retrato em `politica-unidades.json` conserva `SEM_EVIDENCIA` para suporte upstream Java até que a captura oficial qualificada seja registrada. Os controles de publicação e promoção seguem seus próprios atos de autorização.
