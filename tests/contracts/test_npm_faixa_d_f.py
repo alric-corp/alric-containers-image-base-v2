@@ -134,12 +134,60 @@ def read_sbom(zip_bytes, unit, arch):
         return json.loads(archive.read(f'{unit}-dev.oci/sbom/sbom-{arch}.spdx.json'))
 
 
+def judge_architecture(unit, arch, facts, node_package, registry_bytes, origin):
+    """The verdict of one architecture: ``(None, values)`` when the builder of that architecture satisfies the contract with its
+    own evidence, else ``(reason, values)``. The Wolfi revision is returned as provenance and never enters a condition."""
+    components, npm_apk, node_apk = facts
+    values = {}
+    if len(components) != 1:
+        return (f'{arch}: no single upstream npm component (pkg:npm/npm@<version>) in the SBOM: a package name alone is not '
+                'accepted'), values
+    if len(npm_apk) != 1 or len(node_apk) != 1:
+        return f'{arch}: the Wolfi npm-12 or the {node_package} of the builder is not exactly one version', values
+    (npm,), (npm_wolfi,), (node_wolfi,) = components, npm_apk, node_apk
+    try:
+        apk_upstream, revision = upstream_of(npm_wolfi)
+        node, node_revision = upstream_of(node_wolfi)
+        parse_version(npm), parse_version(node)
+    except ValueError as error:
+        return f'{arch}: {error}', values
+    values.update(npm_upstream=npm, npm_wolfi=npm_wolfi, npm_wolfi_revision=revision, node_upstream=node, node_wolfi=node_wolfi,
+                  node_wolfi_revision=node_revision)
+    if apk_upstream != npm:
+        return f'{arch}: the upstream of the Wolfi npm-12 and the installed npm component differ', values
+    if not satisfies(npm, RANGE):
+        return f'{arch}: npm {npm} is outside {RANGE}', values
+    if hashlib.sha256(registry_bytes).hexdigest() != origin.get('sha256') or len(registry_bytes) != origin.get('bytes'):
+        return f'{arch}: the registry evidence is not the bytes its origin file names', values
+    try:
+        document = json.loads(registry_bytes)
+    except ValueError as error:
+        return f'{arch}: the registry evidence is not readable: {error}', values
+    if not isinstance(document, dict) or document.get('name') != 'npm' or document.get('version') != npm:
+        return f'{arch}: there is no engines evidence for npm {npm}', values
+    engines = (document.get('engines') or {}).get('node')
+    if not isinstance(engines, str):
+        return f'{arch}: the registry document has no engines.node', values
+    values['engines_node'] = engines
+    try:
+        compatible = satisfies(node, engines)
+    except ValueError as error:
+        return f'{arch}: engines.node is not readable: {error}', values
+    if not compatible:
+        return f'{arch}: node {node} does not satisfy engines.node {engines}', values
+    return None, values
+
+
 def judge(unit, node_package, entry, zip_bytes, registry_bytes, origin):
     """The result of a unit: ``state`` (PASS, SEM_BASELINE, REFUSED), the values and the source of each one.
 
     ``node_package`` is the Node package the ``-dev`` definition of the unit declares (``nodejs-24`` of Wolfi or
-    ``image-base-nodejs-22`` of the official route); the Node of the builder is that package in the SBOM, nothing else."""
-    result = {'unit': unit, 'state': None, 'reason': None, 'sources': {}}
+    ``image-base-nodejs-22`` of the official route); the Node of the builder is that package in the SBOM, nothing else.
+
+    Each architecture is judged on its own evidence (npm upstream in the range, its Node satisfying the ``engines.node`` of
+    that npm). The unit passes when every architecture passes and they agree on the semantic values (npm upstream, Node
+    upstream, ``engines.node``); the Wolfi revisions are kept per architecture as provenance and may differ (OD-R143 6.2)."""
+    result = {'unit': unit, 'state': None, 'reason': None, 'sources': {}, 'architectures': {}}
 
     def refuse(reason):
         result.update(state=REFUSED, reason=reason)
@@ -151,53 +199,29 @@ def judge(unit, node_package, entry, zip_bytes, registry_bytes, origin):
     if hashlib.sha256(zip_bytes).hexdigest() != entry['sbom']['sha256']:
         return refuse('the SBOM artifact is not the one the baseline entry names (sha256)')
     result['sources']['sbom'] = f'build_tests/baseline_real/{unit}/sbom.zip (sha256 = pipeline/cycle-baselines.json {unit}.sbom.sha256)'
-    seen = {}
     for arch in ARCHS:
         try:
             facts = sbom_facts(read_sbom(zip_bytes, unit, arch), node_package)
         except (KeyError, ValueError, zipfile.BadZipFile) as error:
             return refuse(f'the SBOM of {unit}-dev {arch} is not readable: {error}')
-        seen[arch] = facts
-    if seen[ARCHS[0]] != seen[ARCHS[1]]:
-        return refuse('the two architectures disagree')
-    components, npm_apk, node_apk = seen[ARCHS[0]]
-    if len(components) != 1:
-        return refuse('no single upstream npm component (pkg:npm/npm@<version>) in the SBOM: a package name alone is not accepted')
-    if len(npm_apk) != 1 or len(node_apk) != 1:
-        return refuse(f'the Wolfi npm-12 or the {node_package} of the builder is not exactly one version')
-    (npm,), (npm_wolfi,), (node_wolfi,) = components, npm_apk, node_apk
-    try:
-        apk_upstream, revision = upstream_of(npm_wolfi)
-        node, node_revision = upstream_of(node_wolfi)
-        parse_version(npm), parse_version(node)
-    except ValueError as error:
-        return refuse(str(error))
-    if apk_upstream != npm:
-        return refuse('the upstream of the Wolfi npm-12 and the installed npm component differ')
-    result.update(npm_upstream=npm, npm_wolfi_revision=revision, node_upstream=node, node_wolfi_revision=node_revision)
+        reason, values = judge_architecture(unit, arch, facts, node_package, registry_bytes, origin)
+        result['architectures'][arch] = values
+        if reason is not None:
+            return refuse(reason)
+    semantic = {key: {result['architectures'][arch][key] for arch in ARCHS} for key in ('npm_upstream', 'node_upstream', 'engines_node')}
+    divergent = sorted(key for key, found in semantic.items() if len(found) != 1)
+    if divergent:
+        return refuse(f'the architectures disagree on {", ".join(divergent)}')
+    npm, node, engines = (next(iter(semantic[key])) for key in ('npm_upstream', 'node_upstream', 'engines_node'))
+    result.update(npm_upstream=npm, node_upstream=node, engines_node=engines,
+                  npm_wolfi_revision={arch: result['architectures'][arch]['npm_wolfi_revision'] for arch in ARCHS},
+                  node_wolfi_revision={arch: result['architectures'][arch]['node_wolfi_revision'] for arch in ARCHS})
     result['sources'].update(
-        npm_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: component pkg:npm/npm@{npm}',
-        npm_wolfi_revision=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: package npm-12 {npm_wolfi} (provenance only)',
-        node_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: package {node_package} {node_wolfi} '
-                      f'(declared by pipeline/frameworks/{unit}-dev.yaml)')
-    if not satisfies(npm, RANGE):
-        return refuse(f'npm {npm} is outside {RANGE}')
-    if hashlib.sha256(registry_bytes).hexdigest() != origin.get('sha256') or len(registry_bytes) != origin.get('bytes'):
-        return refuse('the registry evidence is not the bytes its origin file names')
-    document = json.loads(registry_bytes)
-    if document.get('name') != 'npm' or document.get('version') != npm:
-        return refuse(f'there is no engines evidence for npm {npm}')
-    engines = (document.get('engines') or {}).get('node')
-    if not isinstance(engines, str):
-        return refuse('the registry document has no engines.node')
-    result['engines_node'] = engines
-    result['sources']['engines_node'] = f'tests/fixtures/npm/npm-{npm}.registry.json (sha256 in npm-{npm}.origem.json, {origin.get("source_url")})'
-    try:
-        compatible = satisfies(node, engines)
-    except ValueError as error:
-        return refuse(f'engines.node is not readable: {error}')
-    if not compatible:
-        return refuse(f'node {node} does not satisfy engines.node {engines}')
+        npm_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json, each architecture: component pkg:npm/npm@{npm}',
+        npm_wolfi_revision=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json, each architecture: package npm-12 (provenance only)',
+        node_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json, each architecture: package {node_package} '
+                      f'(declared by pipeline/frameworks/{unit}-dev.yaml)',
+        engines_node=f'tests/fixtures/npm/npm-{npm}.registry.json (sha256 in npm-{npm}.origem.json, {origin.get("source_url")})')
     result.update(state=PASS, reason=None)
     return result
 
@@ -347,6 +371,10 @@ class SemverEvaluatorTests(unittest.TestCase):
 
 
 class RepositoryResultTests(unittest.TestCase):
+    def test_the_node_dev_units_are_exactly_the_three_node_lines(self):
+        # P3-1 of OP 2 (#23/7633087937): a -dev that loses npm must not silently leave the contract
+        self.assertEqual(set(node_dev_units()), {'nodejs22', 'nodejs24', 'nodejs26'})
+
     def test_the_node_dev_units_and_their_node_package_are_read_from_the_definitions(self):
         units = node_dev_units()
         self.assertTrue(units)
@@ -381,9 +409,10 @@ class RepositoryResultTests(unittest.TestCase):
             self.assertEqual(result['state'], PASS, result)
             listed = {(item['package'], item['arch']): item['version'] for item in baselines[unit]['sbom']['packages']}
             for arch in ARCHS:
-                self.assertEqual(listed[('npm-12', arch)], f"{result['npm_upstream']}-{result['npm_wolfi_revision']}", unit)
+                self.assertEqual(listed[('npm-12', arch)], f"{result['npm_upstream']}-{result['npm_wolfi_revision'][arch]}", unit)
                 if (units[unit], arch) in listed:      # the baseline lists only Wolfi packages (cycle_baseline.py)
-                    self.assertEqual(listed[(units[unit], arch)], f"{result['node_upstream']}-{result['node_wolfi_revision']}")
+                    self.assertEqual(listed[(units[unit], arch)],
+                                     f"{result['node_upstream']}-{result['node_wolfi_revision'][arch]}")
             self.assertTrue(satisfies(result['npm_upstream'], RANGE))
             self.assertTrue(satisfies(result['node_upstream'], result['engines_node']))
 
@@ -408,13 +437,15 @@ class CounterProofTests(unittest.TestCase):
         for unit, npm_apk, node_apk in (('nodejs24', '12.2.3-r0', '24.22.3-r2'), ('nodejs26', '12.2.3-r2', '26.14.0-r0')):
             result = case(unit=unit, npm_apk=npm_apk, node_apk=node_apk)
             self.assertEqual(result['state'], PASS, result)
+            revision = npm_apk.rsplit('-', 1)[1]
             self.assertEqual((result['npm_upstream'], result['npm_wolfi_revision'], result['node_upstream']),
-                             ('12.2.3', npm_apk.rsplit('-', 1)[1], node_apk.rsplit('-', 1)[0]))
+                             ('12.2.3', {arch: revision for arch in ARCHS}, node_apk.rsplit('-', 1)[0]))
 
     def test_a_newer_revision_and_node_inside_the_contract_pass(self):
         # the probe of Codex C: npm-12 12.2.3-r5 with Node 24.23.0-r0 in nodejs24-dev
         result = case(unit='nodejs24', npm_apk='12.2.3-r5', node_apk='24.23.0-r0')
-        self.assertEqual((result['state'], result['npm_wolfi_revision'], result['node_upstream']), (PASS, 'r5', '24.23.0'), result)
+        self.assertEqual((result['state'], result['npm_wolfi_revision'], result['node_upstream']),
+                         (PASS, {arch: 'r5' for arch in ARCHS}, '24.23.0'), result)
 
     def test_an_unreadable_engines_alternative_is_refused_even_after_a_match(self):
         result = case(registry_bytes=registry(engines='>=26.0.0 || INVALID'))
@@ -435,7 +466,7 @@ class CounterProofTests(unittest.TestCase):
     def test_the_synthetic_case_passes(self):
         result = case()
         self.assertEqual(result['state'], PASS, result)
-        self.assertEqual((result['npm_upstream'], result['npm_wolfi_revision']), ('12.2.3', 'r2'))
+        self.assertEqual((result['npm_upstream'], result['npm_wolfi_revision']), ('12.2.3', {arch: 'r2' for arch in ARCHS}))
 
     def test_the_wolfi_revision_never_enters_the_range(self):
         for revision in ('12.2.3-r0', '12.2.3-r9'):
@@ -490,10 +521,49 @@ class CounterProofTests(unittest.TestCase):
         result = case(npm='12.2.3', npm_apk='12.3.0-r0')
         self.assertEqual(result['state'], REFUSED, result)
 
-    def test_architectures_that_disagree_are_refused(self):
+    def test_architectures_that_differ_only_by_the_wolfi_revision_pass(self):
+        # Codex C, #23/7633408313: r2 on x86_64 and r5 on aarch64, both authentic and compatible, is provenance only
+        documents = {'x86_64': sbom(npm_apk='12.2.3-r2', node_apk='26.14.0-r0'),
+                     'aarch64': sbom(npm_apk='12.2.3-r5', node_apk='26.14.0-r1')}
+        result = case(documents=documents)
+        self.assertEqual(result['state'], PASS, result)
+        self.assertEqual(result['npm_wolfi_revision'], {'x86_64': 'r2', 'aarch64': 'r5'})
+        self.assertEqual(result['node_wolfi_revision'], {'x86_64': 'r0', 'aarch64': 'r1'})
+        self.assertEqual((result['architectures']['x86_64']['npm_wolfi'], result['architectures']['aarch64']['npm_wolfi']),
+                         ('12.2.3-r2', '12.2.3-r5'))
+
+    def test_architectures_that_disagree_on_a_semantic_value_are_refused(self):
+        # npm upstream differs: the second one has no engines evidence, so it is refused on its own architecture
         result = case(documents={'x86_64': sbom(), 'aarch64': sbom(npm='12.2.4', npm_apk='12.2.4-r0')})
         self.assertEqual(result['state'], REFUSED, result)
-        self.assertIn('disagree', result['reason'])
+        self.assertIn('aarch64', result['reason'])
+        # Node upstream differs while both are compatible: the units are not the same builder, refused
+        result = case(documents={'x86_64': sbom(node_apk='26.14.0-r0'), 'aarch64': sbom(node_apk='26.15.0-r0')})
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('disagree on node_upstream', result['reason'])
+
+    def test_each_architecture_is_judged_on_its_own_evidence(self):
+        # one architecture compatible and the other not: refused, naming the architecture
+        result = case(unit='nodejs24', documents={'x86_64': sbom(node_package='nodejs-24', node_apk='24.22.3-r2'),
+                                                   'aarch64': sbom(node_package='nodejs-24', node_apk='24.14.0-r0')})
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('aarch64: node 24.14.0 does not satisfy', result['reason'])
+        # a package name alone on one architecture only: refused for that architecture
+        result = case(documents={'x86_64': sbom(), 'aarch64': sbom(component=False)})
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('aarch64: no single upstream npm component', result['reason'])
+        # an unreadable revision on one architecture: refused
+        result = case(documents={'x86_64': sbom(), 'aarch64': sbom(npm_apk='12.2.3')})
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('aarch64: not a Wolfi version', result['reason'])
+
+    def test_unreadable_registry_evidence_is_refused(self):
+        data = b'{not json'
+        zipped = make_zip('nodejs26', {arch: sbom() for arch in ARCHS})
+        entry = {'sbom': {'sha256': hashlib.sha256(zipped).hexdigest()}}
+        result = judge('nodejs26', 'nodejs-26', entry, zipped, data, origin_of(data))
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('not readable', result['reason'])
 
     def test_a_unit_without_entry_is_sem_baseline_whatever_else_is_true(self):
         zipped = make_zip('nodejs22', {arch: sbom(node_package='image-base-nodejs-22', node_apk='22.23.5-r0') for arch in ARCHS})
