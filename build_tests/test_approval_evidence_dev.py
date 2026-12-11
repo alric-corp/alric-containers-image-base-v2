@@ -370,13 +370,39 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(folders, {name.split('/')[0] for name, _ in gate['decisions']})
                 self.assertTrue(all(name.endswith('/decision.json') for name, _ in gate['decisions']))
 
-    def test_the_members_of_the_table_are_the_ones_the_gate_scripts_claim(self):
+    @staticmethod
+    def claimed(table=None, node_units=None):
+        """(the members of the table, the members each gate script claims). The node gate claims the members of the Node
+        units the canonical declaration puts on the route (node_gate.route_units, #31 gate cut), so a unit that switches
+        (step 2) must enter the table; the dotnet gate claims its MEMBERS."""
         dotnet = (ROOT / 'pipeline/scripts/dotnet_gate.py').read_text(encoding='utf-8')
-        claimed = re.search(r"^MEMBERS = \{([^}]*)\}", dotnet, re.MULTILINE).group(1)
-        node = (ROOT / 'pipeline/scripts/node_gate.py').read_text(encoding='utf-8')
-        found = {'dotnet_gate': set(re.findall(r"'([a-z0-9-]+)':", claimed)),
-                 'node_gate': set(re.findall(r"'([a-z0-9-]+)'", re.search(r'if not \{([^}]*)\} & set\(members\)', node).group(1)))}
-        self.assertEqual({gate['gate']: set(gate['members']) for gate in script.COVERAGE_GATES}, found)
+        listed = re.search(r"^MEMBERS = \{([^}]*)\}", dotnet, re.MULTILINE).group(1)
+        spec = importlib.util.spec_from_file_location('node_gate_of_the_table', ROOT / 'pipeline/scripts/node_gate.py')
+        node = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(node)
+        catalog = [member for unit in node.UNIT_LINES for member in (unit, unit + '-dev')]
+        units = node.route_units(catalog) if node_units is None else node_units
+        found = {'dotnet_gate': set(re.findall(r"'([a-z0-9-]+)':", listed)),
+                 'node_gate': {member for unit in units for member in (unit, unit + '-dev')}}
+        rows = script.COVERAGE_GATES if table is None else table
+        return {row['gate']: set(row['members']) for row in rows}, found
+
+    def test_the_members_of_the_table_are_the_ones_the_gate_scripts_claim(self):
+        table, found = self.claimed()
+        self.assertEqual(found['node_gate'], {'nodejs22', 'nodejs22-dev'})      # today only nodejs22 is on the route
+        self.assertEqual(table, found)
+
+    def test_a_table_that_differs_from_what_the_gates_claim_in_any_direction_is_caught(self):
+        node_row = next(row for row in script.COVERAGE_GATES if row['gate'] == 'node_gate')
+        def table_with(members):
+            return [dict(row, members=members) if row is node_row else row for row in script.COVERAGE_GATES]
+        cases = {'a member more': (table_with(node_row['members'] + ('nodejs24',)), None),
+                 'a member less': (table_with(node_row['members'][:1]), None),
+                 'nodejs24 on the route, not in the table': (None, ['nodejs22', 'nodejs24'])}
+        for name, (table, units) in cases.items():
+            with self.subTest(name):
+                claimed_table, found = self.claimed(table, units)
+                self.assertNotEqual(claimed_table, found)
 
     def test_the_results_the_table_accepts_are_the_ones_the_gates_exit_zero_with(self):
         node = (ROOT / 'pipeline/scripts/node_gate.py').read_text(encoding='utf-8')

@@ -628,6 +628,12 @@ sys.exit(int(os.environ.get('UPSTREAM_EXIT', '0')))
 DOTNET_GATE = UPSTREAM_GATE.replace("'upstream '", "'dotnet '").replace('UPSTREAM_EXIT', 'DOTNET_EXIT')
 
 
+# The reason the real gate gives for each assessment input of the retention test: the assessment itself, never an earlier
+# step (the selection or the release of the recipe, which the test gives from the checkout).
+RETAINED = {'missing': 'assessment ausente, não regular ou excessivo',
+            'invalid-claim': 'schema de cobertura inválido ou campos não reconhecidos'}
+
+
 class UpstreamGateSequenceTests(unittest.TestCase):
     """Run the actual shell steps: a complementary gate error cannot reach the digest output.
 
@@ -728,6 +734,17 @@ class UpstreamGateSequenceTests(unittest.TestCase):
                 runner.workspace = Path(runner.directory.name)
                 runner.members(('nodejs22', 'nodejs22-dev'))
                 (runner.pipeline / 'scripts/node_gate.py').write_bytes(gate_source)
+                # What the gate reads before the assessment, byte for byte from the checkout: the selection of the units
+                # on the route (route_select and its declaration, D42; the #31 gate cut) and the release the recipe names.
+                # Without them the gate stops before the assessment, and the retention below would not be what fails.
+                recipe = (chain.ROOT / 'pipeline/melange/image-base-nodejs-22.yaml').read_text(encoding='utf-8')
+                version = re.search(r'^  version: "([0-9.]+)"', recipe, re.M).group(1)
+                for relative in ('pipeline/scripts/route_select.py', 'pipeline/route-origins.json',
+                                 'pipeline/frameworks/nodejs22.yaml', 'pipeline/frameworks/nodejs22-dev.yaml',
+                                 'pipeline/melange/image-base-nodejs-22.yaml', f'pipeline/release/nodejs22/v{version}/PINS'):
+                    target = runner.workspace / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes((chain.ROOT / relative).read_bytes())
                 source = runner.pipeline / 'release/nodejs22/coverage/assessment.json'
                 source.parent.mkdir(parents=True)
                 if case == 'invalid-claim':
@@ -762,7 +779,7 @@ class UpstreamGateSequenceTests(unittest.TestCase):
                 self.assertEqual(code, 1, (out, err))
                 decision = json.loads((runner.pipeline / 'reports/node-complement/decision.json').read_text())
                 self.assertEqual(decision['result'], 'INDETERMINATE', decision)
-                self.assertIn('reason', decision)
+                self.assertEqual(decision['reason'], RETAINED[case], decision)
                 self.assertEqual(runner.called(), [])  # no digest reader, cp/mv staging or publication transport
                 self.assertFalse(runner.output.read_text().strip())
                 self.assertFalse((runner.pipeline / 'reports/publish').exists())
