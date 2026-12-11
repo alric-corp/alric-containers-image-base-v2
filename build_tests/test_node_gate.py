@@ -1,5 +1,6 @@
 """Contraprovas do gate, sem Docker/rede e sem resultados alterados de scanner real."""
 from datetime import datetime, timezone
+import contextlib
 import copy
 import base64
 import struct
@@ -118,7 +119,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(gate.verdict({'m': rows}, {'result': 'CURRENT'}), 'REJECT')
 
 
-    def scan_fixture(self, root, environment, coverage=None):
+    def scan_fixture(self, root, environment, coverage=None, versions=None):
         """Drive the scan orchestration with explicit OCI, process and scanner fixtures.
 
         Real identity, ELF path mapping, analysis and verdict code run; Docker and OCI
@@ -164,7 +165,7 @@ class GateTests(unittest.TestCase):
                     patch.object(gate, 'root_files', return_value=root) as read_root, \
                     patch.object(gate, 'load_process', return_value={
                         'version': '22.23.5', 'arch': 'arm64', 'path': '/usr/bin/node',
-                        'sha256': binary_hash, **({'versions': {'node': '22.23.5', 'zlib': '1.3.1'}} if coverage else {})}) as process, \
+                        'sha256': binary_hash, **({'versions': versions or {'node': '22.23.5', 'zlib': '1.3.1'}} if coverage else {})}) as process, \
                     patch.object(gate, 'run', side_effect=scanner_fixture), \
                     patch.object(gate, 'analysis', side_effect=lambda *args: original_analysis(*args, now=self.now)):
                 rows = gate.scan_image(folder, 'nodejs22', folder, folder / 'reports', database=database, coverage=coverage)
@@ -1326,6 +1327,17 @@ class InventoryProposalTests(unittest.TestCase):
         # The proposal is never in the repository: nothing new under the checkout.
         self.assertEqual(sorted(p.name for p in (self.release / 'coverage').iterdir()), ['assessment.json'])
 
+    def test_the_rebound_subjects_carry_the_empty_keys_the_candidate_measured(self):
+        # The gate cut of #31: the empty keys are the candidate's own, as measured, so the scan of its executable can
+        # bind them (condition 1 of #31/7608638693); none measured, none listed.
+        proposal = self.run_inventory(self.candidate(), out='with-empty')
+        self.assertEqual(proposal['result'], 'INHERITABLE')
+        rebound = json.loads((self.outside / 'with-empty/assessment.proposto.json').read_bytes())['subjects'][2:]
+        self.assertEqual([s['empty_keys'] for s in rebound], [['nghttp3', 'ngtcp2'], ['nghttp3', 'ngtcp2']])
+        proposal = self.run_inventory(self.candidate(empty=()), out='without-empty')
+        rebound = json.loads((self.outside / 'without-empty/assessment.proposto.json').read_bytes())['subjects'][2:]
+        self.assertEqual([('empty_keys' in s) for s in rebound], [False, False])
+
     def test_each_kind_of_difference_has_its_state(self):
         cases = {
             'VERSION_CHANGED': ({**INVENTORY, 'zlib': '1.3.3'}, DEPS, 'zlib'),
@@ -1906,6 +1918,31 @@ class AssessmentProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'não é da release do sujeito'):
             gate.coverage_subject(context, binary, 'amd64', INVENTORY, binding, version=self.CANDIDATE)
 
+    def test_the_subjects_of_a_release_without_quic_list_their_empty_keys_and_the_gate_reads_them(self):
+        # The gate cut of #31: avaliar writes the empty keys measured into each new subject (24.x: nghttp3 and ngtcp2),
+        # and only when there is one, so a release without any keeps the subjects of before.
+        produced, paths, binaries = self.candidate()
+        measurement = json.loads((produced / 'medicao.json').read_text())
+        for subject in measurement['subjects']:
+            subject['empty_keys'] = ['nghttp3', 'ngtcp2']
+        (produced / 'medicao.json').write_text(json.dumps(measurement))
+        self.run_avaliar(produced, paths, out='without-quic')
+        assessment = json.loads((self.outside / 'without-quic/assessment.proposto.json').read_text())
+        new = [s for s in assessment['subjects'] if s.get('version') == self.CANDIDATE]
+        self.assertEqual([s['empty_keys'] for s in new], [['nghttp3', 'ngtcp2'], ['nghttp3', 'ngtcp2']])
+        self.assertEqual([('empty_keys' in s) for s in assessment['subjects'] if s.get('version') != self.CANDIDATE], [False, False])
+        checked = self.outside / 'checked-without-quic'
+        checked.mkdir()
+        (checked / 'assessment.json').write_bytes((self.outside / 'without-quic/assessment.proposto.json').read_bytes())
+        shutil.copytree(self.outside / 'without-quic' / gate.CLOSURE_DIR, checked / gate.CLOSURE_DIR)
+        context = gate.load_coverage(checked / 'assessment.json', None, 'nodejs24')
+        self.assertEqual({tuple(context['subjects'][(a, gate.sha(binaries[a]))]['empty_keys']) for a in gate.ARCHES},
+                         {('nghttp3', 'ngtcp2')})
+        produced, paths, _ = self.candidate()
+        self.run_avaliar(produced, paths, out='with-quic')
+        assessment = json.loads((self.outside / 'with-quic/assessment.proposto.json').read_text())
+        self.assertFalse(any('empty_keys' in s for s in assessment['subjects']))
+
     def test_the_proposal_is_deterministic(self):
         produced, paths, _ = self.candidate()
         first, second = self.run_avaliar(produced, paths, out='first'), self.run_avaliar(produced, paths, out='second')
@@ -1978,6 +2015,326 @@ class AssessmentProposalTests(unittest.TestCase):
         with patch('sys.stdout', out):
             code = gate.raw_main(argv[:-1] + [str(self.outside / 'cli')])
         self.assertEqual((code, out.getvalue().split()[:2]), (1, ['RESULT', 'FAIL']))
+
+
+# --- The gate cut of #31 (#31/7608358918, conditions #31/7608638693): which Node units the gate judges, with what ---------
+
+class EmptyKeysCoverageTests(unittest.TestCase):
+    """Condition 1: an empty key of process.versions binds only when the subject of that very executable (by its hash)
+    lists it in empty_keys; any other empty value is refused."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / 'assessment.json'
+        self.document, self.binaries, _ = coverage_fixture()
+
+    def load(self, document):
+        self.path.write_text(json.dumps(document))
+        bodies = {source['url']: base64.b64decode(source['content_b64']) for source in document['sources']}
+        with patch.object(gate, 'fetch_coverage_source', side_effect=lambda url: bodies[url]):
+            return gate.load_coverage(self.path)
+
+    def with_empty(self, keys, arch=None):
+        document = copy.deepcopy(self.document)
+        for subject in document['subjects']:
+            if arch is None or subject['architecture'] == arch:
+                subject['empty_keys'] = keys
+        return document
+
+    def bind(self, context, arch='arm64', **kwargs):
+        binding = {'platform': 'linux/' + arch, 'index_digest': 'sha256:' + 'a' * 64,
+                   'manifest_digest': 'sha256:' + 'b' * 64, 'config_digest': 'sha256:' + 'c' * 64}
+        return gate.coverage_subject(context, self.binaries[arch], arch, {'ada': '2.9.2'}, binding, **kwargs)
+
+    def test_the_subject_may_list_its_empty_keys_in_one_exact_form(self):
+        context = self.load(self.with_empty(['nghttp3', 'ngtcp2']))
+        self.assertEqual({tuple(s['empty_keys']) for s in context['subjects'].values()}, {('nghttp3', 'ngtcp2')})
+        for bad in ([], ['ngtcp2', 'nghttp3'], ['nghttp3', 'nghttp3'], ['ada'], ['modules'], ['node'], ['Bad'],
+                    'nghttp3', [1], None, ['n' * 65]):
+            with self.subTest(empty_keys=bad), self.assertRaisesRegex(ValueError, 'chaves vazias do sujeito inválidas'):
+                self.load(self.with_empty(bad))
+
+    def test_an_empty_key_binds_only_to_the_subject_of_its_executable_that_lists_exactly_it(self):
+        context = self.load(self.with_empty(['nghttp3', 'ngtcp2']))
+        self.assertEqual(self.bind(context, empty_keys=['nghttp3', 'ngtcp2'])['node_sha256'], gate.sha(self.binaries['arm64']))
+        for keys in ([], ['nghttp3'], ['nghttp3', 'ngtcp2', 'quic']):
+            with self.subTest(keys=keys), self.assertRaisesRegex(ValueError, 'chaves vazias do processo'):
+                self.bind(context, empty_keys=keys)
+        plain = self.load(self.document)                       # a subject that lists none: no empty key binds
+        with self.assertRaisesRegex(ValueError, 'chaves vazias do processo'):
+            self.bind(plain, empty_keys=['nghttp3'])
+        self.assertEqual(self.bind(plain)['result'], 'COMPLETE')   # and without empty keys, as before
+        other = self.load(self.with_empty(['nghttp3', 'ngtcp2'], arch='amd64'))   # the other architecture's list is not this one's
+        with self.assertRaisesRegex(ValueError, 'chaves vazias do processo'):
+            self.bind(other, empty_keys=['nghttp3', 'ngtcp2'])
+
+
+class ScanEmptyKeysTests(unittest.TestCase):
+    """The scan keeps the empty keys apart, as medir does, and hands them to the binding; nothing else changes."""
+    setUp = GateTests.setUp
+    scan_fixture = GateTests.scan_fixture
+
+    def scan(self, versions):
+        root = copy.deepcopy(self.root)
+        root['usr/bin/node']['data'] = b'\x7fELFfixture Node executable bytes'
+        with patch.object(gate, 'coverage_subject', return_value={'result': 'COMPLETE'}) as chosen:
+            rows, *_ = self.scan_fixture(root, ['NODE_OPTIONS=--use-openssl-ca'], coverage={'fixture': True}, versions=versions)
+        return rows[0], chosen
+
+    def test_empty_keys_are_kept_apart_and_handed_to_the_binding(self):
+        row, chosen = self.scan({'node': '22.23.5', 'zlib': '1.3.1', 'nghttp3': '', 'ngtcp2': ''})
+        self.assertEqual(row['result'], 'PASS_ANALYSIS', row)
+        self.assertEqual((row['inventory'], row['empty_keys']), ({'zlib': '1.3.1'}, ['nghttp3', 'ngtcp2']))
+        self.assertEqual(chosen.call_args.kwargs, {'version': '22.23.5', 'empty_keys': ['nghttp3', 'ngtcp2']})
+
+    def test_without_an_empty_key_the_row_and_the_call_are_those_of_before(self):
+        row, chosen = self.scan({'node': '22.23.5', 'zlib': '1.3.1'})
+        self.assertNotIn('empty_keys', row)
+        self.assertEqual((row['inventory'], chosen.call_args.kwargs), ({'zlib': '1.3.1'}, {'version': '22.23.5'}))
+
+    def test_an_empty_metadata_key_or_a_value_that_is_not_text_is_refused_before_the_binding(self):
+        for versions in ({'node': '22.23.5', 'zlib': '1.3.1', 'modules': ''}, {'node': '', 'zlib': '1.3.1'},
+                         {'node': '22.23.5', 'zlib': None}):
+            with self.subTest(versions=versions):
+                row, chosen = self.scan(versions)
+                self.assertEqual(row['result'], 'INDETERMINATE', row)
+                self.assertIn('inventário do processo', row['reason'])
+                chosen.assert_not_called()
+
+
+class NodeUnitSelectionTests(unittest.TestCase):
+    """The units the gate judges come from the canonical declaration (route_select, D42), each with its own release
+    folder, recipe, APK owner, members, assessment and freshness line. A unit on Wolfi stays out (condition 3); one
+    unit keeps the decision of always (condition 4)."""
+    RECIPES = {unit: ROOT / f'pipeline/melange/image-base-nodejs-{line}.yaml' for unit, line in gate.UNIT_LINES.items()}
+    SINGLE_SCAN_KEYS = {'result', 'hardening', 'coverage_input', 'images', 'freshness', 'coverage'}
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.tmp = Path(self.temporary.name)
+
+    @staticmethod
+    def live(unit):
+        return re.search(r'^  version: "([0-9.]+)"', NodeUnitSelectionTests.RECIPES[unit].read_text(encoding='utf-8'), re.M).group(1)
+
+    def selector(self, on_route=(), declare=None, install=None):
+        """A copy of the canonical selector over copies of the checkout's frameworks, recipes and declaration. A unit
+        of on_route is declared on the route and its two frameworks install the official package; declare and install
+        set each side alone, to make them diverge."""
+        pipeline = Path(tempfile.mkdtemp(prefix='selector-', dir=self.tmp)) / 'pipeline'
+        shutil.copytree(ROOT / 'pipeline/frameworks', pipeline / 'frameworks')
+        shutil.copytree(ROOT / 'pipeline/melange', pipeline / 'melange', ignore=shutil.ignore_patterns('packages', '*.rsa*'))
+        (pipeline / 'scripts').mkdir()
+        shutil.copy2(gate.SELECTOR, pipeline / 'scripts/route_select.py')
+        declaration = json.loads((ROOT / 'pipeline/route-origins.json').read_text(encoding='utf-8'))
+        for unit in (on_route if declare is None else declare):
+            declaration['units'][unit] = {'origin': 'rota-alternativa', 'packages': [f'image-base-nodejs-{gate.UNIT_LINES[unit]}']}
+        (pipeline / 'route-origins.json').write_text(json.dumps(declaration), encoding='utf-8')
+        for unit in (on_route if install is None else install):
+            line = gate.UNIT_LINES[unit]
+            for member in (unit, unit + '-dev'):
+                path = pipeline / 'frameworks' / f'{member}.yaml'
+                text = path.read_text(encoding='utf-8')
+                self.assertEqual(text.count(f'    - nodejs-{line}\n'), 1)
+                path.write_text(text.replace(f'    - nodejs-{line}\n', f'    - image-base-nodejs-{line}\n'), encoding='utf-8')
+        return pipeline / 'scripts/route_select.py'
+
+    def tree(self):
+        """The layout the gate reads: melange/ with each official recipe, release/<unit>/v<version>/PINS of each unit."""
+        root = Path(tempfile.mkdtemp(prefix='tree-', dir=self.tmp))
+        (root / 'scripts').mkdir()
+        (root / 'melange').mkdir()
+        for unit, recipe in self.RECIPES.items():
+            shutil.copy2(recipe, root / 'melange' / recipe.name)
+            version = self.live(unit)
+            (root / 'release' / unit / f'v{version}').mkdir(parents=True)
+            shutil.copy2(ROOT / 'pipeline/release' / unit / f'v{version}/PINS', root / 'release' / unit / f'v{version}/PINS')
+        return root
+
+    def run_main(self, members, operation='build', selector=None, root=None, extra=(), patches=()):
+        root = root or self.tree()
+        calls = []
+        call = Path(tempfile.mkdtemp(prefix='run-', dir=self.tmp))
+        members_file, out = call / 'members', call / 'reports'
+        members_file.write_text(''.join(m + '\n' for m in members))
+        argv = ['node_gate.py', operation, '--members', str(members_file), '--reports', str(out), *extra]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(gate, 'HERE', root / 'scripts'))
+            stack.enter_context(patch.object(gate, 'RELEASE', root / 'release/nodejs22'))
+            stack.enter_context(patch.object(gate, 'SELECTOR', selector or gate.SELECTOR))
+            stack.enter_context(patch.object(gate, 'run', side_effect=lambda args, *_a, **_k: calls.append([str(x) for x in args]) or b''))
+            stack.enter_context(patch.dict('os.environ', {'MELANGE_IMAGE': 'melange:test'}))
+            stack.enter_context(patch.object(sys, 'argv', argv))
+            stack.enter_context(patch('sys.stdout', new=io.StringIO()))
+            for target in patches:
+                stack.enter_context(target)
+            code = gate.main()
+        decision = json.loads((out / 'decision.json').read_text()) if (out / 'decision.json').exists() else None
+        return code, calls, decision, out, root
+
+    def test_a_unit_on_wolfi_is_left_out_with_no_call_and_no_report(self):
+        # nodejs24 of the checkout: declared nowhere (Wolfi), its frameworks install nodejs-24
+        for operation in ('build', 'scan'):
+            with self.subTest(operation=operation):
+                code, calls, decision, out, _ = self.run_main(['nodejs24', 'nodejs24-dev'], operation)
+                self.assertEqual((code, calls, decision, out.exists()), (0, [], None, False))
+
+    def test_in_a_batch_the_wolfi_unit_stays_out_and_nodejs22_keeps_its_decision_of_always(self):
+        code, calls, decision, out, root = self.run_main(['nodejs22', 'nodejs22-dev', 'nodejs24', 'nodejs24-dev'])
+        self.assertEqual((code, decision), (0, {'result': 'PASS_BUILD', 'hardening': gate.HARDENING}))
+        self.assertFalse(any('nodejs24' in part or 'nodejs-24' in part for call in calls for part in call))
+        release = str(root / 'release/nodejs22')
+        self.assertEqual(calls[0][1:3], [release + '/verify-release.sh', release + f'/v{self.live("nodejs22")}'])
+        self.assertEqual([p.name for p in out.iterdir()], ['decision.json'])
+
+    def test_nodejs24_on_the_route_is_judged_with_its_own_release_recipe_and_keys(self):
+        code, calls, decision, _, root = self.run_main(['nodejs24', 'nodejs24-dev'], selector=self.selector(['nodejs24']))
+        self.assertEqual((code, decision['result']), (0, 'PASS_BUILD'), decision)
+        release, version = str(root / 'release/nodejs24'), self.live('nodejs24')
+        self.assertEqual(calls[0][1:], [release + '/verify-release.sh', release + f'/v{version}', release + '/keys'])
+        self.assertEqual(calls[1][1:4], [release + '/check-recipe-pins.sh', str(root / 'melange/image-base-nodejs-24.yaml'),
+                                         release + f'/v{version}'])
+        self.assertEqual([call[call.index('build') + 1:call.index('build') + 4] for call in calls[2:]],
+                         [['image-base-nodejs-24.yaml', '--arch', 'x86_64'], ['image-base-nodejs-24.yaml', '--arch', 'aarch64']])
+        self.assertFalse(any('nodejs22' in part or 'nodejs-22' in part for call in calls for part in call))
+
+    def test_two_units_on_the_route_are_judged_each_in_its_folder_and_the_result_is_the_conjunction(self):
+        members = ['nodejs22', 'nodejs22-dev', 'nodejs24', 'nodejs24-dev']
+        code, _, decision, out, root = self.run_main(members, selector=self.selector(['nodejs24']))
+        self.assertEqual((code, decision['result'], sorted(decision['units'])), (0, 'PASS_BUILD', ['nodejs22', 'nodejs24']))
+        for unit in ('nodejs22', 'nodejs24'):
+            self.assertEqual(json.loads((out / unit / 'decision.json').read_text()), decision['units'][unit])
+        broken = self.tree()
+        shutil.rmtree(broken / 'release/nodejs24' / f'v{self.live("nodejs24")}')
+        code, _, decision, _, _ = self.run_main(members, selector=self.selector(['nodejs24']), root=broken)
+        self.assertEqual((code, decision['result']), (1, 'INDETERMINATE'))
+        self.assertEqual(decision['units']['nodejs22']['result'], 'PASS_BUILD')
+        self.assertIn('não existe', decision['units']['nodejs24']['reason'])
+
+    def test_a_declaration_that_diverges_from_the_recipes_fails_closed_before_any_call(self):
+        for declare, install, reason in (((), ('nodejs24',), 'declarada wolfi'), (('nodejs24',), (), 'declara a rota')):
+            with self.subTest(declare=declare, install=install):
+                code, calls, decision, _, _ = self.run_main(['nodejs24', 'nodejs24-dev'],
+                                                            selector=self.selector(declare=declare, install=install))
+                self.assertEqual((code, calls, decision['result']), (1, [], 'INDETERMINATE'))
+                self.assertIn('seleção da rota', decision['reason'])
+                self.assertIn(reason, decision['reason'])
+
+    def test_one_assessment_argument_with_two_units_on_the_route_is_refused(self):
+        code, calls, decision, _, _ = self.run_main(['nodejs22', 'nodejs22-dev', 'nodejs24', 'nodejs24-dev'], 'scan',
+                                                    selector=self.selector(['nodejs24']),
+                                                    extra=['--coverage-assessment', str(self.tmp / 'a.json'), '--source-revision', 'f' * 40])
+        self.assertEqual((code, calls, decision['result']), (1, [], 'INDETERMINATE'))
+        self.assertIn('--coverage-assessment', decision['reason'])
+
+    def scan_stubs(self, read):
+        """The scan of one unit with every outside tool stubbed; ``read`` records the reads that name the unit's line."""
+        coverage = {'raw': b'{}', 'sha256': 'e' * 64, 'source_revision': 'f' * 40, 'sources': {}}
+        tree = self.tree_of_scan
+        freshness = SimpleNamespace(
+            capture=lambda out, release, major: read.append(('capture', Path(out).name, Path(release).name, major)) or {'result': 'CAPTURED'},
+            evaluate_capture=lambda capture, version, major: read.append(('evaluate', version, major)) or {'result': 'CURRENT'})
+        return [patch.object(gate, 'load_coverage', side_effect=lambda path, revision, unit: read.append(('coverage', Path(path).relative_to(tree).as_posix(), unit)) or coverage),
+                patch.object(gate, 'module', side_effect=lambda name: freshness if name == 'node_freshness' else self.fail(name)),
+                patch.object(gate, 'scan_image', side_effect=lambda layout, member, selected, out, database, coverage: read.append(('image', member, selected.name)) or [{'result': 'PASS_ANALYSIS'}]),
+                patch.object(gate, 'coverage_decision', return_value={'result': 'COMPLETE', 'policy': {'result': 'PASS'}})]
+
+    def test_the_scan_of_each_unit_reads_its_own_assessment_members_and_line(self):
+        for unit, selector in (('nodejs22', None), ('nodejs24', 'route')):
+            with self.subTest(unit=unit):
+                read, line, version = [], int(gate.UNIT_LINES[unit]), self.live(unit)
+                self.tree_of_scan = self.tree()
+                code, _, decision, _, _ = self.run_main(
+                    [unit, unit + '-dev'], 'scan', selector=self.selector([unit]) if selector else None, root=self.tree_of_scan,
+                    extra=['--source-revision', 'f' * 40], patches=self.scan_stubs(read))
+                self.assertEqual((code, decision['result']), (0, 'PASS'), decision)
+                self.assertEqual(set(decision), self.SINGLE_SCAN_KEYS)
+                self.assertEqual(read, [('coverage', f'release/{unit}/coverage/assessment.json', unit),
+                                        ('capture', 'upstream', unit, line),
+                                        ('image', unit, f'v{version}'), ('image', unit + '-dev', f'v{version}'),
+                                        ('evaluate', version, line)])
+
+
+
+class Nodejs24IdentityTests(unittest.TestCase):
+    """The identity of a nodejs24 image: the APK owner is image-base-nodejs-24 (never the 22 package or Wolfi's
+    nodejs-24), the runtime member has no tooling and the dev member has npm; the pins read are those of the 24 line."""
+
+    def root(self, owner='image-base-nodejs-24', version='24.22.3', extra=()):
+        binary = b'fixture bytes of a nodejs24 executable'
+        db = f'P:{owner}\nV:{version}-r0\no:{owner}\np:nodejs={version}-r0\nF:usr/bin\nR:node\n\n'.encode()
+        root = {'usr/bin/node': {'kind': 'file', 'data': binary}, 'usr/lib/apk/db/installed': {'kind': 'file', 'data': db}}
+        for path in extra:
+            root[path] = {'kind': 'file', 'data': b'tool'}
+        return root, gate.sha(binary)
+
+    def test_the_owner_is_the_official_package_of_the_line_of_the_member(self):
+        root, digest = self.root()
+        self.assertEqual(gate.identity(root, '24.22.3', digest, 'nodejs24'), root['usr/bin/node']['data'])
+        for owner in ('image-base-nodejs-22', 'nodejs-24'):
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, 'ownership APK'):
+                other, digest = self.root(owner=owner)
+                gate.identity(other, '24.22.3', digest, 'nodejs24')
+        with self.assertRaisesRegex(ValueError, 'ownership APK'):     # the 22 member never accepts the 24 package
+            gate.identity(root, '24.22.3', digest, 'nodejs22')
+        with self.assertRaisesRegex(ValueError, 'não conhece'):
+            gate.identity(root, '24.22.3', digest, 'nodejs26')
+
+    def test_the_runtime_member_has_no_tooling_and_the_dev_member_has_npm(self):
+        root, digest = self.root(extra=('usr/bin/npm',))
+        with self.assertRaisesRegex(ValueError, 'tooling presente no runtime'):
+            gate.identity(root, '24.22.3', digest, 'nodejs24')
+        self.assertEqual(gate.identity(root, '24.22.3', digest, 'nodejs24-dev'), root['usr/bin/node']['data'])
+        bare, digest = self.root()
+        with self.assertRaisesRegex(ValueError, 'npm ausente no dev'):
+            gate.identity(bare, '24.22.3', digest, 'nodejs24-dev')
+
+    def test_the_scan_reads_the_pins_of_the_line_of_its_member(self):
+        for member, line in (('nodejs24', '24'), ('nodejs24-dev', '24'), ('nodejs22', '22'), ('nodejs22-dev', '22')):
+            with self.subTest(member=member), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(gate, 'module', return_value=SimpleNamespace(verify=lambda layout: {'digest': 'sha256:' + '0' * 64},
+                                                                              load_index=lambda layout: (None, {'manifests': []}))), \
+                    patch.object(gate, 'pins', return_value=('x', {})) as pins:
+                self.assertEqual(gate.scan_image(Path(tmp), member, Path(tmp), Path(tmp) / 'out'), [])
+                self.assertEqual(pins.call_args.args, (Path(tmp), line))
+        with self.assertRaisesRegex(ValueError, 'não conhece'):
+            gate.scan_image(Path('.'), 'nodejs26', Path('.'), Path('out'))
+
+    def test_the_pins_of_one_line_never_name_the_other(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pins = (gate.RELEASE.parent / 'nodejs24/v24.22.3/PINS').read_text()
+            (folder / 'PINS').write_text(pins)
+            self.assertEqual(gate.pins(folder, '24')[0], '24.22.3')
+            with self.assertRaisesRegex(ValueError, 'versão Node22 pinada'):
+                gate.pins(folder)
+            with self.assertRaisesRegex(ValueError, 'linha Node desconhecida'):
+                gate.pins(folder, '26')
+
+
+class RouteUnitsDefenceTests(unittest.TestCase):
+    """route_units takes only a plan row whose route is the official package of the unit's line with the node gate,
+    whatever the selector answers."""
+
+    def test_a_route_row_that_is_not_the_official_package_of_the_line_is_refused(self):
+        rows = ({'unit': 'nodejs24', 'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22'], 'gates': ['node']},
+                {'unit': 'nodejs24', 'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-24'], 'gates': []},
+                {'unit': 'nodejs24', 'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-24', 'x'], 'gates': ['node']})
+        for row in rows:
+            fake = SimpleNamespace(ROTA='rota-alternativa', PIPELINE=Path('.'), load_declaration=lambda path: {},
+                                   classify=lambda members, declaration: [row])
+            with self.subTest(row=row), patch.object(gate, 'route_select', return_value=fake), \
+                    self.assertRaisesRegex(ValueError, 'não é o pacote oficial'):
+                gate.route_units(['nodejs24', 'nodejs24-dev'])
+        good = {'unit': 'nodejs24', 'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-24'], 'gates': ['node']}
+        seen = []
+        fake = SimpleNamespace(ROTA='rota-alternativa', PIPELINE=Path('.'), load_declaration=lambda path: {},
+                               classify=lambda members, declaration: seen.append(members) or [good])
+        with patch.object(gate, 'route_select', return_value=fake):
+            self.assertEqual(gate.route_units(['nodejs24']), ['nodejs24'])
+        self.assertEqual(seen, [['nodejs24', 'nodejs24-dev']])     # each unit present is classified whole
 
 
 if __name__ == '__main__': unittest.main()

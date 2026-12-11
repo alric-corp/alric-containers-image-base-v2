@@ -61,7 +61,7 @@ NODE_MANIFEST = 'https://nodejs.org/dist/latest-v{major}.x/SHASUMS256.txt'
 NODE_SIGNATURE = 'https://nodejs.org/dist/latest-v{major}.x/SHASUMS256.txt.sig'
 # The vendor readers: the Factory packages they know. A route package outside this table is Unread, never skipped.
 DOTNET_PACKAGES = {'factory-aspnet-10': 'aspnetcore-runtime', 'factory-dotnet-10-sdk': 'sdk'}
-NODE_PACKAGES = {'image-base-nodejs-22': (22, 'pipeline/release/nodejs22')}
+NODE_PACKAGES = {'image-base-nodejs-22': (22, 'pipeline/release/nodejs22'), 'image-base-nodejs-24': (24, 'pipeline/release/nodejs24')}
 CHANGES_LISTED = 40            # the changed packages named one by one in a record; the count says the rest
 
 SUFFIX_ORDER = ('alpha', 'beta', 'pre', 'rc', '', 'cvs', 'svn', 'git', 'hg', 'p')

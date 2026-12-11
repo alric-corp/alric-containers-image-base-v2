@@ -31,6 +31,8 @@ from test_resumo_diario_publicacao import AttemptsGitHub, artifact_metadata, run
 MANIFEST = b'manifest'          # the fixture contract pins h('manifest') as the manifest hash
 SIGNATURE = b'\x89signature\x00'
 ORIGIN_NOW = datetime(2026, 12, 7, 8, tzinfo=timezone.utc)
+# The gates of before the gate cut of #31: the node gate answered only for image-base-nodejs-22.
+GATES_WITHOUT_NODE24 = tuple((name, script, packages - {'image-base-nodejs-24'}) for name, script, packages in selector.GATES)
 
 
 def produced_tree(root, unit='nodejs24', version=VERSION, pins=None, extra=()):
@@ -177,11 +179,27 @@ class OriginPackageTests(unittest.TestCase):
                     fixture.build(dict(fixture.pin, source_sha='e' * 40))
                 self.assertEqual(caught.exception.code, 'ORIGIN_DETECTOR_PIN_INVALID')
                 self.assertEqual(replay.call_count, len(cases))
+        # A destination package without a gate is held. Since the gate cut of #31 the node gate answers for
+        # image-base-nodejs-24, and nodejs26 is outside the D19 policy (ORIGIN_UNIT_OUTSIDE_POLICY first), so the
+        # absence of the gate is the GATES of before the cut.
         with tempfile.TemporaryDirectory() as root:
             fixture = OriginFixture(root, unit='nodejs24')
-            with fixture.replay(), self.assertRaises(elig.Hold) as caught:
+            with fixture.replay(), mock.patch.object(selector, 'GATES', GATES_WITHOUT_NODE24), \
+                    self.assertRaises(elig.Hold) as caught:
                 fixture.build()
             self.assertEqual(caught.exception.code, 'ORIGIN_DESTINATION_GATE_MISSING')
+
+    def test_since_the_gate_cut_the_destination_of_nodejs24_has_the_node_gate(self):
+        # The same fixture as the held case above, with the real GATES: the package is prepared (and stays HOLD),
+        # declaring nodejs24 on the route with its official package.
+        with tempfile.TemporaryDirectory() as root:
+            fixture = OriginFixture(root, unit='nodejs24')
+            with fixture.replay():
+                package = fixture.build()
+        self.assertEqual((package['class'], package['state'], package['unit']), ('origin_transition', 'HOLD', 'nodejs24'))
+        declaration = next(item for item in package['files'] if item['path'] == package_mod.ORIGIN_DECLARATION)
+        units = json.loads(base64.b64decode(declaration['content_b64']))['units']
+        self.assertEqual(units['nodejs24'], {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-24']})
 
     def test_even_the_complete_package_causes_no_write_in_the_existing_opener(self):
         with tempfile.TemporaryDirectory() as root:
@@ -350,7 +368,8 @@ class D49OriginTests(unittest.TestCase):
     def test_d49_cannot_override_the_gate_for_the_destination(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = OriginFixture(root, unit='nodejs24')
-            with fixture.replay(), self.assertRaises(elig.Hold) as raised:
+            with fixture.replay(), mock.patch.object(selector, 'GATES', GATES_WITHOUT_NODE24), \
+                    self.assertRaises(elig.Hold) as raised:
                 self.prepare(self.record(fixture), fixture=fixture)
         self.assertEqual(raised.exception.code, 'ORIGIN_DESTINATION_GATE_MISSING')
 

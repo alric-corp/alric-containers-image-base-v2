@@ -172,5 +172,77 @@ class NodeFreshnessTests(unittest.TestCase):
         self.assertEqual(freshness._manifest_version(manifest.read_bytes()), "22.23.5")
 
 
+
+INDEX_24 = [{"version": "v24.24.0", "date": "2026-12-07", "security": True},
+            {"version": "v24.23.0", "date": "2026-11-30", "security": False},
+            {"version": "v24.22.3", "date": "2026-11-10", "security": True}] + INDEX
+
+
+class Line24Tests(unittest.TestCase):
+    """The gate cut of #31: the line is the unit's (22 or 24); every rule is the same, and nothing crosses lines."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        (self.root / "index.json").write_text(json.dumps(INDEX_24))
+
+    def evaluate(self, version, latest, major):
+        return freshness.evaluate(self.root / "index.json", "2026-12-11T03:00:00Z", version, latest, major=major,
+                                  now=datetime(2026, 12, 11, 4, tzinfo=timezone.utc))
+
+    def test_the_24_line_is_judged_against_its_own_signed_latest(self):
+        self.assertEqual(self.evaluate("24.24.0", "24.24.0", 24)["result"], "CURRENT")
+        stale = self.evaluate("24.22.3", "24.24.0", 24)
+        self.assertEqual(stale["result"], "NEWER_SECURITY_RELEASE")
+        self.assertEqual([entry["version"] for entry in stale["newer_releases"]], ["24.23.0", "24.24.0"])
+        self.assertEqual(self.evaluate("22.23.5", "22.23.5", 22)["result"], "CURRENT")   # the 22 line, unchanged
+
+    def test_no_version_or_latest_crosses_lines(self):
+        for version, latest, major in (("22.23.5", "24.24.0", 24), ("24.24.0", "22.23.5", 24),
+                                       ("24.24.0", "24.24.0", 22), ("22.23.5", "22.23.5", 24)):
+            with self.subTest(version=version, latest=latest, major=major):
+                self.assertEqual(self.evaluate(version, latest, major)["result"], "INDETERMINATE")
+        self.assertIn("latest-v24.x", self.evaluate("24.22.3", "24.23.0", 24)["reason"])  # truncated against the signed latest
+
+    def test_an_unknown_line_is_refused_everywhere(self):
+        for major in (20, 26, "24", None, True):
+            with self.subTest(major=major):
+                with self.assertRaises(ValueError):
+                    freshness.evaluate(self.root / "index.json", "2026-12-11T03:00:00Z", "24.24.0", "24.24.0", major=major)
+                with self.assertRaises(ValueError):
+                    freshness._manifest_version(b"", major)
+                with self.assertRaises(ValueError):
+                    freshness.capture(self.root / ("capture-" + str(major)), self.root, major)
+                with self.assertRaises(ValueError):
+                    freshness.evaluate_capture({"result": "CAPTURED"}, "24.24.0", major=major)
+
+    def test_the_manifest_of_one_line_never_names_the_other(self):
+        good = "\n".join("a" * 64 + f"  node-v24.24.0-linux-{arch}.tar.xz" for arch in ("x64", "arm64")).encode()
+        self.assertEqual(freshness._manifest_version(good, 24), "24.24.0")
+        with self.assertRaisesRegex(ValueError, "latest-v22.x"):
+            freshness._manifest_version(good)
+        old = "\n".join("a" * 64 + f"  node-v22.23.5-linux-{arch}.tar.xz" for arch in ("x64", "arm64")).encode()
+        with self.assertRaisesRegex(ValueError, "latest-v24.x"):
+            freshness._manifest_version(old, 24)
+
+    def test_the_capture_of_the_24_line_reads_latest_v24_and_its_evaluation_keeps_the_line(self):
+        manifest = ("\n".join("a" * 64 + f"  node-v24.24.0-linux-{arch}.tar.xz" for arch in ("x64", "arm64")) + "\n").encode()
+        bodies = {freshness.BASE + "index.json": json.dumps(INDEX_24).encode(),
+                  freshness.BASE + "latest-v24.x/SHASUMS256.txt": manifest,
+                  freshness.BASE + "latest-v24.x/SHASUMS256.txt.sig": b"fixture detached signature"}
+        read = []
+        with patch.object(freshness, "_fetch", side_effect=lambda url, limit: read.append(url) or bodies[url]), \
+                patch.object(freshness.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, "verified-signer " + "A" * 40 + "\nRESULT PASS\n", "")):
+            receipt = freshness.capture(self.root / "capture", self.root, 24)
+        self.assertEqual((receipt["result"], receipt["latest_version"]), ("CAPTURED", "24.24.0"), receipt)
+        self.assertEqual(read, [freshness.BASE + "index.json", freshness.BASE + "latest-v24.x/SHASUMS256.txt",
+                                freshness.BASE + "latest-v24.x/SHASUMS256.txt.sig"])
+        self.assertEqual(freshness.evaluate_capture(receipt, "24.24.0", major=24)["result"], "CURRENT")
+        self.assertEqual(freshness.evaluate_capture(receipt, "24.22.3", major=24)["result"], "NEWER_SECURITY_RELEASE")
+        self.assertEqual(freshness.evaluate_capture(receipt, "24.24.0")["result"], "INDETERMINATE")   # judged as 22: refused
+
+
 if __name__ == "__main__":
     unittest.main()

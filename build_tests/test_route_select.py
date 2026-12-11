@@ -203,6 +203,31 @@ class RefusalTests(unittest.TestCase):
             path.write_text(path.read_text().replace('    - go-1.26', '    - image-base-go-1-26=1.26.11-r0'))
         self.refused(tree, ['go1-26', 'go1-26-dev'], "pacote de rota sem gate ['image-base-go-1-26']")
 
+    def test_the_node_gate_answers_for_nodejs24_on_the_route_and_still_not_for_nodejs26(self):
+        """The gate cut of #31: image-base-nodejs-24 has the node gate (plan with it, build calls it); image-base-nodejs-26
+        still has none and is refused."""
+        for unit, line, refusal in (('nodejs24', '24', None),
+                                    ('nodejs26', '26', "pacote de rota sem gate ['image-base-nodejs-26']")):
+            with self.subTest(unit=unit):
+                package = f'image-base-nodejs-{line}'
+                tree = Tree(self, self.declared(lambda d: d['units'].update(
+                    {unit: {'origin': 'rota-alternativa', 'packages': [package]}})))
+                for member in (unit, unit + '-dev'):
+                    path = tree.root / 'pipeline/frameworks' / (member + '.yaml')
+                    text = path.read_text(encoding='utf-8')
+                    self.assertEqual(text.count(f'    - nodejs-{line}\n'), 1)
+                    path.write_text(text.replace(f'    - nodejs-{line}\n', f'    - {package}\n'), encoding='utf-8')
+                if refusal is not None:
+                    self.refused(tree, [unit, unit + '-dev'], refusal)
+                    continue
+                done, calls = tree.run('plan', [unit, unit + '-dev'], revision=None, reports=False)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                row = json.loads(done.stdout)['plan'][0]
+                self.assertEqual((row['origin'], row['packages'], row['gates']), ('rota-alternativa', [package], ['node']))
+                done, calls = tree.run('build', [unit, unit + '-dev'])
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual([c['argv'] for c in calls], [tree.expected('node', 'build')])
+
     def test_recipe_packages_outside_the_one_form_are_refused_whatever_the_declaration(self):
         """P2-1 of 7032870584: no form of contents.packages may hide a route package and skip its gate."""
         item = '    - image-base-nodejs-22\n'

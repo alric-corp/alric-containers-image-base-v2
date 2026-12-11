@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Gate complementar Node22: origem, identidade OCI/processo, Syft/Grype e atualidade.
+"""Gate complementar Node: origem, identidade OCI/processo, Syft/Grype e atualidade.
 
-Não substitui Trivy nem concede exceção de hardening. Nenhum resultado é reescrito.
+Julga cada unidade Node que a declaração canônica (``route_select``, D42) põe na rota oficial: a ``nodejs22`` e,
+quando trocar, a ``nodejs24``. Uma unidade na Wolfi fica fora. Não substitui Trivy nem concede exceção de hardening.
+Nenhum resultado é reescrito.
 """
 import argparse
 import base64
@@ -25,6 +27,7 @@ import tempfile
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
+# The release folder of nodejs22, the first unit on the route; the folder of every Node unit is its sibling (release_of).
 RELEASE = HERE.parent / 'release/nodejs22'
 SYFT = 'ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a'
 GRYPE = 'ghcr.io/anchore/grype@sha256:013e16ae96bd64108973e3e9fecec63f7ff276358d34c46c25d33e2aac96539f'
@@ -212,7 +215,8 @@ def load_coverage(path, source_revision=None, unit=None):
     subjects = {}
     for subject in document['subjects']:
         closed(subject, {'architecture', 'elf_machine', 'node_sha256', 'inventory', 'components'}
-               | ({'version'} if isinstance(subject, dict) and 'version' in subject else set()))
+               | ({'version'} if isinstance(subject, dict) and 'version' in subject else set())
+               | ({'empty_keys'} if isinstance(subject, dict) and 'empty_keys' in subject else set()))
         arch = subject['architecture']
         if not isinstance(arch, str) or arch not in ARCHES or subject['elf_machine'] != ELF_MACHINES[arch]:
             raise ValueError('arquitetura ELF da cobertura ausente/divergente')
@@ -228,6 +232,14 @@ def load_coverage(path, source_revision=None, unit=None):
                        or not isinstance(v, str) or not 1 <= len(v) <= 128 or k in INVENTORY_METADATA
                        for k, v in inventory.items())):
             raise ValueError('inventário do sujeito inválido')
+        if 'empty_keys' in subject:
+            # The process.versions keys of this executable that are empty, as medir records them: present only when
+            # there is one, sorted, unique, outside the inventory and the metadata.
+            empty = subject['empty_keys']
+            if (not isinstance(empty, list) or not 1 <= len(empty) <= 64 or empty != sorted(set(empty))
+                    or any(not isinstance(k, str) or not re.fullmatch(INVENTORY_NAME, k) or k in INVENTORY_METADATA
+                           or k in inventory for k in empty)):
+                raise ValueError('chaves vazias do sujeito inválidas')
         if not isinstance(subject['components'], list) or len(subject['components']) != len(inventory):
             raise ValueError('avaliação parcial/ausente do inventário')
         names = set()
@@ -402,7 +414,7 @@ def closure_component(closure, unit, label, name, version):
     return 'INCONCLUSIVE', []
 
 
-def coverage_subject(context, binary, arch, inventory, binding, version=None):
+def coverage_subject(context, binary, arch, inventory, binding, version=None, empty_keys=()):
     subject = context['subjects'].get((arch, sha(binary)))
     if subject is None:
         raise ValueError('nenhum sujeito da cobertura tem o hash do executável medido')
@@ -503,6 +515,10 @@ def coverage_subject(context, binary, arch, inventory, binding, version=None):
             functions.get(name, {}).get('sha256') == h for name, h in ZLIB_UNCORRECTED[arch].items()):
         if not by_function:
             raise ValueError('assessment omitiu a prova por função da operação zlib afetada reconhecida no executável')
+    # The empty keys of the process bind only to the subject of this executable that lists exactly them; checked before
+    # any result leaves, after the evidence of each component has been judged.
+    if list(empty_keys) != subject.get('empty_keys', []):
+        raise ValueError('as chaves vazias do processo não são as que o sujeito deste executável lista')
     findings = list({(f['id'], f['component']): f for f in findings}.values())
     incomplete = any('INCONCLUSIVE' in r['states'] for r in results)
     return {'result': 'INCONCLUSIVE' if incomplete else 'COMPLETE', 'components': results,
@@ -557,12 +573,29 @@ def run(args, out, name, env=None, timeout=600):
     return stdout
 
 
-def pins(root):
+def release_of(unit):
+    """The release folder of a Node unit the gate knows: the sibling of ``RELEASE`` named by the unit."""
+    if unit not in UNIT_LINES:
+        raise ValueError(f'unidade do gate desconhecida: {unit}')
+    return RELEASE.parent / unit
+
+
+def line_of(member):
+    """The Node line of a member of a unit the gate knows (``nodejs24-dev``: ``'24'``); any other member is refused."""
+    unit = member[:-len('-dev')] if isinstance(member, str) and member.endswith('-dev') else member
+    if unit not in UNIT_LINES:
+        raise ValueError(f'membro de uma unidade que o gate não conhece: {member}')
+    return UNIT_LINES[unit]
+
+
+def pins(root, major='22'):
+    if major not in UNIT_LINES.values():
+        raise ValueError(f'linha Node desconhecida: {major}')
     rows = [line.split() for line in (root / 'PINS').read_text().splitlines()
             if line.strip() and not line.lstrip().startswith('#')]
     versions = [r[1] for r in rows if len(r) == 2 and r[0] == 'version']
-    if len(versions) != 1 or not re.fullmatch(r'22\.\d+\.\d+', versions[0]):
-        raise ValueError('versão Node22 pinada ausente/duplicada/inválida')
+    if len(versions) != 1 or not re.fullmatch(re.escape(major) + r'\.\d+\.\d+', versions[0]):
+        raise ValueError(f'versão Node{major} pinada ausente/duplicada/inválida')
     binaries = [r for r in rows if r[0] == 'binary']
     if (len(binaries) != 2 or {r[1] for r in binaries} != set(ARCHES.values())
             or any(len(r) != 3 or not re.fullmatch('[0-9a-f]{64}', r[2]) for r in binaries)):
@@ -573,7 +606,7 @@ def pins(root):
 RECIPE_VERSION = re.compile(r'^  version:\s*"?([0-9]+\.[0-9]+\.[0-9]+)"?\s*(#.*)?$')
 
 
-def selected_release(recipe, release_root):
+def selected_release(recipe, release_root, major='22'):
     """The release folder the recipe names: ``v<version>`` of the ``version`` of the package of the recipe.
 
     No version is written in this gate. A recipe with no (or no plain) version, a folder that does not exist (a new
@@ -597,14 +630,15 @@ def selected_release(recipe, release_root):
         raise ValueError(f'a pasta de release v{version} que a receita nomeia é um link')
     if not selected.is_dir():
         raise ValueError(f'a pasta de release v{version} que a receita nomeia não existe')
-    pinned, _ = pins(selected)
+    pinned, _ = pins(selected, major)
     if pinned != version:
         raise ValueError(f'a versão da receita ({version}) não é a dos PINS ({pinned})')
     return selected, version
 
 
-def origin(root, out):
-    run(['bash', RELEASE / 'verify-release.sh', root, RELEASE / 'keys'], out, 'upstream-origin')
+def origin(root, out, release=None):
+    release = RELEASE if release is None else release
+    run(['bash', release / 'verify-release.sh', root, release / 'keys'], out, 'upstream-origin')
 
 
 def root_files(layout, manifest, config, oci):
@@ -696,15 +730,16 @@ def identity(root, version, expected, member):
         packages.append(fields)
         if 'usr/bin/node' in owned:
             owners.append(fields)
-    if (len(owners) != 1 or owners[0].get('P') != 'image-base-nodejs-22'
-            or owners[0].get('V') != version + '-r0' or owners[0].get('o') != 'image-base-nodejs-22'):
+    package = f'image-base-nodejs-{line_of(member)}'
+    if (len(owners) != 1 or owners[0].get('P') != package
+            or owners[0].get('V') != version + '-r0' or owners[0].get('o') != package):
         raise ValueError('origem/versão/ownership APK do Node diverge')
-    if any(p.get('P') != 'image-base-nodejs-22' and
+    if any(p.get('P') != package and
            (p.get('P', '').startswith('nodejs') or 'nodejs=' in p.get('p', '')) for p in packages):
         raise ValueError('outro pacote Node/provider instalado')
     if any(p.startswith('usr/include/node/') for p in root):
         raise ValueError('headers Node presentes')
-    if member == 'nodejs22':
+    if not member.endswith('-dev'):
         forbidden = {'bin/sh', 'usr/bin/sh', 'bin/busybox', 'usr/bin/busybox', 'usr/bin/npm',
                      'usr/bin/npx', 'usr/bin/corepack', 'sbin/apk', 'usr/sbin/apk', 'usr/bin/apk'}
         if forbidden & set(root):
@@ -821,7 +856,7 @@ def load_process(layout, entry, manifest, config, out, arch):
 
 def scan_image(layout, member, release_root, out, database=None, require_ca=True, coverage=None):
     oci = module('oci_artifact')
-    version, hashes = pins(release_root)
+    version, hashes = pins(release_root, line_of(member))
     binding = oci.verify(layout)
     _, index = oci.load_index(layout)
     results = []
@@ -852,11 +887,20 @@ def scan_image(layout, member, release_root, out, database=None, require_ca=True
             if coverage is not None:
                 measured = process.get('versions')
                 if (not isinstance(measured, dict) or measured.get('node') != version
-                        or any(not isinstance(k, str) or not isinstance(v, str) or not v for k, v in measured.items())):
+                        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in measured.items())):
                     raise ValueError('inventário do processo vinculado ausente/inválido')
-                inventory = {k: v for k, v in measured.items() if k not in INVENTORY_METADATA}
+                # An empty value is a component the binary does not have (24.x: nghttp3 and ngtcp2, no QUIC). It is kept
+                # apart, as ``medir`` keeps it, and binds only when the subject of this very executable lists it in its
+                # empty_keys (coverage_subject); an empty metadata key is never accepted.
+                empty = sorted(k for k, v in measured.items() if not v)
+                if any(k in INVENTORY_METADATA for k in empty):
+                    raise ValueError('inventário do processo vinculado ausente/inválido')
+                inventory = {k: v for k, v in measured.items() if k not in INVENTORY_METADATA and v}
                 row['inventory'] = inventory
-                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row, version=version)
+                if empty:
+                    row['empty_keys'] = empty
+                row['coverage'] = coverage_subject(coverage, binary, arch, inventory, row, version=version,
+                                                   **({'empty_keys': empty} if empty else {}))
             mount = ['-v', str(out.resolve()) + ':' + str(out.resolve())]
             run(['docker', 'run', '--rm', '--network', 'none', '-e', 'SYFT_CHECK_FOR_APP_UPDATE=false',
                  *mount, SYFT, 'scan', 'dir:' + str((dest / 'binary').resolve()),
@@ -1247,6 +1291,9 @@ def inventario(unit, medicao_path, produced, fonte, fonte_aprovada, out):
         for arch in sorted(ARCHES):
             subject = copy_json(approved_subjects[arch])
             subject.update(node_sha256=by_arch[arch]['node_sha256'], version=version)
+            subject.pop('empty_keys', None)  # the empty keys are the candidate's own, as measured
+            if empty_keys:
+                subject['empty_keys'] = list(empty_keys)
             rebound.append(subject)
         proposed = copy_json(assessment)
         proposed['subjects'] = list(proposed['subjects']) + rebound
@@ -1338,7 +1385,8 @@ def avaliar(unit, medicao_path, fechamento_path, produced, tarballs, out):
             states[name] = state
             findings += [f['id'] for f in found] + [a['id'] for a in advisories]
         subjects.append({'architecture': arch, 'elf_machine': ELF_MACHINES[arch], 'node_sha256': sha(binaries[arch]),
-                         'version': version, 'inventory': dict(inventory), 'components': components})
+                         'version': version, 'inventory': dict(inventory), 'components': components,
+                         **({'empty_keys': list(empty_keys)} if empty_keys else {})})
         preview[arch] = {'policy': 'REJECT' if findings else 'INDETERMINATE' if 'INCONCLUSIVE' in states.values() else 'PASS',
                          'findings': sorted(set(findings)), 'components': states}
     new = {(s['architecture'], s['node_sha256']) for s in subjects}
@@ -1441,37 +1489,63 @@ def raw_main(argv):
         return 1
 
 
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('medir', 'inventario', 'avaliar'):
-        return raw_main(sys.argv[1:])
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('operation', choices=['build', 'scan'])
-    p.add_argument('--members', type=Path, required=True)
-    p.add_argument('--reports', type=Path, required=True)
-    p.add_argument('--coverage-assessment', type=Path, default=RELEASE / 'coverage/assessment.json')
-    p.add_argument('--source-revision')
-    args = p.parse_args()
-    members = args.members.read_text().splitlines()
-    if not {'nodejs22', 'nodejs22-dev'} & set(members):
-        return 0
-    out = args.reports.resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    decision = {'result': 'INDETERMINATE', 'hardening': 'non-PIE; no fortify; corporate approval absent; R107 active'}
+HARDENING = 'non-PIE; no fortify; corporate approval absent; R107 active'
+PASSING = {'build': 'PASS_BUILD', 'scan': 'PASS'}
+# The canonical reader of the route declaration (D42), by the path of this script at import: the selection reads the
+# declaration and the apko recipes of the checkout this gate runs from.
+SELECTOR = HERE / 'route_select.py'
+
+
+def route_select():
+    spec = importlib.util.spec_from_file_location('route_select_of_node_gate', SELECTOR)
+    selector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selector)
+    return selector
+
+
+def route_units(members):
+    """The Node units of ``members`` this gate judges: those the canonical declaration (``route_select``, D42) puts on
+    the route with the official package of their line, ``image-base-nodejs-<line>``. Each Node unit present is
+    classified whole (both members), so a declaration that diverges from the apko recipes, or a route package without
+    a gate, is refused (``route_select.Refused``, a ValueError); a unit on Wolfi is left out, as before the switch."""
+    present = [unit for unit in UNIT_LINES if unit in members or unit + '-dev' in members]
+    if not present:
+        return []
+    selector = route_select()
+    plan = selector.classify([member for unit in present for member in (unit, unit + '-dev')],
+                             selector.load_declaration(selector.PIPELINE / 'route-origins.json'))
+    units = []
+    for row in plan:
+        if row['origin'] != selector.ROTA:
+            continue
+        if row['packages'] != [f'image-base-nodejs-{UNIT_LINES[row["unit"]]}'] or row['gates'] != ['node']:
+            raise ValueError(f'{row["unit"]}: a rota declarada não é o pacote oficial da sua linha com o gate Node')
+        units.append(row['unit'])
+    return units
+
+
+def judge(unit, operation, members, out, coverage_path=None, source_revision=None):
+    """The decision of one Node unit on the route: its release folder, recipe, APK owner, members, assessment and
+    freshness line. Every failure is the decision's reason; nothing is rewritten."""
+    line = UNIT_LINES[unit]
+    release = release_of(unit)
+    decision = {'result': 'INDETERMINATE', 'hardening': HARDENING}
     try:
-        recipe = HERE.parent / 'melange/image-base-nodejs-22.yaml'
-        selected, _ = selected_release(recipe, RELEASE)
-        origin(selected, out)
-        if args.operation == 'build':
-            run(['bash', RELEASE / 'check-recipe-pins.sh', recipe, selected], out, 'recipe-pins')
+        recipe = HERE.parent / f'melange/image-base-nodejs-{line}.yaml'
+        selected, _ = selected_release(recipe, release, line)
+        origin(selected, out, release)
+        if operation == 'build':
+            run(['bash', release / 'check-recipe-pins.sh', recipe, selected], out, 'recipe-pins')
             for arch in ARCHES.values():
                 run(['docker', 'run', '--privileged', '--rm', '-v', str(recipe.parent) + ':/work', '-w', '/work',
                      os.environ['MELANGE_IMAGE'], 'build', recipe.name, '--arch', arch, '--signing-key', 'melange.rsa'],
                     out, 'melange-' + arch, timeout=900)
             decision['result'] = 'PASS_BUILD'
         else:
-            if args.source_revision is None:
+            if source_revision is None:
                 raise ValueError('scan Node exige a revisão autorizada do assessment')
-            coverage = load_coverage(args.coverage_assessment, args.source_revision, unit='nodejs22')
+            coverage = load_coverage(coverage_path if coverage_path is not None else release / 'coverage/assessment.json',
+                                     source_revision, unit=unit)
             (out / 'coverage-assessment.json').write_bytes(coverage['raw'])
             decision['coverage_input'] = {
                 'sha256': coverage['sha256'], 'source_revision': coverage['source_revision'],
@@ -1479,7 +1553,7 @@ def main():
                              'authenticated': s['authenticated']} for s in coverage['sources'].values()],
             }
             freshness = module('node_freshness')
-            capture = freshness.capture(out / 'upstream', RELEASE)
+            capture = freshness.capture(out / 'upstream', release, int(line))
             results = {}
             # Um único snapshot de banco para os dois membros e arquiteturas.
             database = Path(tempfile.mkdtemp(prefix='factory-node-grype-'))
@@ -1487,22 +1561,69 @@ def main():
                  '-e', 'GRYPE_DB_CACHE_DIR=' + str(database), '-e', 'GRYPE_CHECK_FOR_APP_UPDATE=false',
                  GRYPE, 'db', 'update'], out, 'grype-db-update')
             for member in members:
-                if member in {'nodejs22', 'nodejs22-dev'}:
+                if member in (unit, unit + '-dev'):
                     rows = scan_image(HERE.parent / (member + '.oci'), member, selected, out / member,
                                       database, coverage=coverage)
                     results[member] = rows
-            version, _ = pins(selected)
-            current = freshness.evaluate_capture(capture, version)
+            version, _ = pins(selected, line)
+            current = freshness.evaluate_capture(capture, version, major=int(line))
             assessed = coverage_decision(results)
             decision.update(images=results, freshness=current, coverage=assessed)
             decision['result'] = verdict(results, current, assessed)
-        write(out / 'decision.json', decision)
     except Exception as exc:
         decision['reason'] = str(exc)
+    return decision
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('medir', 'inventario', 'avaliar'):
+        return raw_main(sys.argv[1:])
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('operation', choices=['build', 'scan'])
+    p.add_argument('--members', type=Path, required=True)
+    p.add_argument('--reports', type=Path, required=True)
+    p.add_argument('--coverage-assessment', type=Path, default=None,
+                   help='o assessment da unidade; por omissão, o da pasta de release dela (só com uma unidade na rota)')
+    p.add_argument('--source-revision')
+    args = p.parse_args()
+    members = args.members.read_text().splitlines()
+    if not any(member in members for unit in UNIT_LINES for member in (unit, unit + '-dev')):
+        return 0
+    try:
+        units = route_units(members)
+        if args.coverage_assessment is not None and len(units) > 1:
+            raise ValueError('--coverage-assessment nomeia o assessment de uma unidade só, e há mais de uma na rota')
+    except Exception as exc:
+        out = args.reports.resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        decision = {'result': 'INDETERMINATE', 'hardening': HARDENING, 'reason': f'seleção da rota: {exc}'}
         write(out / 'decision.json', decision)
+        print(json.dumps(decision))
+        return 1
+    if not units:
+        return 0
+    out = args.reports.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if len(units) == 1:
+        # One unit: the decision of always, in the folder of always.
+        decision = judge(units[0], args.operation, members, out, args.coverage_assessment, args.source_revision)
+    else:
+        # A batch with more than one Node unit on the route: each in its own folder, and the conjunction here. The
+        # approval reads ``result`` and the members judged in ``images``.
+        decisions = {}
+        for unit in units:
+            (out / unit).mkdir(parents=True, exist_ok=True)
+            decisions[unit] = judge(unit, args.operation, members, out / unit, None, args.source_revision)
+            write(out / unit / 'decision.json', decisions[unit])
+        results = [d['result'] for d in decisions.values()]
+        passing = PASSING[args.operation]
+        decision = {'result': passing if all(r == passing for r in results) else 'REJECT' if 'REJECT' in results
+                    else 'INDETERMINATE', 'hardening': HARDENING, 'units': decisions}
+        if args.operation == 'scan':
+            decision['images'] = {member: rows for d in decisions.values() for member, rows in d.get('images', {}).items()}
+    write(out / 'decision.json', decision)
     print(json.dumps(decision))
     return 0 if decision['result'] in ('PASS_BUILD', 'PASS') else 1
-
 
 if __name__ == '__main__':
     sys.exit(main())

@@ -441,6 +441,29 @@ class VendorTests(unittest.TestCase):
         newer, _, _ = self.node(manifest=manifest)
         self.assertEqual((newer['available'], newer['newer']), ('22.24.0', True))
 
+    def test_the_route_package_of_nodejs24_reads_its_own_line_and_keys(self):
+        # The gate cut of #31: the reader knows image-base-nodejs-24, reads latest-v24.x and verifies it with the keys
+        # of pipeline/release/nodejs24, never those of the 22 line; a manifest or a pin of the 22 line is unread for it.
+        self.assertEqual(necessity.NODE_PACKAGES['image-base-nodejs-24'], (24, 'pipeline/release/nodejs24'))
+        names = ('linux-arm64.tar.xz', 'linux-x64.tar.xz')
+        manifest = ''.join(f'{"c" * 64}  node-v24.24.0-{name}\n' for name in names)
+        journal, fetch = self.journal({necessity.NODE_MANIFEST.format(major=24): manifest.encode(),
+                                       necessity.NODE_SIGNATURE.format(major=24): b'signature'})
+        calls = []
+
+        def accept(manifest_bytes, signature, release_root):
+            calls.append(Path(release_root).name)
+            return 'D' * 40
+        result = necessity.node_check(journal, 'image-base-nodejs-24', '24.22.3', ROOT, verify=accept)
+        self.assertEqual((result['line'], result['pinned'], result['available'], result['newer']), ('24', '24.22.3', '24.24.0', True))
+        self.assertEqual(calls, ['nodejs24'])
+        self.assertEqual(fetch.calls, [necessity.NODE_MANIFEST.format(major=24), necessity.NODE_SIGNATURE.format(major=24)])
+        self.unread(lambda: necessity.node_check(journal, 'image-base-nodejs-24', '22.23.5', ROOT, verify=accept), 'UPSTREAM_NOT_READ')
+        other = ''.join(f'{"c" * 64}  node-v22.24.0-{name}\n' for name in names)
+        journal, _ = self.journal({necessity.NODE_MANIFEST.format(major=24): other.encode(),
+                                   necessity.NODE_SIGNATURE.format(major=24): b'signature'})
+        self.unread(lambda: necessity.node_check(journal, 'image-base-nodejs-24', '24.22.3', ROOT, verify=accept), 'UPSTREAM_NOT_READ')
+
     def test_a_pin_of_another_major_than_the_package_names_is_unread(self):
         for pin in ('24.1.0', '21.9.9', '23.23.5'):
             with self.subTest(pin=pin):
@@ -492,7 +515,7 @@ class VendorTests(unittest.TestCase):
         self.assertIn('melange recipe', data['reason'])      # no recipe is pinned for it: the first thing it needs
         self.unread(lambda: necessity.upstream_check(journal, read, listing, ROOT, 'image-base-java-21'), 'UPSTREAM_NOT_READ')   # a recipe the readers do not know
         self.assertEqual(sorted(necessity.DOTNET_PACKAGES), ['factory-aspnet-10', 'factory-dotnet-10-sdk'])
-        self.assertEqual(sorted(necessity.NODE_PACKAGES), ['image-base-nodejs-22'])
+        self.assertEqual(sorted(necessity.NODE_PACKAGES), ['image-base-nodejs-22', 'image-base-nodejs-24'])
         recipe = b'package:\n  name: some-route-package\n  version: "1.2.3"\n'
         data = self.unread(lambda: necessity.upstream_check(journal, lambda path: recipe, lambda folder: ['a.yaml'], ROOT, 'some-route-package'),
                            'UPSTREAM_UNSUPPORTED')

@@ -36,7 +36,7 @@ DEV_SUFFIX = '-dev'
 DECLARATION_LIMIT = 64 * 1024
 # The gates of today, keyed by the route packages they check, in the order the workflow runs them.
 GATES = (
-    ('node', 'node_gate.py', frozenset({'image-base-nodejs-22'})),
+    ('node', 'node_gate.py', frozenset({'image-base-nodejs-22', 'image-base-nodejs-24'})),
     ('dotnet', 'dotnet_gate.py', frozenset({'factory-aspnet-10', 'factory-dotnet-10-sdk'})),
 )
 # Per operation: the reports folder of each gate and whether it gets the authorized revision.
