@@ -9,8 +9,9 @@ What it reads, per unit with a Node ``-dev`` builder (the ``pipeline/frameworks/
 * the baseline entry of the unit in ``pipeline/cycle-baselines.json`` and the SBOM artifact of its build,
   ``build_tests/baseline_real/<unit>/sbom.zip``, accepted only when its SHA-256 is the ``sbom.sha256`` of the entry;
 * in the SBOM of the ``-dev`` member, for both architectures: the **upstream npm** actually installed (the component
-  ``pkg:npm/npm@<version>``), the Wolfi package ``npm-12`` (its ``-rN`` is provenance and never enters the range) and the Wolfi
-  ``nodejs-<major>`` of the same builder;
+  ``pkg:npm/npm@<version>``), the Wolfi package ``npm-12`` (its ``-rN`` is provenance and never enters the range) and the Node
+  package that the ``-dev`` definition itself declares (``nodejs-<N>`` of Wolfi or ``image-base-nodejs-<N>`` of the official
+  route);
 * ``engines.node`` of that npm, from ``tests/fixtures/npm/npm-12.2.3.registry.json`` (the bytes of the public registry), accepted
   only when its SHA-256 is the one of ``npm-12.2.3.origem.json``. The test does not write the value it validates.
 
@@ -44,6 +45,11 @@ PASS, SEM_BASELINE, REFUSED = 'PASS', 'SEM_BASELINE', 'REFUSED'
 _NUM = r'(?:0|[1-9][0-9]*)'
 _VERSION = re.compile(rf'({_NUM})\.({_NUM})\.({_NUM})')
 _PARTIAL = re.compile(rf'({_NUM})(?:\.({_NUM})(?:\.({_NUM}))?)?')
+# A partial version (``26``, ``26.1``) means "0" in the missing parts only for ``>=`` and ``<`` (npm semver: ``>=26`` is
+# ``>=26.0.0`` and ``<13`` is ``<13.0.0``). For ``>``, ``<=``, ``=``, a bare version and ``^`` npm widens the missing parts
+# (``>26`` is ``>=27.0.0``), so this evaluator refuses a partial there instead of guessing.
+_PADDED = ('>=', '<')
+_OPERATORS = ('>=', '<=', '>', '<', '=', '^')
 
 
 def parse_version(text):
@@ -54,40 +60,48 @@ def parse_version(text):
     return tuple(int(part) for part in found.groups())
 
 
-def _partial(text):
-    found = _PARTIAL.fullmatch(text)
-    if found is None:
-        raise ValueError(f'not a version of a comparator: {text!r}')
-    return tuple(int(part) if part is not None else 0 for part in found.groups())
-
-
 def _comparator(token):
-    """The list of ``(operator, version)`` that one comparator means."""
-    if token.startswith('^'):
-        low = _partial(token[1:])
-        if low[0] > 0:
-            high = (low[0] + 1, 0, 0)
-        elif low[1] > 0:
-            high = (0, low[1] + 1, 0)
+    """The list of ``(operator, version)`` that one comparator means; anything outside the admitted subset is refused."""
+    operator = next((op for op in _OPERATORS if token.startswith(op)), '')
+    rest = token[len(operator):]
+    if operator in _PADDED:
+        found = _PARTIAL.fullmatch(rest)
+        if found is None:
+            raise ValueError(f'not a comparator of the admitted subset: {token!r}')
+        return [(operator, tuple(int(part) if part is not None else 0 for part in found.groups()))]
+    bound = parse_version(rest) if _VERSION.fullmatch(rest) else None
+    if bound is None:
+        raise ValueError(f'not a comparator of the admitted subset: {token!r}')
+    if operator == '^':
+        if bound[0] > 0:
+            high = (bound[0] + 1, 0, 0)
+        elif bound[1] > 0:
+            high = (0, bound[1] + 1, 0)
         else:
-            high = (0, 0, low[2] + 1)
-        return [('>=', low), ('<', high)]
-    for operator in ('>=', '<=', '>', '<', '='):
-        if token.startswith(operator):
-            return [(operator, _partial(token[len(operator):]))]
-    return [('=', _partial(token))]
+            high = (0, 0, bound[2] + 1)
+        return [('>=', bound), ('<', high)]
+    return [(operator or '=', bound)]
+
+
+def parse_range(expression):
+    """The whole range, every alternative and every comparator, parsed before anything is evaluated."""
+    if not isinstance(expression, str):
+        raise ValueError(f'not a range: {expression!r}')
+    alternatives = [part.split() for part in expression.split('||')]
+    if any(not part for part in alternatives):
+        raise ValueError(f'empty alternative in {expression!r}')
+    return [[pair for token in tokens for pair in _comparator(token)] for tokens in alternatives]
+
+
+_CHECKS = {'>=': lambda a, b: a >= b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b, '<': lambda a, b: a < b,
+           '=': lambda a, b: a == b}
 
 
 def satisfies(version, expression):
-    """Whether ``version`` satisfies a range made of ``||`` alternatives of space separated ``^ >= <= > < =`` comparators."""
+    """Whether ``version`` satisfies a range of ``||`` alternatives of space separated ``^ >= <= > < =`` comparators."""
     candidate = parse_version(version)
-    alternatives = [part.split() for part in expression.split('||')]
-    if not alternatives or any(not part for part in alternatives):
-        raise ValueError(f'empty alternative in {expression!r}')
-    checks = {'>=': lambda a, b: a >= b, '<=': lambda a, b: a <= b, '>': lambda a, b: a > b, '<': lambda a, b: a < b,
-              '=': lambda a, b: a == b}
-    return any(all(checks[op](candidate, bound) for token in tokens for op, bound in _comparator(token))
-               for tokens in alternatives)
+    parsed = parse_range(expression)          # an unreadable term anywhere refuses the whole range, even after a match
+    return any(all(_CHECKS[op](candidate, bound) for op, bound in pairs) for pairs in parsed)
 
 
 # --- what the evidence says ---------------------------------------------------------------------------------------------------
@@ -100,8 +114,8 @@ def upstream_of(apk_version):
     return found.group(1), 'r' + found.group(2)
 
 
-def sbom_facts(document, major):
-    """From the SPDX of one architecture: the npm components, the ``npm-12`` revisions and the ``nodejs-<major>`` versions."""
+def sbom_facts(document, node_package):
+    """From the SPDX of one architecture: the npm components, the ``npm-12`` versions and the versions of ``node_package``."""
     components, npm_apk, node_apk = set(), set(), set()
     for package in document.get('packages', []):
         purls = [ref.get('referenceLocator', '') for ref in package.get('externalRefs', [])]
@@ -110,7 +124,7 @@ def sbom_facts(document, major):
             components.add(version)
         if name == 'npm-12' and version:
             npm_apk.add(version)
-        if name == f'nodejs-{major}' and version:
+        if name == node_package and version:
             node_apk.add(version)
     return components, npm_apk, node_apk
 
@@ -120,8 +134,11 @@ def read_sbom(zip_bytes, unit, arch):
         return json.loads(archive.read(f'{unit}-dev.oci/sbom/sbom-{arch}.spdx.json'))
 
 
-def judge(unit, entry, zip_bytes, registry_bytes, origin):
-    """The result of a unit: ``state`` (PASS, SEM_BASELINE, REFUSED), the values and the source of each one."""
+def judge(unit, node_package, entry, zip_bytes, registry_bytes, origin):
+    """The result of a unit: ``state`` (PASS, SEM_BASELINE, REFUSED), the values and the source of each one.
+
+    ``node_package`` is the Node package the ``-dev`` definition of the unit declares (``nodejs-24`` of Wolfi or
+    ``image-base-nodejs-22`` of the official route); the Node of the builder is that package in the SBOM, nothing else."""
     result = {'unit': unit, 'state': None, 'reason': None, 'sources': {}}
 
     def refuse(reason):
@@ -131,14 +148,13 @@ def judge(unit, entry, zip_bytes, registry_bytes, origin):
     if entry is None:
         result.update(state=SEM_BASELINE, reason='no entry in pipeline/cycle-baselines.json')
         return result
-    major = unit.removeprefix('nodejs')
     if hashlib.sha256(zip_bytes).hexdigest() != entry['sbom']['sha256']:
         return refuse('the SBOM artifact is not the one the baseline entry names (sha256)')
     result['sources']['sbom'] = f'build_tests/baseline_real/{unit}/sbom.zip (sha256 = pipeline/cycle-baselines.json {unit}.sbom.sha256)'
     seen = {}
     for arch in ARCHS:
         try:
-            facts = sbom_facts(read_sbom(zip_bytes, unit, arch), major)
+            facts = sbom_facts(read_sbom(zip_bytes, unit, arch), node_package)
         except (KeyError, ValueError, zipfile.BadZipFile) as error:
             return refuse(f'the SBOM of {unit}-dev {arch} is not readable: {error}')
         seen[arch] = facts
@@ -148,7 +164,7 @@ def judge(unit, entry, zip_bytes, registry_bytes, origin):
     if len(components) != 1:
         return refuse('no single upstream npm component (pkg:npm/npm@<version>) in the SBOM: a package name alone is not accepted')
     if len(npm_apk) != 1 or len(node_apk) != 1:
-        return refuse('the Wolfi npm-12 or nodejs package of the builder is not exactly one version')
+        return refuse(f'the Wolfi npm-12 or the {node_package} of the builder is not exactly one version')
     (npm,), (npm_wolfi,), (node_wolfi,) = components, npm_apk, node_apk
     try:
         apk_upstream, revision = upstream_of(npm_wolfi)
@@ -162,7 +178,8 @@ def judge(unit, entry, zip_bytes, registry_bytes, origin):
     result['sources'].update(
         npm_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: component pkg:npm/npm@{npm}',
         npm_wolfi_revision=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: package npm-12 {npm_wolfi} (provenance only)',
-        node_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: package nodejs-{major} {node_wolfi}')
+        node_upstream=f'{unit}-dev.oci/sbom/sbom-<arch>.spdx.json: package {node_package} {node_wolfi} '
+                      f'(declared by pipeline/frameworks/{unit}-dev.yaml)')
     if not satisfies(npm, RANGE):
         return refuse(f'npm {npm} is outside {RANGE}')
     if hashlib.sha256(registry_bytes).hexdigest() != origin.get('sha256') or len(registry_bytes) != origin.get('bytes'):
@@ -187,12 +204,27 @@ def judge(unit, entry, zip_bytes, registry_bytes, origin):
 
 # --- the repository -----------------------------------------------------------------------------------------------------------
 
+def dev_packages(text):
+    """The items of ``contents.packages`` of an apko definition (comments and blank lines skipped)."""
+    block = re.search(r'(?ms)^contents:\n  packages:\n(.*?)(?=^\S|\Z)', text)
+    return re.findall(r'(?m)^\s+-\s+(\S+)\s*$', block.group(1)) if block else []
+
+
+def node_package_of(packages):
+    """The one Node package of a builder (``nodejs-<N>`` or ``image-base-nodejs-<N>``); anything else is refused."""
+    found = [name for name in packages if re.fullmatch(r'(?:image-base-)?nodejs-[0-9]+', name)]
+    if len(found) != 1:
+        raise ValueError(f'not exactly one Node package in {packages}')
+    return found[0]
+
+
 def node_dev_units():
-    """The units whose ``-dev`` definition lists ``npm`` (read from the definitions, not from a list written here)."""
-    units = []
+    """``{unit: Node package}`` of the units whose ``-dev`` definition lists ``npm`` (read from the definitions)."""
+    units = {}
     for path in sorted(FRAMEWORKS.glob('nodejs*-dev.yaml')):
-        if re.search(r'(?m)^\s*-\s+npm\s*$', path.read_text(encoding='utf-8')):
-            units.append(path.name.removesuffix('-dev.yaml'))
+        packages = dev_packages(path.read_text(encoding='utf-8'))
+        if 'npm' in packages:
+            units[path.name.removesuffix('-dev.yaml')] = node_package_of(packages)
     return units
 
 
@@ -204,13 +236,14 @@ def repository_result(unit):
     registry = (EVIDENCE / 'npm-12.2.3.registry.json').read_bytes()
     origin = json.loads((EVIDENCE / 'npm-12.2.3.origem.json').read_text(encoding='utf-8'))
     zip_path = BASELINE_REAL / unit / 'sbom.zip'
-    return judge(unit, load_baselines().get(unit), zip_path.read_bytes() if zip_path.exists() else b'', registry, origin)
+    return judge(unit, node_dev_units()[unit], load_baselines().get(unit), zip_path.read_bytes() if zip_path.exists() else b'',
+                 registry, origin)
 
 
 # --- fixtures of the counter-proofs -------------------------------------------------------------------------------------------
 
-def sbom(major, npm='12.2.3', npm_apk='12.2.3-r2', node_apk='26.14.0-r0', component=True):
-    packages = [{'name': f'nodejs-{major}', 'versionInfo': node_apk, 'externalRefs': []},
+def sbom(node_package='nodejs-26', npm='12.2.3', npm_apk='12.2.3-r2', node_apk='26.14.0-r0', component=True):
+    packages = [{'name': node_package, 'versionInfo': node_apk, 'externalRefs': []},
                 {'name': 'npm-12', 'versionInfo': npm_apk, 'externalRefs': []}]
     if component:
         packages.append({'name': 'npm', 'versionInfo': npm,
@@ -234,13 +267,14 @@ def origin_of(data):
     return {'source_url': 'https://registry.npmjs.org/npm/x', 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
 
 
-def case(unit='nodejs26', documents=None, registry_bytes=None, entry_sha=None, **sbom_args):
-    major = unit.removeprefix('nodejs')
-    document = sbom(major, **sbom_args)
+def case(unit='nodejs26', node_package=None, documents=None, registry_bytes=None, entry_sha=None, **sbom_args):
+    declared = node_package or f'nodejs-{unit.removeprefix("nodejs")}'
+    sbom_args.setdefault('node_package', declared)
+    document = sbom(**sbom_args)
     zipped = make_zip(unit, documents or {arch: document for arch in ARCHS})
     data = registry_bytes if registry_bytes is not None else registry()
     entry = {'sbom': {'sha256': entry_sha or hashlib.sha256(zipped).hexdigest()}}
-    return judge(unit, entry, zipped, data, origin_of(data))
+    return judge(unit, declared, entry, zipped, data, origin_of(data))
 
 
 class SemverEvaluatorTests(unittest.TestCase):
@@ -281,9 +315,28 @@ class SemverEvaluatorTests(unittest.TestCase):
         for version in ('12.2', '12.2.3-r2', '12.2.3-rc.1', 'v12.2.3', '', None):
             with self.assertRaises(ValueError, msg=repr(version)):
                 satisfies(version, RANGE)
-        for expression in ('', '||', '>=12.2.3 ||', '>=x.y.z', '~12.2.3'):
+        for expression in ('', '||', '>=12.2.3 ||', '>=x.y.z', '~12.2.3', '>= 12.2.3', None):
             with self.assertRaises(ValueError, msg=expression):
                 satisfies('12.2.3', expression)
+
+    def test_the_whole_range_is_read_before_any_alternative_is_evaluated(self):
+        # Codex C, #23/7622672165 P2 2: a matching first alternative must not hide an unreadable later one
+        for expression in ('>=26.0.0 || INVALID', '^22.22.2 || >=26.0.0 || ~24', 'INVALID || >=26.0.0'):
+            with self.assertRaises(ValueError, msg=expression):
+                satisfies('26.14.0', expression)
+
+    def test_a_partial_version_is_padded_only_where_npm_pads_it_and_refused_elsewhere(self):
+        # Codex C, #23/7622672165 P2 2: npm reads >26 as >=27.0.0, so a padded >26.0.0 would accept 26.1.0; refused here
+        for expression in ('>26', '>26.1', '<=26', '=26', '26', '^26', '^26.1'):
+            with self.assertRaises(ValueError, msg=expression):
+                satisfies('26.1.0', expression)
+        self.assertTrue(satisfies('26.0.0', '>=26'))
+        self.assertFalse(satisfies('25.99.99', '>=26'))
+        self.assertTrue(satisfies('26.1.0', '>=26.1'))
+        self.assertFalse(satisfies('26.0.9', '>=26.1'))
+        self.assertTrue(satisfies('12.99.99', '<13'))
+        self.assertFalse(satisfies('13.0.0', '<13'))
+        self.assertFalse(satisfies('13.0.0', '<13.0'))
 
     def test_apk_versions_split_upstream_from_revision(self):
         self.assertEqual(upstream_of('12.2.3-r2'), ('12.2.3', 'r2'))
@@ -294,8 +347,21 @@ class SemverEvaluatorTests(unittest.TestCase):
 
 
 class RepositoryResultTests(unittest.TestCase):
-    def test_the_node_dev_units_are_read_from_the_definitions(self):
-        self.assertEqual(node_dev_units(), ['nodejs22', 'nodejs24', 'nodejs26'])
+    def test_the_node_dev_units_and_their_node_package_are_read_from_the_definitions(self):
+        units = node_dev_units()
+        self.assertTrue(units)
+        for unit, package in units.items():
+            definition = (FRAMEWORKS / f'{unit}-dev.yaml').read_text(encoding='utf-8')
+            self.assertIn(package, dev_packages(definition))
+            self.assertIn('npm', dev_packages(definition))
+        self.assertIn('nodejs22', units)
+
+    def test_the_node_package_of_a_builder_is_exactly_one(self):
+        self.assertEqual(node_package_of(['image-base-nodejs-22', 'npm', 'busybox']), 'image-base-nodejs-22')
+        self.assertEqual(node_package_of(['nodejs-24', 'npm', 'busybox']), 'nodejs-24')
+        for packages in (['npm', 'busybox'], ['nodejs-24', 'image-base-nodejs-24', 'npm'], ['nodejs', 'npm']):
+            with self.assertRaises(ValueError, msg=packages):
+                node_package_of(packages)
 
     def test_each_unit_has_a_result_with_the_source_of_every_value(self):
         for unit in node_dev_units():
@@ -305,12 +371,19 @@ class RepositoryResultTests(unittest.TestCase):
                 for field in ('npm_upstream', 'npm_wolfi_revision', 'node_upstream', 'engines_node'):
                     self.assertTrue(result[field] and result['sources'][field], (unit, field))
 
-    def test_nodejs24_and_nodejs26_pass_with_upstream_and_revision_apart(self):
-        expected = {'nodejs24': ('12.2.3', 'r0', '24.22.3'), 'nodejs26': ('12.2.3', 'r2', '26.14.0')}
-        for unit, (npm, revision, node) in expected.items():
+    def test_every_unit_with_a_baseline_passes_and_agrees_with_the_baseline_it_read(self):
+        # Codex C, #23/7622672165 P2 1: no revision nor Node is written here; the values are compared to the sources read
+        baselines, units = load_baselines(), node_dev_units()
+        with_baseline = [unit for unit in units if unit in baselines]
+        self.assertTrue(with_baseline)
+        for unit in with_baseline:
             result = repository_result(unit)
             self.assertEqual(result['state'], PASS, result)
-            self.assertEqual((result['npm_upstream'], result['npm_wolfi_revision'], result['node_upstream']), (npm, revision, node))
+            listed = {(item['package'], item['arch']): item['version'] for item in baselines[unit]['sbom']['packages']}
+            for arch in ARCHS:
+                self.assertEqual(listed[('npm-12', arch)], f"{result['npm_upstream']}-{result['npm_wolfi_revision']}", unit)
+                if (units[unit], arch) in listed:      # the baseline lists only Wolfi packages (cycle_baseline.py)
+                    self.assertEqual(listed[(units[unit], arch)], f"{result['node_upstream']}-{result['node_wolfi_revision']}")
             self.assertTrue(satisfies(result['npm_upstream'], RANGE))
             self.assertTrue(satisfies(result['node_upstream'], result['engines_node']))
 
@@ -330,6 +403,35 @@ class RepositoryResultTests(unittest.TestCase):
 
 
 class CounterProofTests(unittest.TestCase):
+    def test_the_two_baselines_of_the_reading_as_fixed_input(self):
+        # The values of the baselines read in #23/7598225562, kept here as a fixed input and not as a rule of the live tree
+        for unit, npm_apk, node_apk in (('nodejs24', '12.2.3-r0', '24.22.3-r2'), ('nodejs26', '12.2.3-r2', '26.14.0-r0')):
+            result = case(unit=unit, npm_apk=npm_apk, node_apk=node_apk)
+            self.assertEqual(result['state'], PASS, result)
+            self.assertEqual((result['npm_upstream'], result['npm_wolfi_revision'], result['node_upstream']),
+                             ('12.2.3', npm_apk.rsplit('-', 1)[1], node_apk.rsplit('-', 1)[0]))
+
+    def test_a_newer_revision_and_node_inside_the_contract_pass(self):
+        # the probe of Codex C: npm-12 12.2.3-r5 with Node 24.23.0-r0 in nodejs24-dev
+        result = case(unit='nodejs24', npm_apk='12.2.3-r5', node_apk='24.23.0-r0')
+        self.assertEqual((result['state'], result['npm_wolfi_revision'], result['node_upstream']), (PASS, 'r5', '24.23.0'), result)
+
+    def test_an_unreadable_engines_alternative_is_refused_even_after_a_match(self):
+        result = case(registry_bytes=registry(engines='>=26.0.0 || INVALID'))
+        self.assertEqual(result['state'], REFUSED, result)
+        self.assertIn('engines.node is not readable', result['reason'])
+        result = case(registry_bytes=registry(engines='>26'))
+        self.assertEqual(result['state'], REFUSED, result)
+
+    def test_the_node_package_declared_by_the_builder_is_the_one_judged(self):
+        # #23/7622997180: a future baseline of nodejs22-dev carries image-base-nodejs-22 of the official route
+        official = case(unit='nodejs22', node_package='image-base-nodejs-22', node_apk='22.23.5-r0')
+        self.assertEqual((official['state'], official['node_upstream']), (PASS, '22.23.5'), official)
+        documents = {arch: sbom(node_package='nodejs-22', node_apk='22.23.5-r0') for arch in ARCHS}
+        wolfi_only = case(unit='nodejs22', node_package='image-base-nodejs-22', documents=documents)
+        self.assertEqual(wolfi_only['state'], REFUSED, wolfi_only)
+        self.assertIn('image-base-nodejs-22', wolfi_only['reason'])
+
     def test_the_synthetic_case_passes(self):
         result = case()
         self.assertEqual(result['state'], PASS, result)
@@ -374,14 +476,14 @@ class CounterProofTests(unittest.TestCase):
 
     def test_an_origin_with_another_hash_is_refused(self):
         data = registry()
-        zipped = make_zip('nodejs26', {arch: sbom('26') for arch in ARCHS})
+        zipped = make_zip('nodejs26', {arch: sbom() for arch in ARCHS})
         entry = {'sbom': {'sha256': hashlib.sha256(zipped).hexdigest()}}
         origin = origin_of(data)
         for field, value in (('sha256', '1' * 64), ('bytes', len(data) + 1)):
-            result = judge('nodejs26', entry, zipped, data, {**origin, field: value})
+            result = judge('nodejs26', 'nodejs-26', entry, zipped, data, {**origin, field: value})
             self.assertEqual(result['state'], REFUSED, (field, result))
             self.assertIn('origin', result['reason'])
-        result = judge('nodejs26', entry, zipped, data + b' ', origin)
+        result = judge('nodejs26', 'nodejs-26', entry, zipped, data + b' ', origin)
         self.assertEqual(result['state'], REFUSED, result)
 
     def test_the_upstream_must_match_the_apk(self):
@@ -389,21 +491,21 @@ class CounterProofTests(unittest.TestCase):
         self.assertEqual(result['state'], REFUSED, result)
 
     def test_architectures_that_disagree_are_refused(self):
-        result = case(documents={'x86_64': sbom('26'), 'aarch64': sbom('26', npm='12.2.4', npm_apk='12.2.4-r0')})
+        result = case(documents={'x86_64': sbom(), 'aarch64': sbom(npm='12.2.4', npm_apk='12.2.4-r0')})
         self.assertEqual(result['state'], REFUSED, result)
         self.assertIn('disagree', result['reason'])
 
     def test_a_unit_without_entry_is_sem_baseline_whatever_else_is_true(self):
-        zipped = make_zip('nodejs22', {arch: sbom('22', node_apk='22.23.5-r0') for arch in ARCHS})
+        zipped = make_zip('nodejs22', {arch: sbom(node_package='image-base-nodejs-22', node_apk='22.23.5-r0') for arch in ARCHS})
         data = registry()
-        result = judge('nodejs22', None, zipped, data, origin_of(data))
+        result = judge('nodejs22', 'image-base-nodejs-22', None, zipped, data, origin_of(data))
         self.assertEqual(result['state'], SEM_BASELINE, result)
 
     def test_an_unreadable_sbom_is_refused(self):
-        zipped = make_zip('nodejs26', {'x86_64': sbom('26')})
+        zipped = make_zip('nodejs26', {'x86_64': sbom()})
         data = registry()
         entry = {'sbom': {'sha256': hashlib.sha256(zipped).hexdigest()}}
-        self.assertEqual(judge('nodejs26', entry, zipped, data, origin_of(data))['state'], REFUSED)
+        self.assertEqual(judge('nodejs26', 'nodejs-26', entry, zipped, data, origin_of(data))['state'], REFUSED)
 
 
 if __name__ == '__main__':
