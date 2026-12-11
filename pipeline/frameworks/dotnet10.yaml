@@ -10,4 +10,4 @@
 include: distroless/runtime.yaml
 contents:
   packages:
-    - factory-aspnet-10=10.0.15-r0
+    - factory-aspnet-10=10.0.16-r0
