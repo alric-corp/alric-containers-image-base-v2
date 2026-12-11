@@ -240,7 +240,7 @@ class Source:
     versions of the baseline, ``newer`` puts a newer one), the releases of the .NET channel and the manifest of Node at the pins.
     ``answers`` replaces the answer of an address (bytes or an exception). Every address asked is kept."""
 
-    def __init__(self, newer=None, built=None, dotnet='10.0.15', sdk='10.0.404', node='22.23.5', drop=()):
+    def __init__(self, newer=None, built=None, dotnet='10.0.16', sdk='10.0.405', node='22.23.5', drop=()):
         self.calls, self.answers, self.drop = [], {}, set(drop)
         self.newer, self.built = dict(newer or {}), NOW - 3600 if built is None else built
         self.dotnet, self.sdk, self.node = dotnet, sdk, node
@@ -4256,13 +4256,13 @@ class SecondSourceTests(unittest.TestCase):
         ev, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10')
         self.assertEqual((unit['decision'], unit['necessity']['reasons']), ('NO_CHANGE', []))
         self.assertEqual([(item['package'], item['pinned'], item['available'], item['newer']) for item in unit['necessity']['upstream']],
-                         [('factory-aspnet-10', '10.0.15', '10.0.15', False), ('factory-dotnet-10-sdk', '10.0.404', '10.0.404', False)])
-        runtime = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.16'))[1]
+                         [('factory-aspnet-10', '10.0.16', '10.0.16', False), ('factory-dotnet-10-sdk', '10.0.405', '10.0.405', False)])
+        runtime = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.17'))[1]
         self.assertEqual((runtime['decision'], runtime['reasons']), ('ELIGIBLE', ['UPSTREAM_CHANGED']))
         self.assertEqual([item['newer'] for item in runtime['necessity']['upstream']], [True, False])
-        sdk = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(sdk='10.0.405'))[1]
+        sdk = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(sdk='10.0.406'))[1]
         self.assertEqual([item['newer'] for item in sdk['necessity']['upstream']], [False, True])
-        both = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))[1]
+        both = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.17'))[1]
         self.assertEqual(both['reasons'], ['WOLFI_CHANGED', 'UPSTREAM_CHANGED'])
 
     def test_a_vendor_ahead_of_the_pin_is_a_pin_update_request_and_not_a_cycle_to_start(self):
@@ -4270,10 +4270,10 @@ class SecondSourceTests(unittest.TestCase):
         def decided(source, window_seconds=None, unit_name='dotnet10', origin=None):
             ev, row = self.unit(self.route_sim(unit_name), unit_name, source=source)
             return ev, row, schedule.Evaluation._verdict([row], [])
-        runtime = Source(dotnet='10.0.16')
+        runtime = Source(dotnet='10.0.17')
         ev, row, verdict = decided(runtime)
         self.assertEqual((row['decision'], row['action'], row['reasons']), ('ELIGIBLE', 'PIN_UPDATE_REQUEST', ['UPSTREAM_CHANGED']))
-        self.assertEqual(row['pin_update']['packages'], [{'package': 'factory-aspnet-10', 'pinned': '10.0.15', 'available': '10.0.16'}])
+        self.assertEqual(row['pin_update']['packages'], [{'package': 'factory-aspnet-10', 'pinned': '10.0.16', 'available': '10.0.17'}])
         self.assertEqual((row['dedup_key'], row['window']), (row['pin_update']['dedup_key'], None))       # the key of the request has no window
         self.assertEqual((verdict['decision'], verdict['eligible'], [item['unit'] for item in verdict['pin_updates']]),
                          ('ELIGIBLE', [], ['dotnet10']))
@@ -4285,11 +4285,11 @@ class SecondSourceTests(unittest.TestCase):
                                     origins_sha256=REAL_ORIGINS_SHA, external=ev.external)
         self.assertNotEqual(later.window, ev.window)
         self.assertEqual(schedule.pin_update_key('dotnet10', row['pin_update']['packages']), row['pin_update']['dedup_key'])
-        other = schedule.pin_update_key('dotnet10', [dict(row['pin_update']['packages'][0], available='10.0.17')])
+        other = schedule.pin_update_key('dotnet10', [dict(row['pin_update']['packages'][0], available='10.0.18')])
         self.assertNotEqual(other, row['pin_update']['dedup_key'])
         self.assertNotEqual(schedule.pin_update_key('nodejs22', row['pin_update']['packages']), row['pin_update']['dedup_key'])
         # a unit that needs a cycle for Wolfi and has a vendor ahead: a cycle AND a request, in both lists, the cycle key keeps its window
-        both = decided(Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.16'))
+        both = decided(Source(newer={'xz': '5.8.5-r0'}, dotnet='10.0.17'))
         self.assertEqual((both[1]['action'], both[1]['reasons']), ('CYCLE', ['WOLFI_CHANGED', 'UPSTREAM_CHANGED']))
         self.assertEqual((both[2]['eligible'], [item['unit'] for item in both[2]['pin_updates']]), (['dotnet10'], ['dotnet10']))
         self.assertNotEqual(both[1]['dedup_key'], both[1]['pin_update']['dedup_key'])
@@ -4475,9 +4475,9 @@ class SecondSourceTests(unittest.TestCase):
     def test_two_dotnet_channels_that_disagree_or_a_channel_that_is_lost_are_a_hold(self):
         source = Source()
         source.answers[necessity_url('github')] = json.dumps({'channel-version': '10.0', 'releases': [{
-            'runtime': {'version': '10.0.16'}, 'aspnetcore-runtime': {'version': '10.0.16'}, 'sdk': {'version': '10.0.404'}, 'sdks': []}]}).encode()
+            'runtime': {'version': '10.0.17'}, 'aspnetcore-runtime': {'version': '10.0.17'}, 'sdk': {'version': '10.0.405'}, 'sdks': []}]}).encode()
         unit = self.hold('UPSTREAM_SOURCES_DISAGREE', sim=self.route_sim('dotnet10'), unit='dotnet10', source=source)
-        self.assertEqual(unit['data']['versions'], ['10.0.15', '10.0.16'])
+        self.assertEqual(unit['data']['versions'], ['10.0.16', '10.0.17'])
         lost = Source()
         lost.answers[necessity_url('microsoft')] = OSError('lost')
         self.hold('UPSTREAM_NOT_READ', sim=self.route_sim('dotnet10'), unit='dotnet10', source=lost)
@@ -4496,7 +4496,7 @@ class SecondSourceTests(unittest.TestCase):
         self.assertEqual((unit['decision'], unit['code']), ('HOLD', 'UPSTREAM_NOT_READ'))
 
     def test_the_record_of_the_second_source_has_identifiers_and_hashes_only(self):
-        _, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.16'))
+        _, unit = self.unit(self.route_sim('dotnet10'), 'dotnet10', source=Source(dotnet='10.0.17'))
         text = re.sub(r'[0-9a-f]{64}', 'HASH', json.dumps(unit['necessity']))      # a hash may hold twelve digits in a row: not an account
         self.assertNotRegex(text, r'/Users/|/private/|Bearer|token|alric-corp|[0-9]{12}[^0-9]')
         self.assertTrue(all(item['source'].startswith('https://') for read in schedule_reads(unit) for item in [read]))
@@ -5199,7 +5199,7 @@ class ScheduledSelectionTests(unittest.TestCase):
 
     def route_record(self, *, wolfi=False):
         sim = SecondSourceTests().route_sim('dotnet10')
-        source = Source(newer={'xz': '5.8.5-r0'} if wolfi else {}, dotnet='10.0.16')
+        source = Source(newer={'xz': '5.8.5-r0'} if wolfi else {}, dotnet='10.0.17')
         return evaluate(sim, ('dotnet10',), params=self.limits, source=source)
 
     def test_cycle_and_pin_use_separate_reconstructed_keys(self):

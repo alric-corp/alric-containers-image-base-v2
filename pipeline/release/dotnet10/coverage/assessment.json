@@ -5,7 +5,7 @@
     "name": "zlib-ng",
     "version": "2.2.5",
     "upstream_commit": "425439062b114a0f6cf625022c41d929c7e879f9",
-    "vendored_in": "dotnet/runtime a3788b71495457354b64ca8040b6ded5ff6ca4f9, VMR dotnet/dotnet 8e0f8ed2312954727f8919d7d1c2f78b483b4ee7"
+    "vendored_in": "10.0.16: VMR dotnet/dotnet 70751fcf866e05a69b085a8d9e233b5da81aef80, the commit the .version file of both runtime tarballs declares (the build declaration, not an independent proof of the tree that produced the binaries). Between the 10.0.15 VMR 8e0f8ed2312954727f8919d7d1c2f78b483b4ee7 (dotnet/runtime a3788b71495457354b64ca8040b6ded5ff6ca4f9) and 70751fcf, the zlib-ng tree and the System.IO.Compression.Native wrapper folder are the same Git objects; the managed System.IO.Compression source differs only in ZipArchiveEntry.cs (the Stored method wraps the stream in a SubReadStream), which has no windowBits, Inflater or Deflater. Read at source level (OP 2 review #218/7608368838), not by decompiling the 10.0.16 DLL."
   },
   "review_basis": [
     {
