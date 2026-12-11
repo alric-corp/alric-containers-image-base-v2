@@ -317,8 +317,8 @@ class RecipePinTests(unittest.TestCase):
 
     def test_the_pins_of_the_real_recipes(self):
         read, listing = self.local()
-        self.assertEqual(necessity.recipe_pin(read, listing, 'factory-aspnet-10'), '10.0.15')
-        self.assertEqual(necessity.recipe_pin(read, listing, 'factory-dotnet-10-sdk'), '10.0.404')
+        self.assertEqual(necessity.recipe_pin(read, listing, 'factory-aspnet-10'), '10.0.16')
+        self.assertEqual(necessity.recipe_pin(read, listing, 'factory-dotnet-10-sdk'), '10.0.405')
         self.assertEqual(necessity.recipe_pin(read, listing, 'image-base-nodejs-22'), '22.23.5')
 
     def test_a_package_no_recipe_names_or_two_recipes_name_or_a_recipe_without_one_stable_version_is_unread(self):

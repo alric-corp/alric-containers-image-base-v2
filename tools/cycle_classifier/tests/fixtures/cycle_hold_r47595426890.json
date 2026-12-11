@@ -1,0 +1,75 @@
+{
+ "cycle": {
+  "attempt": "1",
+  "config_sha256": "93fe82bd295bdc99f0e468200a4a5df43b6572b7a6f65b3cea8f68abc8325047",
+  "op_id": "op-cycle-r47595426890-a1",
+  "run_id": "47595426890",
+  "source_sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "units": [
+   "dotnet10"
+  ],
+  "window": "dev-v2-cycle-r47595426890"
+ },
+ "hold": {
+  "cause": "SCHEDULE_DESTINATION_NOT_FREE",
+  "code": "NOT_AUTHORIZED",
+  "detail": "the authorization did not hold immediately before the dispatch",
+  "evidence": {
+   "readings": [
+    {
+     "active_ids": [
+      47595426890
+     ],
+     "reason": "the listing was not read to its end",
+     "state": "UNKNOWN"
+    },
+    {
+     "active_ids": [
+      47595426890
+     ],
+     "reason": "the reported total changed between pages",
+     "state": "UNKNOWN"
+    }
+   ],
+   "reason": "the reported total changed between pages",
+   "state": "UNKNOWN"
+  },
+  "expected_title": "build-scan-publish DEV dotnet10 window dev-v2-cycle-r47595426890",
+  "observed_title": null,
+  "stage": "build",
+  "units": [
+   "dotnet10"
+  ]
+ },
+ "outcome": "HOLD",
+ "record": "cycle-record",
+ "repository": "alric-corp/alric-containers-image-base-v2",
+ "schedule_decision": {
+  "decision": "r47595247276-a1.15964447954.40c5377b827bd083a30762ddbfe4d6afbf0607dfa7bc1658b2e0eb23b9e3a37e.783b896f99188d20598836dfb5871e033f81a0e2a216da8f3a3a5ec0732cd474",
+  "key": "783b896f99188d20598836dfb5871e033f81a0e2a216da8f3a3a5ec0732cd474",
+  "record": "cycle-schedule-dispatch-intent",
+  "repository": "alric-corp/alric-containers-image-base-v2",
+  "schema_version": 1,
+  "sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+  "unit": "dotnet10",
+  "window": "2026-12-06T00:00:00Z",
+  "workflow": "cycle-dev.yml"
+ },
+ "schema_version": 1,
+ "stages": [
+  {
+   "attempt": null,
+   "conclusion": null,
+   "dispatch_outcome": "NOT_AUTHORIZED",
+   "run_id": null,
+   "sha": "f8659391d7d0e8b047d077ae9a13e7843ed81888",
+   "stage": "build",
+   "step_sha256": "688ec3770d37029340d8c00569fc6f3fa9ec08a70fe1e32e930be6b9c045ce21",
+   "units": [
+    "dotnet10"
+   ],
+   "url": null,
+   "workflow": "build-scan-publish-dev.yml"
+  }
+ ]
+}

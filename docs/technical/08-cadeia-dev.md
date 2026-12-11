@@ -34,7 +34,7 @@ falhas comuns. Ele **reaproveita por referência** os roteiros já revisados e n
 | Ciclo DEV em um run (`cycle-dev.yml`) | Implementado e integrado; **primeira execução completa demonstrada** pelo run `47062837709` (`nodejs24`, despacho manual) | capítulo 3.12; seção 8.6; #179, comentários 7372105461 e 7372109268 |
 | D54 (`nodejs24`) | **Demonstrada** na D54 de 03/12: release `r47062944127-a1` aprovada, promovida para `stable` e relida por leitura independente (run `47064897770`). A D54 de 02/12 parou na aprovação DEV (seção 8.5) | #179, comentário 7372105461; #36, comentário 7333152043 |
 | Fundação HOM e read-back D57 hospedado | Provisionada (lida) e PASS no run 47057470873; não é promoção | capítulo 3.21; `pipeline/hom/foundation.sha256` |
-| Promoção HOM | Demonstrado hospedado, uma promoção (`nodejs24`, run 47150577464, aceite no #42); política habilitada só para `nodejs24` | `policies/promotion/HOM.json`; `pipeline/hom/` |
+| Promoção HOM | Demonstrado hospedado, uma promoção (`nodejs24`, run 47150577464, aceite no #42); política habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450) | `policies/promotion/HOM.json`; `pipeline/hom/` |
 | `recover` | Planejado | `cli.py` recusa; CL-05A §8 |
 
 As unidades **demonstradas por roteiro** neste capítulo são a `go1-26` (build e gates; e a cadeia
@@ -455,7 +455,7 @@ esta cadeia; o caminho mecânico para pinos da rota A está no [capítulo 6](06-
 `pipeline/hom/foundation.sha256` e o read-back D57 hospedado terminou em PASS (run 47057470873, tentativa 1). Os três
 workflows de HOM (`approve-policy-hom.yml`, `promote-hom.yml` e `recover-hom.yml`, seção 3.23) estão instalados em
 `.github/workflows/` desde o PR #357, com os moldes mantidos em `pipeline/hom/`. A política
-`policies/promotion/HOM.json` está habilitada só para `nodejs24`, e a promoção HOM exige uma janela operacional com
+`policies/promotion/HOM.json` está habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450), e a promoção HOM exige uma janela operacional com
 resultado DEV admissível. Esse resultado existe: a release `r47062944127-a1` do ciclo `47062837709` (#179, comentário
 7372105461). A primeira promoção HOM foi executada na janela 2: `promote-hom.yml` `47150577464` (tentativa 1, sobre a `develop`
 `94cf467e`), com aprovação por política `47150157652` e leitura independente `PROMOTED`; o aceite está no #42 (comentário
