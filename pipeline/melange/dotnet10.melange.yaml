@@ -11,7 +11,7 @@
 # upstream.json disagree. The fetch step rejects any other bytes before extraction.
 package:
   name: factory-aspnet-10
-  version: "10.0.15"
+  version: "10.0.16"
   epoch: 0
   description: Official Microsoft ASP.NET Core 10 runtime for Linux (glibc), repackaged unmodified by the Factory. Not a Wolfi package.
   url: https://dotnet.microsoft.com/download/dotnet/10.0
@@ -52,7 +52,7 @@ pipeline:
     uses: fetch
     with:
       uri: https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-x64.tar.gz
-      expected-sha512: 704751c6d671b720935a18849e8f10cdb6938549e9cf25493050ebc838a95eb5cb1caa9936d2edae3b85c5975778ed926e9b736e3a2582d861411babba3229c3
+      expected-sha512: 83b3fb5c730d118e3dfc23b3ec3bc52b3340bf793a73ed16c1e4d15fc8baf85ebe4b4d52f5ca2dc542dda67a55c060bc8911204ba2f3217d4b644b966cf1aa72
       extract: false
       purl-name: aspnetcore-runtime
       purl-version: ${{package.version}}
@@ -61,7 +61,7 @@ pipeline:
     uses: fetch
     with:
       uri: https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/${{package.version}}/aspnetcore-runtime-${{package.version}}-linux-arm64.tar.gz
-      expected-sha512: 1d82a6822871c0e750d2d3d3b9b27657d24a2083eb999c2f78b39b0cd10862178cb2c6d21f941579cd521baf5738a78d3378e5754c5895a93d7546135eb40ec6
+      expected-sha512: 8f7b6d3350e9c7387fa55dc8deb19c8a797462714d38343f016ef6c388cc78c38bc9fc5dfa5e317f2098dcd968a43dd1792dfdcdf25d29bd1587e6b1fbd3d0f6
       extract: false
       purl-name: aspnetcore-runtime
       purl-version: ${{package.version}}
