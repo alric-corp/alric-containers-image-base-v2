@@ -14,7 +14,7 @@ hoje; se vierem, entram por decisão do owner, com código e testes.
 | Gate `TRUST` (assinatura e attestations no digest exato) | Demonstrado no DEV | `src/distroless_factory/adapters/trust_policy.py`; mesma evidência |
 | Quarentena de digest de índice | Implementado e integrado; lista vazia | `policies/quarantine.json`; `BlockReason.QUARANTINED`; `docs/engineering/contrato-politicas-relogio-cl-08.md` |
 | Exceção, allowlist de CVE, VEX | Planejado (não existe no código) | `scan_policy.py` declara que não trata exceções futuras; o verificador passa `--skip-vex-repo-update` |
-| Política de HOM | Habilitada só para `nodejs24`; uma promoção HOM aceita | `policies/promotion/HOM.json` (`enabled: true`, `soak_hours: 0`); `promote-hom.yml` run `47150577464` e aceite da #42 (comentário 7399010511); `scan_policy.py`: a política de scan é só de DEV |
+| Política de HOM | Habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450); uma promoção HOM aceita, da `nodejs24` | `policies/promotion/HOM.json` (`enabled: true`, `soak_hours: 0`); `promote-hom.yml` run `47150577464` e aceite da #42 (comentário 7399010511); `scan_policy.py`: a política de scan é só de DEV |
 | Política de produção | Planejado | não há arquivo de política de produção em `policies/promotion/` |
 | Monitor de retirada de pacotes do Wolfi | Implementado e integrado como ferramenta manual | `tools/wolfi_monitor/RUNBOOK.md`; nenhum workflow o agenda |
 
