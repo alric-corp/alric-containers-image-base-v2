@@ -16,7 +16,7 @@
 #
 # No identifier of an account, role or bucket is written here: they come from repository
 # variables (docs/engineering/workflow-promocao-dev-ki-21.md §11), which GitHub does not mask.
-name: Promote DEV (manual dispatch)
+name: Factory - Promoção DEV (manual)
 
 run-name: promote DEV ${{ inputs.release }} window ${{ inputs.window }}
 
