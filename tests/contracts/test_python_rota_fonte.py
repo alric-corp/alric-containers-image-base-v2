@@ -457,11 +457,18 @@ class ApiDiffTests(unittest.TestCase):
 
     def test_the_declaration_is_the_measured_difference_and_the_readme_points_at_it(self):
         rows = lines(RELEASE / 'python3-15' / 'API_DIFF')
-        self.assertEqual(rows, [['ssl.HAS_TLSv1_2', 'False', 'True'], ['ssl.PROTOCOL_TLSv1', 'absent', 'present'],
-                                ['ssl.PROTOCOL_TLSv1_1', 'absent', 'present'], ['ssl.PROTOCOL_TLSv1_2', 'absent', 'present']])
+        # hashlib.io: the bridge of #217/7623502575, Wolfi's 3.15 branch snapshot with CPython 275c3ab7 (gh-155419) against the
+        # official 3.15.2 of the route; the ssl rows are the cost of the no-patches PINS.
+        self.assertEqual(rows, [['hashlib.io', 'absent', 'present'], ['ssl.HAS_TLSv1_2', 'False', 'True'],
+                                ['ssl.PROTOCOL_TLSv1', 'absent', 'present'], ['ssl.PROTOCOL_TLSv1_1', 'absent', 'present'],
+                                ['ssl.PROTOCOL_TLSv1_2', 'absent', 'present']])
         readme = (RELEASE / 'python3-15' / 'README.md').read_text(encoding='utf-8')
         self.assertIn('`API_DIFF`', readme)
         self.assertIn('entregue e não validada', readme)
+        for fact in ('`hashlib.io`', '`275c3ab7`', 'gh-155419', '3.15.3_git20261211', 'A ponte sai'):
+            self.assertIn(fact, readme)
+        api_diff = (RELEASE / 'python3-15' / 'API_DIFF').read_text(encoding='utf-8')
+        self.assertIn('275c3ab77787cf59a184a9ccb4badeb5338c975f', api_diff)
 
     def test_the_difference_exists_only_while_no_patch_is_applied(self):
         # with a patch line the 0007 may apply and the declaration would be false: the file and the PINS change together
