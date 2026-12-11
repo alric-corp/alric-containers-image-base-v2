@@ -29,7 +29,7 @@ ASSESSMENT = 'pipeline/release/dotnet10/coverage/assessment.json'
 EXPORTS = ['BrotliDecoderCreateInstance', 'CompressionNative_Crc32', 'CompressionNative_Inflate',
            'CompressionNative_InflateInit2_', 'CompressionNative_InflateReset2_']
 MACHINES = {'x86_64': 62, 'aarch64': 183}
-PACKAGES = {'dotnet10': ('factory-aspnet-10', '10.0.15'), 'dotnet10-dev': ('factory-dotnet-10-sdk', '10.0.404')}
+PACKAGES = {'dotnet10': ('factory-aspnet-10', '10.0.16'), 'dotnet10-dev': ('factory-dotnet-10-sdk', '10.0.405')}
 
 
 def elf(machine, exports, build_id, local=('inflateSync', 'inflatePrime')):
@@ -300,19 +300,19 @@ class GateTests(unittest.TestCase):
             subject = fixture.assessment['subjects'][arch]
             subject['runtime_version'] = '10.0.14'
             for part in ('native', 'managed'):
-                subject[part]['path'] = subject[part]['path'].replace('10.0.15', '10.0.14')
+                subject[part]['path'] = subject[part]['path'].replace('10.0.16', '10.0.14')
         fixture.ready()
         self.rejected(fixture, 'não é o avaliado 10.0.14')
 
     def test_recipe_pins_framework_pins_and_the_runtime_pair_are_checked_first(self):
         fixture = Fixture(self)
         recipe = fixture.root / 'pipeline/melange/dotnet10.melange.yaml'
-        recipe.write_text(recipe.read_text().replace('704751c6d671', '704751c6d670'))
+        recipe.write_text(recipe.read_text().replace('83b3fb5c730d', '83b3fb5c730e'))
         fixture.ready()
         self.rejected(fixture, 'recipe-pins-dotnet10: exit 1')
         fixture = Fixture(self)
         framework = fixture.root / 'pipeline/frameworks/dotnet10-dev.yaml'
-        framework.write_text(framework.read_text().replace('10.0.404-r0', '10.0.403-r0'))
+        framework.write_text(framework.read_text().replace('10.0.405-r0', '10.0.404-r0'))
         fixture.ready()
         self.rejected(fixture, 'dotnet10-dev.yaml seleciona')
         fixture = Fixture(self)
