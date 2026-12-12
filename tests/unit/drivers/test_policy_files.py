@@ -385,7 +385,7 @@ class CheckoutPoliciesTests(unittest.TestCase):
     def test_rp3_hom_covers_the_admitted_unit_with_no_soak(self):
         policy = FilePolicies(PolicyDirectory(POLICIES)).promotion(Environment.HOM)
         self.assertIs(policy.enabled, True)
-        self.assertEqual(policy.units, (UnitId('nodejs24'),))
+        self.assertEqual(policy.units, (UnitId('dotnet10'), UnitId('nodejs24')))
         self.assertEqual(policy.soak, timedelta(0))
 
     def test_rp4_exactly_the_four_files_with_their_spelling(self):

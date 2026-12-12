@@ -7,7 +7,7 @@
 # external writers can interleave and the report is sequential, never an atomic snapshot.
 # GitHub contents:read checks out code, actions:read reads exact run attempts and F-3 artifacts, id-token:write
 # obtains the AWS web identity. Artifact upload is evidence output, not a Factory record write.
-name: Independent DEV reads (manual dispatch)
+name: Factory - Leitura independente DEV (manual)
 
 run-name: independent DEV release ${{ inputs.release }}
 
@@ -198,11 +198,16 @@ jobs:
       - name: Prepare the configuration, the profiles and the helpers (shared with promote-dev)
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET }}
+          DEV_CONFIG_MATCHES: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
         run: |
           set -euo pipefail
+          if [ "${DEV_CONFIG_MATCHES:-}" != true ]; then
+            echo "::error::the masked DEV config must match the admitted configuration"
+            exit 1
+          fi
           base="$RUNNER_TEMP/factory-v2"
           bash --noprofile --norc -eo pipefail "$base/shared/prepare.sh"
           install -m 0755 "$GITHUB_WORKSPACE/pipeline/scripts/independent_read_dev.py" "$base/bin/independent_read_dev.py"
@@ -242,9 +247,10 @@ jobs:
         if: always()
         timeout-minutes: 5
         env:
-          FACTORY_V2_DEV_ACCOUNT: ${{ vars.FACTORY_V2_DEV_ACCOUNT }}
-          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN }}
-          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ vars.FACTORY_V2_DEV_RECORDS_BUCKET }}
+          # The shared sanitizer refuses missing values. Withhold a copy if it fails parity.
+          FACTORY_V2_DEV_ACCOUNT: ${{ secrets.DEV_CONFIG_ACCOUNT == vars.FACTORY_V2_DEV_ACCOUNT && secrets.DEV_CONFIG_ACCOUNT || '' }}
+          FACTORY_V2_DEV_OPERATOR_ROLE_ARN: ${{ secrets.DEV_CONFIG_ROLE == vars.FACTORY_V2_DEV_OPERATOR_ROLE_ARN && secrets.DEV_CONFIG_ROLE || '' }}
+          FACTORY_V2_DEV_RECORDS_BUCKET: ${{ secrets.DEV_CONFIG_BUCKET == vars.FACTORY_V2_DEV_RECORDS_BUCKET && secrets.DEV_CONFIG_BUCKET || '' }}
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/factory-v2"

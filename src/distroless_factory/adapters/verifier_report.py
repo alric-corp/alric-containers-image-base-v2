@@ -107,6 +107,24 @@ class DatabaseEvidence:
     digest: str | None
 
 
+SCAN_SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN', 'OTHER')
+SCAN_CLASSES = ('ANUNCIADA_INSTALAVEL', 'ANUNCIADA_NAO_INSTALAVEL', 'ANUNCIADA_SEM_PROVA', 'SEM_CORRECAO',
+                'EXCECAO_VIGENTE')
+
+
+@dataclass(frozen=True)
+class ScanEvidence:
+    """The scan section of one call (CL-14 §9.5, X-16): counts only, never a finding, a package or a text.
+
+    ``severities`` and ``classes`` are ``(name, count)`` pairs in the order of ``SCAN_SEVERITIES`` and
+    ``SCAN_CLASSES``, every name always present; ``secrets`` is the number of confirmed secrets.
+    """
+
+    severities: tuple[tuple[str, int], ...]
+    classes: tuple[tuple[str, int], ...]
+    secrets: int
+
+
 @dataclass(frozen=True)
 class VerificationEvidence:
     """The evidence of one call, with the identity of the call the backend received (§9.9, item 3).
@@ -121,6 +139,7 @@ class VerificationEvidence:
     cosign: ToolEvidence
     trivy: ToolEvidence
     vulnerability_db: DatabaseEvidence
+    scan: ScanEvidence | None = None    # null where the scan policy gave no counts or no verdict (§9.5)
 
 
 class VerifierEvidenceError(Exception):
@@ -165,13 +184,25 @@ def _database_formed(database):
             and _instant(database.downloaded_at) and _digest(database.digest))
 
 
+def _counts_formed(pairs, names):
+    return (type(pairs) is tuple and len(pairs) == len(names)
+            and all(type(pair) is tuple and len(pair) == 2 and pair[0] == name and type(pair[1]) is int
+                    and pair[1] >= 0 for pair, name in zip(pairs, names)))
+
+
+def scan_formed(scan):
+    return scan is None or (type(scan) is ScanEvidence and _counts_formed(scan.severities, SCAN_SEVERITIES)
+                            and _counts_formed(scan.classes, SCAN_CLASSES)
+                            and type(scan.secrets) is int and scan.secrets >= 0)
+
+
 def _formed(evidence):
     """C-5, the closed form and valid values (§9.8)."""
     return (type(evidence) is VerificationEvidence and type(evidence.environment) is Environment
             and type(evidence.image) is ImageCandidate
             and (evidence.cause is None or type(evidence.cause) is Cause)
             and _tool_formed(evidence.cosign) and _tool_formed(evidence.trivy)
-            and _database_formed(evidence.vulnerability_db))
+            and _database_formed(evidence.vulnerability_db) and scan_formed(evidence.scan))
 
 
 def _same_call(evidence, environment, image):
@@ -211,6 +242,9 @@ def _coherent(evidence, result, statuses):
         if tool.executed != tool.pinned and not (
                 result is CallResult.INDETERMINATE and evidence.cause is Cause.TOOL_VERSION_DIFFERS):
             return False
+    # (f) scan counts only where the scan policy concluded: a call with no SCAN gate has none
+    if evidence.scan is not None and Gate.SCAN not in statuses:
+        return False
     # (e) the database: NOT_DETERMINED exactly when no version was read; read metadata stays
     if database.source is Source.NOT_DETERMINED:
         if database.version is not None:
@@ -255,7 +289,10 @@ def _copy(evidence):
         ToolEvidence(cosign.source, cosign.pinned, cosign.executed),
         ToolEvidence(trivy.source, trivy.pinned, trivy.executed),
         DatabaseEvidence(database.source, database.version, database.updated_at, database.downloaded_at,
-                         database.digest))
+                         database.digest),
+        None if evidence.scan is None else ScanEvidence(
+            tuple((name, count) for name, count in evidence.scan.severities),
+            tuple((name, count) for name, count in evidence.scan.classes), evidence.scan.secrets))
 
 
 # --- the decorator ------------------------------------------------------------------------------
@@ -397,4 +434,7 @@ def _evidence_document(evidence):
             'cosign': _tool_document(evidence.cosign), 'trivy': _tool_document(evidence.trivy),
             'vulnerability_db': {'digest': database.digest, 'downloaded_at': database.downloaded_at,
                                  'source': database.source.value, 'updated_at': database.updated_at,
-                                 'version': database.version}}
+                                 'version': database.version},
+            'scan': None if evidence.scan is None else {
+                'classes': dict(evidence.scan.classes), 'secrets': evidence.scan.secrets,
+                'severities': dict(evidence.scan.severities)}}

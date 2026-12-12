@@ -12,5 +12,5 @@
 include: distroless/runtime.yaml
 contents:
   packages:
-    - factory-dotnet-10-sdk=10.0.404-r0
+    - factory-dotnet-10-sdk=10.0.405-r0
     - busybox

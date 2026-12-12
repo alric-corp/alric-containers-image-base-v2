@@ -1,5 +1,5 @@
 {
- "assessed_on": "2026-11-20",
+ "assessed_on": "2026-12-10",
  "components": [
   {
    "database_identifier": "module \"stdlib\" of vuln.go.dev (Trivy: package \"stdlib\", type gobinary)",
@@ -7,7 +7,7 @@
    "image_scan": "NOT_SEEN",
    "isolated_binary_scan": "SEEN",
    "name": "stdlib",
-   "version": "go1.26.11",
+   "version": "go1.26.12",
    "vulndb_evaluation": "SEEN"
   },
   {
@@ -16,7 +16,7 @@
    "image_scan": "NOT_SEEN",
    "isolated_binary_scan": "NOT_SEEN",
    "name": "toolchain",
-   "version": "go1.26.11",
+   "version": "go1.26.12",
    "vulndb_evaluation": "SEEN"
   },
   {
@@ -36,7 +36,7 @@
    "isolated_binary_scan": "NOT_SEEN",
    "name": "golang.org/x/net",
    "vendored_in": "src/vendor",
-   "version": "v0.47.1-0.20261008201845-026a91c07857",
+   "version": "v0.47.1-0.20261201172126-b562e04da1c6",
    "vulndb_evaluation": "ONLY_THROUGH_STDLIB_OR_TOOLCHAIN_ENTRIES"
   },
   {
@@ -189,22 +189,22 @@
  },
  "pins": {
   "binaries": {
-   "aarch64 bin/go": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb",
-   "aarch64 bin/gofmt": "241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05",
-   "x86_64 bin/go": "95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d",
-   "x86_64 bin/gofmt": "cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5"
+   "aarch64 bin/go": "322572f1d6c92bcf98a50ee9befbdaf480ed60f2a7504de3d887de8a466d6d7e",
+   "aarch64 bin/gofmt": "5355e93ec033bd2403e84036c31a4fee361f733f91c24f4c79169922b15c1dc6",
+   "x86_64 bin/go": "1ab3b2ed59d179838467f14adbbbb9d0a852b203653aead268356465c3d4039f",
+   "x86_64 bin/gofmt": "8623d5c91696df8aa3d3ca55916ae7605e80ca41659c6d1a69aeaaabf53c8457"
   },
   "tarballs": {
-   "go1.26.11.linux-amd64.tar.gz": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
-   "go1.26.11.linux-arm64.tar.gz": "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e"
+   "go1.26.12.linux-amd64.tar.gz": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+   "go1.26.12.linux-arm64.tar.gz": "f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428"
   }
  },
  "review_basis": [
   {
-   "bytes": 3599175,
+   "bytes": 3684635,
    "id": "vuln-go-dev-vulndb",
-   "scope_note": "Official Go vulnerability database, index modified 2026-11-11T02:51:11Z; read 2026-11-20T05:12Z.",
-   "sha256": "714ff02d9533ec6ca269e565b61b27cbd959aa0af89d51f318261322e875861c",
+   "scope_note": "Official Go vulnerability database, index modified 2026-12-04T21:12:45Z; read 2026-12-10T18:32Z.",
+   "sha256": "2852263518bdd713669e9933f20b63e6574d361ef7849c77df4038d806bdbe80",
    "url": "https://vuln.go.dev/vulndb.zip"
   },
   {
@@ -231,7 +231,7 @@
   {
    "bytes": 9236390,
    "id": "x-text-v0.32.0",
-   "scope_note": "The x/text version vendored in go1.26.11; its unicode/norm equals the vendored copy byte for byte.",
+   "scope_note": "The x/text version vendored in go1.26.12; its unicode/norm equals the vendored copy byte for byte.",
    "sha256": "bc6c70d37c37bc625a83abd48ee32372b459a8c559a1cf5f25dfbf7c7941f81b",
    "url": "https://proxy.golang.org/golang.org/x/text/@v/v0.32.0.zip"
   },
@@ -290,16 +290,16 @@
    }
   },
   "database": {
-   "DownloadedAt": "2026-11-20T05:18:16.501549875Z",
-   "NextUpdate": "2026-11-21T01:04:07.386165093Z",
-   "UpdatedAt": "2026-11-20T01:04:07.386165244Z",
+   "DownloadedAt": "2026-12-10T20:14:48.46141575Z",
+   "NextUpdate": "2026-12-11T19:09:16.908624977Z",
+   "UpdatedAt": "2026-12-10T19:09:16.908625157Z",
    "Version": 2
   },
   "pinned_version": {
    "amd64": {
     "isolated_binaries": {
      "language_packages": [
-      "stdlib@v1.26.11"
+      "stdlib@v1.26.12"
      ],
      "language_results": 10,
      "os_packages": 0,
@@ -320,7 +320,7 @@
      "secrets": 0,
      "vulnerabilities": 0
     },
-    "wolfi_image_go-1.26_1.26.11-r0": {
+    "wolfi_image_go-1.26_1.26.12-r0": {
      "language_packages": [],
      "language_results": 0,
      "os_packages": 12,
@@ -331,7 +331,7 @@
    "arm64": {
     "isolated_binaries": {
      "language_packages": [
-      "stdlib@v1.26.11"
+      "stdlib@v1.26.12"
      ],
      "language_results": 10,
      "os_packages": 0,
@@ -352,7 +352,7 @@
      "secrets": 0,
      "vulnerabilities": 0
     },
-    "wolfi_image_go-1.26_1.26.11-r0": {
+    "wolfi_image_go-1.26_1.26.12-r0": {
      "language_packages": [],
      "language_results": 0,
      "os_packages": 12,
@@ -379,78 +379,78 @@
    "architecture": "amd64",
    "executables": [
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/go",
      "module_dependencies": 0,
      "path": "bin/go",
-     "sha256": "95499375c24b610cdc9e3684cec920174ec4c4f3f66d35b4332107f0f7d3d27d"
+     "sha256": "1ab3b2ed59d179838467f14adbbbb9d0a852b203653aead268356465c3d4039f"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/gofmt",
      "module_dependencies": 0,
      "path": "bin/gofmt",
-     "sha256": "cae643e8d7891e50a4088102d84e157010d789b5292b89e87be488ccbcc0f2e5"
+     "sha256": "8623d5c91696df8aa3d3ca55916ae7605e80ca41659c6d1a69aeaaabf53c8457"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/asm",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/asm",
-     "sha256": "ce3e213b451ce7f84d6fece8c1229c05f7cdd007a72a03167a201f72143f6b9a"
+     "sha256": "cb4db46653709a50471bae36a138072474946b3bfe368d9c234d34bfd4d44328"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/cgo",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/cgo",
-     "sha256": "b876cc06cf5d4b194a8c5afd4e0ec03344409eced5fbda1afa3370e3b84dcc87"
+     "sha256": "5b340d71cef954147e6ed93d8604217a6c1f22de0194724f60219d6e07713a11"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/compile",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/compile",
-     "sha256": "896a17923b901c9581505c08e8ed1c5a2a6b1b519beb457ceb106f1b59373329"
+     "sha256": "b4a8564fd701e5974dc7d9caf27f6aa2f22102c0f256c2eab7869f409983b50e"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/cover",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/cover",
-     "sha256": "4f839a5f1d39d8e8b57ee13c792bb6166f93e54865dab7e014243cceae7fcd2d"
+     "sha256": "21d5fa69897e63a58600eb1078c4639f5fc9875010f5d40139bc85da081424e3"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/fix",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/fix",
-     "sha256": "855bf149ed22c3337f6f37f4576007defc454ef5d410eff01e7419a990226270"
+     "sha256": "261bc8fee5e8c26ab40910df261ea14760a84fcefdb37237d311d9275be29430"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/link",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/link",
-     "sha256": "f2e750ca33de93eae493abef851eec050e368c6840f18d1fb03a73b7a696e928"
+     "sha256": "70ef3588237a483723d7956a71cb0cb33054b85373c5717e2fd01e418194d89d"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/preprofile",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/preprofile",
-     "sha256": "254842f95704c6d72ff63f88956067a7c6d250997f91fd30a42ff75b0ccd7495"
+     "sha256": "64003a5be5e0c205eee3a1f6a7faadb201aef226e420bd57dda1ecfb5097c7aa"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/vet",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_amd64/vet",
-     "sha256": "5eb1c6a4b47d6c8ffda1cc23ef2506ad9811e6daea4d0c8a1c07691895e195ff"
+     "sha256": "953e9bbfa9523a67fd5651a1e49d2a6e513d461a30a81ce7349768c19deda390"
     }
    ],
-   "tarball": "go1.26.11.linux-amd64.tar.gz",
-   "tarball_sha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
+   "tarball": "go1.26.12.linux-amd64.tar.gz",
+   "tarball_sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
    "vendored": {
     "src/cmd/vendor": {
      "modules": [
@@ -527,7 +527,7 @@
       {
        "packages": 7,
        "path": "golang.org/x/net",
-       "version": "v0.47.1-0.20261008201845-026a91c07857"
+       "version": "v0.47.1-0.20261201172126-b562e04da1c6"
       },
       {
        "packages": 1,
@@ -540,7 +540,7 @@
        "version": "v0.32.0"
       }
      ],
-     "modules_txt_sha256": "8d0dfaaf7baa0ccba28463884bc22cd1e00f017162f915f43cb3c67502515ae3"
+     "modules_txt_sha256": "6a2821dc93d5ce9261bd34d2f46cdc371aba421de76e17c212a514a0f0054825"
     }
    }
   },
@@ -548,78 +548,78 @@
    "architecture": "arm64",
    "executables": [
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/go",
      "module_dependencies": 0,
      "path": "bin/go",
-     "sha256": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb"
+     "sha256": "322572f1d6c92bcf98a50ee9befbdaf480ed60f2a7504de3d887de8a466d6d7e"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/gofmt",
      "module_dependencies": 0,
      "path": "bin/gofmt",
-     "sha256": "241bad0ea39412d33855af1433dbff475aa83fa6007d133c6b073dae107e0f05"
+     "sha256": "5355e93ec033bd2403e84036c31a4fee361f733f91c24f4c79169922b15c1dc6"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/asm",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/asm",
-     "sha256": "32ed3ab570e39f6985366b334fb3055e7c5bd456ecbf5914a79431a6607d9d53"
+     "sha256": "f11b3fa4316b759101ee6aba7413e4795541bd3458e53fe079c854f5585c9a08"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/cgo",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/cgo",
-     "sha256": "e5fd2b23afaec91cc68c97d0da63fe53c8fee6fc72682624a72bb3f49daca479"
+     "sha256": "1293fb10183830d4da371f8823a723b2b8c8be21f57e60c01cdb4fc625f30f23"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/compile",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/compile",
-     "sha256": "fcd8ab38428db95acaa3e732570798c354ccbf8521394396acc29549c3e69d68"
+     "sha256": "bec69485e99fb8fc3ffaba6eb056ad07579f65ab7c6bf43c12d5e6f41964dd5f"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/cover",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/cover",
-     "sha256": "cc59acb131f6f7300fd23f3947d80a0ae6e43bbf51f20c99974be11512edb4fe"
+     "sha256": "730065fc90e4ff3dc723744a3c614aee3dc656bbeab55fd05d483654a0f7f1ef"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/fix",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/fix",
-     "sha256": "a14cebf88a703d5c87eba6829240d2069777fc6d70f990e03fd75a8c69e406fe"
+     "sha256": "e19eed809a6a6d0f5bf7b50d2e17e3a68572cc23113ad3cc044b502b9bfb4de3"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/link",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/link",
-     "sha256": "5e859e890df2721a8f8ac99dad225194ac001c8d4dd769c4ac4c9cb56cb570b5"
+     "sha256": "64d403aa1304d72b612393e521fb7efc9cf503c2caecbb52d4f538827fc6bd69"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/preprofile",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/preprofile",
-     "sha256": "15647b6c3bed1de783c61200e26b2289ed439b8d8d6a49213ff7c210f47e3602"
+     "sha256": "24f6d6dcae86e0bab59c119ce75a2432199e5f809950737ec10934b44259975a"
     },
     {
-     "go": "go1.26.11",
+     "go": "go1.26.12",
      "main_package": "cmd/vet",
      "module_dependencies": 0,
      "path": "pkg/tool/linux_arm64/vet",
-     "sha256": "af749b3609e3ed86536e90ee42156d401d6f43687c37685446adfe401552202b"
+     "sha256": "b891ff7799211c0136d8d42b16628102f01a8e19d643f8e7fbbcdda8c26bf52c"
     }
    ],
-   "tarball": "go1.26.11.linux-arm64.tar.gz",
-   "tarball_sha256": "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e",
+   "tarball": "go1.26.12.linux-arm64.tar.gz",
+   "tarball_sha256": "f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428",
    "vendored": {
     "src/cmd/vendor": {
      "modules": [
@@ -696,7 +696,7 @@
       {
        "packages": 7,
        "path": "golang.org/x/net",
-       "version": "v0.47.1-0.20261008201845-026a91c07857"
+       "version": "v0.47.1-0.20261201172126-b562e04da1c6"
       },
       {
        "packages": 1,
@@ -709,19 +709,22 @@
        "version": "v0.32.0"
       }
      ],
-     "modules_txt_sha256": "8d0dfaaf7baa0ccba28463884bc22cd1e00f017162f915f43cb3c67502515ae3"
+     "modules_txt_sha256": "6a2821dc93d5ce9261bd34d2f46cdc371aba421de76e17c212a514a0f0054825"
     }
    }
   }
  ],
  "unit": "go1-26",
- "version": "1.26.11",
+ "version": "1.26.12",
  "vulndb": {
+  "database_limit": "The database index was modified at 2026-12-04T21:12:45Z, before the pinned release was built (2026-12-04T21:51:27Z): a vulnerability first fixed in this release, such as CVE-2026-97048 (internal/mediatype, fixed in 1.26.12), may have no entry yet, so 0 entries for this or the previous release is not proof about it.",
+  "database_modified": "2026-12-04T21:12:45Z",
   "entries_for_the_pinned_version": {
    "stdlib": 0,
    "toolchain": 0
   },
-  "vendored_code_is_reported_as_stdlib": "19 entries name both \"stdlib\" and golang.org/x/net with the same CVE; the stdlib side names the standard package that embeds the vendored code.",
+  "pinned_release_built": "2026-12-04T21:51:27Z",
+  "vendored_code_is_reported_as_stdlib": "17 entries name both \"stdlib\" and golang.org/x/net with the same CVE; the stdlib side names the standard package that embeds the vendored code.",
   "vendored_module_entries": {
    "assessed": [
     {

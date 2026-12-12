@@ -15,15 +15,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'pipeline' / 'scripts'))
 sys.path.insert(0, str(ROOT / 'build_tests'))
 import mechanical_update_eligibility as elig  # noqa: E402
 import mechanical_update_merge as merge  # noqa: E402
+import mechanical_update_package as package_mod  # noqa: E402
 import mechanical_update_verify as verify  # noqa: E402
 from test_mechanical_update_contract import contract as contract_fixture  # noqa: E402
 from test_mechanical_update_eligibility import APP, AUTHOR, BASE, CHECK, HEAD, NEW, OLD, POLICY, hashes, recipe, release_files  # noqa: E402
+from test_mechanical_update_package import ORIGIN_NOW, OriginFixture  # noqa: E402
 
 UNIT, PATH = 'nodejs24', 'pipeline/melange/image-base-nodejs-24.yaml'
 WORKFLOW_REF = 'owner/repo/.github/workflows/mechanical-update.yml@refs/heads/develop'
@@ -726,6 +729,85 @@ class MainTests(unittest.TestCase):
                                    environ={}, api_factory=factory)
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(buffer.getvalue())['reasons'][0]['code'], 'CREDENTIAL_ABSENT')
+
+
+class OriginVerifyTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.fixture = OriginFixture(directory.name)
+        self.replay = self.enterContext(self.fixture.replay())
+        self.package = self.fixture.build()
+        self.repo = FakeRepo(self.fixture.unit)
+        self.repo.base_sha = self.repo.develop = self.fixture.base
+        self.repo.base = dict(self.fixture.before)
+        self.repo.head = {item['path']: base64.b64decode(item['content_b64']) for item in self.package['files']}
+        self.api = FakeReadApi(self.repo)
+        self.replay.reset_mock()
+
+    def check(self, package=None, digest=None):
+        package = self.package if package is None else package
+        return verify.verify_origin_transition(
+            self.api, 301, self.fixture.policy, self.fixture.root, HEAD, package=package,
+            expected_package_sha256=package_mod.package_sha256(package) if digest is None else digest,
+            github=self.fixture.github, now=ORIGIN_NOW,
+        )
+
+    def assertHeld(self, decision, code, *, prepared=False):
+        self.assertEqual((decision['decision'], decision['origin_prepared'], decision['reasons'][0]['code']),
+                         ('HOLD', prepared, code), decision)
+
+    def test_matching_git_objects_and_replayed_evidence_prepare_only(self):
+        result = self.check()
+        self.assertHeld(result, 'CHANGE_CLASS_NOT_SUPPORTED', prepared=True)
+        self.assertEqual(result['package_sha256'], package_mod.package_sha256(self.package))
+        self.assertEqual(result['files'], sorted(self.fixture.before))
+        self.replay.assert_called_once()
+        self.assertEqual(self.repo.pull_reads, 2)
+
+    def test_an_attacker_rehashing_a_changed_d36_pin_cannot_get_a_prepared_result(self):
+        tampered = copy.deepcopy(self.package)
+        tampered['d36']['artifacts'][1]['digest'] = 'sha256:' + '0' * 64
+        self.assertHeld(self.check(tampered), 'ORIGIN_PACKAGE_NOT_REPRODUCED')
+
+    def test_rehashed_d36_attempt_with_a_different_json_type_is_held(self):
+        for attempt in (True, 1.0):
+            with self.subTest(attempt=attempt):
+                tampered = copy.deepcopy(self.package)
+                tampered['d36']['attempt'] = attempt
+                result = self.check(tampered)
+                self.assertHeld(result, 'ORIGIN_PACKAGE_NOT_REPRODUCED')
+                self.assertNotIn('package_sha256', result)
+
+    def test_a_package_hash_that_disagrees_with_the_consumer_pin_is_held_before_replay(self):
+        self.assertHeld(self.check(digest='d' * 64), 'PACKAGE_TAMPERED')
+        self.replay.assert_not_called()
+
+    def test_extra_missing_and_forged_diff_paths_are_held(self):
+        head = dict(self.repo.head)
+        for changed, code in (
+            (dict(head, **{'README.md': b'out of scope\n'}), 'ORIGIN_PR_DIFF_DIVERGED'),
+            (dict(head, **{self.fixture.dev: self.repo.base[self.fixture.dev]}), 'ORIGIN_PR_DIFF_DIVERGED'),
+            (dict(head, **{self.fixture.dev: b'# substituted bytes\n'}), 'ORIGIN_PAIR_BYTES_DIVERGED'),
+        ):
+            with self.subTest(code=code):
+                self.repo.head = changed
+                self.assertHeld(self.check(), code)
+
+    def test_wrong_blob_id_and_non_regular_file_fail_closed(self):
+        self.repo.modes[(HEAD, self.fixture.dev)] = '120000'
+        self.assertHeld(self.check(), 'ORIGIN_FILE_NOT_REGULAR')
+        self.repo.modes.clear()
+        with mock.patch.object(self.api, 'blob', return_value=b'bytes from another Git object'):
+            self.assertHeld(self.check(), 'ORIGIN_BLOB_DIVERGED')
+
+    def test_pr_and_base_movements_are_held(self):
+        self.repo.moves['head'] = 'd' * 40
+        self.assertHeld(self.check(), 'MOVED_DURING_VERIFICATION')
+        self.repo.moves.clear()
+        self.repo.pull_reads = 0
+        self.repo.develop = 'd' * 40
+        self.assertHeld(self.check(), 'BASE_NOT_CURRENT')
 
 
 if __name__ == '__main__':

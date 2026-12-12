@@ -80,6 +80,16 @@ padrão (`config-opts-gil` e `config-opts-common`).
   usa o `clang-21`, o `llvm-21` e o `python-3.13` do ambiente do Wolfi.
 - **Passos do Wolfi não reproduzidos:** a remoção da marca `+dev` da versão (o tarball já traz `3.15.2`), o `upstream-tests/python-regrtest`
   e os testes da receita.
+- **`hashlib.io`, uma ponte desde 2026-12-11 (#217/7623502575).** A Wolfi publicou a `python-3.15 3.15.3_git20261211-r0`, um snapshot do branch
+  `3.15` que traz o commit `275c3ab7` do CPython (gh-155419, de 2026-12-04). Ele acrescenta `lazy import io` ao `Lib/hashlib.py`, para o
+  `hashlib.file_digest` respeitar a posição atual de um `io.BytesIO`. A 3.15.2 oficial da rota é anterior a ele.
+  - **Medido:** nas pernas D36 do push da `909f0350` (run 48799025457), nas duas arquiteturas e nos dois membros, é a única diferença nova
+    entre as 639 chaves da sonda de API. O `hashlib.py` dos dois APKs da Wolfi (`3.15.2_git20261204-r0` e `3.15.3_git20261211-r0`) só difere
+    por esse commit.
+  - **O que muda para quem usa:** `hashlib.io` existe no Wolfi e não na rota. O `hashlib.file_digest` da rota ainda lê um `io.BytesIO` desde
+    o início, não da posição atual.
+  - **A ponte sai** quando a rota passar a uma 3.15 oficial que tenha o commit, numa admissão própria, ou se a Wolfi voltar atrás. O resto
+    desta seção foi medido contra a `3.15.2_git20261204`.
 - **Um pacote só.** O conteúdo de `python-3.15`, `python-3.15-runtime` e `python-3.15-base`, que a imagem instala. Ficam de fora o `_tkinter`, o
   `tkinter`, as páginas de manual, os cabeçalhos (menos `pyconfig.h`), o `python3-config` e o `config-3.15-*`.
 - **`provides`.** Os do Wolfi (`python3=0`, `python-3=0`, `cmd:` e `so:`) e mais `python-3.15-base` e `python-3.15-runtime`. Com versão, eles tornam a

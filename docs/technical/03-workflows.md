@@ -14,25 +14,25 @@ YAML, e o texto deve ser corrigido no mesmo PR que alterou o workflow.
 | Arquivo | Nome visível (`name:`) | Gatilho | Grupo de concorrência | OIDC | Escreve em AWS? |
 | --- | --- | --- | --- | --- | --- |
 | `ci.yml` | `Factory - CI (automático)` | `push` e `pull_request` em `develop` | nenhum | não | não |
-| `build-scan-publish-dev.yml` | `Build, scan and publish DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` (só o job `publish`) | só o job `publish` | ECR (publicação por digest) |
-| `sign-dev.yml` | `Sign DEV (keyless, manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
+| `build-scan-publish-dev.yml` | `Factory - Build e publicação DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` (só o job `publish`) | só o job `publish` | ECR (publicação por digest) |
+| `sign-dev.yml` | `Factory - Assinatura DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim (AWS e Sigstore) | ECR (assinaturas e attestations como referrers) |
 | `release-register-dev.yml` | `Factory - Registro de release DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (registro da Release) |
 | `approve-policy-dev.yml` | `Factory - Aprovação de release DEV por política` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (aprovação) |
-| `promote-dev.yml` | `Promote DEV (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
+| `promote-dev.yml` | `Factory - Promoção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | S3 (recibos, estados) e ECR (tag `stable`) |
 | `inspect-dev.yml` | `Factory - Inspeção DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não (só leitura) |
 | `health-collect-dev.yml` | `Factory - Saúde DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código; ver 3.9 |
 | `ki08-s3-conformance.yml` | `Factory - Conformidade S3 (manual)` | `workflow_dispatch` | `factory-v2-ki08-s3-conformance` | sim | S3 de teste (prefixo da janela) |
 | `aws-readonly-proof.yml` | `Factory - Prova AWS somente leitura (manual)` | `workflow_dispatch` | `factory-v2-aws-readonly-proof` | sim | não (só leitura; guarda de operações AWS do código) |
 | `ki10-ecr-conformance.yml` | `Factory - Conformidade ECR (manual)` | `workflow_dispatch` | `factory-v2-ki10-ecr-conformance` | sim | ECR de conformidade |
 | `ki11-ecr-model-conformance.yml` | `Factory - Conformidade do modelo ECR (manual)` | `workflow_dispatch` | `factory-v2-ki11-ecr-model-conformance` | sim | repositórios ECR de teste sob um prefixo |
-| `independent-read-dev.yml` | `Independent DEV reads (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
+| `independent-read-dev.yml` | `Factory - Leitura independente DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (leitura independente; o cabeçalho do YAML avisa que a role pode escrever); sem seção própria neste guia |
 | `cycle-dev.yml` | `Factory - Ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-cycle-DEV` (próprio; não é o do destino) | não | não (despacha os workflows da cadeia, que mantêm a role e os gates; com `CYCLE_HOM_ENABLED == 'true'`, o job `hom` despacha também `approve-policy-hom.yml` e `promote-hom.yml`, hoje desligado: seção 3.12) |
 | `cycle-schedule.yml` | `Factory - Agendamento do ciclo DEV (avaliacao)` | `workflow_dispatch` e `schedule` (a cada duas horas, no minuto 17 UTC) | `factory-v2-cycle-schedule` (próprio) | não | avaliação por leitura e despacho DEV em job separado, conforme a ativação |
 | `resumo-diario.yml` | `Factory - Resumo diario do self-healing (manual)` | `workflow_dispatch` | `factory-v2-resumo-diario` (próprio) | não | não (só lê o GitHub e escreve um comentário na #214; seção 3.14) |
-| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | não | não (job `verify` só leitura; job `merge`, desligado por padrão, com a PAT `FACTORY_MECHANICAL_UPDATE_PAT`; ver 3.15) |
-| `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | não | não (job `produce` só leitura; job `open`, desligado por padrão, com a PAT; job `record` só envia o recibo; ver 3.16) |
-| `consumer-smoke-dev.yml` | `Consumer smoke by digest (manual dispatch, DEV)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke` ou `verify`) | leituras sob guarda, com smoke D8 ou verificação do consumidor (seção 3.17) |
-| `cycle-observe-dev.yml` | `Observe DEV cycle (manual dispatch)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
+| `mechanical-update.yml` | `Factory - Atualização mecânica (manual)` | `workflow_dispatch` | `factory-v2-mechanical-update` (próprio) | sim (só o job `merge`) | não (job `verify` só leitura; job `merge`, desligado por padrão, lê a PAT do Secrets Manager pela role compartilhada, sem Environment; ver 3.15) |
+| `mechanical-update-open.yml` | `Factory - Atualização mecânica (abertura)` | `workflow_dispatch` | `factory-v2-mechanical-update-open` (próprio) | sim (só o job `open`) | não (job `produce` só leitura; job `open`, desligado por padrão, lê a mesma PAT do Secrets Manager pela role compartilhada, sem Environment; job `record` só envia o recibo; ver 3.16) |
+| `consumer-smoke-dev.yml` | `Factory - Smoke de consumidor por digest DEV (manual)` | `workflow_dispatch` | `factory-v2-consumer-smoke-DEV` (próprio, `queue: max`) | sim (job `smoke` ou `verify`) | leituras sob guarda, com smoke D8 ou verificação do consumidor (seção 3.17) |
+| `cycle-observe-dev.yml` | `Factory - Observação do ciclo DEV (manual)` | `workflow_dispatch` | `factory-v2-destination-DEV` | sim | não pelo código (observação sob guarda; ver 3.18) |
 | `cycle-facts.yml` | `Factory - Cycle facts (manual)` | `workflow_dispatch` | nenhum | não | não (só coleta fatos do checkout; ver 3.19) |
 | `self-healing-detection-dev.yml` | `Factory - Detecção diária DEV (manual)` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `actions: read`; ver 3.20) |
 | `hom-d57-readback.yml` | `Factory - Read-back D57 da HOM` | `workflow_dispatch` | nenhum | não | não (`contents: read` e `issues: read`; ver 3.21) |
@@ -1151,7 +1151,7 @@ detecção é o `self-healing-detection-dev.yml` (seção 3.20), manual: sem um 
 
 **Propósito.** Decide e, quando ligado, mescla na `develop` o PR que atualiza só a versão e os hashes oficiais de uma
 receita da rota A do Node, sem aprovação humana. Despacho manual de um PR (`pr`); o chamador automático é o job `dispatch` do `cycle-schedule.yml` (seção 3.13), no `schedule`, só com `MECHANICAL_UPDATE_ENABLED`
-igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Não usa AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
+igual a `true`; essa variável não existe hoje, então a chamada automática está implementada e desativada. Só o job `merge` usa AWS, `id-token` e a role compartilhada, para ler a PAT do Secrets Manager (A3); os jobs `verify` e `record` não usam AWS, `id-token` nem role. Os controles estão em `docs/engineering/integracao-automatica-d19-r1.md`.
 
 **Dois jobs, duas credenciais.**
 
@@ -1160,12 +1160,12 @@ igual a `true`; essa variável não existe hoje, então a chamada automática es
   dado. Nada de `candidate/` é importado, instalado ou executado, e o gerador (#255) roda de `trusted/` num processo sem
   token. O verificador devolve ELIGIBLE ou HOLD. Uma decisão ELIGIBLE nomeia o repositório, o run, a tentativa, o
   workflow e o SHA do código confiável que a escreveram.
-- `merge` (`needs: verify`; só `contents` em leitura): **não usa nenhuma action, não faz checkout e não executa artefato**.
+- `merge` (`needs: verify`; `contents` em leitura e `id-token: write`): a única action é a de credenciais AWS (fixada por SHA), **não faz checkout e não executa artefato**.
   Toma a decisão da **saída** do job `verify` do mesmo run (uma saída de job não pode vir de outro run) e busca de novo,
   pela API de conteúdo, o executor e a política no SHA protegido, comparando cada arquivo com o id do objeto git. O
   executor recusa decisão de outro run, tentativa, workflow ou repositório, e decisão cujo código confiável não é o commit
-  base decidido. O job declara o Environment dedicado `factory-mechanical-update`, com regra de branch só para a `develop`, e
-  só ele vê `FACTORY_MECHANICAL_UPDATE_PAT`, no ambiente de um único passo. O primeiro passo compara a ativação e a ref byte a
+  base decidido. O job assume por OIDC a role compartilhada, sem Environment (decisão A3 definitiva), e
+  só ele (com o `open`) lê a PAT no Secrets Manager (versão `AWSCURRENT`; o segredo é um JSON com a chave `github_pat`), num passo próprio, entregue só ao ambiente do processo que mescla. O primeiro passo compara a ativação e a ref byte a
   byte (a comparação de expressão do Actions ignora maiúsculas) e os demais só rodam com a saída dele. Ausente, inválida ou expirada,
   a credencial resulta em HOLD; nenhuma outra é tentada.
 
@@ -1194,7 +1194,7 @@ falha; uma resposta do executor ausente depois que ele rodou, ou que discorda da
 
 ## 3.16 `mechanical-update-open.yml`: abertura do PR mecânico de um pedido de pino (#218, D19-R1; consumidor do PIN_UPDATE_REQUEST da #239)
 
-Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
+Só `workflow_dispatch`, sem `schedule`; só o job `open` tem `id-token` e usa a role compartilhada (a PAT, A3), e os jobs `produce` e `record` não têm `id-token` nem role. O pedido nasce no artifact `cycle-schedule-pin-requests-r<run>-a<tentativa>` publicado pelo `cycle-schedule.yml`; o chamador automático é o passo `Dispatch mechanical PINs` do job `dispatch` do avaliador, só no `schedule` e com `CYCLE_DEV_SCHEDULE_ENABLED=true` (seção 3.13); nenhum run desse despacho foi lido neste guia. Não usa
 `workflow_run`, que a matriz de identidades classifica como gatilho não confiável.
 
 **Entradas** (oito, texto): `unit`, `key`, `decision_run`, `decision_attempt`, `decision_artifact_id` e `decision_artifact_sha256` (o ZIP da
@@ -1211,8 +1211,8 @@ Só `workflow_dispatch`, sem `schedule`, sem `id-token`, sem role. O pedido nasc
   e o abridor responde `NOOP`; com outros bytes é `RELEASE_PRESENT_AND_DIFFERENT`. Toda recusa anterior ao `open` (pedido não selecionado, HOLD do
   `produce`, ou `MECHANICAL_UPDATE_DISABLED` quando a variável não é `true` na `develop`) escreve o recibo `HOLD` (`exit` `"2"`, a chave, as duas origens e os
   motivos, por `mechanical_update_receipt.py`), o sela no artifact do `produce` e termina o run em falha.
-- `open` (Environment `factory-mechanical-update`, mesma PAT do merge, em um passo; `contents: read`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
-  `develop`, com pacote `PRODUCED`. Sem action e sem checkout; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
+- `open` (OIDC e a role compartilhada, sem Environment, mesma PAT do merge lida do Secrets Manager (JSON com a chave `github_pat`, `AWSCURRENT`) em um passo; `contents: read` e `id-token: write`): só com `MECHANICAL_UPDATE_ENABLED` igual a `true`, na
+  `develop`, com pacote `PRODUCED`. Sem checkout e só com a action de credenciais AWS; busca do SHA confiável o abridor, a elegibilidade, o merge e a política, cada um comparado
   com o `git hash-object`; roda `mechanical_update_open.py`. Resultados: `OPENED`, `EXISTING`, `NOOP` (saída 0, run verde), `HOLD` (2) e `OPEN_INCOMPLETE` (3), vermelhos.
   O recibo vem do mesmo escritor (buscado do SHA confiável): uma resposta ausente depois que o abridor rodou, ou que discorda da própria saída, é
   `OPEN_INCOMPLETE` (3), nunca run verde; um abridor que nem rodou é `HOLD`.
@@ -1363,8 +1363,8 @@ coloca fora da regra "só `workflow_dispatch`" da seção 3.1; a segurança vem 
 
 **Estado.** Os três foram instalados em `.github/workflows/` pelo PR #357, a partir dos moldes de `pipeline/hom/`, e têm
 contrato testado offline (`tests/contracts/test_identity_matrix_workflow_binding.py`, `test_artifact_retention.py`
-e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada só para `nodejs24`
-(`policies/promotion/HOM.json`: `enabled: true`). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
+e `test_workflow_dependencies.py`). A política de promoção HOM está habilitada para `dotnet10` e `nodejs24`
+(`policies/promotion/HOM.json`: `enabled: true`; a `dotnet10` entrou pelo #450). O run hospedado lido por este guia é o `promote-hom.yml` `47150577464`
 (tentativa 1, sobre a `develop` `94cf467e`, success), com leitura independente `PROMOTED` e aceite no #42 (comentário
 7399010511). É uma promoção, de uma unidade; não prova recorrência nem operação contínua da HOM.
 
@@ -1381,7 +1381,7 @@ repositório, nunca do texto do repositório.
 | `recover-hom.yml` | `Factory - recovery HOM controlado` | `release`, `source_op`, `reason`, `window` e, opcional, `recovery_operation` | Job `recover` (`pipeline/hom/hosted.py recover`) e job `read-back` (`hosted.py read-recovery`), sobre uma promoção HOM anterior, com o motivo registrado na janela |
 
 **O que depende de prova real.** A primeira execução DEV completa produz o resultado DEV admissível que a aprovação HOM
-exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada só para `nodejs24`; para outra
+exige; ela está demonstrada pelo run `47062837709` (#179, comentário 7372105461). A política HOM está habilitada para `dotnet10` e `nodejs24` (a `dotnet10` desde o #450); para outra
 unidade, estes workflows recusam sem promover.
 
 **O job `admit` e os três inputs da via automática (#367).** `approve-policy-hom.yml` e `promote-hom.yml` ganharam

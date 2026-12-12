@@ -38,7 +38,7 @@
 
 | Campo | Valor |
 | --- | --- |
-| Agente responsável | <Kiro Worker, Codex, Claude Code ou Owner> |
+| Agente responsável | <Kiro Worker, Codex, Claude Code, GitHub Copilot ou Owner> |
 | Revisor | <agente independente do responsável> |
 | Branch | `<branch>` |
 | Worktree | `<nome lógico>` |

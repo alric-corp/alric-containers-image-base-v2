@@ -82,6 +82,12 @@ subpackages:
 '''
 
 
+NODE22 = ('include: distroless/runtime.yaml\ncontents:\n  packages:\n    - image-base-nodejs-22\n\n'
+          'environment:\n  NODE_OPTIONS: --use-openssl-ca\n')
+NODE22_DEV = ('include: distroless/runtime.yaml\ncontents:\n  packages:\n    - image-base-nodejs-22\n    - npm\n    - busybox\n\n'
+              'environment:\n  NODE_OPTIONS: --use-openssl-ca\n')
+
+
 def write(root, files):
     for name, text in files.items():
         path = root / name
@@ -91,7 +97,7 @@ def write(root, files):
 
 def make_tree(root):
     write(root, {
-        'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {'nodejs22': {'origin': 'rota-alternativa'}}}),
+        'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}}),
         'pipeline/melange/image-base-go-1-26.yaml': RECIPE_GO,
         'pipeline/melange/image-base-java-21.yaml': RECIPE_JAVA,
         'pipeline/melange/image-base-nodejs-22.yaml': RECIPE_GO.replace('image-base-go-1-26', 'image-base-nodejs-22'),
@@ -108,6 +114,9 @@ def make_tree(root):
         'pipeline/frameworks/go1-26-dev.yaml': 'include: distroless/runtime.yaml\ncontents:\n  packages:\n    - go-1.26\n    - busybox\n',
         'pipeline/frameworks/java21.yaml': 'include: distroless/java.yaml\ncontents:\n  packages:\n    - openjdk-21-jre\n',
         'pipeline/frameworks/java21-dev.yaml': 'include: distroless/java.yaml\ncontents:\n  packages:\n    - openjdk-21\n    - openjdk-21-jre-base\n',
+        # the unit in use, as the real one: the route package in its frameworks, and no smoke declares it
+        'pipeline/frameworks/nodejs22.yaml': NODE22,
+        'pipeline/frameworks/nodejs22-dev.yaml': NODE22_DEV,
         'tools/smoke/go1-26/units': '# the units\ngo1-25\ngo1-26\n',
         'tools/smoke/java/units': '# the units\njava21\njava25\n',
     })
@@ -170,21 +179,62 @@ class DiscoveryTests(TreeCase):
         write(self.root, {'pipeline/frameworks/go1-26.yaml': 'include: distroless/missing.yaml\n'})
         self.assertFailure(rcb.CONTRACT, 'does not exist', rcb.discover, self.root)
 
-    def test_route_origins_must_be_a_map_of_units(self):
-        write(self.root, {'pipeline/route-origins.json': json.dumps({'units': ['nodejs22']})})
-        self.assertFailure(rcb.CONTRACT, 'no units map', rcb.discover, self.root)
+    def test_route_origins_out_of_the_canonical_contract_fail_closed(self):
+        """The declaration is read by the canonical parser of D42 (route_select): what it refuses, the job refuses."""
+        for units, fragment in ((['nodejs22'], 'route-origins.json: declaração fora do contrato'),
+                                ({'nodejs22': {}}, 'nodejs22: entrada sem origem'),
+                                ({'nodejs22': {'origin': 'rota'}}, "origem desconhecida 'rota'"),
+                                ({'go1-26': {'origin': 'wolfi', 'packages': ['x']}}, 'unidade wolfi não declara pacotes'),
+                                ({'nodejs22': {'origin': 'rota-alternativa'}}, 'rota sem lista válida de pacotes')):
+            with self.subTest(units=units):
+                write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': units})})
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.discover, self.root)
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.discover_in_use, self.root)
+        # the parser's own reader: a link is refused like a missing file
+        write(self.root, {'elsewhere.json': json.dumps({'schema_version': 1, 'units': {}})})
+        (self.root / 'pipeline/route-origins.json').unlink()
+        (self.root / 'pipeline/route-origins.json').symlink_to(self.root / 'elsewhere.json')
+        self.assertFailure(rcb.CONTRACT, 'declaração de origem ausente ou não regular', rcb.discover_in_use, self.root)
+        (self.root / 'pipeline/route-origins.json').unlink()
+        self.assertFailure(rcb.CONTRACT, 'declaração de origem ausente', rcb.discover_in_use, self.root)
+
+    def test_a_unit_declared_wolfi_is_an_alternative_route_like_one_left_out_never_a_route_in_use(self):
+        """Codex C, #217/7474689073: only the effective origin rota-alternativa makes a route in use. An explicit wolfi
+        is the same as no entry: the unit stays in discover, with its legs the right way round, and no reverse leg."""
+        before = rcb.discover(self.root)
+        legs_before = rcb.plan(self.root, 'push', [])['include']
+        write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {
+            'go1-26': {'origin': 'wolfi'}, 'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']}}})})
+        self.assertEqual(rcb.units_on_a_route(self.root), {'nodejs22'})
+        self.assertEqual(list(rcb.discover_in_use(self.root)), ['nodejs22'])
+        self.assertEqual(rcb.discover(self.root), before)
+        self.assertIn('go1-26', before)
+        self.assertEqual(rcb.plan(self.root, 'push', [])['include'], legs_before)
+        leg = rcb.Leg(self.root, 'go1-26', 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report', 'm', 'a',
+                      env=dict(ENV))
+        leg.stage_route()
+        self.assertFalse(leg.in_use)
+        self.assertFalse(leg.facts['in_use'])
 
 
 class RealTreeTests(unittest.TestCase):
     """The rules against the routes of this commit: what the hosted job will plan, and the swap of each real recipe."""
 
-    def test_every_route_of_the_repository_is_planned_and_the_units_in_use_are_not(self):
-        routes = rcb.discover(ROOT)
+    def test_every_route_of_the_repository_is_planned_and_the_units_in_use_only_as_such(self):
+        routes, in_use = rcb.discover(ROOT), rcb.discover_in_use(ROOT)
         self.assertGreaterEqual(len(routes), 7)
         self.assertEqual({route['family'] for route in routes.values()}, set(rcb.FAMILIES))
+        # discover, which the readers of the alternative routes use, never lists a unit in use (#217/7471787107)
         self.assertFalse({'nodejs22', 'dotnet10'} & set(routes))
+        # dotnet10 is of no known family yet: its leg comes in the second cut
+        self.assertEqual(list(in_use), ['nodejs22'])
+        self.assertEqual(in_use['nodejs22']['swaps'], {'nodejs-22': 'image-base-nodejs-22'})
+        # nodejs22 has no smoke (the D8 exclusion, B4 of the Owner), so it is not planned (#217/7472482699)
+        self.assertIsNone(in_use['nodejs22']['smoke'])
+        planned = [unit for unit, route in in_use.items() if route['smoke'] is not None]
         legs = rcb.plan(ROOT, 'push', [])['include']
-        self.assertEqual(len(legs), 2 * len(routes))
+        self.assertEqual(len(legs), 2 * (len(routes) + len(planned)))
+        self.assertNotIn('nodejs22', {leg['unit'] for leg in legs})
 
     def test_the_swap_rule_meets_every_real_recipe_and_framework(self):
         for unit, route in rcb.discover(ROOT).items():
@@ -236,7 +286,7 @@ class PlanTests(TreeCase):
         self.assertEqual([(leg['unit'], leg['arch'], leg['runner']) for leg in legs], [
             ('go1-26', 'x86_64', 'ubuntu-24.04'), ('go1-26', 'aarch64', 'ubuntu-24.04-arm'),
             ('java21', 'x86_64', 'ubuntu-24.04'), ('java21', 'aarch64', 'ubuntu-24.04-arm')])
-        self.assertEqual({leg['family'] for leg in legs}, {'go', 'java'})
+        self.assertEqual({leg['family'] for leg in legs}, {'go', 'java'})  # nodejs22, in use, has no smoke yet
 
     def test_a_pull_request_plans_the_routes_its_change_touches(self):
         cases = {
@@ -248,11 +298,16 @@ class PlanTests(TreeCase):
             ('pipeline/distroless/java.yaml',): ['java21'],
             ('pipeline/distroless/image-base.yaml',): ['go1-26', 'java21'],
             ('tools/smoke/java/Main.java',): ['java21'],
+            # the unit in use that no smoke declares is not planned, whatever of it changes
+            ('pipeline/frameworks/nodejs22-dev.yaml',): [],
+            ('pipeline/release/nodejs22/v22.23.5/PINS',): [],
             ('pipeline/melange/image-base-ca-certificates.yaml',): ['go1-26', 'java21'],
             ('pipeline/melange/keys/wolfi-signing.rsa.pub',): ['go1-26', 'java21'],
             ('.github/workflows/ci.yml',): ['go1-26', 'java21'],
             ('pipeline/scripts/route_ci_build.py',): ['go1-26', 'java21'],
             ('pipeline/route-origins.json',): ['go1-26', 'java21'],
+            # the canonical reader of the declaration decides which units are routes in use (#217/7474689073)
+            ('pipeline/scripts/route_select.py',): ['go1-26', 'java21'],
         }
         for changed, units in cases.items():
             with self.subTest(changed=changed):
@@ -1375,6 +1430,257 @@ class RouteReadinessTests(TreeCase):
         found = self.read()
         self.assertEqual((found['verdict'], found['validated']), ('FAILED', False))
         self.assertIn('aarch64: CONTRACT at parity: the route differs', found['reasons'])
+
+
+class InUseTests(TreeCase):
+    """The routes in use (#217/7471599173, cut 1 of #217/7471730903): planned and checked against the Wolfi packages they
+    replaced, and never seen by the readers of the alternative routes (#217/7471787107)."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.root, {'pipeline/release/nodejs22/PINS': f'version 1.26.11\ntarball node.tar.xz {GO_AMD}\n'})
+
+    def leg(self):
+        leg = rcb.Leg(self.root, 'nodejs22', 'x86_64', Path('/bin/false'), self.root / 'work', self.root / 'report', 'm', 'a',
+                      env=dict(ENV))
+        leg.stage_route()
+        return leg
+
+    def test_a_unit_in_use_of_a_known_family_is_found_with_its_reverse_swap_and_discover_never_lists_it(self):
+        routes = rcb.discover_in_use(self.root)
+        self.assertEqual(list(routes), ['nodejs22'])
+        self.assertEqual((routes['nodejs22']['swaps'], routes['nodejs22']['smoke'], routes['nodejs22']['in_use']),
+                         ({'nodejs-22': 'image-base-nodejs-22'}, None, True))
+        self.assertNotIn('nodejs22', rcb.discover(self.root))
+        self.assertNotIn('in_use', rcb.discover(self.root)['go1-26'])
+        # a unit in use of no known family is left for its own cut
+        write(self.root, {'pipeline/route-origins.json': json.dumps({'schema_version': 1, 'units': {
+            'nodejs22': {'origin': 'rota-alternativa', 'packages': ['image-base-nodejs-22']},
+            'dotnet10': {'origin': 'rota-alternativa', 'packages': ['factory-aspnet-10', 'factory-dotnet-10-sdk']}}})})
+        self.assertEqual(list(rcb.discover_in_use(self.root)), ['nodejs22'])
+        # one smoke folder is the smoke of the unit; two still fail closed
+        write(self.root, {'tools/smoke/nodejs22/units': 'nodejs22\n'})
+        self.assertEqual(rcb.discover_in_use(self.root)['nodejs22']['smoke'], 'nodejs22')
+        write(self.root, {'tools/smoke/other/units': 'nodejs22\n'})
+        self.assertFailure(rcb.CONTRACT, '2 smoke directories', rcb.discover_in_use, self.root)
+
+    def test_a_unit_in_use_without_its_recipe_anchors_or_frameworks_fails_closed(self):
+        for path, fragment in (('pipeline/melange/image-base-nodejs-22.yaml', 'no pipeline/melange/image-base-nodejs-22.yaml'),
+                               ('pipeline/release/nodejs22/check-recipe-pins.sh', 'check-recipe-pins.sh'),
+                               ('pipeline/frameworks/nodejs22-dev.yaml', 'nodejs22-dev.yaml')):
+            with self.subTest(path=path):
+                saved = (self.root / path).read_text()
+                (self.root / path).unlink()
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.discover_in_use, self.root)
+                self.assertFailure(rcb.CONTRACT, fragment, rcb.plan, self.root, 'push', [])
+                write(self.root, {path: saved})
+
+    def test_the_reference_puts_the_wolfi_package_back_and_takes_out_only_the_declared_variables(self):
+        leg = self.leg()
+        text, replaced = leg.reference_config('nodejs22-dev')
+        self.assertEqual(replaced, ['nodejs-22'])
+        self.assertEqual(text, NODE22_DEV.replace('image-base-nodejs-22', 'nodejs-22'))  # no IMAGE_ENV: the variables stay
+        # an exact version of the route package goes with it
+        write(self.root, {'pipeline/frameworks/nodejs22.yaml': NODE22.replace('image-base-nodejs-22', 'image-base-nodejs-22=22.23.5-r0')})
+        self.assertIn('    - nodejs-22\n', leg.reference_config('nodejs22')[0])
+        # a declared variable leaves the reference, only inside environment; an environment left empty goes
+        leg.image_env = {'NODE_OPTIONS': '--use-openssl-ca'}
+        text, _ = leg.reference_config('nodejs22')
+        self.assertNotIn('NODE_OPTIONS', text)
+        self.assertNotIn('environment:', text)
+        write(self.root, {'pipeline/frameworks/nodejs22.yaml': NODE22 + '  OTHER: 1\naccounts:\n  NODE_OPTIONS: kept\n'})
+        text, _ = leg.reference_config('nodejs22')
+        self.assertEqual(text.count('NODE_OPTIONS'), 1)
+        self.assertIn('environment:\n  OTHER: 1\naccounts:\n  NODE_OPTIONS: kept\n', text)
+        # a member without the route package is the reference as it is
+        write(self.root, {'pipeline/frameworks/nodejs22.yaml': 'include: distroless/runtime.yaml\n\nenvironment:\n  NODE_OPTIONS: x\n'})
+        self.assertEqual(leg.reference_config('nodejs22'), ('include: distroless/runtime.yaml\n\nenvironment:\n  NODE_OPTIONS: x\n', []))
+
+    def test_the_unit_as_it_is_is_the_route_side_and_the_reference_the_current_side(self):
+        leg = self.leg()
+        self.assertTrue(leg.facts['in_use'])
+        built = []
+
+        def image(member, variant, config):
+            built.append((member, variant, Path(config).read_text()))
+            return {'tar': self.root / 'x.tar', 'lock_sha256': 'l', 'packages': {}, 'tag': variant}
+        with mock.patch.object(leg, 'image', side_effect=image), mock.patch.object(leg, 'probe'), \
+                mock.patch.object(rcb, 'sha256_file', return_value='s'):
+            self.assertIn('as they are, against the Wolfi packages', leg.stage_images())
+        self.assertEqual([(member, variant) for member, variant, _ in built],
+                         [('nodejs22', 'route'), ('nodejs22', 'current'), ('nodejs22-dev', 'route'), ('nodejs22-dev', 'current')])
+        self.assertEqual(built[0][2], NODE22)
+        self.assertEqual(built[1][2], NODE22.replace('image-base-nodejs-22', 'nodejs-22'))
+        self.assertEqual(leg.facts['images']['nodejs22']['replaced'], ['nodejs-22'])
+
+    def test_a_unit_in_use_is_planned_only_once_a_smoke_declares_it(self):
+        """#217/7472482699: without a smoke the unit stays out of the plan; the change that declares one brings it in."""
+        self.assertNotIn('nodejs22', {leg['unit'] for leg in rcb.plan(self.root, 'push', [])['include']})
+        self.assertEqual(rcb.plan(self.root, 'pull_request', ['pipeline/frameworks/nodejs22.yaml'])['include'], [])
+        write(self.root, {'tools/smoke/nodejs22/units': 'nodejs22\n'})
+        legs = rcb.plan(self.root, 'push', [])['include']
+        self.assertEqual([(leg['unit'], leg['family']) for leg in legs if leg['unit'] == 'nodejs22'],
+                         [('nodejs22', 'nodejs'), ('nodejs22', 'nodejs')])
+        self.assertEqual({leg['unit'] for leg in rcb.plan(self.root, 'pull_request', ['tools/smoke/nodejs22/units'])['include']},
+                         {'nodejs22'})
+        self.assertEqual({leg['unit'] for leg in rcb.plan(self.root, 'pull_request', ['pipeline/frameworks/nodejs22-dev.yaml'])['include']},
+                         {'nodejs22'})
+
+    def test_a_unit_in_use_that_no_smoke_declares_fails_at_its_own_smoke(self):
+        leg = self.leg()
+        self.assertIsNone(leg.facts['smoke_dir'])
+        self.assertFailure(rcb.CONTRACT, 'no tools/smoke/*/units declares nodejs22', leg.stage_smoke)
+        self.assertEqual(rcb.route_paths(rcb.discover_in_use(self.root)['nodejs22'])[1], ('pipeline/release/nodejs22/', 'tools/smoke/'))
+
+    def test_passing_legs_of_a_unit_in_use_never_reach_the_readers_of_the_alternative_routes(self):
+        """Counter-proof of #217/7471787107: route_readiness, which the selector reads, answers NO_EVIDENCE for a unit
+        in use even when both of its legs passed in a push run; the summary carries the legs like any other."""
+        evidence = Path(self._dir.name) / 'evidence'
+        legs = [{'unit': 'nodejs22', 'family': 'nodejs', 'arch': arch, 'runner': spec['runner']} for arch, spec in rcb.ARCHES.items()]
+        with contextlib.ExitStack() as stack:
+            for name in rcb.STAGES[1:]:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', autospec=True, return_value='ok'))
+            for arch in rcb.ARCHES:
+                facts = rcb.Leg(self.root, 'nodejs22', arch, Path('/bin/false'), Path(self._dir.name) / 'w',
+                                evidence / f'factory-v2-route-ci-leg-nodejs22-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
+                self.assertEqual((facts['result'], facts['in_use'], facts['readiness']['verdict']), ('PASS', True, 'VALIDATED'))
+        summary, _ = rcb.summarize(legs, None, {'route-build': {'result': 'success'}}, evidence, ENV)
+        self.assertEqual((summary['result'], [row['unit'] for row in summary['legs']]), ('PASS', ['nodejs22', 'nodejs22']))
+        folder = evidence / 'factory-v2-route-ci-summary-r7-a2'
+        folder.mkdir(parents=True)
+        (folder / 'summary.json').write_text(json.dumps(summary))
+        found = rcb.route_readiness(evidence, self.root, 'nodejs22', RUN, max_age=None)
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('not a route of the D36 job', found['reasons'][0])
+
+
+
+class InUseReadinessTests(TreeCase):
+    """Cut 2 of #217/7471787107: ``route_readiness(..., in_use=True)`` reads the legs of a route in use bound to the run as it
+    binds an alternative route; only route_certification passes it, and with the default a unit in use stays no evidence."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.root, {'pipeline/release/nodejs22/PINS': f'version 1.26.11\ntarball node.tar.xz {GO_AMD}\n',
+                          'tools/smoke/nodejs22/units': 'nodejs22\n'})
+        self.evidence = Path(self._dir.name) / 'evidence'
+
+    def build(self, unit, family):
+        legs = [{'unit': unit, 'family': family, 'arch': arch, 'runner': spec['runner']} for arch, spec in rcb.ARCHES.items()]
+        with contextlib.ExitStack() as stack:
+            for name in rcb.STAGES[1:]:
+                stack.enter_context(mock.patch.object(rcb.Leg, f'stage_{name}', autospec=True, return_value='ok'))
+            for arch in rcb.ARCHES:
+                rcb.Leg(self.root, unit, arch, Path('/bin/false'), Path(self._dir.name) / 'w',
+                        self.evidence / f'factory-v2-route-ci-leg-{unit}-{arch}-r7-a2', 'm', 'a', env=dict(ENV)).execute()
+        summary, _ = rcb.summarize(legs, None, {'route-build': {'result': 'success'}}, self.evidence, ENV)
+        folder = self.evidence / 'factory-v2-route-ci-summary-r7-a2'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'summary.json').write_text(json.dumps(summary))
+        return summary
+
+    def read(self, unit='nodejs22', **kwargs):
+        kwargs.setdefault('max_age', None)
+        return rcb.route_readiness(self.evidence, self.root, unit, RUN, **kwargs)
+
+    def flip(self, unit, arch, value):
+        report = self.evidence / f'factory-v2-route-ci-leg-{unit}-{arch}-r7-a2' / f'route-ci-{unit}-{arch}.json'
+        data = json.loads(report.read_text())
+        data['in_use'] = value
+        report.write_text(json.dumps(data))
+
+    def test_the_legs_of_a_route_in_use_are_read_with_in_use_and_never_by_the_default(self):
+        self.assertEqual(self.build('nodejs22', 'nodejs')['result'], 'PASS')
+        found = self.read(in_use=True)
+        self.assertEqual((found['verdict'], found['validated'], found['reasons']), ('VALIDATED', True, []))
+        self.assertEqual((found['evidence']['revision'], set(found['evidence']['legs'])), (ENV['GITHUB_SHA'], set(rcb.ARCHES)))
+        self.assertEqual(set(found['evidence']['wolfi']), set(rcb.ARCHES))
+        self.assertEqual(found['evidence']['inputs_sha256'], rcb.inputs_digest(self.root, rcb.discover_in_use(self.root)['nodejs22']))
+        # the counter-proof of #217/7471787107, now with the legs planned: the default (the selector's) stays no evidence
+        for kwargs in ({}, {'in_use': False}):
+            with self.subTest(kwargs=kwargs):
+                found = self.read(**kwargs)
+                self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+                self.assertIn('nodejs22 is not a route of the D36 job', found['reasons'][0])
+        # the same binding as an alternative route: a changed input after the run leaves no evidence
+        recipe = self.root / 'pipeline/melange/image-base-nodejs-22.yaml'
+        recipe.write_text(recipe.read_text() + '# changed\n')
+        self.assertIn('the inputs of the route changed since the run', self.read(in_use=True)['reasons'][0])
+
+    def test_in_use_reads_only_a_route_in_use_with_its_smoke(self):
+        self.build('go1-26', 'go')
+        self.assertTrue(self.read('go1-26')['validated'])
+        found = self.read('go1-26', in_use=True)
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('go1-26 is not a route in use of the D36 job', found['reasons'][0])
+        (self.root / 'tools/smoke/nodejs22/units').unlink()
+        found = self.read(in_use=True)
+        self.assertEqual(found['verdict'], 'NO_EVIDENCE')
+        self.assertIn('no tools/smoke/*/units declares nodejs22', found['reasons'][0])
+        for value in (1, 'true', None):
+            with self.subTest(in_use=value):
+                self.assertEqual(self.read(in_use=value)['reasons'], ['in_use is True or False'])
+
+    def test_a_report_counts_only_for_the_direction_it_was_asked_for(self):
+        self.build('nodejs22', 'nodejs')
+        self.build('go1-26', 'go')
+        self.flip('nodejs22', 'aarch64', False)
+        found = self.read(in_use=True)
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('aarch64: the leg compared the other way round', found['reasons'][0])
+        self.flip('go1-26', 'x86_64', True)
+        found = self.read('go1-26')
+        self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+        self.assertIn('x86_64: the leg compared the other way round', found['reasons'][0])
+        # a report written before the routes in use has no in_use: it is an alternative route's, as it was
+        self.flip('go1-26', 'x86_64', None)
+        report = self.evidence / 'factory-v2-route-ci-leg-go1-26-x86_64-r7-a2' / 'route-ci-go1-26-x86_64.json'
+        data = json.loads(report.read_text())
+        del data['in_use']
+        report.write_text(json.dumps(data))
+        self.assertNotIn('other way round', ' '.join(self.read('go1-26')['reasons']))
+
+    def test_a_direction_that_is_not_true_or_false_is_evidence_of_neither(self):
+        """#217/7490539779: a leg states its direction as true or false, or not at all (a report from before the routes in use,
+        an alternative route's). Any other value states none, so neither reader takes the leg, whichever way it was asked."""
+        for unit, family, kwargs, good in (('go1-26', 'go', {}, False), ('nodejs22', 'nodejs', {'in_use': True}, True)):
+            self.build(unit, family)  # the summary of the run is this unit's
+            self.assertTrue(self.read(unit, **kwargs)['validated'])
+            for value in ('true', 'false', 1, 0, 1.0, None, [], {}):
+                with self.subTest(value=value, unit=unit):
+                    self.flip(unit, 'x86_64', value)
+                    found = self.read(unit, **kwargs)
+                    self.assertEqual((found['verdict'], found['validated']), ('NO_EVIDENCE', False))
+                    self.assertEqual(found['reasons'], [f'x86_64: the leg states no direction (in_use {value!r} is not true or false)'])
+                    self.flip(unit, 'x86_64', good)
+                    self.assertTrue(self.read(unit, **kwargs)['validated'])
+            # the control: the absent field is an alternative route's leg, and only that
+            report = self.evidence / f'factory-v2-route-ci-leg-{unit}-x86_64-r7-a2' / f'route-ci-{unit}-x86_64.json'
+            data = json.loads(report.read_text())
+            del data['in_use']
+            report.write_text(json.dumps(data))
+            found = self.read(unit, **kwargs)
+            if good:
+                self.assertEqual(found['reasons'], ['x86_64: the leg compared the other way round (in_use False)'])
+            else:
+                self.assertEqual((found['verdict'], found['validated'], found['reasons']), ('VALIDATED', True, []))
+
+    def test_only_the_certification_view_passes_in_use(self):
+        """#217/7471787107: only route_certification.py passes in_use; the selector, the decision and the self-healing
+        planner read route_readiness with the default, so a unit in use never reaches decide as evidence of a switch."""
+        callers = {}
+        for folder in ('pipeline', 'tools', '.github'):
+            for path in sorted((ROOT / folder).rglob('*')):
+                if path.suffix not in ('.py', '.yml', '.yaml', '.sh') or not path.is_file() or 'tests' in path.parts:
+                    continue
+                text = path.read_text(encoding='utf-8', errors='replace')
+                if 'route_readiness(' in text and path.name != 'route_ci_build.py':
+                    callers[str(path.relative_to(ROOT))] = 'in_use=' in text
+        self.assertIn('pipeline/scripts/route_certification.py', callers)
+        self.assertIn('pipeline/scripts/self_healing_route_inputs.py', callers)
+        self.assertEqual(sorted(name for name, passes in callers.items() if passes), ['pipeline/scripts/route_certification.py'])
+        calls = re.findall(r'rcb\.route_readiness\(([^\n]*)\)', (ROOT / 'pipeline/scripts/route_certification.py').read_text())
+        self.assertEqual(sorted('in_use=True' in call for call in calls), [False, True])
 
 
 if __name__ == '__main__':

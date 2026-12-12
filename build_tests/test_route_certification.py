@@ -162,6 +162,64 @@ class AlternativeRoutesTests(unittest.TestCase):
             self.assertEqual(rc.alternative_routes(ROOT, None, None, max_age=None), {'state': 'STOP', 'reason': 'no anchors', 'units': {}})
 
 
+
+class InUseComparisonTests(unittest.TestCase):
+    """Cut 2 of #217/7471787107: the D36 comparison of a route in use is route_readiness(..., in_use=True) over the same run;
+    a VALIDATED comparison closes only the parity gap, and a route in use is never certified."""
+    RUN = AlternativeRoutesTests.RUN
+    NOW = datetime(2026, 12, 6, 19, 0, tzinfo=timezone.utc)
+
+    def with_legs(self):
+        found = rcb.discover_in_use(ROOT)
+        found['nodejs22'] = dict(found['nodejs22'], smoke='nodejs22')   # as once a smoke declares it (B4)
+        return mock.patch.object(rcb, 'discover_in_use', return_value=found)
+
+    def view(self, verdict, validated, evidence=Path('/evidence'), run=RUN):
+        calls = []
+
+        def readiness(evidence, root, unit, run, *, max_age, now=None, in_use=False):
+            calls.append((unit, in_use, max_age, now))
+            answer = (verdict, validated) if in_use else ('NO_EVIDENCE', False)
+            return {'unit': unit, 'verdict': answer[0], 'validated': answer[1], 'evidence': {'revision': 'f' * 40},
+                    'reasons': [] if answer[0] == 'VALIDATED' else ['a reason of the reader']}
+        with self.with_legs(), mock.patch.object(rcb, 'route_readiness', side_effect=readiness):
+            view = rc.certification(ROOT, evidence, run, max_age=timedelta(hours=48), now=self.NOW)
+        return view, calls
+
+    def test_a_route_in_use_with_legs_is_read_with_in_use_over_the_same_run_and_is_never_certified(self):
+        view, calls = self.view('VALIDATED', True)
+        self.assertEqual([call for call in calls if call[1]], [('nodejs22', True, timedelta(hours=48), self.NOW)])
+        self.assertEqual(sorted(call[0] for call in calls if not call[1]), sorted(rcb.discover(ROOT)))
+        row = view['in_use']['units']['nodejs22']
+        self.assertEqual((row['d36']['verdict'], row['d36']['validated'], row['d36']['evidence']), ('VALIDATED', True, {'revision': 'f' * 40}))
+        # the comparison with Wolfi is proved; the SCAN of the payload and HOM are not: never certified
+        self.assertNotIn(rc.IN_USE_PARITY, row['missing'])
+        self.assertEqual(row['missing'][-2:], list(rc.IN_USE_MISSING[:2]))
+        self.assertIs(row['certified'], False)
+        self.assertNotIn('nodejs22', view['certified'])
+        self.assertEqual(view['in_use']['units']['dotnet10']['d36']['reason'], rc.IN_USE_COMPARISON['other_family'])
+        self.assertIn(rc.IN_USE_PARITY, view['in_use']['units']['dotnet10']['missing'])
+        line = next(line for line in rc.markdown(view).splitlines() if line.startswith('| nodejs22 |'))
+        self.assertIn('| VALIDATED |', line)
+        self.assertEqual(line.split(' | ')[2], 'no')
+
+    def test_a_comparison_short_of_validated_keeps_the_parity_gap(self):
+        for verdict, validated in (('DELIVERED_NOT_VALIDATED', False), ('FAILED', False), ('NO_EVIDENCE', False),
+                                   ('NO_EVIDENCE', True), ('DELIVERED_NOT_VALIDATED', True)):
+            with self.subTest(verdict=verdict, validated=validated):
+                row = self.view(verdict, validated)[0]['in_use']['units']['nodejs22']
+                self.assertEqual(row['d36']['verdict'], verdict)
+                self.assertIn(rc.IN_USE_PARITY, row['missing'])
+                self.assertIs(row['certified'], False)
+
+    def test_without_a_run_a_route_in_use_with_legs_is_no_evidence_and_the_reader_is_not_called(self):
+        view, calls = self.view('VALIDATED', True, evidence=None, run=None)
+        self.assertEqual(calls, [])
+        row = view['in_use']['units']['nodejs22']
+        self.assertEqual((row['d36']['verdict'], row['d36']['reason']), ('NO_EVIDENCE', rc.IN_USE_COMPARISON['no_run']))
+        self.assertIn(rc.IN_USE_PARITY, row['missing'])
+
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -185,7 +243,13 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual((view['schema'], view['run']), (rc.SCHEMA, None))
         self.assertTrue(all(answer['verdict'] == 'NO_EVIDENCE' for answer in view['alternative']['units'].values()))
         text = (self.folder / 'view.md').read_text()
-        self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | Missing proofs |', text)
+        self.assertIn('| Route in use | Status | Certified | Evidence | Real release | Pinned versions | D36 comparison | Missing proofs |',
+                      text)
+        # cut 1 of #217/7471730903: nodejs22 has no smoke, so no leg (#217/7472482699); dotnet10 is cut 2
+        self.assertEqual({unit: (row['d36']['verdict'], row['d36']['reason']) for unit, row in view['in_use']['units'].items()},
+                         {'dotnet10': ('NO_EVIDENCE', rc.IN_USE_COMPARISON['other_family']),
+                          'nodejs22': ('NO_EVIDENCE', rc.IN_USE_COMPARISON['no_smoke'])})
+        self.assertTrue(all(row['certified'] is False for row in view['in_use']['units'].values()))
         self.assertEqual(view['certified'], [])          # no run: nothing is certified
         self.assertIn('Not proved by this view:', text)
         self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['view.json', 'view.md'])

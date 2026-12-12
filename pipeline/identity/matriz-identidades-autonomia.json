@@ -39,6 +39,9 @@
     "secret_read_exempt_actions": {
       "S-1": ["secretsmanager:GetSecretValue"]
     },
+    "secret_read_exempt_workflows": {
+      "S-1": ["mechanical-update-open.yml", "mechanical-update.yml"]
+    },
     "production_classes": ["P-1", "P-2", "P-3", "P-4a", "P-4b", "P-4c", "X-1", "H-1", "H-2", "H-3", "H-4", "H-5", "H-6"]
   },
   "role": {
@@ -70,6 +73,7 @@
       {"id": "TE-1r", "sid": "Ki10ConformanceRead", "resource_class": "repositorio de conformidade ECR", "actions": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]},
       {"id": "TE-1w", "sid": "Ki10ConformanceWrite", "resource_class": "repositorio de conformidade ECR", "actions": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:CompleteLayerUpload", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]},
       {"id": "TE-2", "sid": "Ki10ConformanceRead", "resource_class": "nome reservado ausente do ECR de conformidade", "actions": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"]},
+      {"id": "S-1", "sid": "MergeCredentialSecretRead", "resource_class": "um unico segredo do Secrets Manager (a credencial de merge, #218), so leitura do valor (JSON com a chave github_pat, versao AWSCURRENT), sem escrita, sem listagem e sem outro segredo", "actions": ["secretsmanager:GetSecretValue"]},
       {"id": "TE-3", "sid": "Ki11TestRepositories", "resource_class": "repositorios de teste do prefixo da KI-11", "actions": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage", "ecr:BatchGetImage", "ecr:CompleteLayerUpload", "ecr:CreateRepository", "ecr:DeleteRepository", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart"]}
     ]
   },
@@ -115,7 +119,7 @@
     {"id": "independent_verification", "env": "DEV", "read_only": true, "status": "sem AWS; ci verifica PRs; hom-d57-readback verifica na develop protegida o recibo da HOM, com contents: read e issues: read, e registra o resultado no resumo da tentativa", "workflows": ["ci.yml", "hom-d57-readback.yml"], "needs": {}},
     {"id": "consumer_smoke", "env": "DEV", "read_only": true, "status": "DEV completo; le o registro do release por S3 GetObject (P-2) e ListBucket (P-1); o X-1 serve tambem a esta funcao (a CL-10 4.7 cita so a assinatura)", "workflows": ["consumer-smoke-dev.yml"],
      "needs": {"P-1": ["s3:ListBucket"], "P-2": ["s3:GetObject"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories"], "P-4c": ["ecr:GetDownloadUrlForLayer"], "X-1": ["ecr:GetAuthorizationToken"]}},
-    {"id": "auto_merge", "env": "DEV", "read_only": true, "status": "sem AWS; nenhum codigo de PR roda com credencial AWS nem com a credencial de merge (V-6); a credencial de merge e a PAT FACTORY_MECHANICAL_UPDATE_PAT (D19-R2), so no job merge de mechanical-update.yml e no job open de mechanical-update-open.yml (mesmo Environment, dois jobs separados)", "workflows": ["mechanical-update.yml", "mechanical-update-open.yml"], "needs": {}},
+    {"id": "auto_merge", "env": "DEV", "read_only": true, "status": "A credencial de merge e a PAT da D19-R2, guardada so no Secrets Manager e lida pela role compartilhada por OIDC, sem Environment (A3 definitiva); a unica permissao AWS da funcao e a leitura do valor desse segredo (classe S-1). Nenhum codigo de PR roda com credencial AWS nem com a credencial de merge (V-6). Os dois workflows sao so por workflow_dispatch; so o job merge de mechanical-update.yml e o job open de mechanical-update-open.yml obtem token e leem o segredo, e so a etapa do wrapper recebe o valor. O verificador sinaliza (V-4) qualquer outra funcao que use a classe S-1, mas nao prova que o segredo e um so. O segredo e um JSON com a chave github_pat, na versao AWSCURRENT; a estrutura consta aqui sem valor, ARN nem conta.", "workflows": ["mechanical-update.yml", "mechanical-update-open.yml"], "needs": {"S-1": ["secretsmanager:GetSecretValue"]}},
     {"id": "build_publish", "env": "DEV", "read_only": false, "status": "DEV: o preflight le a classe P-1 antes de publicar e exige PASS", "workflows": ["build-scan-publish-dev.yml"],
      "needs": {"P-1": ["s3:GetBucketPolicy", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucket"], "P-4a": ["ecr:BatchGetImage", "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:PutImage"], "P-4b": ["ecr:BatchCheckLayerAvailability", "ecr:CompleteLayerUpload", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart"]}},
     {"id": "sign", "env": "DEV", "read_only": false, "status": "DEV completo", "workflows": ["sign-dev.yml"],
@@ -166,8 +170,8 @@
     {"file": "ki08-s3-conformance.yml", "function": "conformance_tests", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "ki10-ecr-conformance.yml", "function": "conformance_tests", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "ki11-ecr-model-conformance.yml", "function": "conformance_tests", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
-    {"file": "mechanical-update.yml", "function": "auto_merge", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
-    {"file": "mechanical-update-open.yml", "function": "auto_merge", "triggers": ["workflow_dispatch"], "id_token": false, "assumes_role": false},
+    {"file": "mechanical-update.yml", "function": "auto_merge", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
+    {"file": "mechanical-update-open.yml", "function": "auto_merge", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "promote-dev.yml", "function": "promote_dev", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "promote-hom.yml", "function": "promote_hom", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
     {"file": "recover-hom.yml", "function": "recover_hom", "triggers": ["workflow_dispatch"], "id_token": true, "assumes_role": true},
@@ -199,6 +203,7 @@
     {"id": "G-5", "env": "DEV", "title": "O usuario IAM observou a inclusao da leitura de lifecycle na inline DEV. A releitura apos consistencia pela sessao temporaria SSO DEV esta pendente. O efeito das permissoes exige reconciliacao por escopo", "adjustment": "texto: read-back do owner, conforme CL-10 4.10 (a role nao le a si mesma: sem IAM). Efeito: observacao de um workflow hospedado so de leitura que chama cada acao de leitura com a role e grava ALLOWED, DENIED ou ERROR; a coordenacao compara o arquivo com a matriz por --observations (E-1 a E-4), sem credencial pessoal. Escritas nao se sondam: a prova e a execucao real do workflow dono"},
     {"id": "G-6", "env": "DEV", "status": "APLICADA_AGUARDA_SSO_E_D54", "title": "s3:GetLifecycleConfiguration consta na classe P-1 da inline DEV", "adjustment": "Prova A 45619797880 observou DENIED antes do ajuste. Em 2026-11-30 um usuario IAM com chave permanente aplicou e releu imediatamente a acao no bucket de registros DEV. A confirmacao administrativa requer releitura apos consistencia por sessao temporaria do IAM Identity Center na conta DEV. A primeira execucao D54 elegivel mede o acesso do preflight."},
     {"id": "G-7", "env": "HOM", "title": "O mesmo preflight de retencao em HOM precisa de s3:GetLifecycleConfiguration no bucket de registros de HOM", "adjustment": "Ação em H-1 conferida na inline pelo D57. A observação do preflight operacional pertence à execução de promoção."},
-    {"id": "G-8", "env": "HOM", "title": "promocao-hom-ki-27 lista s3:GetBucketObjectLockConfiguration e s3:GetEncryptionConfiguration entre as acoes do bucket HOM; a D59 4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a))", "adjustment": "H-1 inclui as duas leituras. A inline foi conferida pelo D57. A fundação observada registra SSE-S3/AES256."}
+    {"id": "G-8", "env": "HOM", "title": "promocao-hom-ki-27 lista s3:GetBucketObjectLockConfiguration e s3:GetEncryptionConfiguration entre as acoes do bucket HOM; a D59 4 decide sem Object Lock (RD-07(a)) e sem KMS (RD-08(a))", "adjustment": "H-1 inclui as duas leituras. A inline foi conferida pelo D57. A fundação observada registra SSE-S3/AES256."},
+    {"id": "G-9", "env": "DEV", "title": "A classe S-1 (leitura do segredo da credencial de merge) e acessivel a qualquer job que assuma a role compartilhada, nao so ao auto_merge", "adjustment": "nenhum na role: a decisao A3 definitiva usa a role e o OIDC existentes, sem Environment e sem role isolada. A trust nao distingue workflow nem Environment (R-ISOL), entao so a matriz e o verificador (V-4, V-5, V-6) sinalizam o uso fora de auto_merge, e o verificador nao prova que o segredo e um so (isso e da politica inline da role, ato do Owner). O risco residual e o mesmo de G-4, agora tambem para a credencial de merge. Compensam os controles C-1 a C-5, a protecao da branch padrao e o escopo minimo da PAT (D19-R2)."}
   ]
 }
