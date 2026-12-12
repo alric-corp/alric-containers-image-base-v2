@@ -355,6 +355,139 @@ class SelfCheckTests(unittest.TestCase):
         self.assertEqual(summary["model_cross_check"], "passed")
 
 
+class Te3PairTests(Sweep):
+    """E-5, ecr:BatchCheckLayerAvailability@TE-3: the read of a layer the SC-M08 repository holds. Its result is a
+    record of its own: the pair counts only for an HTTP status of exactly 200 that reports the digest of a
+    layer (not the config) AVAILABLE with no failure, and nothing that happens to this read changes the
+    M/H verdict of SC-M08 or SC-H-20, which share the scenario."""
+
+    IDS = {"SC-M08", "SC-H-20"}
+
+    def run_ids(self, ecr=None, ids=None):
+        ecr = ecr or support.ModelEcrClient()
+        catalog = [sc for sc in scenarios.all_scenarios() if sc.id in (ids or self.IDS)]
+        preimages = rb.BlobPreimages()
+        with preimages.recording():
+            rows, failed = harness.run_real_catalog(catalog, ecr=ecr, config=support.config(),
+                                                    preimages=preimages, masker=rb.Masker(support.config()),
+                                                    sleep=lambda s: None, clock=lambda: 0.0, reread_delays=(0,))
+        return {row["id"]: row for row in rows}, harness.real_exit(rows, failed), ecr
+
+    def answering(self, change):
+        ecr = support.ModelEcrClient()
+        original = ecr.batch_check_layer_availability
+
+        def changed(**params):
+            return change(original(**params), params)
+        ecr.batch_check_layer_availability = changed
+        return ecr
+
+    def assert_verdicts_untouched(self, rows, code):
+        self.assertEqual({rows[i]["class"] for i in self.IDS}, {"CONFORMS"})
+        self.assertEqual(code, harness.EXIT_OK)
+        for ident in self.IDS:
+            self.assertNotIn("inconclusive", [event["kind"] for event in rows[ident]["events"]])
+
+    def test_the_layer_of_the_manifest_reported_available_with_a_200_counts_and_sits_in_its_own_field(self):
+        rows, code, ecr = self.run_ids()
+        self.assert_verdicts_untouched(rows, code)
+        te3 = rows["SC-M08"]["te3"]
+        child = scenarios.IMG["A"].child_manifests()[0]
+        self.assertEqual((te3["pair"], te3["result"], te3["status"], te3["availability"], te3["failures"]),
+                         (rb.TE3_PAIR, "OBSERVED", 200, "AVAILABLE", 0))
+        self.assertEqual(te3["layer_digest"], child.layer_digest)       # a layer ...
+        self.assertNotEqual(te3["layer_digest"], child.config_digest)   # ... never the config
+        self.assertNotIn("te3", rows["SC-H-20"])                        # the shared scenario is read back once
+        self.assertEqual(rows["SC-M08"]["verdict"]["status"], "PASS")
+
+    def test_one_read_of_one_layer_digest_after_the_seeding_and_before_the_teardown(self):
+        rows, _, ecr = self.run_ids()
+        names = [operation for operation, _ in ecr.calls]
+        self.assertEqual(names.count("batch_check_layer_availability"), 1)
+        index = names.index("batch_check_layer_availability")
+        params = ecr.calls[index][1]
+        self.assertEqual(set(params), {"registryId", "repositoryName", "layerDigests"})
+        self.assertEqual(params["registryId"], support.ACCOUNT)
+        self.assertTrue(params["repositoryName"].startswith(support.PREFIX + support.RUN_TOKEN + "-s"))
+        self.assertEqual(params["layerDigests"], [rows["SC-M08"]["te3"]["layer_digest"]])
+        self.assertLess(names.index("complete_layer_upload"), index)
+        self.assertLess(index, names.index("delete_repository"))
+        self.assertEqual(rows["SC-M08"]["requests"]["BatchCheckLayerAvailability"], 1)
+        self.assertNotIn("BatchCheckLayerAvailability", rows["SC-H-20"]["requests"])
+        self.assertEqual(rows["SC-M08"]["cleanup"]["created"].__len__(), 1)   # no repository created for the probe
+
+    def test_a_status_other_than_200_does_not_count_and_does_not_touch_the_verdicts(self):
+        for status in (201, 202):
+            with self.subTest(status=status):
+                def with_status(answer, p, status=status):
+                    return dict(answer, ResponseMetadata={"HTTPStatusCode": status, "RetryAttempts": 0})
+                rows, code, _ = self.run_ids(self.answering(with_status))
+                self.assert_verdicts_untouched(rows, code)
+                te3 = rows["SC-M08"]["te3"]
+                self.assertEqual((te3["result"], te3["status"]), ("DIVERGES", status))
+                self.assertIn("not exactly 200", te3["reason"])
+
+    def test_an_answer_that_is_not_exactly_the_layer_available_diverges_in_its_own_field_only(self):
+        other = "sha256:" + "0" * 64
+        for label, change in (
+                ("unavailable", lambda a, p: dict(a, layers=[dict(l, layerAvailability="UNAVAILABLE") for l in a["layers"]])),
+                ("archived", lambda a, p: dict(a, layers=[dict(l, layerAvailability="ARCHIVED") for l in a["layers"]])),
+                ("another digest", lambda a, p: dict(a, layers=[dict(l, layerDigest=other) for l in a["layers"]])),
+                ("no layer", lambda a, p: dict(a, layers=[])),
+                ("a failure", lambda a, p: dict(a, failures=[{"layerDigest": p["layerDigests"][0],
+                                                              "failureCode": "MissingLayerDigest"}]))):
+            with self.subTest(answer=label):
+                rows, code, _ = self.run_ids(self.answering(change))
+                self.assert_verdicts_untouched(rows, code)
+                self.assertEqual(rows["SC-M08"]["te3"]["result"], "DIVERGES")
+
+    def test_a_403_or_an_error_on_the_read_changes_neither_m_08_nor_h_20(self):
+        for status, name, expected in ((403, "AccessDeniedException", "INCONCLUSIVE"),
+                                       (400, "ThrottlingException", "INCONCLUSIVE"),
+                                       (400, "LayersNotFoundException", "DIVERGES")):
+            with self.subTest(code=name):
+                def refuse(answer, p, status=status, name=name):
+                    raise support.client_error(name, status, "BatchCheckLayerAvailability")
+                rows, code, _ = self.run_ids(self.answering(refuse))
+                self.assert_verdicts_untouched(rows, code)
+                self.assertEqual(rows["SC-M08"]["te3"]["result"], expected)
+                self.assertEqual(rows["SC-M08"]["verdict"]["status"], "PASS")
+                self.assertEqual(rows["SC-H-20"]["verdict"]["status"], "PASS")
+
+    def test_a_diverging_m_08_does_not_stop_the_read_and_the_read_does_not_change_it(self):
+        ecr = support.ModelEcrClient()
+        original = ecr.put_image
+
+        def other_digest(**params):
+            answer = original(**params)
+            answer["image"] = dict(answer["image"], imageId=dict(answer["image"]["imageId"],
+                                                                 imageDigest="sha256:" + "0" * 64))
+            return answer
+        ecr.put_image = other_digest
+        rows, _, _ = self.run_ids(ecr, ids={"SC-M08"})
+        self.assertEqual(rows["SC-M08"]["class"], "DIVERGES")
+        self.assertEqual(rows["SC-M08"]["te3"]["result"], "OBSERVED")   # the read is the layer, not the put
+
+    def test_the_report_carries_the_pair_apart_from_the_counts_and_the_exit(self):
+        code, report, _ = self.sweep()
+        self.assertEqual(code, harness.EXIT_OK)
+        self.assertEqual(report["e5_pairs"], {rb.TE3_PAIR: "OBSERVED"})
+        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+        refused = self.answering(lambda a, p: (_ for _ in ()).throw(
+            support.client_error("AccessDeniedException", 403, "BatchCheckLayerAvailability")))
+        code, report, _ = self.sweep(refused)
+        self.assertEqual(code, harness.EXIT_OK)                         # the verdicts are the same
+        self.assertEqual(report["e5_pairs"], {rb.TE3_PAIR: "INCONCLUSIVE"})
+        self.assertEqual(report["counts"], {"CONFORMS": 49, "NOT_EXECUTED": 24})
+
+    def test_no_scenario_is_added_to_the_catalog_for_the_pair(self):
+        catalog = scenarios.all_scenarios()
+        self.assertEqual(len(catalog), 73)
+        self.assertIn(rb.TE3_SCENARIO, {sc.id for sc in catalog})
+        self.assertNotIn(rb.TE3_SCENARIO, rb.PHASE1_NOT_EXECUTED)
+        self.assertEqual(harness.phase1_self_check(catalog), [])
+
+
 class SelectionTests(unittest.TestCase):
     def run_module(self, *argv):
         code = ("import sys, runpy; sys.argv = ['harness'] + sys.argv[1:]\n"

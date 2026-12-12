@@ -222,6 +222,8 @@ class FakeEcr:
         self.repositories = {name: {'mutability': mutability, 'exclusions': exclusions} for name in repositories}
         self.images = {}       # (repository, digest) -> {'manifest', 'type', 'tags'}
         self.layers = set()    # (repository, digest)
+        self.layer_availability = 'AVAILABLE'  # what BatchCheckLayerAvailability says of a stored layer
+        self.layer_status = 200                # the HTTP status of its answer
         self.uploads = {}
         self.calls = []        # (operation, params)
         self.identical_push = identical_push
@@ -424,6 +426,18 @@ class FakeEcr:
         self.layers.add((upload['repository'], digest))
         return 200, {'registryId': ACCOUNT, 'repositoryName': upload['repository'], 'uploadId': params['uploadId'],
                      'layerDigest': digest}
+
+    def BatchCheckLayerAvailability(self, params):
+        repository = self._repository(params)
+        if repository is None:
+            return self._err(400, 'RepositoryNotFoundException', 'The repository does not exist')
+        layers, failures = [], []
+        for digest in params.get('layerDigests') or []:
+            if (repository, digest) in self.layers:
+                layers.append({'layerDigest': digest, 'layerAvailability': self.layer_availability})
+            else:
+                layers.append({'layerDigest': digest, 'layerAvailability': 'UNAVAILABLE'})
+        return self.layer_status, {'layers': layers, 'failures': failures}
 
     def BatchDeleteImage(self, params):
         repository = self._repository(params)

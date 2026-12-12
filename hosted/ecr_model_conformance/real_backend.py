@@ -227,6 +227,11 @@ def repository_name_problems(name: str, prefix: str) -> list:
     return problems
 
 
+# E-5, TE-3: the scenario whose repository is read back with BatchCheckLayerAvailability, and the pair it decides.
+TE3_PAIR = "ecr:BatchCheckLayerAvailability@TE-3"
+TE3_SCENARIO = "SC-M08"
+
+
 # -- scenarios the real backend does not run --------------------------------------------------------
 # Each is NOT_EXECUTED in phase 1, with the reason; none is ever counted as observed. The harness
 # self-check proves every id exists in the catalog and covers controls.NOT_EXECUTED_IN_PHASE1.
@@ -767,6 +772,53 @@ class RealBackend(ConformanceBackend):
 
     def batch_check_layer_availability(self, account, region, **params):
         return self._read("batch_check_layer_availability", account, region, params)
+
+    def layer_probe(self, account, region, repository_name, digest) -> dict:
+        """E-5, TE-3: read one seeded layer back, for the receipt only.
+
+        The result is a record of its own and never part of the scenario's verdict: the events this call
+        raises (an answer that does not conclude, a retry, a guard) are removed from the scenario's events
+        and described here, so a 403 or an error on this read cannot change the M/H result of the scenario
+        that carries it. The pair counts (``OBSERVED``) only for an HTTP status of exactly 200 that reports
+        ``digest`` AVAILABLE with no failure; ``DIVERGES`` for any other answer that concluded;
+        ``INCONCLUSIVE`` for one that did not; ``NOT_OBSERVED`` when it was not made.
+        """
+        result = {"pair": TE3_PAIR, "layer_digest": digest, "result": "NOT_OBSERVED", "status": None,
+                  "availability": None, "failures": None, "reason": ""}
+        if self.stopped:
+            result["reason"] = "the run is stopped"
+            return result
+        events_mark, calls_mark = len(self.events), len(self.calls)
+        outcome = None
+        try:
+            outcome = self.batch_check_layer_availability(account, region, repositoryName=repository_name,
+                                                          layerDigests=[digest])
+        except (Inconclusive, HarnessFault, RunStopped) as error:
+            result.update(result="INCONCLUSIVE", reason=type(error).__name__)
+        kinds = [event.kind for event in self.events[events_mark:]]
+        del self.events[events_mark:]
+        call = self.calls[calls_mark] if len(self.calls) > calls_mark else {}
+        result["status"] = call.get("status")
+        if outcome is None:
+            return result
+        if kinds:
+            result.update(result="INCONCLUSIVE", reason="the call raised: " + ", ".join(kinds))
+        elif isinstance(outcome, Raised):
+            result.update(result="DIVERGES", reason=f"the read answered {outcome.code} ({outcome.status})")
+        elif isinstance(outcome, Returned):
+            layers, failures = outcome.response.get("layers"), outcome.response.get("failures")
+            entry = layers[0] if isinstance(layers, list) and len(layers) == 1 and isinstance(layers[0], dict) else {}
+            result.update(availability=entry.get("layerAvailability"),
+                          failures=len(failures) if isinstance(failures, list) else None)
+            if result["status"] != 200:
+                result.update(result="DIVERGES", reason=f"the status is {result['status']}, not exactly 200")
+            elif not failures and entry.get("layerDigest") == digest and entry.get("layerAvailability") == "AVAILABLE":
+                result.update(result="OBSERVED")
+            else:
+                result.update(result="DIVERGES", reason="the answer is not exactly the layer AVAILABLE, no failure")
+        else:
+            result.update(result="INCONCLUSIVE", reason=type(outcome).__name__)
+        return result
 
     def put_image(self, account, region, **params):
         bound = self._bind(account, region, params, write=True)

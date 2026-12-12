@@ -512,6 +512,8 @@ def phase1_self_check(catalog: list) -> list:
             problems.append(f"PHASE1_NOT_EXECUTED names {scenario_id}, absent from the catalog")
         elif by_id[scenario_id].hypothesis_field is not None:
             problems.append(f"PHASE1_NOT_EXECUTED names the switchable {scenario_id}")
+    if real_backend.TE3_SCENARIO not in by_id or real_backend.TE3_SCENARIO in real_backend.PHASE1_NOT_EXECUTED:
+        problems.append(f"{real_backend.TE3_SCENARIO}, the carrier of the TE-3 read, is not an executed scenario")
     for arrangement in controls.NOT_EXECUTED_IN_PHASE1:
         for scenario_id in arrangement.scenarios:
             if scenario_id not in real_backend.PHASE1_NOT_EXECUTED:
@@ -575,11 +577,14 @@ def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, cl
                                  catalog_account=scenarios.ACCOUNT, catalog_region=scenarios.REGION,
                                  preimages=preimages, masker=masker, sleep=sleep, clock=clock,
                                  reread_delays=reread_delays)
-        started, observation, error = clock(), None, None
+        started, observation, error, te3 = clock(), None, None, None
         try:
             observation = scenario.run(backend)
         except Exception as exc:  # noqa: BLE001 - classified below, never propagated
             error = exc
+        if error is None and scenario.id == rb.TE3_SCENARIO and getattr(observation, "te3_layer", None):
+            # E-5, TE-3: a read of the layer the scenario seeded, before the teardown, with a result of its own
+            te3 = backend.layer_probe(scenarios.ACCOUNT, scenarios.REGION, scenarios.REPO, observation.te3_layer)
         ended = clock()
         created = [backend._alias_of({"repositoryName": ref}) for kind, ref in backend.ledger.created
                    if kind == "repository"]
@@ -617,6 +622,7 @@ def run_real_catalog(catalog: list, *, ecr, config, preimages, masker, sleep, cl
             "calls": [{key: (_iso(value) if key in ("started", "ended") else value)
                        for key, value in call.items()} for call in backend.calls],
             "started": _iso(started), "ended": _iso(ended), "cleanup": cleanup,
+            **({"te3": te3} if te3 is not None else {}),
         }))
     return rows, cleanup_failed
 
@@ -675,6 +681,8 @@ def write_real_report(report_dir: pathlib.Path, document: dict, masker) -> list:
     for row in document.get("scenarios", []):
         reason = str(row.get("reason", "")).replace("|", "\\|")
         lines.append(f"| {row['id']} | {' '.join(row['covers'])} | {row['class']} | {reason} |")
+    for pair, outcome in sorted(document.get("e5_pairs", {}).items()):
+        lines += ["", f"E-5 {pair}: {outcome}"]
     if document.get("possible_leftovers"):
         lines += ["", "Possible leftovers (a CreateRepository without a success answer; not deleted by this run):", ""]
         lines += [f"- {item['repository']} ({item['scenario']}): {item['reason']}" for item in document["possible_leftovers"]]
@@ -751,7 +759,9 @@ def real_main(args, *, session_factory=None, clients_factory=None, sleep=None, c
                                             for item in row.get("cleanup", {}).get("possible_leftovers", [])],
                         iam_actions_used=([rb.IDENTITY_ACTION] if document["binding"]["identity"] != "not checked"
                                           else []) + used,
-                        cleanup_failed=cleanup_failed, ended=_iso(clock()))
+                        cleanup_failed=cleanup_failed, ended=_iso(clock()),
+                        e5_pairs={rb.TE3_PAIR: next((row["te3"]["result"] for row in rows if row.get("te3")),
+                                                    "NOT_OBSERVED")})
         withheld = write_real_report(report_dir, document, masker)
         if withheld:
             print("REPORT WITHHELD: " + ", ".join(withheld), file=sys.stderr)

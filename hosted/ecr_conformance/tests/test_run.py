@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import itertools
+import json
 import unittest
 from unittest import mock
 
@@ -22,6 +23,54 @@ def results(report):
 
 def verdicts(report):
     return {item['id']: item['result'] for item in report['hypotheses']}
+
+
+class E5PairsTests(support.OfflineCase):
+    """The three E-5 pairs: only the observed answer of each counts, and an answer that does not conclude
+    leaves the case that carries it INCONCLUSIVO, never CONFORME."""
+
+    def only_absent(self, params):
+        return params.get('repositoryNames') == [support.ABSENT]
+
+    def test_te2_403_leaves_k04_inconclusive_and_exits_5(self):
+        ecr = support.FakeEcr()
+        ecr.faults.append(('DescribeRepositories', self.only_absent, (403, 'AccessDeniedException')))
+        code, report, out = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-04']), (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO), out)
+        self.assertEqual(verdicts(report)['H-31'], rc.CONFIRMADA)
+
+    def test_te2_an_existing_absent_name_diverges_k04(self):
+        ecr = support.FakeEcr(repositories=(support.REPOSITORY, support.ABSENT))
+        code, report, _ = self.run_main(ecr)
+        self.assertNotEqual(code, rc.EXIT_OK)
+        self.assertNotEqual(results(report)['K-04'], rc.CONFORME)
+
+    def test_te1w_a_layer_not_reported_available_diverges_k05(self):
+        ecr = support.FakeEcr()
+        ecr.layer_availability = 'ARCHIVED'
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-05']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+
+    def test_te1w_only_a_status_of_exactly_200_counts(self):
+        ecr = support.FakeEcr()
+        ecr.layer_status = 201          # the layer is reported AVAILABLE, with no failure, but the status is 201
+        code, report, _ = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-05']), (rc.EXIT_DIVERGENT, rc.DIVERGENTE))
+        k05 = next(c for c in report['cases'] if c['id'] == 'K-05')
+        self.assertIn('not exactly 200', ' '.join(k05['notes']))
+        self.assertEqual(k05['steps'][-1]['calls'][0]['status'], 201)
+
+    def test_te1w_403_leaves_k05_inconclusive_and_exits_5(self):
+        ecr = support.FakeEcr()
+        ecr.faults.append(('BatchCheckLayerAvailability', lambda params: True, (403, 'AccessDeniedException')))
+        code, report, out = self.run_main(ecr)
+        self.assertEqual((code, results(report)['K-05']), (rc.EXIT_INCONCLUSIVE, rc.INCONCLUSIVO), out)
+
+    def test_te1w_does_not_hide_a_divergence_of_k05(self):
+        ecr = support.FakeEcr(index_types_accepted=False)
+        ecr.faults.append(('BatchCheckLayerAvailability', lambda params: True, (403, 'AccessDeniedException')))
+        _, report, _ = self.run_main(ecr)
+        self.assertEqual(results(report)['K-05'], rc.DIVERGENTE)
 
 
 class HappyPathTests(support.OfflineCase):
@@ -63,6 +112,46 @@ class HappyPathTests(support.OfflineCase):
         self.assertTrue(self.report['cleanup']['complete'])
         self.assertEqual(sorted(self.report['cleanup']['confirmed_absent']), sorted(created))
         self.assertFalse([key for key in self.ecr.images])
+
+    def test_te2_describe_repositories_of_the_absent_name_is_one_signed_400_in_k04(self):
+        calls = [(index, params) for index, (operation, params) in enumerate(self.ecr.calls)
+                 if operation == 'DescribeRepositories' and params.get('repositoryNames') == [support.ABSENT]]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], {'registryId': support.ACCOUNT, 'repositoryNames': [support.ABSENT]})
+        k04 = next(c for c in self.report['cases'] if c['id'] == 'K-04')
+        step = k04['steps'][-1]
+        self.assertEqual(step['step'], 'DescribeRepositories on the absent name (TE-2)')
+        call = step['calls'][0]
+        self.assertEqual((call['operation'], call['status'], call['sends'], call['code']),
+                         ('DescribeRepositories', 400, 1, 'RepositoryNotFoundException'))
+        self.assertEqual(call['request']['repositoryNames'], ['<ABSENT_REPOSITORY>'])
+        self.assertIn('TE-2', ' '.join(k04['notes']))
+        first_write = next(index for index, (operation, _) in enumerate(self.ecr.calls)
+                           if operation in ('InitiateLayerUpload', 'PutImage'))
+        self.assertLess(calls[0][0], first_write)       # a read of the absent name, before the first write
+
+    def test_te1w_one_layer_of_a_is_checked_after_its_upload_and_before_the_cleanup(self):
+        indexes = [index for index, (operation, _) in enumerate(self.ecr.calls)
+                   if operation == 'BatchCheckLayerAvailability']
+        self.assertEqual(len(indexes), 1)
+        params = self.ecr.calls[indexes[0]][1]
+        self.assertEqual(set(params), {'registryId', 'repositoryName', 'layerDigests'})
+        self.assertEqual((params['registryId'], params['repositoryName']), (support.ACCOUNT, support.REPOSITORY))
+        self.assertEqual(len(params['layerDigests']), 1)
+        layers = [descriptor['digest'] for child in A.children for descriptor in json.loads(child.text)['layers']]
+        configs = [json.loads(child.text)['config']['digest'] for child in A.children]
+        self.assertIn(params['layerDigests'][0], layers)        # a layer of the manifest ...
+        self.assertNotIn(params['layerDigests'][0], configs)    # ... never its config
+        operations = [operation for operation, _ in self.ecr.calls]
+        last_layer = max(index for index, operation in enumerate(operations) if operation == 'CompleteLayerUpload'
+                         and index < indexes[0])
+        self.assertLess(last_layer, indexes[0])
+        self.assertLess(indexes[0], operations.index('BatchDeleteImage'))
+        k05 = next(c for c in self.report['cases'] if c['id'] == 'K-05')
+        step = k05['steps'][-1]
+        self.assertEqual(step['step'], 'BatchCheckLayerAvailability of a layer of A (TE-1w)')
+        self.assertEqual((step['calls'][0]['status'], step['calls'][0]['sends']), (200, 1))
+        self.assertIn('TE-1w: the layer is reported AVAILABLE', ' '.join(k05['notes']))
 
     def test_nothing_outside_the_conformance_repository_is_touched(self):
         for operation, params in self.ecr.calls:

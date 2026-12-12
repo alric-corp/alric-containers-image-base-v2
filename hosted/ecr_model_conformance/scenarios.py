@@ -99,6 +99,10 @@ class Observation:
     outcome: ECROutcome
     note: str = ""
     verdict: Optional[Verdict] = None
+    # E-5, TE-3: the digest of a layer this scenario seeded in its repository. A real run may read it back
+    # with BatchCheckLayerAvailability after the scenario and before the teardown (``RealBackend.layer_probe``).
+    # It is not part of the verdict: the scenario's M/H result never depends on it.
+    te3_layer: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +274,8 @@ def _put_image() -> list:
             o.response.get("image", {}).get("imageId", {}).get("imageDigest") == IMG["A"].digest
         return Observation(o, f"returned digest == sha256(exact text): {digest_ok}",
                            verdict=expect_returned(o, digest_ok,
-                                                   "stored digest == sha256(exact manifest text)"))
+                                                   "stored digest == sha256(exact manifest text)"),
+                           te3_layer=IMG["A"].child_manifests()[0].layer_digest)
     out.append(Scenario("SC-M08", ("M-08", "H-20"), "D (sha256), H-20 (UTF-8 of the string) / "
                          "AWS-IDET, OCI-IMG",
                          "the stored digest is sha256 of the exact manifest text; reserialising "
