@@ -1667,6 +1667,67 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     return record
 
 
+class _GapRereads:
+    """The reader of the active listing for the waits of a count gap (#179), and the decision of each wait, taken when it comes.
+
+    Before a wait the evaluation knows how long its scans took and how many requests they made, so it asks: do this wait AND the
+    next complete scan fit in what is left of the clock deadline, and the scan in what is left of the request budget? If not, no wait
+    is made and the next read is refused (``DeadlineExceeded`` or ``BudgetExceeded``, which the reader of the destination records
+    as the page problem): the readings already made stay in the diagnostic, the gate is HOLD ``ACTIVE_RUNS_NOT_READ`` inside the
+    deadline, and nothing partial frees the destination. The scan after the wait is estimated as the slowest request seen so far
+    times the requests of a complete scan (one page of each of the five statuses, or more when a scan made more).
+    shortcut: the estimate takes the slowest request seen as the cost of each one to come; a read slower than every one before it
+    is still cut by the deadline of the read itself (``bounded_by``), never by this estimate."""
+
+    SCAN_REQUESTS = len(adapter.ACTIVE_STATUSES)
+
+    def __init__(self, reader, deadline, sleep, waits):
+        self._reader, self._deadline, self._sleep, self._waits = reader, deadline, sleep, list(waits)
+        self._mark = self._now()
+        self._seconds_per_request = 0.0
+        self._scan_requests = self.SCAN_REQUESTS
+        self._refused = None     # the exception name of the refusal, once a wait did not fit
+
+    def _now(self):
+        return (self._deadline.left() if self._deadline is not None else None, self._reader.made)
+
+    @property
+    def last_rate(self):
+        return getattr(self._reader, 'last_rate', None)
+
+    def get(self, path, query):
+        if self._refused == 'DeadlineExceeded':
+            raise DeadlineExceeded('the wait and the next reread do not fit in what is left of the deadline')
+        if self._refused == 'BudgetExceeded':
+            raise BudgetExceeded('the next reread does not fit in what is left of the requests')
+        return self._reader.get(path, query)
+
+    def scan_ended(self):
+        """A complete scan ended: learn what it cost. It never refuses (the immediate reread is not a wait)."""
+        left, made = self._now()
+        before_left, before_made = self._mark
+        requests = made - before_made
+        if requests > 0:
+            self._scan_requests = max(self._scan_requests, requests)
+            if left is not None:
+                self._seconds_per_request = max(self._seconds_per_request, (before_left - left) / requests)
+        self._mark = (left, made)
+
+    def before_wait(self):
+        self.scan_ended()
+        wait = self._waits[0] if self._waits else 0   # the runner takes the waits in order
+        if self._deadline is not None and self._deadline.left() < wait + self._seconds_per_request * self._scan_requests:
+            self._refused = 'DeadlineExceeded'
+        elif self._reader.made + self._scan_requests > self._reader.limit:
+            self._refused = 'BudgetExceeded'
+
+    def sleep(self, seconds):
+        self._waits.pop(0)
+        if self._refused is None:
+            (time.sleep if self._sleep is None else self._sleep)(seconds)
+        self._mark = self._now()
+
+
 class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
@@ -1748,8 +1809,10 @@ class Evaluation:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': type(error).__name__}
         if runner.CYCLE_WORKFLOW_PATH not in paths:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': 'the cycle workflow is not among the workflows read'}
-        state = runner.read_active_destination(self.reader, self.repository, paths, gap_waits=self._gap_waits(),
-                                               sleep=self.sleep, before_wait=self._before_gap_wait)
+        rereads = _GapRereads(self.reader, self.deadline, self.sleep, runner.DESTINATION_GAP_WAITS)
+        state = runner.read_active_destination(rereads, self.repository, paths, gap_waits=runner.DESTINATION_GAP_WAITS,
+                                               sleep=rereads.sleep,
+                                               before_reread=rereads.scan_ended, before_wait=rereads.before_wait)
         if state['state'] == 'UNKNOWN':
             return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason'],
                     'readings': state['readings']}
@@ -1760,25 +1823,6 @@ class Evaluation:
         if len(state['readings']) > 1:
             gate['readings'] = state['readings']
         return gate
-
-    def _gap_waits(self):
-        """The waits of the runner (#179) that this evaluation can afford: together they take at most half of what is left of the clock
-        deadline, so the gates after this one still have time and a short deadline never ends in a wait. Each reread is counted in the
-        budget of requests by the reader. shortcut: the half is a fixed share, tune it when a hosted case shows how long the gap lasts."""
-        if self.deadline is None:
-            return runner.DESTINATION_GAP_WAITS
-        share, kept, total = self.deadline.left() / 2, [], 0
-        for wait in runner.DESTINATION_GAP_WAITS:
-            total += wait
-            if total > share:
-                break
-            kept.append(wait)
-        return tuple(kept)
-
-    def _before_gap_wait(self):
-        """No wait is started past the deadline: ``DeadlineExceeded`` is the HOLD ``EVALUATION_DEADLINE``, never a release."""
-        if self.deadline is not None:
-            self.deadline.allowance(0)
 
     def _busy(self, active):
         """A run is alive in the destination group: the units that would start are DEFERRED, unless a run is older than the

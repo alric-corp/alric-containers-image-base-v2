@@ -1574,14 +1574,13 @@ class GateTests(unittest.TestCase):
         ev.deadline = schedule.Deadline(lambda: clock[0], 60)
         record = ev.run()
         gate = record['gates']['active_runs']
-        # half of the 60 s are for the waits: 5 + 15 fit, 30 does not. The deadline is not reached and nothing is released.
-        self.assertEqual(list(naps), [5, 15])
+        self.assertLessEqual(clock[0] - NOW, 60)
         self.assertFalse(ev.deadline.hit)
         self.assertNotIn('deadline', record['gates'])
         self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
         self.assertEqual(unit_of(record)['decision'], 'HOLD')
 
-    def test_a_wait_that_ran_past_the_deadline_stops_the_rereads_as_the_deadline_hold(self):
+    def test_a_wait_that_ran_far_past_the_deadline_is_the_deadline_hold_and_no_more_rereads_follow(self):
         clock = [float(NOW)]
         sim, scans = self.gap()
         naps = Naps(clock)
@@ -1591,20 +1590,80 @@ class GateTests(unittest.TestCase):
             clock[0] += 1000
         ev = evaluation(sim, sha=NEW, sleep=long_nap)
         ev.deadline = schedule.Deadline(lambda: clock[0], 600)
+        ev.reader.deadline = ev.deadline
         record = ev.run()
         self.assertEqual(list(naps), [5])
-        self.assertEqual(len(scans), 3)
         self.assertTrue(ev.deadline.hit)
         self.assertEqual(record['gates']['deadline']['code'], 'EVALUATION_DEADLINE')
         self.assertNotEqual(unit_of(record)['decision'], 'ELIGIBLE')
 
-    def test_the_rereads_of_the_waits_are_counted_in_the_budget_of_requests(self):
-        sim, scans = self.gap()
-        ev = evaluation(sim, sha=NEW, params={'max_requests': 3}, sleep=Naps())
+    def ticking(self, sim, clock, costs, default=0.5):
+        """``sim`` whose listing of ``in_progress`` moves the fake ``clock`` as it is read: ``costs`` is {number of the read: seconds
+        to ADD, or ('to', seconds) to set the clock}; any other read costs ``default``."""
+        original, reads = sim.get, []
+
+        def get(path, query):
+            if path == f'/repos/{R}/actions/runs' and query.get('status') == 'in_progress':
+                reads.append(1)
+                cost = costs.get(len(reads), default)
+                if isinstance(cost, tuple):
+                    clock[0] = cost[1]
+                else:
+                    clock[0] += cost
+            return original(path, query)
+        sim.get = get
+        return reads
+
+    def test_a_wait_does_not_start_when_it_and_the_next_reread_leave_the_deadline(self):
+        # the shape of the slot of 11/12 as the review of #462 measured it: the first two scans end at 593.0 s of 600 s
+        clock = [0.0]
+        sim, _ = self.gap()
+        self.ticking(sim, clock, {1: 1.0, 2: ('to', 593.0)})
+        naps = Naps(clock)
+        ev = evaluation(sim, sha=NEW, sleep=naps)
+        ev.deadline = schedule.Deadline(lambda: clock[0], 600)
         gate = ev.active_runs()
-        self.assertTrue(ev.reader.exceeded)
-        self.assertLessEqual(ev.reader.made, 3)
-        self.assertEqual((gate['code'], gate['reason']), ('ACTIVE_RUNS_NOT_READ', 'BudgetExceeded'))
+        self.assertLessEqual(clock[0], 600)                      # no wait ran past the limit
+        self.assertFalse(ev.deadline.hit)
+        self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+        self.assertGreaterEqual(len(gate['readings']), 2)        # what was read is still in the diagnostic
+        self.assertTrue(all(r['state'] == 'UNKNOWN' for r in gate['readings']))
+
+    def test_each_wait_starts_only_when_it_and_the_next_scan_fit_in_the_time_that_is_left(self):
+        # every request takes 1 s, so the next complete scan is estimated at 5 s (five statuses). The wait k starts at
+        # t_k with (wait + 5) s needed: t = 2, 8 and 24 s for the waits of 5, 15 and 30 s.
+        waits = runner.DESTINATION_GAP_WAITS
+        for k, (start, deadline) in enumerate(((2, 12), (8, 28), (24, 59))):
+            for slack, fits in ((0, True), (-0.001, False), (5, True)):
+                with self.subTest(wait=waits[k], slack=slack):
+                    clock = [0.0]
+                    sim, _ = self.gap()
+                    self.ticking(sim, clock, {}, default=1.0)
+                    naps = Naps(clock)
+                    ev = evaluation(sim, sha=NEW, sleep=naps)
+                    ev.deadline = schedule.Deadline(lambda: clock[0], deadline + slack)
+                    gate = ev.active_runs()
+                    self.assertEqual(list(naps)[:k + 1], list(waits[:k + 1]) if fits else list(waits[:k]))
+                    self.assertLessEqual(clock[0], deadline + slack)
+                    self.assertFalse(ev.deadline.hit)
+                    self.assertEqual((gate['state'], gate['code']), ('HOLD', 'ACTIVE_RUNS_NOT_READ'))
+                    self.assertTrue(all(r['state'] == 'UNKNOWN' for r in gate['readings']))
+                    if not fits:   # the refusal is a reading of its own; the ones before it are kept
+                        self.assertEqual(gate['readings'][-1]['listings'][0]['error'], 'DeadlineExceeded')
+                        self.assertEqual(len(gate['readings']), k + 3)
+
+    def test_each_wait_starts_only_when_the_next_scan_fits_in_the_requests_that_are_left(self):
+        # two reads are made before the first wait; a complete scan is estimated at five
+        for limit, expected in ((6, []), (7, [5]), (8, [5, 15])):
+            with self.subTest(limit=limit):
+                sim, scans = self.gap()
+                naps = Naps()
+                ev = evaluation(sim, sha=NEW, params={'max_requests': limit}, sleep=naps)
+                gate = ev.active_runs()
+                self.assertEqual(list(naps), expected)
+                self.assertLessEqual(ev.reader.made, limit)
+                self.assertEqual((gate['state'], gate['code'], gate['reason']), ('HOLD', 'ACTIVE_RUNS_NOT_READ', 'BudgetExceeded'))
+                self.assertGreaterEqual(len(gate['readings']), 2)
 
     def test_a_listing_that_stays_incomplete_over_pages_is_still_a_hold_without_waits(self):
         sim = self.eligible()
