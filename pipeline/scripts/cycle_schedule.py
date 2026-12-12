@@ -451,6 +451,10 @@ class Deadline:
             raise DeadlineExceeded('the clock deadline of the evaluation was reached')
         return min(cap, left)
 
+    def left(self):
+        """The seconds that remain until the deadline (negative once it passed)."""
+        return self.end - self._clock()
+
 
 def bounded(call, seconds):
     """``call()`` with a TOTAL time limit: its result or its own exception, or ``ReadTimeout`` when it is still running after
@@ -1663,12 +1667,74 @@ def unexpected_record(context, sha, now, params, error, deadline=None):
     return record
 
 
+class _GapRereads:
+    """The reader of the active listing for the waits of a count gap (#179), and the decision of each wait, taken when it comes.
+
+    Before a wait the evaluation knows how long its scans took and how many requests they made, so it asks: do this wait AND the
+    next complete scan fit in what is left of the clock deadline, and the scan in what is left of the request budget? If not, no wait
+    is made and the next read is refused (``DeadlineExceeded`` or ``BudgetExceeded``, which the reader of the destination records
+    as the page problem): the readings already made stay in the diagnostic, the gate is HOLD ``ACTIVE_RUNS_NOT_READ`` inside the
+    deadline, and nothing partial frees the destination. Each request is timed by itself, and the cost kept is the slowest single
+    request of any scan of the evaluation (never an average of a scan, never only the last scan). The scan after the wait is
+    estimated as that cost times the requests of a complete scan: five (one page of each of the five statuses), or the most that
+    any scan made when that is more. The wait starts only if ``wait + cost * requests`` fits in the time left.
+    shortcut: the cost kept is the slowest request seen, taken as the cost of each one to come; a read slower than every one
+    before it is still cut by the deadline of the read itself (``bounded_by``), never by this estimate."""
+
+    SCAN_REQUESTS = len(adapter.ACTIVE_STATUSES)
+
+    def __init__(self, reader, deadline, sleep, waits):
+        self._reader, self._deadline, self._sleep, self._waits = reader, deadline, sleep, list(waits)
+        self._made = self._reader.made
+        self._seconds_per_request = 0.0   # the slowest single request seen, in seconds
+        self._scan_requests = self.SCAN_REQUESTS
+        self._refused = None     # the exception name of the refusal, once a wait did not fit
+
+    @property
+    def last_rate(self):
+        return getattr(self._reader, 'last_rate', None)
+
+    def get(self, path, query):
+        if self._refused == 'DeadlineExceeded':
+            raise DeadlineExceeded('the wait and the next reread do not fit in what is left of the deadline')
+        if self._refused == 'BudgetExceeded':
+            raise BudgetExceeded('the next reread does not fit in what is left of the requests')
+        before = self._deadline.left() if self._deadline is not None else None
+        try:
+            return self._reader.get(path, query)
+        finally:   # the time of this request alone, also when it failed: the slowest one of the evaluation is kept
+            if before is not None:
+                self._seconds_per_request = max(self._seconds_per_request, before - self._deadline.left())
+
+    def scan_ended(self):
+        """A complete scan ended: learn how many requests it made. It never refuses (the immediate reread is not a wait)."""
+        made = self._reader.made
+        if made > self._made:
+            self._scan_requests = max(self._scan_requests, made - self._made)
+        self._made = made
+
+    def before_wait(self):
+        self.scan_ended()
+        wait = self._waits[0] if self._waits else 0   # the runner takes the waits in order
+        if self._deadline is not None and self._deadline.left() < wait + self._seconds_per_request * self._scan_requests:
+            self._refused = 'DeadlineExceeded'
+        elif self._reader.made + self._scan_requests > self._reader.limit:
+            self._refused = 'BudgetExceeded'
+
+    def sleep(self, seconds):
+        self._waits.pop(0)
+        if self._refused is None:
+            (time.sleep if self._sleep is None else self._sleep)(seconds)
+        self._made = self._reader.made
+
+
 class Evaluation:
     """One evaluation of the units at the head of develop. Every outside effect is an object given here."""
 
     def __init__(self, *, sha, context, params, units, reader, fetcher, ask, workflows, root, now, origins=None,
                  origins_sha256=None, input_error=None, local=None, deadline=None, external=None, clock=None, verifiers=None,
-                 admission=None):
+                 admission=None, sleep=None):
+        self.sleep = sleep               # the wait of the rereads of a count gap (#179): ``time.sleep`` when None; a test puts its own
         self.sha, self.context, self.params, self.requested = sha, context, params, units
         # A scheduled run: the admission its step uploaded ({artifact_id, artifact_sha256, reads}), verified before the catalog.
         self.admission = admission
@@ -1743,7 +1809,10 @@ class Evaluation:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': type(error).__name__}
         if runner.CYCLE_WORKFLOW_PATH not in paths:
             return {'state': 'HOLD', 'code': 'WORKFLOWS_NOT_READ', 'reason': 'the cycle workflow is not among the workflows read'}
-        state = runner.read_active_destination(self.reader, self.repository, paths)
+        rereads = _GapRereads(self.reader, self.deadline, self.sleep, runner.DESTINATION_GAP_WAITS)
+        state = runner.read_active_destination(rereads, self.repository, paths, gap_waits=runner.DESTINATION_GAP_WAITS,
+                                               sleep=rereads.sleep,
+                                               before_reread=rereads.scan_ended, before_wait=rereads.before_wait)
         if state['state'] == 'UNKNOWN':
             return {'state': 'HOLD', 'code': 'ACTIVE_RUNS_NOT_READ', 'reason': state['reason'],
                     'readings': state['readings']}
@@ -2853,7 +2922,7 @@ def _baseline_warnings(verdict, params):
               + ', '.join(f"{item['unit']} {item['baseline_age_days']}d, {item['expires_in_days']}d left" for item in evidence_aging), flush=True)
 
 
-def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None):
+def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=time.time, source=None, verifiers=None, sleep=None):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(prog='cycle_schedule.py', description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
@@ -2926,7 +2995,7 @@ def main(argv=None, environ=None, *, reader=None, fetcher=None, ask=None, clock=
             fetcher=DeadlineFetcher(fetcher if fetcher is not None else runner.HttpFetcher(), deadline),
             ask=deadline_ask(ask if ask is not None else catalog_unit.ask_cli(arguments.cli), deadline),
             workflows=arguments.workflows, root=arguments.root, now=now, origins=origins,
-            origins_sha256=origins_sha256, input_error=input_error, deadline=deadline)
+            origins_sha256=origins_sha256, input_error=input_error, deadline=deadline, sleep=sleep)
         record = evaluation.run()
     except Exception as error:
         traceback.print_exc()
